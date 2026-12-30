@@ -421,6 +421,34 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 		s.Quiescent()
 	})
 
+	// ---- New R2 Queue-Order (w2 before w1) Curated Scenarios ----
+
+	runScenario("curated_45_queue_order_w2_before_w1_delivery_locks_and_order", func(s *quietWakeTraceSession) {
+		// Enqueue w2 strictly before w1 -> PostgreSQL ORDER BY created_at, id produces pendingOrder=[w2, w1],
+		// deliveryLocks produces Ids=[t2, t1, t2], and normal batch delivery preserves [w2, w1] order.
+		s.EnqueueWake("w2", "tracking_t2")
+		s.EnqueueWake("w1", "plan_both")
+		s.RunDeliver("w2", nil)
+		s.Quiescent()
+	})
+
+	runScenario("curated_46_queue_order_w2_before_w1_urgent_preempts_older_w2", func(s *quietWakeTraceSession) {
+		// Enqueue normal w2 strictly before urgent w1 -> pendingOrder=[w2, w1], yet urgent w1 preempts older w2.
+		s.EnqueueWake("w2", "review")
+		s.EnqueueWake("w1", "event_urgent")
+		s.RunDeliver("w2", nil)
+		s.Quiescent()
+	})
+
+	runScenario("curated_47_queue_order_w2_before_w1_legacy_plan_first_wins", func(s *quietWakeTraceSession) {
+		// Enqueue legacy plan w2 strictly before legacy plan w1 -> pendingOrder=[w2, w1],
+		// RebuildOwners=[owner, owner], and older w2 consumes the single legacy reconciliation while w1 is deleted.
+		s.EnqueueWake("w2", "plan_legacy")
+		s.EnqueueWake("w1", "plan_legacy")
+		s.RunDeliver("w2", nil)
+		s.Quiescent()
+	})
+
 	// ---- 20 Seeded Deterministic Randomized Real-Postgres 17 Scenarios ----
 	allKinds := []string{
 		"review", "event_urgent", "event_deferred", "event_computer", "event_webhook",
@@ -443,7 +471,13 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 				choices := []actionFn{}
 
 				nextSlot := ""
-				if db.wakeStateW1 == "absent" {
+				if db.wakeStateW1 == "absent" && db.wakeStateW2 == "absent" {
+					if rng.Intn(2) == 0 {
+						nextSlot = "w1"
+					} else {
+						nextSlot = "w2"
+					}
+				} else if db.wakeStateW1 == "absent" {
 					nextSlot = "w1"
 				} else if db.wakeStateW2 == "absent" {
 					nextSlot = "w2"
@@ -513,7 +547,7 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 					choices = append(choices, func() { s.ItemDueChange("t2", fut) })
 				}
 
-				if db.wakeStateW1 != "absent" {
+				if db.wakeStateW1 != "absent" || db.wakeStateW2 != "absent" {
 					quietNext := !db.roomQuiet
 					if quietNext || db.roomState == "active" {
 						choices = append(choices, func() { s.RoomQuietChange(quietNext) })

@@ -7,10 +7,11 @@ traceVars == <<vars, i>>
 
 (*
  * Pure live-observable state schema: intentionally omits TLC-only search bounds
- * stepCount and deliverOps. Every key is projected directly from live PostgreSQL
- * table/sequence/pg_locks/xmax snapshots, pgx.QueryTracer callbacks, and real Go
- * return values. Set-valued projections enforce strict canonical ordering and
- * uniqueness so Trace cannot broaden the Next domain.
+ * stepCount, deliverOps, and non-transactional sequence counter revSeq.
+ * Every key is projected directly from live PostgreSQL tables, trigger-recorded
+ * wake provenance, unfiltered pg_locks + xmax snapshots, pgx.QueryTracer callbacks,
+ * and real Go return values. Set-valued projections enforce strict canonical ordering
+ * and uniqueness so Trace cannot broaden the Next domain.
  *)
 BaseKeys == {
   "action",
@@ -21,11 +22,12 @@ BaseKeys == {
   "wakeKindW1", "wakeKindW2",
   "wakeRunStateW1", "wakeRunStateW2",
   "deliverCountW1", "deliverCountW2",
+  "pendingOrder",
   "roomQuiet", "deferredDue",
   "grantAuth", "computerActive", "webhookActive",
   "roomState", "agentActive",
   "dPhase", "dTarget", "dTargetIsRoutine",
-  "dWantIds", "dWantRebuildCount", "dWantRoutine",
+  "dWantIds", "dWantRebuildOwners", "dWantRoutine",
   "dCheckedItems", "dOpenItems", "dHeldLocks", "dRetries",
   "tPhase", "tOp", "tTargets", "tCheckedItems", "tExpectedRevOK", "tHeldLocks",
   "lastAction", "lastResult", "lastDeliveredSeq", "lastDeliveredPlanItems"
@@ -53,6 +55,7 @@ StateMatches(e) ==
   /\ wakeKind' = [w \in Wakes |-> IF w = "w1" THEN e.wakeKindW1 ELSE e.wakeKindW2]
   /\ wakeRunState' = [w \in Wakes |-> IF w = "w1" THEN e.wakeRunStateW1 ELSE e.wakeRunStateW2]
   /\ deliverCount' = [w \in Wakes |-> IF w = "w1" THEN e.deliverCountW1 ELSE e.deliverCountW2]
+  /\ pendingOrder' = e.pendingOrder
   /\ roomQuiet' = e.roomQuiet
   /\ deferredDue' = e.deferredDue
   /\ grantAuth' = e.grantAuth
@@ -64,7 +67,7 @@ StateMatches(e) ==
   /\ dTarget' = e.dTarget
   /\ dTargetIsRoutine' = e.dTargetIsRoutine
   /\ dWantIds' = e.dWantIds
-  /\ dWantRebuildCount' = e.dWantRebuildCount
+  /\ dWantRebuildOwners' = e.dWantRebuildOwners
   /\ dWantRoutine' = e.dWantRoutine
   /\ StrictSortedItemSeq(e.dCheckedItems) /\ dCheckedItems' = CanonicalSet(e.dCheckedItems)
   /\ StrictSortedItemSeq(e.dOpenItems) /\ dOpenItems' = CanonicalSet(e.dOpenItems)
@@ -94,10 +97,12 @@ ActionStep(e) ==
         /\ DOMAIN e = BaseKeys \cup {"wake"}
         /\ e.wake \in Wakes
         /\ DeliverStartFor(e.wake))
-  \/ (e.action = "DeliverLockItem"
-        /\ DOMAIN e = BaseKeys \cup {"item"}
-        /\ e.item \in Items
-        /\ DeliverLockItemFor(e.item))
+  \/ (e.action = "DeliverLockItems"
+        /\ DOMAIN e = BaseKeys
+        /\ DeliverLockItems)
+  \/ (e.action = "DeliverLockExecRoom"
+        /\ DOMAIN e = BaseKeys
+        /\ DeliverLockExecRoom)
   \/ (e.action = "DeliverLockRoutine"
         /\ DOMAIN e = BaseKeys
         /\ DeliverLockRoutine)
@@ -129,10 +134,9 @@ ActionStep(e) ==
         /\ DOMAIN e = BaseKeys \cup {"item", "expectedRevOK"}
         /\ e.item \in Items /\ e.expectedRevOK \in BOOLEAN
         /\ TrackingStartDoneFor(e.item, e.expectedRevOK))
-  \/ (e.action = "TrackingLockItem"
-        /\ DOMAIN e = BaseKeys \cup {"item"}
-        /\ e.item \in Items
-        /\ TrackingLockItemFor(e.item))
+  \/ (e.action = "TrackingLockItems"
+        /\ DOMAIN e = BaseKeys
+        /\ TrackingLockItems)
   \/ (e.action = "TrackingLockRoutine"
         /\ DOMAIN e = BaseKeys
         /\ TrackingLockRoutine)

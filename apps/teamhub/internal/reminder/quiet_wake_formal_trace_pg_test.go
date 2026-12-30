@@ -365,6 +365,74 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 		t.Fatalf("formal_trace requires PostgreSQL 17+ (matching CI), got %s (server_version_num=%d)", serverVerStr, serverVerNum)
 	}
 
+	// Test-only append-only wake provenance table + BEFORE UPDATE/DELETE triggers on proactive_pending_wakes.
+	// Preserves immutable PostgreSQL OLD.* columns on delivery/deletion without any Go-side cache or production migration.
+	if _, err := obsPool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS public._formal_trace_wake_provenance (
+			id text PRIMARY KEY,
+			room_id text NOT NULL,
+			source text NOT NULL,
+			urgent boolean NOT NULL,
+			deliver_at timestamptz,
+			local_computer_id text,
+			webhook_endpoint_id text,
+			fired_routine_id text,
+			routine_run_id text,
+			tracking_item_id text,
+			plan_item_ids text[],
+			created_at timestamptz NOT NULL,
+			delivered_at timestamptz,
+			message_id text
+		);
+		CREATE OR REPLACE FUNCTION public._formal_trace_capture_wake_update() RETURNS trigger AS $$
+		BEGIN
+			INSERT INTO public._formal_trace_wake_provenance (
+				id, room_id, source, urgent, deliver_at, local_computer_id, webhook_endpoint_id,
+				fired_routine_id, routine_run_id, tracking_item_id, plan_item_ids, created_at,
+				delivered_at, message_id
+			) VALUES (
+				OLD.id, OLD.room_id, OLD.source, OLD.urgent, OLD.deliver_at, OLD.local_computer_id, OLD.webhook_endpoint_id,
+				OLD.fired_routine_id, OLD.routine_run_id, OLD.tracking_item_id, OLD.plan_item_ids, OLD.created_at,
+				NEW.delivered_at, NEW.message_id
+			)
+			ON CONFLICT (id) DO UPDATE SET
+				delivered_at = COALESCE(public._formal_trace_wake_provenance.delivered_at, EXCLUDED.delivered_at),
+				message_id   = COALESCE(public._formal_trace_wake_provenance.message_id, EXCLUDED.message_id);
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		DROP TRIGGER IF EXISTS _formal_trace_wake_before_deliver ON public.proactive_pending_wakes;
+		CREATE TRIGGER _formal_trace_wake_before_deliver
+			BEFORE UPDATE ON public.proactive_pending_wakes
+			FOR EACH ROW
+			WHEN (OLD.delivered_at IS NULL AND NEW.delivered_at IS NOT NULL)
+			EXECUTE FUNCTION public._formal_trace_capture_wake_update();
+		CREATE OR REPLACE FUNCTION public._formal_trace_capture_wake_delete() RETURNS trigger AS $$
+		BEGIN
+			INSERT INTO public._formal_trace_wake_provenance (
+				id, room_id, source, urgent, deliver_at, local_computer_id, webhook_endpoint_id,
+				fired_routine_id, routine_run_id, tracking_item_id, plan_item_ids, created_at,
+				delivered_at, message_id
+			) VALUES (
+				OLD.id, OLD.room_id, OLD.source, OLD.urgent, OLD.deliver_at, OLD.local_computer_id, OLD.webhook_endpoint_id,
+				OLD.fired_routine_id, OLD.routine_run_id, OLD.tracking_item_id, OLD.plan_item_ids, OLD.created_at,
+				OLD.delivered_at, OLD.message_id
+			)
+			ON CONFLICT (id) DO UPDATE SET
+				delivered_at = COALESCE(public._formal_trace_wake_provenance.delivered_at, EXCLUDED.delivered_at),
+				message_id   = COALESCE(public._formal_trace_wake_provenance.message_id, EXCLUDED.message_id);
+			RETURN OLD;
+		END;
+		$$ LANGUAGE plpgsql;
+		DROP TRIGGER IF EXISTS _formal_trace_wake_before_delete ON public.proactive_pending_wakes;
+		CREATE TRIGGER _formal_trace_wake_before_delete
+			BEFORE DELETE ON public.proactive_pending_wakes
+			FOR EACH ROW
+			EXECUTE FUNCTION public._formal_trace_capture_wake_delete();
+	`); err != nil {
+		t.Fatalf("install formal_trace wake provenance triggers: %v", err)
+	}
+
 	return mainPool, obsPool, tracer
 }
 
@@ -392,16 +460,16 @@ type quietWakeTraceEnv struct {
 	compID    string
 	webhookID string
 
-	baseNow   time.Time
-	now       time.Time
-	morningAt time.Time
+	baseNow     time.Time
+	humanFields TrackingFields
 
-	wakeIDs         map[string]string // "w1"/"w2" -> real DB wake ID
-	deletedWakeKind map[string]string // populated ONLY by readLiveDBState from prior live DB rows
-	wakeRunIDs      map[string]string // "w1"/"w2" -> real DB routine_runs ID
-	wakeMsgIDs      map[string]string // "w1"/"w2" -> delivered messages.id
-	wakeJobs        map[string]deliverArgs
-	humanFields     TrackingFields
+	// mu synchronizes all mutable harness metadata across concurrent D/T goroutines.
+	mu         sync.RWMutex
+	now        time.Time
+	morningAt  time.Time
+	wakeIDs    map[string]string // "w1"/"w2" -> real DB wake ID
+	wakeRunIDs map[string]string // "w1"/"w2" -> real DB routine_runs ID
+	wakeJobs   map[string]deliverArgs
 }
 
 func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer *quietWakeSQLTracer) *quietWakeTraceEnv {
@@ -496,38 +564,109 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 	}
 
 	env := &quietWakeTraceEnv{
-		t:               t,
-		mainPool:        mainPool,
-		obsPool:         obsPool,
-		tracer:          tracer,
-		tenantID:        tenantID,
-		roomID:          roomID,
-		humanID:         humanID,
-		otherAccountID:  otherAccountID,
-		agentID:         agentID,
-		owner:           owner,
-		svc:             svc,
-		tracking:        trackingSvc,
-		t1ID:            itemT1.ID,
-		t2ID:            itemT2.ID,
-		revBase:         revBase,
-		r1ID:            createdRoutine.Value.ID,
-		connID:          connID,
-		grant:           GrantReference{ID: grantID, Revision: 1, ConnectionID: connID, AgentActorID: agentID, TenantID: tenantID},
-		compID:          compID,
-		webhookID:       webhookID,
-		baseNow:         baseNow,
-		now:             baseNow,
-		morningAt:       morningAt,
-		wakeIDs:         map[string]string{},
-		deletedWakeKind: map[string]string{},
-		wakeRunIDs:      map[string]string{},
-		wakeMsgIDs:      map[string]string{},
-		wakeJobs:        map[string]deliverArgs{},
-		humanFields:     fields,
+		t:              t,
+		mainPool:       mainPool,
+		obsPool:        obsPool,
+		tracer:         tracer,
+		tenantID:       tenantID,
+		roomID:         roomID,
+		humanID:        humanID,
+		otherAccountID: otherAccountID,
+		agentID:        agentID,
+		owner:          owner,
+		svc:            svc,
+		tracking:       trackingSvc,
+		t1ID:           itemT1.ID,
+		t2ID:           itemT2.ID,
+		revBase:        revBase,
+		r1ID:           createdRoutine.Value.ID,
+		connID:         connID,
+		grant:          GrantReference{ID: grantID, Revision: 1, ConnectionID: connID, AgentActorID: agentID, TenantID: tenantID},
+		compID:         compID,
+		webhookID:      webhookID,
+		baseNow:        baseNow,
+		humanFields:    fields,
+		now:            baseNow,
+		morningAt:      morningAt,
+		wakeIDs:        map[string]string{},
+		wakeRunIDs:     map[string]string{},
+		wakeJobs:       map[string]deliverArgs{},
 	}
-	svc.SetClock(func() time.Time { return env.now })
+	svc.SetClock(func() time.Time { return env.getNow() })
 	return env
+}
+
+func (e *quietWakeTraceEnv) getNow() time.Time {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.now
+}
+
+func (e *quietWakeTraceEnv) setNow(ts time.Time) {
+	e.mu.Lock()
+	e.now = ts
+	e.mu.Unlock()
+}
+
+func (e *quietWakeTraceEnv) getMorningAt() time.Time {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.morningAt
+}
+
+func (e *quietWakeTraceEnv) setMorningAt(ts time.Time) {
+	e.mu.Lock()
+	e.morningAt = ts
+	e.mu.Unlock()
+}
+
+func (e *quietWakeTraceEnv) recordEnqueuedWake(slot, wakeID, runID string, job deliverArgs) {
+	e.mu.Lock()
+	e.wakeIDs[slot] = wakeID
+	if runID != "" {
+		e.wakeRunIDs[slot] = runID
+	}
+	e.wakeJobs[slot] = job
+	e.mu.Unlock()
+}
+
+func (e *quietWakeTraceEnv) existingWakeIDs() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]string, 0, len(e.wakeIDs))
+	for _, id := range e.wakeIDs {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (e *quietWakeTraceEnv) getWakeID(slot string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.wakeIDs[slot]
+}
+
+func (e *quietWakeTraceEnv) getWakeJob(slot string) (deliverArgs, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	j, ok := e.wakeJobs[slot]
+	return j, ok
+}
+
+func (e *quietWakeTraceEnv) snapshotWakeMeta() (time.Time, map[string]string, map[string]string) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	wIDs := make(map[string]string, len(e.wakeIDs))
+	for k, v := range e.wakeIDs {
+		wIDs[k] = v
+	}
+	rIDs := make(map[string]string, len(e.wakeRunIDs))
+	for k, v := range e.wakeRunIDs {
+		rIDs[k] = v
+	}
+	return e.now, wIDs, rIDs
 }
 
 func (e *quietWakeTraceEnv) itemID(sym string) string {
@@ -549,6 +688,8 @@ func (e *quietWakeTraceEnv) itemSym(realID string) string {
 }
 
 func (e *quietWakeTraceEnv) wakeSymByID(realID string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	for _, slot := range []string{"w1", "w2"} {
 		if e.wakeIDs[slot] == realID {
 			return slot

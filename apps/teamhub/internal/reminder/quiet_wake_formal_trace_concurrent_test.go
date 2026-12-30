@@ -238,7 +238,8 @@ func (s *quietWakeTraceSession) RunConcurrentCloseIdleBlocksSuspendUnavailable(s
 func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string) {
 	s.t.Helper()
 	e := s.env
-	wakeID := e.wakeIDs[slot]
+	wakeID := e.getWakeID(slot)
+	now := e.getNow()
 	beforeMsgs := s.existingDeliveredMessageIDs()
 
 	var wg sync.WaitGroup
@@ -247,7 +248,7 @@ func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := Deliver(s.t.Context(), e.mainPool, wakeID, e.now, Window)
+			_, err := Deliver(s.t.Context(), e.mainPool, wakeID, now, Window)
 			errs[i] = err
 		}(idx)
 	}

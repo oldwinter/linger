@@ -20,10 +20,11 @@ func (s *quietWakeTraceSession) snapshotDeliveredBatch(beforeMsgIDs map[string]b
 	e := s.env
 
 	rows, err := e.obsPool.Query(ctx, `
-		SELECT m.id, w.id, coalesce(w.plan_item_ids, ARRAY[]::text[])
+		SELECT m.id, w.id, p.source, coalesce(w.plan_item_ids, ARRAY[]::text[])
 		FROM messages m
 		JOIN room_events ev ON ev.room_id=m.room_id AND ev.resource_id=m.id AND ev.event_type='message.created'
 		JOIN proactive_pending_wakes w ON w.message_id=m.id
+		JOIN public._formal_trace_wake_provenance p ON p.id=w.id
 		WHERE m.room_id=$1 AND m.message_kind='agent_runtime'
 		ORDER BY ev.room_seq ASC`, e.roomID)
 	if err != nil {
@@ -34,9 +35,9 @@ func (s *quietWakeTraceSession) snapshotDeliveredBatch(beforeMsgIDs map[string]b
 	seq := []string{}
 	planSet := map[string]bool{}
 	for rows.Next() {
-		var msgID, wakeID string
+		var msgID, wakeID, wakeSource string
 		var planIDs []string
-		if err := rows.Scan(&msgID, &wakeID, &planIDs); err != nil {
+		if err := rows.Scan(&msgID, &wakeID, &wakeSource, &planIDs); err != nil {
 			s.t.Fatalf("scan delivered batch row: %v", err)
 		}
 		if beforeMsgIDs[msgID] {
@@ -44,9 +45,8 @@ func (s *quietWakeTraceSession) snapshotDeliveredBatch(beforeMsgIDs map[string]b
 		}
 		slot := e.wakeSymByID(wakeID)
 		if slot != "" {
-			e.wakeMsgIDs[slot] = msgID
 			seq = append(seq, slot)
-			if e.deletedWakeKind[slot] == "plan_both" || e.deletedWakeKind[slot] == "plan_legacy" {
+			if wakeSource == SourcePlan {
 				for _, realItemID := range planIDs {
 					if sym := e.itemSym(realItemID); sym != "" {
 						planSet[sym] = true
@@ -85,20 +85,26 @@ func (s *quietWakeTraceSession) existingDeliveredMessageIDs() map[string]bool {
 }
 
 // projectWakeLocksOrdered preserves exact slice order and duplicate multiplicity from deliveryLocks().
-func (s *quietWakeTraceSession) projectWakeLocksOrdered(locks wakeLocks) ([]string, int, bool) {
+func (s *quietWakeTraceSession) projectWakeLocksOrdered(locks wakeLocks) ([]string, []string, bool) {
 	ids := make([]string, 0, len(locks.items.Ids))
 	for _, realID := range locks.items.Ids {
 		if sym := s.env.itemSym(realID); sym != "" {
 			ids = append(ids, sym)
 		}
 	}
-	rebuildCnt := len(locks.items.RebuildOwners)
+	rebuildOwners := make([]string, 0, len(locks.items.RebuildOwners))
+	for _, ownerActorID := range locks.items.RebuildOwners {
+		if ownerActorID != s.env.humanID {
+			s.t.Fatalf("unexpected rebuild owner actor ID %q (expected %q)", ownerActorID, s.env.humanID)
+		}
+		rebuildOwners = append(rebuildOwners, "owner")
+	}
 	routine := slices.Contains(locks.routines, s.env.r1ID)
-	return ids, rebuildCnt, routine
+	return ids, rebuildOwners, routine
 }
 
 func (s *quietWakeTraceSession) deliverNeededItemsLocked() []string {
-	if s.dState.wantRebuildCnt > 0 {
+	if len(s.dState.wantRebuildOwners) > 0 {
 		return []string{"t1", "t2"}
 	}
 	return sortedUnique(s.dState.wantIds)
@@ -143,14 +149,15 @@ func (s *quietWakeTraceSession) handleSQLStart(_ context.Context, actor string, 
 		_, tLocks := s.env.observeLiveLocks(0, s.tPID)
 		s.peerTLocksAtDClose = tLocks
 	}
-	if actor == "T" && s.dPID != 0 && s.dState.phase != "suspending_unavail" {
+	if actor == "T" && s.dPID != 0 {
 		dLocks, _ := s.env.observeLiveLocks(s.dPID, 0)
 		s.peerDLocksAtTClose = dLocks
 	}
 }
 
 // handleSQLCallback executes synchronously inside pgx.TraceQueryEnd while the PostgreSQL transaction
-// is still open, querying live pg_locks + xmax for the exact backend PID before emitting each step.
+// is still open, querying 100% unfiltered live pg_locks + xmax for the exact backend PID with strict
+// 1-to-1 SQL callback -> trace step parity.
 func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor string, pid uint32, sql string, qErr error) {
 	if qErr != nil {
 		return
@@ -162,6 +169,19 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 		if strings.EqualFold(trimmed, "begin") {
 			s.mu.Lock()
 			s.dPID = pid
+			if s.dPendingStart != nil {
+				p := s.dPendingStart
+				s.dPendingStart = nil
+				s.dState = deliverStateSnap{
+					phase:             p.phase,
+					target:            p.slot,
+					targetIsRoutine:   p.targetIsRoutine,
+					wantIds:           []string{},
+					wantRebuildOwners: []string{},
+					checkedItems:      []string{},
+				}
+				s.emitLocked("DeliverStart", map[string]any{"wake": p.slot}, "deliver_start", "started", nil, nil)
+			}
 			s.mu.Unlock()
 			return
 		}
@@ -173,7 +193,7 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 		}
 
 		// If a concurrent scenario gates D's post-unblock emission until T's commit step is logged, wait first.
-		if strings.Contains(sql, "LockDeliveryTrackingItems") {
+		if strings.Contains(sql, "LockDeliveryTrackingItems") || strings.Contains(sql, "LockRoomReminder") {
 			s.mu.Lock()
 			gate := s.dBeforeEmit
 			s.mu.Unlock()
@@ -191,39 +211,33 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 		if s.dState.phase == "idle" {
 			return
 		}
-		if s.dState.phase == "suspending_unavail" {
-			if strings.Contains(sql, "LockRoomPendingWakes") {
-				dLocks, _ := s.env.observeLiveLocks(s.dPID, s.tPID)
-				if !slices.Contains(dLocks, "exec_room") || !slices.Contains(dLocks, "room_wake_adv") {
-					s.t.Fatalf("suspendUnavailableWake missing live pg_locks (exec_room/room_wake_adv): got %v", dLocks)
-				}
-			}
-			return
-		}
 
 		switch {
 		case strings.Contains(sql, "LockDeliveryTrackingItems"):
-			needed := s.deliverNeededItemsLocked()
-			for idx, ti := range needed {
-				s.dState.checkedItems = sortedUnique(append(s.dState.checkedItems, ti))
-				if idx == len(needed)-1 {
-					s.dState.phase = "locks_ready"
-				} else {
-					s.dState.phase = "tx_begin"
-				}
-				var maxRankPtr *int
-				if len(needed) == 2 && idx == 0 {
-					r := lockRank("item_t1")
-					maxRankPtr = &r
-				}
-				s.emitLocked("DeliverLockItem", map[string]any{"item": ti}, "deliver_lock", "locked", nil, nil, maxRankPtr, nil)
-			}
-		case strings.Contains(sql, "LockRoomReminder"):
+			s.dState.checkedItems = s.deliverNeededItemsLocked()
 			s.dState.phase = "locks_ready"
-			s.emitLocked("DeliverLockRoutine", nil, "deliver_lock", "locked", nil, nil, nil, nil)
+			s.emitLocked("DeliverLockItems", nil, "deliver_lock", "locked", nil, nil)
+		case strings.Contains(sql, "AcquireRoomMutationFence"):
+			if s.dState.phase == "suspending_unavail" {
+				s.dState.phase = "suspending_exec"
+			} else {
+				s.dState.phase = "exec_locked"
+			}
+			s.emitLocked("DeliverLockExecRoom", nil, "deliver_lock", "locked", nil, nil)
+		case strings.Contains(sql, "LockRoomReminder"):
+			if s.dState.phase == "suspending_exec" {
+				s.dState.phase = "suspending_routine"
+			} else {
+				s.dState.phase = "routine_locked"
+			}
+			s.emitLocked("DeliverLockRoutine", nil, "deliver_lock", "locked", nil, nil)
 		case strings.Contains(sql, "LockRoomPendingWakes"):
-			s.dState.phase = "room_locked"
-			s.emitLocked("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil, nil, nil)
+			if s.dState.phase == "suspending_routine" {
+				s.dState.phase = "suspending_room"
+			} else {
+				s.dState.phase = "room_locked"
+			}
+			s.emitLocked("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
 		}
 
 	case "T":
@@ -235,7 +249,7 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 				s.emitLocked("TrackingStartDone", map[string]any{
 					"item":          s.tState.targets[0],
 					"expectedRevOK": s.tState.expectedRevOK,
-				}, "tracking_start", "started", nil, nil, nil, nil)
+				}, "tracking_start", "started", nil, nil)
 			}
 			s.mu.Unlock()
 			return
@@ -284,25 +298,15 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 					"op":            s.tState.op,
 					"targets":       argTargets,
 					"expectedRevOK": s.tState.expectedRevOK,
-				}, "tracking_start", "started", nil, nil, nil, nil)
+				}, "tracking_start", "started", nil, nil)
 			}
 		case strings.Contains(sql, "ORDER BY id FOR NO KEY UPDATE") ||
 			strings.Contains(sql, "ORDER BY i.id FOR NO KEY UPDATE") ||
 			strings.Contains(sql, "CompleteTrackingItem"):
-			targets := sortedUnique(s.tState.targets)
-			for idx, ti := range targets {
-				s.tState.checkedItems = sortedUnique(append(s.tState.checkedItems, ti))
-				if idx == len(targets)-1 {
-					s.tState.phase = "items_locked"
-				} else {
-					s.tState.phase = "locking_items"
-				}
-				var maxRankPtr *int
-				if len(targets) == 2 && idx == 0 {
-					r := lockRank("item_t1")
-					maxRankPtr = &r
-				}
-				s.emitLocked("TrackingLockItem", map[string]any{"item": ti}, "tracking_lock", "locked", nil, nil, nil, maxRankPtr)
+			if s.tState.phase == "locking_items" {
+				s.tState.checkedItems = sortedUnique(s.tState.targets)
+				s.tState.phase = "items_locked"
+				s.emitLocked("TrackingLockItems", nil, "tracking_lock", "locked", nil, nil)
 			}
 		case strings.Contains(sql, "FOR UPDATE OF r") || strings.Contains(sql, "LockTrackingItemRoomRemindersForDelete"):
 			if !s.tState.emittedRoutine {
@@ -310,7 +314,7 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 				if slices.Contains(tLocks, "routine_r1") {
 					s.tState.emittedRoutine = true
 					s.tState.phase = "routine_locked"
-					s.emitLocked("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil, nil, nil)
+					s.emitLocked("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil)
 				}
 			}
 		case strings.Contains(sql, "LockRoomPendingWakes"):
@@ -319,7 +323,7 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 				if slices.Contains(tLocks, "room_wake_adv") {
 					s.tState.emittedRoom = true
 					s.tState.phase = "room_locked"
-					s.emitLocked("TrackingLockRoom", nil, "tracking_lock", "locked", nil, nil, nil, nil)
+					s.emitLocked("TrackingLockRoom", nil, "tracking_lock", "locked", nil, nil)
 				}
 			}
 		}
@@ -327,12 +331,13 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 }
 
 // RunDeliver drives real GetPendingWakeRoom + deliverBatch loop + suspendUnavailableWake (exact deliverWake path).
-// All lock steps fire live inside handleSQLCallback while the PostgreSQL tx holds live pg_locks.
+// DeliverStart emits strictly after real PostgreSQL BEGIN succeeds, and every lock step emits 1-to-1
+// inside handleSQLCallback while the PostgreSQL tx holds unfiltered live pg_locks.
 func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry int)) {
 	s.t.Helper()
 	ctx := withTraceActor(s.t.Context(), "D")
 	e := s.env
-	args, ok := e.wakeJobs[slot]
+	args, ok := e.getWakeJob(slot)
 	if !ok || args.WakeID == "" {
 		s.t.Fatalf("RunDeliver: slot %s has no enqueued wake", slot)
 	}
@@ -343,27 +348,27 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 		runRunning := (slot == "w1" && db.wakeRunStateW1 == "running") || (slot == "w2" && db.wakeRunStateW2 == "running")
 		if runRunning && db.routineState != "deleted" {
 			s.mu.Lock()
-			s.dState = deliverStateSnap{
+			s.dPendingStart = &pendingDeliverStart{
+				slot:            slot,
 				phase:           "suspending_unavail",
-				target:          slot,
 				targetIsRoutine: true,
-				wantIds:         []string{},
-				checkedItems:    []string{},
 			}
-			s.emitLocked("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil, nil, nil)
 			s.mu.Unlock()
 
-			if err := suspendUnavailableWake(ctx, e.mainPool, args, e.now); err != nil {
+			if err := suspendUnavailableWake(ctx, e.mainPool, args, e.getNow()); err != nil {
 				s.t.Fatalf("suspendUnavailableWake: %v", err)
 			}
-			s.waitBeforeEmitD(ctx)
 			s.mu.Lock()
+			if s.dPendingStart != nil {
+				s.mu.Unlock()
+				s.t.Fatalf("suspendUnavailableWake returned without PostgreSQL BEGIN emitting DeliverStart")
+			}
 			s.resetDeliverStateLocked()
-			s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil, nil, nil)
+			s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil)
 			s.mu.Unlock()
 			return
 		}
-		if err := suspendUnavailableWake(ctx, e.mainPool, args, e.now); err != nil {
+		if err := suspendUnavailableWake(ctx, e.mainPool, args, e.getNow()); err != nil {
 			s.t.Fatalf("suspendUnavailableWake noop: %v", err)
 		}
 		s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "noop_unavailable", nil, nil)
@@ -382,21 +387,25 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 	}
 
 	s.mu.Lock()
-	s.dState = deliverStateSnap{
+	s.dPendingStart = &pendingDeliverStart{
+		slot:            slot,
 		phase:           "tx_begin",
-		target:          slot,
 		targetIsRoutine: args.RoutineRunID != "",
-		wantIds:         []string{},
-		checkedItems:    []string{},
 	}
-	s.emitLocked("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil, nil, nil)
 	s.mu.Unlock()
 
 	var locks wakeLocks
 	for {
 		beforeMsgs := s.existingDeliveredMessageIDs()
 		prePassDB := e.readLiveDBState()
-		wait, batchErr := deliverBatch(ctx, e.mainPool, wake.RoomID, args.WakeID, e.now, Window, &locks)
+		wait, batchErr := deliverBatch(ctx, e.mainPool, wake.RoomID, args.WakeID, e.getNow(), Window, &locks)
+
+		s.mu.Lock()
+		pendingStartLeft := s.dPendingStart != nil
+		s.mu.Unlock()
+		if pendingStartLeft {
+			s.t.Fatalf("deliverBatch returned without PostgreSQL BEGIN emitting DeliverStart (err=%v)", batchErr)
+		}
 
 		if errors.Is(batchErr, errWakeUnavailable) {
 			db := e.readLiveDBState()
@@ -404,41 +413,42 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 			if args.RoutineRunID != "" && runRunning && db.routineState != "deleted" {
 				s.mu.Lock()
 				s.dState = deliverStateSnap{
-					phase:           "suspending_unavail",
-					target:          slot,
-					targetIsRoutine: true,
-					wantIds:         []string{},
-					checkedItems:    []string{},
+					phase:             "suspending_unavail",
+					target:            slot,
+					targetIsRoutine:   true,
+					wantIds:           []string{},
+					wantRebuildOwners: []string{},
+					checkedItems:      []string{},
 				}
-				s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil, nil, nil)
+				s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
 				s.mu.Unlock()
 
-				if err := suspendUnavailableWake(ctx, e.mainPool, args, e.now); err != nil {
+				if err := suspendUnavailableWake(ctx, e.mainPool, args, e.getNow()); err != nil {
 					s.t.Fatalf("suspendUnavailableWake after recheck: %v", err)
 				}
 				s.mu.Lock()
 				s.resetDeliverStateLocked()
-				s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil, nil, nil)
+				s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil)
 				s.mu.Unlock()
 				return
 			}
 			s.mu.Lock()
 			s.resetDeliverStateLocked()
-			s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil, nil, nil)
+			s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
 			s.mu.Unlock()
 			return
 		}
 		if errors.Is(batchErr, errDeliveryLocksChanged) {
-			nextWantIds, nextWantRebuildCnt, nextWantRoutine := s.projectWakeLocksOrdered(locks)
+			nextWantIds, nextWantRebuildOwners, nextWantRoutine := s.projectWakeLocksOrdered(locks)
 			s.mu.Lock()
 			s.dState.phase = "tx_begin"
 			s.dState.wantIds = nextWantIds
-			s.dState.wantRebuildCnt = nextWantRebuildCnt
+			s.dState.wantRebuildOwners = nextWantRebuildOwners
 			s.dState.wantRoutine = nextWantRoutine
 			s.dState.checkedItems = []string{}
 			s.dState.retries++
 			retryNum := s.dState.retries
-			s.emitLocked("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil, nil, nil)
+			s.emitLocked("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil)
 			s.mu.Unlock()
 			if betweenPasses != nil {
 				betweenPasses(retryNum)
@@ -462,7 +472,7 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 		if wait > 0 && len(deliveredSeq) == 0 && !queueChanged && (!targetDeferred || !prePassDB.roomQuiet || !hasOtherDueWake(prePassDB, slot)) {
 			s.mu.Lock()
 			s.resetDeliverStateLocked()
-			s.emitLocked("DeliverRecheckSnooze", nil, "deliver_snooze", "snoozed", nil, nil, nil, nil)
+			s.emitLocked("DeliverRecheckSnooze", nil, "deliver_snooze", "snoozed", nil, nil)
 			s.mu.Unlock()
 			return
 		}
@@ -475,7 +485,7 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 		}
 		s.mu.Lock()
 		s.resetDeliverStateLocked()
-		s.emitLocked("DeliverCommit", nil, "deliver_commit", result, deliveredSeq, planItems, nil, nil)
+		s.emitLocked("DeliverCommit", nil, "deliver_commit", result, deliveredSeq, planItems)
 		s.mu.Unlock()
 		return
 	}
@@ -493,18 +503,6 @@ func hasOtherDueWake(db liveDBState, targetSlot string) bool {
 		return db.deferredDue
 	}
 	return otherKind != "none"
-}
-
-func (s *quietWakeTraceSession) waitBeforeEmitD(ctx context.Context) {
-	s.mu.Lock()
-	gate := s.dBeforeEmit
-	s.mu.Unlock()
-	if gate != nil {
-		select {
-		case <-gate:
-		case <-ctx.Done():
-		}
-	}
 }
 
 func (s *quietWakeTraceSession) expectedRevFor(preDB liveDBState, ti string, ok bool) int64 {
@@ -600,7 +598,7 @@ func (s *quietWakeTraceSession) RunTrackingApply(op string, targets []string, ex
 
 	s.mu.Lock()
 	s.resetTrackingStateLocked()
-	s.emitLocked("TrackingCommit", nil, "tracking_commit", outcome, nil, nil, nil, nil)
+	s.emitLocked("TrackingCommit", nil, "tracking_commit", outcome, nil, nil)
 	s.mu.Unlock()
 }
 
@@ -635,7 +633,7 @@ func (s *quietWakeTraceSession) RunTrackingDone(ti string, expectedRevOK bool) {
 
 	s.mu.Lock()
 	s.resetTrackingStateLocked()
-	s.emitLocked("TrackingCommit", nil, "tracking_commit", outcome, nil, nil, nil, nil)
+	s.emitLocked("TrackingCommit", nil, "tracking_commit", outcome, nil, nil)
 	s.mu.Unlock()
 }
 

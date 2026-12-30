@@ -18,15 +18,21 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-type deliverStateSnap struct {
+type pendingDeliverStart struct {
+	slot            string
 	phase           string
-	target          string
 	targetIsRoutine bool
-	wantIds         []string
-	wantRebuildCnt  int
-	wantRoutine     bool
-	checkedItems    []string
-	retries         int
+}
+
+type deliverStateSnap struct {
+	phase             string
+	target            string
+	targetIsRoutine   bool
+	wantIds           []string
+	wantRebuildOwners []string
+	wantRoutine       bool
+	checkedItems      []string
+	retries           int
 }
 
 type trackingStateSnap struct {
@@ -48,6 +54,7 @@ type quietWakeTraceSession struct {
 	mu                 sync.Mutex
 	dPID               uint32
 	tPID               uint32
+	dPendingStart      *pendingDeliverStart
 	dState             deliverStateSnap
 	tState             trackingStateSnap
 	dBeforeEmit        chan struct{}
@@ -62,10 +69,11 @@ func newQuietWakeTraceSession(t *testing.T, env *quietWakeTraceEnv) *quietWakeTr
 		t:   t,
 		env: env,
 		dState: deliverStateSnap{
-			phase:        "idle",
-			target:       "none",
-			wantIds:      []string{},
-			checkedItems: []string{},
+			phase:             "idle",
+			target:            "none",
+			wantIds:           []string{},
+			wantRebuildOwners: []string{},
+			checkedItems:      []string{},
 		},
 		tState: trackingStateSnap{
 			phase:         "idle",
@@ -106,21 +114,11 @@ func openItemsFromLocks(dLocks []string) []string {
 	return out
 }
 
-func filterLocksMaxRank(locks []string, maxRank int) []string {
-	out := []string{}
-	for _, l := range locks {
-		if lockRank(l) <= maxRank {
-			out = append(out, l)
-		}
-	}
-	return sortLocksByRank(out)
-}
-
 func (s *quietWakeTraceSession) emit(action string, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) {
 	s.t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.emitLocked(action, extra, lastAct, lastRes, deliveredSeq, planItems, nil, nil)
+	s.emitLocked(action, extra, lastAct, lastRes, deliveredSeq, planItems)
 }
 
 func (s *quietWakeTraceSession) emitLocked(
@@ -128,16 +126,10 @@ func (s *quietWakeTraceSession) emitLocked(
 	extra map[string]any,
 	lastAct, lastRes string,
 	deliveredSeq, planItems []string,
-	dLockMaxRank *int,
-	tLockMaxRank *int,
 ) {
 	s.t.Helper()
 	db := s.env.readLiveDBState()
-	obsDPID := s.dPID
-	if s.dState.phase == "suspending_unavail" {
-		obsDPID = 0
-	}
-	dLocks, tLocks := s.env.observeLiveLocks(obsDPID, s.tPID)
+	dLocks, tLocks := s.env.observeLiveLocks(s.dPID, s.tPID)
 	if s.peerTLocksAtDClose != nil {
 		tLocks = s.peerTLocksAtDClose
 		s.peerTLocksAtDClose = nil
@@ -145,12 +137,6 @@ func (s *quietWakeTraceSession) emitLocked(
 	if s.peerDLocksAtTClose != nil {
 		dLocks = s.peerDLocksAtTClose
 		s.peerDLocksAtTClose = nil
-	}
-	if dLockMaxRank != nil {
-		dLocks = filterLocksMaxRank(dLocks, *dLockMaxRank)
-	}
-	if tLockMaxRank != nil {
-		tLocks = filterLocksMaxRank(tLocks, *tLockMaxRank)
 	}
 	dOpen := openItemsFromLocks(dLocks)
 
@@ -169,6 +155,7 @@ func (s *quietWakeTraceSession) emitLocked(
 		"wakeRunStateW2":         db.wakeRunStateW2,
 		"deliverCountW1":         db.deliverCountW1,
 		"deliverCountW2":         db.deliverCountW2,
+		"pendingOrder":           nonNilSlice(db.pendingOrder),
 		"roomQuiet":              db.roomQuiet,
 		"deferredDue":            db.deferredDue,
 		"grantAuth":              db.grantAuth,
@@ -180,7 +167,7 @@ func (s *quietWakeTraceSession) emitLocked(
 		"dTarget":                s.dState.target,
 		"dTargetIsRoutine":       s.dState.targetIsRoutine,
 		"dWantIds":               nonNilSlice(s.dState.wantIds),
-		"dWantRebuildCount":      s.dState.wantRebuildCnt,
+		"dWantRebuildOwners":     nonNilSlice(s.dState.wantRebuildOwners),
 		"dWantRoutine":           s.dState.wantRoutine,
 		"dCheckedItems":          sortedUnique(s.dState.checkedItems),
 		"dOpenItems":             dOpen,
@@ -205,6 +192,8 @@ func (s *quietWakeTraceSession) emitLocked(
 
 func (s *quietWakeTraceSession) writeJSONL(path string) {
 	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		s.t.Fatalf("mkdir %s: %v", path, err)
 	}
@@ -233,11 +222,13 @@ func (s *quietWakeTraceSession) writeJSONL(path string) {
 
 func (s *quietWakeTraceSession) resetDeliverStateLocked() {
 	s.dPID = 0
+	s.dPendingStart = nil
 	s.dState = deliverStateSnap{
-		phase:        "idle",
-		target:       "none",
-		wantIds:      []string{},
-		checkedItems: []string{},
+		phase:             "idle",
+		target:            "none",
+		wantIds:           []string{},
+		wantRebuildOwners: []string{},
+		checkedItems:      []string{},
 	}
 }
 
@@ -300,10 +291,11 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 		}
 	case "event_deferred":
 		grantCopy := e.grant
-		deliverAt := e.morningAt.Add(-time.Minute)
-		if !deliverAt.After(e.now) {
-			deliverAt = e.now.Add(2 * time.Hour)
-			e.morningAt = deliverAt.Add(time.Minute)
+		now := e.getNow()
+		deliverAt := e.getMorningAt().Add(-time.Minute)
+		if !deliverAt.After(now) {
+			deliverAt = now.Add(2 * time.Hour)
+			e.setMorningAt(deliverAt.Add(time.Minute))
 		}
 		wake = Wake{
 			Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID,
@@ -337,7 +329,7 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 			s.t.Fatalf("GetRoomReminder r1: %v", err)
 		}
 		run, err := recordRoutineRunTx(ctx, q, routineRunInsert{
-			Record: stored, TriggerKind: RunTriggerScheduled, Status: RunStatusRunning, StartedAt: e.now,
+			Record: stored, TriggerKind: RunTriggerScheduled, Status: RunStatusRunning, StartedAt: e.getNow(),
 		})
 		if err != nil {
 			s.t.Fatalf("recordRoutineRunTx: %v", err)
@@ -389,12 +381,7 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 		s.t.Fatalf("unsupported wake kind %q", kind)
 	}
 
-	existingIDs := make([]string, 0, len(e.wakeIDs))
-	for _, id := range e.wakeIDs {
-		if id != "" {
-			existingIDs = append(existingIDs, id)
-		}
-	}
+	existingIDs := e.existingWakeIDs()
 	var newWakeID string
 	if err := tx.QueryRow(ctx,
 		`SELECT id FROM proactive_pending_wakes WHERE room_id=$1 AND NOT (id = ANY($2::text[])) ORDER BY created_at DESC, id DESC LIMIT 1`,
@@ -407,12 +394,20 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 			s.t.Fatalf("convert plan_legacy: %v", err)
 		}
 	}
-	offset := "2 seconds"
-	if slot == "w2" {
-		offset = "1 second"
-	}
-	if _, err := tx.Exec(ctx, `UPDATE proactive_pending_wakes SET created_at=now()-($2::interval) WHERE id=$1`, newWakeID, offset); err != nil {
-		s.t.Fatalf("order wake created_at: %v", err)
+	// Preserve true insertion-order (created_at, id) without forcing w1 older than w2:
+	// strictly advance created_at past any prior wake in the room so clock resolution never ties.
+	if _, err := tx.Exec(ctx, `
+		UPDATE proactive_pending_wakes
+		SET created_at = GREATEST(
+			clock_timestamp(),
+			COALESCE(
+				(SELECT max(created_at) + interval '1 millisecond'
+				 FROM proactive_pending_wakes WHERE room_id=$1 AND id <> $2),
+				clock_timestamp()
+			)
+		)
+		WHERE id=$2`, e.roomID, newWakeID); err != nil {
+		s.t.Fatalf("order wake created_at by insertion sequence: %v", err)
 	}
 
 	var rawJob []byte
@@ -430,11 +425,7 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 		s.t.Fatalf("EnqueueWake commit: %v", err)
 	}
 
-	e.wakeIDs[slot] = newWakeID
-	if runID != "" {
-		e.wakeRunIDs[slot] = runID
-	}
-	e.wakeJobs[slot] = job
+	e.recordEnqueuedWake(slot, newWakeID, runID, job)
 
 	s.emit("EnqueueWake", map[string]any{"wake": slot, "kind": kind}, "enqueue", "enqueued", nil, nil)
 }
@@ -550,7 +541,7 @@ func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 		if err != nil {
 			s.t.Fatalf("Create conversation message: %v", err)
 		}
-		if _, err := e.obsPool.Exec(ctx, `UPDATE messages SET created_at=$2 WHERE id=$1`, created.Message.ID, e.now.Add(-time.Minute)); err != nil {
+		if _, err := e.obsPool.Exec(ctx, `UPDATE messages SET created_at=$2 WHERE id=$1`, created.Message.ID, e.getNow().Add(-time.Minute)); err != nil {
 			s.t.Fatalf("set conversation message timestamp: %v", err)
 		}
 	} else {
@@ -558,8 +549,9 @@ func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 		if err != nil {
 			s.t.Fatalf("GetRoomLastConversationAt: %v", err)
 		}
-		if wait := Wait(last, e.now, Window); wait > 0 {
-			nextNow := e.now.Add(wait + time.Second)
+		curNow := e.getNow()
+		if wait := Wait(last, curNow, Window); wait > 0 {
+			nextNow := curNow.Add(wait + time.Second)
 			var minDeliverAt time.Time
 			var hasDeferred bool
 			if err := e.obsPool.QueryRow(ctx,
@@ -569,14 +561,14 @@ func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 			}
 			if hasDeferred && !nextNow.Before(minDeliverAt) {
 				shifted := nextNow.Add(time.Hour)
-				e.morningAt = shifted.Add(time.Minute)
+				e.setMorningAt(shifted.Add(time.Minute))
 				if _, err := e.obsPool.Exec(ctx,
 					`UPDATE proactive_pending_wakes SET deliver_at=$2 WHERE room_id=$1 AND deliver_at IS NOT NULL`,
 					e.roomID, shifted); err != nil {
 					s.t.Fatalf("preserve deferred deliver_at: %v", err)
 				}
 			}
-			e.now = nextNow
+			e.setNow(nextNow)
 		}
 	}
 	s.emit("RoomQuietChange", map[string]any{"quiet": quiet}, "env_change", "env_updated", nil, nil)
@@ -593,13 +585,14 @@ func (s *quietWakeTraceSession) MorningArrives() {
 		e.roomID).Scan(&hasDeferred, &target); err != nil {
 		s.t.Fatalf("read deferred deliver_at for morning: %v", err)
 	}
+	curNow := e.getNow()
 	if hasDeferred {
 		next := target.Add(time.Minute)
-		if e.now.Before(next) {
-			e.now = next
+		if curNow.Before(next) {
+			e.setNow(next)
 		}
-	} else if e.now.Before(e.morningAt) {
-		e.now = e.morningAt
+	} else if morning := e.getMorningAt(); curNow.Before(morning) {
+		e.setNow(morning)
 	}
 	s.emit("MorningArrives", nil, "env_change", "env_updated", nil, nil)
 }

@@ -20,7 +20,14 @@ GrantAuthStates == {"active", "revoked", "rev_mismatch", "owner_mismatch"}
 RejectReasons == {"event_no_authority", "multiple_authorities", "unknown_source"}
 Locks == {"owner_adv", "item_t1", "item_t2", "exec_room", "routine_r1", "room_wake_adv"}
 
-DeliverPhases == {"idle", "tx_begin", "locks_ready", "room_locked", "suspending_unavail"}
+PendingOrderSeqs == {<<>>, <<"w1">>, <<"w2">>, <<"w1", "w2">>, <<"w2", "w1">>}
+RebuildOwnerSeqs == {<<>>, <<"owner">>, <<"owner", "owner">>}
+
+DeliverPhases == {
+  "idle", "tx_begin", "locks_ready", "exec_locked", "routine_locked",
+  "room_locked", "suspending_unavail", "suspending_exec",
+  "suspending_routine", "suspending_room"
+}
 TrackingPhases == {"idle", "locking_items", "items_locked", "routine_locked", "room_locked"}
 TrackingOps == {
   "none", "apply_update_open", "apply_update_done",
@@ -45,27 +52,29 @@ ActionResults == {
 }
 
 VARIABLES
-  itemState, itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount,
+  itemState, itemRev, revSeq, routineState,
+  wakeState, wakeKind, wakeRunState, deliverCount, pendingOrder,
   roomQuiet, deferredDue, grantAuth, computerActive, webhookActive, roomState, agentActive,
-  dPhase, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildCount, dWantRoutine,
+  dPhase, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine,
   dCheckedItems, dOpenItems, dHeldLocks, dRetries,
   tPhase, tOp, tTargets, tCheckedItems, tExpectedRevOK, tHeldLocks,
   stepCount, deliverOps,
   lastAction, lastResult, lastDeliveredSeq, lastDeliveredPlanItems
 
 vars == <<
-  itemState, itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount,
+  itemState, itemRev, revSeq, routineState,
+  wakeState, wakeKind, wakeRunState, deliverCount, pendingOrder,
   roomQuiet, deferredDue, grantAuth, computerActive, webhookActive, roomState, agentActive,
-  dPhase, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildCount, dWantRoutine,
+  dPhase, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine,
   dCheckedItems, dOpenItems, dHeldLocks, dRetries,
   tPhase, tOp, tTargets, tCheckedItems, tExpectedRevOK, tHeldLocks,
   stepCount, deliverOps,
   lastAction, lastResult, lastDeliveredSeq, lastDeliveredPlanItems
 >>
 
-dbVars == <<itemState, itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount>>
+dbVars == <<itemState, itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount, pendingOrder>>
 envVars == <<roomQuiet, deferredDue, grantAuth, computerActive, webhookActive, roomState, agentActive>>
-dVars == <<dPhase, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildCount, dWantRoutine, dCheckedItems, dOpenItems, dHeldLocks, dRetries>>
+dVars == <<dPhase, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine, dCheckedItems, dOpenItems, dHeldLocks, dRetries>>
 tVars == <<tPhase, tOp, tTargets, tCheckedItems, tExpectedRevOK, tHeldLocks>>
 witnessVars == <<lastAction, lastResult, lastDeliveredSeq, lastDeliveredPlanItems>>
 
@@ -85,10 +94,16 @@ HasHigherOrEqRank(held, l) == \E h \in held : LockRank(h) >= LockRank(l)
 IsItemOpen(s) == s \in {"open", "open_future"}
 IsItemDone(s) == s \in {"done_recent", "done_expired"}
 
+RemoveFromSeq(seq, dropSet) ==
+  LET s1 == IF Len(seq) >= 1 /\ seq[1] \notin dropSet THEN <<seq[1]>> ELSE <<>>
+      s2 == IF Len(seq) >= 2 /\ seq[2] \notin dropSet THEN <<seq[2]>> ELSE <<>>
+  IN s1 \o s2
+
 (* Live queue visibility matching GetPendingWakeRoom / ListUndeliveredWakes (quiet_wake.sql:13-37). *)
 RoomQueueLive == (roomState = "active") /\ agentActive
 PendingWakes == {w \in Wakes : wakeState[w] = "pending"}
 LivePendingWakes == IF RoomQueueLive THEN PendingWakes ELSE {}
+LivePendingOrder == IF RoomQueueLive THEN pendingOrder ELSE <<>>
 
 IsWakeDue(k) == IF k = "event_deferred" THEN deferredDue ELSE k /= "none"
 IsUrgent(k) == k = "event_urgent"
@@ -107,22 +122,22 @@ WakeAuthValid(k) ==
 WakeTrackingItem(k) ==
   IF IsRoutineKind(k) THEN "t1" ELSE IF k = "tracking_t2" THEN "t2" ELSE "none"
 
-(* Mirrors deliveryLocks ordered/duplicate slice collection (quiet_wake.go:404-420). *)
+(* Mirrors deliveryLocks ordered/duplicate slice collection following ORDER BY created_at, id (quiet_wake.go:404-420). *)
 WakeLockIdSeq(k) ==
   CASE IsRoutineKind(k)  -> <<"t1">>
     [] k = "tracking_t2" -> <<"t2">>
     [] k = "plan_both"   -> <<"t1", "t2">>
     [] OTHER             -> <<>>
 
-RequiredLockIds(pending) ==
-  (IF "w1" \in pending /\ IsWakeDue(wakeKind["w1"]) THEN WakeLockIdSeq(wakeKind["w1"]) ELSE <<>>)
-  \o
-  (IF "w2" \in pending /\ IsWakeDue(wakeKind["w2"]) THEN WakeLockIdSeq(wakeKind["w2"]) ELSE <<>>)
+RequiredLockIds(ord) ==
+  LET a == IF Len(ord) >= 1 /\ IsWakeDue(wakeKind[ord[1]]) THEN WakeLockIdSeq(wakeKind[ord[1]]) ELSE <<>>
+      b == IF Len(ord) >= 2 /\ IsWakeDue(wakeKind[ord[2]]) THEN WakeLockIdSeq(wakeKind[ord[2]]) ELSE <<>>
+  IN a \o b
 
-RequiredRebuildCount(pending) ==
-  (IF "w1" \in pending /\ IsWakeDue(wakeKind["w1"]) /\ wakeKind["w1"] = "plan_legacy" THEN 1 ELSE 0)
-  +
-  (IF "w2" \in pending /\ IsWakeDue(wakeKind["w2"]) /\ wakeKind["w2"] = "plan_legacy" THEN 1 ELSE 0)
+RequiredRebuildOwners(ord) ==
+  LET a == IF Len(ord) >= 1 /\ IsWakeDue(wakeKind[ord[1]]) /\ wakeKind[ord[1]] = "plan_legacy" THEN <<"owner">> ELSE <<>>
+      b == IF Len(ord) >= 2 /\ IsWakeDue(wakeKind[ord[2]]) /\ wakeKind[ord[2]] = "plan_legacy" THEN <<"owner">> ELSE <<>>
+  IN a \o b
 
 (* Mirrors dueWakeRoutines (wake_guard.go:19-29). *)
 RequiredRoutine(pending) ==
@@ -136,17 +151,17 @@ DeliverWaitPositive(pending) ==
 
 (* Mirrors LockDeliveryTrackingItems WHERE id = ANY(ids) OR owner = ANY(rebuild_owners) (quiet_wake.sql:327-330). *)
 DeliverNeededItems ==
-  IF dWantRebuildCount > 0 THEN Items ELSE {dWantIds[k] : k \in 1..Len(dWantIds)}
+  IF Len(dWantRebuildOwners) > 0 THEN Items
+  ELSE IF Len(dWantIds) = 0 THEN {}
+  ELSE {dWantIds[k] : k \in 1..Len(dWantIds)}
 
-NextDeliverItem ==
-  IF "t1" \in (DeliverNeededItems \ dCheckedItems) THEN "t1"
-  ELSE IF "t2" \in (DeliverNeededItems \ dCheckedItems) THEN "t2"
-  ELSE "none"
-
-NextTrackingItem ==
-  IF "t1" \in (tTargets \ tCheckedItems) THEN "t1"
-  ELSE IF "t2" \in (tTargets \ tCheckedItems) THEN "t2"
-  ELSE "none"
+PendingOrderMatchesPending ==
+  CASE pendingOrder = <<>>           -> wakeState["w1"] /= "pending" /\ wakeState["w2"] /= "pending"
+    [] pendingOrder = <<"w1">>       -> wakeState["w1"] = "pending" /\ wakeState["w2"] /= "pending"
+    [] pendingOrder = <<"w2">>       -> wakeState["w1"] /= "pending" /\ wakeState["w2"] = "pending"
+    [] pendingOrder = <<"w1", "w2">> -> wakeState["w1"] = "pending" /\ wakeState["w2"] = "pending"
+    [] pendingOrder = <<"w2", "w1">> -> wakeState["w1"] = "pending" /\ wakeState["w2"] = "pending"
+    [] OTHER                         -> FALSE
 
 (* Mirrors Prune SELECT criteria (tracking_items.go:320-328). *)
 PruneSelected(ti) ==
@@ -155,11 +170,11 @@ PruneSelected(ti) ==
        /\ ( (ti = "t1" /\ routineState /= "deleted")
             \/ \E w \in PendingWakes : WakeTrackingItem(wakeKind[w]) = ti ) )
 
-(* Does T's operation acquire RoutineLock(r1) FOR UPDATE (tracking_items.go:297-428)? *)
+(* Does T's operation acquire RoutineLock(r1) FOR UPDATE (tracking_items.go:143-145,297-428)? *)
 TrackingNeedsRoutineLock ==
   /\ routineState /= "deleted"
   /\ ( \/ (tOp = "apply_update_done" /\ tExpectedRevOK /\ "t1" \in tTargets /\ (\A ti \in tTargets : IsItemOpen(itemState[ti])))
-       \/ (tOp = "apply_close_idle" /\ "t1" \in tTargets)
+       \/ (tOp = "apply_close_idle" /\ "t1" \in tTargets /\ (roomState /= "deleted" \/ itemState["t1"] = "open"))
        \/ (tOp = "apply_delete" /\ "t1" \in tTargets)
        \/ (tOp = "apply_prune" /\ "t1" \in tTargets /\ IsItemDone(itemState["t1"]))
        \/ (tOp = "done_single" /\ tExpectedRevOK /\ "t1" \in tTargets /\ itemState["t1"] /= "deleted") )
@@ -167,7 +182,7 @@ TrackingNeedsRoutineLock ==
 (* Does T's stopTrackingTx acquire LockRoomPendingWakes via cancelRoutineWakesTx (service.go:1144-1159)? *)
 TrackingStopsRoutine ==
   /\ TrackingNeedsRoutineLock
-  /\ (tOp /= "apply_close_idle" \/ (itemState["t1"] = "open" /\ routineState = "suspended"))
+  /\ (tOp /= "apply_close_idle" \/ (itemState["t1"] = "open" /\ (routineState = "suspended" \/ roomState = "deleted")))
 
 TrackingNeedsRoomLock ==
   /\ TrackingStopsRoutine
@@ -199,33 +214,37 @@ WakeAdmitted(w, pending) ==
        [] wakeKind[w] = "plan_legacy" -> TRUE
        [] OTHER -> FALSE
 
-LegacyConsumedByW1(pending) == WakeAdmitted("w1", pending) /\ wakeKind["w1"] = "plan_legacy"
+FirstAdmittedLegacy(ord, pending) ==
+  IF Len(ord) >= 1 /\ WakeAdmitted(ord[1], pending) /\ wakeKind[ord[1]] = "plan_legacy" THEN ord[1]
+  ELSE IF Len(ord) >= 2 /\ WakeAdmitted(ord[2], pending) /\ wakeKind[ord[2]] = "plan_legacy" THEN ord[2]
+  ELSE "none"
 
-WakeReadyForDelivery(w, pending) ==
+WakeReadyForDelivery(w, ord, pending) ==
   /\ WakeAdmitted(w, pending)
   /\ CASE IsRoutineKind(wakeKind[w]) -> "t1" \in dOpenItems
        [] wakeKind[w] = "tracking_t2" -> "t2" \in dOpenItems
        [] wakeKind[w] = "plan_both" -> ({"t1", "t2"} \cap dOpenItems) /= {}
        [] wakeKind[w] = "plan_legacy" ->
             /\ dOpenItems /= {}
-            /\ (w = "w1" \/ ~LegacyConsumedByW1(pending))
+            /\ w = FirstAdmittedLegacy(ord, pending)
        [] OTHER -> TRUE
 
-WakeDeletedInCommit(w, pending) ==
-  /\ w \in pending /\ IsWakeDue(wakeKind[w]) /\ ~WakeReadyForDelivery(w, pending)
+WakeDeletedInCommit(w, ord, pending) ==
+  /\ w \in pending /\ IsWakeDue(wakeKind[w]) /\ ~WakeReadyForDelivery(w, ord, pending)
   /\ CASE IsEventKind(wakeKind[w]) -> ~WakeAuthValid(wakeKind[w])
        [] IsRoutineKind(wakeKind[w]) ->
             routineState = "deleted" \/ (WakeAdmitted(w, pending) /\ "t1" \notin dOpenItems)
        [] wakeKind[w] = "tracking_t2" -> "t2" \notin dOpenItems
        [] wakeKind[w] = "plan_both" -> ({"t1", "t2"} \cap dOpenItems) = {}
-       [] wakeKind[w] = "plan_legacy" -> (dOpenItems = {} \/ (w = "w2" /\ LegacyConsumedByW1(pending)))
+       [] wakeKind[w] = "plan_legacy" -> (dOpenItems = {} \/ FirstAdmittedLegacy(ord, pending) \notin {"none", w})
        [] OTHER -> FALSE
 
-OrderedReadySeq(ready) ==
-  LET u1 == IF "w1" \in ready /\ IsUrgent(wakeKind["w1"]) THEN <<"w1">> ELSE <<>>
-      u2 == IF "w2" \in ready /\ IsUrgent(wakeKind["w2"]) THEN <<"w2">> ELSE <<>>
-      n1 == IF "w1" \in ready /\ ~IsUrgent(wakeKind["w1"]) THEN <<"w1">> ELSE <<>>
-      n2 == IF "w2" \in ready /\ ~IsUrgent(wakeKind["w2"]) THEN <<"w2">> ELSE <<>>
+(* Urgent-before-normal ordering preserving actual (created_at, id) queue order within each partition. *)
+OrderedReadySeq(ord, ready) ==
+  LET u1 == IF Len(ord) >= 1 /\ ord[1] \in ready /\ IsUrgent(wakeKind[ord[1]]) THEN <<ord[1]>> ELSE <<>>
+      u2 == IF Len(ord) >= 2 /\ ord[2] \in ready /\ IsUrgent(wakeKind[ord[2]]) THEN <<ord[2]>> ELSE <<>>
+      n1 == IF Len(ord) >= 1 /\ ord[1] \in ready /\ ~IsUrgent(wakeKind[ord[1]]) THEN <<ord[1]>> ELSE <<>>
+      n2 == IF Len(ord) >= 2 /\ ord[2] \in ready /\ ~IsUrgent(wakeKind[ord[2]]) THEN <<ord[2]>> ELSE <<>>
   IN u1 \o u2 \o n1 \o n2
 
 DeliveredPlanItems(ready) ==
@@ -238,7 +257,7 @@ DeliveredPlanItems(ready) ==
 
 ResetDeliver ==
   /\ dPhase' = "idle" /\ dTarget' = "none" /\ dTargetIsRoutine' = FALSE
-  /\ dWantIds' = <<>> /\ dWantRebuildCount' = 0 /\ dWantRoutine' = FALSE
+  /\ dWantIds' = <<>> /\ dWantRebuildOwners' = <<>> /\ dWantRoutine' = FALSE
   /\ dCheckedItems' = {} /\ dOpenItems' = {} /\ dHeldLocks' = {} /\ dRetries' = 0
 
 ResetTracking ==
@@ -250,13 +269,14 @@ SetWitness(act, res, seq, planItems) ==
   /\ lastDeliveredSeq' = seq /\ lastDeliveredPlanItems' = planItems
 
 DWaitingOnT ==
-  \/ (dPhase = "tx_begin" /\ NextDeliverItem /= "none" /\ ItemLock(NextDeliverItem) \in tHeldLocks)
-  \/ (dPhase = "locks_ready" /\ dWantRoutine /\ routineState /= "deleted" /\ "routine_r1" \in tHeldLocks)
-  \/ (dPhase = "locks_ready" /\ (~dWantRoutine \/ "exec_room" \in dHeldLocks) /\ "room_wake_adv" \in tHeldLocks)
-  \/ (dPhase = "suspending_unavail" /\ ("routine_r1" \in tHeldLocks \/ "room_wake_adv" \in tHeldLocks))
+  \/ (dPhase = "tx_begin" /\ DeliverNeededItems /= {} /\ \E ti \in DeliverNeededItems : ItemLock(ti) \in tHeldLocks)
+  \/ (dPhase \in {"exec_locked", "suspending_exec"} /\ routineState /= "deleted" /\ "routine_r1" \in tHeldLocks)
+  \/ (dPhase \in {"tx_begin", "locks_ready"} /\ DeliverNeededItems = dCheckedItems /\ ~dWantRoutine /\ "room_wake_adv" \in tHeldLocks)
+  \/ (dPhase = "routine_locked" /\ "room_wake_adv" \in tHeldLocks)
+  \/ (dPhase = "suspending_routine" /\ routineState /= "deleted" /\ "room_wake_adv" \in tHeldLocks)
 
 TWaitingOnD ==
-  \/ (tPhase = "locking_items" /\ NextTrackingItem /= "none" /\ ItemLock(NextTrackingItem) \in dHeldLocks)
+  \/ (tPhase = "locking_items" /\ tTargets /= {} /\ \E ti \in tTargets : ItemLock(ti) \in dHeldLocks)
   \/ (tPhase = "items_locked" /\ TrackingNeedsRoutineLock /\ "routine_r1" \in dHeldLocks)
   \/ (tPhase = "routine_locked" /\ TrackingNeedsRoomLock /\ "room_wake_adv" \in dHeldLocks)
 
@@ -268,6 +288,8 @@ TypeOK ==
   /\ routineState \in RoutineStates
   /\ wakeState \in [Wakes -> WakeStates] /\ wakeKind \in [Wakes -> WakeKinds]
   /\ wakeRunState \in [Wakes -> RunStates] /\ deliverCount \in [Wakes -> 0..2]
+  /\ pendingOrder \in PendingOrderSeqs
+  /\ PendingOrderMatchesPending
   /\ \A w \in Wakes :
        /\ (wakeState[w] = "absent") <=> (wakeKind[w] = "none")
        /\ (wakeKind[w] /= "routine_t1") => (wakeRunState[w] = "none")
@@ -277,31 +299,31 @@ TypeOK ==
   /\ grantAuth \in GrantAuthStates /\ computerActive \in BOOLEAN /\ webhookActive \in BOOLEAN
   /\ roomState \in RoomStates /\ agentActive \in BOOLEAN
   /\ dPhase \in DeliverPhases /\ dTarget \in OptWakes /\ dTargetIsRoutine \in BOOLEAN
-  /\ Len(dWantIds) <= 4 /\ (\A k \in 1..Len(dWantIds) : dWantIds[k] \in Items)
-  /\ dWantRebuildCount \in 0..2 /\ dWantRoutine \in BOOLEAN
+  /\ (dWantIds = <<>> \/ (Len(dWantIds) <= 4 /\ \A k \in 1..Len(dWantIds) : dWantIds[k] \in Items))
+  /\ dWantRebuildOwners \in RebuildOwnerSeqs /\ dWantRoutine \in BOOLEAN
   /\ dCheckedItems \subseteq Items /\ dOpenItems \subseteq dCheckedItems
   /\ dHeldLocks \subseteq (Locks \ {"owner_adv"}) /\ dRetries \in 0..MaxLockRetries
   /\ (dPhase = "idle") <=> (dTarget = "none")
-  /\ (dPhase = "idle") => (dHeldLocks = {} /\ dWantIds = <<>> /\ dWantRebuildCount = 0 /\ ~dWantRoutine /\ dCheckedItems = {} /\ dOpenItems = {} /\ dRetries = 0 /\ ~dTargetIsRoutine)
+  /\ (dPhase = "idle") => (dHeldLocks = {} /\ dWantIds = <<>> /\ dWantRebuildOwners = <<>> /\ ~dWantRoutine /\ dCheckedItems = {} /\ dOpenItems = {} /\ dRetries = 0 /\ ~dTargetIsRoutine)
   /\ tPhase \in TrackingPhases /\ tOp \in TrackingOps /\ tTargets \subseteq Items /\ tCheckedItems \subseteq tTargets
   /\ tExpectedRevOK \in BOOLEAN /\ tHeldLocks \subseteq (Locks \ {"exec_room"})
   /\ (tPhase = "idle") <=> (tOp = "none")
   /\ (tPhase = "idle") => (tHeldLocks = {} /\ tTargets = {} /\ tCheckedItems = {})
   /\ stepCount \in 0..MaxSteps /\ deliverOps \in 0..MaxDeliverOps
   /\ lastAction \in ActionKinds /\ lastResult \in ActionResults
-  /\ lastDeliveredSeq \in {<<>>, <<"w1">>, <<"w2">>, <<"w1", "w2">>, <<"w2", "w1">>}
+  /\ lastDeliveredSeq \in PendingOrderSeqs
   /\ lastDeliveredPlanItems \subseteq Items
 
 Init ==
   /\ itemState = [ti \in Items |-> "open"] /\ itemRev = [ti \in Items |-> IF ti = "t1" THEN 1 ELSE 2] /\ revSeq = 2
   /\ routineState = "enabled"
   /\ wakeState = [w \in Wakes |-> "absent"] /\ wakeKind = [w \in Wakes |-> "none"]
-  /\ wakeRunState = [w \in Wakes |-> "none"] /\ deliverCount = [w \in Wakes |-> 0]
+  /\ wakeRunState = [w \in Wakes |-> "none"] /\ deliverCount = [w \in Wakes |-> 0] /\ pendingOrder = <<>>
   /\ roomQuiet = TRUE /\ deferredDue = FALSE
   /\ grantAuth = "active" /\ computerActive = TRUE /\ webhookActive = TRUE
   /\ roomState = "active" /\ agentActive = TRUE
   /\ dPhase = "idle" /\ dTarget = "none" /\ dTargetIsRoutine = FALSE
-  /\ dWantIds = <<>> /\ dWantRebuildCount = 0 /\ dWantRoutine = FALSE
+  /\ dWantIds = <<>> /\ dWantRebuildOwners = <<>> /\ dWantRoutine = FALSE
   /\ dCheckedItems = {} /\ dOpenItems = {} /\ dHeldLocks = {} /\ dRetries = 0
   /\ tPhase = "idle" /\ tOp = "none" /\ tTargets = {} /\ tCheckedItems = {} /\ tExpectedRevOK = TRUE /\ tHeldLocks = {}
   /\ stepCount = 0 /\ deliverOps = 0
@@ -311,7 +333,6 @@ Init ==
 
 EnqueueWakeFor(w, kind) ==
   /\ stepCount < MaxSteps /\ w \in Wakes /\ kind \in (WakeKinds \ {"none"}) /\ wakeState[w] = "absent"
-  /\ (w = "w2" => wakeState["w1"] /= "absent")
   /\ (IsRoutineKind(kind) => (IsItemOpen(itemState["t1"]) /\ routineState = "enabled"))
   /\ (kind = "tracking_t2" => itemState["t2"] /= "deleted")
   /\ (kind = "plan_both" => (agentActive /\ IsItemOpen(itemState["t1"]) /\ IsItemOpen(itemState["t2"])))
@@ -319,6 +340,7 @@ EnqueueWakeFor(w, kind) ==
   /\ wakeState' = [wakeState EXCEPT ![w] = "pending"]
   /\ wakeKind' = [wakeKind EXCEPT ![w] = kind]
   /\ wakeRunState' = [wakeRunState EXCEPT ![w] = IF kind = "routine_t1" THEN "running" ELSE "none"]
+  /\ pendingOrder' = Append(pendingOrder, w)
   /\ stepCount' = stepCount + 1
   /\ SetWitness("enqueue", "enqueued", <<>>, {})
   /\ UNCHANGED <<itemState, itemRev, revSeq, routineState, deliverCount, envVars, dVars, tVars, deliverOps>>
@@ -341,7 +363,7 @@ EnqueueRejectInvalid ==
   /\ stepCount < MaxSteps
   /\ \E reason \in RejectReasons : EnqueueRejectInvalidFor(reason)
 
-(* ---- 2. Deliver Worker D (quiet_wake.go:239-399, wake_guard.go:19-213) ---- *)
+(* ---- 2. Deliver Worker D: 1-to-1 SQL callback steps (quiet_wake.go:239-399, wake_guard.go:19-213) ---- *)
 
 DeliverStartFor(w) ==
   /\ deliverOps < MaxDeliverOps /\ dPhase = "idle" /\ w \in Wakes /\ wakeState[w] /= "absent"
@@ -349,7 +371,7 @@ DeliverStartFor(w) ==
      IN
        IF w \in LivePendingWakes THEN
          /\ dPhase' = "tx_begin" /\ dTarget' = w /\ dTargetIsRoutine' = isRoutineRun
-         /\ dWantIds' = <<>> /\ dWantRebuildCount' = 0 /\ dWantRoutine' = FALSE
+         /\ dWantIds' = <<>> /\ dWantRebuildOwners' = <<>> /\ dWantRoutine' = FALSE
          /\ dCheckedItems' = {} /\ dOpenItems' = {} /\ dHeldLocks' = {} /\ dRetries' = 0
          /\ SetWitness("deliver_start", "started", <<>>, {})
        ELSE IF wakeState[w] = "delivered" /\ RoomQueueLive THEN
@@ -357,7 +379,7 @@ DeliverStartFor(w) ==
          /\ SetWitness("deliver_start", "noop_already_delivered", <<>>, {})
        ELSE IF isRoutineRun /\ wakeRunState[w] = "running" /\ routineState /= "deleted" THEN
          /\ dPhase' = "suspending_unavail" /\ dTarget' = w /\ dTargetIsRoutine' = TRUE
-         /\ dWantIds' = <<>> /\ dWantRebuildCount' = 0 /\ dWantRoutine' = FALSE
+         /\ dWantIds' = <<>> /\ dWantRebuildOwners' = <<>> /\ dWantRoutine' = FALSE
          /\ dCheckedItems' = {} /\ dOpenItems' = {} /\ dHeldLocks' = {} /\ dRetries' = 0
          /\ SetWitness("deliver_start", "started", <<>>, {})
        ELSE
@@ -370,50 +392,57 @@ DeliverStart ==
   /\ deliverOps < MaxDeliverOps /\ dPhase = "idle"
   /\ \E w \in Wakes : DeliverStartFor(w)
 
-DeliverLockItemFor(ti) ==
+(* Single batch SQL LockDeliveryTrackingItems WHERE status='open' ... ORDER BY id FOR SHARE (quiet_wake.sql:324-330). *)
+DeliverLockItems ==
   /\ dPhase = "tx_begin"
-  /\ ti \in Items /\ ti = NextDeliverItem
-  /\ ItemLock(ti) \notin tHeldLocks
-  /\ LET checkedNext == dCheckedItems \cup {ti}
-         isOpen == IsItemOpen(itemState[ti])
+  /\ DeliverNeededItems /= {}
+  /\ dCheckedItems = {}
+  /\ \A ti \in DeliverNeededItems : ItemLock(ti) \notin tHeldLocks
+  /\ LET openLocked == {ti \in DeliverNeededItems : IsItemOpen(itemState[ti])}
      IN
-       /\ dCheckedItems' = checkedNext
-       /\ dOpenItems' = IF isOpen THEN dOpenItems \cup {ti} ELSE dOpenItems
-       /\ dHeldLocks' = IF isOpen THEN dHeldLocks \cup {ItemLock(ti)} ELSE dHeldLocks
-       /\ dPhase' = IF checkedNext = DeliverNeededItems THEN "locks_ready" ELSE "tx_begin"
+       /\ dCheckedItems' = DeliverNeededItems
+       /\ dOpenItems' = openLocked
+       /\ dHeldLocks' = dHeldLocks \cup {ItemLock(ti) : ti \in openLocked}
+       /\ dPhase' = "locks_ready"
   /\ SetWitness("deliver_lock", "locked", <<>>, {})
-  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildCount, dWantRoutine, dRetries, tVars, stepCount, deliverOps>>
+  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine, dRetries, tVars, stepCount, deliverOps>>
 
-DeliverLockItem ==
-  /\ dPhase = "tx_begin" /\ NextDeliverItem /= "none"
-  /\ DeliverLockItemFor(NextDeliverItem)
+(* Single SQL AcquireRoomMutationFence inside lockExecutionRoom (execution_guard.go:65, collaboration.sql:397). *)
+DeliverLockExecRoom ==
+  /\ \/ (dPhase \in {"tx_begin", "locks_ready"} /\ dCheckedItems = DeliverNeededItems /\ dWantRoutine)
+     \/ (dPhase = "suspending_unavail" /\ roomState /= "deleted")
+  /\ "exec_room" \notin dHeldLocks
+  /\ dHeldLocks' = dHeldLocks \cup {"exec_room"}
+  /\ dPhase' = IF dPhase = "suspending_unavail" THEN "suspending_exec" ELSE "exec_locked"
+  /\ SetWitness("deliver_lock", "locked", <<>>, {})
+  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine, dCheckedItems, dOpenItems, dRetries, tVars, stepCount, deliverOps>>
 
+(* Single SQL LockRoomReminder FOR NO KEY UPDATE inside lockWakeRoutines (wake_guard.go:45, reminder.sql:302). *)
 DeliverLockRoutine ==
-  /\ dPhase \in {"tx_begin", "locks_ready"}
-  /\ dCheckedItems = DeliverNeededItems
-  /\ dWantRoutine /\ "exec_room" \notin dHeldLocks
+  /\ dPhase \in {"exec_locked", "suspending_exec"}
   /\ (routineState = "deleted" \/ "routine_r1" \notin tHeldLocks)
-  /\ dHeldLocks' = IF routineState /= "deleted" THEN dHeldLocks \cup {"exec_room", "routine_r1"} ELSE dHeldLocks \cup {"exec_room"}
-  /\ dPhase' = IF dCheckedItems = DeliverNeededItems THEN "locks_ready" ELSE "tx_begin"
+  /\ dHeldLocks' = IF routineState /= "deleted" THEN dHeldLocks \cup {"routine_r1"} ELSE dHeldLocks
+  /\ dPhase' = IF dPhase = "suspending_exec" THEN "suspending_routine" ELSE "routine_locked"
   /\ SetWitness("deliver_lock", "locked", <<>>, {})
-  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildCount, dWantRoutine, dCheckedItems, dOpenItems, dRetries, tVars, stepCount, deliverOps>>
+  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine, dCheckedItems, dOpenItems, dRetries, tVars, stepCount, deliverOps>>
 
+(* Single SQL LockRoomPendingWakes exclusive advisory lock (quiet_wake.go:294, wake_guard.go:176, quiet_wake.sql:10). *)
 DeliverLockRoom ==
-  /\ dPhase \in {"tx_begin", "locks_ready"}
-  /\ dCheckedItems = DeliverNeededItems
-  /\ (~dWantRoutine \/ "exec_room" \in dHeldLocks)
+  /\ \/ (dPhase \in {"tx_begin", "locks_ready"} /\ dCheckedItems = DeliverNeededItems /\ ~dWantRoutine)
+     \/ (dPhase = "routine_locked")
+     \/ (dPhase = "suspending_routine" /\ routineState /= "deleted")
   /\ "room_wake_adv" \notin dHeldLocks
   /\ "room_wake_adv" \notin tHeldLocks
   /\ dHeldLocks' = dHeldLocks \cup {"room_wake_adv"}
-  /\ dPhase' = "room_locked"
+  /\ dPhase' = IF dPhase = "suspending_routine" THEN "suspending_room" ELSE "room_locked"
   /\ SetWitness("deliver_lock", "locked", <<>>, {})
-  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildCount, dWantRoutine, dCheckedItems, dOpenItems, dRetries, tVars, stepCount, deliverOps>>
+  /\ UNCHANGED <<dbVars, envVars, dTarget, dTargetIsRoutine, dWantIds, dWantRebuildOwners, dWantRoutine, dCheckedItems, dOpenItems, dRetries, tVars, stepCount, deliverOps>>
 
 DeliverRecheckUnavailable ==
   /\ dPhase = "room_locked" /\ dTarget \notin LivePendingWakes
   /\ IF dTargetIsRoutine /\ wakeRunState[dTarget] = "running" /\ routineState /= "deleted" THEN
        /\ dPhase' = "suspending_unavail"
-       /\ dWantIds' = <<>> /\ dWantRebuildCount' = 0 /\ dWantRoutine' = FALSE
+       /\ dWantIds' = <<>> /\ dWantRebuildOwners' = <<>> /\ dWantRoutine' = FALSE
        /\ dCheckedItems' = {} /\ dOpenItems' = {} /\ dHeldLocks' = {} /\ dRetries' = 0
        /\ UNCHANGED <<dTarget, dTargetIsRoutine>>
      ELSE ResetDeliver
@@ -428,15 +457,15 @@ DeliverRecheckSnooze ==
 
 DeliverRecheckLocksChanged ==
   /\ dPhase = "room_locked" /\ dTarget \in LivePendingWakes /\ ~DeliverWaitPositive(LivePendingWakes)
-  /\ LET reqIds == RequiredLockIds(LivePendingWakes)
-         reqRebuild == RequiredRebuildCount(LivePendingWakes)
+  /\ LET reqIds == RequiredLockIds(LivePendingOrder)
+         reqRebuild == RequiredRebuildOwners(LivePendingOrder)
          reqRoutine == RequiredRoutine(LivePendingWakes)
      IN
-       /\ (reqIds /= dWantIds \/ reqRebuild /= dWantRebuildCount \/ reqRoutine /= dWantRoutine)
+       /\ (reqIds /= dWantIds \/ reqRebuild /= dWantRebuildOwners \/ reqRoutine /= dWantRoutine)
        /\ dRetries < MaxLockRetries
        /\ dPhase' = "tx_begin"
        /\ dWantIds' = reqIds
-       /\ dWantRebuildCount' = reqRebuild
+       /\ dWantRebuildOwners' = reqRebuild
        /\ dWantRoutine' = reqRoutine
        /\ dCheckedItems' = {} /\ dOpenItems' = {}
        /\ dHeldLocks' = {}
@@ -446,21 +475,24 @@ DeliverRecheckLocksChanged ==
 
 DeliverCommit ==
   /\ dPhase = "room_locked" /\ dTarget \in LivePendingWakes /\ ~DeliverWaitPositive(LivePendingWakes)
-  /\ RequiredLockIds(LivePendingWakes) = dWantIds
-  /\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount
+  /\ RequiredLockIds(LivePendingOrder) = dWantIds
+  /\ RequiredRebuildOwners(LivePendingOrder) = dWantRebuildOwners
   /\ RequiredRoutine(LivePendingWakes) = dWantRoutine
   /\ LET pending == LivePendingWakes
+         ord == LivePendingOrder
          blocksRoutine == BatchBlocksRoutine(pending)
-         ready == {w \in pending : WakeReadyForDelivery(w, pending)}
-         deleted == {w \in pending : WakeDeletedInCommit(w, pending)}
-         ordered == OrderedReadySeq(ready)
+         ready == {w \in pending : WakeReadyForDelivery(w, ord, pending)}
+         deleted == {w \in pending : WakeDeletedInCommit(w, ord, pending)}
+         ordered == OrderedReadySeq(ord, ready)
          planItems == DeliveredPlanItems(ready)
          targetDeferred == ~IsWakeDue(wakeKind[dTarget])
-     IN
-       /\ wakeState' = [w \in Wakes |->
+         nextWakeState == [w \in Wakes |->
             IF w \in ready THEN "delivered"
             ELSE IF w \in deleted THEN "deleted"
             ELSE wakeState[w]]
+     IN
+       /\ wakeState' = nextWakeState
+       /\ pendingOrder' = RemoveFromSeq(pendingOrder, {w \in Wakes : nextWakeState[w] /= "pending"})
        /\ deliverCount' = [w \in Wakes |-> IF w \in ready THEN deliverCount[w] + 1 ELSE deliverCount[w]]
        /\ routineState' = IF blocksRoutine /\ routineState = "enabled" THEN "suspended" ELSE routineState
        /\ wakeRunState' = [w \in Wakes |->
@@ -476,10 +508,11 @@ DeliverCommit ==
   /\ UNCHANGED <<itemState, itemRev, revSeq, wakeKind, envVars, tVars, stepCount, deliverOps>>
 
 DeliverSuspendUnavailable ==
-  /\ dPhase = "suspending_unavail"
-  /\ "routine_r1" \notin tHeldLocks
-  /\ "room_wake_adv" \notin tHeldLocks
+  /\ \/ (dPhase = "suspending_room")
+     \/ (dPhase = "suspending_routine" /\ routineState = "deleted")
+     \/ (dPhase = "suspending_unavail" /\ roomState = "deleted")
   /\ LET shouldSuspend ==
+       /\ dPhase = "suspending_room"
        /\ routineState /= "deleted" /\ wakeRunState[dTarget] = "running" /\ roomState /= "deleted"
        /\ (routineState = "suspended" \/ roomState = "archived" \/ ~agentActive \/ ~GrantAuthorized)
      IN
@@ -490,9 +523,9 @@ DeliverSuspendUnavailable ==
             ELSE wakeRunState[w]]
   /\ ResetDeliver
   /\ SetWitness("deliver_suspend_unavail", "suspended_unavail", <<>>, {})
-  /\ UNCHANGED <<itemState, itemRev, revSeq, wakeState, wakeKind, deliverCount, envVars, tVars, stepCount, deliverOps>>
+  /\ UNCHANGED <<itemState, itemRev, revSeq, wakeState, wakeKind, deliverCount, pendingOrder, envVars, tVars, stepCount, deliverOps>>
 
-(* ---- 3. Tracking Worker T (tracking_items.go:200-434, service.go:1114-1159) ---- *)
+(* ---- 3. Tracking Worker T: 1-to-1 SQL callback steps (tracking_items.go:200-434, service.go:1114-1159) ---- *)
 
 TrackingStartApplyFor(op, targets, expectedRevOK) ==
   /\ stepCount < MaxSteps /\ tPhase = "idle"
@@ -532,22 +565,19 @@ TrackingStartDone ==
   /\ stepCount < MaxSteps /\ tPhase = "idle"
   /\ \E ti \in Items, expectedRevOK \in BOOLEAN : TrackingStartDoneFor(ti, expectedRevOK)
 
-TrackingLockItemFor(ti) ==
+(* Single batch SQL ORDER BY id FOR NO KEY UPDATE / CompleteTrackingItem (tracking_items.go:254,328,414). *)
+TrackingLockItems ==
   /\ tPhase = "locking_items"
-  /\ ti \in Items /\ ti = NextTrackingItem
-  /\ ItemLock(ti) \notin dHeldLocks
-  /\ LET checkedNext == tCheckedItems \cup {ti}
-         rowLocked == (itemState[ti] /= "deleted") /\ (tOp /= "done_single" \/ tExpectedRevOK)
+  /\ tTargets /= {}
+  /\ tCheckedItems = {}
+  /\ \A ti \in tTargets : ItemLock(ti) \notin dHeldLocks
+  /\ LET locked == {ti \in tTargets : (itemState[ti] /= "deleted") /\ (tOp /= "done_single" \/ tExpectedRevOK)}
      IN
-       /\ tCheckedItems' = checkedNext
-       /\ tHeldLocks' = IF rowLocked THEN tHeldLocks \cup {ItemLock(ti)} ELSE tHeldLocks
-       /\ tPhase' = IF checkedNext = tTargets THEN "items_locked" ELSE "locking_items"
+       /\ tCheckedItems' = tTargets
+       /\ tHeldLocks' = tHeldLocks \cup {ItemLock(ti) : ti \in locked}
+       /\ tPhase' = "items_locked"
   /\ SetWitness("tracking_lock", "locked", <<>>, {})
   /\ UNCHANGED <<dbVars, envVars, dVars, tOp, tTargets, tExpectedRevOK, stepCount, deliverOps>>
-
-TrackingLockItem ==
-  /\ tPhase = "locking_items" /\ NextTrackingItem /= "none"
-  /\ TrackingLockItemFor(NextTrackingItem)
 
 TrackingLockRoutine ==
   /\ tPhase = "items_locked" /\ TrackingNeedsRoutineLock /\ "routine_r1" \notin dHeldLocks
@@ -576,7 +606,7 @@ TrackingCommit ==
          idleBlocked ==
            (tOp = "apply_close_idle" /\
             (\A ti \in tTargets :
-               itemState[ti] /= "open" \/ (ti = "t1" /\ routineState = "enabled")))
+               itemState[ti] /= "open" \/ (ti = "t1" /\ routineState = "enabled" /\ roomState /= "deleted")))
          stoppedItems ==
            IF conflict \/ idleBlocked THEN {}
            ELSE IF tOp \in {"apply_update_done", "apply_close_idle", "apply_delete", "apply_prune", "done_single"} THEN tTargets
@@ -596,10 +626,16 @@ TrackingCommit ==
            conflict /\ tOp \in {"apply_update_open", "apply_update_done"} /\ tTargets = {"t1", "t2"} /\ tExpectedRevOK /\ IsItemOpen(itemState["t1"]) /\ ~IsItemOpen(itemState["t2"])
          seqDelta == IF partialConflictSeqBump THEN 1 ELSE (IF revBumpedT1 THEN 1 ELSE 0) + (IF revBumpedT2 THEN 1 ELSE 0)
          stopR1 == ("t1" \in stoppedItems /\ routineState /= "deleted")
+         nextWakeState == [w \in Wakes |->
+            IF wakeState[w] /= "absent" /\ WakeTrackingItem(wakeKind[w]) \in hardDeletedItems THEN "deleted"
+            ELSE IF wakeState[w] = "pending" /\ (
+                      WakeTrackingItem(wakeKind[w]) \in stoppedItems \/
+                      (stopR1 /\ IsRoutineKind(wakeKind[w]))) THEN "deleted"
+            ELSE wakeState[w]]
      IN
        IF conflict THEN
          /\ revSeq' = revSeq + seqDelta
-         /\ UNCHANGED <<itemState, itemRev, routineState, wakeState, wakeKind, wakeRunState, deliverCount>>
+         /\ UNCHANGED <<itemState, itemRev, routineState, wakeState, wakeKind, wakeRunState, deliverCount, pendingOrder>>
          /\ SetWitness("tracking_commit", "conflict", <<>>, {})
        ELSE IF idleBlocked THEN
          /\ UNCHANGED dbVars
@@ -618,12 +654,8 @@ TrackingCommit ==
               ELSE itemRev[ti]]
          /\ revSeq' = revSeq + seqDelta
          /\ routineState' = IF stopR1 THEN "deleted" ELSE routineState
-         /\ wakeState' = [w \in Wakes |->
-              IF wakeState[w] /= "absent" /\ WakeTrackingItem(wakeKind[w]) \in hardDeletedItems THEN "deleted"
-              ELSE IF wakeState[w] = "pending" /\ (
-                        WakeTrackingItem(wakeKind[w]) \in stoppedItems \/
-                        (stopR1 /\ IsRoutineKind(wakeKind[w]))) THEN "deleted"
-              ELSE wakeState[w]]
+         /\ wakeState' = nextWakeState
+         /\ pendingOrder' = RemoveFromSeq(pendingOrder, {w \in Wakes : nextWakeState[w] /= "pending"})
          /\ wakeRunState' = [w \in Wakes |-> IF stopR1 /\ wakeKind[w] = "routine_t1" THEN "deleted" ELSE wakeRunState[w]]
          /\ UNCHANGED <<wakeKind, deliverCount>>
          /\ SetWitness("tracking_commit", "committed", <<>>, {})
@@ -638,7 +670,7 @@ ItemDueChangeFor(ti, future) ==
   /\ itemState' = [itemState EXCEPT ![ti] = IF future THEN "open_future" ELSE "open"]
   /\ stepCount' = stepCount + 1
   /\ SetWitness("env_change", "env_updated", <<>>, {})
-  /\ UNCHANGED <<itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount, envVars, dVars, tVars, deliverOps>>
+  /\ UNCHANGED <<itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount, pendingOrder, envVars, dVars, tVars, deliverOps>>
 
 ItemDueChange == /\ stepCount < MaxSteps /\ \E ti \in Items, future \in BOOLEAN : ItemDueChangeFor(ti, future)
 
@@ -647,17 +679,17 @@ ItemExpireFor(ti) ==
   /\ itemState' = [itemState EXCEPT ![ti] = "done_expired"]
   /\ stepCount' = stepCount + 1
   /\ SetWitness("env_change", "env_updated", <<>>, {})
-  /\ UNCHANGED <<itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount, envVars, dVars, tVars, deliverOps>>
+  /\ UNCHANGED <<itemRev, revSeq, routineState, wakeState, wakeKind, wakeRunState, deliverCount, pendingOrder, envVars, dVars, tVars, deliverOps>>
 
 ItemExpire == /\ stepCount < MaxSteps /\ \E ti \in Items : ItemExpireFor(ti)
 
 RoomQuietChangeFor(quiet) ==
-  /\ stepCount < MaxSteps /\ wakeState["w1"] /= "absent" /\ quiet \in BOOLEAN /\ quiet /= roomQuiet
+  /\ stepCount < MaxSteps /\ (\E w \in Wakes : wakeState[w] /= "absent") /\ quiet \in BOOLEAN /\ quiet /= roomQuiet
   /\ roomQuiet' = quiet /\ stepCount' = stepCount + 1
   /\ SetWitness("env_change", "env_updated", <<>>, {})
   /\ UNCHANGED <<dbVars, deferredDue, grantAuth, computerActive, webhookActive, roomState, agentActive, dVars, tVars, deliverOps>>
 
-RoomQuietChange == /\ stepCount < MaxSteps /\ wakeState["w1"] /= "absent" /\ RoomQuietChangeFor(~roomQuiet)
+RoomQuietChange == /\ stepCount < MaxSteps /\ (\E w \in Wakes : wakeState[w] /= "absent") /\ RoomQuietChangeFor(~roomQuiet)
 
 MorningArrives ==
   /\ stepCount < MaxSteps /\ ~deferredDue /\ (\E w \in Wakes : wakeKind[w] = "event_deferred")
@@ -688,38 +720,44 @@ AuthorityChange ==
      \/ (\E st \in {"active", "revoked"} : AuthorityChangeFor("webhook", st))
 
 RoomStateChangeFor(state, clearWakes) ==
-  /\ stepCount < MaxSteps /\ wakeState["w1"] /= "absent" /\ state \in RoomStates /\ clearWakes \in BOOLEAN
+  /\ stepCount < MaxSteps /\ (\E w \in Wakes : wakeState[w] /= "absent") /\ state \in RoomStates /\ clearWakes \in BOOLEAN
   /\ state /= roomState /\ (roomState /= "deleted") /\ (state = "active" => ~clearWakes)
   /\ "exec_room" \notin dHeldLocks /\ "room_wake_adv" \notin (dHeldLocks \cup tHeldLocks)
-  /\ roomState' = state
-  /\ wakeState' = [w \in Wakes |-> IF state /= "active" /\ clearWakes /\ wakeState[w] = "pending" THEN "deleted" ELSE wakeState[w]]
-  /\ wakeRunState' = [w \in Wakes |->
-       IF state /= "active" /\ clearWakes /\ wakeState[w] = "pending" /\ wakeKind[w] = "routine_t1" /\ wakeRunState[w] = "running"
-       THEN "canceled" ELSE wakeRunState[w]]
+  /\ LET nextWakeState == [w \in Wakes |-> IF state /= "active" /\ clearWakes /\ wakeState[w] = "pending" THEN "deleted" ELSE wakeState[w]]
+     IN
+       /\ roomState' = state
+       /\ wakeState' = nextWakeState
+       /\ pendingOrder' = RemoveFromSeq(pendingOrder, {w \in Wakes : nextWakeState[w] /= "pending"})
+       /\ wakeRunState' = [w \in Wakes |->
+            IF state /= "active" /\ clearWakes /\ wakeState[w] = "pending" /\ wakeKind[w] = "routine_t1" /\ wakeRunState[w] = "running"
+            THEN "canceled" ELSE wakeRunState[w]]
   /\ stepCount' = stepCount + 1
   /\ SetWitness("env_change", "env_updated", <<>>, {})
   /\ UNCHANGED <<itemState, itemRev, revSeq, routineState, wakeKind, deliverCount, roomQuiet, deferredDue, grantAuth, computerActive, webhookActive, agentActive, dVars, tVars, deliverOps>>
 
 RoomStateChange ==
-  /\ stepCount < MaxSteps /\ wakeState["w1"] /= "absent"
+  /\ stepCount < MaxSteps /\ (\E w \in Wakes : wakeState[w] /= "absent")
   /\ IF roomState = "active" THEN \E st \in {"archived", "deleted"}, clearWakes \in BOOLEAN : RoomStateChangeFor(st, clearWakes)
      ELSE IF roomState = "archived" THEN RoomStateChangeFor("active", FALSE)
      ELSE FALSE
 
 AgentStatusChangeFor(active) ==
-  /\ stepCount < MaxSteps /\ wakeState["w1"] /= "absent" /\ active \in BOOLEAN /\ active /= agentActive
+  /\ stepCount < MaxSteps /\ (\E w \in Wakes : wakeState[w] /= "absent") /\ active \in BOOLEAN /\ active /= agentActive
   /\ agentActive' = active /\ stepCount' = stepCount + 1
   /\ SetWitness("env_change", "env_updated", <<>>, {})
   /\ UNCHANGED <<dbVars, roomQuiet, deferredDue, grantAuth, computerActive, webhookActive, roomState, dVars, tVars, deliverOps>>
 
-AgentStatusChange == /\ stepCount < MaxSteps /\ wakeState["w1"] /= "absent" /\ AgentStatusChangeFor(~agentActive)
+AgentStatusChange == /\ stepCount < MaxSteps /\ (\E w \in Wakes : wakeState[w] /= "absent") /\ AgentStatusChangeFor(~agentActive)
 
 ResumeRoutine ==
   /\ stepCount < MaxSteps /\ routineState = "suspended" /\ roomState = "active" /\ agentActive
   /\ "exec_room" \notin dHeldLocks /\ "routine_r1" \notin (dHeldLocks \cup tHeldLocks) /\ "room_wake_adv" \notin (dHeldLocks \cup tHeldLocks)
-  /\ routineState' = "enabled"
-  /\ wakeState' = [w \in Wakes |-> IF wakeState[w] = "pending" /\ IsRoutineKind(wakeKind[w]) THEN "deleted" ELSE wakeState[w]]
-  /\ wakeRunState' = [w \in Wakes |-> IF wakeKind[w] = "routine_t1" /\ wakeRunState[w] = "running" THEN "skipped_inactive" ELSE wakeRunState[w]]
+  /\ LET nextWakeState == [w \in Wakes |-> IF wakeState[w] = "pending" /\ IsRoutineKind(wakeKind[w]) THEN "deleted" ELSE wakeState[w]]
+     IN
+       /\ routineState' = "enabled"
+       /\ wakeState' = nextWakeState
+       /\ pendingOrder' = RemoveFromSeq(pendingOrder, {w \in Wakes : nextWakeState[w] /= "pending"})
+       /\ wakeRunState' = [w \in Wakes |-> IF wakeKind[w] = "routine_t1" /\ wakeRunState[w] = "running" THEN "skipped_inactive" ELSE wakeRunState[w]]
   /\ stepCount' = stepCount + 1
   /\ SetWitness("resume_routine", "resumed", <<>>, {})
   /\ UNCHANGED <<itemState, itemRev, revSeq, wakeKind, deliverCount, envVars, dVars, tVars, deliverOps>>
@@ -731,10 +769,10 @@ Quiescent ==
 
 Next ==
   \/ EnqueueWake \/ EnqueueRejectInvalid
-  \/ DeliverStart \/ DeliverLockItem \/ DeliverLockRoutine \/ DeliverLockRoom
+  \/ DeliverStart \/ DeliverLockItems \/ DeliverLockExecRoom \/ DeliverLockRoutine \/ DeliverLockRoom
   \/ DeliverRecheckUnavailable \/ DeliverRecheckSnooze \/ DeliverRecheckLocksChanged
   \/ DeliverCommit \/ DeliverSuspendUnavailable
-  \/ TrackingStartApply \/ TrackingStartDone \/ TrackingLockItem \/ TrackingLockRoutine \/ TrackingLockRoom \/ TrackingCommit
+  \/ TrackingStartApply \/ TrackingStartDone \/ TrackingLockItems \/ TrackingLockRoutine \/ TrackingLockRoom \/ TrackingCommit
   \/ ItemDueChange \/ ItemExpire \/ RoomQuietChange \/ MorningArrives
   \/ AuthorityChange \/ RoomStateChange \/ AgentStatusChange \/ ResumeRoutine \/ Quiescent
 
@@ -748,7 +786,6 @@ LockOrderPreserved ==
   [][
     /\ \A l \in (dHeldLocks' \ dHeldLocks) : ~HasHigherOrEqRank(dHeldLocks, l)
     /\ \A l \in (tHeldLocks' \ tHeldLocks) : ~HasHigherOrEqRank(tHeldLocks, l)
-    /\ (lastAction' = "deliver_suspend_unavail") => ("routine_r1" \notin tHeldLocks /\ "room_wake_adv" \notin tHeldLocks)
   ]_vars
 
 WakeDeliveredAtMostOnce ==
@@ -768,7 +805,7 @@ NoGhostDeliveryAfterClosureOrRevoke ==
            /\ (wakeKind[w] = "event_webhook" => webhookActive)
            /\ (IsRoutineKind(wakeKind[w]) =>
                  routineState = "enabled" /\ (wakeKind[w] = "routine_t1" => wakeRunState[w] = "running")
-                 /\ grantAuth = "active" /\ IsItemOpen(itemState["t1"]) /\ "item_t1" \in dHeldLocks /\ "routine_r1" \in dHeldLocks)
+                 /\ grantAuth = "active" /\ IsItemOpen(itemState["t1"]) /\ "item_t1" \in dHeldLocks /\ "exec_room" \in dHeldLocks /\ "routine_r1" \in dHeldLocks)
            /\ (wakeKind[w] = "tracking_t2" => (IsItemOpen(itemState["t2"]) /\ "item_t2" \in dHeldLocks))
            /\ (wakeKind[w] = "plan_both" =>
                  lastDeliveredPlanItems' /= {} /\ \A ti \in lastDeliveredPlanItems' : IsItemOpen(itemState[ti]) /\ ItemLock(ti) \in dHeldLocks)
@@ -778,7 +815,7 @@ NoGhostDeliveryAfterClosureOrRevoke ==
                  /\ ~(wakeKind["w1"] = "plan_legacy" /\ wakeKind["w2"] = "plan_legacy" /\
                       deliverCount'["w1"] > deliverCount["w1"] /\ deliverCount'["w2"] > deliverCount["w2"]))
     /\ \A ti \in Items : IsItemDone(itemState[ti]) => ~IsItemOpen(itemState'[ti])
-    /\ (lastAction' = "tracking_commit" /\ tOp = "apply_close_idle" /\ routineState = "enabled") => itemState'["t1"] = itemState["t1"]
+    /\ (lastAction' = "tracking_commit" /\ tOp = "apply_close_idle" /\ routineState = "enabled" /\ roomState /= "deleted") => itemState'["t1"] = itemState["t1"]
     /\ (lastAction' = "tracking_commit" /\ tOp = "apply_close_idle") => \A ti \in Items : (itemState[ti] = "open_future") => (itemState'[ti] = "open_future")
     /\ (lastAction' = "tracking_commit" /\ tOp = "apply_prune") => \A ti \in Items : (itemState[ti] = "done_recent") => (itemState'[ti] = "done_recent")
     /\ (lastAction' = "deliver_commit" /\ lastDeliveredPlanItems' /= {}) => \A ti \in lastDeliveredPlanItems' : IsItemOpen(itemState[ti])
@@ -793,7 +830,7 @@ NoGhostDeliveryAfterClosureOrRevoke ==
              \/ (wakeKind[w] = "plan_both" /\ ~IsItemOpen(itemState["t1"]) /\ ~IsItemOpen(itemState["t2"]))
              \/ (wakeKind[w] = "plan_legacy" /\
                    ((~IsItemOpen(itemState["t1"]) /\ ~IsItemOpen(itemState["t2"])) \/
-                    (w = "w2" /\ wakeKind["w1"] = "plan_legacy" /\ wakeState["w1"] = "pending")))
+                    (FirstAdmittedLegacy(LivePendingOrder, LivePendingWakes) \notin {"none", w})))
   ]_vars
 
 QuietWindowAndUrgentPriority ==

@@ -165,6 +165,7 @@ type liveDBState struct {
 	wakeRunStateW2 string
 	deliverCountW1 int
 	deliverCountW2 int
+	pendingOrder   []string
 	roomQuiet      bool
 	deferredDue    bool
 	grantAuth      string
@@ -227,6 +228,7 @@ func (e *quietWakeTraceEnv) classifyWakeRow(
 func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 	e.t.Helper()
 	ctx := e.t.Context()
+	now, wakeIDs, wakeRunIDs := e.snapshotWakeMeta()
 	q := store.New(e.obsPool)
 
 	readItem := func(id string) (string, int, int64) {
@@ -297,8 +299,29 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 	}
 
 	var observedDeferredAt pgtype.Timestamptz
+	readProvenance := func(wID string) (string, pgtype.Timestamptz, pgtype.Text) {
+		var source string
+		var urgent bool
+		var deliverAt pgtype.Timestamptz
+		var localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, msgID pgtype.Text
+		var planItemIDs []string
+		err := e.obsPool.QueryRow(ctx, `
+			SELECT source, urgent, deliver_at, local_computer_id, webhook_endpoint_id,
+			       fired_routine_id, routine_run_id, tracking_item_id,
+			       coalesce(plan_item_ids, ARRAY[]::text[]), message_id
+			FROM public._formal_trace_wake_provenance WHERE id=$1`, wID).Scan(
+			&source, &urgent, &deliverAt, &localCompID, &webhookID,
+			&firedRoutineID, &routineRunID, &trackingItemID, &planItemIDs, &msgID,
+		)
+		if err != nil {
+			e.t.Fatalf("fail-closed: wake %s missing from PostgreSQL _formal_trace_wake_provenance: %v", wID, err)
+		}
+		kind := e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
+		return kind, deliverAt, msgID
+	}
+
 	readWake := func(slot string) (string, string, string, int) {
-		wID := e.wakeIDs[slot]
+		wID := wakeIDs[slot]
 		if wID == "" {
 			return "absent", "none", "none", 0
 		}
@@ -315,33 +338,40 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 			&source, &urgent, &deliverAt, &localCompID, &webhookID,
 			&firedRoutineID, &routineRunID, &trackingItemID, &planItemIDs, &deliveredAt, &msgID,
 		)
-		wState := "deleted"
-		wKind := e.deletedWakeKind[slot]
-		if err == nil {
-			if deliveredAt.Valid && wKind != "" {
-				// MarkWakeDelivered backfills plan_item_ids and ON DELETE SET NULL clears routine_run_id
-				// on already-delivered wakes; preserve the live pre-delivery DB classification.
-			} else {
-				wKind = e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
-				e.deletedWakeKind[slot] = wKind
+		var wState, wKind, recordedMsgID string
+		var wakeDeliverAt pgtype.Timestamptz
+		switch {
+		case err == nil && !deliveredAt.Valid:
+			wState = "pending"
+			wKind = e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
+			wakeDeliverAt = deliverAt
+		case err == nil && deliveredAt.Valid:
+			wState = "delivered"
+			pKind, pDeliverAt, pMsgID := readProvenance(wID)
+			wKind = pKind
+			wakeDeliverAt = pDeliverAt
+			if msgID.Valid && msgID.String != "" {
+				recordedMsgID = msgID.String
+			} else if pMsgID.Valid && pMsgID.String != "" {
+				recordedMsgID = pMsgID.String
 			}
-			if deliverAt.Valid && (!observedDeferredAt.Valid || deliverAt.Time.Before(observedDeferredAt.Time)) {
-				observedDeferredAt = deliverAt
+		case errors.Is(err, pgx.ErrNoRows):
+			wState = "deleted"
+			pKind, pDeliverAt, pMsgID := readProvenance(wID)
+			wKind = pKind
+			wakeDeliverAt = pDeliverAt
+			if pMsgID.Valid && pMsgID.String != "" {
+				recordedMsgID = pMsgID.String
 			}
-			if deliveredAt.Valid {
-				wState = "delivered"
-				if msgID.Valid && msgID.String != "" {
-					e.wakeMsgIDs[slot] = msgID.String
-				}
-			} else {
-				wState = "pending"
-			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
+		default:
 			e.t.Fatalf("read wake %s: %v", wID, err)
+		}
+		if wakeDeliverAt.Valid && (!observedDeferredAt.Valid || wakeDeliverAt.Time.Before(observedDeferredAt.Time)) {
+			observedDeferredAt = wakeDeliverAt
 		}
 
 		rState := "none"
-		if runID := e.wakeRunIDs[slot]; runID != "" {
+		if runID := wakeRunIDs[slot]; runID != "" {
 			var status string
 			var runMsgID pgtype.Text
 			err := e.obsPool.QueryRow(ctx,
@@ -359,7 +389,7 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		}
 
 		dCount := 0
-		if recordedMsgID := e.wakeMsgIDs[slot]; recordedMsgID != "" {
+		if recordedMsgID != "" {
 			var cnt int
 			if err := e.obsPool.QueryRow(ctx,
 				`SELECT count(*) FROM messages WHERE id=$1 AND tenant_id=$2`,
@@ -373,25 +403,40 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 	ws1, wk1, rs1, dc1 := readWake("w1")
 	ws2, wk2, rs2, dc2 := readWake("w2")
 
-	// If a deferred wake was deleted, recover its exact scheduled deliver_at from PostgreSQL river_job.
-	if !observedDeferredAt.Valid && (wk1 == "event_deferred" || wk2 == "event_deferred") {
-		var wIDs []string
-		for _, slot := range []string{"w1", "w2"} {
-			if id := e.wakeIDs[slot]; id != "" {
-				wIDs = append(wIDs, id)
+	// Read live pending queue order strictly from PostgreSQL ORDER BY created_at, id.
+	pendingOrder := []string{}
+	poRows, err := e.obsPool.Query(ctx, `
+		SELECT id FROM proactive_pending_wakes
+		WHERE room_id=$1 AND delivered_at IS NULL
+		ORDER BY created_at ASC, id ASC`, e.roomID)
+	if err != nil {
+		e.t.Fatalf("read pendingOrder: %v", err)
+	}
+	for poRows.Next() {
+		var wID string
+		if err := poRows.Scan(&wID); err != nil {
+			poRows.Close()
+			e.t.Fatalf("scan pendingOrder: %v", err)
+		}
+		slot := ""
+		for _, cand := range []string{"w1", "w2"} {
+			if wakeIDs[cand] == wID {
+				slot = cand
+				break
 			}
 		}
-		var schedAt pgtype.Timestamptz
-		if err := e.obsPool.QueryRow(ctx, `
-			SELECT min(scheduled_at) FROM river_job
-			WHERE kind='proactive.quiet_wake'
-			  AND args->>'wake_id' = ANY($1::text[])
-			  AND scheduled_at > created_at + interval '1 minute'`, wIDs).Scan(&schedAt); err != nil {
-			e.t.Fatalf("read river_job scheduled_at: %v", err)
+		if slot == "" {
+			poRows.Close()
+			e.t.Fatalf("pendingOrder found untracked wake ID %s", wID)
 		}
-		observedDeferredAt = schedAt
+		pendingOrder = append(pendingOrder, slot)
 	}
-	deferredDue := observedDeferredAt.Valid && !observedDeferredAt.Time.After(e.now)
+	poRows.Close()
+	if err := poRows.Err(); err != nil {
+		e.t.Fatalf("iterate pendingOrder: %v", err)
+	}
+
+	deferredDue := observedDeferredAt.Valid && !observedDeferredAt.Time.After(now)
 
 	var archivedAt, deletedAt pgtype.Timestamptz
 	if err := e.obsPool.QueryRow(ctx, `SELECT archived_at, deleted_at FROM rooms WHERE id=$1`, e.roomID).Scan(&archivedAt, &deletedAt); err != nil {
@@ -447,7 +492,7 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 	if err != nil {
 		e.t.Fatalf("GetRoomLastConversationAt: %v", err)
 	}
-	roomQuiet := Wait(lastConv, e.now, Window) == 0
+	roomQuiet := Wait(lastConv, now, Window) == 0
 
 	return liveDBState{
 		itemStateT1:    st1,
@@ -466,6 +511,7 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		wakeRunStateW2: rs2,
 		deliverCountW1: dc1,
 		deliverCountW2: dc2,
+		pendingOrder:   pendingOrder,
 		roomQuiet:      roomQuiet,
 		deferredDue:    deferredDue,
 		grantAuth:      grantAuth,

@@ -3,32 +3,31 @@
   "module": "QuietWakeDelivery",
   "mutations": [
     {
-      "id": "deliver-reverse-item-lock-order",
-      "description": "Reverse NextDeliverItem to lock t2 before t1 (dropping ORDER BY id in LockDeliveryTrackingItems at quiet_wake.sql:330)",
+      "id": "deliver-lock-room-before-exec-order",
+      "description": "Acquire room_wake_adv during DeliverLockItems before DeliverLockExecRoom (violating ItemLock < ExecRoomLock < RoomWakeAdvLock tier rank)",
       "expectedViolation": "LockOrderPreserved",
       "defaultCounterexample": true,
       "expectedTraceActionSequence": [
         "EnqueueWake",
-        "DeliverStart",
         "DeliverRecheckLocksChanged",
-        "DeliverLockItem",
-        "DeliverLockItem"
+        "DeliverLockItems",
+        "DeliverLockExecRoom"
       ],
       "replacements": [
         {
-          "find": "NextDeliverItem ==\n  IF \"t1\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t1\"\n  ELSE IF \"t2\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t2\"\n  ELSE \"none\"\n",
-          "replace": "NextDeliverItem ==\n  IF \"t2\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t2\"\n  ELSE IF \"t1\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t1\"\n  ELSE \"none\"\n"
+          "find": "       /\\ dHeldLocks' = dHeldLocks \\cup {ItemLock(ti) : ti \\in openLocked}\n",
+          "replace": "       /\\ dHeldLocks' = dHeldLocks \\cup {ItemLock(ti) : ti \\in openLocked} \\cup {\"room_wake_adv\"}\n"
         }
       ]
     },
     {
       "id": "deliver-retry-retains-room-lock-deadlock",
-      "description": "Fail to release room_wake_adv on errDeliveryLocksChanged rollback (quiet_wake.go:281,314), creating a genuine AB-BA lock deadlock with TrackingService",
+      "description": "Fail to release room_wake_adv on errDeliveryLocksChanged rollback (quiet_wake.go:281,314), creating a genuine deadlock on Pass 2",
       "expectedViolation": "NoDeadlock",
       "expectedTraceActionSequence": [
         "DeliverLockRoom",
         "DeliverRecheckLocksChanged",
-        "DeliverLockItem"
+        "DeliverLockItems"
       ],
       "replacements": [
         {
@@ -47,8 +46,8 @@
       ],
       "replacements": [
         {
-          "find": "       /\\ dWantIds' = reqIds\n       /\\ dWantRebuildCount' = reqRebuild\n",
-          "replace": "       /\\ dWantIds' = dWantIds\n       /\\ dWantRebuildCount' = reqRebuild\n"
+          "find": "       /\\ dWantIds' = reqIds\n       /\\ dWantRebuildOwners' = reqRebuild\n",
+          "replace": "       /\\ dWantIds' = dWantIds\n       /\\ dWantRebuildOwners' = reqRebuild\n"
         }
       ]
     },
@@ -68,36 +67,52 @@
       ]
     },
     {
-      "id": "tracking-reverse-item-lock-order",
-      "description": "Reverse NextTrackingItem to lock t2 before t1 (dropping ORDER BY id in Apply FOR NO KEY UPDATE at tracking_items.go:254)",
-      "expectedViolation": "LockOrderPreserved",
-      "expectedTraceActionSequence": [
-        "TrackingStartApply",
-        "TrackingLockItem",
-        "TrackingLockItem"
-      ],
+      "id": "deliver-suspend-misses-exec-room-lock-deadlock",
+      "description": "Disable DeliverLockExecRoom from suspending_unavail so suspendUnavailableWake wedges on archived/revoked rooms",
+      "expectedViolation": "NoDeadlock",
+      "expectedTraceActionSequence": ["EnqueueWake", "DeliverStart"],
       "replacements": [
         {
-          "find": "NextTrackingItem ==\n  IF \"t1\" \\in (tTargets \\ tCheckedItems) THEN \"t1\"\n  ELSE IF \"t2\" \\in (tTargets \\ tCheckedItems) THEN \"t2\"\n  ELSE \"none\"\n",
-          "replace": "NextTrackingItem ==\n  IF \"t2\" \\in (tTargets \\ tCheckedItems) THEN \"t2\"\n  ELSE IF \"t1\" \\in (tTargets \\ tCheckedItems) THEN \"t1\"\n  ELSE \"none\"\n"
+          "find": "     \\/ (dPhase = \"suspending_unavail\" /\\ roomState /= \"deleted\")\n",
+          "replace": "     \\/ FALSE\n"
         }
       ]
     },
     {
-      "id": "deliver-lock-routine-before-items-cycle",
-      "description": "Allow DeliverLockRoutine before DeliverLockItem completes (violating quiet_wake.go:286-292), forming a live AB-BA wait cycle with TrackingService",
-      "expectedViolation": "LockGraphAcyclic",
-      "expectedTraceActionSequence": ["DeliverLockRoutine", "TrackingLockItem"],
+      "id": "tracking-lock-room-before-items-order",
+      "description": "Acquire room_wake_adv at TrackingStartApply instead of owner_adv, violating OwnerAdv < ItemLock < RoomWakeAdv tier order",
+      "expectedViolation": "LockOrderPreserved",
+      "expectedTraceActionSequence": [
+        "TrackingStartApply",
+        "TrackingLockItems"
+      ],
       "replacements": [
         {
-          "find": "DeliverLockRoutine ==\n  /\\ dPhase \\in {\"tx_begin\", \"locks_ready\"}\n  /\\ dCheckedItems = DeliverNeededItems\n",
-          "replace": "DeliverLockRoutine ==\n  /\\ dPhase \\in {\"tx_begin\", \"locks_ready\"}\n"
+          "find": "       /\\ tExpectedRevOK' = expectedRevOK /\\ tHeldLocks' = {\"owner_adv\"}\n",
+          "replace": "       /\\ tExpectedRevOK' = expectedRevOK /\\ tHeldLocks' = {\"room_wake_adv\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-lock-exec-room-skips-item-locks",
+      "description": "Allow DeliverLockExecRoom before DeliverLockItems completes (violating quiet_wake.go:286-292), delivering routine wake without item locks",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "EnqueueWake",
+        "DeliverRecheckLocksChanged",
+        "DeliverLockExecRoom",
+        "DeliverCommit"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ \\/ (dPhase \\in {\"tx_begin\", \"locks_ready\"} /\\ dCheckedItems = DeliverNeededItems /\\ dWantRoutine)\n",
+          "replace": "  /\\ \\/ (dPhase \\in {\"tx_begin\", \"locks_ready\"} /\\ dWantRoutine)\n"
         }
       ]
     },
     {
       "id": "deliver-lock-room-skips-item-locks",
-      "description": "Allow DeliverLockRoom before all required tracking items are locked (violating quiet_wake.go:286-294, causing false deletion of valid open tracking wakes)",
+      "description": "Allow DeliverLockRoom before DeliverLockItems completes (violating quiet_wake.go:286-294, causing false deletion of valid open tracking wakes)",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -107,8 +122,8 @@
       ],
       "replacements": [
         {
-          "find": "DeliverLockRoom ==\n  /\\ dPhase \\in {\"tx_begin\", \"locks_ready\"}\n  /\\ dCheckedItems = DeliverNeededItems\n",
-          "replace": "DeliverLockRoom ==\n  /\\ dPhase \\in {\"tx_begin\", \"locks_ready\"}\n"
+          "find": "  /\\ \\/ (dPhase \\in {\"tx_begin\", \"locks_ready\"} /\\ dCheckedItems = DeliverNeededItems /\\ ~dWantRoutine)\n",
+          "replace": "  /\\ \\/ (dPhase \\in {\"tx_begin\", \"locks_ready\"} /\\ ~dWantRoutine)\n"
         }
       ]
     },
@@ -124,35 +139,35 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ (~dWantRoutine \\/ \"exec_room\" \\in dHeldLocks)\n  /\\ \"room_wake_adv\" \\notin dHeldLocks\n",
-          "replace": "  /\\ \"room_wake_adv\" \\notin dHeldLocks\n"
+          "find": "  /\\ \\/ (dPhase \\in {\"tx_begin\", \"locks_ready\"} /\\ dCheckedItems = DeliverNeededItems /\\ ~dWantRoutine)\n     \\/ (dPhase = \"routine_locked\")\n",
+          "replace": "  /\\ \\/ (dPhase \\in {\"tx_begin\", \"locks_ready\"} /\\ dCheckedItems = DeliverNeededItems)\n     \\/ (dPhase = \"routine_locked\")\n"
         }
       ]
     },
     {
-      "id": "deliver-item-lock-ignores-tracking-excl",
-      "description": "Drop FOR SHARE vs FOR NO KEY UPDATE exclusion check in DeliverLockItemFor",
+      "id": "deliver-items-ignore-tracking-excl",
+      "description": "Drop FOR SHARE vs FOR NO KEY UPDATE exclusion check in DeliverLockItems",
       "expectedViolation": "LockGraphAcyclic",
-      "expectedTraceActionSequence": ["TrackingLockItem", "DeliverLockItem"],
+      "expectedTraceActionSequence": ["TrackingLockItems", "DeliverLockItems"],
       "replacements": [
         {
-          "find": "DeliverLockItemFor(ti) ==\n  /\\ dPhase = \"tx_begin\"\n  /\\ ti \\in Items /\\ ti = NextDeliverItem\n  /\\ ItemLock(ti) \\notin tHeldLocks\n",
-          "replace": "DeliverLockItemFor(ti) ==\n  /\\ dPhase = \"tx_begin\"\n  /\\ ti \\in Items /\\ ti = NextDeliverItem\n"
+          "find": "  /\\ \\A ti \\in DeliverNeededItems : ItemLock(ti) \\notin tHeldLocks\n",
+          "replace": "  /\\ TRUE\n"
         }
       ]
     },
     {
-      "id": "deliver-suspend-unavail-ignores-routine-lock",
-      "description": "Drop RoutineLock(r1) conflict wait in suspendUnavailableWake (wake_guard.go:166)",
-      "expectedViolation": "LockOrderPreserved",
+      "id": "deliver-lock-routine-ignores-tracking-excl",
+      "description": "Drop RoutineLock(r1) conflict wait in DeliverLockRoutine (wake_guard.go:45,166)",
+      "expectedViolation": "LockGraphAcyclic",
       "expectedTraceActionSequence": [
         "TrackingLockRoutine",
-        "DeliverSuspendUnavailable"
+        "DeliverLockRoutine"
       ],
       "replacements": [
         {
-          "find": "DeliverSuspendUnavailable ==\n  /\\ dPhase = \"suspending_unavail\"\n  /\\ \"routine_r1\" \\notin tHeldLocks\n  /\\ \"room_wake_adv\" \\notin tHeldLocks\n",
-          "replace": "DeliverSuspendUnavailable ==\n  /\\ dPhase = \"suspending_unavail\"\n  /\\ \"room_wake_adv\" \\notin tHeldLocks\n"
+          "find": "  /\\ (routineState = \"deleted\" \\/ \"routine_r1\" \\notin tHeldLocks)\n",
+          "replace": "  /\\ TRUE\n"
         }
       ]
     },
@@ -169,14 +184,14 @@
       ]
     },
     {
-      "id": "tracking-item-lock-ignores-deliver-share",
-      "description": "Drop FOR NO KEY UPDATE vs FOR SHARE exclusion check in TrackingLockItemFor",
+      "id": "tracking-items-ignore-deliver-share",
+      "description": "Drop FOR NO KEY UPDATE vs FOR SHARE exclusion check in TrackingLockItems",
       "expectedViolation": "LockGraphAcyclic",
-      "expectedTraceActionSequence": ["DeliverLockItem", "TrackingLockItem"],
+      "expectedTraceActionSequence": ["DeliverLockItems", "TrackingLockItems"],
       "replacements": [
         {
-          "find": "TrackingLockItemFor(ti) ==\n  /\\ tPhase = \"locking_items\"\n  /\\ ti \\in Items /\\ ti = NextTrackingItem\n  /\\ ItemLock(ti) \\notin dHeldLocks\n",
-          "replace": "TrackingLockItemFor(ti) ==\n  /\\ tPhase = \"locking_items\"\n  /\\ ti \\in Items /\\ ti = NextTrackingItem\n"
+          "find": "  /\\ \\A ti \\in tTargets : ItemLock(ti) \\notin dHeldLocks\n",
+          "replace": "  /\\ TRUE\n"
         }
       ]
     },
@@ -186,13 +201,13 @@
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "TrackingStartApply",
-        "TrackingLockItem",
+        "TrackingLockItems",
         "TrackingLockRoutine",
         "TrackingCommit"
       ],
       "replacements": [
         {
-          "find": "               itemState[ti] /= \"open\" \\/ (ti = \"t1\" /\\ routineState = \"enabled\")))\n",
+          "find": "               itemState[ti] /= \"open\" \\/ (ti = \"t1\" /\\ routineState = \"enabled\" /\\ roomState /= \"deleted\")))\n",
           "replace": "               itemState[ti] /= \"open\"))\n"
         }
       ]
@@ -208,8 +223,8 @@
       ],
       "replacements": [
         {
-          "find": "               itemState[ti] /= \"open\" \\/ (ti = \"t1\" /\\ routineState = \"enabled\")))\n",
-          "replace": "               ~IsItemOpen(itemState[ti]) \\/ (ti = \"t1\" /\\ routineState = \"enabled\")))\n"
+          "find": "               itemState[ti] /= \"open\" \\/ (ti = \"t1\" /\\ routineState = \"enabled\" /\\ roomState /= \"deleted\")))\n",
+          "replace": "               ~IsItemOpen(itemState[ti]) \\/ (ti = \"t1\" /\\ routineState = \"enabled\" /\\ roomState /= \"deleted\")))\n"
         }
       ]
     },
@@ -268,8 +283,8 @@
       ],
       "replacements": [
         {
-          "find": "       /\\ wakeState' = [w \\in Wakes |->\n            IF w \\in ready THEN \"delivered\"\n",
-          "replace": "       /\\ wakeState' = [w \\in Wakes |->\n            IF FALSE THEN \"delivered\"\n"
+          "find": "         nextWakeState == [w \\in Wakes |->\n            IF w \\in ready THEN \"delivered\"\n",
+          "replace": "         nextWakeState == [w \\in Wakes |->\n            IF FALSE THEN \"delivered\"\n"
         }
       ]
     },
@@ -280,8 +295,8 @@
       "expectedTraceActionSequence": ["DeliverCommit", "TrackingCommit"],
       "replacements": [
         {
-          "find": "              ELSE IF wakeState[w] = \"pending\" /\\ (\n                        WakeTrackingItem(wakeKind[w]) \\in stoppedItems \\/\n                        (stopR1 /\\ IsRoutineKind(wakeKind[w]))) THEN \"deleted\"\n",
-          "replace": "              ELSE IF wakeState[w] = \"delivered\" THEN \"pending\"\n              ELSE IF wakeState[w] = \"pending\" /\\ (\n                        WakeTrackingItem(wakeKind[w]) \\in stoppedItems \\/\n                        (stopR1 /\\ IsRoutineKind(wakeKind[w]))) THEN \"deleted\"\n"
+          "find": "            ELSE IF wakeState[w] = \"pending\" /\\ (\n                      WakeTrackingItem(wakeKind[w]) \\in stoppedItems \\/\n                      (stopR1 /\\ IsRoutineKind(wakeKind[w]))) THEN \"deleted\"\n",
+          "replace": "            ELSE IF wakeState[w] = \"delivered\" THEN \"pending\"\n            ELSE IF wakeState[w] = \"pending\" /\\ (\n                      WakeTrackingItem(wakeKind[w]) \\in stoppedItems \\/\n                      (stopR1 /\\ IsRoutineKind(wakeKind[w]))) THEN \"deleted\"\n"
         }
       ]
     },
@@ -297,14 +312,14 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ RequiredLockIds(LivePendingWakes) = dWantIds\n  /\\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount\n",
-          "replace": "  /\\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount\n"
+          "find": "  /\\ RequiredLockIds(LivePendingOrder) = dWantIds\n  /\\ RequiredRebuildOwners(LivePendingOrder) = dWantRebuildOwners\n",
+          "replace": "  /\\ RequiredRebuildOwners(LivePendingOrder) = dWantRebuildOwners\n"
         }
       ]
     },
     {
       "id": "deliver-bypass-lock-recheck-rebuild",
-      "description": "Drop RequiredRebuildCount equality check in DeliverCommit (quiet_wake.go:312), delivering legacy plan without locking owner items",
+      "description": "Drop RequiredRebuildOwners equality check in DeliverCommit (quiet_wake.go:312), delivering legacy plan without locking owner items",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -314,8 +329,8 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ RequiredLockIds(LivePendingWakes) = dWantIds\n  /\\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n",
-          "replace": "  /\\ RequiredLockIds(LivePendingWakes) = dWantIds\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n"
+          "find": "  /\\ RequiredLockIds(LivePendingOrder) = dWantIds\n  /\\ RequiredRebuildOwners(LivePendingOrder) = dWantRebuildOwners\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n",
+          "replace": "  /\\ RequiredLockIds(LivePendingOrder) = dWantIds\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n"
         }
       ]
     },
@@ -524,7 +539,7 @@
       ],
       "replacements": [
         {
-          "find": "       [] wakeKind[w] = \"plan_legacy\" ->\n            /\\ dOpenItems /= {}\n            /\\ (w = \"w1\" \\/ ~LegacyConsumedByW1(pending))\n",
+          "find": "       [] wakeKind[w] = \"plan_legacy\" ->\n            /\\ dOpenItems /= {}\n            /\\ w = FirstAdmittedLegacy(ord, pending)\n",
           "replace": "       [] wakeKind[w] = \"plan_legacy\" ->\n            /\\ dOpenItems /= {}\n"
         }
       ]
@@ -634,7 +649,7 @@
       "replacements": [
         {
           "find": "  IN u1 \\o u2 \\o n1 \\o n2\n",
-          "replace": "  IN (IF \"w1\" \\in ready THEN <<\"w1\">> ELSE <<>>) \\o (IF \"w2\" \\in ready THEN <<\"w2\">> ELSE <<>>)\n"
+          "replace": "  IN (IF Len(ord) >= 1 /\\ ord[1] \\in ready THEN <<ord[1]>> ELSE <<>>) \\o (IF Len(ord) >= 2 /\\ ord[2] \\in ready THEN <<ord[2]>> ELSE <<>>)\n"
         }
       ]
     },
@@ -662,7 +677,7 @@
       "replacements": [
         {
           "find": "  /\\ UNCHANGED <<dbVars, envVars, dVars, tVars, deliverOps>>\n\nEnqueueRejectInvalid ==\n",
-          "replace": "  /\\ wakeState' = [wakeState EXCEPT ![\"w1\"] = \"pending\"]\n  /\\ UNCHANGED <<itemState, itemRev, revSeq, routineState, wakeKind, wakeRunState, deliverCount, envVars, dVars, tVars, deliverOps>>\n\nEnqueueRejectInvalid ==\n"
+          "replace": "  /\\ wakeState' = [wakeState EXCEPT ![\"w1\"] = \"pending\"]\n  /\\ pendingOrder' = Append(pendingOrder, \"w1\")\n  /\\ UNCHANGED <<itemState, itemRev, revSeq, routineState, wakeKind, wakeRunState, deliverCount, envVars, dVars, tVars, deliverOps>>\n\nEnqueueRejectInvalid ==\n"
         }
       ]
     },
@@ -696,8 +711,8 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ wakeState' = [w \\in Wakes |-> IF wakeState[w] = \"pending\" /\\ IsRoutineKind(wakeKind[w]) THEN \"deleted\" ELSE wakeState[w]]\n",
-          "replace": "  /\\ wakeState' = wakeState\n"
+          "find": "  /\\ LET nextWakeState == [w \\in Wakes |-> IF wakeState[w] = \"pending\" /\\ IsRoutineKind(wakeKind[w]) THEN \"deleted\" ELSE wakeState[w]]\n",
+          "replace": "  /\\ LET nextWakeState == wakeState\n"
         }
       ]
     },
