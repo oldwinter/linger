@@ -21,16 +21,17 @@ const SAFE_URI_TOKEN_RE =
 const UNSAFE_URI_SCHEME_RE = /^(?:javascript|data|vbscript):/iu;
 const WINDOWS_SHORT_NAME_SEGMENT_RE =
   /^[A-Za-z0-9_-]{1,6}~[1-9][0-9]{0,5}(?:\.[A-Za-z0-9_-]{1,3})?$/u;
-const SAFE_TEAMHUB_VERSIONED_ID_RE =
-  /^[a-z][a-z0-9_-]*\.v[0-9]+:[A-Za-z0-9_-]+$/u;
+const SAFE_DECISION_ID_RE = /^dec\.v[0-9]+:[A-Za-z0-9_-]+$/u;
 const SAFE_TEAMHUB_STATE_VERSION_RE =
-  /^(?:mmemo1|mtrans1|mspk1|mhide1|galv1|roomarc1):[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$/u;
+  /^(?:mmemo1|mtrans1|mspk1|mhide1|galv1|galitemv1|galrav1|roomarc1|roomupd1|roomv1|wannov1|pwidv1):[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$/u;
 const SAFE_ISO_8601_TIMESTAMP_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+const SAFE_MODEL_TAG_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._/-]+:[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const ADS_NAMED_STREAM_RE = /:(?:\$data|zone\.identifier)(?:$|[^A-Za-z0-9_])/iu;
 const ADS_DOT_BEFORE_COLON_RE = /[^:\s]+\.[^:\s]+:/u;
-const ADS_DOT_AFTER_COLON_RE = /:[^:\s]*\.[A-Za-z0-9_$]+/u;
-const ADS_STREAM_TYPE_RE = /(?:^|\s)[^:\s]+:[^:\s]*:\$?[A-Za-z]+(?:\s|$|=)/u;
+const MODEL_TAG_EXTENSION_DOT_RE = /\.[A-Za-z]/u;
+const PROSE_COLON_PREV_CHAR_RE = /[^\s:./\\]/u;
 const PATH_VALUE_FLAGS = new Set([
   "-o",
   "-f",
@@ -62,11 +63,50 @@ const PATH_VALUE_FLAGS = new Set([
 ]);
 const PATH_VALUE_FLAG_SUFFIX_RE = /^--[a-z0-9-]+-(?:file|path|dir|directory)$/u;
 const URI_CAPABLE_PATH_FLAGS = new Set(["--source"]);
+const MODEL_VALUE_FLAGS = new Set([
+  "--model",
+  "--model-id",
+  "--local-model-id",
+  "--default-model-id",
+]);
+const MODEL_POSITIONAL_GROUPS = new Set(["models", "local-models"]);
+const MODEL_POSITIONAL_ACTIONS = new Set([
+  "load",
+  "unload",
+  "cancel",
+  "download",
+  "remove",
+  "pull",
+  "show",
+  "info",
+]);
+const PROSE_VALUE_FLAGS = new Set([
+  "--display-name",
+  "--rationale",
+  "--reason",
+  "--title",
+  "--summary",
+  "--description",
+  "--note",
+  "--content",
+  "--message",
+  "--query",
+  "--name",
+  "--text",
+]);
 
 interface SuggestedCommandToken {
   readonly prefix: string;
   readonly value: string;
   readonly quote: "'" | '"' | null;
+}
+
+interface TokenValidationContext {
+  readonly quote: "'" | '"' | null;
+  readonly isPathValue: boolean;
+  readonly allowSafeUri: boolean;
+  readonly isModelValue: boolean;
+  readonly isProseValue: boolean;
 }
 
 export function isSafeSuggestedDisplayName(value: string): boolean {
@@ -78,8 +118,12 @@ export function isSafeSuggestedDisplayName(value: string): boolean {
   );
 }
 
+function normalizeLongFlag(flag: string): string {
+  return flag.startsWith("--") ? flag.toLowerCase() : flag;
+}
+
 function isPathValueFlag(flag: string): boolean {
-  const normalized = flag.startsWith("--") ? flag.toLowerCase() : flag;
+  const normalized = normalizeLongFlag(flag);
   return (
     PATH_VALUE_FLAGS.has(normalized) ||
     PATH_VALUE_FLAG_SUFFIX_RE.test(normalized)
@@ -87,8 +131,26 @@ function isPathValueFlag(flag: string): boolean {
 }
 
 function isUriCapablePathFlag(flag: string): boolean {
-  const normalized = flag.startsWith("--") ? flag.toLowerCase() : flag;
-  return URI_CAPABLE_PATH_FLAGS.has(normalized);
+  return URI_CAPABLE_PATH_FLAGS.has(normalizeLongFlag(flag));
+}
+
+function isModelValueFlag(flag: string): boolean {
+  return MODEL_VALUE_FLAGS.has(normalizeLongFlag(flag));
+}
+
+function isProseValueFlag(flag: string): boolean {
+  return PROSE_VALUE_FLAGS.has(normalizeLongFlag(flag));
+}
+
+type KnownValueFlagKind = "path" | "uri_path" | "model" | "prose" | null;
+
+function classifyKnownFlag(flag: string): KnownValueFlagKind {
+  if (isPathValueFlag(flag)) {
+    return isUriCapablePathFlag(flag) ? "uri_path" : "path";
+  }
+  if (isModelValueFlag(flag)) return "model";
+  if (isProseValueFlag(flag)) return "prose";
+  return null;
 }
 
 function isValidWindowsShortPathSegment(segment: string): boolean {
@@ -112,7 +174,11 @@ function hasOnlySafeWindowsShortPathTildes(token: string): boolean {
 }
 
 function isValidWindowsDrivePathColon(value: string): boolean {
-  return WINDOWS_DRIVE_PREFIX_RE.test(value) && value.indexOf(":", 2) === -1;
+  return (
+    WINDOWS_DRIVE_PREFIX_RE.test(value) &&
+    !value.includes("//") &&
+    value.indexOf(":", 2) === -1
+  );
 }
 
 function isSafeLocalWindowsDriveBackslashPath(value: string): boolean {
@@ -127,81 +193,157 @@ function isSafeLocalWindowsDriveBackslashPath(value: string): boolean {
   );
 }
 
-function hasUniversalNtfsAdsPattern(
-  rawValue: string,
-  candidate: string,
-): boolean {
-  if (candidate.startsWith(":") || candidate.includes("::")) {
-    return true;
-  }
-  if (ADS_NAMED_STREAM_RE.test(candidate)) {
-    return true;
-  }
+function isSafeModelTagToken(value: string): boolean {
   if (
-    ADS_DOT_BEFORE_COLON_RE.test(candidate) &&
-    !SAFE_TEAMHUB_VERSIONED_ID_RE.test(rawValue)
+    !SAFE_MODEL_TAG_RE.test(value) ||
+    value.includes("..") ||
+    value.includes("//") ||
+    ADS_NAMED_STREAM_RE.test(value)
   ) {
-    return true;
+    return false;
   }
-  if (
-    ADS_DOT_AFTER_COLON_RE.test(candidate) &&
-    !SAFE_ISO_8601_TIMESTAMP_RE.test(rawValue)
-  ) {
-    return true;
-  }
-  if (
-    ADS_STREAM_TYPE_RE.test(candidate) &&
-    !SAFE_TEAMHUB_STATE_VERSION_RE.test(rawValue)
-  ) {
-    return true;
-  }
-  return false;
+  const colonIndex = value.indexOf(":");
+  const namePart = value.slice(0, colonIndex);
+  const lastSlash = namePart.lastIndexOf("/");
+  const modelLeaf = lastSlash === -1 ? namePart : namePart.slice(lastSlash + 1);
+  const tag = value.slice(colonIndex + 1);
+  return (
+    !MODEL_TAG_EXTENSION_DOT_RE.test(modelLeaf) &&
+    !MODEL_TAG_EXTENSION_DOT_RE.test(tag)
+  );
 }
 
-function hasUnsafePathSegment(
-  rawValue: string,
-  quote: "'" | '"' | null,
-  isPathValue: boolean,
-  allowSafeUri: boolean,
-): boolean {
+function isSafeProseColonValue(value: string): boolean {
+  const trimmedStart = value.trimStart();
+  if (
+    trimmedStart.startsWith(":") ||
+    WINDOWS_DRIVE_COLON_RE.test(trimmedStart) ||
+    ADS_NAMED_STREAM_RE.test(trimmedStart) ||
+    ADS_DOT_BEFORE_COLON_RE.test(trimmedStart)
+  ) {
+    return false;
+  }
+  const firstSlash = trimmedStart.indexOf("/");
+  if (firstSlash !== -1 && trimmedStart.indexOf(":", firstSlash) !== -1) {
+    return false;
+  }
+  let idx = value.indexOf(":");
+  while (idx !== -1) {
+    const prevCh = idx > 0 ? value[idx - 1] : undefined;
+    const nextCh = value[idx + 1];
+    if (
+      prevCh === undefined ||
+      !PROSE_COLON_PREV_CHAR_RE.test(prevCh) ||
+      nextCh !== " "
+    ) {
+      return false;
+    }
+    idx = value.indexOf(":", idx + 1);
+  }
+  return true;
+}
+
+function hasUnsafePathPrefix(rawValue: string): boolean {
   const candidate = rawValue.trimStart();
   // Reject UNC paths (\\host\share, //host/share, \/..., /\...), Windows
   // device/extended paths (\\?\..., \\.\..., //?/, //./), and root-relative
   // Windows paths (\Windows\..., /dir\file).
-  if (
+  return (
     candidate.startsWith("\\") ||
     UNC_OR_DEVICE_PREFIX_RE.test(candidate) ||
     (candidate.startsWith("/") && candidate.includes("\\"))
+  );
+}
+
+function hasUnsafePathPrefixRecursive(rawValue: string): boolean {
+  if (hasUnsafePathPrefix(rawValue)) return true;
+  const eqIndex = rawValue.indexOf("=");
+  const key = eqIndex > 0 ? rawValue.slice(0, eqIndex) : "";
+  if (
+    key.length > 0 &&
+    !key.includes("/") &&
+    !key.includes("\\") &&
+    !key.includes(":")
+  ) {
+    return hasUnsafePathPrefixRecursive(rawValue.slice(eqIndex + 1));
+  }
+  return false;
+}
+
+/**
+ * Fail-closed allowlist for any token value containing `:`. Every colon-bearing
+ * value is rejected unless it matches one of 5 narrow, explicitly justified
+ * categories:
+ *   (a) Safe local Windows drive path (`^[A-Za-z]:[\\/]` with no extra colons)
+ *   (b) Safe non-filesystem URI (`https://`, `http://`, `linger://`, `teamhub://`)
+ *       on non-path or URI-capable flags
+ *   (c) Unquoted verified TeamHub decision ID (`dec.vN:...`), state-version
+ *       token (`mmemo1:...`, `mtrans1:...`, `mspk1:...`, `mhide1:...`,
+ *       `galv1:...`, `galitemv1:...`, `galrav1:...`, `roomarc1:...`,
+ *       `roomupd1:...`, `roomv1:...`, `wannov1:...`, `pwidv1:...`), or
+ *       ISO-8601 timestamp, strictly outside path flags
+ *   (d) Unquoted model/tag identifier strictly in explicit model contexts
+ *   (e) Double-quoted prose colons (`": "`) strictly in explicit prose flags
+ */
+function isAllowedColonToken(
+  rawValue: string,
+  ctx: TokenValidationContext,
+): boolean {
+  const candidate = rawValue.trimStart();
+  if (
+    UNSAFE_URI_SCHEME_RE.test(candidate) ||
+    candidate.startsWith(":") ||
+    candidate.includes("::")
+  ) {
+    return false;
+  }
+
+  // (b) Explicit non-filesystem URI schemes.
+  if (candidate.includes("://")) {
+    return ctx.allowSafeUri && SAFE_URI_TOKEN_RE.test(rawValue);
+  }
+
+  // (a) Safe local Windows drive path (`C:\...` or `C:/...`, single colon only).
+  if (isValidWindowsDrivePathColon(rawValue)) {
+    return true;
+  }
+
+  // Path flags and single-quoted tokens accept ONLY (a) and URI-capable (b).
+  if (ctx.isPathValue || ctx.quote === "'") {
+    return false;
+  }
+
+  // (d) Model/tag identifiers strictly in explicit unquoted model contexts.
+  if (ctx.quote === null && ctx.isModelValue && isSafeModelTagToken(rawValue)) {
+    return true;
+  }
+
+  // Reject Windows drive-relative colons (C:foo) and slash-then-colon paths.
+  if (WINDOWS_DRIVE_COLON_RE.test(candidate)) {
+    return false;
+  }
+  const firstSlash = candidate.indexOf("/");
+  if (firstSlash !== -1 && candidate.indexOf(":", firstSlash) !== -1) {
+    return false;
+  }
+
+  // (c) Unquoted verified TeamHub structured IDs, state versions, and ISO-8601 timestamps.
+  if (
+    ctx.quote === null &&
+    (SAFE_DECISION_ID_RE.test(rawValue) ||
+      SAFE_TEAMHUB_STATE_VERSION_RE.test(rawValue) ||
+      SAFE_ISO_8601_TIMESTAMP_RE.test(rawValue))
   ) {
     return true;
   }
 
-  if (candidate.includes(":")) {
-    if (UNSAFE_URI_SCHEME_RE.test(candidate)) {
-      return true;
-    }
-    if (candidate.includes("://")) {
-      // Allow only explicit non-filesystem URI schemes on non-path arguments
-      // (or URI-capable flags such as --source), with a non-empty authority
-      // and no leading/trailing spaces, backslashes, or tildes.
-      return !allowSafeUri || !SAFE_URI_TOKEN_RE.test(rawValue);
-    }
-    // Inside single-quoted tokens or explicit path-flag values, colons are
-    // valid ONLY as a Windows drive-letter prefix (C:\... or C:/...) with zero
-    // additional NTFS ADS colons.
-    if (quote === "'" || isPathValue) {
-      return !isValidWindowsDrivePathColon(rawValue);
-    }
-    if (WINDOWS_DRIVE_COLON_RE.test(candidate)) {
-      return !isValidWindowsDrivePathColon(rawValue);
-    }
-    const firstSlash = candidate.indexOf("/");
-    if (firstSlash !== -1 && candidate.indexOf(":", firstSlash) !== -1) {
-      return true;
-    }
-    if (hasUniversalNtfsAdsPattern(rawValue, candidate)) {
-      return true;
-    }
+  // (e) Double-quoted prose colons strictly in explicit non-path text flags.
+  if (
+    ctx.quote === '"' &&
+    ctx.isProseValue &&
+    isSafeProseColonValue(rawValue)
+  ) {
+    return true;
   }
 
   return false;
@@ -209,46 +351,49 @@ function hasUnsafePathSegment(
 
 function hasUnsafeTokenValue(
   rawValue: string,
-  quote: "'" | '"' | null,
-  isPathValue: boolean,
-  allowSafeUri: boolean,
+  ctx: TokenValidationContext,
 ): boolean {
-  const eqIndex = rawValue.indexOf("=");
-  const key = eqIndex > 0 ? rawValue.slice(0, eqIndex) : "";
-  const isCleanAssignment =
-    key.length > 0 &&
-    !key.includes("/") &&
-    !key.includes("\\") &&
-    !key.includes(":");
-
-  if (quote === null && isCleanAssignment) {
-    const rest = rawValue.slice(eqIndex + 1);
-    const keyIsPathFlag = isPathValueFlag(key);
-    const childIsPathValue = isPathValue || keyIsPathFlag;
-    const childAllowSafeUri =
-      allowSafeUri && (!keyIsPathFlag || isUriCapablePathFlag(key));
-    return (
-      hasUnsafePathSegment(key, null, false, true) ||
-      hasUnsafeTokenValue(rest, null, childIsPathValue, childAllowSafeUri)
-    );
-  }
-
-  if (hasUnsafePathSegment(rawValue, quote, isPathValue, allowSafeUri)) {
+  if (hasUnsafePathPrefixRecursive(rawValue)) {
     return true;
   }
 
-  if (isCleanAssignment) {
-    const rest = rawValue.slice(eqIndex + 1);
-    const keyIsPathFlag = isPathValueFlag(key);
-    const childIsPathValue = isPathValue || keyIsPathFlag;
-    const childAllowSafeUri =
-      allowSafeUri && (!keyIsPathFlag || isUriCapablePathFlag(key));
-    return hasUnsafeTokenValue(
-      rest,
-      quote,
-      childIsPathValue,
-      childAllowSafeUri,
-    );
+  if (ctx.quote === null) {
+    const eqIndex = rawValue.indexOf("=");
+    const key = eqIndex > 0 ? rawValue.slice(0, eqIndex) : "";
+    const isCleanKey =
+      key.length > 0 &&
+      !key.includes("/") &&
+      !key.includes("\\") &&
+      !key.includes(":");
+
+    if (
+      isCleanKey &&
+      key.startsWith("-") &&
+      !ctx.isPathValue &&
+      !ctx.isModelValue
+    ) {
+      const rest = rawValue.slice(eqIndex + 1);
+      const keyIsPathFlag = isPathValueFlag(key);
+      const childIsPathValue = ctx.isPathValue || keyIsPathFlag;
+      const childCtx: TokenValidationContext = {
+        quote: null,
+        isPathValue: childIsPathValue,
+        allowSafeUri:
+          ctx.allowSafeUri && (!keyIsPathFlag || isUriCapablePathFlag(key)),
+        isModelValue: !childIsPathValue && isModelValueFlag(key),
+        isProseValue: false,
+      };
+      return rest.includes(":") && !isAllowedColonToken(rest, childCtx);
+    }
+
+    if (isCleanKey && ctx.isPathValue) {
+      const rest = rawValue.slice(eqIndex + 1);
+      return rest.includes(":") && !isAllowedColonToken(rest, ctx);
+    }
+  }
+
+  if (rawValue.includes(":")) {
+    return !isAllowedColonToken(rawValue, ctx);
   }
 
   return false;
@@ -343,14 +488,15 @@ function parseSuggestedCommandTokens(
  * metacharacters or PowerShell Unicode quotes/dashes, uses balanced
  * token-delimited quotes, forbids whitespace inside single-quoted tokens (which
  * Windows `cmd.exe` splits into separate arguments), rejects UNC/device/
- * root-relative paths and NTFS ADS or drive-relative colons across all quoting
- * styles and flags, preserves explicit non-filesystem URI-scheme arguments
- * (`https://`, `http://`, `linger://`, `teamhub://`) on non-path or
- * URI-capable flags, permits `\` strictly inside quoted safe local Windows
- * drive paths (`^[A-Za-z]:\\` with no consecutive `\\`, no trailing `\`, no
- * embedded quotes, and no extra colons), and permits `~` strictly inside valid
- * Windows 8.3 short-name path segments within quoted local Windows drive paths
- * (e.g. `RUNNER~1`, `ADMINI~1`, `PROGRA~1`).
+ * root-relative paths, enforces a strict fail-closed allowlist for any colon
+ * (local Windows drive paths, non-filesystem URIs on non-path/URI-capable
+ * flags, unquoted verified TeamHub decision/state-version/ISO-8601 tokens,
+ * unquoted model tags strictly in model contexts, and double-quoted prose
+ * colons `": "` strictly in explicit prose flags), permits `\` strictly inside
+ * quoted safe local Windows drive paths (`^[A-Za-z]:\\` with no consecutive
+ * `\\`, no trailing `\`, no embedded quotes, and no extra colons), and permits
+ * `~` strictly inside valid Windows 8.3 short-name path segments within quoted
+ * local Windows drive paths (e.g. `RUNNER~1`, `ADMINI~1`, `PROGRA~1`).
  */
 export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -366,14 +512,28 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   const tokens = parseSuggestedCommandTokens(trimmed);
   if (!tokens) return undefined;
 
+  const groupToken = tokens[1];
+  const actionToken = tokens[2];
+  const isModelPositionalCommand =
+    groupToken !== undefined &&
+    groupToken.prefix === "" &&
+    groupToken.quote === null &&
+    MODEL_POSITIONAL_GROUPS.has(groupToken.value) &&
+    actionToken !== undefined &&
+    actionToken.prefix === "" &&
+    actionToken.quote === null &&
+    MODEL_POSITIONAL_ACTIONS.has(actionToken.value);
+
+  let prevFlagKind: KnownValueFlagKind = null;
+
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
-    const prev = i > 0 ? tokens[i - 1] : undefined;
 
     if (token.prefix.length > 0) {
       if (
         token.prefix.startsWith("@") ||
-        hasUnsafeTokenValue(token.prefix, null, false, true)
+        token.prefix.includes(":") ||
+        hasUnsafePathPrefixRecursive(token.prefix)
       ) {
         return undefined;
       }
@@ -382,19 +542,38 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
     }
 
     const prevIsPathFlag =
-      prev !== undefined &&
-      prev.prefix === "" &&
-      prev.quote === null &&
-      isPathValueFlag(prev.value);
-    const prefixFlag = token.prefix.includes("=")
+      prevFlagKind === "path" || prevFlagKind === "uri_path";
+    const prevAllowsSafeUri = prevFlagKind !== "path";
+    const prevIsModelFlag = prevFlagKind === "model";
+    const prevIsProseFlag = prevFlagKind === "prose";
+
+    const outerPrefixFlag = token.prefix.includes("=")
       ? token.prefix.slice(0, token.prefix.indexOf("="))
       : token.prefix;
-    const prefixIsPathFlag = isPathValueFlag(prefixFlag);
+    const prefixIsPathFlag = isPathValueFlag(outerPrefixFlag);
+    const prefixAllowsSafeUri =
+      !prefixIsPathFlag || isUriCapablePathFlag(outerPrefixFlag);
+    const prefixIsProseFlag =
+      !token.prefix.includes("=") && isProseValueFlag(token.prefix);
+
     const isPathValue = prevIsPathFlag || prefixIsPathFlag;
-    const allowSafeUri =
-      !isPathValue ||
-      ((!prevIsPathFlag || isUriCapablePathFlag(prev.value)) &&
-        (!prefixIsPathFlag || isUriCapablePathFlag(prefixFlag)));
+    const allowSafeUri = prevAllowsSafeUri && prefixAllowsSafeUri;
+    const isModelPositional =
+      i === 3 &&
+      isModelPositionalCommand &&
+      token.prefix === "" &&
+      token.quote === null &&
+      !token.value.startsWith("-") &&
+      !token.value.includes("=");
+    const isModelValue =
+      !isPathValue &&
+      token.quote === null &&
+      token.prefix === "" &&
+      (prevIsModelFlag || isModelPositional);
+    const isProseValue =
+      !isPathValue &&
+      token.quote === '"' &&
+      (prevIsProseFlag || prefixIsProseFlag);
 
     if (
       token.value.includes("\\") &&
@@ -415,10 +594,21 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
     }
 
     if (
-      hasUnsafeTokenValue(token.value, token.quote, isPathValue, allowSafeUri)
+      hasUnsafeTokenValue(token.value, {
+        quote: token.quote,
+        isPathValue,
+        allowSafeUri,
+        isModelValue,
+        isProseValue,
+      })
     ) {
       return undefined;
     }
+
+    prevFlagKind =
+      prevFlagKind === null && token.prefix === "" && token.quote === null
+        ? classifyKnownFlag(token.value)
+        : null;
   }
 
   return trimmed;
