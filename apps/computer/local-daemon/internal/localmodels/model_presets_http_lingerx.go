@@ -1294,6 +1294,9 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		"clamped_count", len(clamped),
 		"degraded_count", len(v2Report.UnsupportedFields),
 	)
+	if opts.Library != nil && saved.IdleTTLSeconds != nil && *saved.IdleTTLSeconds > 0 {
+		opts.Library.ensureIdleSweeperRunning()
+	}
 	writeLocalModelsControlOK(w, ModelPresetSaveResponse{
 		ModelPresetView: ModelPresetView{
 			ModelID:                          modelID,

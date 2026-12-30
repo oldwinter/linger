@@ -432,7 +432,6 @@ func New(options Options) *Library {
 	if handle == nil {
 		handle = NewToolHandle(options.Tool)
 	}
-	initialTool := handle.Current()
 	library := &Library{
 		stateDirectory: strings.TrimSpace(options.StateDirectory), remote: make(map[string]*remoteLoad), remoteChecks: make(map[string]chan struct{}),
 		toolHandle: handle, backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
@@ -514,7 +513,7 @@ func New(options Options) *Library {
 		// Output files of jobs a previous Daemon started are no longer read.
 		_ = os.RemoveAll(library.jobDirectory)
 	}
-	if initialTool != nil || len(library.backends) > 0 {
+	if idleUnloadTTL > 0 || library.hasPerModelIdleTTLPolicy() {
 		library.ensureIdleSweeperRunning()
 	}
 	return library
@@ -4987,11 +4986,16 @@ func (l *Library) runBackendLoadActionWithOptions(
 			l.bumpLoadCommitEpochLocked(modelID)
 			l.mu.Unlock()
 			l.Refresh(parentCtx)
+			jitAutoLoadCommitted := false
 			l.mu.Lock()
 			if row := l.rowByIDLocked(modelID); row != nil && row.State == "loaded" {
 				l.setJITModelOriginLocked(modelID, opts.ensureOrigin)
+				jitAutoLoadCommitted = opts.ensureOrigin
 			}
 			l.mu.Unlock()
+			if jitAutoLoadCommitted {
+				l.ensureIdleSweeperRunning()
+			}
 			l.syncModelIdleTTLToBackend(parentCtx, modelID)
 			// Reset the crash breaker only for an explicit manual load whose
 			// settled refresh confirms "loaded"; an ensure-origin success
@@ -6243,6 +6247,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 		return
 	}
+	jitAutoLoadCommitted := false
 	l.mu.Lock()
 	clearOwnedJobLocked()
 	wasCancelledDownload := l.cancelledDownloads[action.Model]
@@ -6252,6 +6257,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
 		if row := l.rowByIDLocked(action.Model); row != nil && row.State == "loaded" {
 			l.setJITModelOriginLocked(action.Model, opts.ensureOrigin)
+			jitAutoLoadCommitted = opts.ensureOrigin
 		}
 		delete(l.piInstances, action.Model)
 		l.touchActivityLocked(action.Model)
@@ -6271,6 +6277,9 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 	}
 	l.mu.Unlock()
+	if jitAutoLoadCommitted {
+		l.ensureIdleSweeperRunning()
+	}
 	if action.Name == ActionDownload || sawDownloadPhase {
 		transferState := "failed"
 		if final != nil && final.Event == "result" {

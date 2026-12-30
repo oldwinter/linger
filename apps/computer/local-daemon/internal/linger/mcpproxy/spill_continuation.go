@@ -23,6 +23,7 @@ func RegisterSpillOwner(path, scope string) {
 	spillOwners.Store(path, scope)
 }
 
+// UnregisterSpillOwner removes the operation scope for a spill artifact.
 func UnregisterSpillOwner(path string) { spillOwners.Delete(path) }
 
 var (

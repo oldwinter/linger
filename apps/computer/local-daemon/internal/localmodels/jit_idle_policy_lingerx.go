@@ -99,6 +99,7 @@ func (l *Library) HasIdleTTLOverride(id string) bool {
 	return preset != nil && preset.IdleTTLSeconds != nil && *preset.IdleTTLSeconds > 0
 }
 
+// IsJITModelOriginAuto reports whether a model was admitted by automatic JIT loading.
 func (l *Library) IsJITModelOriginAuto(id string) bool {
 	if l == nil {
 		return false

@@ -82,6 +82,7 @@ func FormatMaskedOutputNoticeWithSpill(keptBytes, originalBytes int, spillPath s
 	return FormatMaskedOutputNoticeWithCursor(keptBytes, keptBytes, originalBytes, spillPath, spillBytes, fallbackHint)
 }
 
+// FormatMaskedOutputNoticeWithCursor formats a bounded output notice with a continuation offset.
 func FormatMaskedOutputNoticeWithCursor(keptBytes, headBytes, originalBytes int, spillPath string, spillBytes int, fallbackHint string) string {
 	savedTokens := max(1, max(0, originalBytes-keptBytes)/4)
 	if spillPath != "" {

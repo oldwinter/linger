@@ -2,6 +2,26 @@ package localmodels
 
 import "time"
 
+func (l *Library) hasPerModelIdleTTLPolicy() bool {
+	if l == nil {
+		return false
+	}
+	store := l.PresetStore()
+	if store == nil {
+		return false
+	}
+	doc, err := store.List()
+	if err != nil {
+		return false
+	}
+	for _, preset := range doc.Presets {
+		if preset.IdleTTLSeconds != nil && *preset.IdleTTLSeconds > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // idleSweepTick derives a safe timer interval from the shortest active policy.
 // A zero daemon default still permits explicit model and JIT policies to wake
 // the sweeper without constructing a zero-duration ticker.

@@ -166,3 +166,27 @@ func TestE02FastPathReplacementAndIdleHealthThrottle(t *testing.T) {
 		t.Fatalf("health check throttle due=%v then=%v", firstDue, secondDue)
 	}
 }
+
+func TestE01IdleSweeperStartsOnDemandWhenTTLIsDisabled(t *testing.T) {
+	fake := newFakeTool(t)
+	lib := New(Options{Tool: &fake.tool, IdleUnloadTTL: -1})
+	defer lib.Close()
+	state := lib.tuningState()
+	state.mu.Lock()
+	started := state.sweeperStarted
+	state.mu.Unlock()
+	if started {
+		t.Fatal("idle sweeper started without a global or per-model TTL policy")
+	}
+	done := make(chan struct{})
+	go func() {
+		lib.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		lib.Close()
+		t.Fatal("library wait remained blocked without an idle sweeper demand")
+	}
+}
