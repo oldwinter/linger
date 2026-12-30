@@ -496,13 +496,12 @@ func resolveUploadOwner(
 	var err error
 	switch target.Kind {
 	case uploadDocumentContextRoom:
-		err = tx.QueryRow(ctx, `SELECT room.tenant_id,actor.id,room.id
-			FROM rooms room
-			JOIN actors actor ON actor.tenant_id=room.tenant_id
-			 AND actor.account_id=$2 AND actor.kind='human'
-			JOIN room_members member ON member.room_id=room.id AND member.actor_id=actor.id
-			WHERE room.id=$1 AND room.deletion_started_at IS NULL
-			FOR KEY SHARE OF room,member`, target.ContextID, accountID).Scan(&tenantID, &actorID, &contextID)
+		var row store.LockParticipatingRoomForDocumentUploadRow
+		row, err = store.New(tx).LockParticipatingRoomForDocumentUpload(ctx, store.LockParticipatingRoomForDocumentUploadParams{
+			AccountID: accountID,
+			RoomID:    target.ContextID,
+		})
+		tenantID, actorID, contextID = row.TenantID, row.ActorID, row.RoomID
 	case uploadDocumentContextTask:
 		var row store.LockVisibleWorkItemForDocumentUploadRow
 		row, err = store.New(tx).LockVisibleWorkItemForDocumentUpload(ctx, store.LockVisibleWorkItemForDocumentUploadParams{

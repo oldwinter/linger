@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type CreateDocumentInput struct {
@@ -123,27 +124,19 @@ func (s *Service) Create(ctx context.Context, input CreateDocumentInput) (Create
 	return CreateDocumentResult{Document: value}, nil
 }
 
-type createOwnerQuerier interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func resolveCreateOwner(ctx context.Context, tx createOwnerQuerier, accountID, requestedTenantID string, parentID *string, roomID string) (string, string, error) {
+func resolveCreateOwner(ctx context.Context, tx store.DBTX, accountID, requestedTenantID string, parentID *string, roomID string) (string, string, error) {
 	if roomID != "" {
-		var tenantID, actorID string
-		err := tx.QueryRow(ctx, `SELECT room.tenant_id,actor.id
-			FROM rooms room
-			JOIN actors actor ON actor.tenant_id=room.tenant_id
-			  AND actor.account_id=$2 AND actor.kind='human'
-			JOIN active_room_members member ON member.room_id=room.id
-			  AND member.tenant_id=room.tenant_id AND member.actor_id=actor.id
-			WHERE room.id=$1 AND room.deletion_started_at IS NULL`, roomID, accountID).Scan(&tenantID, &actorID)
+		row, err := store.New(tx).GetParticipatingRoomForDocumentCreate(ctx, store.GetParticipatingRoomForDocumentCreateParams{
+			RoomID:    roomID,
+			AccountID: accountID,
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", "", ErrNotFound
 		}
-		if requestedTenantID != "" && tenantID != requestedTenantID {
+		if requestedTenantID != "" && row.TenantID != requestedTenantID {
 			return "", "", ErrNotFound
 		}
-		return tenantID, actorID, err
+		return row.TenantID, row.ActorID, err
 	}
 	if parentID != nil {
 		var tenantID, actorID string

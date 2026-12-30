@@ -550,6 +550,11 @@ WHERE wi.id=$1::text
       WHERE caller.tenant_id=wi.tenant_id
         AND caller.account_id=$2::text
         AND caller.kind='human'
+        AND NOT EXISTS (
+            SELECT 1 FROM enterprise_memberships em
+            WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended', 'offboarded')
+              AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id))
+        )
         AND (
             wi.kind <> 'task'
             OR wi.created_by_actor_id=caller.id
@@ -563,15 +568,14 @@ WHERE wi.id=$1::text
                 SELECT 1
                 FROM work_item_room_links task_link
                 JOIN rooms task_room
-                  ON task_room.id=task_link.room_id
-                 AND task_room.tenant_id=wi.tenant_id
-                 AND task_room.deleted_at IS NULL
-                 AND task_room.deletion_started_at IS NULL
+                  ON task_room.id=task_link.room_id AND task_room.tenant_id=wi.tenant_id
+                 AND task_room.deleted_at IS NULL AND task_room.deletion_started_at IS NULL
+                 AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id=caller.id)
                 JOIN rooms task_access_room
                   ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
-                 AND task_access_room.tenant_id=wi.tenant_id
-                 AND task_access_room.deleted_at IS NULL
-                 AND task_access_room.deletion_started_at IS NULL
+                 AND task_access_room.tenant_id=wi.tenant_id AND task_access_room.parent_room_id IS NULL
+                 AND task_access_room.deleted_at IS NULL AND task_access_room.deletion_started_at IS NULL
+                 AND (task_access_room.side_chat_kind <> 'btw' OR task_access_room.owner_human_actor_id=caller.id)
                 JOIN active_room_members task_membership
                   ON task_membership.room_id=task_access_room.id
                  AND task_membership.tenant_id=wi.tenant_id
@@ -579,7 +583,7 @@ WHERE wi.id=$1::text
                 WHERE task_link.work_item_id=wi.id
                   AND task_link.tenant_id=wi.tenant_id
                   AND task_link.link_type IN ('origin', 'work')
-                  AND room_actor_participating(task_room.id, caller.id)
+                  AND room_actor_participating(task_access_room.id, caller.id)
             )
             OR EXISTS (
                 SELECT 1
@@ -680,6 +684,11 @@ WHERE wi.id=$1::text
       WHERE caller.tenant_id=wi.tenant_id
         AND caller.account_id=$2::text
         AND caller.kind='human'
+        AND NOT EXISTS (
+            SELECT 1 FROM enterprise_memberships em
+            WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended', 'offboarded')
+              AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id))
+        )
         AND (
             wi.kind <> 'task'
             OR wi.created_by_actor_id=caller.id
@@ -693,15 +702,14 @@ WHERE wi.id=$1::text
                 SELECT 1
                 FROM work_item_room_links task_link
                 JOIN rooms task_room
-                  ON task_room.id=task_link.room_id
-                 AND task_room.tenant_id=wi.tenant_id
-                 AND task_room.deleted_at IS NULL
-                 AND task_room.deletion_started_at IS NULL
+                  ON task_room.id=task_link.room_id AND task_room.tenant_id=wi.tenant_id
+                 AND task_room.deleted_at IS NULL AND task_room.deletion_started_at IS NULL
+                 AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id=caller.id)
                 JOIN rooms task_access_room
                   ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
-                 AND task_access_room.tenant_id=wi.tenant_id
-                 AND task_access_room.deleted_at IS NULL
-                 AND task_access_room.deletion_started_at IS NULL
+                 AND task_access_room.tenant_id=wi.tenant_id AND task_access_room.parent_room_id IS NULL
+                 AND task_access_room.deleted_at IS NULL AND task_access_room.deletion_started_at IS NULL
+                 AND (task_access_room.side_chat_kind <> 'btw' OR task_access_room.owner_human_actor_id=caller.id)
                 JOIN active_room_members task_membership
                   ON task_membership.room_id=task_access_room.id
                  AND task_membership.tenant_id=wi.tenant_id
@@ -709,7 +717,7 @@ WHERE wi.id=$1::text
                 WHERE task_link.work_item_id=wi.id
                   AND task_link.tenant_id=wi.tenant_id
                   AND task_link.link_type IN ('origin', 'work')
-                  AND room_actor_participating(task_room.id, caller.id)
+                  AND room_actor_participating(task_access_room.id, caller.id)
             )
             OR EXISTS (
                 SELECT 1
@@ -1652,6 +1660,11 @@ WITH caller AS MATERIALIZED (
     WHERE tenant_id=$1::text
       AND account_id=$18::text
       AND kind='human'
+      AND NOT EXISTS (
+          SELECT 1 FROM enterprise_memberships em
+          WHERE em.tenant_id=actors.tenant_id AND em.status IN ('suspended', 'offboarded')
+            AND (em.actor_id=actors.id OR (actors.account_id IS NOT NULL AND em.account_id=actors.account_id))
+      )
 ),
 owned_agents AS MATERIALIZED (
     SELECT registration.actor_id
@@ -1715,15 +1728,14 @@ WHERE wi.tenant_id=$1::text
           SELECT 1
           FROM work_item_room_links task_link
           JOIN rooms task_room
-            ON task_room.id=task_link.room_id
-           AND task_room.tenant_id=wi.tenant_id
-           AND task_room.deleted_at IS NULL
-           AND task_room.deletion_started_at IS NULL
+            ON task_room.id=task_link.room_id AND task_room.tenant_id=wi.tenant_id
+           AND task_room.deleted_at IS NULL AND task_room.deletion_started_at IS NULL
+           AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id=caller.id)
           JOIN rooms task_access_room
             ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
-           AND task_access_room.tenant_id=wi.tenant_id
-           AND task_access_room.deleted_at IS NULL
-           AND task_access_room.deletion_started_at IS NULL
+           AND task_access_room.tenant_id=wi.tenant_id AND task_access_room.parent_room_id IS NULL
+           AND task_access_room.deleted_at IS NULL AND task_access_room.deletion_started_at IS NULL
+           AND (task_access_room.side_chat_kind <> 'btw' OR task_access_room.owner_human_actor_id=caller.id)
           JOIN active_room_members task_membership
             ON task_membership.room_id=task_access_room.id
            AND task_membership.tenant_id=wi.tenant_id
@@ -1731,7 +1743,7 @@ WHERE wi.tenant_id=$1::text
           WHERE task_link.work_item_id=wi.id
             AND task_link.tenant_id=wi.tenant_id
             AND task_link.link_type IN ('origin', 'work')
-            AND room_actor_participating(task_room.id, caller.id)
+            AND room_actor_participating(task_access_room.id, caller.id)
       )
       OR EXISTS (
           SELECT 1

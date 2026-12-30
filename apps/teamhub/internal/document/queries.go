@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type listedDocument struct {
@@ -55,17 +57,6 @@ SELECT document.id,document.tenant_id,document.title,document.format,
                 AND coalesce(wiki.current_revision_id,'')<>''),
        ` + documentSizeBytesExprSQL + `,
        access.actor_id,clock_timestamp()`
-
-// effectiveDocumentSQL returns no row unless resolve_human_document_access_v2
-// grants the Account read access to the active Document.
-const effectiveDocumentSQL = effectiveDocumentSelectSQL + `
-FROM documents document
-CROSS JOIN LATERAL resolve_human_document_access_v2($1,document.id) access
-JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
-JOIN actors creator ON creator.id=document.creator_actor_id AND creator.tenant_id=document.tenant_id
-LEFT JOIN document_versions version ON version.id=document.current_version_id
-                                  AND version.tenant_id=document.tenant_id
-WHERE document.id=$2 AND document.status='active' AND access.can_read`
 
 // effectiveDocumentsSQL hydrates a batch of active readable Documents in input
 // array order via unnest WITH ORDINALITY using the set-based access resolver.
@@ -151,11 +142,76 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 	return value, nil
 }
 
+func buildEffectiveDocument(row store.GetEffectiveDocumentForHumanRow) (Document, error) {
+	value := Document{
+		ID:                   row.ID,
+		TenantID:             row.TenantID,
+		Title:                row.Title,
+		Format:               row.Format,
+		RepresentationFormat: row.RepresentationFormat,
+		Status:               row.Status,
+		CreatedAt:            row.CreatedAt.Time,
+		UpdatedAt:            row.EffectiveUpdatedAt.Time,
+		Owner:                Actor{ID: row.OwnerID, TenantID: row.TenantID, Kind: row.OwnerKind, DisplayName: row.OwnerDisplayName},
+		Creator:              Actor{ID: row.CreatorID, TenantID: row.TenantID, Kind: row.CreatorKind, DisplayName: row.CreatorDisplayName},
+		isEffectiveOwner:     row.IsEffectiveOwner,
+		SizeBytes:            row.SizeBytes,
+		currentActorID:       row.CurrentActorID,
+		readAt:               row.ReadAt.Time,
+		DraftCapability:      "none",
+		CanEditNativeContent: row.Format == "blocknote" && row.DraftAvailable,
+	}
+	if row.CurrentVersionID.Valid {
+		value.CurrentVersion = &VersionRef{
+			ID:            row.CurrentVersionID.String,
+			VersionNumber: int(row.CurrentVersionNumber.Int32),
+			SHA256:        row.CurrentVersionSha256.String,
+		}
+	}
+	if value.Format == "blocknote" && row.DraftAvailable {
+		value.DraftCapability = "read"
+		if row.CanWrite {
+			value.DraftCapability = "write"
+		}
+	}
+	active := value.Status == "active"
+	value.Capabilities = Capabilities{
+		Read: true, Write: row.CanWrite, Manage: row.CanManage, Delete: row.CanManage && active,
+		CanRestore: active && value.isEffectiveOwner && !row.HasAnyWikiPageBinding,
+		Duplicate:  active && !row.HasAnyWikiPageBinding,
+		Export:     active, Comment: row.CanComment, UseAsContext: active,
+	}
+	var err error
+	value.AccessV2, err = hydrateAccessV2(documentAccessProjection{
+		role:        row.ContentRole,
+		sourcesJSON: row.AccessSources,
+	})
+	if err != nil {
+		return Document{}, err
+	}
+	value.Capabilities.Delete = active && !row.HasAnyWikiPageBinding &&
+		(value.AccessV2.ContentRole == "owner" || value.AccessV2.ContentRole == "manager")
+	if row.IsActiveWikiPage {
+		value.Capabilities = Capabilities{Read: true}
+		value.DraftCapability = "read"
+		value.CanEditNativeContent = false
+	}
+	value.CanRollbackWikiVersion = active && row.IsActiveWikiPage && row.CanRollbackWikiVersion && value.CurrentVersion != nil
+	return value, nil
+}
+
 func get(ctx context.Context, tx pgx.Tx, accountID, documentID string) (Document, error) {
-	value, err := scanEffectiveDocument(tx.QueryRow(ctx, effectiveDocumentSQL, accountID, documentID))
+	row, err := store.New(tx).GetEffectiveDocumentForHuman(ctx, store.GetEffectiveDocumentForHumanParams{
+		AccountID:  accountID,
+		DocumentID: documentID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Document{}, ErrNotFound
 	}
+	if err != nil {
+		return Document{}, err
+	}
+	value, err := buildEffectiveDocument(row)
 	if err != nil {
 		return Document{}, err
 	}
@@ -165,6 +221,44 @@ func get(ctx context.Context, tx pgx.Tx, accountID, documentID string) (Document
 	}
 	value.From = from
 	return value, nil
+}
+
+// getManyStrict hydrates a page of active readable Documents using the strict
+// participating root-Room, non-deleting, /btw, and active enterprise guard.
+func getManyStrict(ctx context.Context, tx pgx.Tx, accountID string, documentIDs []string) ([]Document, error) {
+	if len(documentIDs) == 0 {
+		return make([]Document, 0), nil
+	}
+	rows, err := store.New(tx).GetEffectiveDocumentsForHuman(ctx, store.GetEffectiveDocumentsForHumanParams{
+		AccountID:   accountID,
+		DocumentIds: documentIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != len(documentIDs) {
+		return nil, ErrNotFound
+	}
+	items := make([]Document, 0, len(rows))
+	for _, row := range rows {
+		value, buildErr := buildEffectiveDocument(store.GetEffectiveDocumentForHumanRow(row))
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		items = append(items, value)
+	}
+	sourcesByDoc, err := listSourcesMany(ctx, tx, accountID, documentIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		if from := sourcesByDoc[items[i].ID]; from != nil {
+			items[i].From = append([]Source(nil), from...)
+		} else {
+			items[i].From = make([]Source, 0)
+		}
+	}
+	return items, nil
 }
 
 // getMany hydrates a page of active readable Documents in two batched queries
@@ -214,16 +308,17 @@ type documentAccessProjection struct {
 }
 
 func resolveAccessV2(ctx context.Context, tx pgx.Tx, accountID, documentID string) (*AccessEnvelopeV2, error) {
-	var projection documentAccessProjection
-	err := tx.QueryRow(ctx, `SELECT access.content_role,access.access_sources
-        FROM documents document
-        CROSS JOIN LATERAL resolve_human_document_access_v2($1,document.id) access
-        WHERE document.id=$2`, accountID, documentID).Scan(
-		&projection.role, &projection.sourcesJSON)
+	row, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  accountID,
+		DocumentID: documentID,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return hydrateAccessV2(projection)
+	return hydrateAccessV2(documentAccessProjection{
+		role:        row.ContentRole,
+		sourcesJSON: row.AccessSources,
+	})
 }
 
 func hydrateAccessV2(projection documentAccessProjection) (*AccessEnvelopeV2, error) {
@@ -329,71 +424,23 @@ func listSourcesMany(ctx context.Context, tx pgx.Tx, accountID string, documentI
 	if len(documentIDs) == 0 {
 		return map[string][]Source{}, nil
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT binding.document_id,
-		       binding.binding_kind,
-		       COALESCE(binding.room_id,binding.work_item_id,binding.wiki_id),
-		       COALESCE(room.name,item.title,'Personal Wiki'),
-		       COALESCE(wiki_page.page_key,'')
-		FROM document_context_bindings binding
-		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		                     AND principal.tenant_id=binding.tenant_id
-		LEFT JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		LEFT JOIN work_items item ON item.id=binding.work_item_id AND item.tenant_id=binding.tenant_id
-		LEFT JOIN personal_wikis wiki ON wiki.id=binding.wiki_id AND wiki.tenant_id=binding.tenant_id
-		LEFT JOIN document_wiki_pages wiki_page ON wiki_page.wiki_id=binding.wiki_id
-		    AND wiki_page.tenant_id=binding.tenant_id AND wiki_page.document_id=binding.document_id
-		WHERE binding.document_id=ANY($2::text[]) AND binding.status='active'
-		  AND (
-		      (binding.binding_kind='room'
-		       AND room.deletion_started_at IS NULL
-		       AND EXISTS (
-		           SELECT 1 FROM active_room_members member
-		           WHERE member.room_id=binding.room_id
-		             AND member.tenant_id=binding.tenant_id
-		             AND member.actor_id=principal.id
-		       ))
-		      OR (binding.binding_kind='task'
-		       AND item.id IS NOT NULL
-		       AND (
-		           item.created_by_actor_id=principal.id
-		           OR EXISTS (SELECT 1 FROM work_item_assignments assignment
-		               WHERE assignment.work_item_id=item.id
-		                 AND assignment.tenant_id=item.tenant_id
-		                 AND assignment.actor_id=principal.id)
-		           OR EXISTS (SELECT 1 FROM work_item_description_references reference
-		               WHERE reference.work_item_id=item.id
-		                 AND reference.tenant_id=item.tenant_id
-		                 AND reference.actor_id=principal.id)
-		           OR EXISTS (SELECT 1 FROM work_item_comment_references reference
-		               WHERE reference.work_item_id=item.id
-		                 AND reference.tenant_id=item.tenant_id
-		                 AND reference.actor_id=principal.id)
-		           OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
-		               WHERE grant_row.work_item_id=item.id
-		                 AND grant_row.tenant_id=item.tenant_id
-		                 AND grant_row.actor_id=principal.id)
-		       ))
-		      OR (binding.binding_kind IN ('wiki_source','wiki_page')
-		       AND wiki.deleted_at IS NULL
-		       AND wiki.owner_actor_id=principal.id)
-		  )
-		ORDER BY binding.document_id,binding.binding_kind,COALESCE(binding.room_id,binding.work_item_id,binding.wiki_id)
-	`, accountID, documentIDs)
+	rows, err := store.New(tx).ListDocumentSourcesForHuman(ctx, store.ListDocumentSourcesForHumanParams{
+		AccountID:   accountID,
+		DocumentIds: documentIDs,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	byDoc := make(map[string][]Source, len(documentIDs))
-	for rows.Next() {
-		var docID string
-		var item Source
-		if err := rows.Scan(&docID, &item.BindingKind, &item.ContextID, &item.Label, &item.PageKey); err != nil {
-			return nil, err
-		}
-		byDoc[docID] = append(byDoc[docID], item)
+	for _, row := range rows {
+		byDoc[row.DocumentID] = append(byDoc[row.DocumentID], Source{
+			BindingKind: row.BindingKind,
+			ContextID:   row.ContextID,
+			Label:       row.Label,
+			PageKey:     row.PageKey,
+		})
 	}
-	return byDoc, rows.Err()
+	return byDoc, nil
 }
 
 const listRecentIDsSQL = `
@@ -580,44 +627,25 @@ func listIDs(ctx context.Context, tx pgx.Tx, input ListInput, cursor *cursorStat
 }
 
 func listRoomIDs(ctx context.Context, tx pgx.Tx, input ListRoomInput, cursor *cursorState) ([]listedDocument, error) {
-	var cursorUpdated, cursorID any
-	if cursor != nil {
-		cursorUpdated = cursor.Updated
-		cursorID = cursor.ID
+	params := store.ListRoomDocumentIDsForHumanParams{
+		AccountID: input.AccountID,
+		RoomID:    input.RoomID,
+		PageLimit: int32(input.Limit + 1),
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT document.id,greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) AS updated_at
-		FROM rooms room
-		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		                           AND principal.tenant_id=room.tenant_id
-		JOIN active_room_members member ON member.room_id=room.id
-		                               AND member.tenant_id=room.tenant_id
-		                               AND member.actor_id=principal.id
-		JOIN document_context_bindings binding ON binding.tenant_id=room.tenant_id
-		                                               AND binding.binding_kind='room'
-		                                               AND binding.room_id=room.id
-		                                               AND binding.status='active'
-		JOIN documents document ON document.id=binding.document_id
-		                       AND document.tenant_id=binding.tenant_id
-		                       AND document.status='active'
-		WHERE room.id=$2 AND room.deletion_started_at IS NULL
-		  AND ($3::timestamptz IS NULL OR (greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)),document.id)<($3,$4))
-		ORDER BY greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) DESC,document.id DESC
-		LIMIT $5
-	`, input.AccountID, input.RoomID, cursorUpdated, cursorID, input.Limit+1)
+	if cursor != nil {
+		params.HasCursor = true
+		params.CursorUpdatedAt = pgtype.Timestamptz{Time: cursor.Updated, Valid: true}
+		params.CursorID = cursor.ID
+	}
+	rows, err := store.New(tx).ListRoomDocumentIDsForHuman(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := make([]listedDocument, 0, input.Limit+1)
-	for rows.Next() {
-		var item listedDocument
-		if err := rows.Scan(&item.ID, &item.SortTime); err != nil {
-			return nil, err
-		}
-		items = append(items, item)
+	items := make([]listedDocument, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, listedDocument{ID: row.ID, SortTime: row.SortTime.Time})
 	}
-	return items, rows.Err()
+	return items, nil
 }
 
 func listPersonalWikiIDs(

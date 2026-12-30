@@ -19,6 +19,13 @@ SELECT EXISTS (
       ON caller.tenant_id = item.tenant_id
      AND caller.account_id = $1::text
      AND caller.kind = 'human'
+     AND NOT EXISTS (
+         SELECT 1
+         FROM enterprise_memberships em
+         WHERE em.tenant_id = caller.tenant_id
+           AND (em.actor_id = caller.id OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id))
+           AND em.status IN ('suspended', 'offboarded')
+     )
     WHERE item.id = $2::text
       AND item.tenant_id = $3::text
       AND (
@@ -64,18 +71,21 @@ SELECT EXISTS (
            AND room.tenant_id = link.tenant_id
            AND room.deleted_at IS NULL
            AND room.deletion_started_at IS NULL
+           AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
           JOIN rooms access_room
             ON access_room.id = COALESCE(room.parent_room_id, room.id)
            AND access_room.tenant_id = link.tenant_id
            AND access_room.deleted_at IS NULL
            AND access_room.deletion_started_at IS NULL
+           AND access_room.parent_room_id IS NULL
+           AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = caller.id)
           JOIN active_room_members member
             ON member.room_id = access_room.id
            AND member.tenant_id = link.tenant_id
            AND member.actor_id = caller.id
           WHERE link.work_item_id = item.id
             AND link.tenant_id = item.tenant_id
-            AND room_actor_participating(room.id, caller.id)
+            AND room_actor_participating(access_room.id, caller.id)
         )
       )
 )::boolean
@@ -187,6 +197,82 @@ func (q *Queries) CreateWorkItemRoomLink(ctx context.Context, arg CreateWorkItem
 		&i.RoomID,
 		&i.OriginMessageID,
 		&i.LinkedByActorID,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getParticipatingOriginRoomActorMember = `-- name: GetParticipatingOriginRoomActorMember :one
+SELECT actor.id,
+       actor.tenant_id,
+       actor.kind,
+       actor.display_name,
+       actor.account_id,
+       actor.handle,
+       actor.created_at
+FROM rooms room
+JOIN actors actor
+  ON actor.id = $1::text
+ AND actor.tenant_id = room.tenant_id
+ AND (
+     actor.kind <> 'human'
+     OR NOT EXISTS (
+         SELECT 1
+         FROM enterprise_memberships em
+         WHERE em.tenant_id = actor.tenant_id
+           AND (em.actor_id = actor.id OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id))
+           AND em.status IN ('suspended', 'offboarded')
+     )
+ )
+JOIN rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.parent_room_id IS NULL
+ AND (
+     access_room.side_chat_kind <> 'btw'
+     OR actor.kind = 'agent'
+     OR access_room.owner_human_actor_id = actor.id
+ )
+JOIN active_room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = room.tenant_id
+ AND membership.actor_id = actor.id
+WHERE room.id = $2::text
+  AND room.tenant_id = $3::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND (
+      room.side_chat_kind <> 'btw'
+      OR actor.kind = 'agent'
+      OR room.owner_human_actor_id = actor.id
+  )
+  AND room_actor_participating(access_room.id, actor.id)
+FOR KEY SHARE OF membership
+`
+
+type GetParticipatingOriginRoomActorMemberParams struct {
+	ActorID  string `json:"actor_id"`
+	RoomID   string `json:"room_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+// Resolves a live, non-deleting origin Room (or depth-1 Thread whose root
+// Room is live and non-deleting) in which the actor actively participates.
+// Human callers must hold an active enterprise membership and own any /btw
+// private side-chat; Agent callers may participate in /btw side-chats where
+// they are an active member.
+func (q *Queries) GetParticipatingOriginRoomActorMember(ctx context.Context, arg GetParticipatingOriginRoomActorMemberParams) (Actor, error) {
+	row := q.db.QueryRow(ctx, getParticipatingOriginRoomActorMember, arg.ActorID, arg.RoomID, arg.TenantID)
+	var i Actor
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Kind,
+		&i.DisplayName,
+		&i.AccountID,
+		&i.Handle,
 		&i.CreatedAt,
 	)
 	return i, err

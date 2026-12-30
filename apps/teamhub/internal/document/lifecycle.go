@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type TrashDocumentInput struct {
@@ -206,26 +207,37 @@ func restoreDocumentInTx(
 }
 
 func lockTrashRequester(ctx context.Context, tx pgx.Tx, accountID, documentID, pinnedTenantID string) (tenantID, actorID, status string, err error) {
-	err = tx.QueryRow(ctx, `SELECT document.tenant_id,actor.id,document.status
-        FROM documents document
-        JOIN actors actor ON actor.tenant_id=document.tenant_id AND actor.account_id=$2 AND actor.kind='human'
-        LEFT JOIN LATERAL resolve_human_document_access_v2($2,document.id) access ON true
-        WHERE document.id=$1 AND ($3::text = '' OR document.tenant_id=$3) AND document.purged_at IS NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM enterprise_memberships em
-              WHERE em.tenant_id=actor.tenant_id
-                AND em.account_id=actor.account_id
-                AND em.status IN ('suspended', 'offboarded')
-          )
-          AND (document.owner_actor_id=actor.id OR access.content_role IN ('owner','manager'))
-          AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
-            WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
-              AND page.binding_kind='wiki_page')
-        FOR UPDATE OF document`, documentID, accountID, pinnedTenantID).Scan(&tenantID, &actorID, &status)
+	queries := store.New(tx)
+	row, err := queries.LockDocumentForHumanTrash(ctx, store.LockDocumentForHumanTrashParams{
+		DocumentID:     documentID,
+		AccountID:      accountID,
+		PinnedTenantID: pinnedTenantID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrNotFound
+		return "", "", "", ErrNotFound
 	}
-	return
+	if err != nil {
+		return "", "", "", err
+	}
+	if row.OwnerActorID != row.ActorID {
+		if row.Status != "active" {
+			return "", "", "", ErrNotFound
+		}
+		access, err := queries.ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+			AccountID:  accountID,
+			DocumentID: documentID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", "", ErrNotFound
+		}
+		if err != nil {
+			return "", "", "", err
+		}
+		if access.ContentRole != "owner" && access.ContentRole != "manager" {
+			return "", "", "", ErrNotFound
+		}
+	}
+	return row.TenantID, row.ActorID, row.Status, nil
 }
 
 func lockLifecycleOwner(

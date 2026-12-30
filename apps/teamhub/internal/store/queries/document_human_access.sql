@@ -1,0 +1,668 @@
+-- name: ResolveHumanDocumentAccessV2Strict :one
+-- ResolveHumanDocumentAccessV2Strict computes a Human account's effective
+-- access to one active Document with root-Room participation, non-deleting,
+-- non-orphan, /btw owner isolation, and active enterprise membership enforced.
+SELECT principal.tenant_id,
+       principal.id AS actor_id,
+       true::boolean AS can_read,
+       ((NOT target.read_only) AND granted.role_rank >= 2)::boolean AS can_write,
+       ((NOT target.read_only) AND granted.role_rank >= 3)::boolean AS can_manage,
+       true::boolean AS can_comment,
+       CASE
+           WHEN target.read_only THEN 'viewer'
+           WHEN granted.role_rank = 4 THEN 'owner'
+           WHEN granted.role_rank = 3 THEN 'manager'
+           WHEN granted.role_rank = 2 THEN 'editor'
+           ELSE 'viewer'
+       END::text AS content_role,
+       CASE WHEN document.owner_actor_id = principal.id THEN jsonb_build_array(jsonb_build_object(
+         'schema_version', 2, 'source_id', 'owner:' || document.id,
+         'source_version', 1, 'source_kind', 'owner', 'status', 'active', 'role', 'owner',
+         'grantor_actor_id', document.owner_actor_id,
+         'target', jsonb_build_object('kind', 'human', 'id', principal.id),
+         'provenance', jsonb_build_object('schema_version', 2, 'kind', 'owner'),
+         'created_at', document.created_at, 'updated_at', document.updated_at))
+       ELSE '[]'::jsonb END::jsonb AS access_sources
+FROM documents document
+JOIN actors principal
+  ON principal.account_id = sqlc.arg(account_id)::text
+ AND principal.kind = 'human'
+ AND principal.tenant_id = document.tenant_id
+ AND NOT EXISTS (
+     SELECT 1
+     FROM enterprise_memberships em
+     WHERE em.tenant_id = principal.tenant_id
+       AND (em.actor_id = principal.id OR (principal.account_id IS NOT NULL AND em.account_id = principal.account_id))
+       AND em.status IN ('suspended', 'offboarded')
+ )
+CROSS JOIN LATERAL (
+    SELECT GREATEST(
+        CASE WHEN document.owner_actor_id = principal.id THEN 4 ELSE 0 END,
+        CASE WHEN document.owner_actor_kind = 'agent' AND EXISTS (
+            SELECT 1 FROM agent_registrations reg
+            WHERE reg.actor_id = document.owner_actor_id
+              AND reg.tenant_id = document.tenant_id
+              AND COALESCE(
+                  reg.user_artifact_owner_actor_id,
+                  reg.represented_human_actor_id,
+                  reg.created_by_actor_id
+              ) = principal.id
+        ) THEN 4 ELSE 0 END,
+        COALESCE((
+            SELECT MAX(CASE collab.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_direct_collaborators collab
+            WHERE collab.document_id = document.id
+              AND collab.tenant_id = document.tenant_id
+              AND collab.target_actor_id = principal.id
+              AND collab.status = 'active'
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE binding.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN rooms room
+              ON room.id = binding.room_id
+             AND room.tenant_id = binding.tenant_id
+             AND room.deleted_at IS NULL
+             AND room.deletion_started_at IS NULL
+             AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = principal.id)
+            JOIN rooms access_room
+              ON access_room.id = COALESCE(room.parent_room_id, room.id)
+             AND access_room.tenant_id = binding.tenant_id
+             AND access_room.deleted_at IS NULL
+             AND access_room.deletion_started_at IS NULL
+             AND access_room.parent_room_id IS NULL
+             AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = principal.id)
+            JOIN active_room_members member
+              ON member.room_id = access_room.id
+             AND member.tenant_id = binding.tenant_id
+             AND member.actor_id = principal.id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind = 'room'
+              AND room_actor_participating(access_room.id, principal.id)
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE binding.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN work_items item
+              ON item.id = binding.work_item_id
+             AND item.tenant_id = binding.tenant_id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind = 'task'
+              AND (
+                  item.created_by_actor_id = principal.id
+                  OR EXISTS (SELECT 1 FROM work_item_assignments assignment
+                      WHERE assignment.work_item_id = item.id
+                        AND assignment.tenant_id = item.tenant_id
+                        AND assignment.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_description_references reference
+                      WHERE reference.work_item_id = item.id
+                        AND reference.tenant_id = item.tenant_id
+                        AND reference.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_comment_references reference
+                      WHERE reference.work_item_id = item.id
+                        AND reference.tenant_id = item.tenant_id
+                        AND reference.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
+                      WHERE grant_row.work_item_id = item.id
+                        AND grant_row.tenant_id = item.tenant_id
+                        AND grant_row.actor_id = principal.id)
+              )
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE WHEN binding.binding_kind = 'wiki_source' THEN 4 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN personal_wikis wiki
+              ON wiki.id = binding.wiki_id
+             AND wiki.tenant_id = binding.tenant_id
+             AND wiki.deleted_at IS NULL
+             AND wiki.owner_actor_id = principal.id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+        ), 0)
+    ) AS role_rank
+) granted
+CROSS JOIN LATERAL (
+    SELECT EXISTS (
+        SELECT 1 FROM document_context_bindings page
+        WHERE page.document_id = document.id
+          AND page.tenant_id = document.tenant_id
+          AND page.binding_kind = 'wiki_page'
+    ) AS read_only
+) target
+WHERE document.id = sqlc.arg(document_id)::text
+  AND document.status = 'active'
+  AND granted.role_rank > 0;
+
+-- name: GetEffectiveDocumentForHuman :one
+-- GetEffectiveDocumentForHuman loads one active Document and its recomputed
+-- effective capabilities for an active Human account while enforcing root-Room
+-- participation, non-deleting, non-orphan, and /btw isolation.
+SELECT document.id,
+       document.tenant_id,
+       document.title,
+       document.format,
+       CASE WHEN document.format = 'blocknote'
+            THEN coalesce(document.native_representation_format, 'markdown')
+            ELSE document.format END::text AS representation_format,
+       document.status,
+       document.created_at,
+       GREATEST(document.updated_at, COALESCE(body.updated_at, document.updated_at))::timestamptz AS effective_updated_at,
+       owner.id AS owner_id,
+       owner.kind AS owner_kind,
+       owner.display_name AS owner_display_name,
+       creator.id AS creator_id,
+       creator.kind AS creator_kind,
+       creator.display_name AS creator_display_name,
+       version.id AS current_version_id,
+       version.version_number AS current_version_number,
+       version.sha256 AS current_version_sha256,
+       ((NOT target.read_only) AND granted.role_rank >= 3)::boolean AS can_manage,
+       ((NOT target.read_only) AND granted.role_rank >= 2)::boolean AS can_write,
+       true::boolean AS can_comment,
+       (body.document_id IS NOT NULL)::boolean AS draft_available,
+       CASE
+           WHEN target.read_only THEN 'viewer'
+           WHEN granted.role_rank = 4 THEN 'owner'
+           WHEN granted.role_rank = 3 THEN 'manager'
+           WHEN granted.role_rank = 2 THEN 'editor'
+           ELSE 'viewer'
+       END::text AS content_role,
+       CASE WHEN document.owner_actor_id = principal.id THEN jsonb_build_array(jsonb_build_object(
+         'schema_version', 2, 'source_id', 'owner:' || document.id,
+         'source_version', 1, 'source_kind', 'owner', 'status', 'active', 'role', 'owner',
+         'grantor_actor_id', document.owner_actor_id,
+         'target', jsonb_build_object('kind', 'human', 'id', principal.id),
+         'provenance', jsonb_build_object('schema_version', 2, 'kind', 'owner'),
+         'created_at', document.created_at, 'updated_at', document.updated_at))
+       ELSE '[]'::jsonb END::jsonb AS access_sources,
+       EXISTS(SELECT 1 FROM document_context_bindings WHERE document_id = document.id
+              AND tenant_id = document.tenant_id AND binding_kind = 'wiki_page' AND status = 'active')::boolean AS is_active_wiki_page,
+       target.read_only::boolean AS has_any_wiki_page_binding,
+       (document.owner_actor_id = principal.id
+        OR (document.owner_actor_kind = 'agent'
+            AND EXISTS (SELECT 1 FROM agent_registrations reg
+                        WHERE reg.actor_id = document.owner_actor_id
+                          AND reg.tenant_id = document.tenant_id
+                          AND COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id) = principal.id)))::boolean AS is_effective_owner,
+       EXISTS(SELECT 1
+              FROM document_context_bindings binding
+              JOIN personal_wikis wiki
+                ON wiki.id = binding.wiki_id AND wiki.tenant_id = binding.tenant_id
+              JOIN document_wiki_pages page
+                ON page.document_id = binding.document_id
+               AND page.tenant_id = binding.tenant_id
+               AND page.wiki_id = wiki.id
+              WHERE binding.document_id = document.id
+                AND binding.tenant_id = document.tenant_id
+                AND binding.binding_kind = 'wiki_page'
+                AND binding.status = 'active'
+                AND wiki.owner_actor_id = principal.id
+                AND wiki.deleted_at IS NULL
+                AND coalesce(wiki.current_revision_id, '') <> '')::boolean AS can_rollback_wiki_version,
+       (
+           COALESCE(
+               version.size_bytes,
+               octet_length(body.state)::bigint,
+               0
+           )
+           + COALESCE(
+               (SELECT SUM(a.size_bytes)::bigint FROM document_assets a
+                WHERE a.document_id = document.id AND a.tenant_id = document.tenant_id
+                  AND a.status IN ('stored', 'available')),
+               0
+           )
+       )::bigint AS size_bytes,
+       principal.id AS current_actor_id,
+       clock_timestamp()::timestamptz AS read_at
+FROM documents document
+JOIN actors principal
+  ON principal.account_id = sqlc.arg(account_id)::text
+ AND principal.kind = 'human'
+ AND principal.tenant_id = document.tenant_id
+ AND NOT EXISTS (
+     SELECT 1
+     FROM enterprise_memberships em
+     WHERE em.tenant_id = principal.tenant_id
+       AND (em.actor_id = principal.id OR (principal.account_id IS NOT NULL AND em.account_id = principal.account_id))
+       AND em.status IN ('suspended', 'offboarded')
+ )
+JOIN actors owner
+  ON owner.id = document.owner_actor_id
+ AND owner.tenant_id = document.tenant_id
+JOIN actors creator
+  ON creator.id = document.creator_actor_id
+ AND creator.tenant_id = document.tenant_id
+LEFT JOIN document_versions version
+  ON version.id = document.current_version_id
+ AND version.tenant_id = document.tenant_id
+LEFT JOIN document_bodies body
+  ON body.document_id = document.id
+CROSS JOIN LATERAL (
+    SELECT GREATEST(
+        CASE WHEN document.owner_actor_id = principal.id THEN 4 ELSE 0 END,
+        CASE WHEN document.owner_actor_kind = 'agent' AND EXISTS (
+            SELECT 1 FROM agent_registrations reg
+            WHERE reg.actor_id = document.owner_actor_id
+              AND reg.tenant_id = document.tenant_id
+              AND COALESCE(
+                  reg.user_artifact_owner_actor_id,
+                  reg.represented_human_actor_id,
+                  reg.created_by_actor_id
+              ) = principal.id
+        ) THEN 4 ELSE 0 END,
+        COALESCE((
+            SELECT MAX(CASE collab.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_direct_collaborators collab
+            WHERE collab.document_id = document.id
+              AND collab.tenant_id = document.tenant_id
+              AND collab.target_actor_id = principal.id
+              AND collab.status = 'active'
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE binding.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN rooms room
+              ON room.id = binding.room_id
+             AND room.tenant_id = binding.tenant_id
+             AND room.deleted_at IS NULL
+             AND room.deletion_started_at IS NULL
+             AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = principal.id)
+            JOIN rooms access_room
+              ON access_room.id = COALESCE(room.parent_room_id, room.id)
+             AND access_room.tenant_id = binding.tenant_id
+             AND access_room.deleted_at IS NULL
+             AND access_room.deletion_started_at IS NULL
+             AND access_room.parent_room_id IS NULL
+             AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = principal.id)
+            JOIN active_room_members member
+              ON member.room_id = access_room.id
+             AND member.tenant_id = binding.tenant_id
+             AND member.actor_id = principal.id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind = 'room'
+              AND room_actor_participating(access_room.id, principal.id)
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE binding.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN work_items item
+              ON item.id = binding.work_item_id
+             AND item.tenant_id = binding.tenant_id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind = 'task'
+              AND (
+                  item.created_by_actor_id = principal.id
+                  OR EXISTS (SELECT 1 FROM work_item_assignments assignment
+                      WHERE assignment.work_item_id = item.id
+                        AND assignment.tenant_id = item.tenant_id
+                        AND assignment.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_description_references reference
+                      WHERE reference.work_item_id = item.id
+                        AND reference.tenant_id = item.tenant_id
+                        AND reference.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_comment_references reference
+                      WHERE reference.work_item_id = item.id
+                        AND reference.tenant_id = item.tenant_id
+                        AND reference.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
+                      WHERE grant_row.work_item_id = item.id
+                        AND grant_row.tenant_id = item.tenant_id
+                        AND grant_row.actor_id = principal.id)
+              )
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE WHEN binding.binding_kind = 'wiki_source' THEN 4 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN personal_wikis wiki
+              ON wiki.id = binding.wiki_id
+             AND wiki.tenant_id = binding.tenant_id
+             AND wiki.deleted_at IS NULL
+             AND wiki.owner_actor_id = principal.id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+        ), 0)
+    ) AS role_rank
+) granted
+CROSS JOIN LATERAL (
+    SELECT EXISTS (
+        SELECT 1 FROM document_context_bindings page
+        WHERE page.document_id = document.id
+          AND page.tenant_id = document.tenant_id
+          AND page.binding_kind = 'wiki_page'
+    ) AS read_only
+) target
+WHERE document.id = sqlc.arg(document_id)::text
+  AND document.status = 'active'
+  AND granted.role_rank > 0;
+
+-- name: GetEffectiveDocumentsForHuman :many
+-- GetEffectiveDocumentsForHuman hydrates a page of active Documents in input
+-- order using the strict root-Room participation, non-deleting, non-orphan,
+-- /btw, and active enterprise membership access rules.
+WITH principal AS MATERIALIZED (
+    SELECT actor.id,
+           actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = sqlc.arg(account_id)::text
+      AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND (em.actor_id = actor.id OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+),
+owned_agents AS MATERIALIZED (
+    SELECT reg.actor_id,
+           reg.tenant_id
+    FROM principal
+    JOIN agent_registrations reg
+      ON reg.tenant_id = principal.tenant_id
+     AND COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id) = principal.id
+)
+SELECT document.id,
+       document.tenant_id,
+       document.title,
+       document.format,
+       CASE WHEN document.format = 'blocknote'
+            THEN coalesce(document.native_representation_format, 'markdown')
+            ELSE document.format END::text AS representation_format,
+       document.status,
+       document.created_at,
+       GREATEST(document.updated_at, COALESCE(body.updated_at, document.updated_at))::timestamptz AS effective_updated_at,
+       owner.id AS owner_id,
+       owner.kind AS owner_kind,
+       owner.display_name AS owner_display_name,
+       creator.id AS creator_id,
+       creator.kind AS creator_kind,
+       creator.display_name AS creator_display_name,
+       version.id AS current_version_id,
+       version.version_number AS current_version_number,
+       version.sha256 AS current_version_sha256,
+       ((NOT target.read_only) AND granted.role_rank >= 3)::boolean AS can_manage,
+       ((NOT target.read_only) AND granted.role_rank >= 2)::boolean AS can_write,
+       true::boolean AS can_comment,
+       (body.document_id IS NOT NULL)::boolean AS draft_available,
+       CASE
+           WHEN target.read_only THEN 'viewer'
+           WHEN granted.role_rank = 4 THEN 'owner'
+           WHEN granted.role_rank = 3 THEN 'manager'
+           WHEN granted.role_rank = 2 THEN 'editor'
+           ELSE 'viewer'
+       END::text AS content_role,
+       CASE WHEN document.owner_actor_id = principal.id THEN jsonb_build_array(jsonb_build_object(
+         'schema_version', 2, 'source_id', 'owner:' || document.id,
+         'source_version', 1, 'source_kind', 'owner', 'status', 'active', 'role', 'owner',
+         'grantor_actor_id', document.owner_actor_id,
+         'target', jsonb_build_object('kind', 'human', 'id', principal.id),
+         'provenance', jsonb_build_object('schema_version', 2, 'kind', 'owner'),
+         'created_at', document.created_at, 'updated_at', document.updated_at))
+       ELSE '[]'::jsonb END::jsonb AS access_sources,
+       EXISTS(SELECT 1 FROM document_context_bindings WHERE document_id = document.id
+              AND tenant_id = document.tenant_id AND binding_kind = 'wiki_page' AND status = 'active')::boolean AS is_active_wiki_page,
+       target.read_only::boolean AS has_any_wiki_page_binding,
+       (document.owner_actor_id = principal.id
+        OR (document.owner_actor_kind = 'agent'
+            AND EXISTS (SELECT 1 FROM owned_agents oa
+                        WHERE oa.actor_id = document.owner_actor_id
+                          AND oa.tenant_id = document.tenant_id)))::boolean AS is_effective_owner,
+       EXISTS(SELECT 1
+              FROM document_context_bindings binding
+              JOIN personal_wikis wiki
+                ON wiki.id = binding.wiki_id AND wiki.tenant_id = binding.tenant_id
+              JOIN document_wiki_pages page
+                ON page.document_id = binding.document_id
+               AND page.tenant_id = binding.tenant_id
+               AND page.wiki_id = wiki.id
+              WHERE binding.document_id = document.id
+                AND binding.tenant_id = document.tenant_id
+                AND binding.binding_kind = 'wiki_page'
+                AND binding.status = 'active'
+                AND wiki.owner_actor_id = principal.id
+                AND wiki.deleted_at IS NULL
+                AND coalesce(wiki.current_revision_id, '') <> '')::boolean AS can_rollback_wiki_version,
+       (
+           COALESCE(
+               version.size_bytes,
+               octet_length(body.state)::bigint,
+               0
+           )
+           + COALESCE(
+               (SELECT SUM(a.size_bytes)::bigint FROM document_assets a
+                WHERE a.document_id = document.id AND a.tenant_id = document.tenant_id
+                  AND a.status IN ('stored', 'available')),
+               0
+           )
+       )::bigint AS size_bytes,
+       principal.id AS current_actor_id,
+       clock_timestamp()::timestamptz AS read_at
+FROM unnest(sqlc.arg(document_ids)::text[]) WITH ORDINALITY AS requested(id, ord)
+JOIN documents document
+  ON document.id = requested.id
+ AND document.status = 'active'
+JOIN principal
+  ON principal.tenant_id = document.tenant_id
+JOIN actors owner
+  ON owner.id = document.owner_actor_id
+ AND owner.tenant_id = document.tenant_id
+JOIN actors creator
+  ON creator.id = document.creator_actor_id
+ AND creator.tenant_id = document.tenant_id
+LEFT JOIN document_versions version
+  ON version.id = document.current_version_id
+ AND version.tenant_id = document.tenant_id
+LEFT JOIN document_bodies body
+  ON body.document_id = document.id
+CROSS JOIN LATERAL (
+    SELECT GREATEST(
+        CASE WHEN document.owner_actor_id = principal.id THEN 4 ELSE 0 END,
+        CASE WHEN document.owner_actor_kind = 'agent' AND EXISTS (
+            SELECT 1 FROM owned_agents oa
+            WHERE oa.actor_id = document.owner_actor_id
+              AND oa.tenant_id = document.tenant_id
+        ) THEN 4 ELSE 0 END,
+        COALESCE((
+            SELECT MAX(CASE collab.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_direct_collaborators collab
+            WHERE collab.document_id = document.id
+              AND collab.tenant_id = document.tenant_id
+              AND collab.target_actor_id = principal.id
+              AND collab.status = 'active'
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE binding.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN rooms room
+              ON room.id = binding.room_id
+             AND room.tenant_id = binding.tenant_id
+             AND room.deleted_at IS NULL
+             AND room.deletion_started_at IS NULL
+             AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = principal.id)
+            JOIN rooms access_room
+              ON access_room.id = COALESCE(room.parent_room_id, room.id)
+             AND access_room.tenant_id = binding.tenant_id
+             AND access_room.deleted_at IS NULL
+             AND access_room.deletion_started_at IS NULL
+             AND access_room.parent_room_id IS NULL
+             AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = principal.id)
+            JOIN active_room_members member
+              ON member.room_id = access_room.id
+             AND member.tenant_id = binding.tenant_id
+             AND member.actor_id = principal.id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind = 'room'
+              AND room_actor_participating(access_room.id, principal.id)
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE binding.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN work_items item
+              ON item.id = binding.work_item_id
+             AND item.tenant_id = binding.tenant_id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind = 'task'
+              AND (
+                  item.created_by_actor_id = principal.id
+                  OR EXISTS (SELECT 1 FROM work_item_assignments assignment
+                      WHERE assignment.work_item_id = item.id
+                        AND assignment.tenant_id = item.tenant_id
+                        AND assignment.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_description_references reference
+                      WHERE reference.work_item_id = item.id
+                        AND reference.tenant_id = item.tenant_id
+                        AND reference.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_comment_references reference
+                      WHERE reference.work_item_id = item.id
+                        AND reference.tenant_id = item.tenant_id
+                        AND reference.actor_id = principal.id)
+                  OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
+                      WHERE grant_row.work_item_id = item.id
+                        AND grant_row.tenant_id = item.tenant_id
+                        AND grant_row.actor_id = principal.id)
+              )
+        ), 0),
+        COALESCE((
+            SELECT MAX(CASE WHEN binding.binding_kind = 'wiki_source' THEN 4 ELSE 1 END)
+            FROM document_context_bindings binding
+            JOIN personal_wikis wiki
+              ON wiki.id = binding.wiki_id
+             AND wiki.tenant_id = binding.tenant_id
+             AND wiki.deleted_at IS NULL
+             AND wiki.owner_actor_id = principal.id
+            WHERE binding.document_id = document.id
+              AND binding.tenant_id = document.tenant_id
+              AND binding.status = 'active'
+              AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+        ), 0)
+    ) AS role_rank
+) granted
+CROSS JOIN LATERAL (
+    SELECT EXISTS (
+        SELECT 1 FROM document_context_bindings page
+        WHERE page.document_id = document.id
+          AND page.tenant_id = document.tenant_id
+          AND page.binding_kind = 'wiki_page'
+    ) AS read_only
+) target
+WHERE granted.role_rank > 0
+ORDER BY requested.ord;
+
+-- name: ListDocumentSourcesForHuman :many
+-- ListDocumentSourcesForHuman returns the authorized Room, Task, and Personal
+-- Wiki provenance bindings visible to an active Human account.
+SELECT binding.document_id,
+       binding.binding_kind,
+       COALESCE(binding.room_id, binding.work_item_id, binding.wiki_id)::text AS context_id,
+       COALESCE(room.name, item.title, 'Personal Wiki')::text AS label,
+       COALESCE(wiki_page.page_key, '')::text AS page_key
+FROM document_context_bindings binding
+JOIN actors principal
+  ON principal.account_id = sqlc.arg(account_id)::text
+ AND principal.kind = 'human'
+ AND principal.tenant_id = binding.tenant_id
+ AND NOT EXISTS (
+     SELECT 1
+     FROM enterprise_memberships em
+     WHERE em.tenant_id = principal.tenant_id
+       AND (em.actor_id = principal.id OR (principal.account_id IS NOT NULL AND em.account_id = principal.account_id))
+       AND em.status IN ('suspended', 'offboarded')
+ )
+LEFT JOIN rooms room
+  ON room.id = binding.room_id
+ AND room.tenant_id = binding.tenant_id
+LEFT JOIN rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = binding.tenant_id
+LEFT JOIN work_items item
+  ON item.id = binding.work_item_id
+ AND item.tenant_id = binding.tenant_id
+LEFT JOIN personal_wikis wiki
+  ON wiki.id = binding.wiki_id
+ AND wiki.tenant_id = binding.tenant_id
+LEFT JOIN document_wiki_pages wiki_page
+  ON wiki_page.wiki_id = binding.wiki_id
+ AND wiki_page.tenant_id = binding.tenant_id
+ AND wiki_page.document_id = binding.document_id
+WHERE binding.document_id = ANY(sqlc.arg(document_ids)::text[])
+  AND binding.status = 'active'
+  AND (
+      (binding.binding_kind = 'room'
+       AND room.id IS NOT NULL
+       AND room.deleted_at IS NULL
+       AND room.deletion_started_at IS NULL
+       AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = principal.id)
+       AND access_room.id IS NOT NULL
+       AND access_room.deleted_at IS NULL
+       AND access_room.deletion_started_at IS NULL
+       AND access_room.parent_room_id IS NULL
+       AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = principal.id)
+       AND EXISTS (
+           SELECT 1
+           FROM active_room_members member
+           WHERE member.room_id = access_room.id
+             AND member.tenant_id = binding.tenant_id
+             AND member.actor_id = principal.id
+       )
+       AND room_actor_participating(access_room.id, principal.id))
+      OR (binding.binding_kind = 'task'
+       AND item.id IS NOT NULL
+       AND (
+           item.created_by_actor_id = principal.id
+           OR EXISTS (SELECT 1 FROM work_item_assignments assignment
+               WHERE assignment.work_item_id = item.id
+                 AND assignment.tenant_id = item.tenant_id
+                 AND assignment.actor_id = principal.id)
+           OR EXISTS (SELECT 1 FROM work_item_description_references reference
+               WHERE reference.work_item_id = item.id
+                 AND reference.tenant_id = item.tenant_id
+                 AND reference.actor_id = principal.id)
+           OR EXISTS (SELECT 1 FROM work_item_comment_references reference
+               WHERE reference.work_item_id = item.id
+                 AND reference.tenant_id = item.tenant_id
+                 AND reference.actor_id = principal.id)
+           OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
+               WHERE grant_row.work_item_id = item.id
+                 AND grant_row.tenant_id = item.tenant_id
+                 AND grant_row.actor_id = principal.id)
+       ))
+      OR (binding.binding_kind IN ('wiki_source', 'wiki_page')
+       AND wiki.deleted_at IS NULL
+       AND wiki.owner_actor_id = principal.id)
+  )
+ORDER BY binding.document_id, binding.binding_kind, COALESCE(binding.room_id, binding.work_item_id, binding.wiki_id);
+
+-- name: LockDocumentForHumanTrash :one
+SELECT document.tenant_id, actor.id AS actor_id, document.status, document.owner_actor_id
+FROM documents document
+JOIN actors actor ON actor.tenant_id = document.tenant_id
+ AND actor.account_id = sqlc.arg(account_id)::text AND actor.kind = 'human'
+ AND NOT EXISTS (
+     SELECT 1 FROM enterprise_memberships em
+     WHERE em.tenant_id = actor.tenant_id AND em.status IN ('suspended', 'offboarded')
+       AND (em.actor_id = actor.id OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id))
+ )
+WHERE document.id = sqlc.arg(document_id)::text
+  AND (sqlc.arg(pinned_tenant_id)::text = '' OR document.tenant_id = sqlc.arg(pinned_tenant_id)::text)
+  AND document.purged_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM document_context_bindings p
+      WHERE p.document_id = document.id AND p.tenant_id = document.tenant_id AND p.binding_kind = 'wiki_page'
+  )
+FOR UPDATE OF document;

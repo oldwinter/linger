@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -197,21 +198,33 @@ func (s *Service) planAsset(ctx context.Context, input PlanAssetInput, nativeImp
 		}
 		return AssetResult{Asset: asset, Body: replay.Body, Replay: true}, nil
 	}
-	var tenantID, actorID string
-	err = tx.QueryRow(ctx, `SELECT access.tenant_id,access.actor_id
+	var tenantID string
+	err = tx.QueryRow(ctx, `SELECT document.tenant_id
 		FROM documents document
-		JOIN resolve_human_document_access_v2($1,$2) access ON access.tenant_id=document.tenant_id
-		WHERE document.id=$2 AND document.status='active' AND (
-		  document.format='blocknote' OR ($3 AND document.native_import_status='pending')
+		WHERE document.id=$1 AND document.status='active' AND (
+		  document.format='blocknote' OR ($2 AND document.native_import_status='pending')
 		)
-		  AND access.can_write
-		FOR UPDATE OF document`, input.AccountID, input.DocumentID, nativeImport).Scan(&tenantID, &actorID)
+		FOR UPDATE OF document`, input.DocumentID, nativeImport).Scan(&tenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssetResult{}, ErrNotFound
 	}
 	if err != nil {
 		return AssetResult{}, err
 	}
+	access, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  input.AccountID,
+		DocumentID: input.DocumentID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AssetResult{}, ErrNotFound
+	}
+	if err != nil {
+		return AssetResult{}, err
+	}
+	if access.TenantID != tenantID || !access.CanWrite {
+		return AssetResult{}, ErrNotFound
+	}
+	actorID := access.ActorID
 	if err = s.admitAsset(ctx, tx, tenantID, input); err != nil {
 		return AssetResult{}, err
 	}
@@ -462,20 +475,24 @@ func (s *Service) acquireAssetUpload(ctx context.Context, accountID, assetID str
 	assetRecord, string, []byte, bool, error,
 ) {
 	query := `JOIN documents document ON document.id=asset.document_id AND document.tenant_id=asset.tenant_id
-	JOIN resolve_human_document_access_v2($1,asset.document_id) access
-	  ON access.tenant_id=asset.tenant_id AND access.can_write
-	WHERE asset.id=$2 AND document.status='active' AND (
+	WHERE $1::text <> '' AND asset.id=$2 AND document.status='active' AND (
 	  document.format='blocknote' OR ($3 AND document.native_import_status='pending')
 	)`
-	return s.acquireAssetUploadWithQuery(ctx, accountID, assetID, query, nativeImport)
+	return s.acquireAssetUploadWithAuth(ctx, accountID, assetID, query, true, nativeImport)
 }
 
 func (s *Service) acquireAssetUploadWithQuery(ctx context.Context, principalID, assetID, query string, args ...any) (
 	assetRecord, string, []byte, bool, error,
 ) {
+	return s.acquireAssetUploadWithAuth(ctx, principalID, assetID, query, false, args...)
+}
+
+func (s *Service) acquireAssetUploadWithAuth(ctx context.Context, principalID, assetID, query string, requireHumanStrict bool, args ...any) (
+	assetRecord, string, []byte, bool, error,
+) {
 	// Retry only the transaction: request bytes have not been consumed yet.
 	for attempt := 0; attempt < 3; attempt++ {
-		record, attemptID, tokenHash, replay, err := s.acquireAssetUploadWithQueryOnce(ctx, principalID, assetID, query, args...)
+		record, attemptID, tokenHash, replay, err := s.acquireAssetUploadWithQueryOnce(ctx, principalID, assetID, query, requireHumanStrict, args...)
 		if !isDocumentSerializationFailure(err) || attempt == 2 {
 			return record, attemptID, tokenHash, replay, err
 		}
@@ -483,7 +500,7 @@ func (s *Service) acquireAssetUploadWithQuery(ctx context.Context, principalID, 
 	return assetRecord{}, "", nil, false, ErrConflict
 }
 
-func (s *Service) acquireAssetUploadWithQueryOnce(ctx context.Context, principalID, assetID, query string, args ...any) (
+func (s *Service) acquireAssetUploadWithQueryOnce(ctx context.Context, principalID, assetID, query string, requireHumanStrict bool, args ...any) (
 	assetRecord, string, []byte, bool, error,
 ) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -504,6 +521,21 @@ func (s *Service) acquireAssetUploadWithQueryOnce(ctx context.Context, principal
 	}
 	if err != nil {
 		return assetRecord{}, "", nil, false, err
+	}
+	if requireHumanStrict {
+		access, accessErr := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+			AccountID:  principalID,
+			DocumentID: record.DocumentID,
+		})
+		if errors.Is(accessErr, pgx.ErrNoRows) {
+			return assetRecord{}, "", nil, false, ErrNotFound
+		}
+		if accessErr != nil {
+			return assetRecord{}, "", nil, false, accessErr
+		}
+		if access.TenantID != record.TenantID || !access.CanWrite {
+			return assetRecord{}, "", nil, false, ErrNotFound
+		}
 	}
 	if record.Status == "quarantined" {
 		return assetRecord{}, "", nil, false, ErrAssetQuarantined
@@ -688,19 +720,38 @@ func (s *Service) quarantineAsset(ctx context.Context, record assetRecord, attem
 }
 
 func (s *Service) getAsset(ctx context.Context, accountID, assetID string) (assetRecord, error) {
-	record, err := scanAsset(s.pool.QueryRow(ctx, `SELECT asset.id,asset.document_id,asset.filename,
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return assetRecord{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	record, err := scanAsset(tx.QueryRow(ctx, `SELECT asset.id,asset.document_id,asset.filename,
 		asset.media_type,asset.sha256,asset.size_bytes,asset.status,asset.created_at,asset.updated_at,
 		asset.tenant_id,coalesce(asset.created_by_actor_id,''),asset.content_object_id,
 		asset.upload_attempt_id,asset.upload_lease_token_hash,asset.upload_lease_expires_at
 	FROM document_assets asset
 	JOIN documents document ON document.id=asset.document_id AND document.tenant_id=asset.tenant_id
-	JOIN resolve_human_document_access_v2($1,asset.document_id) access
-	  ON access.tenant_id=asset.tenant_id AND access.can_read
-	WHERE asset.id=$2 AND document.status='active'`, accountID, assetID))
+	WHERE asset.id=$1 AND document.status='active'`, assetID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return assetRecord{}, ErrNotFound
 	}
-	return record, err
+	if err != nil {
+		return assetRecord{}, err
+	}
+	access, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  accountID,
+		DocumentID: record.DocumentID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return assetRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return assetRecord{}, err
+	}
+	if access.TenantID != record.TenantID || !access.CanRead {
+		return assetRecord{}, ErrNotFound
+	}
+	return record, nil
 }
 
 type assetRowScanner interface{ Scan(...any) error }

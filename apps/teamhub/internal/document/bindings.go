@@ -68,9 +68,16 @@ func (s *Service) BindToRoom(ctx context.Context, input BindDocumentToRoomInput)
 	if err != nil {
 		return BindDocumentResult{}, err
 	}
-	var actorID string
-	if err := tx.QueryRow(ctx, `SELECT actor.id FROM actors actor JOIN active_room_members member ON member.actor_id=actor.id AND member.tenant_id=actor.tenant_id JOIN rooms room ON room.id=member.room_id WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human' AND member.room_id=$3 AND room.deletion_started_at IS NULL`, input.AccountID, value.TenantID, input.RoomID).Scan(&actorID); err != nil {
-		return BindDocumentResult{}, ErrNotFound
+	actorID, err := store.New(tx).GetParticipatingHumanActorForRoomDocumentBinding(ctx, store.GetParticipatingHumanActorForRoomDocumentBindingParams{
+		AccountID: input.AccountID,
+		TenantID:  value.TenantID,
+		RoomID:    input.RoomID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return BindDocumentResult{}, ErrNotFound
+		}
+		return BindDocumentResult{}, err
 	}
 	if _, err := EnsureRoomBindingsInTransaction(ctx, tx, EnsureRoomBindingsInTransactionInput{AccountID: input.AccountID, TenantID: value.TenantID, RoomID: input.RoomID, InitiatedByActorID: actorID, IdempotencyKey: idgen.New("document_binding_command"), Role: "viewer", DocumentIDs: []string{input.DocumentID}}); err != nil {
 		return BindDocumentResult{}, err
@@ -110,16 +117,12 @@ func ensureRoomBindingsInTransaction(ctx context.Context, tx pgx.Tx, input Ensur
 	if len(documentIDs) == 0 {
 		return []RoomBindingResult{}, nil
 	}
-	var memberActorID string
-	if err := tx.QueryRow(ctx, `SELECT actor.id
-		FROM actors actor
-		JOIN active_room_members member ON member.actor_id=actor.id
-		 AND member.tenant_id=actor.tenant_id AND member.room_id=$4
-		JOIN rooms room ON room.id=member.room_id AND room.tenant_id=member.tenant_id
-		WHERE actor.id=$1 AND actor.tenant_id=$2 AND actor.account_id=$3
-		 AND actor.kind='human' AND room.deletion_started_at IS NULL
-		FOR SHARE OF actor,member,room`, input.InitiatedByActorID, input.TenantID,
-		input.AccountID, input.RoomID).Scan(&memberActorID); err != nil {
+	if _, err := store.New(tx).LockParticipatingHumanActorForRoomBindings(ctx, store.LockParticipatingHumanActorForRoomBindingsParams{
+		ActorID:   input.InitiatedByActorID,
+		TenantID:  input.TenantID,
+		AccountID: input.AccountID,
+		RoomID:    input.RoomID,
+	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			if reviewedAccess != nil {
 				return nil, errRoomCreationSharingForbidden

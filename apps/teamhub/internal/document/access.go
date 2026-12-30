@@ -2,11 +2,13 @@ package document
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type bindingAccessActor struct {
@@ -15,17 +17,22 @@ type bindingAccessActor struct {
 }
 
 // CanReadInTx applies the read rule of Get without loading the Document by
-// delegating to resolve_human_document_access_v2.
+// delegating to the strict Human Document access query.
 func CanReadInTx(ctx context.Context, tx pgx.Tx, accountID, documentID string) (bool, error) {
 	if tx == nil || accountID == "" || documentID == "" {
 		return false, ErrInvalidInput
 	}
-	var readable bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM resolve_human_document_access_v2($1, $2) access
-		WHERE access.can_read)`,
-		accountID, documentID).Scan(&readable)
-	return readable, err
+	access, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  accountID,
+		DocumentID: documentID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return access.CanRead, nil
 }
 
 // RecomputeRoomMemberRevocationAccess invalidates the actor's access to every
@@ -495,11 +502,24 @@ func actorsWithoutWriteAccess(
 		 AND binding.role IN ('editor','manager')
 		JOIN rooms room
 		  ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		 AND room.deletion_started_at IS NULL
+		 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+		JOIN rooms access_room
+		  ON access_room.id=COALESCE(room.parent_room_id, room.id) AND access_room.tenant_id=binding.tenant_id
+		 AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+		 AND access_room.parent_room_id IS NULL
 		JOIN active_room_members member
-		  ON member.room_id=binding.room_id AND member.tenant_id=binding.tenant_id
+		  ON member.room_id=access_room.id AND member.tenant_id=binding.tenant_id
 		JOIN target_actors target ON target.actor_id=member.actor_id
+		JOIN actors member_actor ON member_actor.id=target.actor_id AND member_actor.tenant_id=doc.tenant_id
 		WHERE NOT doc.is_wiki_page
+		  AND (room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR room.owner_human_actor_id=member_actor.id)
+		  AND (access_room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR access_room.owner_human_actor_id=member_actor.id)
+		  AND room_actor_participating(access_room.id, target.actor_id)
+		  AND (member_actor.kind <> 'human' OR NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=member_actor.tenant_id AND em.status IN ('suspended', 'offboarded')
+		        AND (em.actor_id=member_actor.id OR (member_actor.account_id IS NOT NULL AND em.account_id=member_actor.account_id))
+		  ))
 		UNION
 		SELECT doc.document_id,target.actor_id
 		FROM doc_state doc
@@ -647,11 +667,25 @@ func currentActorAccess(
 		FROM document_context_bindings binding CROSS JOIN wiki_page
 		JOIN documents document ON document.id=binding.document_id
 		 AND document.tenant_id=binding.tenant_id AND document.status='active'
+		JOIN actors member_actor ON member_actor.id=$3 AND member_actor.tenant_id=binding.tenant_id
 		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		JOIN active_room_members member ON member.room_id=binding.room_id
+		 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+		 AND (room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR room.owner_human_actor_id=member_actor.id)
+		JOIN rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+		 AND access_room.tenant_id=binding.tenant_id
+		 AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+		 AND access_room.parent_room_id IS NULL
+		 AND (access_room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR access_room.owner_human_actor_id=member_actor.id)
+		JOIN active_room_members member ON member.room_id=access_room.id
 		 AND member.tenant_id=binding.tenant_id AND member.actor_id=$3
 		WHERE binding.document_id=$1 AND binding.tenant_id=$2 AND binding.status='active'
-		 AND binding.binding_kind='room' AND room.deletion_started_at IS NULL
+		 AND binding.binding_kind='room'
+		 AND room_actor_participating(access_room.id, $3)
+		 AND (member_actor.kind <> 'human' OR NOT EXISTS (
+		     SELECT 1 FROM enterprise_memberships em
+		     WHERE em.tenant_id=member_actor.tenant_id AND em.status IN ('suspended', 'offboarded')
+		       AND (em.actor_id=member_actor.id OR (member_actor.account_id IS NOT NULL AND em.account_id=member_actor.account_id))
+		 ))
 		UNION ALL
 		SELECT true,binding.binding_kind='wiki_source' AND NOT wiki_page.value
 		FROM document_context_bindings binding CROSS JOIN wiki_page
