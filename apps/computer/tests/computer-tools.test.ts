@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const run = promisify(execFile);
 
@@ -9190,17 +9190,28 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
 it("strips tool_search and sorts late-connecting direct MCP servers before Turn 1 and Turn 2 in real Pi RPC", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-late-direct-"));
   const { createServer } = await import("node:http");
+  const testDeadlineMs = Date.now() + 25_000;
+  const remainingMs = () => Math.max(1, testDeadlineMs - Date.now());
+  const teardownAbort = new AbortController();
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
   let spawnedChild: ChildProcess | undefined;
+  let turn0StartedResolve: (() => void) | undefined;
   try {
-    let turn0StartedResolve: (() => void) | undefined;
     const turn0Started = new Promise<void>((resolve) => {
       turn0StartedResolve = resolve;
     });
-    let alphaToolsListedResolve: (() => void) | undefined;
-    const alphaToolsListed = new Promise<void>((resolve) => {
-      alphaToolsListedResolve = resolve;
+    let alphaToolsListRequestedResolve: (() => void) | undefined;
+    const alphaToolsListRequested = new Promise<void>((resolve) => {
+      alphaToolsListRequestedResolve = resolve;
+    });
+    let computerRegisteredInPiResolve: (() => void) | undefined;
+    const computerRegisteredInPi = new Promise<void>((resolve) => {
+      computerRegisteredInPiResolve = resolve;
+    });
+    let alphaRegisteredInPiResolve: (() => void) | undefined;
+    const alphaRegisteredInPi = new Promise<void>((resolve) => {
+      alphaRegisteredInPiResolve = resolve;
     });
 
     mcpServer = createServer((request, response) => {
@@ -9239,10 +9250,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         }
         if (message.method === "tools/list") {
           if (isAlpha) {
+            alphaToolsListRequestedResolve?.();
             // Hold tools/list until Turn 0's LLM request arrives (guaranteeing
             // waitForDirectServers has already timed out regardless of CI load)
             // so /alpha registers via mcpPi.registerTool strictly mid-Turn-0.
             await turn0Started;
+            if (teardownAbort.signal.aborted) {
+              response.destroy();
+              return;
+            }
             reply({
               tools: [
                 {
@@ -9252,7 +9268,6 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
                 },
               ],
             });
-            setTimeout(() => alphaToolsListedResolve?.(), 50);
             return;
           }
           reply({
@@ -9309,9 +9324,35 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         });
         if (llmRequests.length === 1) {
           // Release /alpha's tools/list now that Turn 0 is in flight, then
-          // hold Turn 0's SSE response until /alpha finishes registerTool.
+          // hold Turn 0's SSE response until Pi's own active tool list proves
+          // /alpha finished registerTool (bounded by the shared test deadline).
           turn0StartedResolve?.();
-          await alphaToolsListed;
+          const alphaReady = await new Promise<boolean>((resolve) => {
+            if (teardownAbort.signal.aborted) {
+              resolve(false);
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve(false);
+            };
+            const timer = setTimeout(() => {
+              teardownAbort.signal.removeEventListener("abort", onAbort);
+              resolve(false);
+            }, remainingMs());
+            teardownAbort.signal.addEventListener("abort", onAbort, {
+              once: true,
+            });
+            void alphaRegisteredInPi.then(() => {
+              clearTimeout(timer);
+              teardownAbort.signal.removeEventListener("abort", onAbort);
+              resolve(true);
+            });
+          });
+          if (!alphaReady) {
+            response.destroy();
+            return;
+          }
           response.end(
             `data: ${JSON.stringify({
               id: "chatcmpl-late-0",
@@ -9454,6 +9495,45 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     const systemPromptPath = path.join(root, "prompt.md");
     await writeFile(systemPromptPath, "Base prompt", { mode: 0o600 });
 
+    // Read-only test probe extension: emits Pi's live active tool list via
+    // setStatus whenever it changes so the test can gate Turn 0 and Turn 1 on
+    // actual client-side Pi registration without touching production code.
+    const toolProbeExtPath = path.join(root, "tool-probe-ext.mjs");
+    await writeFile(
+      toolProbeExtPath,
+      `export default function toolProbeExtension(pi) {
+  let timer;
+  let lastKey = "";
+  pi.on("session_start", (_event, ctx) => {
+    const emit = () => {
+      try {
+        const key = JSON.stringify(pi.getActiveTools());
+        if (key !== lastKey) {
+          lastKey = key;
+          ctx.ui.setStatus("linger.test_active_tools", key);
+        }
+      } catch {
+        if (timer) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      }
+    };
+    emit();
+    timer = setInterval(emit, 10);
+    timer.unref?.();
+  });
+  pi.on("session_shutdown", () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  });
+}
+`,
+      { mode: 0o600 },
+    );
+
     const piCliPath = fileURLToPath(
       new URL(
         "../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
@@ -9480,6 +9560,8 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         "localmodels/test-qwen",
         "--extension",
         piMcpPath,
+        "--extension",
+        toolProbeExtPath,
         "--tools",
         `read,${shellTool},edit,write,grep,find,ls,tool_search,mcp__*`,
       ],
@@ -9519,6 +9601,24 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
                 value: JSON.stringify({ allow: true }),
               }) + "\n",
             );
+          } else if (
+            parsed.type === "extension_ui_request" &&
+            parsed.method === "setStatus" &&
+            parsed.statusKey === "linger.test_active_tools" &&
+            typeof parsed.statusText === "string"
+          ) {
+            const active = JSON.parse(parsed.statusText) as unknown;
+            if (Array.isArray(active)) {
+              if (
+                active.includes("mcp__computer__ui_exec") &&
+                active.includes("mcp__computer__ui_reset")
+              ) {
+                computerRegisteredInPiResolve?.();
+              }
+              if (active.includes("mcp__alpha__ping")) {
+                alphaRegisteredInPiResolve?.();
+              }
+            }
           }
         } catch {
           // ignore partial line
@@ -9529,25 +9629,87 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
       stderr += chunk.toString("utf8");
     });
 
+    const waitForInitialPiReady = () =>
+      new Promise<void>((resolve, reject) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          reject(
+            new Error(
+              `Pi exited before initial MCP registration (code=${child.exitCode}, signal=${child.signalCode}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+          return;
+        }
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.off("exit", onExit);
+          child.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting for initial Pi MCP registration. stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        }, remainingMs());
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Pi exited before initial MCP registration (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        child.once("exit", onExit);
+        child.once("error", onError);
+        void Promise.all([
+          computerRegisteredInPi,
+          alphaToolsListRequested,
+        ]).then(() => {
+          cleanup();
+          resolve();
+        });
+      });
+
     const waitForSettled = () =>
       new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
-              ),
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.stdout.off("data", check);
+          child.off("exit", onExit);
+          child.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
             ),
-          25_000,
-        );
+          );
+        }, remainingMs());
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Pi exited before agent_settled (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
         const check = () => {
           for (const raw of stdout.split("\n")) {
             if (!raw.trim()) continue;
             try {
               const parsed = JSON.parse(raw) as Record<string, unknown>;
               if (parsed.type === "agent_settled") {
-                clearTimeout(timer);
-                child.stdout.off("data", check);
+                cleanup();
                 resolve(parsed);
                 return;
               }
@@ -9556,10 +9718,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
             }
           }
         };
+        child.once("exit", onExit);
+        child.once("error", onError);
         child.stdout.on("data", check);
         check();
       });
 
+    // Wait until Pi's own active tool list confirms /computer registered both
+    // tools while /alpha is parked on turn0Started before starting Turn 0.
+    await waitForInitialPiReady();
     child.stdin.write(
       JSON.stringify({ id: "1", type: "prompt", message: "Run late test" }) +
         "\n",
@@ -9599,11 +9766,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     expect(llmRequests[1]).toEqual(expectedAfterAlpha);
     expect(llmRequests[2]).toEqual(expectedAfterAlpha);
   } finally {
+    teardownAbort.abort();
+    turn0StartedResolve?.();
     await stopChildProcess(spawnedChild);
     if (mcpServer) {
+      mcpServer.closeAllConnections?.();
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
     if (llmServer) {
+      llmServer.closeAllConnections?.();
       await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
     }
     await rm(root, { recursive: true, force: true });
@@ -10590,6 +10761,987 @@ it("preserves fail-closed BROWSER_DISCONNECTED across the in-process toImpl disp
     "Unexpected internal type mismatch",
   );
 });
+
+it("attaches recovery viewport snapshot and occluder refs under a dedicated Phase 2 budget while preserving modal preemption, close disposal, late iframe cleanup, and safe utility helper caching", async () => {
+  interface OccludedPreClickError extends Error {
+    structuredContent?: {
+      outcome?: string;
+      code?: string;
+      snapshot?: string;
+      occluder?: {
+        role?: string;
+        name?: string;
+        ref?: string;
+        actions?: Array<{ role?: string; name?: string; ref?: string }>;
+      };
+    };
+  }
+  interface PatchedTabLike {
+    context: { redactSecrets: (text: string) => string };
+    page: {
+      isClosed: () => boolean;
+      context?: () => { isClosed: () => boolean; browser?: () => unknown };
+      browserContext?: { isClosingOrClosed: () => boolean };
+      url: () => string;
+      title: () => Promise<string>;
+      _connection: { toImpl: (target: unknown) => unknown };
+      _ariaSnapshotWithScope: (options?: {
+        mode?: string;
+        scope?: string;
+        timeout?: number;
+      }) => Promise<{
+        snapshot: string;
+        viewportScope?: {
+          mode: string;
+          pruned: boolean;
+          omitted: number;
+          above: number;
+          below: number;
+        };
+      }>;
+    };
+    _initializedPromise: Promise<void>;
+    modalStates: () => unknown[];
+    _raceAgainstModalStates: (
+      action: () => Promise<void>,
+    ) => Promise<unknown[]>;
+    inspectFrameChainOcclusion: (
+      progress: unknown,
+      handle: unknown,
+      point: { x: number; y: number },
+      outerCancelled?: () => boolean,
+    ) => Promise<Record<string, unknown>>;
+    inspectHandleOcclusion: (
+      handle: unknown,
+      point: { x: number; y: number },
+      allowLabel: boolean,
+    ) => Promise<Record<string, unknown> | string>;
+    ensureLabelRecipientHelper: (handle: unknown) => Promise<unknown>;
+    isBrowserClosing: (browser: unknown) => boolean;
+    checkClickTargetActionable: (
+      locator: { selectorForQuery: () => string },
+      rawTarget: string,
+      budgetMs?: number,
+    ) => Promise<{ associatedLabelClick: boolean }>;
+  }
+
+  const mcpPkgPath = fileURLToPath(
+    new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+  );
+  const req = createRequire(await realpath(mcpPkgPath));
+  const { tools } = req("playwright-core/lib/coreBundle") as {
+    tools: {
+      Tab: {
+        new (
+          context: {
+            config: Record<string, unknown>;
+            redactSecrets: (text: string) => string;
+          },
+          page: unknown,
+          isolatedContext: unknown,
+          onPageClose: () => void,
+        ): PatchedTabLike;
+        prototype: PatchedTabLike;
+      };
+    };
+  };
+
+  const locator = { selectorForQuery: () => "internal:ref=e1" };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve();
+    }
+  };
+
+  vi.useFakeTimers();
+  try {
+    // 1. Deterministic fake-timer proof: Phase 1 consumes ~175ms of a 220ms
+    //    budget confirming occlusion, then Phase 2 snapshot capture takes 140ms
+    //    (total > 220ms). Dedicated Phase 2 budget must preserve snapshot and
+    //    live occluder refs regardless of real event-loop pauses.
+    let disposed1 = 0;
+    let capturedOpts:
+      | { mode?: string; scope?: string; timeout?: number }
+      | undefined;
+    const tab1 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+    tab1.context = { redactSecrets: (text) => text };
+    tab1._initializedPromise = Promise.resolve();
+    tab1.modalStates = () => [];
+    tab1._raceAgainstModalStates = async (action) => {
+      await action();
+      return [];
+    };
+    tab1.page = {
+      isClosed: () => false,
+      url: () => "http://127.0.0.1:9999/occluded-long",
+      title: async () => "Occluded Long Page",
+      _connection: {
+        toImpl: () => ({
+          isClosedOrClosingOrCrashed: () => false,
+          mainFrame: () => ({
+            selectors: {
+              query: async () => ({
+                _frame: { parentFrame: () => null },
+                evaluateInUtility: async () => {
+                  await sleep(25);
+                  return { status: "ok" };
+                },
+                _scrollRectIntoViewIfNeeded: async () => "done",
+                _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                dispose: () => {
+                  disposed1 += 1;
+                },
+              }),
+            },
+          }),
+        }),
+      },
+      _ariaSnapshotWithScope: async (options) => {
+        capturedOpts = options;
+        await sleep(140);
+        return {
+          snapshot:
+            '- dialog "Blocking Notice" [ref=e2]:\n  - button "Dismiss Blocking Modal" [ref=e3]',
+          viewportScope: {
+            mode: "viewport",
+            pruned: true,
+            omitted: 2180,
+            above: 0,
+            below: 2180,
+          },
+        };
+      },
+    };
+    tab1.inspectFrameChainOcclusion = async () => {
+      await sleep(15);
+      return {
+        status: "occluded",
+        reason: "occluded",
+        occluder: {
+          role: "dialog",
+          name: "Blocking Notice",
+          ref: "e2",
+          actions: [
+            { role: "button", name: "Dismiss Blocking Modal", ref: "e3" },
+          ],
+        },
+      };
+    };
+
+    const run1 = tab1.checkClickTargetActionable(locator, "e1", 220).then(
+      () => undefined,
+      (err: unknown) => err as OccludedPreClickError,
+    );
+    await vi.advanceTimersByTimeAsync(400);
+    const occErr = await run1;
+    expect(disposed1).toBe(1);
+    expect(capturedOpts).toEqual({
+      mode: "ai",
+      scope: "viewport",
+      timeout: 5000,
+    });
+    expect(occErr?.structuredContent?.outcome).toBe("not_dispatched");
+    expect(occErr?.structuredContent?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+    expect(occErr?.structuredContent?.occluder?.ref).toBe("e2");
+    expect(occErr?.structuredContent?.occluder?.actions).toEqual([
+      { role: "button", name: "Dismiss Blocking Modal", ref: "e3" },
+    ]);
+    expect(occErr?.structuredContent?.snapshot ?? "").toContain(
+      "Dismiss Blocking Modal",
+    );
+    expect(occErr?.structuredContent?.snapshot ?? "").toContain(
+      "- Viewport: 2180 off-viewport nodes omitted",
+    );
+
+    // 2. Modal preemption during Phase 2 returns alertdialog preemption, never
+    //    double-disposes the handle, and never invokes evaluateInUtility after
+    //    disposal even when snapshot resolution interleaves on a microtask.
+    let disposed2 = 0;
+    let postDisposeEvals2 = 0;
+    let raceCalls2 = 0;
+    let resolveSnap2: ((value: { snapshot: string }) => void) | undefined;
+    const tab2 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+    tab2.context = { redactSecrets: (text) => text };
+    tab2._initializedPromise = Promise.resolve();
+    tab2.modalStates = () => [];
+    tab2._raceAgainstModalStates = async (action) => {
+      raceCalls2 += 1;
+      if (raceCalls2 === 2) {
+        void action();
+        resolveSnap2?.({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        });
+        return [{ type: "dialog", description: '"alert" dialog' }];
+      }
+      await action();
+      return [];
+    };
+    tab2.page = {
+      isClosed: () => false,
+      url: () => "http://127.0.0.1:9999/occluded-long",
+      title: async () => "Occluded Long Page",
+      _connection: {
+        toImpl: () => ({
+          isClosedOrClosingOrCrashed: () => false,
+          mainFrame: () => ({
+            selectors: {
+              query: async () => ({
+                _frame: { parentFrame: () => null },
+                evaluateInUtility: async () => {
+                  if (disposed2 > 0) postDisposeEvals2 += 1;
+                  return { status: "ok" };
+                },
+                _scrollRectIntoViewIfNeeded: async () => "done",
+                _clickablePoint: async () => {
+                  if (disposed2 > 0) postDisposeEvals2 += 1;
+                  return { point: { x: 100, y: 40 } };
+                },
+                dispose: () => {
+                  disposed2 += 1;
+                },
+              }),
+            },
+          }),
+        }),
+      },
+      _ariaSnapshotWithScope: () =>
+        new Promise((resolve) => {
+          resolveSnap2 = resolve;
+        }),
+    };
+    tab2.inspectFrameChainOcclusion = async () => ({
+      status: "occluded",
+      reason: "occluded",
+      occluder: { role: "dialog", name: "Blocking Notice" },
+    });
+    const run2 = tab2.checkClickTargetActionable(locator, "e1", 500).then(
+      () => undefined,
+      (err: unknown) => err as OccludedPreClickError,
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const modalErr = await run2;
+    await flushMicrotasks();
+    expect(disposed2).toBe(1);
+    expect(postDisposeEvals2).toBe(0);
+    expect(modalErr?.structuredContent).toEqual({
+      outcome: "not_dispatched",
+      code: "COMPUTER_TARGET_OCCLUDED",
+      occluder: { role: "alertdialog", name: "'alert' dialog" },
+    });
+
+    // 3. Server page or browserContext closing during Phase 2 (including inside
+    //    page.title() whether title rejects or resolves) fails closed with
+    //    BROWSER_DISCONNECTED and disposes the handle once.
+    for (const mode of [
+      "server-snap-close",
+      "context-title-reject",
+      "context-title-resolve",
+    ] as const) {
+      let disposed3 = 0;
+      let serverClosed3 = false;
+      let serverCtxClosed3 = false;
+      let clientCtxClosed3 = false;
+      const tab3 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+      tab3.context = { redactSecrets: (text) => text };
+      tab3._initializedPromise = Promise.resolve();
+      tab3.modalStates = () => [];
+      tab3._raceAgainstModalStates = async (action) => {
+        await action();
+        return [];
+      };
+      tab3.page = {
+        isClosed: () => false,
+        context: () => ({ isClosed: () => clientCtxClosed3 }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => {
+          if (mode === "context-title-reject") {
+            serverCtxClosed3 = true;
+            const err = new Error(
+              "Target page, context or browser has been closed",
+            );
+            err.name = "TargetClosedError";
+            throw err;
+          }
+          if (mode === "context-title-resolve") {
+            clientCtxClosed3 = true;
+            return "Occluded Long Page";
+          }
+          return "Occluded Long Page";
+        },
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => serverClosed3,
+            browserContext: { isClosingOrClosed: () => serverCtxClosed3 },
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: { parentFrame: () => null },
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    disposed3 += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => {
+          if (mode === "server-snap-close") {
+            serverClosed3 = true;
+            throw new Error("Target page, context or browser has been closed");
+          }
+          return {
+            snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+          };
+        },
+      };
+      tab3.inspectFrameChainOcclusion = async () => ({
+        status: "occluded",
+        reason: "occluded",
+        occluder: { role: "dialog", name: "Blocking Notice" },
+      });
+      const run3 = tab3.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      const closeErr = await run3;
+      expect(disposed3, mode).toBe(1);
+      expect(closeErr?.structuredContent, mode).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+    }
+
+    // 4. ensureLabelRecipientHelper caches per utility execution context,
+    //    never caches a reloaded context when an in-flight install resolves
+    //    after a context swap, and tolerates malformed/primitive context data.
+    let helperEvals = 0;
+    let currentUtilityCtx: unknown = {};
+    const makeUtilityHandle = (
+      evalImpl?: () => Promise<boolean>,
+      contextDataOverride?: unknown,
+    ) => ({
+      _frame: {
+        _contextData:
+          contextDataOverride !== undefined
+            ? contextDataOverride
+            : new Map([["utility", { context: currentUtilityCtx }]]),
+      },
+      evaluateInUtility:
+        evalImpl ??
+        (async () => {
+          helperEvals += 1;
+          return true;
+        }),
+    });
+    const tab4 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+    expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(
+      true,
+    );
+    expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(
+      true,
+    );
+    expect(helperEvals).toBe(1);
+    currentUtilityCtx = {};
+    expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(
+      true,
+    );
+    expect(helperEvals).toBe(2);
+
+    // Delayed install resolving after frame reload replaces ctxA -> ctxB must
+    // NOT mark ctxB as installed.
+    const ctxA = {};
+    const ctxB = {};
+    let liveCtx: unknown = ctxA;
+    let resolveDelayedInstall: ((value: boolean) => void) | undefined;
+    const reloadFrame = {
+      _contextData: {
+        get: () => ({ context: liveCtx }),
+      },
+    };
+    const delayedInstallPromise = tab4.ensureLabelRecipientHelper({
+      _frame: reloadFrame,
+      evaluateInUtility: () => {
+        helperEvals += 1;
+        return new Promise<boolean>((resolve) => {
+          resolveDelayedInstall = resolve;
+        });
+      },
+    });
+    liveCtx = ctxB;
+    resolveDelayedInstall?.(true);
+    expect(await delayedInstallPromise).toBe(true);
+    expect(helperEvals).toBe(3);
+    // Subsequent call on ctxB must still install the helper rather than hitting
+    // a poisoned cache entry.
+    expect(
+      await tab4.ensureLabelRecipientHelper({
+        _frame: reloadFrame,
+        evaluateInUtility: async () => {
+          helperEvals += 1;
+          return true;
+        },
+      }),
+    ).toBe(true);
+    expect(helperEvals).toBe(4);
+
+    // Malformed _contextData.get and primitive context values must never throw
+    // TypeError from WeakSet.has/add.
+    for (const badContextData of [
+      null,
+      { get: "not-a-function" },
+      new Map([["utility", { context: "primitive-ctx" }]]),
+      new Map([["utility", { context: 42 }]]),
+      new Map([["utility", { context: null }]]),
+    ]) {
+      expect(
+        await tab4.ensureLabelRecipientHelper(
+          makeUtilityHandle(undefined, badContextData),
+        ),
+      ).toBe(true);
+    }
+
+    // 5. Late-resolving iframe ElementHandle acquired during Phase 2 is
+    //    deterministically disposed on BOTH Phase 2 timeout and modal
+    //    preemption (single-shot disposal, zero leak).
+    for (const abortMode of ["timeout", "modal"] as const) {
+      let targetDisposed = 0;
+      let lateFrameDisposed = 0;
+      let frameElementCalls = 0;
+      let raceCalls5 = 0;
+      let resolveLateFrame: ((el: { dispose: () => void }) => void) | undefined;
+      let triggerModalPreempt: (() => void) | undefined;
+      const childFrame = {
+        parentFrame: () => ({ parentFrame: () => null }),
+        frameElement: () => {
+          frameElementCalls += 1;
+          // Phase 1 calls inspectFrameChainOcclusion 3 times (calls 1..3) plus
+          // scrollCenter once (call 2 -> total 4 in Phase 1). Call 5 is Phase 2.
+          if (frameElementCalls < 5) {
+            return Promise.resolve({
+              evaluateInUtility: async () => ({ status: "ok" }),
+              dispose: () => {},
+            });
+          }
+          return new Promise<{ dispose: () => void }>((resolve) => {
+            resolveLateFrame = resolve;
+            triggerModalPreempt?.();
+          });
+        },
+      };
+      const tab5 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+      tab5.context = { redactSecrets: (text) => text };
+      tab5._initializedPromise = Promise.resolve();
+      tab5.modalStates = () => [];
+      tab5._raceAgainstModalStates = async (action) => {
+        raceCalls5 += 1;
+        if (abortMode === "modal" && raceCalls5 === 2) {
+          const actionPromise = action();
+          actionPromise.catch(() => {});
+          await new Promise<void>((resolve) => {
+            triggerModalPreempt = resolve;
+          });
+          return [{ type: "dialog", description: '"alert" dialog' }];
+        }
+        await action();
+        return [];
+      };
+      tab5.inspectHandleOcclusion = async () => ({
+        status: "occluded",
+        reason: "occluded",
+        occluder: { role: "dialog", name: "Blocking Notice" },
+      });
+      tab5.page = {
+        isClosed: () => false,
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => "Occluded Long Page",
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: childFrame,
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    targetDisposed += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        }),
+      };
+
+      const run5 = tab5.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(abortMode === "timeout" ? 5500 : 150);
+      const err5 = await run5;
+      expect(frameElementCalls, abortMode).toBe(5);
+      expect(resolveLateFrame, abortMode).toBeTypeOf("function");
+      resolveLateFrame?.({
+        dispose: () => {
+          lateFrameDisposed += 1;
+        },
+      });
+      await flushMicrotasks();
+      expect(lateFrameDisposed, abortMode).toBe(1);
+      expect(targetDisposed, abortMode).toBe(1);
+      expect(err5?.structuredContent?.outcome, abortMode).toBe(
+        "not_dispatched",
+      );
+      expect(err5?.structuredContent?.code, abortMode).toBe(
+        "COMPUTER_TARGET_OCCLUDED",
+      );
+      if (abortMode === "modal") {
+        expect(err5?.structuredContent?.occluder?.role).toBe("alertdialog");
+      }
+    }
+
+    // 6. Browser/context/page close triggered by a JS dialog callback during
+    //    Phase 1 or Phase 2 (for both before-Tab and after-Tab dialog listener
+    //    orders, plus synchronous page.close() _closeWasCalled, client
+    //    browser.close() _pendingCloseCount / disconnect, and server
+    //    _browser._startedClosing) must fail closed with BROWSER_DISCONNECTED
+    //    rather than COMPUTER_TARGET_OCCLUDED (alertdialog), while a live open
+    //    page still preempts with alertdialog.
+    const { EventEmitter } = await import("node:events");
+    for (const scenario of [
+      { phase: "phase2-title", order: "before-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "page" },
+      {
+        phase: "phase2-title",
+        order: "before-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-server",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-disconnected",
+      },
+      { phase: "phase1-probe", order: "before-tab", closeKind: "context" },
+      { phase: "phase1-probe", order: "after-tab", closeKind: "context" },
+      {
+        phase: "phase1-probe",
+        order: "before-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase1-probe",
+        order: "after-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase1-probe",
+        order: "after-tab",
+        closeKind: "browser-server",
+      },
+      { phase: "phase2-title", order: "after-tab", closeKind: "none" },
+    ] as const) {
+      let disposed6 = 0;
+      let ctxClosed6 = false;
+      const clientBrowser6 = {
+        _pendingCloseCount: 0,
+        _closeSucceeded: false,
+        _isConnected: true,
+        isConnected() {
+          return this._isConnected;
+        },
+      };
+      const serverBrowser6 = {
+        _startedClosing: false,
+        isConnected: () => true,
+      };
+      const pageEmitter = new EventEmitter();
+      const tab6 = Object.assign(
+        Object.create(tools.Tab.prototype),
+        new EventEmitter(),
+      ) as PatchedTabLike & {
+        _modalStates: unknown[];
+        _dialogShown: (dialog: {
+          type: () => string;
+          message: () => string;
+        }) => void;
+      };
+      tab6._modalStates = [];
+      tab6.context = { redactSecrets: (text) => text };
+      tab6._initializedPromise = Promise.resolve();
+      const fakePage = Object.assign(pageEmitter, {
+        _closeWasCalled: false,
+        isClosed: () => false,
+        context: () => ({
+          isClosed: () => ctxClosed6,
+          browser: () => clientBrowser6,
+        }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => {
+          if (scenario.phase === "phase2-title") {
+            pageEmitter.emit("dialog", {
+              type: () => "alert",
+              message: () => "boom",
+            });
+            return await new Promise<string>(() => {});
+          }
+          return "Occluded Long Page";
+        },
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            browserContext: {
+              isClosingOrClosed: () => ctxClosed6,
+              _browser: serverBrowser6,
+            },
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: { parentFrame: () => null },
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    disposed6 += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        }),
+      });
+      const onUserDialog = () => {
+        if (scenario.closeKind === "context") {
+          ctxClosed6 = true;
+        } else if (scenario.closeKind === "page") {
+          fakePage._closeWasCalled = true;
+        } else if (scenario.closeKind === "browser-client") {
+          clientBrowser6._pendingCloseCount = 1;
+        } else if (scenario.closeKind === "browser-server") {
+          serverBrowser6._startedClosing = true;
+        } else if (scenario.closeKind === "browser-disconnected") {
+          clientBrowser6._isConnected = false;
+        }
+      };
+      const onTabDialog = (dialog: {
+        type: () => string;
+        message: () => string;
+      }) => {
+        tab6._dialogShown(dialog);
+      };
+      if (scenario.order === "before-tab") {
+        pageEmitter.on("dialog", onUserDialog);
+        pageEmitter.on("dialog", onTabDialog);
+      } else {
+        pageEmitter.on("dialog", onTabDialog);
+        pageEmitter.on("dialog", onUserDialog);
+      }
+      tab6.page = fakePage;
+      tab6.inspectFrameChainOcclusion = async (progress) => {
+        if (scenario.phase === "phase1-probe") {
+          pageEmitter.emit("dialog", {
+            type: () => "alert",
+            message: () => "boom",
+          });
+          return await (
+            progress as { race: <T>(p: Promise<T>) => Promise<T> }
+          ).race(new Promise<Record<string, unknown>>(() => {}));
+        }
+        return {
+          status: "occluded",
+          reason: "occluded",
+          occluder: { role: "dialog", name: "Blocking Notice" },
+        };
+      };
+
+      const label = `${scenario.phase}:${scenario.order}:${scenario.closeKind}`;
+      const run6 = tab6.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      const err6 = await run6;
+      expect(disposed6, label).toBe(1);
+      if (scenario.closeKind === "none") {
+        expect(err6?.structuredContent?.outcome, label).toBe("not_dispatched");
+        expect(err6?.structuredContent?.code, label).toBe(
+          "COMPUTER_TARGET_OCCLUDED",
+        );
+        expect(err6?.structuredContent?.occluder?.role, label).toBe(
+          "alertdialog",
+        );
+      } else {
+        expect(err6?.structuredContent, label).toEqual({
+          outcome: "not_dispatched",
+          code: "BROWSER_DISCONNECTED",
+        });
+      }
+    }
+
+    // 7. Calling checkClickTargetActionable while a JS dialog is already open
+    //    and whole-browser shutdown has started (_startedClosing, pending
+    //    client _pendingCloseCount > 0, or _closeSucceeded) must fail closed
+    //    at entry with BROWSER_DISCONNECTED, while an open browser with an
+    //    open dialog still reports alertdialog.
+    for (const entryMode of [
+      "server-started-closing",
+      "client-close-pending",
+      "client-close-succeeded",
+      "live-open-browser",
+    ] as const) {
+      const tab7 = Object.create(tools.Tab.prototype) as PatchedTabLike & {
+        _modalStates: unknown[];
+      };
+      tab7.context = { redactSecrets: (text) => text };
+      tab7._initializedPromise = Promise.resolve();
+      tab7._modalStates = [
+        { type: "dialog", description: '"alert" dialog with message "open"' },
+      ];
+      tab7.page = {
+        isClosed: () => false,
+        context: () => ({
+          isClosed: () => false,
+          browser: () => ({
+            _pendingCloseCount: entryMode === "client-close-pending" ? 1 : 0,
+            _closeSucceeded: entryMode === "client-close-succeeded",
+            isConnected: () => true,
+          }),
+        }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => "Occluded Long Page",
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            browserContext: {
+              isClosingOrClosed: () => false,
+              _browser: {
+                _startedClosing: entryMode === "server-started-closing",
+                isConnected: () => true,
+              },
+            },
+            mainFrame: () => ({}),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({ snapshot: "" }),
+      };
+      let err7: OccludedPreClickError | undefined;
+      try {
+        await tab7.checkClickTargetActionable(locator, "e1", 500);
+      } catch (err) {
+        err7 = err as OccludedPreClickError;
+      }
+      if (entryMode === "live-open-browser") {
+        expect(err7?.structuredContent?.outcome, entryMode).toBe(
+          "not_dispatched",
+        );
+        expect(err7?.structuredContent?.code, entryMode).toBe(
+          "COMPUTER_TARGET_OCCLUDED",
+        );
+        expect(err7?.structuredContent?.occluder?.role, entryMode).toBe(
+          "alertdialog",
+        );
+      } else {
+        expect(err7?.structuredContent, entryMode).toEqual({
+          outcome: "not_dispatched",
+          code: "BROWSER_DISCONNECTED",
+        });
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+
+  // 8. Real Browser2.close() refcount regression: pre-dispatch close rejections
+  //    (throwing launch logger on browser.close start or invalid reason
+  //    validation) must decrement _pendingCloseCount back to 0 without setting
+  //    _closeSucceeded so a still-connected browser is never poisoned for
+  //    existing or fresh Tab prechecks, while a concurrent rejected close
+  //    alongside an in-flight valid close keeps isBrowserClosing === true.
+  const executablePath = await resolveChromiumExecutable();
+  if (executablePath) {
+    interface RealBrowserLike {
+      _pendingCloseCount?: number;
+      _closeSucceeded?: boolean;
+      isConnected: () => boolean;
+      newContext: () => Promise<{
+        newPage: () => Promise<{
+          setContent: (html: string) => Promise<void>;
+          locator: (selector: string) => { selectorForQuery: () => string };
+        }>;
+      }>;
+      close: (options?: { reason?: unknown }) => Promise<void>;
+    }
+    const playwrightCore = req("playwright-core") as {
+      chromium: {
+        launch: (options: {
+          headless: boolean;
+          executablePath: string;
+          logger?: {
+            isEnabled: (name: string, severity: string) => boolean;
+            log: (
+              name: string,
+              severity: string,
+              message: string | Error,
+              args: unknown[],
+              hints: { color?: string },
+            ) => void;
+          };
+        }) => Promise<RealBrowserLike>;
+      };
+    };
+
+    let armLoggerThrowOnClose = true;
+    const browser = await playwrightCore.chromium.launch({
+      headless: true,
+      executablePath,
+      logger: {
+        isEnabled: (name) => name === "api",
+        log: (_name, _severity, message) => {
+          if (
+            armLoggerThrowOnClose &&
+            String(message).includes("browser.close started")
+          ) {
+            armLoggerThrowOnClose = false;
+            throw new Error("synthetic logger boom on browser.close start");
+          }
+        },
+      },
+    });
+    try {
+      const browserProto = Object.getPrototypeOf(browser) as {
+        close: (options?: { reason?: unknown }) => Promise<void>;
+      };
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.setContent('<button id="live-btn">Live Button</button>');
+      const liveLocator = page.locator("#live-btn");
+      const tabCtx = { config: {}, redactSecrets: (text: string) => text };
+      const existingTab = new tools.Tab(tabCtx, page, undefined, () => {});
+
+      // 8a. Launch logger throws once on browser.close start (valid options):
+      //     browser remains connected and both existing & fresh Tabs succeed.
+      await expect(
+        browser.close({ reason: "logger-pre-dispatch" }),
+      ).rejects.toThrow("synthetic logger boom on browser.close start");
+      expect(browser.isConnected()).toBe(true);
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(false);
+      await expect(
+        existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+      const freshAfterLogger = new tools.Tab(tabCtx, page, undefined, () => {});
+      await expect(
+        freshAfterLogger.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+
+      // 8b. Invalid reason validation error rejects pre-dispatch:
+      //     browser remains connected and both existing & fresh Tabs succeed.
+      await expect(browser.close({ reason: 123 })).rejects.toThrow(
+        "expected string",
+      );
+      expect(browser.isConnected()).toBe(true);
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(false);
+      await expect(
+        existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+      const freshAfterReason = new tools.Tab(tabCtx, page, undefined, () => {});
+      await expect(
+        freshAfterReason.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+
+      // 8c. Deterministic concurrent refcount check using real Browser2.close:
+      //     a rejected pre-dispatch close while a valid close is in-flight
+      //     must keep _pendingCloseCount === 1 (isBrowserClosing === true),
+      //     and finishing the valid close must set _closeSucceeded === true.
+      let releaseChannelClose: (() => void) | undefined;
+      let rejectNextChannelClose = false;
+      const controlledBrowser = Object.assign(Object.create(browserProto), {
+        _pendingCloseCount: 0,
+        _closeSucceeded: false,
+        _shouldCloseConnectionOnClose: false,
+        _closedPromise: Promise.resolve(),
+        isConnected: () => true,
+        _channel: {
+          close: () => {
+            if (rejectNextChannelClose) {
+              rejectNextChannelClose = false;
+              return Promise.reject(new Error("pre-dispatch validation boom"));
+            }
+            return new Promise<void>((resolve) => {
+              releaseChannelClose = resolve;
+            });
+          },
+        },
+      }) as {
+        _pendingCloseCount: number;
+        _closeSucceeded: boolean;
+        close: (options?: { reason?: unknown }) => Promise<void>;
+      };
+      const validInFlight = controlledBrowser.close({ reason: "shutdown" });
+      expect(controlledBrowser._pendingCloseCount).toBe(1);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+      rejectNextChannelClose = true;
+      await expect(
+        controlledBrowser.close({ reason: "concurrent-reject" }),
+      ).rejects.toThrow("pre-dispatch validation boom");
+      expect(controlledBrowser._pendingCloseCount).toBe(1);
+      expect(controlledBrowser._closeSucceeded).toBe(false);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+      releaseChannelClose?.();
+      await validInFlight;
+      expect(controlledBrowser._pendingCloseCount).toBe(0);
+      expect(controlledBrowser._closeSucceeded).toBe(true);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+
+      // 8d. Real Chromium concurrent valid close + rejected invalid-reason
+      //     close must fail closed with BROWSER_DISCONNECTED.
+      const validRealClose = browser.close({ reason: "real-shutdown" });
+      await expect(browser.close({ reason: 123 })).rejects.toThrow(
+        "expected string",
+      );
+      let concurrentErr: OccludedPreClickError | undefined;
+      try {
+        await existingTab.checkClickTargetActionable(liveLocator, "e1", 500);
+      } catch (err) {
+        concurrentErr = err as OccludedPreClickError;
+      }
+      expect(concurrentErr?.structuredContent).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+      await validRealClose;
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(true);
+      expect(browser.isConnected()).toBe(false);
+    } finally {
+      armLoggerThrowOnClose = false;
+      await browser.close().catch(() => {});
+    }
+  }
+}, 30_000);
 
 it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
   const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
