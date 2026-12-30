@@ -104,6 +104,7 @@ import {
   checkProtectedRoutinesEventUpgradeAndHerdrNullBoundary,
 } from "./wave5-vault-and-protected-routines-ratchet.mjs";
 import { checkWave6Post1846DshHubClitoolsRatchet } from "./wave6-post1846-dsh-hub-clitools-ratchet.mjs";
+import { checkWave6WebVoiceLogoutGlossaryRatchet } from "./wave6-web-voice-logout-glossary-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -1066,6 +1067,7 @@ export function runAllAntiRegressionRatchets(
     checkRound48OfflineExcerptRedactionRatchet(repoRoot, baseline),
     checkRound49ModelQueueConcurrencyRatchet(repoRoot, baseline),
     checkWave6Post1846DshHubClitoolsRatchet(repoRoot),
+    checkWave6WebVoiceLogoutGlossaryRatchet(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations ?? []);
   const ratchetDownCandidates = checks.flatMap(
