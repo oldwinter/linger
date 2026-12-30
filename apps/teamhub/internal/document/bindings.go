@@ -11,6 +11,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type BindDocumentToRoomInput struct {
@@ -424,25 +425,26 @@ func resolveBindingAuthority(
 	tx pgx.Tx,
 	input bindingCommandInput,
 ) (string, string, string, error) {
-	var tenantID, actorID string
-	err := tx.QueryRow(ctx, `SELECT document.tenant_id,owner.id
-		FROM documents document
-		JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
-		 AND owner.kind='human' AND owner.account_id=$2
-		WHERE document.id=$1 AND document.status='active'
-		FOR NO KEY UPDATE OF document`, input.documentID, input.accountID).Scan(&tenantID, &actorID)
+	queries := store.New(tx)
+	owner, err := queries.LockActiveDocumentOwnerForBinding(ctx, store.LockActiveDocumentOwnerForBindingParams{
+		AccountID:  input.accountID,
+		DocumentID: input.documentID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", "", ErrNotFound
 	}
 	if err != nil {
 		return "", "", "", err
 	}
+	tenantID, actorID := owner.TenantID, owner.ActorID
 	contextID := input.contextID
 	switch input.kind {
 	case "task":
-		err = tx.QueryRow(ctx, `SELECT item.id FROM work_items item
-			WHERE item.id=$1 AND item.tenant_id=$2 AND item.archived_at IS NULL AND item.state<>'resolved'
-			FOR SHARE OF item`, input.contextID, tenantID).Scan(&contextID)
+		contextID, err = queries.LockVisibleWorkItemForDocumentBinding(ctx, store.LockVisibleWorkItemForDocumentBindingParams{
+			WorkItemID: input.contextID,
+			TenantID:   tenantID,
+			ActorID:    actorID,
+		})
 	case "wiki_source":
 		if input.tenantID != tenantID {
 			return "", "", "", ErrNotFound

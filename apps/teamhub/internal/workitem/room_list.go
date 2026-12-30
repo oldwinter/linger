@@ -15,8 +15,7 @@ import (
 )
 
 type roomWorkItemsStore interface {
-	GetRoomForAccount(ctx context.Context, arg store.GetRoomForAccountParams) (store.Room, error)
-	GetHumanActor(ctx context.Context, arg store.GetHumanActorParams) (store.Actor, error)
+	GetParticipatingRoomForWorkItems(ctx context.Context, arg store.GetParticipatingRoomForWorkItemsParams) (store.GetParticipatingRoomForWorkItemsRow, error)
 	GetOwnedActiveAgentForRoomWorkItems(ctx context.Context, arg store.GetOwnedActiveAgentForRoomWorkItemsParams) (string, error)
 	ListWorkItemsForRoom(ctx context.Context, arg store.ListWorkItemsForRoomParams) ([]store.WorkItem, error)
 	ListVisibleRoomDisplayNamesForHuman(ctx context.Context, arg store.ListVisibleRoomDisplayNamesForHumanParams) ([]store.ListVisibleRoomDisplayNamesForHumanRow, error)
@@ -27,12 +26,8 @@ type storeRoomWorkItemsAdapter struct {
 	queries *store.Queries
 }
 
-func (a storeRoomWorkItemsAdapter) GetRoomForAccount(ctx context.Context, arg store.GetRoomForAccountParams) (store.Room, error) {
-	return a.queries.GetRoomForAccount(ctx, arg)
-}
-
-func (a storeRoomWorkItemsAdapter) GetHumanActor(ctx context.Context, arg store.GetHumanActorParams) (store.Actor, error) {
-	return a.queries.GetHumanActor(ctx, arg)
+func (a storeRoomWorkItemsAdapter) GetParticipatingRoomForWorkItems(ctx context.Context, arg store.GetParticipatingRoomForWorkItemsParams) (store.GetParticipatingRoomForWorkItemsRow, error) {
+	return a.queries.GetParticipatingRoomForWorkItems(ctx, arg)
 }
 
 func (a storeRoomWorkItemsAdapter) GetOwnedActiveAgentForRoomWorkItems(ctx context.Context, arg store.GetOwnedActiveAgentForRoomWorkItemsParams) (string, error) {
@@ -82,18 +77,8 @@ func listForRoomWithStore(
 	if err != nil {
 		return Page{}, ErrInvalid
 	}
-	account := pgtype.Text{String: accountID, Valid: true}
-	room, err := reader.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
-		ID: roomID, AccountID: account,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Page{}, ErrNotFound
-	}
-	if err != nil {
-		return Page{}, err
-	}
-	caller, err := reader.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: room.TenantID, AccountID: account,
+	room, err := reader.GetParticipatingRoomForWorkItems(ctx, store.GetParticipatingRoomForWorkItemsParams{
+		RoomID: roomID, AccountID: accountID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Page{}, ErrNotFound
@@ -110,11 +95,11 @@ func listForRoomWithStore(
 	}
 
 	peerActorID := ""
-	if includeAssigned && room.DirectHumanActorID.String == caller.ID {
+	if includeAssigned && room.DirectHumanActorID.String == room.CallerActorID {
 		ownedPeerID, peerErr := reader.GetOwnedActiveAgentForRoomWorkItems(ctx, store.GetOwnedActiveAgentForRoomWorkItemsParams{
 			TenantID:     room.TenantID,
 			AgentActorID: room.DirectAgentActorID.String,
-			HumanActorID: caller.ID,
+			HumanActorID: room.CallerActorID,
 		})
 		if peerErr != nil && !errors.Is(peerErr, pgx.ErrNoRows) {
 			return Page{}, peerErr
@@ -144,7 +129,7 @@ func listForRoomWithStore(
 	if hasMore {
 		records = records[:filter.Limit]
 	}
-	items, err := reader.loadWorkItems(ctx, records, caller.ID)
+	items, err := reader.loadWorkItems(ctx, records, room.CallerActorID)
 	if err != nil {
 		return Page{}, err
 	}

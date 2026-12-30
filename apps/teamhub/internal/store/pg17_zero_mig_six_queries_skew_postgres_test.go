@@ -547,6 +547,9 @@ SELECT 'ag_' || g, 't_' || ((g - 1) % 5 + 1), 'mgmt_' || g, 'active', 'inst', 'm
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
 SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'Room ' || g, 'h_' || ((g - 1) % 5 + 1) FROM generate_series(1, 120) g
 UNION ALL VALUES ('r_quiet', 't_1', 'Quiet Room', 'h_1');
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1), 'owner', 'h_' || ((g - 1) % 5 + 1), 'ep_h_' || g FROM generate_series(1, 120) g
+UNION ALL VALUES ('r_quiet', 't_1', 'h_1', 'owner', 'h_1', 'ep_h_quiet');
 INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id, created_at, updated_at)
 SELECT 'wi_' || g, 't_' || ((g - 1) % 5 + 1), g, CASE WHEN g % 3 = 0 THEN 'task' ELSE 'issue' END, 'WI ' || g, 'd', 'medium',
        CASE WHEN g % 10 = 0 THEN 'waiting' WHEN g % 10 IN (1, 2) THEN 'in_progress' WHEN g % 10 IN (3, 4, 5) THEN 'open' ELSE 'resolved' END,

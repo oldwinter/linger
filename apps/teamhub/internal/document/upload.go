@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type UploadDocumentInput struct {
@@ -482,7 +483,7 @@ func uploadDocumentIdentity(
 
 func resolveUploadOwner(
 	ctx context.Context,
-	tx uploadOwnerQuerier,
+	tx store.DBTX,
 	accountID string,
 	parentID *string,
 	target uploadDocumentTarget,
@@ -503,12 +504,12 @@ func resolveUploadOwner(
 			WHERE room.id=$1 AND room.deletion_started_at IS NULL
 			FOR KEY SHARE OF room,member`, target.ContextID, accountID).Scan(&tenantID, &actorID, &contextID)
 	case uploadDocumentContextTask:
-		err = tx.QueryRow(ctx, `SELECT item.tenant_id,actor.id,item.id
-			FROM work_items item
-			JOIN actors actor ON actor.tenant_id=item.tenant_id
-			 AND actor.account_id=$2 AND actor.kind='human'
-				WHERE item.id=$1 AND item.archived_at IS NULL AND item.state<>'resolved'
-				FOR KEY SHARE OF item`, target.ContextID, accountID).Scan(&tenantID, &actorID, &contextID)
+		var row store.LockVisibleWorkItemForDocumentUploadRow
+		row, err = store.New(tx).LockVisibleWorkItemForDocumentUpload(ctx, store.LockVisibleWorkItemForDocumentUploadParams{
+			AccountID:  accountID,
+			WorkItemID: target.ContextID,
+		})
+		tenantID, actorID, contextID = row.TenantID, row.ActorID, row.WorkItemID
 	case uploadDocumentContextWiki:
 		// The Human's Wiki is implied by the tenant, so the request hash does
 		// not depend on whether its root exists; the upload transaction
@@ -539,8 +540,4 @@ func resolveUploadOwner(
 		}
 	}
 	return tenantID, actorID, contextID, nil
-}
-
-type uploadOwnerQuerier interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
 }
