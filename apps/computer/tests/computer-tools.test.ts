@@ -9193,10 +9193,19 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
   let spawnedChild: ChildProcess | undefined;
+  let alphaSettleTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     let turn0StartedResolve: (() => void) | undefined;
     const turn0Started = new Promise<void>((resolve) => {
       turn0StartedResolve = resolve;
+    });
+    let computerToolsListedResolve: (() => void) | undefined;
+    const computerToolsListed = new Promise<void>((resolve) => {
+      computerToolsListedResolve = resolve;
+    });
+    let alphaToolsListRequestedResolve: (() => void) | undefined;
+    const alphaToolsListRequested = new Promise<void>((resolve) => {
+      alphaToolsListRequestedResolve = resolve;
     });
     let alphaToolsListedResolve: (() => void) | undefined;
     const alphaToolsListed = new Promise<void>((resolve) => {
@@ -9220,10 +9229,14 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
           response.writeHead(202).end();
           return;
         }
-        const reply = (result: Record<string, unknown>) => {
+        const reply = (
+          result: Record<string, unknown>,
+          onFlushed?: () => void,
+        ) => {
           response.writeHead(200, { "content-type": "application/json" });
           response.end(
             JSON.stringify({ jsonrpc: "2.0", id: message.id, result }),
+            onFlushed,
           );
         };
         if (message.method === "initialize") {
@@ -9239,40 +9252,51 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         }
         if (message.method === "tools/list") {
           if (isAlpha) {
+            alphaToolsListRequestedResolve?.();
             // Hold tools/list until Turn 0's LLM request arrives (guaranteeing
             // waitForDirectServers has already timed out regardless of CI load)
             // so /alpha registers via mcpPi.registerTool strictly mid-Turn-0.
             await turn0Started;
-            reply({
+            reply(
+              {
+                tools: [
+                  {
+                    name: "ping",
+                    description: "Ping alpha server",
+                    inputSchema: { type: "object", properties: {} },
+                  },
+                ],
+              },
+              () => {
+                alphaSettleTimer = setTimeout(
+                  () => alphaToolsListedResolve?.(),
+                  200,
+                );
+              },
+            );
+            return;
+          }
+          reply(
+            {
               tools: [
                 {
-                  name: "ping",
-                  description: "Ping alpha server",
+                  name: "ui_exec",
+                  description: "Execute UI script",
+                  inputSchema: {
+                    type: "object",
+                    properties: { code: { type: "string" } },
+                    required: ["code"],
+                  },
+                },
+                {
+                  name: "ui_reset",
+                  description: "Reset UI state",
                   inputSchema: { type: "object", properties: {} },
                 },
               ],
-            });
-            setTimeout(() => alphaToolsListedResolve?.(), 50);
-            return;
-          }
-          reply({
-            tools: [
-              {
-                name: "ui_exec",
-                description: "Execute UI script",
-                inputSchema: {
-                  type: "object",
-                  properties: { code: { type: "string" } },
-                  required: ["code"],
-                },
-              },
-              {
-                name: "ui_reset",
-                description: "Reset UI state",
-                inputSchema: { type: "object", properties: {} },
-              },
-            ],
-          });
+            },
+            () => computerToolsListedResolve?.(),
+          );
           return;
         }
         if (message.method === "tools/call") {
@@ -9436,7 +9460,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     await writeFile(
       mcpConfigPath,
       JSON.stringify({
-        startupWaitMs: 250,
+        startupWaitMs: 1000,
         mcpServers: {
           alpha: {
             type: "http",
@@ -9560,6 +9584,47 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         check();
       });
 
+    const waitForInitialMcpHandshake = () =>
+      new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.off("exit", onExit);
+          child.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting for initial MCP handshake. stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        }, 15_000);
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Pi exited before initial MCP handshake (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        child.once("exit", onExit);
+        child.once("error", onError);
+        void Promise.all([computerToolsListed, alphaToolsListRequested]).then(
+          () => {
+            cleanup();
+            resolve();
+          },
+        );
+      });
+
+    // Wait until /computer has flushed its tools/list response and /alpha is
+    // parked on turn0Started before starting Turn 0 so slow CI startup cannot
+    // race waitForDirectServers against /computer's initial MCP connect.
+    await waitForInitialMcpHandshake();
     child.stdin.write(
       JSON.stringify({ id: "1", type: "prompt", message: "Run late test" }) +
         "\n",
@@ -9599,6 +9664,9 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     expect(llmRequests[1]).toEqual(expectedAfterAlpha);
     expect(llmRequests[2]).toEqual(expectedAfterAlpha);
   } finally {
+    if (alphaSettleTimer) {
+      clearTimeout(alphaSettleTimer);
+    }
     await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
