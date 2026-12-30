@@ -1509,3 +1509,65 @@ func TestAgentLibraryTrashR1ReviewRegressions(t *testing.T) {
 		t.Fatalf("mixed move replay mismatch: got=%s want=%s", recReplayMixed.Body.String(), recExecMixed.Body.String())
 	}
 }
+
+func TestFormatSampleDocumentTitlesPreservesCompleteMoreSuffix(t *testing.T) {
+	t.Parallel()
+
+	// 1. Five 42-rune titles (218 runes joined) + totalCount=20 previously overflowed 220
+	//    and clipped "(+15 more)" mid-suffix. Must stop at 4 titles and preserve complete "(+16 more)".
+	titles42 := []string{
+		strings.Repeat("A", 42),
+		strings.Repeat("B", 42),
+		strings.Repeat("C", 42),
+		strings.Repeat("D", 42),
+		strings.Repeat("E", 42),
+	}
+	got42 := formatSampleDocumentTitles(titles42, 20)
+	if len([]rune(got42)) > 220 {
+		t.Fatalf("exceeded 220 runes: len=%d got=%q", len([]rune(got42)), got42)
+	}
+	if !strings.HasSuffix(got42, " (+16 more)") {
+		t.Fatalf("must preserve intact (+16 more) suffix for 4 shown of 20, got=%q", got42)
+	}
+	if strings.Contains(got42, "EEEEE") {
+		t.Fatalf("5th overflowing title must not be included when suffix reports (+16 more), got=%q", got42)
+	}
+
+	// 2. Five 40-rune titles (208 runes joined) + " (+15 more)" (11 runes) = 219 <= 220 -> all 5 fit intact.
+	titles40 := []string{
+		strings.Repeat("A", 40),
+		strings.Repeat("B", 40),
+		strings.Repeat("C", 40),
+		strings.Repeat("D", 40),
+		strings.Repeat("E", 40),
+	}
+	got40 := formatSampleDocumentTitles(titles40, 20)
+	if len([]rune(got40)) > 220 || !strings.HasSuffix(got40, " (+15 more)") || !strings.Contains(got40, "EEEEE") {
+		t.Fatalf("5 titles totaling 208 runes should fit with complete (+15 more), got=%q (runes=%d)", got40, len([]rune(got40)))
+	}
+
+	// 3. Five 41-rune titles (213 runes joined) + " (+15 more)" (11 runes) = 224 > 220 -> 4 shown + " (+16 more)".
+	titles41 := []string{
+		strings.Repeat("A", 41),
+		strings.Repeat("B", 41),
+		strings.Repeat("C", 41),
+		strings.Repeat("D", 41),
+		strings.Repeat("E", 41),
+	}
+	got41 := formatSampleDocumentTitles(titles41, 20)
+	if len([]rune(got41)) > 220 || !strings.HasSuffix(got41, " (+16 more)") {
+		t.Fatalf("5x41-rune titles must fall back to 4 shown + (+16 more), got=%q (runes=%d)", got41, len([]rune(got41)))
+	}
+
+	// 4. Single very long title with totalCount > 1 under tight budget clips title and preserves complete suffix.
+	gotTight := formatSampleDocumentTitlesWithBudget([]string{strings.Repeat("Z", 120)}, 5, 30)
+	if len([]rune(gotTight)) > 30 || !strings.HasSuffix(gotTight, " (+4 more)") {
+		t.Fatalf("tight budget single title must preserve intact (+4 more), got=%q (runes=%d)", gotTight, len([]rune(gotTight)))
+	}
+
+	// 5. Exact fit without extra items emits no (+N more) suffix.
+	gotExact := formatSampleDocumentTitles([]string{"Alpha", "Beta"}, 2)
+	if gotExact != "Alpha, Beta" {
+		t.Fatalf("exact match unexpected: got=%q", gotExact)
+	}
+}

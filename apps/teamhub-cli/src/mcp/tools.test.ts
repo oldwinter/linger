@@ -2028,4 +2028,95 @@ describe("MCP progressive discovery and governed invocation", () => {
     );
     expect(fetcher.mock.calls.length).toBe(callsBefore201);
   });
+
+  it("P0-4 R2: rejects invalid docs trash purge selectors (all=false, empty, conflicting) before HTTP in MCP invoke_capability", async () => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+        if (urlText.endsWith("/api/agent/v1/library/trash/purge")) {
+          receivedBodies.push(body);
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_purge_r2",
+            room_id: "room_one",
+            message_id: "msg_mcp_purge_r2",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "docs.trash.purge",
+            action_summary: "Permanently purge trashed Document(s)",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const invalidArgsList: Array<Record<string, unknown>> = [
+      { all: false, document_ids: ["doc_1"] },
+      { all: false },
+      {},
+      { all: true, document_ids: ["doc_1"] },
+      { "--all": false, "document-ids": ["doc_1"] },
+      { all: false, document_id: ["doc_1"] },
+      { all: true, document_id: ["doc_1"] },
+    ];
+    for (let i = 0; i < invalidArgsList.length; i += 1) {
+      const invalidArgs = invalidArgsList[i]!;
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "tools/call",
+          params: {
+            name: "invoke_capability",
+            arguments: {
+              command: "docs trash purge",
+              args: invalidArgs,
+            },
+          },
+        }),
+      )) as { error?: { code: number; message: string } };
+      expect(raw.error?.code, JSON.stringify(invalidArgs)).toBe(
+        JSONRPC_ERROR.INVALID_PARAMS,
+      );
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const validAll = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { all: true },
+    });
+    expect(validAll.isError).toBe(false);
+
+    const validAllDryFalse = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { all: true, dry_run: false },
+    });
+    expect(validAllDryFalse.isError).toBe(false);
+
+    const validIds = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_ids: ["doc_1"] },
+    });
+    expect(validIds.isError).toBe(false);
+
+    const validSingularId = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_id: ["doc_2"] },
+    });
+    expect(validSingularId.isError).toBe(false);
+
+    expect(receivedBodies).toEqual([
+      { purge_all: true, operation_id: expect.any(String) },
+      { purge_all: true, operation_id: expect.any(String) },
+      { document_ids: ["doc_1"], operation_id: expect.any(String) },
+      { document_ids: ["doc_2"], operation_id: expect.any(String) },
+    ]);
+  });
 });

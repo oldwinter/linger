@@ -385,3 +385,139 @@ func TestLibraryAgentPurgeEligibilityDriftFailsClosedPostgres(t *testing.T) {
 		t.Fatalf("expected 0 deletions after reverse drift, got count=%d err=%v", survivingTrashed, err)
 	}
 }
+
+func TestLibraryAgentPurgeSingleEvaluationConsistencyPostgres(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := setupIsolatedLibraryTrashPool(t)
+
+	objStore, err := artifactstore.NewLocalStore(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	svc := NewWithObjectStore(pool, objStore)
+
+	suffix := fmt.Sprintf("seval_%d", time.Now().UnixNano())
+	tenantID := "ten_se_" + suffix
+	accountID := "acc_se_" + suffix
+	actorID := "act_se_" + suffix
+	docA := "doc_a_" + suffix
+	docB := "doc_b_" + suffix
+	assetB := "ast_b_" + suffix
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, execErr := pool.Exec(ctx, sql, args...); execErr != nil {
+			t.Fatalf("exec %q: %v", sql, execErr)
+		}
+	}
+
+	mustExec(`INSERT INTO accounts(id,email,password_hash) VALUES($1,$1||'@example.com','x')`, accountID)
+	mustExec(`INSERT INTO actors(id,tenant_id,kind,display_name,account_id,handle) VALUES($1,$2,'human','Alice SingleEval',$3,NULL)`, actorID, tenantID, accountID)
+
+	// Empty trash plan check: 0 matched, 0 eligible, empty digest, 0 targets.
+	emptyPlan, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+		AccountID: accountID, TenantID: tenantID, PurgeAll: true,
+	})
+	if err != nil || emptyPlan.TotalMatched != 0 || emptyPlan.EligibleCount != 0 || emptyPlan.ProtectedCount != 0 ||
+		len(emptyPlan.Targets) != 0 || emptyPlan.EligibleDigest != ComputePurgeEligibleDigest(nil) {
+		t.Fatalf("empty trash plan unexpected: %+v err=%v", emptyPlan, err)
+	}
+
+	insertTrashedDoc := func(docID, title, payload string) int64 {
+		t.Helper()
+		obj, putErr := objStore.Put(ctx, strings.NewReader(payload))
+		if putErr != nil {
+			t.Fatalf("objStore.Put: %v", putErr)
+		}
+		verID := "ver_" + docID
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,$3,'pdf',$4,'human',$4,'human','active')`, docID, tenantID, title, actorID)
+		mustExec(`INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,size_bytes,sha256,content_object_id,source,created_by_actor_id)
+			VALUES($1,$2,$3,1,$4,'pdf','application/pdf',$5,$6,$7,'ordinary_upload',$8)`,
+			verID, tenantID, docID, title, obj.Size, hex.EncodeToString(obj.SHA256[:]), obj.Key, actorID)
+		mustExec(`UPDATE documents SET current_version_id=$1 WHERE id=$2`, verID, docID)
+		if trashErr := svc.Trash(ctx, TrashDocumentInput{AccountID: accountID, TenantID: tenantID, DocumentID: docID}); trashErr != nil {
+			t.Fatalf("Trash(%s): %v", docID, trashErr)
+		}
+		return obj.Size
+	}
+
+	sizeA := insertTrashedDoc(docA, "Single Eval A", "payload_A_distinct_bytes")
+	sizeB := insertTrashedDoc(docB, "Single Eval B", "payload_B_distinct_bytes_longer")
+
+	// Give docB a very short upload lease (80ms) and hammer PlanPurgeTrash across the
+	// exact clock_timestamp() expiry boundary to prove every returned field comes from
+	// ONE materialized eligibility evaluation (digest, counts, bytes, and targets always agree).
+	mustExec(`INSERT INTO document_assets(
+		id, tenant_id, document_id, created_by_actor_id, filename, media_type,
+		sha256, size_bytes, content_object_id, status,
+		upload_attempt_count, upload_attempt_id, upload_lease_token_hash,
+		upload_lease_expires_at, upload_started_at
+	) VALUES (
+		$1, $2, $3, $4, 'short.bin', 'application/octet-stream',
+		$5, 256, 'obj_se_'||$1, 'planned',
+		1, 'att_'||$1, decode(repeat('cd', 32), 'hex'),
+		clock_timestamp() + interval '80 milliseconds', clock_timestamp()
+	)`, assetB, tenantID, docB, actorID, strings.Repeat("b", 64))
+
+	sawOneEligible := false
+	sawTwoEligible := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		plan, planErr := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+			AccountID: accountID, TenantID: tenantID, PurgeAll: true,
+		})
+		if planErr != nil {
+			t.Fatalf("PlanPurgeTrash(purge_all): %v", planErr)
+		}
+		if plan.TotalMatched != 2 || plan.EligibleCount+plan.ProtectedCount != plan.TotalMatched {
+			t.Fatalf("counts inconsistent: %+v", plan)
+		}
+		if len(plan.Targets) != plan.EligibleCount {
+			t.Fatalf("targets count (%d) != eligible_count (%d): %+v", len(plan.Targets), plan.EligibleCount, plan)
+		}
+		targetIDs := make([]string, 0, len(plan.Targets))
+		for _, tgt := range plan.Targets {
+			if !tgt.Eligible {
+				t.Fatalf("purge_all preview target must be eligible: %+v", tgt)
+			}
+			targetIDs = append(targetIDs, tgt.DocumentID)
+		}
+		if gotDigest, wantDigest := plan.EligibleDigest, ComputePurgeEligibleDigest(targetIDs); gotDigest != wantDigest {
+			t.Fatalf("single-evaluation violation: EligibleDigest=%q does not match preview Targets=%v (want %q)", gotDigest, targetIDs, wantDigest)
+		}
+		switch plan.EligibleCount {
+		case 1:
+			sawOneEligible = true
+			if plan.ProtectedCount != 1 || plan.ReclaimableBytes != sizeA {
+				t.Fatalf("1-eligible state inconsistent: bytes=%d want=%d plan=%+v", plan.ReclaimableBytes, sizeA, plan)
+			}
+		case 2:
+			sawTwoEligible = true
+			if plan.ProtectedCount != 0 || plan.ReclaimableBytes != sizeA+sizeB {
+				t.Fatalf("2-eligible state inconsistent: bytes=%d want=%d plan=%+v", plan.ReclaimableBytes, sizeA+sizeB, plan)
+			}
+		default:
+			t.Fatalf("unexpected eligible_count: %+v", plan)
+		}
+		if sawOneEligible && sawTwoEligible {
+			break
+		}
+	}
+	if !sawTwoEligible {
+		t.Fatalf("expected lease to expire within 2s and observe consistent 2-eligible plan")
+	}
+
+	// Verify selective mode also yields consistent single-evaluation counts, digest, and bytes.
+	selPlan, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+		AccountID: accountID, TenantID: tenantID, DocumentIDs: []string{docA, docB},
+	})
+	if err != nil {
+		t.Fatalf("PlanPurgeTrash(selective): %v", err)
+	}
+	if selPlan.TotalMatched != 2 || selPlan.EligibleCount != 2 || selPlan.ProtectedCount != 0 ||
+		selPlan.ReclaimableBytes != sizeA+sizeB ||
+		selPlan.EligibleDigest != ComputePurgeEligibleDigest([]string{docA, docB}) {
+		t.Fatalf("selective single-evaluation plan unexpected: %+v", selPlan)
+	}
+}

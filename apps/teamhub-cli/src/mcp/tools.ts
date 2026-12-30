@@ -26,6 +26,7 @@ import {
 } from "../dry-run-contract.js";
 import { parseCliDurationMs } from "../duration.js";
 import { GLOBAL_OUTPUT_OPTIONS } from "../output-budget.js";
+import { validateObjectArgsAgainstInputSchema } from "./input-schema-guard.js";
 import {
   JSONRPC_ERROR,
   McpProtocolError,
@@ -680,6 +681,11 @@ function convertObjectArgsToArgv(
       readonly json?: string;
     }
   >;
+  validateObjectArgsAgainstInputSchema(
+    def.inputSchema,
+    rawArgs,
+    allowedOptions,
+  );
   const schemaProperties =
     def.inputSchema &&
     isPlainObject(def.inputSchema) &&

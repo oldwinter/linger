@@ -781,28 +781,70 @@ func selectEligiblePurgeDryRunTarget(targets []document.PurgeTrashPlanTarget, fa
 }
 
 func formatSampleDocumentTitles(titles []string, totalCount int) string {
-	if len(titles) == 0 {
+	return formatSampleDocumentTitlesWithBudget(titles, totalCount, 220)
+}
+
+func formatSampleDocumentTitlesWithBudget(titles []string, totalCount, maxTotalRunes int) string {
+	if len(titles) == 0 || maxTotalRunes <= 0 {
 		return ""
 	}
-	const maxItems = 5
+	const (
+		maxItems     = 5
+		maxItemRunes = 60
+	)
 	cleaned := make([]string, 0, min(len(titles), maxItems))
-	shown := 0
 	for _, raw := range titles {
-		if shown >= maxItems {
+		if len(cleaned) >= maxItems {
 			break
 		}
-		if s := sanitizeAgentLibraryText(raw, 60); s != "" {
+		if s := sanitizeAgentLibraryText(raw, maxItemRunes); s != "" {
 			cleaned = append(cleaned, s)
-			shown++
 		}
 	}
 	if len(cleaned) == 0 {
 		return ""
 	}
 	effectiveTotal := max(totalCount, len(titles))
-	joined := strings.Join(cleaned, ", ")
-	if effectiveTotal > shown {
-		joined += fmt.Sprintf(" (+%d more)", effectiveTotal-shown)
+	if effectiveTotal < len(cleaned) {
+		effectiveTotal = len(cleaned)
 	}
-	return truncateRunesStr(joined, 220)
+	moreSuffix := func(shown int) string {
+		if effectiveTotal > shown {
+			return fmt.Sprintf(" (+%d more)", effectiveTotal-shown)
+		}
+		return ""
+	}
+
+	selected := make([]string, 0, len(cleaned))
+	usedRunes := 0
+	for _, title := range cleaned {
+		nextShown := len(selected) + 1
+		suffix := moreSuffix(nextShown)
+		suffixRunes := utf8.RuneCountInString(suffix)
+		sepRunes := 0
+		if len(selected) > 0 {
+			sepRunes = 2 // ", "
+		}
+		titleRunes := utf8.RuneCountInString(title)
+		if usedRunes+sepRunes+titleRunes+suffixRunes <= maxTotalRunes {
+			selected = append(selected, title)
+			usedRunes += sepRunes + titleRunes
+			continue
+		}
+		if len(selected) == 0 {
+			avail := maxTotalRunes - suffixRunes
+			if avail <= 0 {
+				return strings.TrimSpace(suffix)
+			}
+			clipped := truncateRunesStr(title, avail)
+			if clipped != "" {
+				selected = append(selected, clipped)
+			}
+		}
+		break
+	}
+	if len(selected) == 0 {
+		return strings.TrimSpace(moreSuffix(0))
+	}
+	return strings.Join(selected, ", ") + moreSuffix(len(selected))
 }
