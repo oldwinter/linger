@@ -105,6 +105,9 @@ func windowsWrapperKindForExe(raw string) windowsWrapperKind {
 // tokens separately from internal quotes (so `start /b C:\"Program Files"\...`
 // is never misclassified as a window title), and preserves benign redirections.
 func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) []windowsShellSegment {
+	if dialect == winShellDialectPowerShell {
+		raw = normalizePowerShellCommandText(raw)
+	}
 	var (
 		segments         []windowsShellSegment
 		argv             []string
@@ -154,7 +157,7 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 		ch := raw[i]
 		if inQuote != 0 {
 			if ch == inQuote {
-				if i+1 < n && raw[i+1] == inQuote {
+				if dialect == winShellDialectPowerShell && i+1 < n && raw[i+1] == inQuote {
 					cur.WriteByte(ch)
 					hasToken = true
 					i++
@@ -642,13 +645,15 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 			advance()
 			continue
 		}
-		if strings.HasPrefix(tok, "@") && len(tok) > 1 {
+		if strings.HasPrefix(tok, "@") {
 			stripped := strings.TrimLeft(tok, "@")
-			if stripped != "" {
-				leadingOverride = stripped
-				hasLeadingOverride = true
+			if stripped == "" {
+				advance()
 				continue
 			}
+			leadingOverride = stripped
+			hasLeadingOverride = true
+			continue
 		}
 		if tok == "(" {
 			advance()

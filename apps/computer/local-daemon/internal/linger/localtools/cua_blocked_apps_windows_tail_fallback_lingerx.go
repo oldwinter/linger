@@ -230,7 +230,7 @@ func unwrapWindowsStartTarget(args []string, quoted []bool) (exe string, rest []
 	if strings.HasPrefix(strings.TrimSpace(args[i]), "/") {
 		return "", nil, nil, false, false
 	}
-	return args[i], args[i+1:], quotedAfter(quoted, i+1), false, true
+	return foldWindowsInlineDoubleQuotes(args[i]), args[i+1:], quotedAfter(quoted, i+1), false, true
 }
 
 // unwrapWindowsConhostTarget parses conhost.exe flags (including --vtmode,
@@ -281,7 +281,7 @@ func unwrapWindowsConhostTarget(args []string) (targetExe string, targetRest []s
 	if i >= len(args) {
 		return "", nil, false
 	}
-	return args[i], args[i+1:], true
+	return foldWindowsInlineDoubleQuotes(args[i]), args[i+1:], true
 }
 
 // unwrapWindowsPcaluaTarget parses pcalua.exe (-m, -d <dir>, -a <app>, -c <args...>)
@@ -313,9 +313,9 @@ func unwrapWindowsPcaluaTarget(args []string) (targetExe string, targetArgs []st
 				return "", nil, false
 			}
 			i++
-			targetExe = unwrapMatchingQuotes(args[i])
+			targetExe = foldWindowsInlineDoubleQuotes(unwrapMatchingQuotes(args[i]))
 		case strings.HasPrefix(low, "-a:") || strings.HasPrefix(low, "/a:") || strings.HasPrefix(low, "-a=") || strings.HasPrefix(low, "/a="):
-			targetExe = unwrapMatchingQuotes(tok[3:])
+			targetExe = foldWindowsInlineDoubleQuotes(unwrapMatchingQuotes(tok[3:]))
 		case low == "-c" || low == "/c":
 			// Collect ALL remaining tokens after -c (stopping only if -a appears
 			// later and has not yet been seen).
@@ -396,9 +396,13 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 		return nil
 	}
 	var out []*permission.Desktop
+	nonLauncher := make(map[string]struct{}, 16)
 	for i := 0; i < len(tokens); i++ {
 		cleaned := normalizeTailFallbackToken(tokens[i])
 		if cleaned == "" {
+			continue
+		}
+		if _, skip := nonLauncher[cleaned]; skip {
 			continue
 		}
 		if *budget <= 0 {
@@ -481,6 +485,7 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 		}
 		wk := windowsWrapperKindForExe(cleaned)
 		if wk == winWrapperNone {
+			nonLauncher[cleaned] = struct{}{}
 			continue
 		}
 		// Skip ONLY adjacent redundant `cmd /c cmd ...` (never `cmd /c echo ...`)
@@ -522,24 +527,37 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 
 func extractWindowsTailSliceFallbackFromString(raw string) []*permission.Desktop {
 	budget := maxWindowsTailFallbackWrapperSteps
-	return extractWindowsTailSliceFallbackFromStringWithBudget(raw, &budget, 0)
+	visits := 0
+	seen := make(map[string]struct{}, 8)
+	return extractWindowsTailSliceFallbackFromStringWithBudget(raw, &budget, &visits, seen, 0)
 }
 
-func extractWindowsTailSliceFallbackFromStringWithBudget(raw string, budget *int, depth int) []*permission.Desktop {
-	if strings.TrimSpace(raw) == "" || budget == nil || depth > 4 {
+func extractWindowsTailSliceFallbackFromStringWithBudget(raw string, budget *int, visits *int, seen map[string]struct{}, depth int) []*permission.Desktop {
+	if budget == nil || visits == nil || depth > 4 || *visits >= maxPowerShellTailScanVisits {
 		return nil
 	}
+	peeled := peelOuterPowerShellSubexprWrappers(strings.TrimSpace(raw))
+	if peeled == "" {
+		return nil
+	}
+	if seen != nil {
+		if _, dup := seen[peeled]; dup {
+			return nil
+		}
+		seen[peeled] = struct{}{}
+	}
+	*visits++
 	var out []*permission.Desktop
-	for _, block := range extractPowerShellEmbeddedScriptBlocks(raw) {
-		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(block, budget, depth+1)...)
+	for _, block := range extractPowerShellEmbeddedScriptBlocks(peeled) {
+		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(block, budget, visits, seen, depth+1)...)
 	}
-	for _, sub := range extractPowerShellSubexpressions(raw) {
-		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(sub, budget, depth+1)...)
+	for _, sub := range extractPowerShellSubexpressions(peeled) {
+		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(sub, budget, visits, seen, depth+1)...)
 	}
-	for _, sub := range extractPosixCommandSubstitutions(raw) {
-		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(sub, budget, depth+1)...)
+	for _, sub := range extractPosixCommandSubstitutions(peeled) {
+		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(sub, budget, visits, seen, depth+1)...)
 	}
-	segs := splitWindowsShellCommandSegments(raw, winShellDialectPowerShell)
+	segs := splitWindowsShellCommandSegments(peeled, winShellDialectPowerShell)
 	for _, seg := range segs {
 		if len(seg.argv) < 2 {
 			continue

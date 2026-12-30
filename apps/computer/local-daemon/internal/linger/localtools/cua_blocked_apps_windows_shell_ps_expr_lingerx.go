@@ -10,7 +10,7 @@ import (
 
 func isPowerShellEncodedCommandFlag(tok string) bool {
 	const encodedCommandName = "encodedcommand"
-	low := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(tok)))
+	low := asciiLowerString(normalizePowerShellToken(tok))
 	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
 		return false
 	}
@@ -22,7 +22,7 @@ func isPowerShellEncodedCommandFlag(tok string) bool {
 }
 
 func extractPowerShellEncodedCommandInline(tok string) (string, bool) {
-	trimmed := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
+	trimmed := normalizePowerShellToken(tok)
 	if len(trimmed) < 4 || (trimmed[0] != '-' && trimmed[0] != '/') {
 		return "", false
 	}
@@ -37,7 +37,7 @@ func extractPowerShellEncodedCommandInline(tok string) (string, bool) {
 }
 
 func decodePowerShellEncodedCommand(raw string) string {
-	cleaned := strings.TrimSpace(strings.Trim(raw, `"'`))
+	cleaned := cleanPowerShellEncodedBase64(raw)
 	if cleaned == "" || len(cleaned) > 24*1024 {
 		return ""
 	}
@@ -89,7 +89,7 @@ func extractWindowsPowerShellIEXArg(args []string) (string, bool) {
 	}
 	idx := 0
 	for idx < len(args) {
-		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[idx]))
+		tok := normalizePowerShellToken(args[idx])
 		low := asciiLowerString(tok)
 		if matched, inlineVal, hasColon, _ := matchPowerShellCommandFlag(tok); matched {
 			if hasColon && inlineVal != "" {

@@ -12,9 +12,9 @@ import (
 
 var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\|%[a-z0-9_()]+%[\\/])[^\r\n"'&|;<>]+?\.(?:appref-ms|exe|lnk|url|com|scr|pif|bat|cmd|msi|vbs|vbe|ps1|hta|wsf|wsh|js|jse)\b`)
 
-// windowsForfilesHexEscapePattern matches TAB (0x09) and printable ASCII
-// 0x20-0x7E escapes decoded by Windows forfiles.exe /c.
-var windowsForfilesHexEscapePattern = regexp.MustCompile(`(?i)0x(?:09|[2-6][0-9a-f]|7[0-9a-e])`)
+// windowsForfilesHexEscapePattern matches TAB/LF/CR and printable ASCII
+// 0x20-0x7E escapes decoded by Windows forfiles.exe /c (including 0x40 -> @).
+var windowsForfilesHexEscapePattern = regexp.MustCompile(`(?i)0x(?:09|0[ad]|[2-6][0-9a-f]|7[0-9a-e])`)
 
 func decodeWindowsForfilesHexEscapes(raw string) string {
 	return windowsForfilesHexEscapePattern.ReplaceAllStringFunc(raw, func(m string) string {
@@ -26,64 +26,17 @@ func decodeWindowsForfilesHexEscapes(raw string) string {
 	})
 }
 
-// unwrapWindowsForfilesCommand extracts the `/c` command string from valid
-// forfiles arguments (skipping benign `/p`, `/m`, `/d`, `/s` flags) so hex
-// escapes in `/c` decode before structured parsing without flagging benign
-// `/p C:\Backup` paths. Returns ok=false on unknown flags or missing `/c`.
-func unwrapWindowsForfilesCommand(args []string) (string, bool) {
-	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
-		segs := splitWindowsShellCommandSegments(args[0], winShellDialectCmd)
-		if len(segs) == 1 && !segs[0].unsafeMeta && len(segs[0].argv) > 0 {
-			args = segs[0].argv
-		} else {
-			return "", false
-		}
-	}
-	var cmdStr string
-	sawCmd := false
-	for i := 0; i < len(args); i++ {
-		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[i]))
-		low := asciiLowerString(tok)
-		switch low {
-		case "/s", "-s":
-			continue
-		case "/p", "-p", "/m", "-m", "/d", "-d":
-			if i+1 >= len(args) {
-				return "", false
-			}
-			i++
-		case "/c", "-c":
-			if i+1 >= len(args) {
-				return "", false
-			}
-			i++
-			cmdStr = unwrapMatchingQuotes(args[i])
-			sawCmd = true
-		default:
-			if len(low) > 2 && (strings.HasPrefix(low, "/c:") || strings.HasPrefix(low, "-c:") || strings.HasPrefix(low, "/c=") || strings.HasPrefix(low, "-c=")) {
-				cmdStr = unwrapMatchingQuotes(tok[3:])
-				sawCmd = true
-				continue
-			}
-			return "", false
-		}
-	}
-	if !sawCmd || strings.TrimSpace(cmdStr) == "" {
-		return "", false
-	}
-	return cmdStr, true
-}
-
 func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect windowsShellDialect, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
 	if dialect == winShellDialectPowerShell {
+		seg.rawText = peelOuterPowerShellSubexprWrappers(normalizePowerShellCommandText(seg.rawText))
 		if inner, ok := unwrapPowerShellScriptBlock(seg.rawText); ok {
-			if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(inner, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+			if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(inner, winShellDialectPowerShell, depth+1, false); handled {
 				return blockCands, true
 			}
-			return extractWindowsCommandArgCandidatesPlainWithFallback(inner, true, 0, allowTailFallback), true
+			return extractWindowsCommandArgCandidatesPlainWithFallback(inner, true, 0, false), true
 		}
 	}
 	if len(seg.argv) == 0 {
@@ -96,7 +49,11 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 	quoted := seg.quoted
 	var elseArgv []string
 	var elseQuoted []bool
+	var extraCands []*permission.Desktop
 	if dialect == winShellDialectCmd {
+		if forFSub, ok := extractWindowsCmdForFSubcommand(seg.rawText); ok {
+			extraCands = append(extraCands, extractWindowsCommandArgCandidatesWithFallback(forFSub, true, depth+1, false)...)
+		}
 		argv, quoted = stripWindowsCmdCommandPrefixes(argv, quoted)
 		argv, quoted, elseArgv, elseQuoted = splitWindowsCmdIfElseBranches(argv, quoted)
 	} else {
@@ -113,7 +70,7 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 		}
 	}
 	if len(argv) == 0 {
-		return nil, true
+		return extraCands, true
 	}
 
 	var elseCands []*permission.Desktop
@@ -130,80 +87,105 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 			elseCands = extractWindowsCommandArgCandidatesPlainWithFallback(elseSeg.rawText, true, 0, allowTailFallback)
 		}
 	}
+	extraCands = append(extraCands, elseCands...)
 
-	// Decode forfiles /c hex escapes (0x09, 0x20-0x7E) BEFORE structured parsing
-	// so `forfiles ... /c "echo ok 0x26 1Password"` or `"tar -cf NUL 0x2dI1Password a"`
-	// never short-circuits before decoding.
-	if normalizeWindowsLauncherBase(argv[0]) == "forfiles" {
-		out := append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), elseCands...)
-		if cmdStr, ok := unwrapWindowsForfilesCommand(argv[1:]); ok {
-			decoded := decodeWindowsForfilesHexEscapes(cmdStr)
-			out = append(out, extractWindowsCommandArgCandidatesWithFallback(decoded, true, depth+1, allowTailFallback)...)
-			return out, true
-		}
-		for i := 1; i < len(argv); i++ {
-			decoded := decodeWindowsForfilesHexEscapes(argv[i])
-			out = append(out, extractWindowsCommandArgCandidatesWithFallback(decoded, true, depth+1, allowTailFallback)...)
-		}
+	headExe := foldWindowsInlineDoubleQuotes(argv[0])
+	if dialect == winShellDialectCmd && isDynamicWindowsCmdExecutableHead(headExe) {
+		extraCands = append(extraCands, windowsFailClosedBlockedAppDesktop("dynamic cmd.exe variable executable target"))
+	}
+
+	// Decode forfiles /c hex escapes (including 0x40path -> @path) and validate
+	// /p + /m expansion variables BEFORE structured parsing.
+	if normalizeWindowsLauncherBase(headExe) == "forfiles" {
+		out := append(windowsDesktopCandidatesFromResolvedPath(headExe, true), extraCands...)
+		out = append(out, analyzeWindowsForfilesArgsWithFallback(argv[1:], depth+1, allowTailFallback)...)
 		return out, true
 	}
 
 	if !seg.unsafeMeta {
 		if isSafeWindowsPrintSegment(seg, dialect) {
-			return append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), elseCands...), true
+			return append(windowsDesktopCandidatesFromResolvedPath(headExe, true), extraCands...), true
 		}
 		if schtasksExes, ok := parseReadOnlyWindowsSchtasksQueryCommand(seg.rawText); ok {
 			var out []*permission.Desktop
 			for _, exe := range schtasksExes {
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
 			}
-			return append(out, elseCands...), true
+			return append(out, extraCands...), true
 		}
 		if serviceExes, ok := parseReadOnlyWindowsServiceQueryCommand(seg.rawText); ok {
 			var out []*permission.Desktop
 			for _, exe := range serviceExes {
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
 			}
-			return append(out, elseCands...), true
+			return append(out, extraCands...), true
 		}
-		if dialect == winShellDialectPowerShell && isWindowsPowerShellIEXCmdlet(argv[0]) {
-			if expr, ok := extractWindowsPowerShellIEXArg(argv[1:]); ok {
-				return append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), extractWindowsPowerShellCommandCandidatesWithFallback(expr, depth+1, allowTailFallback)...), true
+		if dialect == winShellDialectPowerShell {
+			if isWindowsPowerShellIEXCmdlet(headExe) {
+				if iexCands, ok := analyzePowerShellIEXRaw(seg.rawText, depth, allowTailFallback); ok {
+					return append(iexCands, extraCands...), true
+				}
+				if expr, ok := extractWindowsPowerShellIEXArg(argv[1:]); ok {
+					return append(windowsDesktopCandidatesFromResolvedPath(headExe, true), extractWindowsPowerShellCommandCandidatesWithFallback(expr, depth+1, allowTailFallback)...), true
+				}
+				return nil, false
 			}
-			return nil, false
-		}
-		if dialect == winShellDialectPowerShell && isWindowsPowerShellStartProcessCmdlet(argv[0]) {
-			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:], quotedAfter(quoted, 1)); ok {
-				if subCands, handled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); handled {
-					return append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), subCands...), true
+			if isWindowsPowerShellStartProcessCmdlet(headExe) {
+				if spCands, ok := analyzePowerShellStartProcessRaw(seg.rawText, depth, allowTailFallback); ok {
+					return append(spCands, extraCands...), true
+				}
+				if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:], quotedAfter(quoted, 1)); ok {
+					if subCands, handled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); handled {
+						return append(windowsDesktopCandidatesFromResolvedPath(headExe, true), subCands...), true
+					}
+				}
+				return nil, false
+			}
+			if isWindowsPowerShellInvokeItemCmdlet(headExe) {
+				if iiCands, ok := analyzePowerShellInvokeItemRaw(seg.rawText, depth, allowTailFallback); ok {
+					return append(iiCands, extraCands...), true
 				}
 			}
-			return nil, false
+			if hasPowerShellDotNetProcessStart(seg.rawText) {
+				if psCands, ok := analyzePowerShellDotNetProcessStart(seg.rawText, depth, allowTailFallback); ok {
+					return append(psCands, extraCands...), true
+				}
+			}
+			if isWindowsPowerShellCimWmiCmdlet(headExe) || hasPowerShellWmiClassCreate(seg.rawText) {
+				if cimCands, ok := analyzePowerShellCimWmiRaw(seg.rawText, depth, allowTailFallback); ok {
+					return append(cimCands, extraCands...), true
+				}
+			}
 		}
-		if subCands, handled := analyzeWindowsCommandInvocationWithFallback(argv[0], argv[1:], quotedAfter(quoted, 1), depth+1, allowTailFallback); handled {
-			return append(subCands, elseCands...), true
+		if subCands, handled := analyzeWindowsCommandInvocationWithFallback(headExe, argv[1:], quotedAfter(quoted, 1), depth+1, allowTailFallback); handled {
+			return append(subCands, extraCands...), true
 		}
-		return append(extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback), elseCands...), true
+		out := append(windowsDesktopCandidatesFromString(headExe, true), extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
+		return append(out, extraCands...), true
 	}
 
 	// Segment contains unsafe shell metacharacters: fail closed by taking the
-	// UNION of generic plain extraction with structured launcher/wrapper,
-	// Start-Process, iex, PowerShell backtick/dynamic-call/`$(...)`/condition/
-	// `{...}` blocks, and cmd else-branches.
-	out := append(extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback), elseCands...)
+	// UNION of generic plain extraction (at top level; nested raw substrings
+	// were already plain-scanned by the enclosing segment) with structured
+	// launcher/wrapper, Start-Process, iex, Invoke-Item, .NET Process::Start,
+	// CIM/WMI Create, PowerShell backtick/dynamic-call/`$(...)`/condition/
+	// `{...}` blocks, and cmd else/for-f branches.
+	out := windowsDesktopCandidatesFromString(headExe, true)
+	if allowTailFallback {
+		out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
+	}
+	out = append(out, extraCands...)
 	if dialect == winShellDialectPowerShell {
 		if unescapedPS := unescapePowerShellBackticks(seg.rawText); unescapedPS != seg.rawText {
-			if uCands, handled := resolveStructuredWindowsShellStringWithFallback(unescapedPS, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(unescapedPS, true, 0, false)...)
+			if uCands, handled := resolveStructuredWindowsShellStringWithFallback(unescapedPS, winShellDialectPowerShell, depth+1, false); handled {
 				out = append(out, uCands...)
-			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(unescapedPS, true, 0, allowTailFallback)...)
 			}
 		}
 		if foldedPS, ok := foldPowerShellDynamicCallOperator(seg.rawText); ok {
-			if fCands, handled := resolveStructuredWindowsShellStringWithFallback(foldedPS, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(foldedPS, true, 0, false)...)
+			if fCands, handled := resolveStructuredWindowsShellStringWithFallback(foldedPS, winShellDialectPowerShell, depth+1, false); handled {
 				out = append(out, fCands...)
-			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(foldedPS, true, 0, allowTailFallback)...)
 			}
 		} else if dynRest, isDyn := extractPowerShellDynamicCallRest(seg.rawText); isDyn {
 			// Unfolded dynamic call (`& $x ...`, `$null = & $x ...`, `& ($cmd) ...`):
@@ -214,7 +196,7 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 				restSegs := splitWindowsShellCommandSegments(dynRest, winShellDialectPowerShell)
 				if len(restSegs) == 1 && len(restSegs[0].argv) > 0 {
 					if targetExe, targetArgs, spOK := unwrapWindowsPowerShellStartProcess(dynRest, restSegs[0].argv, restSegs[0].quoted); spOK {
-						if spCands, spHandled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); spHandled {
+						if spCands, spHandled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, false); spHandled {
 							out = append(out, spCands...)
 						}
 					}
@@ -222,40 +204,63 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 			}
 		}
 		for _, block := range extractPowerShellEmbeddedScriptBlocks(seg.rawText) {
-			if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(block, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+			if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(block, winShellDialectPowerShell, depth+1, false); handled {
 				out = append(out, blockCands...)
 			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(block, true, 0, allowTailFallback)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(block, true, 0, false)...)
 			}
 		}
 		for _, subExpr := range extractPowerShellSubexpressions(seg.rawText) {
-			if subCands, handled := resolveStructuredWindowsShellStringWithFallback(subExpr, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+			peeledSub := peelOuterPowerShellSubexprWrappers(subExpr)
+			if depth >= maxWindowsCommandInspectDepth && strings.Contains(peeledSub, "$(") {
+				out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell subexpression nesting exceeded inspection depth"))
+			}
+			if subCands, handled := resolveStructuredWindowsShellStringWithFallback(peeledSub, winShellDialectPowerShell, depth+1, false); handled {
 				out = append(out, subCands...)
 			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(subExpr, true, 0, allowTailFallback)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(peeledSub, true, 0, false)...)
 			}
 		}
 		for _, condExpr := range extractPowerShellConditionParens(seg.rawText) {
-			if condCands, handled := resolveStructuredWindowsShellStringWithFallback(condExpr, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+			if condCands, handled := resolveStructuredWindowsShellStringWithFallback(condExpr, winShellDialectPowerShell, depth+1, false); handled {
 				out = append(out, condCands...)
 			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(condExpr, true, 0, allowTailFallback)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(condExpr, true, 0, false)...)
 			}
 		}
-		if isWindowsPowerShellIEXCmdlet(argv[0]) {
-			if expr, ok := extractWindowsPowerShellIEXArg(argv[1:]); ok {
-				out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(expr, depth+1, allowTailFallback)...)
+		if isWindowsPowerShellIEXCmdlet(headExe) {
+			if iexCands, ok := analyzePowerShellIEXRaw(seg.rawText, depth, false); ok {
+				out = append(out, iexCands...)
+			} else if expr, ok := extractWindowsPowerShellIEXArg(argv[1:]); ok {
+				out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(expr, depth+1, false)...)
 			}
 		}
-		if isWindowsPowerShellStartProcessCmdlet(argv[0]) {
-			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:], quotedAfter(quoted, 1)); ok {
-				if subCands, handled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); handled {
+		if isWindowsPowerShellStartProcessCmdlet(headExe) {
+			if spCands, ok := analyzePowerShellStartProcessRaw(seg.rawText, depth, false); ok {
+				out = append(out, spCands...)
+			} else if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:], quotedAfter(quoted, 1)); ok {
+				if subCands, handled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, false); handled {
 					out = append(out, subCands...)
 				}
 			}
 		}
+		if isWindowsPowerShellInvokeItemCmdlet(headExe) {
+			if iiCands, ok := analyzePowerShellInvokeItemRaw(seg.rawText, depth, false); ok {
+				out = append(out, iiCands...)
+			}
+		}
+		if hasPowerShellDotNetProcessStart(seg.rawText) {
+			if psCands, ok := analyzePowerShellDotNetProcessStart(seg.rawText, depth, false); ok {
+				out = append(out, psCands...)
+			}
+		}
+		if isWindowsPowerShellCimWmiCmdlet(headExe) || hasPowerShellWmiClassCreate(seg.rawText) {
+			if cimCands, ok := analyzePowerShellCimWmiRaw(seg.rawText, depth, false); ok {
+				out = append(out, cimCands...)
+			}
+		}
 	}
-	if subCands, handled := analyzeWindowsCommandInvocationWithFallback(argv[0], argv[1:], quotedAfter(quoted, 1), depth+1, allowTailFallback); handled {
+	if subCands, handled := analyzeWindowsCommandInvocationWithFallback(headExe, argv[1:], quotedAfter(quoted, 1), depth+1, allowTailFallback); handled {
 		out = append(out, subCands...)
 	}
 	return out, true
@@ -283,6 +288,9 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 			if strings.ContainsRune(seg.rawText, '`') {
 				return true
 			}
+			if hasPowerShellDotNetProcessStart(seg.rawText) || hasPowerShellWmiClassCreate(seg.rawText) {
+				return true
+			}
 			if len(extractPowerShellEmbeddedScriptBlocks(seg.rawText)) > 0 ||
 				len(extractPowerShellSubexpressions(seg.rawText)) > 0 ||
 				len(extractPowerShellConditionParens(seg.rawText)) > 0 {
@@ -297,6 +305,12 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 		}
 		argv := seg.argv
 		if dialect == winShellDialectCmd {
+			if strings.ContainsRune(seg.rawText, '"') || strings.HasPrefix(strings.TrimSpace(argv[0]), "@") {
+				return true
+			}
+			if _, ok := extractWindowsCmdForFSubcommand(seg.rawText); ok {
+				return true
+			}
 			argv, _ = stripWindowsCmdCommandPrefixes(argv, nil)
 			if _, _, elseArgv, _ := splitWindowsCmdIfElseBranches(argv, nil); len(elseArgv) > 0 {
 				return true
@@ -309,11 +323,19 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 		if len(argv) == 0 {
 			continue
 		}
-		if dialect == winShellDialectPowerShell && (isWindowsPowerShellStartProcessCmdlet(argv[0]) || isWindowsPowerShellIEXCmdlet(argv[0])) {
+		headExe := foldWindowsInlineDoubleQuotes(argv[0])
+		if dialect == winShellDialectCmd && isDynamicWindowsCmdExecutableHead(headExe) {
 			return true
 		}
-		if windowsStructuredLauncherKindForExe(argv[0]) != winStructuredLauncherNone ||
-			windowsWrapperKindForExe(argv[0]) != winWrapperNone {
+		if dialect == winShellDialectPowerShell &&
+			(isWindowsPowerShellStartProcessCmdlet(headExe) ||
+				isWindowsPowerShellIEXCmdlet(headExe) ||
+				isWindowsPowerShellInvokeItemCmdlet(headExe) ||
+				isWindowsPowerShellCimWmiCmdlet(headExe)) {
+			return true
+		}
+		if windowsStructuredLauncherKindForExe(headExe) != winStructuredLauncherNone ||
+			windowsWrapperKindForExe(headExe) != winWrapperNone {
 			return true
 		}
 	}
@@ -323,6 +345,12 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 func resolveStructuredWindowsShellStringWithFallback(raw string, dialect windowsShellDialect, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth || strings.TrimSpace(raw) == "" {
 		return nil, false
+	}
+	if dialect == winShellDialectPowerShell {
+		raw = peelOuterPowerShellSubexprWrappers(normalizePowerShellCommandText(raw))
+		if strings.TrimSpace(raw) == "" {
+			return nil, false
+		}
 	}
 	var rule2AltCands []*permission.Desktop
 	if dialect == winShellDialectCmd {
@@ -343,7 +371,12 @@ func resolveStructuredWindowsShellStringWithFallback(raw string, dialect windows
 		return nil, false
 	}
 	out := rule2AltCands
+	prevPipedOut := false
 	for _, seg := range segs {
+		if dialect == winShellDialectPowerShell && prevPipedOut && len(seg.argv) > 0 && isWindowsPowerShellIEXCmdlet(seg.argv[0]) {
+			out = append(out, windowsFailClosedBlockedAppDesktop("piped PowerShell Invoke-Expression target"))
+		}
+		prevPipedOut = seg.pipedOut
 		segCands, ok := analyzeWindowsShellSegmentWithFallback(seg, dialect, depth, allowTailFallback)
 		if !ok {
 			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
@@ -486,6 +519,34 @@ func analyzeWindowsCommandInvocationWithFallback(exe string, args []string, quot
 			}
 			if segCands, handled := resolveStructuredWindowsArgvSegmentsWithFallback(rest, restQ, winShellDialectCmd, depth, allowTailFallback); handled {
 				return append(exeCands, segCands...), true
+			}
+			// Preserve already-parsed `rest` tokens (such as quote-folded targets
+			// unwrapped from outer `ssh ProxyCommand=cmd /c 1P"a"ssword` or
+			// `tar --use-compress-program=cmd /c 1P"a"ssword`) instead of dropping
+			// back to raw quote-splitting fallback.
+			if len(rest) > 0 {
+				var restCands []*permission.Desktop
+				for i := 0; i < len(rest); i++ {
+					if inlineB64, ok := extractPowerShellEncodedCommandInline(rest[i]); ok {
+						if decoded := decodePowerShellEncodedCommand(inlineB64); decoded != "" {
+							restCands = append(restCands, extractWindowsPowerShellCommandCandidatesWithFallback(decoded, depth+1, allowTailFallback)...)
+						}
+						continue
+					}
+					if isPowerShellEncodedCommandFlag(rest[i]) && i+1 < len(rest) {
+						if decoded := decodePowerShellEncodedCommand(rest[i+1]); decoded != "" {
+							restCands = append(restCands, extractWindowsPowerShellCommandCandidatesWithFallback(decoded, depth+1, allowTailFallback)...)
+						}
+						i++
+						continue
+					}
+					if i == 0 {
+						headTok := foldWindowsInlineDoubleQuotes(rest[i])
+						restCands = append(restCands, windowsDesktopCandidatesFromString(headTok, true)...)
+					}
+					restCands = append(restCands, extractWindowsCommandArgCandidatesPlainWithFallback(rest[i], true, depth+1, allowTailFallback)...)
+				}
+				return append(exeCands, restCands...), true
 			}
 			return nil, false
 		case winWrapperPowerShell:
@@ -653,14 +714,15 @@ func resolveStructuredWindowsLaunchPayloadCandidatesWithFallback(items []string,
 }
 
 func extractWindowsPowerShellCommandCandidatesWithFallback(raw string, depth int, allowTailFallback bool) []*permission.Desktop {
+	norm := peelOuterPowerShellSubexprWrappers(normalizePowerShellCommandText(raw))
 	if depth > maxWindowsCommandInspectDepth {
-		return extractWindowsCommandArgCandidatesPlainWithFallback(raw, true, 0, allowTailFallback)
+		return extractWindowsCommandArgCandidatesPlainWithFallback(norm, true, 0, allowTailFallback)
 	}
-	rawTrimmed := strings.TrimSpace(raw)
+	rawTrimmed := strings.TrimSpace(norm)
 	if cands, ok := resolveStructuredWindowsShellStringWithFallback(rawTrimmed, winShellDialectPowerShell, depth, allowTailFallback); ok {
 		return cands
 	}
-	return extractWindowsCommandArgCandidatesPlainWithFallback(raw, true, depth, allowTailFallback)
+	return extractWindowsCommandArgCandidatesPlainWithFallback(norm, true, depth, allowTailFallback)
 }
 
 func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) []*permission.Desktop {
@@ -753,9 +815,10 @@ func extractWindowsCommandArgCandidatesPlainWithFallback(raw string, isIndirect 
 	}
 
 	tokens := tokenizeWindowsShellString(raw)
+	seenTok := make(map[string]struct{}, min(len(tokens), 64))
 	for i := 0; i < len(tokens); i++ {
 		tok := strings.TrimSpace(tokens[i])
-		if tok == "" {
+		if tok == "" || tok == "$" {
 			continue
 		}
 		if inlineB64, ok := extractPowerShellEncodedCommandInline(tok); ok {
@@ -771,6 +834,10 @@ func extractWindowsCommandArgCandidatesPlainWithFallback(raw string, isIndirect 
 			i++
 			continue
 		}
+		if _, dup := seenTok[tok]; dup {
+			continue
+		}
+		seenTok[tok] = struct{}{}
 		if isIndirect && (tok[0] == '-' || tok[0] == '/') {
 			if flagName, flagVal, hasColon := strings.Cut(tok, ":"); hasColon && flagVal != "" && !strings.ContainsAny(flagName[1:], `/\.`) {
 				out = append(out, extractWindowsCommandArgCandidatesWithFallback(flagVal, true, depth+1, allowTailFallback)...)
@@ -858,16 +925,8 @@ func windowsDesktopCandidatesFromLaunchPayloadWithFallback(step map[string]any, 
 		}
 	}
 	if isForfiles {
-		if cmdStr, ok := unwrapWindowsForfilesCommand(argItems); ok {
-			decoded := decodeWindowsForfilesHexEscapes(cmdStr)
-			out = append(out, extractWindowsCommandArgCandidatesWithFallback(decoded, true, 0, allowTailFallback)...)
-			return out
-		}
-		decodedArgs := make([]string, len(argItems))
-		for i, item := range argItems {
-			decodedArgs[i] = decodeWindowsForfilesHexEscapes(item)
-		}
-		argItems = decodedArgs
+		out = append(out, analyzeWindowsForfilesArgsWithFallback(argItems, 0, allowTailFallback)...)
+		return out
 	}
 	structCands, handled := resolveStructuredWindowsLaunchPayloadCandidatesWithFallback(argItems, launchRefs, allowTailFallback)
 	out = append(out, structCands...)

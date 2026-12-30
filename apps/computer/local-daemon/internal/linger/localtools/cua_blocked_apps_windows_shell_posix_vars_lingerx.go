@@ -456,8 +456,8 @@ func stripPosixGroupingTokens(argv []string, quoted []bool) ([]string, []bool) {
 			continue
 		}
 		if len(t) > 1 && (t[len(t)-1] == ')' || t[len(t)-1] == '}') {
-			// Avoid stripping closing `}` of `${VAR}` parameter expansions.
-			if t[len(t)-1] == '}' && strings.Count(t, "${") > 0 && strings.Count(t, "{") == strings.Count(t, "}") {
+			// Avoid stripping closing `}` of balanced tokens such as `${VAR}` or `xargs -I{} {}`.
+			if t[len(t)-1] == '}' && strings.Count(t, "{") > 0 && strings.Count(t, "{") == strings.Count(t, "}") {
 				break
 			}
 			outArgv[last] = strings.TrimRight(t, ")}")

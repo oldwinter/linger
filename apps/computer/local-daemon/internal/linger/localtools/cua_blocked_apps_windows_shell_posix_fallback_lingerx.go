@@ -806,7 +806,10 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	}
 	vars := make(map[string]string)
 	homeMutated := false
+	prevPipedOut := false
 	for _, seg := range segs {
+		curPrevPipedOut := prevPipedOut
+		prevPipedOut = seg.pipedOut
 		groupArgv, groupQuoted := stripPosixGroupingTokens(seg.argv, seg.quoted)
 		if len(groupArgv) == 0 {
 			continue
@@ -866,6 +869,13 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(evalStr, true, 0, allowTailFallback)...)
 			}
 			continue
+		}
+		if isPosixXargsCommand(argv[0]) {
+			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut, depth, allowTailFallback)...)
+			continue
+		}
+		if curPrevPipedOut && isPosixStdinReadingShell(argv) {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX piped shell stdin execution"))
 		}
 		// Executable-position `$VAR` fails closed; only read-only unmutated
 		// `$HOME` / `${HOME}` in non-command data slots stays benign.

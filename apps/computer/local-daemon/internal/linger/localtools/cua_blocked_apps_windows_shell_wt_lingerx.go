@@ -49,7 +49,9 @@ func splitWindowsWTArgTokens(s string) []string {
 
 // splitWindowsWTSubcommands splits Windows Terminal (`wt.exe`) command-line
 // arguments on EVERY unescaped `;` (including inside quotes, matching real
-// wt.exe parsing), keeping only `\;` as a literal semicolon.
+// wt.exe parsing), using consecutive-backslash parity so an odd number of `\`
+// before `;` escapes `;` while an even number (`\\;`, `\\\\;`) escapes the
+// backslashes and treats `;` as a real subcommand separator.
 func splitWindowsWTSubcommands(args []string) [][]string {
 	var (
 		subcmds [][]string
@@ -75,10 +77,32 @@ func splitWindowsWTSubcommands(args []string) [][]string {
 		raw := args[0]
 		for i := 0; i < len(raw); i++ {
 			ch := raw[i]
-			if ch == '\\' && i+1 < len(raw) && raw[i+1] == ';' {
-				cur.WriteByte(';')
-				hasTok = true
-				i++
+			if ch == '\\' {
+				k := 1
+				for i+k < len(raw) && raw[i+k] == '\\' {
+					k++
+				}
+				if i+k < len(raw) && raw[i+k] == ';' {
+					for range k / 2 {
+						cur.WriteByte('\\')
+						hasTok = true
+					}
+					if k%2 == 1 {
+						cur.WriteByte(';')
+						hasTok = true
+					} else {
+						flushTok()
+						flushSub()
+						inQuote = 0
+					}
+					i += k
+					continue
+				}
+				for range k {
+					cur.WriteByte('\\')
+					hasTok = true
+				}
+				i += k - 1
 				continue
 			}
 			if ch == ';' {
@@ -139,10 +163,36 @@ func splitWindowsWTSubcommands(args []string) [][]string {
 		sawUnescapedSemi := false
 		for i := 0; i < len(elem); i++ {
 			ch := elem[i]
-			if ch == '\\' && i+1 < len(elem) && elem[i+1] == ';' {
-				cur.WriteByte(';')
-				hasTok = true
-				i++
+			if ch == '\\' {
+				k := 1
+				for i+k < len(elem) && elem[i+k] == '\\' {
+					k++
+				}
+				if i+k < len(elem) && elem[i+k] == ';' {
+					for range k / 2 {
+						cur.WriteByte('\\')
+						hasTok = true
+					}
+					if k%2 == 1 {
+						cur.WriteByte(';')
+						hasTok = true
+					} else {
+						sawUnescapedSemi = true
+						if hasTok {
+							appendWTFragment(cur.String())
+							cur.Reset()
+							hasTok = false
+						}
+						flushSub()
+					}
+					i += k
+					continue
+				}
+				for range k {
+					cur.WriteByte('\\')
+					hasTok = true
+				}
+				i += k - 1
 				continue
 			}
 			if ch == ';' {
@@ -304,8 +354,12 @@ func analyzeWindowsUnwrappedTargetWithFallback(targetExe string, targetRest []st
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
+	targetExe = foldWindowsInlineDoubleQuotes(targetExe)
 	if strings.HasPrefix(strings.TrimSpace(unwrapMatchingQuotes(targetExe)), "-") {
 		return nil, false
+	}
+	if isDynamicWindowsCmdExecutableHead(targetExe) {
+		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic Windows variable executable target")}, true
 	}
 	if subCands, handled := analyzeWindowsCommandInvocationWithFallback(targetExe, targetRest, restQuoted, depth, allowTailFallback); handled {
 		return subCands, true
