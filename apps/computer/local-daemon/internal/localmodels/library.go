@@ -3768,12 +3768,16 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		}
 	}
 	if action.Name == ActionUnload {
-		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
-			l.mu.Lock()
-			disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, "explicit_unload")
-			l.mu.Unlock()
-			emitCrashLogEntries(disarmLogs)
-			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
+		if target, ok := l.resolveBackendForModelUnload(action.Model); ok {
+			var settleChans []chan struct{}
+			if target.role != LocalModelRoleAuxiliary {
+				l.mu.Lock()
+				var disarmLogs []crashLogEntry
+				disarmLogs, settleChans = l.crashAutoRestartDisarmAndCaptureLocked(target.canonicalID, "explicit_unload")
+				l.mu.Unlock()
+				emitCrashLogEntries(disarmLogs)
+			}
+			return l.runBackendUnloadAction(ctx, action, target, deadline, settleChans)
 		}
 	}
 	if action.Name == ActionRefresh && l.currentTool() == nil && l.toolHandle != nil {
@@ -3803,8 +3807,8 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 			l.mu.Unlock()
 			emitCrashLogEntries(disarmLogs)
 			if action.Name != ActionCancel {
-				if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
-					return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
+				if target, ok := l.resolveBackendForModelUnload(action.Model); ok {
+					return l.runBackendUnloadAction(ctx, action, target, deadline, settleChans)
 				}
 			} else {
 				waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
@@ -5008,40 +5012,17 @@ func (l *Library) runBackendLoadActionWithOptions(
 	return answer.await(ctx, deadline)
 }
 
-func (l *Library) backendForModelUnload(modelID string) (IdleUnloadableBackend, string) {
-	if modelID == "" || len(l.backends) == 0 {
-		return nil, ""
-	}
-	l.mu.Lock()
-	targetRow := wire.LocalModel{ID: modelID}
-	if l.current != nil {
-		if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
-			targetRow = *row
-		}
-	}
-	l.mu.Unlock()
-	backend := l.idleUnloadBackendFor(targetRow)
-	if backend == nil {
-		return l.auxiliaryBackendForModelUnload(modelID)
-	}
-	engine := normalizeModelTelemetryEngine(targetRow.Engine)
-	if engine == "" {
-		if named, ok := backend.(LocalModelBackend); ok {
-			engine = normalizeModelTelemetryEngine(named.Name())
-		}
-	}
-	return backend, engine
-}
-
 func (l *Library) runBackendUnloadAction(
 	ctx context.Context,
 	action Action,
-	backend IdleUnloadableBackend,
-	engine string,
+	target resolvedModelUnloadTarget,
 	deadline time.Time,
 	settleChans []chan struct{},
 ) (*wire.LocalModelActionRefusal, bool) {
-	modelID := action.Model
+	modelID := target.canonicalID
+	engine := target.engine
+	backend := target.backend
+	isAux := target.role == LocalModelRoleAuxiliary
 	if !l.track(1) {
 		refusal := closedRefusal
 		return &refusal, true
@@ -5058,16 +5039,7 @@ func (l *Library) runBackendUnloadAction(
 				})
 			}
 		}()
-		// Wait (bounded) for the invalidated automatic load worker to fully
-		// reconcile (including any async-load drain) before unloading, so
-		// the unload is never acknowledged and then undone by a completing
-		// backend load. If settlement cannot be established in time, refuse
-		// as busy instead of acking: suppression stays in force and the
-		// worker's drain still reconciles when the server settles.
 		if len(settleChans) > 0 {
-			// Bound the wait by the caller's deadline (with margin) so an
-			// explicit MODEL_BUSY reaches the caller before its deadline
-			// expires instead of expiring unanswered.
 			waitBound := crashBackendTeardownTimeout
 			if d := time.Until(deadline); d > 0 && d < waitBound {
 				waitBound = d - 250*time.Millisecond
@@ -5097,7 +5069,7 @@ func (l *Library) runBackendUnloadAction(
 			}
 		}
 		l.mu.Lock()
-		if l.loadReservationHeldLocked(modelID) {
+		if !isAux && l.loadReservationHeldLocked(modelID) {
 			l.mu.Unlock()
 			answer.give(&wire.LocalModelActionRefusal{
 				Code:   CodeModelBusy,
@@ -5105,7 +5077,7 @@ func (l *Library) runBackendUnloadAction(
 			})
 			return
 		}
-		releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, []string{modelID}, action.Force || action.ForceTerminate)
+		releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, target.reserveKeys, action.Force || action.ForceTerminate)
 		if reserveErr != nil {
 			l.mu.Unlock()
 			answer.give(&wire.LocalModelActionRefusal{
@@ -5114,16 +5086,26 @@ func (l *Library) runBackendUnloadAction(
 			})
 			return
 		}
-		unloadLoadEpoch := l.loadCommitEpoch[modelID]
-		delete(l.pendingEngineUpgrades, modelID)
-		delete(l.engineUpgradeNotices, modelID)
-		invalidated, warmupCancels := l.cancelPrefixWarmupLocked(modelID)
+		var (
+			unloadLoadEpoch uint64
+			invalidated     []string
+			warmupCancels   []context.CancelFunc
+		)
+		if !isAux {
+			unloadLoadEpoch = l.loadCommitEpoch[modelID]
+			delete(l.pendingEngineUpgrades, modelID)
+			delete(l.engineUpgradeNotices, modelID)
+			invalidated, warmupCancels = l.cancelPrefixWarmupLocked(modelID)
+		}
 		l.mu.Unlock()
 		defer releaseUnload()
-		invokeCancelFuncs(warmupCancels)
-		l.notifyBeforeModelTeardown()
-		l.notifyPrefixWarmupInvalidatedModels(invalidated)
-		cancelledProbe := l.cancelProbeOutsideLock(modelID)
+		var cancelledProbe bool
+		if !isAux {
+			invokeCancelFuncs(warmupCancels)
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(invalidated)
+			cancelledProbe = l.cancelProbeOutsideLock(modelID)
+		}
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		err := backend.UnloadModel(runCtx, modelID)
@@ -5139,7 +5121,9 @@ func (l *Library) runBackendUnloadAction(
 		slog.Info("local_models.action_finished", "action", ActionUnload, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
-			l.finalizeUnloadedModelsWithLoadEpoch(map[string]uint64{modelID: unloadLoadEpoch})
+			if !isAux {
+				l.finalizeUnloadedModelsWithLoadEpoch(map[string]uint64{modelID: unloadLoadEpoch})
+			}
 			snap := l.Refresh(l.ctx)
 			l.persistStandbyResumeIfIdle(snap)
 			releaseUnload()

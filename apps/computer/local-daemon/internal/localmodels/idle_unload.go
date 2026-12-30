@@ -869,8 +869,8 @@ func (l *Library) AcquireUseCheckedWithError(piModel string) (string, func(), er
 		return "", func() {}, errors.New("local model library is unavailable")
 	}
 	trimmed := strings.TrimSpace(piModel)
-	if strings.HasPrefix(trimmed, "omlx-embed:") {
-		rel, err := l.AcquireAuxiliaryUseCheckedWithError(trimmed)
+	if auxID, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
+		rel, err := l.AcquireAuxiliaryUseLiteralWithError(auxID)
 		if err != nil {
 			return "", func() {}, err
 		}

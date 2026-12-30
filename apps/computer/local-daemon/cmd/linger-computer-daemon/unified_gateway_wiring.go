@@ -210,43 +210,30 @@ func (a *localModelsCatalogAdapter) ResolveModel(ctx context.Context, requestedI
 	return model, found
 }
 
-func (a *localModelsCatalogAdapter) resolveOMLXEmbedding(b *localmodels.OMLXBackend, modelID string) (localmodels.OMLXEmbeddingModel, bool) {
-	if b == nil {
-		return localmodels.OMLXEmbeddingModel{}, false
-	}
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return localmodels.OMLXEmbeddingModel{}, false
-	}
-	for _, em := range b.EmbeddingModels() {
-		if em.ID == trimmed || em.ServedModel == trimmed || localmodels.NormalizeOMLXModelID(em.ServedModel) == trimmed {
-			return em, true
-		}
-	}
-	if desc, ok := b.RuntimeDescriptor(); ok {
-		served := strings.TrimSpace(desc.EmbeddingModel)
-		if served != "" && (served == trimmed || localmodels.NormalizeOMLXModelID(served) == trimmed) {
-			id := localmodels.NormalizeOMLXModelID(served)
-			if id == "" {
-				id = served
-			}
-			return localmodels.OMLXEmbeddingModel{
-				ID:          id,
-				ServedModel: served,
-				BaseURL:     strings.TrimSpace(desc.BaseURL),
-				State:       "loaded",
-			}, true
-		}
-	}
-	return localmodels.OMLXEmbeddingModel{}, false
+func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingWithScope(
+	b *localmodels.OMLXBackend,
+	modelID string,
+	allowSelectorPrefix bool,
+	explicitAuxRole bool,
+) (localmodels.OMLXEmbeddingModel, string, string, bool) {
+	return localmodels.ResolveOMLXEmbedding(b, modelID, allowSelectorPrefix, explicitAuxRole)
 }
 
-func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingServed(b *localmodels.OMLXBackend, modelID string) (string, bool) {
-	em, ok := a.resolveOMLXEmbedding(b, modelID)
-	if !ok {
-		return "", false
+func (a *localModelsCatalogAdapter) auxiliaryModelSearchDirs() []string {
+	var dirs []string
+	if strings.TrimSpace(a.localModelsDir) != "" {
+		dirs = append(dirs, strings.TrimSpace(a.localModelsDir))
 	}
-	return strings.TrimSpace(em.ServedModel), true
+	if a.library != nil {
+		if snap := a.library.Snapshot(); snap != nil && snap.Host != nil && strings.TrimSpace(snap.Host.ModelsDir) != "" {
+			dirs = append(dirs, strings.TrimSpace(snap.Host.ModelsDir))
+		}
+	}
+	return dirs
+}
+
+func (a *localModelsCatalogAdapter) isLibraryPrimaryModel(modelID string) bool {
+	return a != nil && a.library != nil && a.library.HasPrimaryModel(modelID)
 }
 
 func (a *localModelsCatalogAdapter) memoryArbiter() *multimodal.MemoryArbiter {
@@ -280,104 +267,58 @@ func refreshOMLXCatalogSnapshot(ctx context.Context, b *localmodels.OMLXBackend)
 }
 
 func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingFootprint(
+	b *localmodels.OMLXBackend,
 	em localmodels.OMLXEmbeddingModel,
-	canonID, served string,
 ) uint64 {
-	est := localmodels.EstimateEmbeddingMemoryBytes(em)
-	if a.library != nil {
-		if libEst := a.library.EstimateModelMemoryBytesForID(canonID); libEst > est {
-			est = libEst
-		}
-		if served != "" && served != canonID {
-			if libEst := a.library.EstimateModelMemoryBytesForID(served); libEst > est {
-				est = libEst
-			}
-		}
-	}
-	if est == 0 {
-		var dirs []string
-		if strings.TrimSpace(a.localModelsDir) != "" {
-			dirs = append(dirs, strings.TrimSpace(a.localModelsDir))
-		}
-		if a.library != nil {
-			if snap := a.library.Snapshot(); snap != nil && snap.Host != nil && strings.TrimSpace(snap.Host.ModelsDir) != "" {
-				dirs = append(dirs, strings.TrimSpace(snap.Host.ModelsDir))
-			}
-		}
-		if diskBytes := localmodels.EstimateLocalModelDiskBytes(dirs, served, canonID); diskBytes > est {
-			est = diskBytes
-		}
-	}
-	if est == 0 && strings.EqualFold(strings.TrimSpace(em.State), "loaded") {
-		// Already-loaded auxiliary model (for example discovered via
-		// omlx-runtime.json fallback without size fields): match
-		// Library.LoadedAuxiliaryModels conservative non-zero footprint.
-		est = localmodels.DefaultAuxiliaryModelFallbackBytes
-	}
-	return est
+	return localmodels.EstimateAuxiliaryModelFootprint(b, em, a.auxiliaryModelSearchDirs(), true)
 }
 
-func (a *localModelsCatalogAdapter) auxEmbeddingKeys(b *localmodels.OMLXBackend, embedID string) (keys []string, loaded bool, pinned bool) {
+func (a *localModelsCatalogAdapter) auxEmbeddingKeys(
+	b *localmodels.OMLXBackend,
+	embedID string,
+	allowSelectorPrefix bool,
+	explicitAuxRole bool,
+) (keys []string, canonID string, loaded bool, pinned bool) {
 	trimmed := strings.TrimSpace(embedID)
 	if trimmed == "" {
-		return nil, false, false
-	}
-	addKey := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return
-		}
-		if !slices.Contains(keys, s) {
-			keys = append(keys, s)
-		}
+		return nil, "", false, false
 	}
 	if b != nil {
-		if em, ok := a.resolveOMLXEmbedding(b, trimmed); ok {
-			canon := strings.TrimSpace(em.ID)
-			served := strings.TrimSpace(em.ServedModel)
-			if canon == "" {
-				canon = localmodels.NormalizeOMLXModelID(served)
-			}
-			if canon == "" {
-				canon = served
-			}
-			addKey(canon)
-			addKey(served)
-			addKey(trimmed)
+		if em, canon, served, ok := a.resolveOMLXEmbeddingWithScope(b, trimmed, allowSelectorPrefix, explicitAuxRole); ok {
+			keys = localmodels.BuildAuxiliaryLeaseKeys(b, canon, served, a.isLibraryPrimaryModel)
 			state := strings.TrimSpace(em.State)
 			loaded = state == "" || state == "loaded"
-			pinned = b.IsModelPinned(canon) || (served != "" && b.IsModelPinned(served))
-			return keys, loaded, pinned
+			pinned = b.IsAuxiliaryServedModelPinned(served) || b.IsAuxiliaryModelPinned(canon)
+			return keys, canon, loaded, pinned
 		}
+		return nil, "", false, false
 	}
-	addKey(trimmed)
+	keys = localmodels.BuildAuxiliaryLeaseKeys(nil, trimmed, "", a.isLibraryPrimaryModel)
 	if a.library != nil {
 		pinned = a.library.IsModelPinned(trimmed)
 	}
-	return keys, true, pinned
+	return keys, trimmed, true, pinned
 }
 
 func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID string) error {
 	if a == nil {
 		return nil
 	}
+	// Published primary chat IDs always route through Library before any
+	// auxiliary embedding fallback so colliding served names never cold-load
+	// an embedding for a chat request.
+	if a.isLibraryPrimaryModel(modelID) {
+		if err := a.library.EnsureLoadedByID(ctx, modelID); err != nil {
+			return mapArbiterGatewayError(err)
+		}
+		return nil
+	}
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
-			if em, ok := a.resolveOMLXEmbedding(b, modelID); ok {
-				served := strings.TrimSpace(em.ServedModel)
-				canonID := strings.TrimSpace(em.ID)
-				if canonID == "" {
-					canonID = localmodels.NormalizeOMLXModelID(served)
-				}
-				if canonID == "" {
-					canonID = served
-				}
-				estBytes := a.resolveOMLXEmbeddingFootprint(em, canonID, served)
-				pinned := b.IsModelPinned(canonID) || (served != "" && b.IsModelPinned(served))
+			if em, canonID, served, ok := a.resolveOMLXEmbeddingWithScope(b, modelID, true, false); ok {
+				estBytes := a.resolveOMLXEmbeddingFootprint(b, em)
+				pinned := b.IsAuxiliaryServedModelPinned(served) || b.IsAuxiliaryModelPinned(canonID)
 				if arb := a.memoryArbiter(); arb != nil {
-					// Direct oMLX embedding loads are explicitly gated through
-					// MemoryArbiter with their resolved footprint (blocking during
-					// active ExclusiveLease and enforcing constrained budgets).
 					grant, admErr := arb.AdmitModelLoad(ctx, localmodels.MemoryAdmissionRequest{
 						ModelID:        canonID,
 						EstimatedBytes: estBytes,
@@ -388,7 +329,7 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 					}
 					defer grant.Release()
 				}
-				if err := b.LoadModel(ctx, served); err != nil {
+				if err := b.LoadAuxiliaryModel(ctx, served); err != nil {
 					return mapArbiterGatewayError(err)
 				}
 				refreshOMLXCatalogSnapshot(ctx, b)
@@ -414,13 +355,10 @@ func (a *localModelsCatalogAdapter) AcquireLeaseWithError(piModel string) (func(
 	if a == nil {
 		return func() {}, errors.New("local model catalog is unavailable")
 	}
-	// Embedding models on oMLX sit outside Library's Pi chat lease table;
-	// hold a real reference-counted active use lease in the shared
-	// MemoryArbiter lease registry (and Library when registered) so neither
-	// MemoryArbiter ExclusiveLease/SoftYield nor explicit UnloadModel can evict
-	// the model mid-request, while preserving typed arbiter refusals.
-	if strings.HasPrefix(piModel, "omlx-embed:") {
-		embedID := strings.TrimSpace(strings.TrimPrefix(piModel, "omlx-embed:"))
+	// Parse the "omlx-embed:" PiModel selector exactly once at this boundary
+	// and pass the literal auxiliary ID onward without re-stripping prefixes.
+	if rawEmbedID, hasEmbedPrefix := strings.CutPrefix(piModel, "omlx-embed:"); hasEmbedPrefix {
+		embedID := strings.TrimSpace(rawEmbedID)
 		if embedID == "" {
 			return func() {}, errors.New("embedding model id is empty")
 		}
@@ -428,22 +366,22 @@ func (a *localModelsCatalogAdapter) AcquireLeaseWithError(piModel string) (func(
 		if a.omlxBackend != nil {
 			b = a.omlxBackend()
 		}
-		keys, loaded, pinned := a.auxEmbeddingKeys(b, embedID)
-		if !loaded {
-			return func() {}, errors.New("embedding model is not loaded")
-		}
 		arb := a.memoryArbiter()
-		if arb != nil {
-			if err := arb.AllowModelExecution(embedID, pinned); err != nil {
-				return func() {}, err
+		if a.library != nil && a.library.HasAuxiliaryModelLiteral(embedID) {
+			keys, canonID, loaded, pinned := a.auxEmbeddingKeys(b, embedID, false, true)
+			if b != nil && !loaded {
+				return func() {}, errors.New("embedding model is not loaded")
 			}
-		}
-		if a.library != nil && a.library.HasAuxiliaryModel(embedID) {
-			libRelease, err := a.library.AcquireAuxiliaryUseCheckedWithError(embedID)
+			if arb != nil && !a.library.HasMemoryArbiter() {
+				if err := arb.AllowModelExecution(canonID, pinned); err != nil {
+					return func() {}, err
+				}
+			}
+			libRelease, err := a.library.AcquireAuxiliaryUseLiteralWithError(embedID)
 			if err != nil {
 				return func() {}, err
 			}
-			if arb != nil {
+			if arb != nil && !a.library.HasMemoryArbiter() && len(keys) > 0 {
 				arbRelease, arbErr := arb.AcquireModelUseLease(keys, pinned)
 				if arbErr != nil {
 					libRelease()
@@ -459,12 +397,14 @@ func (a *localModelsCatalogAdapter) AcquireLeaseWithError(piModel string) (func(
 			}
 			return libRelease, nil
 		}
-		if a.library != nil {
-			if err := a.library.CheckModelExecutionAllowed(embedID); err != nil {
-				return func() {}, err
-			}
+		keys, canonID, loaded, pinned := a.auxEmbeddingKeys(b, embedID, false, true)
+		if !loaded || len(keys) == 0 {
+			return func() {}, errors.New("embedding model is not loaded")
 		}
 		if arb != nil {
+			if err := arb.AllowModelExecution(canonID, pinned); err != nil {
+				return func() {}, err
+			}
 			return arb.AcquireModelUseLease(keys, pinned)
 		}
 		a.auxMu.Lock()
@@ -513,7 +453,7 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 	if a == nil {
 		return errors.New("local model library is unavailable")
 	}
-	if a.library != nil && a.library.HasAuxiliaryModel(modelID) {
+	if a.library != nil && (a.isLibraryPrimaryModel(modelID) || a.library.HasAuxiliaryModel(modelID)) {
 		deadline := time.Now().Add(45 * time.Second)
 		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 			deadline = d
@@ -532,15 +472,15 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 		if refusal != nil {
 			return mapLibraryRefusalError(refusal)
 		}
-		if a.omlxBackend != nil {
+		if a.omlxBackend != nil && !a.isLibraryPrimaryModel(modelID) {
 			refreshOMLXCatalogSnapshot(ctx, a.omlxBackend())
 		}
 		return nil
 	}
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
-			if served, ok := a.resolveOMLXEmbeddingServed(b, modelID); ok {
-				keys, _, _ := a.auxEmbeddingKeys(b, modelID)
+			if _, canonID, served, ok := a.resolveOMLXEmbeddingWithScope(b, modelID, true, false); ok {
+				keys := localmodels.BuildAuxiliaryLeaseKeys(b, canonID, served, a.isLibraryPrimaryModel)
 				if arb := a.memoryArbiter(); arb != nil {
 					finishUnload, busyErr := arb.BeginModelUnload(keys)
 					if busyErr != nil {
@@ -582,7 +522,7 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 						a.auxMu.Unlock()
 					}()
 				}
-				if err := b.UnloadModel(ctx, served); err != nil {
+				if err := b.UnloadAuxiliaryModel(ctx, served); err != nil {
 					return err
 				}
 				refreshOMLXCatalogSnapshot(ctx, b)

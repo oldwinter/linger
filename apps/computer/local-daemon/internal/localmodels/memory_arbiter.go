@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -563,17 +562,8 @@ func (l *Library) LoadedAuxiliaryModels() []AuxiliaryModelFootprint {
 				continue
 			}
 			seen[id] = struct{}{}
-			memBytes := EstimateEmbeddingMemoryBytes(em)
-			if memBytes == 0 {
-				memBytes = EstimateLocalModelDiskBytes(searchDirs, DiskFootprintCandidateNames(em.ServedModel, id)...)
-			}
-			if memBytes == 0 {
-				memBytes = DefaultAuxiliaryModelFallbackBytes
-			}
-			pinned := l.isModelPinnedByBackend(id)
-			if !pinned && strings.TrimSpace(em.ServedModel) != "" {
-				pinned = l.isModelPinnedByBackend(em.ServedModel)
-			}
+			memBytes := EstimateAuxiliaryModelFootprint(backend, em, searchDirs, true)
+			pinned := isAuxiliaryModelPinnedOnBackend(backend, id, em.ServedModel)
 			out = append(out, AuxiliaryModelFootprint{
 				ID:          id,
 				Engine:      EngineOMLX,
@@ -687,31 +677,9 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 			estimatedBytes = est
 		}
 	}
-	for _, backend := range l.backends {
-		embProv, ok := backend.(embeddingModelsProvider)
-		if !ok {
-			continue
-		}
-		for _, em := range embProv.EmbeddingModels() {
-			emID := strings.TrimSpace(em.ID)
-			emServed := strings.TrimSpace(em.ServedModel)
-			if emID == id || emServed == id || (emServed != "" && NormalizeOMLXModelID(emServed) == id) {
-				if !pinned && emServed != "" {
-					pinned = l.isModelPinnedByBackend(emServed)
-				}
-				if !pinned && emID != "" {
-					pinned = l.isModelPinnedByBackend(emID)
-				}
-				if emID != "" {
-					candidateNames = append(candidateNames, emID)
-				}
-				if emServed != "" {
-					candidateNames = append(candidateNames, emServed)
-				}
-				if est := EstimateEmbeddingMemoryBytes(em); est > estimatedBytes {
-					estimatedBytes = est
-				}
-			}
+	if matched == nil {
+		if resolved := l.resolveAuxiliaryModelWithScope(id, true, false); resolved.found {
+			return EstimateAuxiliaryModelFootprint(resolved.backend, resolved.entry, l.modelDiskSearchDirs(), false), resolved.pinned
 		}
 	}
 	if estimatedBytes == 0 {
@@ -720,177 +688,6 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 		}
 	}
 	return estimatedBytes, pinned
-}
-
-type resolvedAuxiliaryModel struct {
-	found    bool
-	loaded   bool
-	canonID  string
-	servedID string
-	pinned   bool
-}
-
-func (l *Library) resolveAuxiliaryModel(rawID string) resolvedAuxiliaryModel {
-	if l == nil || len(l.backends) == 0 {
-		return resolvedAuxiliaryModel{}
-	}
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawID), "omlx-embed:"))
-	if trimmed == "" {
-		return resolvedAuxiliaryModel{}
-	}
-	for _, backend := range l.backends {
-		embProv, ok := backend.(embeddingModelsProvider)
-		if !ok {
-			continue
-		}
-		for _, em := range embProv.EmbeddingModels() {
-			emID := strings.TrimSpace(em.ID)
-			emServed := strings.TrimSpace(em.ServedModel)
-			normServed := NormalizeOMLXModelID(emServed)
-			if emID != trimmed && emServed != trimmed && (normServed == "" || normServed != trimmed) {
-				continue
-			}
-			canon := emID
-			if canon == "" {
-				canon = normServed
-			}
-			if canon == "" {
-				canon = emServed
-			}
-			if canon == "" {
-				canon = trimmed
-			}
-			state := strings.TrimSpace(em.State)
-			loaded := state == "" || state == "loaded"
-			pinned := l.isModelPinnedByBackend(canon) || (emServed != "" && l.isModelPinnedByBackend(emServed))
-			return resolvedAuxiliaryModel{
-				found:    true,
-				loaded:   loaded,
-				canonID:  canon,
-				servedID: emServed,
-				pinned:   pinned,
-			}
-		}
-	}
-	return resolvedAuxiliaryModel{}
-}
-
-// HasAuxiliaryModel reports whether any registered backend owns an auxiliary
-// (non-chat embedding) model matching modelID.
-func (l *Library) HasAuxiliaryModel(modelID string) bool {
-	return l.resolveAuxiliaryModel(modelID).found
-}
-
-// AcquireAuxiliaryUseChecked acquires a real reference-counted active use lease
-// for a loaded auxiliary/embedding model (accepting either raw IDs or
-// "omlx-embed:<id>"). Holding the returned lease blocks MemoryArbiter or
-// explicit unloads of that auxiliary model until the idempotent release func
-// runs, and fails closed when unloading, not loaded, closed, or blocked by an
-// active ExclusiveLease.
-func (l *Library) AcquireAuxiliaryUseChecked(modelID string) (func(), bool) {
-	rel, err := l.AcquireAuxiliaryUseCheckedWithError(modelID)
-	return rel, err == nil
-}
-
-// AcquireAuxiliaryUseCheckedWithError acquires an auxiliary model use lease
-// while returning any typed MemoryArbiter execution refusal error verbatim so
-// callers can surface structured 503 arbiter refusals instead of collapsing
-// denials into model_busy_unloading.
-func (l *Library) AcquireAuxiliaryUseCheckedWithError(modelID string) (func(), error) {
-	if l == nil {
-		return func() {}, errors.New("local model library is unavailable")
-	}
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(modelID), "omlx-embed:"))
-	if trimmed == "" {
-		return func() {}, errors.New("auxiliary model id is empty")
-	}
-	resolved := l.resolveAuxiliaryModel(trimmed)
-	if !resolved.found || !resolved.loaded {
-		return func() {}, errors.New("auxiliary model is not loaded")
-	}
-	ids := make([]string, 0, 3)
-	addID := func(s string) {
-		if s == "" {
-			return
-		}
-		for _, existing := range ids {
-			if existing == s {
-				return
-			}
-		}
-		ids = append(ids, s)
-	}
-	addID(resolved.canonID)
-	addID(resolved.servedID)
-	addID(trimmed)
-
-	arb := l.memoryArbiter()
-	if arb != nil {
-		if err := arb.AllowModelExecution(resolved.canonID, resolved.pinned); err != nil {
-			return func() {}, wrapArbiterLoadError(resolved.canonID, err)
-		}
-	}
-
-	l.mu.Lock()
-	if l.closed || l.stoppingCount > 0 {
-		l.mu.Unlock()
-		return func() {}, errors.New("local model library is closing")
-	}
-	for _, id := range ids {
-		if l.isUnloadingLocked(id) || l.isArbiterUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
-			l.mu.Unlock()
-			return func() {}, errors.New("auxiliary model is unloading or restarting")
-		}
-	}
-	var arbRelease func()
-	if arb = l.memoryArbiter(); arb != nil {
-		if leaseReg, ok := arb.(interface {
-			AcquireModelUseLease(keys []string, pinned bool) (func(), error)
-		}); ok {
-			rel, arbErr := leaseReg.AcquireModelUseLease(ids, resolved.pinned)
-			if arbErr != nil {
-				l.mu.Unlock()
-				return func() {}, wrapArbiterLoadError(resolved.canonID, arbErr)
-			}
-			arbRelease = rel
-		} else if err := arb.AllowModelExecution(resolved.canonID, resolved.pinned); err != nil {
-			l.mu.Unlock()
-			return func() {}, wrapArbiterLoadError(resolved.canonID, err)
-		}
-	}
-	l.acquirePrefetchPreemptionLocked()
-	if l.activity == nil {
-		l.activity = make(map[string]*modelActivity)
-	}
-	for _, id := range ids {
-		act := l.activity[id]
-		if act == nil {
-			act = &modelActivity{}
-			l.activity[id] = act
-		}
-		act.activeLeases++
-	}
-	benchCancels := l.preemptOMLXBenchReservationsLocked()
-	l.mu.Unlock()
-	for _, cancel := range benchCancels {
-		cancel()
-	}
-
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			l.mu.Lock()
-			handoff := func() leaseIdleHandoff {
-				defer l.mu.Unlock()
-				if arbRelease != nil {
-					arbRelease()
-				}
-				return l.releaseLeasesLocked(ids, true)
-			}()
-			l.dispatchIdleHandoff(handoff)
-		})
-	}
-	return release, nil
 }
 
 func (l *Library) admitModelLoadForAction(
@@ -1018,45 +815,4 @@ func (l *Library) resolveRestoreAdmissionTarget(stateDir string, source *Overlay
 	}
 	l.mu.Unlock()
 	return primaryID, estBytes, true
-}
-
-type auxiliaryEmbeddingUnloader struct {
-	backend     IdleUnloadableBackend
-	servedModel string
-}
-
-func (u auxiliaryEmbeddingUnloader) HandlesModel(wire.LocalModel) bool { return true }
-
-func (u auxiliaryEmbeddingUnloader) UnloadModel(ctx context.Context, _ string) error {
-	return u.backend.UnloadModel(ctx, u.servedModel)
-}
-
-func (l *Library) auxiliaryBackendForModelUnload(modelID string) (IdleUnloadableBackend, string) {
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" || len(l.backends) == 0 {
-		return nil, ""
-	}
-	for _, backend := range l.backends {
-		embProv, ok := backend.(embeddingModelsProvider)
-		if !ok {
-			continue
-		}
-		unloadable, ok := backend.(IdleUnloadableBackend)
-		if !ok {
-			continue
-		}
-		for _, em := range embProv.EmbeddingModels() {
-			if strings.TrimSpace(em.ID) == trimmed || strings.TrimSpace(em.ServedModel) == trimmed {
-				served := strings.TrimSpace(em.ServedModel)
-				if served == "" {
-					served = trimmed
-				}
-				return auxiliaryEmbeddingUnloader{
-					backend:     unloadable,
-					servedModel: served,
-				}, EngineOMLX
-			}
-		}
-	}
-	return nil, ""
 }
