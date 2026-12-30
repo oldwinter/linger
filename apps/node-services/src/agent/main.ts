@@ -1,3 +1,4 @@
+import { crystalRuntime } from "./agent-features/crystal-lingerx/runtime.js";
 import { join } from "node:path";
 
 import type { CompanionLocalTtsSynthesizer } from "../companion-local-tts.js";
@@ -61,6 +62,8 @@ const READINESS_TIMEOUT_MS = 3_000;
 
 export interface AgentRoleHost extends ProcessControl {
   readonly http: HttpHost;
+  /** Only an already resident, in-process provider. No HTTP retrieval client. */
+  readonly crystalEmbeddings?: import("./agent-features/crystal-lingerx/service.js").HotEmbeddings;
   /** Memory's flashback when the memory role shares this process. */
   readonly flashback?: Flashback;
   /** Replaces ROOM_REQUEST_TIMEOUT_MS; process tests shorten it. */
@@ -121,6 +124,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
   );
   let runnerGateway: RunnerGateway | undefined;
   let soulGrowthService: SoulGrowthService | undefined;
+  let unmountCrystal: (() => void) | undefined;
   let unmountSoulGrowthRoutes: (() => void) | undefined;
   try {
     const localComputerRegistry = config.runnerGateway
@@ -267,6 +271,13 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       serviceToken: inboundServiceToken,
       logger: soulGrowthLogger,
     });
+    const crystal = crystalRuntime(
+      config.crystalDir,
+      modelCall,
+      (id) => runnerGateway?.localModelsSnapshot(id),
+      host.crystalEmbeddings,
+    );
+    unmountCrystal = crystal.mount(host.http, inboundServiceToken);
     soulGrowthService.start();
 
     await removeRetiredAgentState(config.home, config.contextHostRoot);
@@ -292,6 +303,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       ...(host.hybridRouterBridge
         ? { hybridRouterBridge: host.hybridRouterBridge }
         : {}),
+      crystal: crystal.deps,
       soulGrowth: soulGrowthService,
       serviceToken,
       inboundServiceToken,
@@ -330,6 +342,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       ...(modelQueueControls ? { modelQueueControls } : {}),
       stop: async () => {
         try {
+          unmountCrystal?.();
           unmountSoulGrowthRoutes?.();
           unmountSoulGrowthRoutes = undefined;
           await soulGrowthService?.stop();
@@ -341,6 +354,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       },
     };
   } catch (error) {
+    unmountCrystal?.();
     unmountSoulGrowthRoutes?.();
     await soulGrowthService?.stop().catch(() => undefined);
     runnerGateway?.close();

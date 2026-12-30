@@ -16,6 +16,7 @@ import { parseWaitingBackgroundIdleTimeoutMs } from "./executor/waiting-backgrou
 /** Everything the Agent Service reads from the environment, read once at start. */
 export interface AgentServiceConfig {
   readonly home: string;
+  readonly crystalDir: string;
   readonly soulGrowthDir: string;
   readonly contextHostRoot: string;
   readonly computerReleaseRoot: string;
@@ -74,6 +75,9 @@ export function readAgentServiceConfig(
   const gateway = parseRunnerGatewayConfiguration(environment);
   return {
     home,
+    crystalDir: path.resolve(
+      environment.LINGER_CRYSTAL_DIR?.trim() || path.join(home, "crystal"),
+    ),
     soulGrowthDir,
     rearviewDir,
     contextHostRoot: contextHostRoot(environment),

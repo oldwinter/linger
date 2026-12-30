@@ -145,6 +145,9 @@ import {
   useComposerVoiceTurn,
 } from "./use-composer-voice";
 import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
+import { CrystalAttachments } from "@/features/crystal-lingerx/crystal-attachments";
+import { AtCrystalList } from "@/features/crystal-lingerx/at-crystal-list";
+import { crystalMessages } from "@/features/crystal-lingerx/crystal.messages";
 import { AtAppDiscoveryList, atAppTab } from "./at-app-discovery-lingerx";
 import { LazyComposerFocusSheet } from "./composer-writing-ux-lingerx/lazy-composer-focus-sheet";
 import {
@@ -908,6 +911,9 @@ function useMessageComposer(
     activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
     appDiscovery: picker.appDiscovery,
     rearviewComposer: picker.rearviewComposer,
+    crystalRoom: historyScope?.roomId,
+    crystalAttached: picker.crystal.attached,
+    crystalMentions: picker.crystalMentions,
     rearviewMentions: picker.rearviewMentions,
     availableMentionTabs: picker.availableMentionTabs,
     availableSkillSources: picker.availableSkillSources,
@@ -1082,6 +1088,7 @@ function MessageComposerView({
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
     !rearview &&
+    !controller.crystalAttached.length &&
     controller.unresolvedDocuments.length === 0 &&
     selectedContextMessages.length === 0 &&
     selectedFiles.length === 0 &&
@@ -1196,6 +1203,15 @@ function MessageComposerView({
             />
           </Suspense>
         ) : null}
+        {(selectedContextMessages.length > 0 ||
+          controller.crystalAttached.length > 0) && (
+          <CrystalAttachments
+            key={JSON.stringify(selectedContextMessages.map((m) => m.id))}
+            roomId={controller.crystalRoom}
+            messageIds={selectedContextMessages.map((m) => m.id)}
+            attached={controller.crystalAttached}
+          />
+        )}
         <ReplyContextPreview
           messages={selectedContextMessages}
           onRemove={onRemoveContextMessage}
@@ -1353,6 +1369,7 @@ function ComposerPickerMenus({
     admittableAgentIds,
     appDiscovery,
     atPickerItems,
+    crystalMentions,
     rearviewMentions,
     availableMentionTabs,
     availableSkillSources,
@@ -1390,6 +1407,7 @@ function ComposerPickerMenus({
           activeIndex={activeMentionIndex}
           admittableAgentIds={admittableAgentIds}
           appDiscovery={appDiscovery}
+          crystalMentions={crystalMentions}
           rearviewMentions={rearviewMentions}
           computerIdentities={mentionComputerIdentities}
           computerLabels={mentionComputerLabels}
@@ -2804,6 +2822,7 @@ const MENTION_DEFAULT_VIEWPORT_HEIGHT_PX = 360;
 
 const mentionTabMessages = {
   all: composerMessages.mentionTabAll,
+  objects: crystalMessages.objects,
   apps: atAppTab,
   docs: composerMessages.mentionTabDocs,
   people: composerMessages.mentionTabPeople,
@@ -2832,6 +2851,8 @@ function MentionMenu({
   activeIndex,
   admittableAgentIds,
   appDiscovery,
+  crystalMentions,
+
   rearviewMentions,
   computerIdentities,
   computerLabels,
@@ -2849,6 +2870,7 @@ function MentionMenu({
   activeIndex: number;
   admittableAgentIds?: ReadonlySet<string>;
   appDiscovery?: ReturnType<typeof useComposerPicker>["appDiscovery"];
+  crystalMentions?: ReturnType<typeof useComposerPicker>["crystalMentions"];
   rearviewMentions?: ReturnType<typeof useComposerPicker>["rearviewMentions"];
   computerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   computerLabels?: ReadonlyMap<string, string>;
@@ -3219,7 +3241,8 @@ function MentionMenu({
                 />
               ))
             )
-          ) : appDiscovery?.hasContent ||
+          ) : crystalMentions ||
+            appDiscovery?.hasContent ||
             rearviewMentions?.hasContent ? null : (
             <p className="px-3 py-5 text-center text-xs text-app-muted">
               {t(
@@ -3237,6 +3260,7 @@ function MentionMenu({
               <AtRearviewList state={rearviewMentions} />
             </Suspense>
           ) : null}
+          {crystalMentions && <AtCrystalList state={crystalMentions} />}
         </div>
       </div>
     </div>

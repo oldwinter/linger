@@ -570,6 +570,23 @@ afterEach(() => {
   mockNativeTheme.themeSource = "system";
 });
 
+describe("Crystal host access", () => {
+  it("rejects subframes, the gateway console and foreign origins on all channels", async () => {
+    const f = await fixture();
+    const { CRYSTAL_IPC } = await import("../shared/crystal-lingerx.js");
+    for (const channel of Object.values(CRYSTAL_IPC)) {
+      expect(() => f.invokeSubframe(channel, SERVER, {})).toThrow(
+        "Not allowed",
+      );
+      expect(() => f.invokeGateway(channel, {})).toThrow("Not allowed");
+      expect(() => f.invoke(channel, "https://other.example", {})).toThrow(
+        "Not allowed",
+      );
+    }
+    await f.host.stop("quit");
+  });
+});
+
 describe("DesktopIpcModule local account", () => {
   it("offers the account only for the installed server", async () => {
     const f = await fixture({ servesWindow: async () => false });

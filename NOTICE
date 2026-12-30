@@ -257,6 +257,13 @@ README demo materials
       apps/desktop/src/shared/rearview-lingerx.ts
       apps/desktop/src/main/desktop-ipc-rearview-lingerx.ts
       apps/web/src/features/rearview-lingerx/
+      Crystal dispersion gates, three active seeds and six checklists:
+      packages/service-kit/src/crystal-lingerx.ts
+      packages/service-kit/src/node/crystal-lingerx/
+      apps/node-services/src/agent/agent-features/crystal-lingerx/
+      apps/desktop/src/shared/crystal-lingerx.ts
+      apps/desktop/src/main/desktop-ipc-crystal-lingerx.ts
+      apps/web/src/features/crystal-lingerx/
       apps/web/src/features/rooms/chat/infographic-lingerx/
       apps/teamhub/internal/activitysummary/segment_key.go
       apps/teamhub/internal/activitysummary/clean.go

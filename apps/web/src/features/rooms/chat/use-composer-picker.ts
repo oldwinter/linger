@@ -1,3 +1,7 @@
+import {
+  useAtCrystalObjects,
+  type CrystalPickerState,
+} from "@/features/crystal-lingerx/use-at-crystal-objects";
 import { useId, useMemo, useState } from "react";
 
 import { matchesEveryonePickerQuery } from "@/features/teamhub/everyone-mention";
@@ -51,7 +55,7 @@ const EMPTY_DOCUMENTS: MessageDocumentOption[] = [];
 const EMPTY_AT_PICKER_ITEMS: AtPickerItem[] = [];
 const EMPTY_SKILLS: MessageSkillOption[] = [];
 const EMPTY_TOKEN_MAP: ReadonlyMap<string, string> = new Map();
-export type MentionTab = (typeof mentionTabsWithApps)[number];
+export type MentionTab = (typeof mentionTabsWithApps)[number] | "objects";
 export type { SkillSourceFilter, SlashPickerItem };
 
 export type AtPickerItem =
@@ -140,13 +144,20 @@ export function useComposerPicker({
 
   const normalizedMentionTab: MentionTab =
     !documentMentionsEnabled && mentionTab === "docs" ? "all" : mentionTab;
+  const crystal = useAtCrystalObjects({
+    query: mentionQuery,
+    tab: normalizedMentionTab,
+    close: closePicker,
+    draft,
+    scope: JSON.stringify([historyScope?.accountId, historyScope?.tenantId]),
+  });
   const appDiscoveryRaw = useAtAppDiscovery({
     closePicker,
     draft,
     historyScope,
-    open: Boolean(mentionQuery),
+    open: Boolean(mentionQuery) && normalizedMentionTab !== "objects",
     query: mentionQuery?.query ?? "",
-    tab: normalizedMentionTab,
+    tab: normalizedMentionTab === "objects" ? "people" : normalizedMentionTab,
   });
   const rearviewRaw = useAtRearviewMentions({
     closePicker,
@@ -156,13 +167,16 @@ export function useComposerPicker({
     open: Boolean(mentionQuery),
     tab: normalizedMentionTab,
   });
-  const availableMentionTabs: readonly MentionTab[] = documentMentionsEnabled
+  const baseTabs: readonly MentionTab[] = documentMentionsEnabled
     ? appDiscoveryRaw.enabled
       ? mentionTabsWithApps
       : mentionTabs
     : appDiscoveryRaw.enabled
       ? peopleMentionTabsWithApps
       : peopleMentionTabs;
+  const availableMentionTabs: readonly MentionTab[] = crystal.enabled
+    ? [...baseTabs, "objects"]
+    : baseTabs;
   const effectiveMentionTab: MentionTab = availableMentionTabs.includes(
     normalizedMentionTab,
   )
@@ -267,7 +281,11 @@ export function useComposerPicker({
     mentionQuery,
   ]);
   const atPickerItems = useMemo<AtPickerItem[]>(() => {
-    if (!mentionQuery || effectiveMentionTab === "apps") {
+    if (
+      !mentionQuery ||
+      effectiveMentionTab === "apps" ||
+      effectiveMentionTab === "objects"
+    ) {
       return EMPTY_AT_PICKER_ITEMS;
     }
     const items: AtPickerItem[] = [];
@@ -433,8 +451,14 @@ export function useComposerPicker({
         baseIndices.push(offset + index);
       }
     }
+    const offset =
+      atPickerItems.length +
+      appDiscoveryRaw.selectableCount +
+      rearviewRaw.selectableCount;
+    for (let i = 0; i < crystal.items.length; i++) baseIndices.push(offset + i);
     return baseIndices;
   }, [
+    crystal.items.length,
     appDiscoveryRaw.selectableCount,
     atPickerItems,
     mentionQuery,
@@ -450,7 +474,7 @@ export function useComposerPicker({
       : (selectablePickerIndices[0] ?? 0);
 
   const appDiscovery: AtAppDiscoveryMenuState | undefined =
-    appDiscoveryRaw.enabled
+    appDiscoveryRaw.enabled && effectiveMentionTab !== "objects"
       ? {
           activeIndex: activeMentionIndex,
           hasContent: appDiscoveryRaw.hasContent,
@@ -487,12 +511,27 @@ export function useComposerPicker({
         }
       : undefined;
 
+  const crystalMentions: CrystalPickerState | undefined = crystal.items.length
+    ? {
+        items: crystal.items,
+        choose: crystal.choose,
+        offset: rearviewOffset + rearviewRaw.selectableCount,
+        activeIndex: activeMentionIndex,
+        listId: mentionListId,
+        highlight: setMentionSelection,
+      }
+    : undefined;
   function wrapInsertion<
     T extends { insertAtPickerItem: (item: AtPickerItem) => void },
   >(insertion: T): T {
     return {
       ...insertion,
       insertAtPickerItem(item: AtPickerItem) {
+        if (crystalMentions && activeMentionIndex >= crystalMentions.offset) {
+          const c = crystal.items[activeMentionIndex - crystalMentions.offset];
+          if (c) crystal.choose(c);
+          return;
+        }
         if (activeMentionIndex >= rearviewOffset) {
           const entry =
             rearviewRaw.visibleEntries[activeMentionIndex - rearviewOffset];
@@ -628,6 +667,8 @@ export function useComposerPicker({
       registerNavigate: rearviewRaw.registerNavigate,
       removeAttachedEntry: rearviewRaw.removeAttachedEntry,
     },
+    crystal,
+    crystalMentions,
     rearviewMentions,
     selectablePickerIndices,
     setMentionSelection,

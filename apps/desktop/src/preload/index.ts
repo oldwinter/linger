@@ -53,6 +53,7 @@ import {
 import { WRAPPED_IPC } from "../shared/wrapped.js";
 import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
 import { createLocalModelsUxPreloadApi } from "../shared/local-models-ux-api.js";
+import { createCrystalPreloadApi } from "../shared/crystal-lingerx.js";
 import { REARVIEW_IPC } from "../shared/rearview-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
@@ -780,6 +781,9 @@ const api: LingerDesktopApi = {
     setWallpaper: (request) =>
       ipcRenderer.invoke(WRAPPED_IPC.setWallpaper, request),
   },
+  crystal: createCrystalPreloadApi((channel, arg) =>
+    ipcRenderer.invoke(channel, arg),
+  ),
   rearview: {
     status: () => ipcRenderer.invoke(REARVIEW_IPC.status),
     entries: (request) => ipcRenderer.invoke(REARVIEW_IPC.entries, request),

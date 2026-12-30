@@ -73,7 +73,7 @@ export function useComposerSend({
   onDidSend,
   onSend,
   onStageAttachment,
-  picker: { closePicker, rearviewComposer },
+  picker: { closePicker, rearviewComposer, crystal },
   resolveDocumentLink,
   skillOptions,
   voice: { voiceMaterials, voiceMode },
@@ -146,9 +146,10 @@ export function useComposerSend({
       return;
     }
 
+    const referenced = crystal?.resolvePointers(normalized) ?? normalized;
     const baseBody = excerpt
-      ? blockQuote.bodyWithQuote(excerpt, normalized)
-      : normalized;
+      ? blockQuote.bodyWithQuote(excerpt, referenced)
+      : referenced;
     const bodyWithRearview = rearviewComposer.appendPublicTrailToBody(baseBody);
     if (bodyWithRearview.length > TEAMHUB_MESSAGE_MAX_LENGTH) {
       setMessageError(messageLengthError());

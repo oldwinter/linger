@@ -6,6 +6,8 @@ export type InboxSequence = bigint;
 
 /** A Message one TeamHub Inbox input carries, with its sender. */
 export interface CanonicalInboxMessage {
+  /** Synthetic input or missing explicit Human attribution. */
+  readonly nonConversational?: true;
   readonly sequence: InboxSequence;
   readonly messageId: string;
   /** TeamHub queues only the Messages a notification must carry. */

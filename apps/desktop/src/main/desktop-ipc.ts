@@ -65,6 +65,9 @@ import {
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
+import { lingerHome } from "@linger/local-installation/home";
+import { registerCrystalIpc } from "./desktop-ipc-crystal-lingerx.js";
+import { resolveDesktopReflectionEndpoint } from "./desktop-ipc-soul-growth-lingerx.js";
 import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
@@ -2282,6 +2285,20 @@ export class DesktopIpcModule implements Module {
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);
+    registerCrystalIpc({
+      handleMainFrame,
+      config: () => ctx.config.get(),
+      localServer,
+      home: () => lingerHome(),
+      rootOverride: () => process.env.LINGER_CRYSTAL_DIR,
+      signedInAs: (tenantId, actorId) =>
+        enrollment.signedInAs(tenantId, actorId),
+      endpoint: () =>
+        resolveDesktopReflectionEndpoint(
+          localServer,
+          ctx.config.get().serverUrl,
+        ),
+    });
     this.#unsubscribe.push(
       registerPointChatDesktopIpc({
         handle: handleMainFrame,

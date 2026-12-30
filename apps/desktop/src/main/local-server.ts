@@ -3046,6 +3046,9 @@ export class LocalServerModule implements Module {
     ]);
     const env = applyLocalServerDefaults(sanitizeChildEnv(process.env));
     if (daemon) env.LINGER_COMPUTER_DAEMON = daemon;
+    env.LINGER_CRYSTAL_DIR =
+      process.env.LINGER_CRYSTAL_DIR?.trim() ||
+      path.join(this.#home, "crystal");
     if (!env.LINGER_REARVIEW_DIR && this.#options.rearviewDirectory)
       env.LINGER_REARVIEW_DIR = this.#options.rearviewDirectory;
     if (!env.LINGER_APP_VERSION && appVersion)

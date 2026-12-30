@@ -76,6 +76,11 @@ const LazyHerdrCoreComputerDialog = lazy(() =>
     default: module.HerdrCoreComputerDialog,
   })),
 );
+const LazyCrystalBudgetSettingsCard = lazy(() =>
+  import("@/features/crystal-lingerx/crystal-budget-settings-card").then(
+    (module) => ({ default: module.CrystalBudgetSettingsCard }),
+  ),
+);
 const LazyRearviewLedgerCard = lazy(() =>
   import("@/features/rearview-lingerx/rearview-card").then((module) => ({
     default: module.RearviewLedgerCard,
@@ -737,6 +742,9 @@ function EverydayPrivacyStoragePage({
 
         <Suspense fallback={<Skeleton className="h-44 w-full rounded-2xl" />}>
           <LazyRearviewLedgerCard tenantId={tenantId} />
+        </Suspense>
+        <Suspense fallback={null}>
+          <LazyCrystalBudgetSettingsCard key={tenantId} />
         </Suspense>
 
         <Suspense fallback={<Skeleton className="h-48 w-full rounded-xl" />}>

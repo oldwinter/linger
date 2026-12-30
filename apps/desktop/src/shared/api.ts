@@ -1204,6 +1204,7 @@ export interface LingerDesktopApi {
   readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
+  readonly crystal?: import("@linger/service-kit/crystal-lingerx").CrystalApi;
   readonly rearview?: import("./rearview-lingerx.js").DesktopRearviewApi;
   readonly developerMode?: DesktopDeveloperModeApi;
   readonly dockVisibility?: DesktopDockVisibilityApi;
