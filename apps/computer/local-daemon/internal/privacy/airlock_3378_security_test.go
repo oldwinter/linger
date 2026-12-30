@@ -498,3 +498,86 @@ func TestAirlockIssue3378StressTimingBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestAirlockIssue3378BenignCompatibilityR2(t *testing.T) {
+	t.Parallel()
+
+	awsKey := test3236SyntheticAWSKey()
+	cnMobile := "13812345678"
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+
+	var (
+		csv100, semi100, pipeTable100, pipeBare100, dotted100 strings.Builder
+		mixedQuote100, dquote100, backtick100, csvSQuote100   strings.Builder
+		bullets100, plusBullets100, hyphenTicket100           strings.Builder
+		comments100, csvHyphen100                             strings.Builder
+	)
+	pipeTable100.WriteString("| SKU | Name | Status |\n| --- | --- | --- |\n")
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&csv100, "SKU%03d,Widget,InStock\n", i)
+		fmt.Fprintf(&csvHyphen100, "SKU-%03d,Widget,InStock\n", i)
+		fmt.Fprintf(&csvSQuote100, "SKU%03d,Widget,'InStock'\n", i)
+		fmt.Fprintf(&semi100, "SKU%03d;Widget;InStock\n", i)
+		fmt.Fprintf(&pipeTable100, "| SKU%03d | Widget | InStock |\n", i)
+		fmt.Fprintf(&pipeBare100, "SKU%03d|Widget|InStock\n", i)
+		fmt.Fprintf(&dotted100, "app.v1.SKU%03d.Widget.InStock\n", i)
+		fmt.Fprintf(&mixedQuote100, "\"SKU%03d\" 'Widget' `InStock`\n", i)
+		fmt.Fprintf(&dquote100, "\"SKU%03d\" \"Widget\" \"InStock\"\n", i)
+		fmt.Fprintf(&backtick100, "`SKU%03d` `Widget` `InStock`\n", i)
+		fmt.Fprintf(&bullets100, "- Task%03d is ready for review\n", i)
+		fmt.Fprintf(&plusBullets100, "+ Task%03d is ready for review\n", i)
+		fmt.Fprintf(&hyphenTicket100, "- WHI-%03d is ready for review\n", i)
+		fmt.Fprintf(&comments100, "// Issue%03d documents the release procedure\n", i)
+	}
+
+	benign100 := []struct {
+		name, content string
+	}{
+		{"csv_100_rows", csv100.String()},
+		{"csv_hyphen_sku_100_rows", csvHyphen100.String()},
+		{"csv_single_quote_100_rows", csvSQuote100.String()},
+		{"semicolon_100_rows", semi100.String()},
+		{"pipe_markdown_table_100_rows", pipeTable100.String()},
+		{"pipe_bare_100_rows", pipeBare100.String()},
+		{"dotted_identifiers_100_rows", dotted100.String()},
+		{"mixed_quoted_backtick_100_rows", mixedQuote100.String()},
+		{"double_quoted_100_rows", dquote100.String()},
+		{"backtick_quoted_100_rows", backtick100.String()},
+		{"markdown_bullets_100_rows", bullets100.String()},
+		{"markdown_plus_bullets_100_rows", plusBullets100.String()},
+		{"markdown_ticket_bullets_100_rows", hyphenTicket100.String()},
+		{"code_comments_100_rows", comments100.String()},
+	}
+	for _, tc := range benign100 {
+		t.Run("benign/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusOK, 1)
+		})
+	}
+
+	blockedAdversarial := []struct {
+		name, content, leak string
+	}{
+		{"csv_100_then_row101_comma_b64_aws", csv100.String() + "QUtJ,QTAw,MDBU,RVNU,RkFL,RTk5,OTk=", awsKey},
+		{"csv_100_then_row101_embedded_comma_b64_aws", csv100.String() + "SKU101,Widget,InStock,QUtJ,QTAw,MDBU,RVNU,RkFL,RTk5,OTk=", awsKey},
+		{"csv_100_then_row101_embedded_comma_b64_cn_mobile", csv100.String() + "SKU101,Widget,InStock,MTM4,MTIz,NDU2,Nzg=", cnMobile},
+		{"bullets_100_then_row101_space_b64_aws", bullets100.String() + "QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+		{"bullets_100_then_row101_embedded_space_b64_aws", bullets100.String() + "- Task101 is ready for review QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+		{"bullets_100_then_row101_embedded_space_b64_cn_mobile", bullets100.String() + "- Task101 is ready for review MTM4 MTIz NDU2 Nzg=", cnMobile},
+		{"comments_100_then_row101_space_b64_aws", comments100.String() + "// QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+		{"comments_100_then_row101_embedded_space_b64_aws", comments100.String() + "// Issue101 documents QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+		{"delimited_65_genuine_comma_decoys_failclosed", strings.Repeat("Abc123,Def456\n", 65), ""},
+		{"delimited_65_genuine_semi_decoys_failclosed", strings.Repeat("aB3d;eF5g;hI7j\n", 65), ""},
+		{"delimited_65_genuine_dquote_decoys_failclosed", strings.Repeat("\"Abc123\" \"Def456\"\n", 65), ""},
+		{"delimited_64_decoys_plus_run65_comma_aws", strings.Repeat("Abc123,Def456\n", 64) + "QUtJ,QTAw,MDBU,RVNU,RkFL,RTk5,OTk=", awsKey},
+		{"space_split_65_genuine_decoys_failclosed", strings.Repeat("Abc123 Def456\n", 65), ""},
+	}
+	for _, tc := range blockedAdversarial {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak)
+		})
+	}
+}

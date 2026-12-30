@@ -506,29 +506,77 @@ func shouldTrustNarrowMultilineBinary3378(lines []string, decoded []byte) bool {
 	return false
 }
 
-// isSimpleLowerWordDigitToken3378 matches ordinary lowercase table/CSV column
-// identifiers like col1, row12, item01, or val2 (2..16 lowercase letters
-// followed by 1..4 digits) so 70-row Markdown tables never exhaust the
-// delimited Base64 run budget when decoded bytes are harmless noise.
+// isSimpleLowerWordDigitToken3378 matches lowercase table/CSV/version labels
+// (e.g. v1, v2, p0, col1, row02, val02, ok02) without word lists.
 func isSimpleLowerWordDigitToken3378(tok string) bool {
 	n := len(tok)
-	if n < 3 || n > 20 || tok[0] < 'a' || tok[0] > 'z' {
+	if n < 2 || n > 20 || tok[0] < 'a' || tok[0] > 'z' {
 		return false
 	}
 	i := 0
 	for i < n && tok[i] >= 'a' && tok[i] <= 'z' {
 		i++
 	}
-	if i < 2 || i > 16 || i == n || n-i > 4 {
+	digits := n - i
+	return i >= 1 && i <= 16 && digits >= 1 && digits <= 4 && (i > 1 || digits <= 3) && allASCIIBase10(tok[i:])
+}
+
+// isSingleCaseWordDigitToken3378 recognizes single-case alphanumeric IDs and
+// acronym/ticket tags (e.g. v1, row02, SKU001, SKU-001, SKU_001, WHI-1234,
+// PR123, REQ042) while rejecting mixed-case Base64 chunks (Abc123, QUtJ, aB3d).
+func isSingleCaseWordDigitToken3378(tok string) bool {
+	if isSimpleLowerWordDigitToken3378(tok) || isBenignAcronymVersionTag3338(tok) {
+		return true
+	}
+	n := len(tok)
+	if n < 3 || n > 14 || tok[0] < 'A' || tok[0] > 'Z' {
 		return false
 	}
-	for i < n {
-		if tok[i] < '0' || tok[i] > '9' {
-			return false
-		}
+	i := 0
+	for i < n && tok[i] >= 'A' && tok[i] <= 'Z' {
 		i++
 	}
-	return true
+	if i < 1 || i > 8 || i >= n-1 || (tok[i] != '-' && tok[i] != '_') {
+		return false
+	}
+	digits := n - (i + 1)
+	return digits >= 1 && digits <= 5 && allASCIIBase10(tok[i+1:])
+}
+
+// isSimpleStructuredIdentToken3378 extends isSingleCaseWordDigitToken3378 with
+// TitleCase+digit identifiers (e.g. Task001, Task-001, Issue001, Issue_001)
+// and short numeric unit/ordinal tags (e.g. 500ms, 64GB, 1st) without word lists.
+func isSimpleStructuredIdentToken3378(tok string) bool {
+	if isSingleCaseWordDigitToken3378(tok) {
+		return true
+	}
+	n := len(tok)
+	if n >= 2 && n <= 8 && tok[0] >= '0' && tok[0] <= '9' {
+		i := 0
+		for i < n && tok[i] >= '0' && tok[i] <= '9' {
+			i++
+		}
+		if i >= 1 && i <= 5 && n-i >= 1 && n-i <= 4 {
+			unit := tok[i:]
+			return isOrdinaryProseWord(unit) || isAllUpperASCIIWord(unit) || (len(unit) == 1 && unit[0] >= 'A' && unit[0] <= 'Z')
+		}
+		return false
+	}
+	if n < 3 || n > 21 || tok[0] < 'A' || tok[0] > 'Z' {
+		return false
+	}
+	i := 1
+	for i < n && tok[i] >= 'a' && tok[i] <= 'z' {
+		i++
+	}
+	if i < 2 || i > 16 || i == n {
+		return false
+	}
+	if tok[i] == '-' || tok[i] == '_' {
+		i++
+	}
+	digits := n - i
+	return digits >= 1 && digits <= 4 && allASCIIBase10(tok[i:])
 }
 
 // appendDelimitedOrQuotedBase64Slots3378 reassembles single-line Base64
@@ -546,6 +594,7 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 	runsChecked := 0
 	totalDecoded := 0
 	budgetExhausted := false
+	runCharged := false
 
 	inspectRun := func(sub []string, subLen int) {
 		if len(sub) < 2 || subLen < 12 || budgetExhausted {
@@ -553,18 +602,28 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 		allOrdinaryProse := true
 		allWordOrIdent := true
-		allPrecheckBenign := true
+		allSingleCaseOrBenign := true
+		allBenignOrSimpleIdent := true
+		wordOrIdentCount := 0
 		hasPadOrStdSym := false
 		for _, tok := range sub {
 			if !isOrdinaryProseWord(tok) {
 				allOrdinaryProse = false
 			}
 			wordOrIdent := isSpaceSplitBenignWordOrIdent3366(tok)
-			if !wordOrIdent {
+			if wordOrIdent {
+				wordOrIdentCount++
+			} else if isBenignStructuredAlphaWord3378(tok) {
 				allWordOrIdent = false
-			}
-			if !wordOrIdent && !isSimpleLowerWordDigitToken3378(tok) {
-				allPrecheckBenign = false
+				wordOrIdentCount++
+			} else {
+				allWordOrIdent = false
+				if !isSingleCaseWordDigitToken3378(tok) {
+					allSingleCaseOrBenign = false
+				}
+				if !isSimpleStructuredIdentToken3378(tok) {
+					allBenignOrSimpleIdent = false
+				}
 			}
 			if strings.ContainsAny(tok, "+/=") {
 				hasPadOrStdSym = true
@@ -587,8 +646,10 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		if !isDecodableBase64Slices3366(sub, subLen) {
 			return
 		}
-		precheckBenign := allOrdinaryProse || allPrecheckBenign || isBenignPlusCodeRun3366(sub)
-		if !precheckBenign {
+		benignStructuredRun := !hasPadOrStdSym && !narrow &&
+			(allSingleCaseOrBenign || (allBenignOrSimpleIdent && wordOrIdentCount > 0))
+		precheckBenign := allOrdinaryProse || benignStructuredRun || isBenignPlusCodeRun3366(sub)
+		if !precheckBenign && !runCharged {
 			if runsChecked >= maxSpaceSplitB64Runs3366 {
 				budgetExhausted = true
 				if trusted != nil {
@@ -597,6 +658,7 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				return
 			}
 			runsChecked++
+			runCharged = true
 		}
 		var decoded []byte
 		var ok bool
@@ -620,14 +682,17 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
 				return
 			}
-			if runsChecked >= maxSpaceSplitB64Runs3366 {
-				budgetExhausted = true
-				if trusted != nil {
-					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			if !runCharged {
+				if runsChecked >= maxSpaceSplitB64Runs3366 {
+					budgetExhausted = true
+					if trusted != nil {
+						trusted(strictOversizedBase64RecordKind, "oversized_base64")
+					}
+					return
 				}
-				return
+				runsChecked++
+				runCharged = true
 			}
-			runsChecked++
 		}
 		totalDecoded += len(decoded)
 		if totalDecoded > maxMultimodalBase64InspectBytes {
@@ -650,9 +715,28 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		if len(full) < 2 || fullLen < 12 || budgetExhausted {
 			return
 		}
+		runCharged = false
 		trimStart := 0
 		for trimStart < len(full) && isSpaceSplitBenignWordOrIdent3366(full[trimStart]) && !strings.ContainsAny(full[trimStart], "+/=") {
 			trimStart++
+		}
+		trimStartExt := trimStart
+		for trimStartExt < len(full) &&
+			(isSpaceSplitBenignWordOrIdent3366(full[trimStartExt]) ||
+				isBenignStructuredAlphaWord3378(full[trimStartExt]) ||
+				isSimpleStructuredIdentToken3378(full[trimStartExt])) &&
+			!strings.ContainsAny(full[trimStartExt], "+/=") {
+			trimStartExt++
+		}
+		if trimStartExt == len(full) {
+			inspectRun(full, fullLen)
+			return
+		}
+		trimStartAfterWord := trimStartExt
+		for trimStartAfterWord > trimStart &&
+			!isSpaceSplitBenignWordOrIdent3366(full[trimStartAfterWord-1]) &&
+			!isBenignStructuredAlphaWord3378(full[trimStartAfterWord-1]) {
+			trimStartAfterWord--
 		}
 		trimEnd := len(full)
 		if trimEnd > trimStart && !strings.HasSuffix(full[trimEnd-1], "=") {
@@ -660,20 +744,49 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				trimEnd--
 			}
 		}
-		if trimStart > 0 || trimEnd < len(full) {
-			if trimEnd-trimStart >= 2 {
+		if trimStart > 0 || trimStartExt > 0 || trimEnd < len(full) {
+			var tried [8]uint64
+			triedCount := 0
+			trySub := func(s, e int) {
+				if e-s < 2 || budgetExhausted {
+					return
+				}
+				key := (uint64(s) << 32) | uint64(e)
+				for idx := 0; idx < triedCount; idx++ {
+					if tried[idx] == key {
+						return
+					}
+				}
+				if triedCount < len(tried) {
+					tried[triedCount] = key
+					triedCount++
+				}
 				subLen := 0
-				for _, tok := range full[trimStart:trimEnd] {
+				for _, tok := range full[s:e] {
 					subLen += len(tok)
 				}
-				inspectRun(full[trimStart:trimEnd], subLen)
+				inspectRun(full[s:e], subLen)
 			}
-			if trimStart > 0 && trimEnd < len(full) && len(full)-trimStart >= 2 {
-				subLen := 0
-				for _, tok := range full[trimStart:] {
-					subLen += len(tok)
+			trySub(trimStart, trimEnd)
+			if trimStartAfterWord > trimStart {
+				trySub(trimStartAfterWord, trimEnd)
+			}
+			if trimStartExt > trimStartAfterWord {
+				trySub(trimStartExt, trimEnd)
+			}
+			if trimEnd < len(full) {
+				if trimStart > 0 {
+					trySub(trimStart, len(full))
 				}
-				inspectRun(full[trimStart:], subLen)
+				if trimStartAfterWord > trimStart {
+					trySub(trimStartAfterWord, len(full))
+				}
+				if trimStartExt > trimStartAfterWord {
+					trySub(trimStartExt, len(full))
+				}
+			}
+			if trimStartExt > 0 && trimEnd-trimStartExt >= 1 && len(full[trimStartExt-1]) <= 3 && !(trimStartExt == 1 && trimEnd == len(full)) {
+				trySub(trimStartExt-1, trimEnd)
 			}
 			inspectRun(full, fullLen)
 			return

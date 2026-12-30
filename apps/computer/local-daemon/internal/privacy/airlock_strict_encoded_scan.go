@@ -59,6 +59,9 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 				return
 			}
 			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
+			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
 		}
 		if len(cands) == 1 && !cands[0].oversizedBase64 {
 			if trimmedRaw := strings.TrimSpace(raw); len(trimmedRaw) > len(cands[0].raw) && isDataURI(trimmedRaw) {
@@ -73,6 +76,9 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 						return
 					}
 					inspectSingleDataURISlotDepth(fullCand, depth, trusted, slots)
+					if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+						return
+					}
 				}
 			}
 		}
@@ -114,16 +120,33 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		}
 		return
 	}
-	if _, dec, ok := decodeDataURI(raw); ok {
+	var decodedText string
+	var decodedBytes []byte
+	var decodedOK bool
+	if len(raw) > largeDecodedPercentFixpointThresh3338 {
+		if text, ok, handled := decodeLargePlainDataURI3338(raw); handled {
+			decodedText, decodedOK = text, ok
+		} else if _, dec, ok := decodeDataURI(raw); ok {
+			decodedBytes, decodedOK = dec, true
+		}
+	} else if _, dec, ok := decodeDataURI(raw); ok {
+		decodedBytes, decodedOK = dec, true
+	}
+	if decodedOK {
 		if depth >= maxBase64DecodeDepth {
-			if isValidAuditableTextBytes(dec) && trusted != nil {
+			if decodedBytes == nil {
+				decodedBytes = []byte(decodedText)
+			}
+			if isValidAuditableTextBytes(decodedBytes) && trusted != nil {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 			}
 			return
 		}
-		text := string(dec)
-		appendReadOnlyTextSlot(text, false, slots)
-		appendDecodedTextInspectionSlots(text, depth+1, trusted, slots)
+		if decodedText == "" {
+			decodedText = string(decodedBytes)
+		}
+		appendReadOnlyTextSlot(decodedText, false, slots)
+		appendDecodedTextInspectionSlots(decodedText, depth+1, trusted, slots)
 		return
 	}
 	// Fallback inspection for malformed headers (e.g. duplicate ;base64 or

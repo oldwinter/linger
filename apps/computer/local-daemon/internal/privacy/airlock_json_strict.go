@@ -293,6 +293,9 @@ func harvestEmbeddedStringSecrets(s string, jsonDepth int, emit func(string)) {
 }
 
 func looksLikeJSONContainerOrString(s string) bool {
+	if len(s) > 4096 && strings.IndexByte(s, '{') < 0 && strings.IndexByte(s, '[') < 0 && strings.IndexByte(s, '"') < 0 {
+		return false
+	}
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) < 2 {
 		return false
