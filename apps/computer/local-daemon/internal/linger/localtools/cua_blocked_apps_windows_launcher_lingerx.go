@@ -247,7 +247,12 @@ func splitWindowsLeadingExePathAndArgs(raw string) (exePath string, rest string,
 
 func extractWindowsLeadingExeToken(trimmed string) string {
 	if exePath, _, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok {
-		return exePath
+		return foldWindowsInlineDoubleQuotes(exePath)
+	}
+	if strings.ContainsRune(trimmed, '"') {
+		if segs := splitWindowsShellCommandSegments(trimmed, winShellDialectCmd); len(segs) > 0 && len(segs[0].argv) > 0 {
+			return stripWindowsShellEscapes(foldWindowsInlineDoubleQuotes(segs[0].argv[0]))
+		}
 	}
 	firstTok := trimmed
 	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {

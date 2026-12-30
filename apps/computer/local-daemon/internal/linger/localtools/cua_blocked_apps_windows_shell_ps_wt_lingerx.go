@@ -5,7 +5,7 @@ import (
 )
 
 func matchPowerShellCommandFlag(tok string) (matched bool, inlineCmd string, hasColon bool, isCWA bool) {
-	s := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
+	s := normalizePowerShellToken(tok)
 	if len(s) < 2 || (s[0] != '-' && s[0] != '/') {
 		return false, "", false, false
 	}
@@ -21,7 +21,7 @@ func matchPowerShellCommandFlag(tok string) (matched bool, inlineCmd string, has
 }
 
 func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bool) {
-	low := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(raw)))
+	low := asciiLowerString(normalizePowerShellToken(raw))
 	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
 		return false, false
 	}
@@ -61,7 +61,7 @@ func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bo
 // Returns unresolvedArgs=true if a -cwa args reference could not be resolved.
 func extractWindowsPowerShellCommandRest(args []string) (rest []string, unresolvedArgs bool, ok bool) {
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
-		raw := strings.TrimSpace(args[0])
+		raw := normalizePowerShellCommandText(strings.TrimSpace(args[0]))
 		if len(raw) >= 2 && (raw[0] == '-' || raw[0] == '/' || raw[0] == '"') {
 			pos := 0
 			for pos < len(raw) {
@@ -75,7 +75,7 @@ func extractWindowsPowerShellCommandRest(args []string) (rest []string, unresolv
 				for end < len(raw) && raw[end] != ' ' && raw[end] != '\t' {
 					end++
 				}
-				tok := stripWindowsPairedInlineQuotes(raw[pos:end])
+				tok := normalizePowerShellToken(raw[pos:end])
 				low := asciiLowerString(tok)
 				if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
 					return []string{strings.TrimSpace(raw[pos:])}, false, true
@@ -137,7 +137,7 @@ func extractWindowsPowerShellCommandRest(args []string) (rest []string, unresolv
 	}
 	idx := 0
 	for idx < len(args) {
-		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[idx]))
+		tok := normalizePowerShellToken(args[idx])
 		low := asciiLowerString(tok)
 		if low == "" {
 			idx++
@@ -328,7 +328,7 @@ func isPowerShellActionPreference(raw string) bool {
 }
 
 func classifyWindowsPSStartProcessFlag(rawTok string) (windowsPSStartProcessFlagKind, string, bool) {
-	cleaned := stripWindowsPairedInlineQuotes(strings.TrimSpace(rawTok))
+	cleaned := normalizePowerShellToken(rawTok)
 	if !strings.HasPrefix(cleaned, "-") || len(cleaned) < 2 {
 		return winPSStartFlagUnknown, "", false
 	}
@@ -453,6 +453,7 @@ func isPowerShellWindowStyleValue(raw string) bool {
 }
 
 func extractRawPowerShellArgListSlice(rawSegment string) (string, bool) {
+	rawSegment = normalizePowerShellCommandText(rawSegment)
 	// Recover verbatim raw `-ArgumentList` substring (matching any unambiguous
 	// prefix such as `-ar`, `-arg`, `-argumentlist`, `-args`) when quotes around
 	// comma elements were stripped during outer segment tokenization.
@@ -494,14 +495,15 @@ func extractRawPowerShellArgListSlice(rawSegment string) (string, bool) {
 }
 
 func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string, quoted []bool) (exe string, argItems []string, ok bool) {
+	rawSegment = normalizePowerShellCommandText(rawSegment)
 	var positionals []string
 	for i := 0; i < len(args); i++ {
-		tok := strings.TrimSpace(args[i])
+		tok := normalizePowerShellQuotes(strings.TrimSpace(args[i]))
 		if tok == "" {
 			continue
 		}
 		wasQuoted := i < len(quoted) && quoted[i]
-		cleanedTok := stripWindowsPairedInlineQuotes(tok)
+		cleanedTok := normalizePowerShellToken(tok)
 		low := asciiLowerString(cleanedTok)
 		if !wasQuoted && strings.HasPrefix(low, "-") {
 			kind, inlineVal, hasColon := classifyWindowsPSStartProcessFlag(cleanedTok)

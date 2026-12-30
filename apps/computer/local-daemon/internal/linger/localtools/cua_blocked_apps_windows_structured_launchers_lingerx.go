@@ -54,7 +54,7 @@ func stripWindowsLauncherSuffixes(base string) string {
 }
 
 func windowsStructuredLauncherKindForExe(raw string) windowsStructuredLauncherKind {
-	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
+	trimmed := foldWindowsInlineDoubleQuotes(unwrapMatchingQuotes(strings.TrimSpace(raw)))
 	if trimmed == "" {
 		return winStructuredLauncherNone
 	}
@@ -775,7 +775,7 @@ func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []stri
 				return "", nil, false
 			}
 			if i+1 < len(args) {
-				return args[i+1], args[i+2:], true
+				return foldWindowsInlineDoubleQuotes(args[i+1]), args[i+2:], true
 			}
 			return "", nil, false
 		}
@@ -829,7 +829,7 @@ func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []stri
 				return "", nil, false
 			}
 		}
-		return args[i], args[i+1:], true
+		return foldWindowsInlineDoubleQuotes(args[i]), args[i+1:], true
 	}
 	return "", nil, false
 }
@@ -935,6 +935,9 @@ func analyzeWindowsStructuredLauncherArgvWithFallback(kind windowsStructuredLaun
 			return nil, true
 		}
 		var out []*permission.Desktop
+		if isDynamicWindowsCmdExecutableHead(targetExe) {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic variable in sudo target"))
+		}
 		out = append(out, windowsDesktopCandidatesFromString(targetExe, true)...)
 		if len(targetArgs) == 0 {
 			return out, true
