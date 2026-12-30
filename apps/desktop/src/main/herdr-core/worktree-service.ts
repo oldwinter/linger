@@ -98,6 +98,8 @@ export type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_BRANCH_PREFIX = "linger/";
+const GIT_HEAD_REF_RE =
+  /^(?:ref:[ \t]*[^\s\0][^\0]*|[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)$/u;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 1024 * 1024;
 const PR_TIMEOUT_MS = 3_000;
@@ -1477,18 +1479,38 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
 
   #isRegisteredLinkedWorktree(repoHint: string, target: string): boolean {
     const p = this.#platform === "win32" ? path.win32 : path.posix;
-    const stat = (fp: string): fs.Stats | undefined => {
+    const safe = <T>(fn: () => T): T | undefined => {
       try {
-        const s = lstatSync(fp);
-        return s.isSymbolicLink() ? undefined : s;
+        return fn();
       } catch {
         return undefined;
       }
     };
-    const read = (fp: string): string => {
-      const s = stat(fp);
-      return s?.isFile() && s.size > 0 && s.size <= 4096
-        ? readFileSync(fp, "utf8").trim()
+    const stat = (fp: string, sym = false) =>
+      safe(() => {
+        const s = sym ? statSync(fp) : lstatSync(fp);
+        return sym || !s.isSymbolicLink() ? s : undefined;
+      });
+    const read = (fp: string, sym = false) =>
+      safe(() => {
+        const s = stat(fp, sym);
+        return s?.isFile() && s.size > 0 && s.size <= 4096
+          ? readFileSync(fp, "utf8")
+          : "";
+      }) ?? "";
+    const commonOf = (gd: string) => {
+      const c = read(p.join(gd, "commondir")).trim();
+      return c ? p.resolve(gd, c) : gd;
+    };
+    const isGitDir = (gd: string) => {
+      const head = read(p.join(gd, "HEAD"), true).split(/[\r\n]/u, 1)[0] ?? "";
+      if (!GIT_HEAD_REF_RE.test(head)) return "";
+      const cd = commonOf(gd);
+      const hasRefs =
+        stat(p.join(cd, "refs"), true)?.isDirectory() ||
+        stat(p.join(cd, "reftable"), true)?.isDirectory();
+      return stat(p.join(cd, "objects"), true)?.isDirectory() && hasRefs
+        ? cd
         : "";
     };
     let common = "";
@@ -1498,44 +1520,34 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       d = p.dirname(d)
     ) {
       const dg = p.join(d, ".git");
-      try {
-        const s = lstatSync(dg);
-        if (!s.isSymbolicLink() && s.isDirectory()) common = dg;
+      const s = safe(() => lstatSync(dg));
+      if (s) {
+        if (!s.isSymbolicLink() && s.isDirectory()) common = isGitDir(dg);
         else if (!s.isSymbolicLink() && s.isFile()) {
-          const t = read(dg).match(/^gitdir:\s*(.+)$/u)?.[1] ?? "";
-          const gd = t ? p.resolve(d, t) : "";
-          const c = gd ? read(p.join(gd, "commondir")) : "";
-          common = c ? p.resolve(gd, c) : gd;
+          const m = /^gitdir:\s*(.+)$/u.exec(read(dg).trim());
+          if (m?.[1]) common = commonOf(p.resolve(d, m[1]));
         }
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
-          break;
-        if (read(p.join(d, "HEAD"))) {
-          const c = read(p.join(d, "commondir"));
-          const hasWt = stat(p.join(d, "worktrees"))?.isDirectory();
-          if (c || hasWt || stat(p.join(d, "objects"))?.isDirectory()) {
-            common = c ? p.resolve(d, c) : d;
-            break;
-          }
-        }
-        if (p.dirname(d) === d) break;
+        if (common || !s.isDirectory() || s.isSymbolicLink()) break;
       }
+      common = isGitDir(d);
+      if (common || p.dirname(d) === d) break;
     }
     const wtDir = common ? p.join(common, "worktrees") : "";
     if (!wtDir || !stat(wtDir)?.isDirectory()) return false;
-    try {
-      return fs.readdirSync(wtDir, { withFileTypes: true }).some((e) => {
-        if (e.isSymbolicLink() || !e.isDirectory()) return false;
-        const raw = read(p.join(wtDir, e.name, "gitdir"));
+    const entries = safe(() => fs.readdirSync(wtDir, { withFileTypes: true }));
+    for (const e of entries ?? []) {
+      try {
+        if (e.isSymbolicLink() || !e.isDirectory()) continue;
+        const raw = read(p.join(wtDir, e.name, "gitdir")).trim();
         const f = raw ? p.resolve(wtDir, e.name, raw) : "";
-        const dir =
-          p.basename(f) === ".git" ? tryNativeRealpathSync(p.dirname(f)) : "";
-        return !!dir && sameCanonicalPath(dir, target, this.#platform);
-      });
-    } catch {
-      return false;
+        if (p.basename(f) !== ".git") continue;
+        const dir = tryNativeRealpathSync(p.dirname(f));
+        if (dir && sameCanonicalPath(dir, target, this.#platform)) return true;
+      } catch {
+        continue;
+      }
     }
+    return false;
   }
 
   async removeWorktree(
@@ -1886,24 +1898,14 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       hasSensitiveDirectorySegment(validated.rootReal) ||
       isSensitiveFilePath(norm.relPath)
     ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Sensitive credential files cannot be read.",
-      };
+      return blockedError("Sensitive credential files cannot be read.");
     }
 
     const resolved = resolveConfinedTarget(validated.rootReal, norm.relPath);
     if (!resolved.ok) return resolved;
 
     if (isSensitiveFilePath(resolved.relFromRoot)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Sensitive credential files cannot be read.",
-      };
+      return blockedError("Sensitive credential files cannot be read.");
     }
 
     const maxBytes =
