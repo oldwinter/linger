@@ -453,8 +453,18 @@ func verifyGitSingleCommitRev(
 	env []string,
 	rev string,
 ) (valid, timedOut, canceled bool) {
-	if rev == "" || strings.HasPrefix(rev, "-") || strings.ContainsRune(rev, ':') || strings.ContainsRune(rev, '\x00') {
-		return false, false, false
+	_, valid, timedOut, canceled = resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, rev)
+	return valid, timedOut, canceled
+}
+
+func resolveGitSingleCommitSHA(
+	runCtx, parentCtx context.Context,
+	execPath, topLevel string,
+	env []string,
+	rev string,
+) (sha string, valid, timedOut, canceled bool) {
+	if rev == "" || strings.HasPrefix(rev, "-") || strings.ContainsRune(rev, '\x00') || hasUnbracketedGitColon(rev) {
+		return "", false, false, false
 	}
 	probeArgs := []string{"rev-parse", "--verify", "--end-of-options", rev + "^{commit}"}
 	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
@@ -462,9 +472,16 @@ func verifyGitSingleCommitRev(
 	out := &limitedPrecheckBuffer{limit: 256}
 	code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
 	if to || canc {
-		return false, to, canc
+		return "", false, to, canc
 	}
-	return execErr == nil && code == 0 && !out.Truncated() && strings.TrimSpace(string(out.Bytes())) != "", false, false
+	if execErr != nil || code != 0 || out.Truncated() {
+		return "", false, false, false
+	}
+	sha = strings.TrimSpace(string(out.Bytes()))
+	if len(sha) < 40 || !isLowerHexString(sha) {
+		return "", false, false, false
+	}
+	return sha, true, false, false
 }
 
 func isGitFollowCommitFilterSeparateValueFlag(arg string) bool {

@@ -232,6 +232,7 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 	if strings.HasPrefix(lowerName, "include.") ||
 		strings.HasPrefix(lowerName, "includeif.") ||
 		strings.HasPrefix(lowerName, "filter.") ||
+		strings.HasPrefix(lowerName, "hook.") ||
 		strings.HasPrefix(lowerName, "mergetool.") ||
 		strings.HasPrefix(lowerName, "difftool.") ||
 		strings.HasPrefix(lowerName, "uploadpack.") ||
@@ -249,7 +250,8 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 				strings.HasSuffix(lowerName, ".recursive"))) ||
 		(strings.HasPrefix(lowerName, "submodule.") &&
 			(strings.HasSuffix(lowerName, ".ignore") ||
-				strings.HasSuffix(lowerName, ".update"))) ||
+				strings.HasSuffix(lowerName, ".update") ||
+				strings.HasSuffix(lowerName, ".gitdir"))) ||
 		(strings.HasPrefix(lowerName, "credential.") && strings.HasSuffix(lowerName, ".helper")) ||
 		(strings.HasPrefix(lowerName, "gpg.") && strings.HasSuffix(lowerName, ".program")) ||
 		(strings.HasPrefix(lowerName, "protocol.") && strings.HasSuffix(lowerName, ".allow")) ||
@@ -269,6 +271,7 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 	// rename-limit/submodule keys remain blocked fail-closed.
 	switch lowerName {
 	case "include.path",
+		"extensions.submodulepathconfig",
 		"core.gitproxy",
 		"core.alternaterefscommand",
 		"core.alternaterefsprefixes",
