@@ -379,9 +379,3 @@ func isPureDigitsNumericPII3305(chunk string) bool {
 	}
 	return false
 }
-
-// emitJSONNumberInspectionStrings3305 delegates to the 3338 streaming
-// mantissa + exponent inspector preserving meaningful trailing '0' digits.
-func emitJSONNumberInspectionStrings3305(raw string, emit func(string)) {
-	emitJSONNumberInspectionStrings3338(raw, emit)
-}

@@ -109,10 +109,3 @@ func authTokenMatchDirectDetectorsInner3290(s string) bool {
 func authTokenInspectDecodedText3290(lowerName, text string, depth int) bool {
 	return authTokenInspectDecodedText3305(lowerName, text, depth)
 }
-
-// emitJSONNumberInspectionStrings3290 delegates to the unified 3305 streaming
-// mantissa + exponent inspector (zero middle-chunk eviction, O(N) time, O(1)
-// extra memory).
-func emitJSONNumberInspectionStrings3290(raw string, emit func(string)) {
-	emitJSONNumberInspectionStrings3305(raw, emit)
-}

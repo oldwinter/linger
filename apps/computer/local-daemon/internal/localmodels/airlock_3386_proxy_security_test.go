@@ -190,7 +190,12 @@ func TestByokAndExternalGatewayProxyIssue3386All17Findings(t *testing.T) {
 		{"fp05_9th_slash_mixed_aws", "/v1/chat/completions", nil, chatContent("see a/b/c/d/e/f/g/h/i/QUtJQTExMTF/VEVTVEZ/QUtFMTExMQ"), "AKIA" + "1111TESTFAKE1111"},
 		// F-P0-6
 		{"fp06_x_eq_ssn", "/v1/chat/completions", nil, chatContent("see x=MTIzLTQ1LTY3ODk="), ssn},
+		{"fp06_x_eq_visa", "/v1/chat/completions", nil, chatContent("see x=NDUzMjAxNTExMjgzMDM2Ng=="), "4532015112830366"},
+		{"fp06_x_eq_aws", "/v1/chat/completions", nil, chatContent("see x=QUtJQTExMTExMTExMTExMTExMTE="), "AKIA" + "1111111111111111"},
+		{"fp06_cli_flag_eq_ssn", "/v1/chat/completions", nil, chatContent("see --workspace=MTIzLTQ1LTY3ODk="), ssn},
 		{"fp06_triple_eq_ssn", "/v1/chat/completions", nil, chatContent("see MTIzLTQ1LTY3ODk==="), ssn},
+		{"fp06_left_b64_glued_suffix_ssn", "/v1/chat/completions", nil, chatContent("see MTIzLTQ1LTY3ODk=foo"), ssn},
+		{"fp06_mid_eq_b64_ssn", "/v1/chat/completions", nil, chatContent("see x=MTIzLTQ1LTY3ODk=y"), ssn},
 		{"fp06_dash_prefix_ssn", "/v1/chat/completions", nil, chatContent("see a-MTIzLTQ1LTY3ODk"), ssn},
 		{"fp06_under_prefix_ssn", "/v1/chat/completions", nil, chatContent("see id_MTIzLTQ1LTY3ODk="), ssn},
 		// F-P0-7
@@ -225,6 +230,10 @@ func TestByokAndExternalGatewayProxyIssue3386All17Findings(t *testing.T) {
 		{"fp21_glued_low_entropy_stripe", "/v1/chat/completions", nil, chatContent("prefix" + "sk_" + "live_" + strings.Repeat("0", 24)), "sk_" + "live_" + strings.Repeat("0", 24)},
 		// F-P2-2
 		{"fp22_ufffc_aws", "/v1/chat/completions", nil, chatContent("AKIA\ufffc0000TESTFAKE9999"), awsKey},
+		// F-P2-3 across BYOK (configured & empty) and ExternalGatewayProxy
+		{"fp23_600kib_plain_data_uri_zz", "/v1/chat/completions", nil, chatContent("data:text/plain," + strings.Repeat("a", 600000) + "%ZZ%41KIA0000TESTFAKE9999"), awsKey},
+		{"fp23_600kib_b64_data_uri_zz", "/v1/chat/completions", nil, chatContent("data:text/plain;base64," + strings.Repeat("AAAA", 150000) + "%ZZ"), ""},
+		{"fp23_600kib_b64_data_uri_malformed", "/v1/chat/completions", nil, chatContent("data:text/plain;base64," + strings.Repeat("QUFB", 150000) + "!"), ""},
 		// Trailing secrets after benign Go code & UPPER_SNAKE_CASE blocks
 		{"fp11_go_70_then_trailing_aws", "/v1/chat/completions", nil, chatContent(go70.String() + "// QUtJ,QTAw,MDBU,RVNU,RkFL,RTk5,OTk="), awsKey},
 		{"fp12_snake_100_then_trailing_aws", "/v1/chat/completions", nil, chatContent(snake100.String() + "QUtJQTAwMDBU\nRVNURkFLRTk5\nOTk=\n"), awsKey},
@@ -239,6 +248,10 @@ func TestByokAndExternalGatewayProxyIssue3386All17Findings(t *testing.T) {
 		{"fp11_benign_go_70_lines_orderID", "/v1/chat/completions", nil, chatContent(go70.String())},
 		{"fp12_benign_upper_snake_100_blocks", "/v1/chat/completions", nil, chatContent(snake100.String())},
 		{"benign_9char_titlecase_words", "/v1/chat/completions", nil, chatContent("Algorithm\nBenchmark\nComponent\nDeveloper\nEcosystem\nFramework\nGenerator\nHeartbeat\nInterface\nKnowledge")},
+		{"benign_cli_workspace_eq", "/v1/chat/completions", nil, chatContent("npm run build --workspace=frontend")},
+		{"benign_css_data_status_eq", "/v1/chat/completions", nil, chatContent("[data-status=complete] { color: green; }")},
+		{"benign_cli_css_html_env_assignments", "/v1/chat/completions", nil, chatContent(`--output=dist/bundle.js --config=release --format=json class="btn" aria-label=submit aria-hidden=true data-testid=checkout NODE_ENV=production width=100 border=none min-width=320px`)},
+		{"benign_code_identifiers_and_equality", "/v1/chat/completions", nil, chatContent("orderStatus=completed contentType=application/json current_status==active userPermission==admin expected_value===actual response_status===200 Data-Status=complete X-Api-Token=placeholder s3BucketUrl=https v1ApiClient=http src/my/path/data-status=complete arg=--production-mode-flag")},
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}

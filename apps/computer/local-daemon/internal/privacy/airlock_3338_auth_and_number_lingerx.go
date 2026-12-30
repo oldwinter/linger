@@ -513,15 +513,12 @@ func authTokenNormalizeWhitespaceToSpace3338(s string) (string, bool) {
 	return b.String(), true
 }
 
-// emitJSONNumberInspectionStrings3338 preserves meaningful trailing '0' digits
-// on large (>128-char) json.Number mantissa and exponent chunks (both at EOF
-// and immediately before >=6-zero separator runs) so valid Visa/Mastercard
-// numbers, CN mobile numbers, and CN resident IDs ending in '0' (or '00'..'0000')
-// are never truncated while maintaining O(N) time and O(1) extra memory.
-func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
-	emitJSONNumberInspectionStringsWithOverflow3378(raw, emit)
-}
-
+// emitJSONNumberInspectionStringsWithOverflow3378 preserves meaningful
+// trailing '0' digits on large (>128-char) json.Number mantissa and exponent
+// chunks (both at EOF and immediately before >=6-zero separator runs) so valid
+// Visa/Mastercard numbers, CN mobile numbers, and CN resident IDs ending in
+// '0' (or '00'..'0000') are never truncated while maintaining O(N) time and
+// O(1) extra memory.
 func emitJSONNumberInspectionStringsWithOverflow3378(raw string, emit func(string)) (piiCapExceeded bool) {
 	if raw == "" {
 		return false

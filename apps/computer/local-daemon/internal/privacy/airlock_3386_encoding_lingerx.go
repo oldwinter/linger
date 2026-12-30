@@ -387,6 +387,16 @@ func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate fu
 			return
 		}
 		seenSpan[key] = struct{}{}
+		if end < len(tok) && strings.HasSuffix(cand, "=") {
+			core := strings.TrimRight(cand, "=")
+			if isBenignAssignmentLHS3386(core) {
+				return
+			}
+			if tok[end] != '/' {
+				probeInteriorEqLeft3386(core, cand, tryCandidate)
+				return
+			}
+		}
 		tryCandidate(cand)
 	}
 
@@ -413,16 +423,92 @@ func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate fu
 	}
 }
 
+// isBenignAssignmentLHS3386 structurally recognizes ordinary developer
+// identifiers, CLI flags, CSS/HTML attribute names, env keys, and benign
+// slash paths on the left-hand side of an '=' assignment/equality operator
+// without any word list.
+func isBenignAssignmentLHS3386(core string) bool {
+	if core == "" {
+		return true
+	}
+	if isOrdinaryProseWord(core) || isAllUpperASCIIWord(core) ||
+		isUpperSnakeCaseIdentifier(core) || isSafeSnakeCaseCodeIdentifier3305(core) ||
+		isCamelCaseCodeIdentifier(core) || isBenignStructuredAlphaWord3386(core) ||
+		isSingleCaseWordDigitToken3378(core) || isSimpleStructuredIdentToken3378(core) ||
+		isBenignCLIFlagToken3366(core) || isLowercaseBenignPathSlug(core) ||
+		allASCIIBase10(core) || isUUIDShape(core) || isGitSHAShape(core) ||
+		isPureHexString(core) || isPureHexOrHyphenHex(core) ||
+		isBenignModelPathSegment(core) || isDatedProtocolTag(core) {
+		return true
+	}
+	if strings.IndexByte(core, '/') >= 0 && !strings.ContainsAny(core, "+=") && looksLikeBenignSlashToken(core) {
+		return true
+	}
+	if strings.ContainsAny(core, "-_.") && !strings.ContainsAny(core, "+/=") {
+		// Preserve isUpperSnakeCaseIdentifier anti-spoofing for pure
+		// uppercase+digit underscore tokens (e.g. DATA_AREA_A1B_BADE_...).
+		if strings.IndexByte(core, '_') >= 0 && !strings.ContainsAny(core, "-.") {
+			hasLower := false
+			for i := 0; i < len(core); i++ {
+				if core[i] >= 'a' && core[i] <= 'z' {
+					hasLower = true
+					break
+				}
+			}
+			if !hasLower {
+				return false
+			}
+		}
+		partStart := 0
+		nonEmptyParts := 0
+		for i := 0; i <= len(core); i++ {
+			if i < len(core) && core[i] != '-' && core[i] != '_' && core[i] != '.' {
+				continue
+			}
+			part := core[partStart:i]
+			if part != "" {
+				nonEmptyParts++
+				if !isBenignPathSegmentSubPart3386(part) {
+					return false
+				}
+			}
+			partStart = i + 1
+		}
+		return nonEmptyParts > 0
+	}
+	return false
+}
+
+// probeInteriorEqLeft3386 inspects the left-hand side of an interior '=' run
+// (where non-'=' characters follow) without gluing the separator '=' onto an
+// ordinary assignment key as opaque-binary-triggering Base64 padding.
+func probeInteriorEqLeft3386(core, paddedLeft string, tryCandidate func(string) bool) {
+	if isBenignAssignmentLHS3386(core) {
+		return
+	}
+	if len(core) >= 12 {
+		if isSyntacticallyDecodableBase643378(core) {
+			tryCandidate(core)
+		}
+		return
+	}
+	if len(paddedLeft) == 12 && isSyntacticallyDecodableBase643378(paddedLeft) {
+		if dec, ok := decodeBoundedBase64(paddedLeft); ok && (isValidAuditableTextBytes(dec) || hasBinaryFileMagic(dec)) {
+			tryCandidate(paddedLeft)
+		}
+	}
+}
+
 // probeGluedEmbeddedBase643386 splits and probes body-embedded Base64 tokens
 // glued with interior/triple '=' (e.g. x=MTIz..., MTIz...===) or short
 // (<=8-char) '-'/'_' affixes (e.g. a-MTIz..., id_MTIz...=) while skipping
-// benign UUIDs, hex digests, code identifiers, and slugs.
+// benign UUIDs, hex digests, CLI flags, code identifiers, and slugs.
 func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
 	if len(tok) < 14 || !strings.ContainsAny(tok, "=-_") {
 		return
 	}
 	if isUUIDShape(tok) || isGitSHAShape(tok) || isPureHexString(tok) || isPureHexOrHyphenHex(tok) ||
-		isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
+		isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) || isBenignCLIFlagToken3366(tok) ||
 		isSafeSnakeCaseCodeIdentifier3305(tok) || isUpperSnakeCaseIdentifier(tok) ||
 		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) {
 		return
@@ -436,13 +522,21 @@ func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, tr
 		if len(core) < 12 {
 			return
 		}
+		if isBenignAssignmentLHS3386(core) {
+			if isSyntacticallyDecodableBase643378(core) {
+				if dec, ok := decodeBoundedBase64(core); ok && (hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec)) {
+					tryCandidate(core)
+				}
+			}
+			return
+		}
 		if isSyntacticallyDecodableBase643378(core) {
 			tryCandidate(core)
 		}
-		if (len(core)+1)%4 == 0 && len(core)+1 <= len(s) {
+		if (len(core)+1)%4 == 0 && len(core)+1 <= len(s) && isSyntacticallyDecodableBase643378(s[:len(core)+1]) {
 			tryCandidate(s[:len(core)+1])
 		}
-		if (len(core)+2)%4 == 0 && len(core)+2 <= len(s) {
+		if (len(core)+2)%4 == 0 && len(core)+2 <= len(s) && isSyntacticallyDecodableBase643378(s[:len(core)+2]) {
 			tryCandidate(s[:len(core)+2])
 		}
 	}
@@ -468,14 +562,13 @@ func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, tr
 					}
 					break
 				}
-				if eqEnd-i <= 2 && eqEnd >= 12 {
-					if left := tok[prevEnd:eqEnd]; len(left) >= 12 && isSyntacticallyDecodableBase643378(left) {
-						tryCandidate(left)
-					}
-				} else if eqEnd-i >= 3 && i-prevEnd >= 12 {
-					probeTrimExcessEq(tok[prevEnd:eqEnd])
+				core := tok[prevEnd:i]
+				if eqEnd-i <= 2 && eqEnd-prevEnd >= 12 {
+					probeInteriorEqLeft3386(core, tok[prevEnd:eqEnd], tryCandidate)
+				} else if eqEnd-i >= 3 && len(core) >= 12 {
+					probeInteriorEqLeft3386(core, "", tryCandidate)
 				}
-				if tail := tok[eqEnd:]; len(tail) >= 12 {
+				if tail := tok[eqEnd:]; len(tail) >= 12 && !isBenignCLIFlagToken3366(tail) && !isLowercaseBenignPathSlug(tail) {
 					if isSyntacticallyDecodableBase643378(tail) {
 						tryCandidate(tail)
 					} else {

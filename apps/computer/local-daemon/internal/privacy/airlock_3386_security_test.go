@@ -251,7 +251,13 @@ func TestAirlockIssue3386P06ToP09AndP1P2StrictBypassRegression(t *testing.T) {
 		{"fp06_x_eq_ssn", "see x=MTIzLTQ1LTY3ODk=", ssn},
 		{"fp06_x_eq_visa", "see x=NDUzMjAxNTExMjgzMDM2Ng==", "4532015112830366"},
 		{"fp06_x_eq_aws", "see x=QUtJQTExMTExMTExMTExMTExMTE=", "AKIA" + "1111111111111111"},
+		{"fp06_cli_flag_eq_ssn", "see --workspace=MTIzLTQ1LTY3ODk=", ssn},
 		{"fp06_triple_eq_ssn", "see MTIzLTQ1LTY3ODk===", ssn},
+		{"fp06_left_b64_glued_suffix_ssn", "see MTIzLTQ1LTY3ODk=foo", ssn},
+		{"fp06_left_b64_triple_eq_suffix_ssn", "see MTIzLTQ1LTY3ODk===foo", ssn},
+		{"fp06_mid_eq_b64_ssn", "see x=MTIzLTQ1LTY3ODk=y", ssn},
+		{"fp06_left_b64_short_email", "see Y2VvQHguaW8=foo", "ceo@x.io"},
+		{"fp06_left_b64_16b_binary", "see gYKDgYKDgYKDgYKDgYKDgQ==foo", ""},
 		{"fp06_dash_prefix_ssn", "see a-MTIzLTQ1LTY3ODk", ssn},
 		{"fp06_dash_2char_prefix_ssn", "see ab-MTIzLTQ1LTY3ODk", ssn},
 		{"fp06_under_prefix_ssn", "see id_MTIzLTQ1LTY3ODk=", ssn},
@@ -296,6 +302,10 @@ func TestAirlockIssue3386P06ToP09AndP1P2StrictBypassRegression(t *testing.T) {
 		{"fp21_glued_low_entropy_stripe", "prefix" + "sk_" + "live_" + strings.Repeat("0", 24), "sk_" + "live_" + strings.Repeat("0", 24)},
 		// F-P2-2
 		{"fp22_ufffc_aws", "AKIA\ufffc0000TESTFAKE9999", awsKey},
+		// F-P2-3 across H1, H2 TLS, and AirlockRoundTripper
+		{"fp23_600kib_plain_data_uri_zz_failclosed", "data:text/plain," + strings.Repeat("a", 600000) + "%ZZ%41KIA0000TESTFAKE9999", awsKey},
+		{"fp23_600kib_b64_data_uri_zz_failclosed", "data:text/plain;base64," + strings.Repeat("AAAA", 150000) + "%ZZ", ""},
+		{"fp23_600kib_b64_data_uri_malformed_failclosed", "data:text/plain;base64," + strings.Repeat("QUFB", 150000) + "!", ""},
 	}
 	for _, tc := range chatBlocked {
 		t.Run("blocked/"+tc.name, func(t *testing.T) {
@@ -428,6 +438,10 @@ func TestAirlockIssue3386BenignRealCodeAndExpandedCompatibility(t *testing.T) {
 		{"benign_9char_titlecase_horizontal", "Algorithm Benchmark Component Developer Ecosystem Framework Generator Heartbeat Interface Knowledge Lifecycle Migration"},
 		{"benign_snake_similar_to_ghp_stripe", "highp_config_value_01 task_live_update_handler_01 disk_live_snapshot_02"},
 		{"benign_spaced_data_uri_prose", "Note: data:text/plain,hello world is 50% complete today."},
+		{"benign_cli_workspace_eq", "npm run build --workspace=frontend"},
+		{"benign_css_data_status_eq", "[data-status=complete] { color: green; }"},
+		{"benign_cli_css_html_env_assignments", `--output=dist/bundle.js --config=release --format=json class="btn" aria-label=submit aria-hidden=true data-testid=checkout NODE_ENV=production width=100 border=none min-width=320px`},
+		{"benign_code_identifiers_and_equality", "orderStatus=completed contentType=application/json current_status==active userPermission==admin expected_value===actual response_status===200 Data-Status=complete X-Api-Token=placeholder s3BucketUrl=https v1ApiClient=http src/my/path/data-status=complete arg=--production-mode-flag"},
 	}
 	for _, tc := range benignChat {
 		t.Run("benign/"+tc.name, func(t *testing.T) {
