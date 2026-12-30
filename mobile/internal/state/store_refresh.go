@@ -768,6 +768,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 	}
 	for roomID, msgs := range scannedMsgs {
+		for _, m := range msgs {
+			if m.IsRetracted() {
+				if mid := strings.TrimSpace(m.ID); mid != "" {
+					discoveredRetractions = append(discoveredRetractions, discoveredRoomRetraction{roomID: roomID, msgID: mid})
+				}
+			}
+		}
 		// The legacy inbox scan can finish after a newer detail page.
 		if roomID != s.roomBodies.current {
 			s.roomMessages[roomID] = s.filterMessagesAgainstTombstonesLocked(roomID, msgs)
@@ -789,6 +796,29 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.transientError = ""
 	cs := s.cacheStore
 	s.mu.Unlock()
+
+	if len(discoveredRetractions) > 0 {
+		// Execute confirmed refresh retraction cleanup under store-scoped
+		// closeContext strictly BEFORE optional room cache/embedder work so
+		// caller cancellation inside the embedder can never strand withdrawn
+		// messages or drafts in RAM or SQLite.
+		scrubSess := session
+		if scrubSess.Cache == nil {
+			scrubSess.Cache = cs
+		}
+		scrubCtx := s.closeContext()
+		byRoom := make(map[string][]string, len(discoveredRetractions))
+		roomOrder := make([]string, 0, len(discoveredRetractions))
+		for _, dr := range discoveredRetractions {
+			if _, seen := byRoom[dr.roomID]; !seen {
+				roomOrder = append(roomOrder, dr.roomID)
+			}
+			byRoom[dr.roomID] = append(byRoom[dr.roomID], dr.msgID)
+		}
+		for _, rid := range roomOrder {
+			s.applyRetractionsForSession(scrubCtx, scrubSess, rid, byRoom[rid], false)
+		}
+	}
 
 	if tenantID != "" {
 		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
@@ -817,15 +847,6 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			return supSession, supErr
 		}
 		_ = s.writeRoomsToCache(ctx, session, cs, rooms)
-		if len(discoveredRetractions) > 0 {
-			scrubSess := session
-			if scrubSess.Cache == nil {
-				scrubSess.Cache = cs
-			}
-			for _, dr := range discoveredRetractions {
-				s.applyRetractionsForSession(ctx, scrubSess, dr.roomID, []string{dr.msgID}, false)
-			}
-		}
 		_ = cs.UpsertWorkItems(ctx, workItems)
 		if tenantID != "" {
 			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)

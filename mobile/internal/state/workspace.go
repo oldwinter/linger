@@ -566,6 +566,14 @@ func (s *AppStore) clearTransientErrorForSession(session OutboxSession) bool {
 }
 
 func (s *AppStore) setStatusMessageForSession(session OutboxSession, msg string) bool {
+	if !s.setStatusMessageNoNotifyForSession(session, msg) {
+		return false
+	}
+	s.notify()
+	return true
+}
+
+func (s *AppStore) setStatusMessageNoNotifyForSession(session OutboxSession, msg string) bool {
 	s.mu.Lock()
 	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
@@ -573,7 +581,6 @@ func (s *AppStore) setStatusMessageForSession(session OutboxSession, msg string)
 	}
 	s.statusMessage = strings.TrimSpace(msg)
 	s.mu.Unlock()
-	s.notify()
 	return true
 }
 

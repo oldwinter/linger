@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -5801,4 +5802,893 @@ func TestRetractionScrubOutboxRowsPausedAcrossWorkspaceSwitchAbortsCleanly(t *te
 	}
 }
 
-// [8] P2 F2a Fingerprint Only Removed Quotes, Never Retained Quotes:
+func TestV2R2F2DiskOnlyDraftClearedOnOfflineEnqueueAfterCanceledDraftClear(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	const draftText = "disk only draft text f2"
+	st.SetDraftFor(ctx, "room_general", draftText)
+	draftsBefore, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || !strings.Contains(draftsBefore["room_general"], draftText) {
+		t.Fatalf("expected SQLite draft seeded before clear, got drafts=%+v err=%v", draftsBefore, err)
+	}
+	seqBefore := st.DraftSeq("room_general")
+
+	// Hold cacheWriteMu, clear RAM draft with a context canceled before SQLite sync runs.
+	st.cacheWriteMu.Lock()
+	clearCtx, cancelClear := context.WithCancel(ctx)
+	clearDone := make(chan struct{})
+	go func() {
+		defer close(clearDone)
+		st.SetDraftFor(clearCtx, "room_general", "")
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for st.DraftSeq("room_general") == seqBefore {
+		if time.Now().After(deadline) {
+			cancelClear()
+			st.cacheWriteMu.Unlock()
+			<-clearDone
+			t.Fatal("timed out waiting for SetDraftFor RAM clear")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelClear()
+	st.cacheWriteMu.Unlock()
+	<-clearDone
+
+	// Precondition: RAM draft & meta are empty, while SQLite still holds the old draft.
+	if got := st.GetDraft("room_general"); got != "" {
+		t.Fatalf("expected empty RAM draft, got %q", got)
+	}
+	draftsMid, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || !strings.Contains(draftsMid["room_general"], draftText) {
+		t.Fatalf("expected stale disk-only draft remaining after canceled SetDraftFor, got %+v err=%v", draftsMid, err)
+	}
+
+	// Send the same text offline with the current draft sequence; SQLite must reconcile & clear.
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessage(ctx, "room_general", draftText, nil, nil); err != nil {
+		t.Fatalf("offline SendMessage: %v", err)
+	}
+	draftsAfter, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || draftsAfter["room_general"] != "" {
+		t.Fatalf("F2 regression: disk-only draft survived successful offline enqueue: %+v err=%v", draftsAfter, err)
+	}
+
+	// Also verify ClearDraftIfSeq reconciles a disk-only draft unconditionally.
+	st.SetDraftFor(ctx, "room_general", "disk only clear seq f2")
+	seqBefore2 := st.DraftSeq("room_general")
+	st.cacheWriteMu.Lock()
+	clearCtx2, cancelClear2 := context.WithCancel(ctx)
+	clearDone2 := make(chan struct{})
+	go func() {
+		defer close(clearDone2)
+		st.SetDraftFor(clearCtx2, "room_general", "")
+	}()
+	deadline = time.Now().Add(5 * time.Second)
+	for st.DraftSeq("room_general") == seqBefore2 {
+		if time.Now().After(deadline) {
+			cancelClear2()
+			st.cacheWriteMu.Unlock()
+			<-clearDone2
+			t.Fatal("timed out waiting for second SetDraftFor RAM clear")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelClear2()
+	st.cacheWriteMu.Unlock()
+	<-clearDone2
+
+	st.ClearDraftIfSeq("room_general", st.DraftSeq("room_general"))
+	draftsAfterClear, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || draftsAfterClear["room_general"] != "" {
+		t.Fatalf("F2 regression: disk-only draft survived ClearDraftIfSeq: %+v err=%v", draftsAfterClear, err)
+	}
+}
+
+func TestV2R2F3OlderRoomBodyResponseNeverRollsBackNewerCleanRoomPreview(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	now := time.Now().UTC()
+	seq9 := int64(9)
+	setFakeRoomMessagesPage(srv, "room_general", func() api.MessagePage {
+		return api.MessagePage{
+			Items: []api.Message{
+				{
+					ID:         "msg_9",
+					TenantID:   "ten_1",
+					RoomID:     "room_general",
+					RoomSeq:    &seq9,
+					Author:     api.ActorRef{ID: "u_bob", DisplayName: "Bob"},
+					RawMessage: "older seq 9 tail",
+					CreatedAt:  now,
+				},
+			},
+			Page:            api.PageMeta{HasMore: false, Limit: 50},
+			SnapshotRoomSeq: 9,
+		}
+	})
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	// Seed clean room-list preview at seq 10 while body applied watermark is < 9.
+	st.mu.Lock()
+	if st.roomBodies.applied == nil {
+		st.roomBodies.applied = map[string]int64{}
+	}
+	st.roomBodies.applied["room_general"] = 0
+	for i := range st.rooms {
+		if st.rooms[i].ID == "room_general" {
+			st.rooms[i].LatestRoomSeq = 10
+			st.rooms[i].LatestMessage = &api.LatestMessageSummary{
+				ID:         "msg_10",
+				RoomSeq:    10,
+				RawMessage: "newest seq 10 clean preview",
+				Author:     api.ActorRef{ID: "u_alice", DisplayName: "Alice"},
+				CreatedAt:  now.Add(time.Second),
+			}
+		}
+	}
+	st.mu.Unlock()
+
+	if err := st.LoadRoomMessages(ctx, "room_general", false); err != nil {
+		t.Fatalf("LoadRoomMessages: %v", err)
+	}
+
+	snap := st.Snapshot()
+	var gotRoom *api.RoomListItem
+	for i := range snap.Rooms {
+		if snap.Rooms[i].ID == "room_general" {
+			gotRoom = &snap.Rooms[i]
+			break
+		}
+	}
+	if gotRoom == nil || gotRoom.LatestMessage == nil {
+		t.Fatalf("expected room_general with LatestMessage, got %+v", gotRoom)
+	}
+	if gotRoom.LatestRoomSeq != 10 || gotRoom.LatestMessage.ID != "msg_10" || gotRoom.LatestMessage.RoomSeq != 10 || gotRoom.LatestMessage.RawMessage != "newest seq 10 clean preview" {
+		t.Fatalf("F3 regression: older body snapshot rolled back newer clean room preview: LatestRoomSeq=%d LatestMessage=%+v", gotRoom.LatestRoomSeq, gotRoom.LatestMessage)
+	}
+
+	// If msg_10 IS retracted, LoadRoomMessages/retraction must cleanly fall back to seq 9.
+	st.RetractRoomMessage(ctx, "room_general", "msg_10")
+	snapAfter := st.Snapshot()
+	for i := range snapAfter.Rooms {
+		if snapAfter.Rooms[i].ID == "room_general" {
+			lm := snapAfter.Rooms[i].LatestMessage
+			if lm == nil || lm.ID != "msg_9" || lm.RoomSeq != 9 {
+				t.Fatalf("expected fallback to clean seq 9 after retracting seq 10, got %+v", lm)
+			}
+		}
+	}
+}
+
+func TestV2R2F4InterruptedQuotePreflightValidatesRemainingWithdrawnQuoteBeforePost(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	getAEntered := make(chan struct{})
+	releaseGetA := make(chan struct{})
+	freeGetA := sync.OnceFunc(func() { close(releaseGetA) })
+	t.Cleanup(freeGetA)
+	var (
+		getAOnce  sync.Once
+		getBCount atomic.Int32
+		postMu    sync.Mutex
+		posted    []api.CreateMessageRequest
+	)
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a":
+			getAOnce.Do(func() { close(getAEntered) })
+			select {
+			case <-releaseGetA:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID: "msg_a", TenantID: "ten_1", RoomID: "room_general", RawMessage: "SECRET_A_F4",
+			})
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_b":
+			getBCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID: "msg_b", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn", RawMessage: "",
+			})
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages":
+			rawBody, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(rawBody))
+			var req api.CreateMessageRequest
+			if json.Unmarshal(rawBody, &req) == nil {
+				postMu.Lock()
+				posted = append(posted, req)
+				postMu.Unlock()
+			}
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	qA := InlineQuote{MessageID: "msg_a", Text: "> Alice:\n> SECRET_A_F4", SourceText: "> Alice:\n> SECRET_A_F4"}
+	qB := InlineQuote{MessageID: "msg_b", Text: "> Bob:\n> SECRET_B_F4", SourceText: "> Bob:\n> SECRET_B_F4"}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\n"+qB.Text+"\n\nkeep f4", nil, nil, SendMessageOptions{
+		InlineQuotes: []InlineQuote{qA, qB},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	type drainRes struct {
+		sent int
+		err  error
+	}
+	drainCh := make(chan drainRes, 1)
+	go func() {
+		sCount, dErr := st.DrainMessageOutbox(ctx)
+		drainCh <- drainRes{sent: sCount, err: dErr}
+	}()
+
+	select {
+	case <-getAEntered:
+	case res := <-drainCh:
+		t.Fatalf("DrainMessageOutbox finished before GET msg_a barrier: %+v", res)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for GET msg_a")
+	}
+
+	// Retract A locally while GET A is blocked, then release GET A.
+	st.RetractRoomMessage(ctx, "room_general", "msg_a")
+	freeGetA()
+
+	res := <-drainCh
+	if res.err != nil || res.sent != 1 {
+		t.Fatalf("expected DrainMessageOutbox to send surviving text cleanly, got sent=%d err=%v", res.sent, res.err)
+	}
+	if got := getBCount.Load(); got < 1 {
+		t.Fatalf("F4 regression: GET msg_b was never called after interrupted GET msg_a (count=%d)", got)
+	}
+	postMu.Lock()
+	reqs := append([]api.CreateMessageRequest(nil), posted...)
+	postMu.Unlock()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 POST, got %d (%+v)", len(reqs), reqs)
+	}
+	if reqs[0].RawMessage != "keep f4" || strings.Contains(reqs[0].RawMessage, "SECRET_A_F4") || strings.Contains(reqs[0].RawMessage, "SECRET_B_F4") || len(reqs[0].ContextMessageIDs) != 0 {
+		t.Fatalf("F4 regression: POST leaked withdrawn quote after preflight interruption: %+v", reqs[0])
+	}
+	if !slices.Contains(st.RetractedMessageIDs("room_general"), "msg_b") {
+		t.Fatalf("expected msg_b recorded as retracted, got %v", st.RetractedMessageIDs("room_general"))
+	}
+}
+
+func TestV2R2F5RefreshActiveHostWithdrawnTailCleanupSurvivesEmbedderCancel(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	now := time.Now().UTC()
+	var returnWithdrawn atomic.Bool
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/ten_1/rooms" && returnWithdrawn.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []api.RoomListItem{
+					{
+						ID:            "room_general",
+						TenantID:      "ten_1",
+						Name:          "General",
+						Kind:          "group",
+						LatestRoomSeq: 2,
+						UpdatedAt:     now.Add(2 * time.Second),
+						LatestMessage: &api.LatestMessageSummary{
+							ID:          "msg_tail_f5",
+							RoomSeq:     2,
+							MessageKind: "withdrawn",
+							RawMessage:  "",
+							Author:      api.ActorRef{ID: "u_alice", DisplayName: "Alice"},
+							CreatedAt:   now.Add(time.Second),
+						},
+					},
+				},
+				"page": api.PageMeta{HasMore: false},
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	seq1, seq2 := int64(1), int64(2)
+	tid := st.OutboxSession().TenantID
+	prevMsg := api.Message{
+		ID: "msg_prev_f5", TenantID: tid, RoomID: "room_general", RoomSeq: &seq1,
+		Author: api.ActorRef{ID: "u_bob", DisplayName: "Bob"}, RawMessage: "clean earlier f5", CreatedAt: now,
+	}
+	tailMsg := api.Message{
+		ID: "msg_tail_f5", TenantID: tid, RoomID: "room_general", RoomSeq: &seq2,
+		Author: api.ActorRef{ID: "u_alice", DisplayName: "Alice"}, RawMessage: "SECRET_TAIL_F5", CreatedAt: now.Add(time.Second),
+	}
+	if err := st.Cache().UpsertMessages(ctx, []api.Message{prevMsg, tailMsg}); err != nil {
+		t.Fatalf("UpsertMessages: %v", err)
+	}
+	st.mu.Lock()
+	st.roomMessages["room_general"] = []api.Message{prevMsg, tailMsg}
+	st.mu.Unlock()
+
+	qTail := InlineQuote{MessageID: "msg_tail_f5", Text: "> Alice:\n> SECRET_TAIL_F5", SourceText: "> Alice:\n> SECRET_TAIL_F5"}
+	st.SetDraftWithMetaFor(ctx, "room_general", qTail.Text+"\n\nkeep draft f5", "msg_tail_f5", []InlineQuote{qTail})
+
+	refreshCtx, cancelRefresh := context.WithCancel(ctx)
+	var canceledInEmbedder atomic.Bool
+	st.Cache().SetEmbedder("f5-cancel-embed", func(text string) []float32 {
+		if strings.Contains(text, "General") {
+			canceledInEmbedder.Store(true)
+			cancelRefresh()
+		}
+		return []float32{1, 0, 0, 0}
+	})
+
+	returnWithdrawn.Store(true)
+	_ = st.RefreshActiveHost(refreshCtx)
+	if !canceledInEmbedder.Load() {
+		t.Fatal("expected room embedder to run and cancel RefreshActiveHost caller context")
+	}
+
+	if !slices.Contains(st.RetractedMessageIDs("room_general"), "msg_tail_f5") {
+		t.Fatalf("expected msg_tail_f5 tombstoned, got %v", st.RetractedMessageIDs("room_general"))
+	}
+	ramMsgs, _ := st.RoomMessages("room_general")
+	for _, m := range ramMsgs {
+		if m.ID == "msg_tail_f5" || strings.Contains(m.RawMessage, "SECRET_TAIL_F5") {
+			t.Fatalf("F5 regression: RAM RoomMessages retained withdrawn tail after embedder cancel: %+v", ramMsgs)
+		}
+	}
+	sqlMsgs, err := st.Cache().ListMessages(ctx, "room_general", 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range sqlMsgs {
+		if m.ID == "msg_tail_f5" || strings.Contains(m.RawMessage, "SECRET_TAIL_F5") {
+			t.Fatalf("F5 regression: SQLite messages retained withdrawn tail after embedder cancel: %+v", sqlMsgs)
+		}
+	}
+	if got := st.GetDraft("room_general"); got != "keep draft f5" || strings.Contains(got, "SECRET_TAIL_F5") {
+		t.Fatalf("F5 regression: RAM draft retained withdrawn quote: %q", got)
+	}
+	if meta := st.GetDraftMeta("room_general"); meta.ReplyToID != "" || len(meta.InlineQuotes) != 0 {
+		t.Fatalf("F5 regression: RAM draft meta retained withdrawn quote: %+v", meta)
+	}
+	drafts, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil {
+		t.Fatalf("ListRoomDraftMeta: %v", err)
+	}
+	if strings.Contains(drafts["room_general"], "SECRET_TAIL_F5") || strings.Contains(drafts["room_general"], "msg_tail_f5") || !strings.Contains(drafts["room_general"], "keep draft f5") {
+		t.Fatalf("F5 regression: SQLite room_draft_meta retained withdrawn quote: %+v", drafts)
+	}
+	ftsHits, err := st.Cache().Search(ctx, "SECRET_TAIL_F5", 10)
+	if err != nil || len(ftsHits) != 0 {
+		t.Fatalf("F5 regression: FTS retained withdrawn tail: %+v err=%v", ftsHits, err)
+	}
+}
+
+func TestV2R2F6StaleQueueSnapshotNeverOverwritesNewerDurableOutboxScrub(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	row1Entered := make(chan struct{})
+	releaseRow1 := make(chan struct{})
+	freeRow1 := sync.OnceFunc(func() { close(releaseRow1) })
+	t.Cleanup(freeRow1)
+	var (
+		row1Once sync.Once
+		postMu   sync.Mutex
+		posted   []api.CreateMessageRequest
+	)
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages" {
+			rawBody, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(rawBody))
+			var req api.CreateMessageRequest
+			if json.Unmarshal(rawBody, &req) == nil {
+				postMu.Lock()
+				posted = append(posted, req)
+				postMu.Unlock()
+				if req.RawMessage == "row1 trigger f6" {
+					row1Once.Do(func() { close(row1Entered) })
+					select {
+					case <-releaseRow1:
+					case <-r.Context().Done():
+						return
+					}
+				}
+			}
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	qA := InlineQuote{MessageID: "msg_a_f6", Text: "> Alice:\n> SECRET_A_F6", SourceText: "> Alice:\n> SECRET_A_F6"}
+	replyB := "msg_b_f6"
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessage(ctx, "room_general", "row1 trigger f6", nil, nil); err != nil {
+		t.Fatalf("offline enqueue row1: %v", err)
+	}
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\nkeep f6", &replyB, nil, SendMessageOptions{
+		InlineQuotes: []InlineQuote{qA},
+	}); err != nil {
+		t.Fatalf("offline enqueue row2: %v", err)
+	}
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	type drainRes struct {
+		sent int
+		err  error
+	}
+	drainCh := make(chan drainRes, 1)
+	go func() {
+		sCount, dErr := st.DrainMessageOutbox(ctx)
+		drainCh <- drainRes{sent: sCount, err: dErr}
+	}()
+
+	select {
+	case <-row1Entered:
+	case res := <-drainCh:
+		t.Fatalf("drain finished before row1 POST barrier: %+v", res)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for row1 POST")
+	}
+
+	// While row1 POST is blocked: retract B, evict B from the 512-entry FIFO, then retract A.
+	st.RetractRoomMessage(ctx, "room_general", replyB)
+	evictIDs := make([]string, 0, maxRetractedPerRoom)
+	for i := 1; i <= maxRetractedPerRoom; i++ {
+		evictIDs = append(evictIDs, fmt.Sprintf("msg_evict_f6_%03d", i))
+	}
+	st.RetractRoomMessages(ctx, "room_general", evictIDs)
+	if slices.Contains(st.RetractedMessageIDs("room_general"), replyB) {
+		freeRow1()
+		<-drainCh
+		t.Fatalf("expected %s evicted from 512-entry tombstone FIFO", replyB)
+	}
+	st.RetractRoomMessage(ctx, "room_general", qA.MessageID)
+
+	freeRow1()
+	res := <-drainCh
+	if res.err != nil || res.sent != 2 {
+		t.Fatalf("expected both rows sent cleanly, got sent=%d err=%v", res.sent, res.err)
+	}
+
+	postMu.Lock()
+	reqs := append([]api.CreateMessageRequest(nil), posted...)
+	postMu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 POSTs, got %d (%+v)", len(reqs), reqs)
+	}
+	row2Req := reqs[1]
+	if row2Req.RawMessage != "keep f6" || len(row2Req.ContextMessageIDs) != 0 || strings.Contains(row2Req.RawMessage, "SECRET_A_F6") {
+		t.Fatalf("F6 regression: stale queue snapshot resurrected scrubbed quote/reply in row2 POST: %+v", row2Req)
+	}
+}
+
+func TestV2R2F7BatchRetractionExceedingFIFOCapScrubsEarlierBatchIDs(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	now := time.Now().UTC()
+	seq1 := int64(1)
+	tid := st.OutboxSession().TenantID
+	msgA := api.Message{
+		ID: "msg_a_f7", TenantID: tid, RoomID: "room_general", RoomSeq: &seq1,
+		Author: api.ActorRef{ID: "u_alice", DisplayName: "Alice"}, RawMessage: "SECRET_A_F7", CreatedAt: now,
+	}
+	if err := st.Cache().UpsertMessages(ctx, []api.Message{msgA}); err != nil {
+		t.Fatalf("UpsertMessages: %v", err)
+	}
+	st.mu.Lock()
+	st.roomMessages["room_general"] = []api.Message{msgA}
+	st.mu.Unlock()
+
+	qA := InlineQuote{MessageID: "msg_a_f7", Text: "> Alice:\n> SECRET_A_F7", SourceText: "> Alice:\n> SECRET_A_F7"}
+	st.SetDraftWithMetaFor(ctx, "room_general", qA.Text+"\n\nkeep draft f7", "msg_a_f7", []InlineQuote{qA})
+
+	replyA := "msg_a_f7"
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\nkeep outbox f7", &replyA, nil, SendMessageOptions{
+		PreserveDraft: true,
+		InlineQuotes:  []InlineQuote{qA},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	var (
+		emittedMu sync.Mutex
+		emitted   []RetractedMessageEvent
+	)
+	st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+		emittedMu.Lock()
+		emitted = append(emitted, ev)
+		emittedMu.Unlock()
+	})
+
+	batch := make([]string, 0, maxRetractedPerRoom+1)
+	batch = append(batch, "msg_a_f7")
+	for i := 2; i <= maxRetractedPerRoom+1; i++ {
+		batch = append(batch, fmt.Sprintf("msg_fill_f7_%03d", i))
+	}
+	ev := st.RetractRoomMessages(ctx, "room_general", batch)
+	if ev.DraftText != "keep draft f7" || ev.DraftReplyToID != "" || strings.Contains(ev.DraftText, "SECRET_A_F7") {
+		t.Fatalf("F7 regression: returned event retained evicted batch ID A in draft: %+v", ev)
+	}
+	emittedMu.Lock()
+	gotEmitted := append([]RetractedMessageEvent(nil), emitted...)
+	emittedMu.Unlock()
+	if len(gotEmitted) != 1 || gotEmitted[0].DraftText != "keep draft f7" || gotEmitted[0].DraftReplyToID != "" {
+		t.Fatalf("F7 regression: emitted event retained evicted batch ID A: %+v", gotEmitted)
+	}
+	if got := st.GetDraft("room_general"); got != "keep draft f7" {
+		t.Fatalf("F7 regression: RAM draft retained evicted batch ID A: %q", got)
+	}
+	if meta := st.GetDraftMeta("room_general"); meta.ReplyToID != "" || len(meta.InlineQuotes) != 0 {
+		t.Fatalf("F7 regression: RAM draft meta retained evicted batch ID A: %+v", meta)
+	}
+	drafts, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || strings.Contains(drafts["room_general"], "SECRET_A_F7") || strings.Contains(drafts["room_general"], "msg_a_f7") {
+		t.Fatalf("F7 regression: SQLite draft retained evicted batch ID A: %+v err=%v", drafts, err)
+	}
+	rows, err := st.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(rows) != 1 || strings.Contains(rows[0].PayloadJSON, "SECRET_A_F7") || strings.Contains(rows[0].PayloadJSON, "msg_a_f7") || !strings.Contains(rows[0].PayloadJSON, "keep outbox f7") {
+		t.Fatalf("F7 regression: SQLite outbox retained evicted batch ID A: rows=%+v err=%v", rows, err)
+	}
+	ramMsgs, _ := st.RoomMessages("room_general")
+	if len(ramMsgs) != 0 {
+		t.Fatalf("F7 regression: RAM roomMessages retained msg_a_f7: %+v", ramMsgs)
+	}
+	sqlMsgs, err := st.Cache().ListMessages(ctx, "room_general", 10)
+	if err != nil || len(sqlMsgs) != 0 {
+		t.Fatalf("F7 regression: SQLite messages retained msg_a_f7: %+v err=%v", sqlMsgs, err)
+	}
+}
+
+func TestV2R2F8DrainReleasesMessageDrainMuAroundOnRetractedAndEmbedder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("trylock-succeeds-in-onRetracted-and-embedder-and-revalidate-does-not-stall", func(t *testing.T) {
+		t.Parallel()
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+
+		upstreamURL, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_f8" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.Message{
+					ID: "msg_a_f8", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
+				})
+				return
+			}
+			rp.ServeHTTP(w, r)
+		}))
+		t.Cleanup(proxy.Close)
+
+		cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+		t.Cleanup(st.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st)
+
+		qA := InlineQuote{MessageID: "msg_a_f8", Text: "> Alice:\n> SECRET_A_F8", SourceText: "> Alice:\n> SECRET_A_F8"}
+		st.mu.Lock()
+		st.online = false
+		st.mu.Unlock()
+		if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\nkeep f8a", nil, nil, SendMessageOptions{
+			InlineQuotes: []InlineQuote{qA},
+		}); err != nil {
+			t.Fatalf("offline enqueue: %v", err)
+		}
+		st.mu.Lock()
+		st.online = true
+		st.mu.Unlock()
+
+		var (
+			onRetractedSeen atomic.Bool
+			onRetractedFree atomic.Bool
+			embedSeen       atomic.Bool
+			embedFree       atomic.Bool
+			embedOnce       sync.Once
+		)
+		embedEntered := make(chan struct{})
+		releaseEmbed := make(chan struct{})
+		freeEmbed := sync.OnceFunc(func() { close(releaseEmbed) })
+		t.Cleanup(freeEmbed)
+
+		st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+			onRetractedSeen.Store(true)
+			if st.messageDrainMu.TryLock() {
+				onRetractedFree.Store(true)
+				st.messageDrainMu.Unlock()
+			}
+		})
+		st.Cache().SetEmbedder("f8-trylock-embed", func(text string) []float32 {
+			if strings.Contains(text, "keep f8a") {
+				embedSeen.Store(true)
+				if st.messageDrainMu.TryLock() {
+					embedFree.Store(true)
+					st.messageDrainMu.Unlock()
+				}
+				embedOnce.Do(func() { close(embedEntered) })
+				<-releaseEmbed
+			}
+			return []float32{1, 0, 0, 0}
+		})
+
+		type drainRes struct {
+			sent int
+			err  error
+		}
+		drainCh := make(chan drainRes, 1)
+		go func() {
+			sCount, dErr := st.DrainMessageOutbox(ctx)
+			drainCh <- drainRes{sent: sCount, err: dErr}
+		}()
+
+		select {
+		case <-embedEntered:
+		case res := <-drainCh:
+			t.Fatalf("DrainMessageOutbox exited before embedder barrier: %+v", res)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for embedder barrier")
+		}
+
+		// RevalidatePausedTargetOutboxForComputer must complete immediately while
+		// Step-2 embedding is blocked (proving messageDrainMu is NOT held!).
+		revalDone := make(chan error, 1)
+		go func() {
+			_, rErr := st.RevalidatePausedTargetOutboxForComputer(ctx, "room_general", "", nil)
+			revalDone <- rErr
+		}()
+		select {
+		case rErr := <-revalDone:
+			if rErr != nil {
+				freeEmbed()
+				<-drainCh
+				t.Fatalf("RevalidatePausedTargetOutboxForComputer failed: %v", rErr)
+			}
+		case <-time.After(2 * time.Second):
+			freeEmbed()
+			<-drainCh
+			t.Fatal("F8 regression: RevalidatePausedTargetOutboxForComputer stalled behind blocked Step-2 embedder")
+		}
+
+		freeEmbed()
+		res := <-drainCh
+		if res.err != nil || res.sent != 1 {
+			t.Fatalf("expected sent=1 err=nil, got sent=%d err=%v", res.sent, res.err)
+		}
+		if !onRetractedSeen.Load() || !onRetractedFree.Load() {
+			t.Fatalf("F8 regression: messageDrainMu held inside onRetracted (seen=%v free=%v)", onRetractedSeen.Load(), onRetractedFree.Load())
+		}
+		if !embedSeen.Load() || !embedFree.Load() {
+			t.Fatalf("F8 regression: messageDrainMu held inside Step-2 embedder (seen=%v free=%v)", embedSeen.Load(), embedFree.Load())
+		}
+	})
+
+	t.Run("synchronous-drain-reentry-from-onRetracted-completes-with-zero-duplicate-posts", func(t *testing.T) {
+		t.Parallel()
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+
+		var postCount atomic.Int32
+		upstreamURL, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_f8b" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.Message{
+					ID: "msg_a_f8b", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
+				})
+				return
+			}
+			if r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages" {
+				postCount.Add(1)
+			}
+			rp.ServeHTTP(w, r)
+		}))
+		t.Cleanup(proxy.Close)
+
+		cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+		t.Cleanup(st.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st)
+
+		qA := InlineQuote{MessageID: "msg_a_f8b", Text: "> Alice:\n> SECRET_A_F8B", SourceText: "> Alice:\n> SECRET_A_F8B"}
+		st.mu.Lock()
+		st.online = false
+		st.mu.Unlock()
+		if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\nkeep f8b", nil, nil, SendMessageOptions{
+			InlineQuotes: []InlineQuote{qA},
+		}); err != nil {
+			t.Fatalf("offline enqueue: %v", err)
+		}
+		st.mu.Lock()
+		st.online = true
+		st.mu.Unlock()
+
+		var (
+			reenterOnce sync.Once
+			reSent      int
+			reErr       error
+			reentered   atomic.Bool
+		)
+		st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+			reenterOnce.Do(func() {
+				reentered.Store(true)
+				reSent, reErr = st.DrainMessageOutbox(ctx)
+			})
+		})
+
+		type drainRes struct {
+			sent int
+			err  error
+		}
+		done := make(chan drainRes, 1)
+		go func() {
+			sCount, dErr := st.DrainMessageOutbox(ctx)
+			done <- drainRes{sent: sCount, err: dErr}
+		}()
+
+		select {
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("outer DrainMessageOutbox failed: %v", res.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("F8 regression: synchronous DrainMessageOutbox reentry from onRetracted deadlocked")
+		}
+		if !reentered.Load() {
+			t.Fatal("expected onRetracted to synchronously re-enter DrainMessageOutbox")
+		}
+		if reErr != nil || reSent != 1 {
+			t.Fatalf("expected reentrant drain sent=1 err=nil, got sent=%d err=%v", reSent, reErr)
+		}
+		if got := postCount.Load(); got != 1 {
+			t.Fatalf("F8 regression: expected exactly 1 POST total across reentrant drain, got %d", got)
+		}
+		rows, err := st.Cache().ListOutboxByKind(ctx, "message.create")
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("expected empty outbox after reentrant drain, got rows=%+v err=%v", rows, err)
+		}
+	})
+}

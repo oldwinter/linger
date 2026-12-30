@@ -180,16 +180,12 @@ type AppStore struct {
 	mu sync.RWMutex
 	// Strict acyclic lock hierarchy:
 	//   messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu -> edgeStreamMu
-	//   retractedEmitMu -> s.mu (leaf-only, acquired after releasing all other locks)
-	// cacheWriteMu serializes SQLite cache writes (RLock) against retraction
-	// scrubs (exclusive Lock) so concurrent UpsertRooms/UpsertMessages never
-	// block each other while stale writers can never resurrect withdrawn data.
-	cacheWriteMu sync.RWMutex
-	// outboxMu serializes SQLite outbox_queue reads/enqueues (RLock) against
-	// exclusive outbox scrubs, acks, and paused-marker updates (Lock), without
-	// blocking on slow cacheWriteMu embedder work or holding locks across HTTP I/O.
+	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
+	cacheWriteMu                    sync.RWMutex
 	outboxMu                        sync.RWMutex
 	retractedEmitMu                 sync.Mutex
+	retractedEmitQueue              []pendingRetractedEmit
+	retractedEmitActive             bool
 	sessionTheme                    *config.ThemePreference
 	sessionLang                     *config.LanguagePreference
 	connGen                         uint64

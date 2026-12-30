@@ -293,12 +293,10 @@ func (s *AppStore) enqueueMessageOutbox(
 		} else {
 			curSession = cur
 			if !preserveDraft && s.roomDraftSeq[roomID] == expectedDraftSeq {
-				_, hadDraft := s.roomDrafts[roomID]
-				_, hadMeta := s.roomDraftMeta[roomID]
 				delete(s.roomDrafts, roomID)
 				delete(s.roomDraftMeta, roomID)
 				s.roomDraftSeq[roomID]++
-				cleared = hadDraft || hadMeta
+				cleared = true
 			}
 		}
 		s.mu.Unlock()
@@ -457,7 +455,7 @@ func (s *AppStore) reconcileOutboxItemBeforePost(
 					// Row is still live in SQLite: leave pausedTargetOutbox intact
 					// until AckOutbox succeeds in drainMessageOutboxItems.
 					s.outboxMu.Unlock()
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+					s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 					return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 				}
 				livePl = cleaned
@@ -471,11 +469,11 @@ func (s *AppStore) reconcileOutboxItemBeforePost(
 		}
 		s.outboxMu.Unlock()
 		if clearedQuote {
-			s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
+			s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
 		}
 
 		if strings.TrimSpace(livePl.RawMessage) == "" && len(livePl.AttachmentUploadIDs) == 0 && len(livePl.Segments) == 0 {
-			s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+			s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 			return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 		}
 		*pl = livePl
@@ -500,7 +498,7 @@ func (s *AppStore) reconcileOutboxItemBeforePost(
 		// the in-place rebind cap; leave the row intact without incrementing attempts.
 		return cache.ErrSkipOutboxItem
 	}
-	s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+	s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 	return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 }
 
@@ -687,9 +685,15 @@ func (s *AppStore) rejectWithdrawnDraftSend(
 //  1. Pure-SQLite UpsertMessagesWithoutEmbedding immediately under cacheWriteMu.RLock.
 //  2. ComputeMessageEmbeddings outside ALL locks (cacheWriteMu & outboxMu FREE).
 //  3. Guarded vector-only UpsertMessageEmbeddingsIfPresent under cacheWriteMu.RLock.
-func (s *AppStore) writeRoomMessagesToCache(ctx context.Context, session OutboxSession, cs *cache.Store, roomID string, msgs []api.Message) error {
+func (s *AppStore) writeRoomMessagesStep1PureSQLite(
+	ctx context.Context,
+	session OutboxSession,
+	cs *cache.Store,
+	roomID string,
+	msgs []api.Message,
+) (filtered []api.Message, scrubbedSurviving []api.Message, scrubCtx context.Context, reconciled bool, err error) {
 	if cs == nil || len(msgs) == 0 {
-		return nil
+		return nil, nil, nil, false, nil
 	}
 	s.mu.RLock()
 	hook := s.testBeforeCacheUpsert
@@ -698,7 +702,11 @@ func (s *AppStore) writeRoomMessagesToCache(ctx context.Context, session OutboxS
 		hook(roomID)
 	}
 
-	s.maybeFlushPendingCacheScrubs(ctx, session, cs)
+	if s.PendingCacheScrubCount() > 0 {
+		s.cacheWriteMu.Lock()
+		scrubbedSurviving, scrubCtx, reconciled, _ = s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+		s.cacheWriteMu.Unlock()
+	}
 
 	// Step 1: Immediate pure-SQLite upsert under cacheWriteMu.RLock (zero HTTP).
 	s.cacheWriteMu.RLock()
@@ -707,20 +715,29 @@ func (s *AppStore) writeRoomMessagesToCache(ctx context.Context, session OutboxS
 		(s.workspaceGen != 0 && (s.workspaceGen != session.Generation || s.workspaceScope != session.Scope)) {
 		s.mu.RUnlock()
 		s.cacheWriteMu.RUnlock()
-		return context.Canceled
+		return nil, scrubbedSurviving, scrubCtx, reconciled, context.Canceled
 	}
-	filtered := s.filterMessagesReadOnlyLocked(roomID, msgs)
+	filtered = s.filterMessagesReadOnlyLocked(roomID, msgs)
 	s.mu.RUnlock()
 	if len(filtered) == 0 {
 		s.cacheWriteMu.RUnlock()
-		return nil
+		return nil, scrubbedSurviving, scrubCtx, reconciled, nil
 	}
 	upsertErr := cs.UpsertMessagesWithoutEmbedding(ctx, filtered)
 	s.cacheWriteMu.RUnlock()
-	if upsertErr != nil {
-		return upsertErr
-	}
+	return filtered, scrubbedSurviving, scrubCtx, reconciled, upsertErr
+}
 
+func (s *AppStore) embedRoomMessagesStep2And3(
+	ctx context.Context,
+	session OutboxSession,
+	cs *cache.Store,
+	roomID string,
+	filtered []api.Message,
+) error {
+	if cs == nil || len(filtered) == 0 {
+		return nil
+	}
 	// Step 2: Compute embeddings strictly outside ALL locks.
 	recs := cs.ComputeMessageEmbeddings(filtered)
 	if len(recs) == 0 {
@@ -753,6 +770,20 @@ func (s *AppStore) writeRoomMessagesToCache(ctx context.Context, session OutboxS
 		return nil
 	}
 	return cs.UpsertMessageEmbeddingsIfPresent(ctx, roomID, liveRecs)
+}
+
+func (s *AppStore) writeRoomMessagesToCache(ctx context.Context, session OutboxSession, cs *cache.Store, roomID string, msgs []api.Message) error {
+	filtered, scrubbedSurviving, scrubCtx, reconciled, err := s.writeRoomMessagesStep1PureSQLite(ctx, session, cs, roomID, msgs)
+	if reconciled {
+		s.notify()
+	}
+	if len(scrubbedSurviving) > 0 {
+		s.refreshScrubbedMessageEmbeddings(scrubCtx, session.Scope, session.TenantID, cs, session.Generation, scrubbedSurviving)
+	}
+	if err != nil || len(filtered) == 0 {
+		return err
+	}
+	return s.embedRoomMessagesStep2And3(ctx, session, cs, roomID, filtered)
 }
 
 // writeRoomsToCache implements the same 3-step inversion as

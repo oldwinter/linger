@@ -475,6 +475,9 @@ func (s *AppStore) Close() {
 	s.committedOutboxItems = nil
 	s.committedOutboxOrder = nil
 	s.mu.Unlock()
+	s.retractedEmitMu.Lock()
+	s.retractedEmitQueue = nil
+	s.retractedEmitMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}

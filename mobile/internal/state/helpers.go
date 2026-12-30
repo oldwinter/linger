@@ -218,6 +218,14 @@ func (s *AppStore) QuarantineArchivedOutboxDraft(ctx context.Context, tenantID, 
 	s.quarantineDraft(ctx, s.SessionFor(ctx), tenantID, helperID, roomID, idempotencyKey, text, reasonCode)
 }
 func (s *AppStore) quarantineDraft(ctx context.Context, session OutboxSession, tenantID, helperID, roomID, idempotencyKey, text, reasonCode string) bool {
+	if !s.quarantineDraftNoNotify(ctx, session, tenantID, helperID, roomID, idempotencyKey, text, reasonCode) {
+		return false
+	}
+	s.notify()
+	return true
+}
+
+func (s *AppStore) quarantineDraftNoNotify(ctx context.Context, session OutboxSession, tenantID, helperID, roomID, idempotencyKey, text, reasonCode string) bool {
 	trimmedText := strings.TrimSpace(text)
 	if trimmedText == "" {
 		return false
@@ -278,7 +286,6 @@ func (s *AppStore) quarantineDraft(ctx context.Context, session OutboxSession, t
 			return false
 		}
 	}
-	s.notify()
 	return true
 }
 

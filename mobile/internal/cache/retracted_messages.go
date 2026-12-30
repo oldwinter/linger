@@ -356,6 +356,10 @@ func (s *Store) collectScrubRoomStatementsTx(
 		scrubbedSurviving = append(scrubbedSurviving, m)
 	}
 
+	prevRoom, prevFound, rErr := getRoomByIDTx(ctx, tx, roomID)
+	if rErr != nil {
+		return nil, nil, rErr
+	}
 	var roomToPersist *api.RoomListItem
 	if updatedRoom != nil && strings.TrimSpace(updatedRoom.ID) == roomID {
 		cp := *updatedRoom
@@ -363,11 +367,10 @@ func (s *Store) collectScrubRoomStatementsTx(
 			cp.LatestMessage = latestSummaryFromMessage(newestSurviving)
 		}
 		roomToPersist = &cp
-	} else if cachedRoom, found, rErr := getRoomByIDTx(ctx, tx, roomID); rErr != nil {
-		return nil, nil, rErr
-	} else if found && cachedRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(cachedRoom.LatestMessage.ID)] {
-		cachedRoom.LatestMessage = latestSummaryFromMessage(newestSurviving)
-		roomToPersist = &cachedRoom
+	} else if prevFound && prevRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(prevRoom.LatestMessage.ID)] {
+		cp := prevRoom
+		cp.LatestMessage = latestSummaryFromMessage(newestSurviving)
+		roomToPersist = &cp
 	}
 
 	if roomToPersist != nil {
@@ -378,6 +381,10 @@ func (s *Store) collectScrubRoomStatementsTx(
 		desc := ""
 		if roomToPersist.Description != nil {
 			desc = *roomToPersist.Description
+		}
+		prevDesc := ""
+		if prevFound && prevRoom.Description != nil {
+			prevDesc = *prevRoom.Description
 		}
 		stmts = append(stmts,
 			Statement{
@@ -402,6 +409,12 @@ func (s *Store) collectScrubRoomStatementsTx(
 			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{roomToPersist.ID}},
 			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{roomToPersist.ID, roomToPersist.ID, roomToPersist.Name, desc}},
 		)
+		if !prevFound || prevRoom.Name != roomToPersist.Name || prevDesc != desc {
+			stmts = append(stmts, Statement{
+				SQL:  `DELETE FROM entity_embeddings WHERE entity_type='room' AND entity_id = ?`,
+				Args: []any{roomToPersist.ID},
+			})
+		}
 	}
 
 	return stmts, scrubbedSurviving, nil

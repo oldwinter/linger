@@ -372,7 +372,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 			if !exists {
 				s.clearPausedTargetOutboxItem(item.ID)
 				s.outboxMu.RUnlock()
-				s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+				s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 				return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 			}
 			if liveItem.PayloadJSON != "" {
@@ -390,7 +390,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 					// Row is still present in SQLite: leave pausedTargetOutbox intact
 					// until AckOutbox deletes it in drainMessageOutboxItems.
 					s.outboxMu.RUnlock()
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+					s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 					return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 				}
 			}
@@ -434,7 +434,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 				if !exists {
 					s.clearPausedTargetOutboxItem(item.ID)
 					s.outboxMu.Unlock()
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+					s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 					return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 				}
 				plCopy := *pl
@@ -453,7 +453,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 								// Row is still present in SQLite: leave pausedTargetOutbox
 								// intact until AckOutbox succeeds.
 								s.outboxMu.Unlock()
-								s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+								s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 								return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 							}
 							plCopy = cleaned
@@ -491,7 +491,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 				if !exists {
 					s.clearPausedTargetOutboxItem(item.ID)
 					s.outboxMu.RUnlock()
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+					s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 					return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 				}
 				livePl := *pl
@@ -507,7 +507,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 					if withdrawn := s.retractedSetForRoom(roomID); len(withdrawn) > 0 {
 						if _, changed, shouldDrop := CleanOutboxPayloadForRetracted(livePl, withdrawn); changed && shouldDrop {
 							s.outboxMu.RUnlock()
-							s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+							s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 							return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 						}
 					}
@@ -594,7 +594,7 @@ func (s *AppStore) pauseTargetComputerOutboxItem(
 	if !exists {
 		s.clearPausedTargetOutboxItem(item.ID)
 		s.outboxMu.Unlock()
-		s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+		s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 		return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 	}
 	if liveItem.PayloadJSON != "" {
@@ -615,7 +615,7 @@ func (s *AppStore) pauseTargetComputerOutboxItem(
 					// Row is still live in SQLite: leave pausedTargetOutbox intact
 					// until AckOutbox deletes it in drainMessageOutboxItems.
 					s.outboxMu.Unlock()
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+					s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 					return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 				}
 				pl = cleaned
@@ -681,7 +681,7 @@ func (s *AppStore) pauseTargetComputerOutboxItem(
 		s.writeRoomDraftToCache(dCtx, session, session.Cache, roomID, restoredText, restoredMeta)
 	}
 
-	s.setStatusMessageForSession(session, i18n.T("state.toast.target_computer_outbox_paused"))
+	s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.target_computer_outbox_paused"))
 	if *firstTargetErr == nil {
 		*firstTargetErr = &TargetComputerError{
 			Code:       code,
@@ -842,7 +842,6 @@ func (s *AppStore) RevalidateAndDrainPausedTargetOutbox(
 	freshRoster []api.LocalComputer,
 ) (int, int, error) {
 	s.messageDrainMu.Lock()
-	defer s.messageDrainMu.Unlock()
 
 	requireFresh := replacementComputerID == nil || strings.TrimSpace(*replacementComputerID) != ""
 	revalidated, err := s.revalidatePausedTargetOutboxLocked(
@@ -854,8 +853,9 @@ func (s *AppStore) RevalidateAndDrainPausedTargetOutbox(
 		requireFresh,
 	)
 	if err != nil {
+		s.messageDrainMu.Unlock()
 		return revalidated, 0, err
 	}
-	drained, drainErr := s.drainMessageOutbox(ctx, s.ReplaySession(ctx))
+	drained, drainErr := s.drainMessageOutboxLocked(ctx, s.ReplaySession(ctx))
 	return revalidated, drained, drainErr
 }

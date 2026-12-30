@@ -104,9 +104,18 @@ func (s *AppStore) applyRoomBodyLocked(id string, page api.MessagePage, keepHist
 			continue
 		}
 		tombstones := s.retractedSetForRoomLocked(id)
+		cur := s.rooms[i].LatestMessage
+		curInvalid := cur == nil ||
+			isRetractedMessageKind(cur.MessageKind) ||
+			tombstones[strings.TrimSpace(cur.ID)]
 		if len(s.roomMessages[id]) > 0 {
-			s.rooms[i].LatestMessage = s.latestCleanRoomMessageSummaryLocked(id, tombstones)
-		} else if s.rooms[i].LatestMessage != nil && (isRetractedMessageKind(s.rooms[i].LatestMessage.MessageKind) || tombstones[strings.TrimSpace(s.rooms[i].LatestMessage.ID)]) {
+			candidate := s.latestCleanRoomMessageSummaryLocked(id, tombstones)
+			if curInvalid {
+				s.rooms[i].LatestMessage = candidate
+			} else if candidate != nil && candidate.RoomSeq >= cur.RoomSeq {
+				s.rooms[i].LatestMessage = candidate
+			}
+		} else if cur != nil && curInvalid {
 			s.rooms[i].LatestMessage = nil
 		}
 		break

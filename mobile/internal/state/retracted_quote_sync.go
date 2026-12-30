@@ -414,13 +414,26 @@ func (s *AppStore) applyRetractionsWithMode(
 	inferredSeq int64,
 	notifyUser bool,
 ) RetractedMessageEvent {
+	eff := s.applyRetractionsPhase1And2Only(ctx, session, roomID, messageIDs, confirmed, inferredSeq, notifyUser)
+	return s.runRetractionPostLockEffects(eff)
+}
+
+func (s *AppStore) applyRetractionsPhase1And2Only(
+	ctx context.Context,
+	session OutboxSession,
+	roomID string,
+	messageIDs []string,
+	confirmed bool,
+	inferredSeq int64,
+	notifyUser bool,
+) retractionPostLockEffects {
 	if ctx != nil && ctx.Err() != nil && !errors.Is(context.Cause(ctx), errWorkspaceSessionBoundCanceled) {
-		return RetractedMessageEvent{}
+		return retractionPostLockEffects{}
 	}
 	rid := strings.TrimSpace(roomID)
 	ids := normalizeIDList(messageIDs)
 	if rid == "" || len(ids) == 0 {
-		return RetractedMessageEvent{}
+		return retractionPostLockEffects{}
 	}
 	withdrawn := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -435,7 +448,7 @@ func (s *AppStore) applyRetractionsWithMode(
 	if s.biometricLocked {
 		s.mu.Unlock()
 		s.outboxMu.Unlock()
-		return RetractedMessageEvent{}
+		return retractionPostLockEffects{}
 	}
 	cur := s.outboxSessionLocked()
 	if s.workspaceGen != 0 || session.Scope != "" || session.Generation != 0 {
@@ -443,7 +456,7 @@ func (s *AppStore) applyRetractionsWithMode(
 			(session.connGen != 0 && cur.connGen != session.connGen) {
 			s.mu.Unlock()
 			s.outboxMu.Unlock()
-			return RetractedMessageEvent{}
+			return retractionPostLockEffects{}
 		}
 	}
 	for _, id := range ids {
@@ -453,7 +466,9 @@ func (s *AppStore) applyRetractionsWithMode(
 			s.recordInferredRetractedIDLocked(rid, id, inferredSeq)
 		}
 	}
-	allWithdrawn := s.retractedSetForRoomLocked(rid)
+	// Always union the full active batch with retained tombstones so batches
+	// exceeding the 512-entry per-room FIFO cap never drop earlier batch IDs.
+	allWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(rid), withdrawn)
 	withdrawnSnapshot := make(map[string]bool, len(allWithdrawn))
 	for id, v := range allWithdrawn {
 		withdrawnSnapshot[id] = v
@@ -547,7 +562,6 @@ func (s *AppStore) applyRetractionsWithMode(
 	}
 	scope := s.workspaceScope
 	gen := s.workspaceGen
-	onRetracted := s.onMessageRetracted
 	afterPhase1Hook := s.testAfterRetractionPhase1
 	s.mu.Unlock()
 
@@ -618,7 +632,6 @@ func (s *AppStore) applyRetractionsWithMode(
 		s.cacheWriteMu.Unlock()
 
 		if !phase2Aborted {
-			s.refreshScrubbedMessageEmbeddings(phase2ScrubCtx, scope, tenantID, cs, gen, scrubbedSurviving)
 			if stats, err := cs.Stats(phase2ScrubCtx); err == nil {
 				s.mu.Lock()
 				if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
@@ -629,38 +642,17 @@ func (s *AppStore) applyRetractionsWithMode(
 		}
 	}
 
-	snapshotLiveEventDraftLocked := func() (string, RoomDraftMeta) {
-		liveDraft := s.roomDrafts[rid]
-		rawMeta := s.roomDraftMeta[rid]
-		liveMeta := RoomDraftMeta{
-			ReplyToID:        rawMeta.ReplyToID,
-			InlineQuotes:     append([]InlineQuote(nil), rawMeta.InlineQuotes...),
-			TargetComputerID: rawMeta.TargetComputerID,
-		}
-		liveWithdrawn := s.retractedSetForRoomLocked(rid)
-		if unhydratedDraftCleared && s.roomDraftSeq[rid] == 0 && liveDraft == "" &&
-			liveMeta.ReplyToID == "" && len(liveMeta.InlineQuotes) == 0 && liveMeta.TargetComputerID == "" {
-			if len(liveWithdrawn) > 0 && (nextDraft != "" || nextMeta.ReplyToID != "" || len(nextMeta.InlineQuotes) > 0 || nextMeta.TargetComputerID != "") {
-				d, m, _, _ := CleanDraftForRetracted(nextDraft, nextMeta, liveWithdrawn)
-				return d, m
-			}
-			return nextDraft, nextMeta
-		}
-		if len(liveWithdrawn) > 0 && (liveDraft != "" || liveMeta.ReplyToID != "" || len(liveMeta.InlineQuotes) > 0 || liveMeta.TargetComputerID != "") {
-			liveDraft, liveMeta, _, _ = CleanDraftForRetracted(liveDraft, liveMeta, liveWithdrawn)
-		}
-		return liveDraft, liveMeta
-	}
-
 	evGen := gen
 	stillSameWorkspace := !phase2Aborted
+	fallbackDraft := nextDraft
+	fallbackMeta := nextMeta
 	s.mu.RLock()
 	if stillSameWorkspace {
 		stillSameWorkspace = s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen)
 	}
 	if stillSameWorkspace {
 		evGen = s.workspaceGen
-		nextDraft, nextMeta = snapshotLiveEventDraftLocked()
+		nextDraft, nextMeta = s.snapshotLiveEventDraftLocked(rid, unhydratedDraftCleared, fallbackDraft, fallbackMeta, withdrawn)
 	}
 	s.mu.RUnlock()
 
@@ -683,7 +675,7 @@ func (s *AppStore) applyRetractionsWithMode(
 	}
 
 	if !stillSameWorkspace {
-		return ev
+		return retractionPostLockEffects{ev: ev}
 	}
 	if notifyUser {
 		toast := ""
@@ -705,29 +697,37 @@ func (s *AppStore) applyRetractionsWithMode(
 	}
 
 	if !s.sameWorkspaceCache(scope, tenantID, cs, gen) {
-		return ev
+		return retractionPostLockEffects{ev: ev}
 	}
-	s.notify()
 
-	// Serialize the final live-RAM draft snapshot + onRetracted callback under
-	// leaf-level retractedEmitMu (acquired only after releasing all other locks
-	// and s.notify()) so concurrent retractions can never emit a stale draft
-	// after a newer clean emission.
-	s.retractedEmitMu.Lock()
-	s.mu.RLock()
-	emitSame := s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen)
-	if emitSame {
-		ev.WorkspaceGeneration = s.workspaceGen
-		liveDraft, liveMeta := snapshotLiveEventDraftLocked()
-		ev.DraftText = liveDraft
-		ev.DraftReplyToID = liveMeta.ReplyToID
+	return retractionPostLockEffects{
+		ev:           ev,
+		shouldNotify: true,
+		hasEmit:      true,
+		emitItem: pendingRetractedEmit{
+			scope:                  scope,
+			tenantID:               tenantID,
+			cache:                  cs,
+			gen:                    gen,
+			roomID:                 rid,
+			unhydratedDraftCleared: unhydratedDraftCleared,
+			fallbackDraft:          fallbackDraft,
+			fallbackMeta:           fallbackMeta,
+			batchWithdrawn:         withdrawn,
+			ev:                     ev,
+		},
+		scope:                  scope,
+		tenantID:               tenantID,
+		cache:                  cs,
+		gen:                    gen,
+		roomID:                 rid,
+		unhydratedDraftCleared: unhydratedDraftCleared,
+		fallbackDraft:          fallbackDraft,
+		fallbackMeta:           fallbackMeta,
+		batchWithdrawn:         withdrawn,
+		scrubCtx:               phase2ScrubCtx,
+		scrubbedSurviving:      scrubbedSurviving,
 	}
-	s.mu.RUnlock()
-	if emitSame && onRetracted != nil {
-		onRetracted(ev)
-	}
-	s.retractedEmitMu.Unlock()
-	return ev
 }
 
 func (s *AppStore) workspaceMatches(scope string, gen uint64) bool {

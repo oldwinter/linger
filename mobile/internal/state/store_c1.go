@@ -120,12 +120,10 @@ func (s *AppStore) ClearDraftIfSeq(roomID string, seq uint64) {
 		cs = s.cacheStore
 	}
 	if s.roomDraftSeq[roomID] == seq {
-		_, hadDraft := s.roomDrafts[roomID]
-		_, hadMeta := s.roomDraftMeta[roomID]
 		delete(s.roomDrafts, roomID)
 		delete(s.roomDraftMeta, roomID)
 		s.roomDraftSeq[roomID]++
-		cleared = hadDraft || hadMeta
+		cleared = true
 	}
 	s.mu.Unlock()
 	if cleared {
@@ -631,13 +629,30 @@ func (s *AppStore) QueueHelperMessage(ctx context.Context, helperID, agentID, te
 // quarantined as recovered drafts and permanently removed from the outbox so
 // they never replay on reconnect or after a later restore.
 func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
-	s.messageDrainMu.Lock()
-	defer s.messageDrainMu.Unlock()
-
 	return s.drainMessageOutbox(ctx, s.ReplaySession(ctx))
 }
 
 func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession) (int, error) {
+	s.messageDrainMu.Lock()
+	return s.drainMessageOutboxLocked(ctx, session)
+}
+
+func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxSession) (int, error) {
+	drainLocked := true
+	unlockDrain := func() {
+		if drainLocked {
+			drainLocked = false
+			s.messageDrainMu.Unlock()
+		}
+	}
+	relockDrain := func() {
+		if !drainLocked {
+			s.messageDrainMu.Lock()
+			drainLocked = true
+		}
+	}
+	defer unlockDrain()
+
 	if session.Client == nil || session.Cache == nil || !session.Online {
 		return 0, nil
 	}
@@ -655,10 +670,55 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		}
 		return true
 	}
-	var firstTargetErr error
+	type pendingMsgEmbed struct {
+		roomID string
+		msgs   []api.Message
+	}
+	type pendingScrubEmbed struct {
+		scrubCtx context.Context
+		msgs     []api.Message
+	}
+	var (
+		firstTargetErr     error
+		pendingNotify      bool
+		pendingMsgEmbeds   []pendingMsgEmbed
+		pendingScrubEmbeds []pendingScrubEmbed
+	)
 	sent, err := s.drainMessageOutboxItems(ctx, session.Cache, matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
+		// Always reload the live SQLite outbox row before inspecting or mutating
+		// it so a newer durable scrub performed while an earlier row was in flight
+		// can never be overwritten by a stale drain-start queue snapshot.
+		s.outboxMu.RLock()
+		liveItem, exists, getErr := session.Cache.GetOutboxItem(dCtx, item.ID)
+		if getErr == nil && !exists {
+			s.clearPausedTargetOutboxItem(item.ID)
+			s.clearCommittedOutboxItem(item.ID)
+		}
+		s.outboxMu.RUnlock()
+		if getErr != nil {
+			return wrapOutboxPreflightReadError(getErr)
+		}
+		if !exists {
+			var snapPl messageOutboxPayload
+			if json.Unmarshal([]byte(item.PayloadJSON), &snapPl) == nil && snapPl.DirectPeerID == "" && item.TargetID != "" {
+				if withdrawn := s.retractedSetForRoom(item.TargetID); len(withdrawn) > 0 {
+					if _, changed, shouldDrop := CleanOutboxPayloadForRetracted(snapPl, withdrawn); changed && shouldDrop {
+						if s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped")) {
+							pendingNotify = true
+						}
+						return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+					}
+				}
+			}
+			return cache.ErrSkipOutboxItem
+		}
+		item = liveItem
+
 		var pl messageOutboxPayload
 		uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl)
+		if uErr == nil && pl.TenantID != "" && pl.TenantID != session.TenantID {
+			return cache.ErrSkipOutboxItem
+		}
 		roomID := item.TargetID
 		if pl.DirectPeerID != "" {
 			if pl.TenantID != session.TenantID || session.TenantID == "" || pl.HelperID == "" || pl.DirectPeerID != item.TargetID {
@@ -682,9 +742,10 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 			return nil
 		}
 		if archived {
-			if !s.quarantineDraft(dCtx, session, session.TenantID, pl.HelperID, roomID, item.IdempotencyKey, pl.RawMessage, "helper_archived") {
+			if !s.quarantineDraftNoNotify(dCtx, session, session.TenantID, pl.HelperID, roomID, item.IdempotencyKey, pl.RawMessage, "helper_archived") {
 				return cache.ErrStopOutboxDrain
 			}
+			pendingNotify = true
 			return cache.PermanentOutboxError(helpers.ErrHelperArchived)
 		}
 		if pl.DirectPeerID != "" {
@@ -713,91 +774,16 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		defer cleanupSend()
 
 		if roomID != "" {
-			if scrubErr := s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, &pl, true); scrubErr != nil {
-				return scrubErr
+			alreadyCommitted, pfErr := s.preflightOutboxQuotes(
+				dCtx, callerCtx, session, item, roomID, &pl,
+				&sendID, &sendCtx, &sendEntry, cleanupSend,
+				unlockDrain, relockDrain, &pendingNotify,
+			)
+			if pfErr != nil {
+				return pfErr
 			}
-
-			refIDs := collectAllPayloadRefIDs(pl.ContextMessageIDs, pl.InlineQuotes)
-			var alreadyRetracted bool
-			sendID, sendCtx, sendEntry, alreadyRetracted = s.registerInFlightSend(dCtx, roomID, refIDs)
-			if alreadyRetracted {
-				if scrubErr := s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, &pl, false); scrubErr != nil {
-					return scrubErr
-				}
-				refIDs = collectAllPayloadRefIDs(pl.ContextMessageIDs, pl.InlineQuotes)
-				sendID, sendCtx, sendEntry, _ = s.registerInFlightSend(dCtx, roomID, refIDs)
-			}
-
-			if quoteTargets := s.collectOutboxInlineQuoteTargetIDs(pl); len(quoteTargets) > 0 {
-				var confirmedWithdrawn []string
-				for _, targetID := range quoteTargets {
-					checked, checkErr := session.Client.GetMessage(sendCtx, roomID, targetID)
-					if sendEntry != nil && sendEntry.retracted.Load() {
-						break
-					}
-					if !s.acceptReplayResult(session, checkErr) || s.OutboxSession() != session {
-						return cache.ErrStopOutboxDrain
-					}
-					if checkErr != nil {
-						if isMessageUnavailableError(checkErr) {
-							confirmedWithdrawn = append(confirmedWithdrawn, targetID)
-							continue
-						}
-						return classifyOutboxSendError(checkErr)
-					}
-					if checked.IsRetracted() {
-						confirmedWithdrawn = append(confirmedWithdrawn, targetID)
-					}
-				}
-				if len(confirmedWithdrawn) > 0 {
-					s.applyRetractionsForSession(dCtx, session, roomID, confirmedWithdrawn, false)
-				}
-			}
-
-			// Re-verify the live SQLite outbox row AND current tombstones
-			// immediately before POST so a concurrent RetractRoomMessage during
-			// preflight GET can never allow a stale quote to be POSTed.
-			s.outboxMu.RLock()
-			liveItem, exists, getErr := session.Cache.GetOutboxItem(dCtx, item.ID)
-			if getErr == nil && !exists {
-				s.clearPausedTargetOutboxItem(item.ID)
-				s.clearCommittedOutboxItem(item.ID)
-			}
-			s.outboxMu.RUnlock()
-			if getErr != nil {
-				return wrapOutboxPreflightReadError(getErr)
-			}
-			if !exists {
-				s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
-				return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
-			}
-			if liveItem.PayloadJSON != "" && liveItem.PayloadJSON != item.PayloadJSON {
-				var reloaded messageOutboxPayload
-				if json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded) == nil {
-					pl = reloaded
-				}
-			}
-			if scrubErr := s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, &pl, true); scrubErr != nil {
-				return scrubErr
-			}
-			// If our preflight context was canceled by a concurrent retraction
-			// but the sanitized payload still has valid non-quoted text, bind a
-			// fresh cancelable context for the surviving refs before POSTing.
-			if sendEntry != nil && sendEntry.retracted.Load() {
-				if strings.TrimSpace(pl.RawMessage) == "" && len(pl.AttachmentUploadIDs) == 0 {
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
-					return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
-				}
-				cleanupSend()
-				refIDs = collectAllPayloadRefIDs(pl.ContextMessageIDs, pl.InlineQuotes)
-				sendID, sendCtx, sendEntry, alreadyRetracted = s.registerInFlightSend(dCtx, roomID, refIDs)
-				if alreadyRetracted {
-					if recErr := s.reconcileOutboxItemBeforePost(
-						dCtx, session, item, roomID, &pl, &sendID, &sendCtx, &sendEntry, cleanupSend,
-					); recErr != nil {
-						return recErr
-					}
-				}
+			if alreadyCommitted {
+				return nil
 			}
 		}
 
@@ -837,9 +823,10 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 				}
 			}
 			if isArchived, reason := helpers.ClassifyArchivedRejection(sendErr, false); isArchived {
-				if !s.quarantineDraft(dCtx, session, session.TenantID, pl.HelperID, roomID, item.IdempotencyKey, pl.RawMessage, reason) {
+				if !s.quarantineDraftNoNotify(dCtx, session, session.TenantID, pl.HelperID, roomID, item.IdempotencyKey, pl.RawMessage, reason) {
 					return cache.ErrStopOutboxDrain
 				}
+				pendingNotify = true
 				return cache.PermanentOutboxError(sendErr)
 			}
 			return classifyOutboxSendError(sendErr)
@@ -851,7 +838,16 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		}
 		s.upsertRoomMessageLocked(roomID, msg)
 		s.mu.Unlock()
-		_ = s.writeRoomMessagesToCache(dCtx, session, session.Cache, roomID, []api.Message{msg})
+		filtered, scrubbedSurviving, scrubCtx, reconciled, _ := s.writeRoomMessagesStep1PureSQLite(dCtx, session, session.Cache, roomID, []api.Message{msg})
+		if reconciled {
+			pendingNotify = true
+		}
+		if len(scrubbedSurviving) > 0 {
+			pendingScrubEmbeds = append(pendingScrubEmbeds, pendingScrubEmbed{scrubCtx: scrubCtx, msgs: scrubbedSurviving})
+		}
+		if len(filtered) > 0 {
+			pendingMsgEmbeds = append(pendingMsgEmbeds, pendingMsgEmbed{roomID: roomID, msgs: filtered})
+		}
 		return nil
 	}, func(item cache.OutboxItem) {
 		s.clearPausedTargetOutboxItem(item.ID)
@@ -862,7 +858,20 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 	}
 	if sent > 0 || err != nil {
 		s.RefreshCacheStats(ctx, session)
+	}
+	// Release messageDrainMu strictly BEFORE running host callbacks (s.notify /
+	// onRetracted) and Step-2/3 external embeddings so slow embedders never stall
+	// RevalidatePausedTargetOutboxForComputer and callbacks can safely re-enter.
+	unlockDrain()
+	if sent > 0 || err != nil || pendingNotify {
 		s.notify()
+	}
+	s.drainRetractedEmitQueue()
+	for _, pe := range pendingScrubEmbeds {
+		s.refreshScrubbedMessageEmbeddings(pe.scrubCtx, session.Scope, session.TenantID, session.Cache, session.Generation, pe.msgs)
+	}
+	for _, pe := range pendingMsgEmbeds {
+		_ = s.embedRoomMessagesStep2And3(ctx, session, session.Cache, pe.roomID, pe.msgs)
 	}
 	return sent, err
 }

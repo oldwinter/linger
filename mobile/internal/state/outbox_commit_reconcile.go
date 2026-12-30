@@ -315,30 +315,199 @@ func (s *AppStore) scrubOutboxPayloadBeforeSend(
 	roomID string,
 	pl *messageOutboxPayload,
 	notifyCleared bool,
-) error {
-	knownWithdrawn := s.retractedSetForRoom(roomID)
-	if len(knownWithdrawn) == 0 {
-		return nil
+	statusChanged *bool,
+) (alreadyCommitted bool, err error) {
+	markStatus := func(msg string) {
+		if s.setStatusMessageNoNotifyForSession(session, msg) && statusChanged != nil {
+			*statusChanged = true
+		}
 	}
-	cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(*pl, knownWithdrawn)
-	if !changed {
-		return nil
-	}
-	if shouldDrop {
-		s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
-		return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
-	}
-	*pl = cleaned
 	s.outboxMu.Lock()
-	updErr := session.Cache.UpdateOutboxPayload(dCtx, itemID, *pl)
+	liveItem, exists, getErr := session.Cache.GetOutboxItem(dCtx, itemID)
+	if getErr != nil {
+		s.outboxMu.Unlock()
+		return false, wrapOutboxPreflightReadError(getErr)
+	}
+	s.mu.RLock()
+	sameWS := s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation)
+	inMemCommitted := false
+	if sameWS {
+		_, inMemCommitted = s.committedOutboxItems[itemID]
+	}
+	knownWithdrawn := s.retractedSetForRoomLocked(roomID)
+	s.mu.RUnlock()
+	if !exists {
+		if sameWS {
+			s.clearPausedTargetOutboxItem(itemID)
+			s.clearCommittedOutboxItem(itemID)
+		}
+		s.outboxMu.Unlock()
+		if len(knownWithdrawn) > 0 {
+			if _, changed, shouldDrop := CleanOutboxPayloadForRetracted(*pl, knownWithdrawn); changed && shouldDrop {
+				markStatus(i18n.T("state.toast.retracted_outbox_dropped"))
+				return false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+			}
+		}
+		return false, cache.ErrSkipOutboxItem
+	}
+	if !sameWS {
+		s.outboxMu.Unlock()
+		return false, cache.ErrStopOutboxDrain
+	}
+	livePl := *pl
+	if liveItem.PayloadJSON != "" {
+		var reloaded messageOutboxPayload
+		if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
+			s.outboxMu.Unlock()
+			return false, cache.PermanentOutboxError(uErr)
+		}
+		livePl = reloaded
+	}
+	if livePl.CommittedOnServer || inMemCommitted {
+		*pl = livePl
+		s.outboxMu.Unlock()
+		return true, nil
+	}
+	clearedQuote := false
+	if len(knownWithdrawn) > 0 {
+		if cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(livePl, knownWithdrawn); changed {
+			if shouldDrop {
+				s.outboxMu.Unlock()
+				markStatus(i18n.T("state.toast.retracted_outbox_dropped"))
+				return false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+			}
+			livePl = cleaned
+			if updErr := session.Cache.UpdateOutboxPayload(dCtx, itemID, livePl); updErr != nil {
+				s.outboxMu.Unlock()
+				return false, wrapOutboxPreflightReadError(updErr)
+			}
+			clearedQuote = true
+		}
+	}
+	*pl = livePl
 	s.outboxMu.Unlock()
-	if updErr != nil {
-		return wrapOutboxPreflightReadError(updErr)
+	if clearedQuote && notifyCleared {
+		markStatus(i18n.T("state.toast.retracted_outbox_cleared"))
 	}
-	if notifyCleared {
-		s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
+	return false, nil
+}
+
+// preflightOutboxQuotes validates every surviving quoted message on the live
+// outbox row before POST. When an in-flight GET is interrupted by a local or
+// remote retraction, it reloads and scrubs the live row from SQLite, releases
+// messageDrainMu around host callbacks and scrubbed-message embedding, and
+// continues validating every remaining surviving quote target until all are
+// verified or the bounded churn cap fails closed.
+func (s *AppStore) preflightOutboxQuotes(
+	dCtx context.Context,
+	callerCtx context.Context,
+	session OutboxSession,
+	item cache.OutboxItem,
+	roomID string,
+	pl *messageOutboxPayload,
+	sendID *uint64,
+	sendCtx *context.Context,
+	sendEntry **inFlightSend,
+	cleanupSend func(),
+	unlockDrain func(),
+	relockDrain func(),
+	pendingNotify *bool,
+) (alreadyCommitted bool, err error) {
+	checkedOK := make(map[string]bool)
+	maxRounds := max(8, len(pl.InlineQuotes)+len(pl.ContextMessageIDs)+4)
+	for round := 0; ; round++ {
+		if round >= maxRounds {
+			return false, cache.ErrSkipOutboxItem
+		}
+		committed, scrubErr := s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, pl, true, pendingNotify)
+		if scrubErr != nil {
+			return false, scrubErr
+		}
+		if committed {
+			s.scheduleRetractionCatchup(callerCtx, session, roomID)
+			return true, nil
+		}
+		cleanupSend()
+		refIDs := collectAllPayloadRefIDs(pl.ContextMessageIDs, pl.InlineQuotes)
+		id, nextCtx, entry, alreadyRetracted := s.registerInFlightSend(dCtx, roomID, refIDs)
+		if alreadyRetracted {
+			continue
+		}
+		*sendID = id
+		*sendCtx = nextCtx
+		*sendEntry = entry
+
+		quoteTargets := s.collectOutboxInlineQuoteTargetIDs(*pl)
+		var pendingTargets []string
+		for _, tid := range quoteTargets {
+			if !checkedOK[tid] {
+				pendingTargets = append(pendingTargets, tid)
+			}
+		}
+		if len(pendingTargets) == 0 {
+			return false, nil
+		}
+
+		var confirmedWithdrawn []string
+		interrupted := false
+		for _, targetID := range pendingTargets {
+			checked, checkErr := session.Client.GetMessage(*sendCtx, roomID, targetID)
+			if *sendEntry != nil && (*sendEntry).retracted.Load() {
+				interrupted = true
+				break
+			}
+			if !s.acceptReplayResult(session, checkErr) || s.OutboxSession() != session {
+				return false, cache.ErrStopOutboxDrain
+			}
+			if checkErr != nil {
+				if isMessageUnavailableError(checkErr) {
+					confirmedWithdrawn = append(confirmedWithdrawn, targetID)
+					continue
+				}
+				return false, classifyOutboxSendError(checkErr)
+			}
+			if checked.IsRetracted() {
+				confirmedWithdrawn = append(confirmedWithdrawn, targetID)
+				continue
+			}
+			checkedOK[targetID] = true
+		}
+		if len(confirmedWithdrawn) > 0 {
+			cleanupSend()
+			effects := s.applyRetractionsPhase1And2Only(s.closeContext(), session, roomID, confirmedWithdrawn, true, 0, false)
+			unlockDrain()
+			s.runRetractionPostLockEffects(effects)
+			relockDrain()
+			if dCtx.Err() != nil || s.OutboxSession() != session {
+				return false, cache.ErrStopOutboxDrain
+			}
+			continue
+		}
+		if interrupted {
+			continue
+		}
+		committed, scrubErr = s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, pl, true, pendingNotify)
+		if scrubErr != nil {
+			return false, scrubErr
+		}
+		if committed {
+			s.scheduleRetractionCatchup(callerCtx, session, roomID)
+			return true, nil
+		}
+		if *sendEntry != nil && (*sendEntry).retracted.Load() {
+			continue
+		}
+		allVerified := true
+		for _, tid := range s.collectOutboxInlineQuoteTargetIDs(*pl) {
+			if !checkedOK[tid] {
+				allVerified = false
+				break
+			}
+		}
+		if allVerified {
+			return false, nil
+		}
 	}
-	return nil
 }
 
 func (s *AppStore) recordCommittedOutboxItem(session OutboxSession, itemID int64) bool {
@@ -577,7 +746,7 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 			if cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(*pl, latestWithdrawn); changed {
 				if shouldDrop {
 					s.outboxMu.Unlock()
-					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+					s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 					return false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 				}
 				*pl = cleaned
@@ -599,11 +768,11 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 		}
 		s.outboxMu.Unlock()
 		if clearedQuote {
-			s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
+			s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
 		}
 
 		if strings.TrimSpace(pl.RawMessage) == "" && len(pl.AttachmentUploadIDs) == 0 && len(pl.Segments) == 0 {
-			s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+			s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 			return false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 		}
 		if roomID != "" && (rebindNeeded || (*sendEntry != nil && (*sendEntry).retracted.Load())) {
@@ -623,7 +792,7 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 	if strings.TrimSpace(pl.RawMessage) != "" || len(pl.AttachmentUploadIDs) > 0 || len(pl.Segments) > 0 {
 		return false, cache.ErrSkipOutboxItem
 	}
-	s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+	s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 	return false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 }
 
@@ -682,7 +851,7 @@ func (s *AppStore) sendOutboxMessageWithRetractionRetry(
 		}
 		if *sendEntry != nil && (*sendEntry).retracted.Load() {
 			if roomID == "" {
-				s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+				s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 				return api.Message{}, false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 			}
 			if recErr := s.reconcileOutboxItemBeforePost(
@@ -752,7 +921,7 @@ func (s *AppStore) sendOutboxMessageWithRetractionRetry(
 			return api.Message{}, false, cache.ErrStopOutboxDrain
 		}
 		if roomID == "" {
-			s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+			s.setStatusMessageNoNotifyForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
 			return api.Message{}, false, cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
 		}
 		if recErr := s.reconcileOutboxItemBeforePost(
