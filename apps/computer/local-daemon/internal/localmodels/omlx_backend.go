@@ -3,8 +3,6 @@ package localmodels
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -136,35 +134,6 @@ type LoadableBackend interface {
 type PinnedModelBackend interface {
 	IsModelPinned(modelID string) bool
 }
-
-// AuxiliaryPinnedModelBackend is an optional interface implemented by pluggable
-// backends that resolve pin state in the auxiliary (embedding, reranker,
-// decision) namespace without falling through to colliding chat wire IDs.
-type AuxiliaryPinnedModelBackend interface {
-	IsAuxiliaryModelPinned(modelID string) bool
-}
-
-// AuxiliaryUnloadableBackend is an optional interface implemented by pluggable
-// backends that unload an auxiliary model in the auxiliary role namespace
-// without resolving colliding identifiers to a chat model.
-type AuxiliaryUnloadableBackend interface {
-	UnloadAuxiliaryModel(ctx context.Context, modelID string) error
-}
-
-// AuxiliaryLoadableBackend is an optional interface implemented by pluggable
-// backends that load an auxiliary model in the auxiliary role namespace
-// without resolving colliding identifiers to a chat model.
-type AuxiliaryLoadableBackend interface {
-	LoadAuxiliaryModel(ctx context.Context, modelID string) error
-}
-
-type omlxTargetRole uint8
-
-const (
-	omlxTargetRoleAny omlxTargetRole = iota
-	omlxTargetRoleChat
-	omlxTargetRoleAux
-)
 
 // OMLXEmbeddingModel describes one local embedding model discovered on an
 // oMLX instance so the Unified Gateway can expose it on /v1/models and serve
@@ -724,32 +693,32 @@ type omlxUnconfirmedAsyncTimeout struct {
 
 type omlxCancelUnloadEndpointKey struct {
 	endpoint string
-	wireID   string
+	opKey    omlxAsyncOpKey
 }
 
 type omlxCancelUnloadGenKey struct {
-	gen    uint64
-	wireID string
+	gen   uint64
+	opKey omlxAsyncOpKey
 }
 
 type omlxCancelUnloadKey struct {
 	gen      uint64
-	wireID   string
+	opKey    omlxAsyncOpKey
 	baseURL  string
 	endpoint string
 }
 
 func (k omlxCancelUnloadKey) genKey() omlxCancelUnloadGenKey {
-	return omlxCancelUnloadGenKey{gen: k.gen, wireID: k.wireID}
+	return omlxCancelUnloadGenKey{gen: k.gen, opKey: k.opKey}
 }
 
 func (k omlxCancelUnloadKey) endpointKey() omlxCancelUnloadEndpointKey {
-	return omlxCancelUnloadEndpointKey{endpoint: k.endpoint, wireID: k.wireID}
+	return omlxCancelUnloadEndpointKey{endpoint: k.endpoint, opKey: k.opKey}
 }
 
 type omlxCancelUnloadState struct {
 	gen         uint64
-	wireID      string
+	opKey       omlxAsyncOpKey
 	endpoint    string
 	exited      chan struct{}
 	inflight    int
@@ -758,7 +727,7 @@ type omlxCancelUnloadState struct {
 
 type omlxAsyncPollKey struct {
 	endpoint string
-	wireID   string
+	opKey    omlxAsyncOpKey
 }
 
 type omlxAsyncPollOutcome struct {
@@ -781,7 +750,7 @@ type omlxModelPollRequest struct {
 	kind           omlxModelPollKind
 	served         string
 	role           omlxTargetRole
-	wireID         string
+	opKey          omlxAsyncOpKey
 	gen            uint64
 	exited         chan struct{}
 	op             *omlxAsyncLoadOp
@@ -852,33 +821,34 @@ type OMLXBackend struct {
 	telemetry  *OMLXTelemetryClient
 	now        func() time.Time
 
-	mu                    sync.Mutex
-	cmd                   *exec.Cmd
-	exited                chan struct{}
-	running               bool
-	servedModels          map[string]string
-	chatWireModels        map[string]string
-	currentChatServedIDs  map[string]bool
-	auxServedModels       map[string]bool
-	currentAuxServedIDs   map[string]bool
-	auxPinAliases         map[string]string
-	auxUniqueWireModels   map[string]string
-	modelAliases          map[string]string
-	configModelTypes      map[string]string
-	bench                 *omlxBenchCoordinator
-	pinnedModels          map[string]bool
-	auxPinStates          map[string]*omlxAuxPinState
-	auxPinGeneration      uint64
-	auxPinSeq             uint64
-	attemptedA8Models     map[string]bool
-	tunedA8Models         map[string]bool
-	anePrefillModels      map[string]bool
-	hostBrandFn           func() string
-	lastDescriptor        OMLXRuntimeDescriptor
-	hasDescriptor         bool
-	embeddingModels       []OMLXEmbeddingModel
-	lastWrittenDescriptor OMLXRuntimeDescriptor
-	hasWrittenDescriptor  bool
+	mu                     sync.Mutex
+	cmd                    *exec.Cmd
+	exited                 chan struct{}
+	running                bool
+	servedModels           map[string]string
+	chatWireModels         map[string]string
+	currentChatServedIDs   map[string]bool
+	auxServedModels        map[string]bool
+	currentAuxServedIDs    map[string]bool
+	currentAmbiguousAuxIDs map[string]bool
+	auxPinAliases          map[string]string
+	auxUniqueWireModels    map[string]string
+	modelAliases           map[string]string
+	configModelTypes       map[string]string
+	bench                  *omlxBenchCoordinator
+	pinnedModels           map[string]bool
+	auxPinStates           map[string]*omlxAuxPinState
+	auxPinGeneration       uint64
+	auxPinSeq              uint64
+	attemptedA8Models      map[string]bool
+	tunedA8Models          map[string]bool
+	anePrefillModels       map[string]bool
+	hostBrandFn            func() string
+	lastDescriptor         OMLXRuntimeDescriptor
+	hasDescriptor          bool
+	embeddingModels        []OMLXEmbeddingModel
+	lastWrittenDescriptor  OMLXRuntimeDescriptor
+	hasWrittenDescriptor   bool
 	// Managed-process exit tracking: deliberateStop is set by Stop (tuning,
 	// rollback, shutdown); unexpectedExit is set by the wait goroutine when
 	// the supervised process exits on its own. Only the latter may produce
@@ -911,7 +881,7 @@ type OMLXBackend struct {
 	// ID until confirmed terminal settlement, process/generation exit, or
 	// AsyncLoadTimeout expiry. Active tracking outlives the LoadModel
 	// caller's context.
-	asyncLoads          map[string]*omlxAsyncLoadOp
+	asyncLoads          map[omlxAsyncOpKey]*omlxAsyncLoadOp
 	activeAsyncTrackers atomic.Int32
 	// unconfirmedAsyncTimeouts records models whose HTTP 202 async load
 	// tracker expired without confirmed server termination, scoped to the
@@ -921,26 +891,26 @@ type OMLXBackend struct {
 	// external (unmanaged) markers persist across Stop until a live probe
 	// started after the marker confirms terminal loaded/failed state.
 	unconfirmedAsyncTimeoutSeq uint64
-	unconfirmedAsyncTimeouts   map[string]omlxUnconfirmedAsyncTimeout
+	unconfirmedAsyncTimeouts   map[omlxAsyncOpKey]omlxUnconfirmedAsyncTimeout
 	// unconfirmedModelSeqs retains the latest monotonic sequence assigned to
 	// each model key so UnloadModel rejects races where a new unconfirmed
 	// marker appeared and vanished while an unload was in flight.
-	unconfirmedModelSeqs map[string]uint64
+	unconfirmedModelSeqs map[omlxAsyncOpKey]uint64
 	// cancelUnloads tracks unsettled post-return cancellation unload POSTs
 	// issued on dual-unsupported async loads so a lost-response, HTTP 202,
 	// or non-terminal cancel-unload can never outlive the unconfirmed marker
 	// and tear down a subsequent same-model load retry. inflightCancelUnloads
 	// tracks every currently executing cancel-unload transport call keyed by
-	// (canonicalEndpoint, wireID) across process generations — including
+	// (canonicalEndpoint, opKey) across process generations -- including
 	// managed same-port restarts — and atomically hands off any unsettled
 	// return into cancelUnloads for the live generation serving that endpoint
 	// before decrementing.
 	cancelUnloads         map[omlxCancelUnloadGenKey]*omlxCancelUnloadState
 	inflightCancelUnloads map[omlxCancelUnloadEndpointKey]int
 	cancelUnloadSeq       uint64
-	cancelModelSeqs       map[string]uint64
+	cancelModelSeqs       map[omlxAsyncOpKey]uint64
 	// inflightAsyncPolls caps in-flight per-model status poll workers at 1
-	// per (canonicalEndpoint, wireID) across async load trackers, synchronous
+	// per (canonicalEndpoint, opKey) across async load trackers, synchronous
 	// unconfirmed reconciliation, and async unload draining so repeated
 	// expiries or retries under an uncooperative RoundTripper never accumulate
 	// blocked GET goroutines.
@@ -952,9 +922,9 @@ type OMLXBackend struct {
 	// blocked behind a dead generation's stuck probe.
 	inflightHealthProbes map[uint64]*omlxInflightHealthProbe
 	// lastAsyncOps retains the most recently settled async operation per
-	// wire model so corrective drain can bind to the ORIGINAL load's
+	// role-qualified key so corrective drain can bind to the ORIGINAL load's
 	// (generation, exited) even after the tracker settles and unregisters.
-	lastAsyncOps     map[string]*omlxAsyncLoadOp
+	lastAsyncOps     map[omlxAsyncOpKey]*omlxAsyncLoadOp
 	startEnv         map[string]string
 	lastLoaded       []wire.LocalModel
 	lastCrashIDs     []string
@@ -1155,34 +1125,35 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 	}
 	genCtx, genCancel := context.WithCancel(context.Background())
 	return &OMLXBackend{
-		cfg:                   cfg,
-		baseURL:               baseURL,
-		apiKey:                apiKey,
-		client:                httpClient,
-		loadClient:            loadClient,
-		telemetry:             telemetryClient,
-		now:                   nowFunc,
-		hostBrandFn:           hostBrandFn,
-		servedModels:          make(map[string]string),
-		chatWireModels:        make(map[string]string),
-		auxServedModels:       make(map[string]bool),
-		currentAuxServedIDs:   make(map[string]bool),
-		auxPinAliases:         make(map[string]string),
-		auxUniqueWireModels:   make(map[string]string),
-		shutdownCh:            make(chan struct{}),
-		genChangedCh:          make(chan struct{}),
-		genCtx:                genCtx,
-		genCancel:             genCancel,
-		configModelTypes:      make(map[string]string),
-		pinnedModels:          make(map[string]bool),
-		auxPinStates:          make(map[string]*omlxAuxPinState),
-		attemptedA8Models:     make(map[string]bool),
-		tunedA8Models:         make(map[string]bool),
-		anePrefillModels:      make(map[string]bool),
-		globalBaselineGuard:   cfg.EffectiveMemoryGuard(),
-		modelContextMeta:      make(map[string]omlxModelContextMeta),
-		modelContextPresets:   make(map[string]uint64),
-		modelContextPresetGen: make(map[string]uint64),
+		cfg:                    cfg,
+		baseURL:                baseURL,
+		apiKey:                 apiKey,
+		client:                 httpClient,
+		loadClient:             loadClient,
+		telemetry:              telemetryClient,
+		now:                    nowFunc,
+		hostBrandFn:            hostBrandFn,
+		servedModels:           make(map[string]string),
+		chatWireModels:         make(map[string]string),
+		auxServedModels:        make(map[string]bool),
+		currentAuxServedIDs:    make(map[string]bool),
+		currentAmbiguousAuxIDs: make(map[string]bool),
+		auxPinAliases:          make(map[string]string),
+		auxUniqueWireModels:    make(map[string]string),
+		shutdownCh:             make(chan struct{}),
+		genChangedCh:           make(chan struct{}),
+		genCtx:                 genCtx,
+		genCancel:              genCancel,
+		configModelTypes:       make(map[string]string),
+		pinnedModels:           make(map[string]bool),
+		auxPinStates:           make(map[string]*omlxAuxPinState),
+		attemptedA8Models:      make(map[string]bool),
+		tunedA8Models:          make(map[string]bool),
+		anePrefillModels:       make(map[string]bool),
+		globalBaselineGuard:    cfg.EffectiveMemoryGuard(),
+		modelContextMeta:       make(map[string]omlxModelContextMeta),
+		modelContextPresets:    make(map[string]uint64),
+		modelContextPresetGen:  make(map[string]uint64),
 	}, nil
 }
 
@@ -2063,193 +2034,6 @@ func (b *OMLXBackend) LookupProbeAuthWithBinding(model wire.LocalModel, baseURL 
 	return reqModel, key, keyPath, true
 }
 
-func (b *OMLXBackend) resolveServedModelID(modelID string) string {
-	served, _ := b.resolveModelTargetForRole(modelID, omlxTargetRoleAny)
-	return served
-}
-
-func (b *OMLXBackend) resolveChatServedLocked(target string) (string, bool) {
-	if served := b.chatWireModels[target]; served != "" {
-		return served, true
-	}
-	if b.currentChatServedIDs[target] {
-		return target, true
-	}
-	if b.currentAuxServedIDs[target] || b.auxPinAliases[target] != "" {
-		return "", false
-	}
-	if served := b.servedModels[target]; served != "" {
-		return served, true
-	}
-	if len(b.modelAliases) > 0 {
-		if aliased := b.modelAliases[strings.ToLower(target)]; aliased != "" && !b.currentAuxServedIDs[aliased] && !b.auxServedModels[aliased] {
-			return aliased, true
-		}
-	}
-	wireID := normalizeOMLXWireModelID(target)
-	if wireID != "" {
-		if mapped := b.servedModels[wireID]; mapped == target {
-			return target, true
-		}
-	}
-	for _, mapped := range b.servedModels {
-		if mapped == target {
-			return target, true
-		}
-	}
-	return "", false
-}
-
-func (b *OMLXBackend) resolveAuxServedLocked(target string) (string, bool) {
-	if auxServed := b.auxPinAliases[target]; auxServed != "" {
-		return auxServed, true
-	}
-	if b.currentAuxServedIDs[target] {
-		return target, true
-	}
-	if auxServed := b.auxUniqueWireModels[target]; auxServed != "" {
-		return auxServed, true
-	}
-	if b.auxServedModels[target] {
-		return target, true
-	}
-	if len(b.modelAliases) > 0 {
-		if aliased := b.modelAliases[strings.ToLower(target)]; aliased != "" && (b.currentAuxServedIDs[aliased] || b.auxServedModels[aliased]) {
-			return aliased, true
-		}
-	}
-	return "", false
-}
-
-func (b *OMLXBackend) resolveAuxTargetLocked(trimmed string) string {
-	if auxServed, ok := b.resolveAuxServedLocked(trimmed); ok {
-		return auxServed
-	}
-	if auxTarget, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
-		auxTarget = strings.TrimSpace(auxTarget)
-		if auxTarget == "" {
-			return ""
-		}
-		if auxServed, ok := b.resolveAuxServedLocked(auxTarget); ok {
-			return auxServed
-		}
-		return auxTarget
-	}
-	return trimmed
-}
-
-func (b *OMLXBackend) resolveModelTargetForRole(modelID string, requestedRole omlxTargetRole) (string, omlxTargetRole) {
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" || b == nil {
-		return trimmed, requestedRole
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	switch requestedRole {
-	case omlxTargetRoleAux:
-		return b.resolveAuxTargetLocked(trimmed), omlxTargetRoleAux
-	case omlxTargetRoleChat:
-		if served, ok := b.resolveChatServedLocked(trimmed); ok {
-			return served, omlxTargetRoleChat
-		}
-		return trimmed, omlxTargetRoleChat
-	default:
-		// Literal and normalized chat catalog IDs always take precedence over
-		// the "omlx-embed:" selector prefix so valid chat IDs containing a
-		// colon never redirect operations to a prefix-colliding auxiliary row.
-		if served, ok := b.resolveChatServedLocked(trimmed); ok {
-			return served, omlxTargetRoleChat
-		}
-		if auxServed, ok := b.resolveAuxServedLocked(trimmed); ok {
-			return auxServed, omlxTargetRoleAux
-		}
-		if auxTarget, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
-			auxTarget = strings.TrimSpace(auxTarget)
-			if auxTarget == "" {
-				return "", omlxTargetRoleAux
-			}
-			if auxServed, ok := b.resolveAuxServedLocked(auxTarget); ok {
-				return auxServed, omlxTargetRoleAux
-			}
-			return auxTarget, omlxTargetRoleAux
-		}
-		return trimmed, omlxTargetRoleAny
-	}
-}
-
-func (b *OMLXBackend) isAuxModelPinnedLocked(trimmed string) bool {
-	if auxServed, ok := b.resolveAuxServedLocked(trimmed); ok {
-		return b.pinnedModels[auxServed]
-	}
-	if auxTarget, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
-		auxTarget = strings.TrimSpace(auxTarget)
-		if auxTarget == "" {
-			return false
-		}
-		if auxServed, ok := b.resolveAuxServedLocked(auxTarget); ok {
-			return b.pinnedModels[auxServed]
-		}
-		return false
-	}
-	return false
-}
-
-func (b *OMLXBackend) isModelPinnedLocked(trimmed string) bool {
-	if served, ok := b.resolveChatServedLocked(trimmed); ok {
-		return b.pinnedModels[served]
-	}
-	if auxServed, ok := b.resolveAuxServedLocked(trimmed); ok {
-		return b.pinnedModels[auxServed]
-	}
-	if auxTarget, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
-		auxTarget = strings.TrimSpace(auxTarget)
-		if auxTarget == "" {
-			return false
-		}
-		if auxServed, ok := b.resolveAuxServedLocked(auxTarget); ok {
-			return b.pinnedModels[auxServed]
-		}
-		return false
-	}
-	return b.pinnedModels[trimmed]
-}
-
-// IsAuxiliaryModelPinned reports whether the last oMLX snapshot observed an
-// auxiliary (embedding, reranker, decision) model matching modelID with
-// pinned / is_pinned enabled, strictly within the auxiliary role namespace.
-func (b *OMLXBackend) IsAuxiliaryModelPinned(modelID string) bool {
-	if b == nil {
-		return false
-	}
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return false
-	}
-	b.mu.Lock()
-	pinned := b.isAuxModelPinnedLocked(trimmed)
-	b.mu.Unlock()
-	return pinned
-}
-
-// IsModelPinned reports whether the last oMLX snapshot observed modelID (chat
-// wire ID, exact served ID, unambiguous auxiliary wire alias, or auxiliary
-// selector) with pinned / is_pinned enabled, preserving literal and wire chat
-// precedence before falling back to auxiliary aliases or "omlx-embed:" selectors.
-func (b *OMLXBackend) IsModelPinned(modelID string) bool {
-	if b == nil {
-		return false
-	}
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return false
-	}
-	b.mu.Lock()
-	pinned := b.isModelPinnedLocked(trimmed)
-	b.mu.Unlock()
-	return pinned
-}
-
 // RuntimeDescriptor returns the most recently computed v1 runtime descriptor
 // (chat, embedding, rerank, and decision model IDs plus loopback connection).
 func (b *OMLXBackend) RuntimeDescriptor() (OMLXRuntimeDescriptor, bool) {
@@ -2388,26 +2172,8 @@ func (b *OMLXBackend) awaitAsyncResult(ctx context.Context, op *omlxAsyncLoadOp)
 // model BEFORE any POST is issued. If an operation is already admitted, it
 // returns that operation with joined=true and the caller must not POST a
 // second load; it joins the existing operation instead.
-func omlxAsyncModelKey(served string) string {
-	if wireID := normalizeOMLXWireModelID(served); wireID != "" {
-		return wireID
-	}
-	return strings.TrimSpace(served)
-}
-
-func omlxAsyncRoleKey(served string, role omlxTargetRole) string {
-	if role == omlxTargetRoleAux {
-		trimmed := strings.TrimSpace(served)
-		if trimmed == "" {
-			return ""
-		}
-		return "omlx-aux-op:" + trimmed
-	}
-	return omlxAsyncModelKey(served)
-}
-
 func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string, role omlxTargetRole) (*omlxAsyncLoadOp, bool, error) {
-	wireID := omlxAsyncRoleKey(served, role)
+	opKey := omlxAsyncRoleKey(served, role)
 	slot := asyncBindingSlotFromCtx(ctx)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -2423,9 +2189,9 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string, role om
 		}
 	}
 	if b.asyncLoads == nil {
-		b.asyncLoads = make(map[string]*omlxAsyncLoadOp)
+		b.asyncLoads = make(map[omlxAsyncOpKey]*omlxAsyncLoadOp)
 	}
-	if op, ok := b.asyncLoads[wireID]; ok {
+	if op, ok := b.asyncLoads[opKey]; ok {
 		if b.asyncOpStillCurrentLocked(op) {
 			if slot != nil {
 				slot.gen, slot.exited, slot.done = op.gen, op.exited, op.done
@@ -2442,14 +2208,10 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string, role om
 		}
 		b.resolveAsyncOpLocked(op, false, false, staleErr, true)
 	}
-	// Block submitting a duplicate load for a model whose earlier HTTP 202
-	// async load timed out unconfirmed in the same server process, or whose
-	// dual-unsupported cancellation unload POST has not yet settled on the
-	// server; sibling models remain unaffected.
-	if _, _, hasUnconfirmed := b.lookupUnconfirmedAsyncTimeoutForRoleLocked(wireID, served, role, 0); hasUnconfirmed {
+	if _, _, hasUnconfirmed := b.lookupUnconfirmedAsyncTimeoutForRoleLocked(served, served, role, 0); hasUnconfirmed {
 		return nil, false, ErrOMLXAsyncLoadUnconfirmed
 	}
-	if b.hasPendingCancelUnloadForRoleLocked(wireID, served, role, 0) {
+	if b.hasPendingCancelUnloadForRoleLocked(served, served, role, 0) {
 		return nil, false, ErrOMLXAsyncLoadUnconfirmed
 	}
 	genCtx := b.ensureGenCtxLocked()
@@ -2467,7 +2229,7 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string, role om
 		genChanged: b.genChangedCh,
 		genCtx:     genCtx,
 	}
-	b.asyncLoads[wireID] = op
+	b.asyncLoads[opKey] = op
 	if slot != nil {
 		slot.gen, slot.exited, slot.done = op.gen, op.exited, op.done
 	}
@@ -2483,12 +2245,12 @@ func (b *OMLXBackend) acceptAsyncLoad(op *omlxAsyncLoadOp) {
 	if op == nil {
 		return
 	}
-	wireID := omlxAsyncRoleKey(op.served, op.role)
-	if wireID == "" {
-		wireID = op.served
+	opKey := omlxAsyncRoleKey(op.served, op.role)
+	if opKey.isZero() {
+		opKey = omlxAsyncOpKey{role: op.role, key: op.served}
 	}
 	b.activeAsyncTrackers.Add(1)
-	go b.runAsyncLoadTracker(wireID, op)
+	go b.runAsyncLoadTracker(opKey, op)
 }
 
 // resolveAsyncOpLocked publishes the caller-visible result (first publish
@@ -2513,14 +2275,14 @@ func (b *OMLXBackend) resolveAsyncOpLocked(op *omlxAsyncLoadOp, loaded, unsuppor
 			op.settledLoaded = true
 		}
 		op.ownershipDone = true
-		wireID := omlxAsyncRoleKey(op.served, op.role)
-		if cur, ok := b.asyncLoads[wireID]; ok && cur == op {
-			delete(b.asyncLoads, wireID)
+		opKey := omlxAsyncRoleKey(op.served, op.role)
+		if cur, ok := b.asyncLoads[opKey]; ok && cur == op {
+			delete(b.asyncLoads, opKey)
 		}
 		if b.lastAsyncOps == nil {
-			b.lastAsyncOps = make(map[string]*omlxAsyncLoadOp)
+			b.lastAsyncOps = make(map[omlxAsyncOpKey]*omlxAsyncLoadOp)
 		}
-		b.lastAsyncOps[wireID] = op
+		b.lastAsyncOps[opKey] = op
 		close(op.done)
 	}
 }
@@ -2552,56 +2314,6 @@ func (b *OMLXBackend) settleAsyncOpWithErr(op *omlxAsyncLoadOp, opErr error) {
 	b.resolveAsyncOpLocked(op, false, false, opErr, true)
 }
 
-func (b *OMLXBackend) modelCandidateKeysLocked(modelID, served string) []string {
-	candidates := []string{
-		omlxAsyncModelKey(served),
-		omlxAsyncModelKey(modelID),
-		strings.TrimSpace(modelID),
-		strings.TrimSpace(served),
-	}
-	if mapped, ok := b.servedModels[strings.TrimSpace(modelID)]; ok && mapped != "" {
-		candidates = append(candidates, omlxAsyncModelKey(mapped), strings.TrimSpace(mapped))
-	}
-	return candidates
-}
-
-func (b *OMLXBackend) modelCandidateKeysForRoleLocked(modelID, served string, role omlxTargetRole) []string {
-	if role == omlxTargetRoleAux {
-		key := omlxAsyncRoleKey(served, omlxTargetRoleAux)
-		if key == "" {
-			return nil
-		}
-		return []string{key}
-	}
-	return b.modelCandidateKeysLocked(modelID, served)
-}
-
-func (b *OMLXBackend) recordUnconfirmedAsyncTimeoutLocked(served string, gen uint64, exited chan struct{}) uint64 {
-	return b.recordUnconfirmedAsyncTimeoutForRoleLocked(served, omlxTargetRoleAny, gen, exited)
-}
-
-func (b *OMLXBackend) recordUnconfirmedAsyncTimeoutForRoleLocked(served string, role omlxTargetRole, gen uint64, exited chan struct{}) uint64 {
-	key := omlxAsyncRoleKey(served, role)
-	if key == "" {
-		return 0
-	}
-	if b.unconfirmedAsyncTimeouts == nil {
-		b.unconfirmedAsyncTimeouts = make(map[string]omlxUnconfirmedAsyncTimeout)
-	}
-	if b.unconfirmedModelSeqs == nil {
-		b.unconfirmedModelSeqs = make(map[string]uint64)
-	}
-	b.unconfirmedAsyncTimeoutSeq++
-	seq := b.unconfirmedAsyncTimeoutSeq
-	b.unconfirmedAsyncTimeouts[key] = omlxUnconfirmedAsyncTimeout{
-		gen:    gen,
-		seq:    seq,
-		exited: exited,
-	}
-	b.unconfirmedModelSeqs[key] = seq
-	return seq
-}
-
 func (b *OMLXBackend) markActiveAsyncLoadsUnconfirmedLocked() {
 	for _, op := range b.asyncLoads {
 		if op == nil || op.ownershipDone || !op.possiblyDispatched {
@@ -2618,7 +2330,7 @@ func (b *OMLXBackend) clearExternalStopMarkerLocked(op *omlxAsyncLoadOp) {
 		return
 	}
 	key := omlxAsyncRoleKey(op.served, op.role)
-	if key != "" {
+	if !key.isZero() {
 		if cur, ok := b.unconfirmedAsyncTimeouts[key]; ok && cur.seq == op.externalStopMarkerSeq {
 			delete(b.unconfirmedAsyncTimeouts, key)
 		}
@@ -2635,26 +2347,23 @@ func (b *OMLXBackend) clearExternalStopMarkerIfUnaccepted(op *omlxAsyncLoadOp) {
 	b.mu.Unlock()
 }
 
-func (b *OMLXBackend) bumpCancelUnloadSeqLocked(wireID string) {
-	if wireID == "" {
+func (b *OMLXBackend) bumpCancelUnloadSeqLocked(opKey omlxAsyncOpKey) {
+	if opKey.isZero() {
 		return
 	}
 	if b.cancelModelSeqs == nil {
-		b.cancelModelSeqs = make(map[string]uint64)
+		b.cancelModelSeqs = make(map[omlxAsyncOpKey]uint64)
 	}
 	b.cancelUnloadSeq++
-	b.cancelModelSeqs[wireID] = b.cancelUnloadSeq
-	// Advance any existing unconfirmed timeout marker sequence so overlapping
-	// Snapshot or reconcile probes started before or during this cancel-unload
-	// cannot clear the marker with a pre-unload observation.
-	if rec, ok := b.unconfirmedAsyncTimeouts[wireID]; ok {
+	b.cancelModelSeqs[opKey] = b.cancelUnloadSeq
+	if rec, ok := b.unconfirmedAsyncTimeouts[opKey]; ok {
 		b.unconfirmedAsyncTimeoutSeq++
 		rec.seq = b.unconfirmedAsyncTimeoutSeq
-		b.unconfirmedAsyncTimeouts[wireID] = rec
+		b.unconfirmedAsyncTimeouts[opKey] = rec
 		if b.unconfirmedModelSeqs == nil {
-			b.unconfirmedModelSeqs = make(map[string]uint64)
+			b.unconfirmedModelSeqs = make(map[omlxAsyncOpKey]uint64)
 		}
-		b.unconfirmedModelSeqs[wireID] = rec.seq
+		b.unconfirmedModelSeqs[opKey] = rec.seq
 	}
 }
 
@@ -2662,8 +2371,8 @@ func (b *OMLXBackend) beginCancelUnload(op *omlxAsyncLoadOp) (omlxCancelUnloadKe
 	if b == nil || op == nil {
 		return omlxCancelUnloadKey{}, false
 	}
-	wireID := omlxAsyncRoleKey(op.served, op.role)
-	if wireID == "" {
+	opKey := omlxAsyncRoleKey(op.served, op.role)
+	if opKey.isZero() {
 		return omlxCancelUnloadKey{}, false
 	}
 	b.mu.Lock()
@@ -2675,7 +2384,7 @@ func (b *OMLXBackend) beginCancelUnload(op *omlxAsyncLoadOp) (omlxCancelUnloadKe
 	endpoint := canonicalOMLXEndpoint(baseURL)
 	key := omlxCancelUnloadKey{
 		gen:      op.gen,
-		wireID:   wireID,
+		opKey:    opKey,
 		baseURL:  baseURL,
 		endpoint: endpoint,
 	}
@@ -2691,14 +2400,14 @@ func (b *OMLXBackend) beginCancelUnload(op *omlxAsyncLoadOp) (omlxCancelUnloadKe
 	if st == nil {
 		st = &omlxCancelUnloadState{
 			gen:      op.gen,
-			wireID:   wireID,
+			opKey:    opKey,
 			endpoint: endpoint,
 			exited:   op.exited,
 		}
 		b.cancelUnloads[gKey] = st
 	}
 	st.inflight++
-	b.bumpCancelUnloadSeqLocked(wireID)
+	b.bumpCancelUnloadSeqLocked(opKey)
 	return key, true
 }
 
@@ -2724,7 +2433,7 @@ func (b *OMLXBackend) liveEndpointServingLocked(endpoint string) bool {
 }
 
 func (b *OMLXBackend) finishCancelUnload(key omlxCancelUnloadKey, settledOnServer bool) {
-	if b == nil || key.wireID == "" {
+	if b == nil || key.opKey.isZero() {
 		return
 	}
 	b.mu.Lock()
@@ -2739,10 +2448,6 @@ func (b *OMLXBackend) finishCancelUnload(key omlxCancelUnloadKey, settledOnServe
 		(!managed || (st != nil && !b.managedProcessDeadLocked(st.gen, st.exited)))
 	endpointAlive := b.liveEndpointServingLocked(key.endpoint)
 
-	// Record any unsettled cancel-unload against the LIVE generation serving
-	// key.endpoint BEFORE decrementing inflightCancelUnloads so there is zero
-	// window where a same-port replacement (or external server) can admit a
-	// load or unload while a queued/lost cancel-unload may still commit.
 	var (
 		recordedTargetKey omlxCancelUnloadGenKey
 		recordedTarget    bool
@@ -2757,7 +2462,7 @@ func (b *OMLXBackend) finishCancelUnload(key omlxCancelUnloadKey, settledOnServe
 			targetGen = b.processGeneration
 			targetExited = b.exited
 		}
-		targetKey := omlxCancelUnloadGenKey{gen: targetGen, wireID: key.wireID}
+		targetKey := omlxCancelUnloadGenKey{gen: targetGen, opKey: key.opKey}
 		if b.cancelUnloads == nil {
 			b.cancelUnloads = make(map[omlxCancelUnloadGenKey]*omlxCancelUnloadState)
 		}
@@ -2765,7 +2470,7 @@ func (b *OMLXBackend) finishCancelUnload(key omlxCancelUnloadKey, settledOnServe
 		if targetSt == nil {
 			targetSt = &omlxCancelUnloadState{
 				gen:      targetGen,
-				wireID:   key.wireID,
+				opKey:    key.opKey,
 				endpoint: key.endpoint,
 				exited:   targetExited,
 			}
@@ -2784,16 +2489,13 @@ func (b *OMLXBackend) finishCancelUnload(key omlxCancelUnloadKey, settledOnServe
 	}
 
 	if origProcessAlive || endpointAlive || (!b.backendClosedLocked() && b.canonicalEndpointLocked() == key.endpoint) {
-		b.bumpCancelUnloadSeqLocked(key.wireID)
+		b.bumpCancelUnloadSeqLocked(key.opKey)
 	}
 
 	if st != nil && st.inflight == 0 {
 		switch {
 		case recordedTarget && recordedTargetKey == gKey:
-			// Keep gKey: we just recorded targetSt.unconfirmed = true on it.
 		case recordedTarget && recordedTargetKey != gKey:
-			// Unsettled cancel state was carried forward into targetKey on the
-			// live generation serving key.endpoint.
 			delete(b.cancelUnloads, gKey)
 		case !st.unconfirmed || !origProcessAlive:
 			delete(b.cancelUnloads, gKey)
@@ -2819,116 +2521,9 @@ func (b *OMLXBackend) pruneManagedCancelUnloadsLocked() {
 	}
 }
 
-func (b *OMLXBackend) hasInflightCancelUnloadForCurrentEndpointLocked(candidates []string) bool {
-	if len(b.inflightCancelUnloads) == 0 {
-		return false
-	}
-	endpoint := b.canonicalEndpointLocked()
-	for _, wireID := range candidates {
-		if wireID == "" {
-			continue
-		}
-		if b.inflightCancelUnloads[omlxCancelUnloadEndpointKey{endpoint: endpoint, wireID: wireID}] > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (b *OMLXBackend) hasPendingCancelUnloadLocked(modelID, served string, expectGen uint64) bool {
-	return b.hasPendingCancelUnloadForRoleLocked(modelID, served, omlxTargetRoleAny, expectGen)
-}
-
-func (b *OMLXBackend) hasPendingCancelUnloadForRoleLocked(modelID, served string, role omlxTargetRole, expectGen uint64) bool {
-	if b.backendClosedLocked() {
-		return false
-	}
-	candidates := b.modelCandidateKeysForRoleLocked(modelID, served, role)
-	// Keep same-(endpoint, wireID) admission fenced across process generations
-	// (including managed same-port restarts) until the in-flight cancel-unload
-	// transport call actually returns.
-	if b.hasInflightCancelUnloadForCurrentEndpointLocked(candidates) {
-		return true
-	}
-	if len(b.cancelUnloads) == 0 {
-		return false
-	}
-	managed := b.isManagedLocked()
-	currentEndpoint := b.canonicalEndpointLocked()
-	for key, st := range b.cancelUnloads {
-		if st == nil {
-			delete(b.cancelUnloads, key)
-			continue
-		}
-		if managed {
-			if b.managedProcessDeadLocked(st.gen, st.exited) {
-				if st.inflight == 0 {
-					delete(b.cancelUnloads, key)
-				}
-				continue
-			}
-			if expectGen != 0 && st.gen != expectGen {
-				continue
-			}
-		}
-		if st.inflight == 0 && !st.unconfirmed {
-			delete(b.cancelUnloads, key)
-			continue
-		}
-		if st.endpoint != "" && st.endpoint != currentEndpoint {
-			continue
-		}
-		if slices.Contains(candidates, st.wireID) {
-			return true
-		}
-	}
-	return false
-}
-
-func (b *OMLXBackend) latestCancelUnloadSeqLocked(modelID, served string) uint64 {
-	return b.latestCancelUnloadSeqForRoleLocked(modelID, served, omlxTargetRoleAny)
-}
-
-func (b *OMLXBackend) latestCancelUnloadSeqForRoleLocked(modelID, served string, role omlxTargetRole) uint64 {
-	if len(b.cancelModelSeqs) == 0 {
-		return 0
-	}
-	var latest uint64
-	for _, key := range b.modelCandidateKeysForRoleLocked(modelID, served, role) {
-		if key == "" {
-			continue
-		}
-		if seq := b.cancelModelSeqs[key]; seq > latest {
-			latest = seq
-		}
-	}
-	return latest
-}
-
-func (b *OMLXBackend) latestUnconfirmedModelSeqLocked(modelID, served string) uint64 {
-	return b.latestUnconfirmedModelSeqForRoleLocked(modelID, served, omlxTargetRoleAny)
-}
-
-func (b *OMLXBackend) latestUnconfirmedModelSeqForRoleLocked(modelID, served string, role omlxTargetRole) uint64 {
-	if len(b.unconfirmedModelSeqs) == 0 {
-		return 0
-	}
-	var latest uint64
-	for _, key := range b.modelCandidateKeysForRoleLocked(modelID, served, role) {
-		if key == "" {
-			continue
-		}
-		if seq := b.unconfirmedModelSeqs[key]; seq > latest {
-			latest = seq
-		}
-	}
-	return latest
-}
-
 // settleAsyncOpTimedOut atomically records an unconfirmed-timeout marker for
 // the operation's process generation before detaching active slot tracking and
-// settling waiters with ErrOMLXAsyncLoadTimeout. Returns false if the process
-// or generation already terminated (in which case no unconfirmed marker is kept).
+// settling waiters with ErrOMLXAsyncLoadTimeout.
 func (b *OMLXBackend) settleAsyncOpTimedOut(op *omlxAsyncLoadOp) bool {
 	if op == nil {
 		return false
@@ -2945,9 +2540,7 @@ func (b *OMLXBackend) settleAsyncOpTimedOut(op *omlxAsyncLoadOp) bool {
 }
 
 // settleAsyncOpUnconfirmed atomically records an unconfirmed-load marker for
-// the operation's generation (when still live) and releases slot ownership so
-// an unwinding panic after a possibly-dispatched load POST neither wedges the
-// admission slot nor leaks a tracker goroutine.
+// the operation's generation (when still live) and releases slot ownership.
 func (b *OMLXBackend) settleAsyncOpUnconfirmed(op *omlxAsyncLoadOp) {
 	if op == nil {
 		return
@@ -2962,151 +2555,8 @@ func (b *OMLXBackend) settleAsyncOpUnconfirmed(op *omlxAsyncLoadOp) {
 	b.resolveAsyncOpLocked(op, false, false, ErrOMLXAsyncLoadUnconfirmed, true)
 }
 
-func (b *OMLXBackend) lookupUnconfirmedAsyncTimeoutLocked(modelID, served string, expectGen uint64) (string, omlxUnconfirmedAsyncTimeout, bool) {
-	return b.lookupUnconfirmedAsyncTimeoutForRoleLocked(modelID, served, omlxTargetRoleAny, expectGen)
-}
-
-func (b *OMLXBackend) lookupUnconfirmedAsyncTimeoutForRoleLocked(modelID, served string, role omlxTargetRole, expectGen uint64) (string, omlxUnconfirmedAsyncTimeout, bool) {
-	if len(b.unconfirmedAsyncTimeouts) == 0 || b.backendClosedLocked() {
-		return "", omlxUnconfirmedAsyncTimeout{}, false
-	}
-	managed := b.isManagedLocked()
-	for _, key := range b.modelCandidateKeysForRoleLocked(modelID, served, role) {
-		if key == "" {
-			continue
-		}
-		rec, ok := b.unconfirmedAsyncTimeouts[key]
-		if !ok {
-			continue
-		}
-		if managed {
-			if rec.gen != b.processGeneration || exitedClosed(rec.exited) || b.deliberateStop {
-				delete(b.unconfirmedAsyncTimeouts, key)
-				continue
-			}
-			if expectGen != 0 && rec.gen != expectGen {
-				continue
-			}
-		}
-		return key, rec, true
-	}
-	return "", omlxUnconfirmedAsyncTimeout{}, false
-}
-
-func (b *OMLXBackend) snapshotUnconfirmedSeqsLocked(expectGen uint64) map[string]uint64 {
-	if len(b.unconfirmedAsyncTimeouts) == 0 || b.backendClosedLocked() {
-		return nil
-	}
-	managed := b.isManagedLocked()
-	if managed && (b.processGeneration != expectGen || b.deliberateStop) {
-		return nil
-	}
-	var out map[string]uint64
-	for key, rec := range b.unconfirmedAsyncTimeouts {
-		if managed && (rec.gen != expectGen || exitedClosed(rec.exited)) {
-			continue
-		}
-		if b.hasPendingCancelUnloadLocked(key, key, expectGen) {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]uint64, len(b.unconfirmedAsyncTimeouts))
-		}
-		out[key] = rec.seq
-	}
-	return out
-}
-
-func (b *OMLXBackend) clearUnconfirmedAsyncTimeoutIfSeqLocked(modelOrServed string, role omlxTargetRole, expectGen uint64, observedSeqs map[string]uint64) {
-	if len(b.unconfirmedAsyncTimeouts) == 0 || len(observedSeqs) == 0 {
-		return
-	}
-	managed := b.isManagedLocked()
-	var keys []string
-	if role == omlxTargetRoleAux {
-		keys = []string{omlxAsyncRoleKey(modelOrServed, omlxTargetRoleAux)}
-	} else {
-		keys = []string{omlxAsyncModelKey(modelOrServed), strings.TrimSpace(modelOrServed)}
-	}
-	for _, key := range keys {
-		if key == "" {
-			continue
-		}
-		if b.hasPendingCancelUnloadForRoleLocked(key, key, role, expectGen) {
-			continue
-		}
-		observedSeq, existedBeforeProbe := observedSeqs[key]
-		if !existedBeforeProbe || observedSeq == 0 {
-			continue
-		}
-		if cur, ok := b.unconfirmedAsyncTimeouts[key]; ok {
-			if cur.seq != observedSeq {
-				continue
-			}
-			if managed && cur.gen != expectGen {
-				continue
-			}
-			delete(b.unconfirmedAsyncTimeouts, key)
-		}
-	}
-}
-
-func (b *OMLXBackend) hasUnconfirmedAsyncLoadTimeout(modelID string, expectGen uint64) bool {
-	if b == nil {
-		return false
-	}
-	served, role := b.resolveModelTargetForRole(modelID, omlxTargetRoleAny)
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_, _, ok := b.lookupUnconfirmedAsyncTimeoutForRoleLocked(modelID, served, role, expectGen)
-	return ok
-}
-
-func (b *OMLXBackend) confirmedAsyncLoadLoaded(modelID string, expectGen uint64, expectDone chan struct{}) bool {
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	checkOp := func(op *omlxAsyncLoadOp) bool {
-		if op == nil || (!op.loaded && !op.settledLoaded) {
-			return false
-		}
-		if expectGen != 0 && op.gen != expectGen {
-			return false
-		}
-		if expectDone != nil && op.done != expectDone {
-			return false
-		}
-		return true
-	}
-	if op := b.lookupAsyncLoadLocked(modelID); checkOp(op) {
-		return true
-	}
-	wireID := omlxAsyncModelKey(modelID)
-	if checkOp(b.lastAsyncOps[wireID]) {
-		return true
-	}
-	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
-		if checkOp(b.lastAsyncOps[omlxAsyncModelKey(served)]) {
-			return true
-		}
-	}
-	if expectDone != nil {
-		for _, op := range b.lastAsyncOps {
-			if checkOp(op) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // releaseAsyncAdmission resolves an admitted operation that will not be
 // tracked (synchronous completion/failure): joiners wake with the result.
-// A loaded result is revalidated against the original generation and
-// child exit channel here, so a synchronous success can never acknowledge
-// a process that already exited.
 func (b *OMLXBackend) releaseAsyncAdmission(op *omlxAsyncLoadOp, loaded bool) {
 	if op == nil {
 		return
@@ -3119,36 +2569,6 @@ func (b *OMLXBackend) releaseAsyncAdmission(op *omlxAsyncLoadOp, loaded bool) {
 	b.resolveAsyncOpLocked(op, loaded, false, nil, true)
 }
 
-func (b *OMLXBackend) lookupAsyncLoadLocked(modelID string) *omlxAsyncLoadOp {
-	wireID := normalizeOMLXWireModelID(modelID)
-	for key, op := range b.asyncLoads {
-		if op != nil && op.role == omlxTargetRoleAux {
-			continue
-		}
-		if key == wireID || key == modelID || (op != nil && op.served == modelID) {
-			return op
-		}
-	}
-	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
-		for key, op := range b.asyncLoads {
-			if op != nil && op.role == omlxTargetRoleAux {
-				continue
-			}
-			if key == wireID || (op != nil && op.served == served) {
-				return op
-			}
-		}
-	}
-	return nil
-}
-
-func (b *OMLXBackend) lookupAsyncLoadForRoleLocked(modelID, served string, role omlxTargetRole) *omlxAsyncLoadOp {
-	if role == omlxTargetRoleAux {
-		return b.asyncLoads[omlxAsyncRoleKey(served, omlxTargetRoleAux)]
-	}
-	return b.lookupAsyncLoadLocked(modelID)
-}
-
 // ProcessGenerationAndExited returns the current process generation and
 // the current child exit channel (nil when not running).
 func (b *OMLXBackend) ProcessGenerationAndExited() (uint64, chan struct{}) {
@@ -3158,40 +2578,6 @@ func (b *OMLXBackend) ProcessGenerationAndExited() (uint64, chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.processGeneration, b.exited
-}
-
-// AsyncLoadBinding returns the (generation, exited) captured by the
-// model's pending or most recently settled async load operation.
-func (b *OMLXBackend) AsyncLoadBinding(modelID string) (uint64, chan struct{}, bool) {
-	if b == nil {
-		return 0, nil, false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if op := b.lookupAsyncLoadLocked(modelID); op != nil {
-		return op.gen, op.exited, true
-	}
-	wireID := normalizeOMLXWireModelID(modelID)
-	if op, ok := b.lastAsyncOps[wireID]; ok {
-		return op.gen, op.exited, true
-	}
-	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
-		if op, ok2 := b.lastAsyncOps[normalizeOMLXWireModelID(served)]; ok2 {
-			return op.gen, op.exited, true
-		}
-	}
-	return 0, nil, false
-}
-
-// PendingAsyncLoad reports whether an async load operation is currently
-// admitted/accepted for modelID.
-func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.lookupAsyncLoadLocked(modelID) != nil
 }
 
 func isOMLXChatCatalogEntry(entry omlxCatalogEntry, entryID string, role omlxTargetRole, exact bool, knownAuxServed map[string]bool) bool {
@@ -3293,8 +2679,6 @@ func (b *OMLXBackend) snapshotKnownAuxServedModels() map[string]bool {
 	return cp
 }
 
-// A catalog-only row or a load in progress cannot settle a queued
-// operation, even if the row also reports a provisional loaded flag.
 func settledOMLXModelState(
 	entries []omlxCatalogEntry,
 	servedID string,
@@ -3306,6 +2690,25 @@ func settledOMLXModelState(
 		return false, false
 	}
 	return entry.Loaded, true
+}
+
+func classifyUnconfirmedOMLXEntries(
+	entries []omlxCatalogEntry,
+	servedID string,
+	role omlxTargetRole,
+	knownAuxServed map[string]bool,
+) omlxUnconfirmedLoadProbeState {
+	entry, ok := selectOMLXCatalogEntry(entries, servedID, role, knownAuxServed)
+	if !ok || entry.IsLoading {
+		return omlxUnconfirmedStateUnresolved
+	}
+	if entry.HasLoadState && entry.Loaded {
+		return omlxUnconfirmedStateCommitted
+	}
+	if entry.Failed && !entry.Loaded {
+		return omlxUnconfirmedStateFailed
+	}
+	return omlxUnconfirmedStateUnresolved
 }
 
 // pollModelStatusOutcome executes the single typed status-endpoint probe
@@ -3413,7 +2816,7 @@ func (b *OMLXBackend) asyncOpStillCurrentLocked(op *omlxAsyncLoadOp) bool {
 	return true
 }
 
-func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
+func (b *OMLXBackend) runAsyncLoadTracker(opKey omlxAsyncOpKey, op *omlxAsyncLoadOp) {
 	defer b.activeAsyncTrackers.Add(-1)
 	// Ownership release is centralized in settleAsyncOp: every exit path
 	// publishes a caller-visible result (if none yet) and closes done.
@@ -3459,7 +2862,7 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 			return
 		}
 		if b.settleAsyncOpTimedOut(op) {
-			slog.Warn("local_models.omlx_async_load_tracker_timeout", "model", wireID, "timeout", trackTimeout)
+			slog.Warn("local_models.omlx_async_load_tracker_timeout", "model", opKey.logValue(), "timeout", trackTimeout)
 		}
 	}
 	resolveLoaded := func() {
@@ -3532,7 +2935,7 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 				kind:    omlxModelPollTracker,
 				served:  op.served,
 				role:    op.role,
-				wireID:  wireID,
+				opKey:   opKey,
 				gen:     op.gen,
 				exited:  op.exited,
 				op:      op,
@@ -3749,7 +3152,7 @@ func (b *OMLXBackend) acquireModelStatusPoll(callerCtx context.Context, req omlx
 	}
 	genChangedCh := b.genChangedCh
 	baseURL := b.baseURL
-	key := omlxAsyncPollKey{endpoint: canonicalOMLXEndpoint(baseURL), wireID: req.wireID}
+	key := omlxAsyncPollKey{endpoint: canonicalOMLXEndpoint(baseURL), opKey: req.opKey}
 	if existing := b.inflightAsyncPolls[key]; existing != nil {
 		usable := !existing.cancelled && existing.gen == req.gen && existing.matchesRequest(req)
 		alreadyCancelled := existing.cancelled
@@ -4824,12 +4227,6 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	return b.loadModelWithRole(ctx, modelID, omlxTargetRoleAny)
 }
 
-// LoadAuxiliaryModel loads an auxiliary (embedding, reranker, decision) oMLX
-// model in the auxiliary role namespace without colliding with any chat wire ID.
-func (b *OMLXBackend) LoadAuxiliaryModel(ctx context.Context, modelID string) error {
-	return b.loadModelWithRole(ctx, modelID, omlxTargetRoleAux)
-}
-
 func (b *OMLXBackend) loadModelWithRole(ctx context.Context, modelID string, requestedRole omlxTargetRole) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
@@ -5107,6 +4504,16 @@ func (b *OMLXBackend) loadModelWithRole(ctx context.Context, modelID string, req
 	return nil
 }
 
+// postModelLifecycle POSTs a lifecycle request and reports dispatch
+// evidence alongside the HTTP status: dispatched is true when the
+// request may have reached the server (httptrace WroteHeaders/
+// WroteRequest fired, or a non-standard RoundTripper failed without
+// trace evidence). dispatched is false only when the request is PROVEN
+// unsent: context already cancelled before Do, or the standard
+// http.Transport failed before writing headers (pre-dial cancellation,
+// connection refused). Callers use this to distinguish an ambiguous
+// response loss (retain load ownership) from a confirmed unsent
+// request (release cleanly).
 func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
 	if b == nil {
 		return
@@ -5127,16 +4534,6 @@ func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
 	}
 }
 
-// postModelLifecycle POSTs a lifecycle request and reports dispatch
-// evidence alongside the HTTP status: dispatched is true when the
-// request may have reached the server (httptrace WroteHeaders/
-// WroteRequest fired, or a non-standard RoundTripper failed without
-// trace evidence). dispatched is false only when the request is PROVEN
-// unsent: context already cancelled before Do, or the standard
-// http.Transport failed before writing headers (pre-dial cancellation,
-// connection refused). Callers use this to distinguish an ambiguous
-// response loss (retain load ownership) from a confirmed unsent
-// request (release cleanly).
 func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, bool, error) {
 	return b.postModelLifecycleTracked(ctx, client, endpoint, nil)
 }
@@ -5314,20 +4711,6 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	exitedAtEntry := b.exited
 	b.mu.Unlock()
 	return b.unloadModelForGenerationWithRole(ctx, modelID, omlxTargetRoleAny, expectGen, exitedAtEntry)
-}
-
-// UnloadAuxiliaryModel unloads an auxiliary (embedding, reranker, decision)
-// oMLX model strictly within the auxiliary role namespace so colliding raw
-// served names never target a primary chat model.
-func (b *OMLXBackend) UnloadAuxiliaryModel(ctx context.Context, modelID string) error {
-	if b == nil {
-		return errors.New("omlx backend is nil")
-	}
-	b.mu.Lock()
-	expectGen := b.processGeneration
-	exitedAtEntry := b.exited
-	b.mu.Unlock()
-	return b.unloadModelForGenerationWithRole(ctx, modelID, omlxTargetRoleAux, expectGen, exitedAtEntry)
 }
 
 // UnloadModelForGeneration is UnloadModel bound to the caller's captured
@@ -5537,25 +4920,6 @@ const (
 	omlxUnconfirmedStateFailed
 )
 
-func classifyUnconfirmedOMLXEntries(
-	entries []omlxCatalogEntry,
-	servedID string,
-	role omlxTargetRole,
-	knownAuxServed map[string]bool,
-) omlxUnconfirmedLoadProbeState {
-	entry, ok := selectOMLXCatalogEntry(entries, servedID, role, knownAuxServed)
-	if !ok || entry.IsLoading {
-		return omlxUnconfirmedStateUnresolved
-	}
-	if entry.HasLoadState && entry.Loaded {
-		return omlxUnconfirmedStateCommitted
-	}
-	if entry.Failed && !entry.Loaded {
-		return omlxUnconfirmedStateFailed
-	}
-	return omlxUnconfirmedStateUnresolved
-}
-
 func (b *OMLXBackend) probeUnconfirmedLoadStateBounded(
 	ctx context.Context,
 	servedID string,
@@ -5583,7 +4947,7 @@ func (b *OMLXBackend) probeUnconfirmedLoadStateBounded(
 		kind:           omlxModelPollReconcile,
 		served:         servedID,
 		role:           role,
-		wireID:         omlxAsyncRoleKey(servedID, role),
+		opKey:          omlxAsyncRoleKey(servedID, role),
 		gen:            expectGen,
 		exited:         exited,
 		unconfirmedSeq: entryModelSeq,
@@ -5826,7 +5190,7 @@ func (b *OMLXBackend) waitModelLoadedStateForRole(
 		kind:       omlxModelPollUnloadDrain,
 		served:     servedID,
 		role:       role,
-		wireID:     omlxAsyncRoleKey(servedID, role),
+		opKey:      omlxAsyncRoleKey(servedID, role),
 		gen:        expectGen,
 		exited:     exited,
 		drainToken: drainToken,
@@ -5911,7 +5275,7 @@ func (b *OMLXBackend) waitModelLoadedStateForRole(
 				// admission for the model. A queued load may still
 				// commit behind an idle row, so with any admission
 				// outstanding this never settles ownership.
-				if !wantLoaded && !b.PendingAsyncLoad(servedID) {
+				if !wantLoaded && !b.hasPendingAsyncLoadForRole(servedID, servedID, role) {
 					return doneResult()
 				}
 				return unsupportedResult()
@@ -6104,463 +5468,10 @@ func (b *OMLXBackend) fetchModelSettingsAt(ctx context.Context, baseURL, modelID
 
 const maxOMLXSettingsJSONDepth = 64
 
-var errOMLXDuplicateSettingsKey = errors.New("duplicate key in omlx settings payload")
-
-var errOMLXSettingsRequestFailed = errors.New("omlx settings request failed")
-
-type omlxAuxPinStatus uint8
-
-const (
-	omlxAuxPinUnattempted omlxAuxPinStatus = iota
-	omlxAuxPinRetryable
-	omlxAuxPinSucceeded
-	omlxAuxPinUnsupported
-	omlxAuxPinExhausted
+var (
+	errOMLXDuplicateSettingsKey  = errors.New("duplicate key in omlx settings payload")
+	errOMLXSettingsRequestFailed = errors.New("omlx settings request failed")
 )
-
-type omlxAuxPinOutcome uint8
-
-const (
-	omlxAuxPinOutcomeSucceeded omlxAuxPinOutcome = iota
-	omlxAuxPinOutcomeRetryable
-	omlxAuxPinOutcomeUnsupported
-	omlxAuxPinOutcomeCanceled
-)
-
-type omlxAuxPinState struct {
-	status         omlxAuxPinStatus
-	inFlight       bool
-	attempts       int
-	nextRetryAt    time.Time
-	lastAttemptSeq uint64
-}
-
-type omlxAuxPinCandidate struct {
-	servedID string
-}
-
-type omlxRankedAuxPinCandidate struct {
-	cand       omlxAuxPinCandidate
-	attemptSeq uint64
-	catalogIdx int
-}
-
-func omlxAuxPinBackoff(attempts int) time.Duration {
-	if attempts <= 1 {
-		return omlxAuxPinBaseBackoff
-	}
-	shift := min(attempts-1, 16)
-	backoff := omlxAuxPinBaseBackoff << shift
-	if backoff <= 0 || backoff > omlxAuxPinMaxBackoff {
-		return omlxAuxPinMaxBackoff
-	}
-	return backoff
-}
-
-func (b *OMLXBackend) auxPinNow() time.Time {
-	if b != nil && b.now != nil {
-		return b.now()
-	}
-	return time.Now()
-}
-
-func (b *OMLXBackend) syncAuxPinGenerationLocked() {
-	if b.auxPinStates == nil {
-		b.auxPinStates = make(map[string]*omlxAuxPinState)
-		b.auxPinGeneration = b.processGeneration
-		b.auxPinSeq = 0
-		return
-	}
-	if b.auxPinGeneration != b.processGeneration {
-		clear(b.auxPinStates)
-		b.auxPinSeq = 0
-		b.auxPinGeneration = b.processGeneration
-	}
-}
-
-func (b *OMLXBackend) canAuxPinInGenerationLocked(snapGen uint64, snapExited chan struct{}, baseURL string) bool {
-	if b.terminationCauseLocked(snapGen, snapExited) != nil {
-		return false
-	}
-	if baseURL != "" && b.baseURL != baseURL {
-		return false
-	}
-	return true
-}
-
-func (b *OMLXBackend) orderAuxPinCandidates(
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	candidates []omlxAuxPinCandidate,
-	now time.Time,
-) []omlxAuxPinCandidate {
-	b.mu.Lock()
-	b.syncAuxPinGenerationLocked()
-	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
-		b.mu.Unlock()
-		return nil
-	}
-	seen := make(map[string]struct{}, len(candidates))
-	ranked := make([]omlxRankedAuxPinCandidate, 0, len(candidates))
-	for idx, cand := range candidates {
-		if cand.servedID == "" {
-			continue
-		}
-		if _, dup := seen[cand.servedID]; dup {
-			continue
-		}
-		seen[cand.servedID] = struct{}{}
-
-		var attemptSeq uint64
-		if st := b.auxPinStates[cand.servedID]; st != nil {
-			if st.inFlight {
-				continue
-			}
-			switch st.status {
-			case omlxAuxPinSucceeded, omlxAuxPinUnsupported, omlxAuxPinExhausted:
-				continue
-			case omlxAuxPinRetryable:
-				if st.attempts >= omlxAuxPinMaxAttempts {
-					continue
-				}
-				if !st.nextRetryAt.IsZero() && now.Before(st.nextRetryAt) {
-					continue
-				}
-				attemptSeq = st.lastAttemptSeq
-			default:
-				attemptSeq = st.lastAttemptSeq
-			}
-		}
-		ranked = append(ranked, omlxRankedAuxPinCandidate{
-			cand:       cand,
-			attemptSeq: attemptSeq,
-			catalogIdx: idx,
-		})
-	}
-	b.mu.Unlock()
-
-	sort.SliceStable(ranked, func(i, j int) bool {
-		if ranked[i].attemptSeq != ranked[j].attemptSeq {
-			return ranked[i].attemptSeq < ranked[j].attemptSeq
-		}
-		return ranked[i].catalogIdx < ranked[j].catalogIdx
-	})
-
-	ordered := make([]omlxAuxPinCandidate, len(ranked))
-	for i, item := range ranked {
-		ordered[i] = item.cand
-	}
-	return ordered
-}
-
-func (b *OMLXBackend) beginAuxPinAttempt(
-	ctx context.Context,
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	servedID string,
-	now time.Time,
-) (context.Context, uint64, uint64, func(), bool, bool) {
-	if b == nil || servedID == "" {
-		return nil, 0, 0, nil, false, false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, 0, 0, nil, false, false
-	}
-	b.mu.Lock()
-	b.syncAuxPinGenerationLocked()
-	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
-		b.mu.Unlock()
-		return nil, 0, 0, nil, false, false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		b.mu.Unlock()
-		return nil, 0, 0, nil, false, true
-	}
-	st := b.auxPinStates[servedID]
-	if st != nil {
-		if st.inFlight {
-			b.mu.Unlock()
-			return nil, 0, 0, nil, false, true
-		}
-		switch st.status {
-		case omlxAuxPinSucceeded, omlxAuxPinUnsupported, omlxAuxPinExhausted:
-			b.mu.Unlock()
-			return nil, 0, 0, nil, false, true
-		case omlxAuxPinRetryable:
-			if st.attempts >= omlxAuxPinMaxAttempts || (!st.nextRetryAt.IsZero() && now.Before(st.nextRetryAt)) {
-				b.mu.Unlock()
-				return nil, 0, 0, nil, false, true
-			}
-		}
-	} else {
-		st = &omlxAuxPinState{status: omlxAuxPinUnattempted}
-		b.auxPinStates[servedID] = st
-	}
-
-	prevSeq := st.lastAttemptSeq
-	b.auxPinSeq++
-	claimSeq := b.auxPinSeq
-	st.lastAttemptSeq = claimSeq
-	st.inFlight = true
-
-	if b.inflightCancels == nil {
-		b.inflightCancels = make(map[uint64]omlxInflightCancel)
-	}
-	b.nextInflightID++
-	inflightID := b.nextInflightID
-	parentCtx := ctx
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	reqCtx, cancel := context.WithCancel(parentCtx)
-	reqCtx = withManagedRequestCancelGuard(reqCtx)
-	b.inflightCancels[inflightID] = omlxInflightCancel{gen: snapGen, cancel: cancel}
-	b.mu.Unlock()
-
-	var once sync.Once
-	done := func() {
-		once.Do(func() {
-			b.mu.Lock()
-			delete(b.inflightCancels, inflightID)
-			b.mu.Unlock()
-			cancel()
-		})
-	}
-	return reqCtx, prevSeq, claimSeq, done, true, true
-}
-
-func (b *OMLXBackend) releaseUnusedAuxPinClaim(
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	servedID string,
-	prevSeq uint64,
-	claimSeq uint64,
-) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.syncAuxPinGenerationLocked()
-	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
-		return
-	}
-	st := b.auxPinStates[servedID]
-	if st == nil || !st.inFlight || st.lastAttemptSeq != claimSeq {
-		return
-	}
-	st.inFlight = false
-	st.lastAttemptSeq = prevSeq
-	if b.auxPinSeq == claimSeq {
-		b.auxPinSeq--
-	}
-	if st.status == omlxAuxPinUnattempted && st.attempts == 0 && st.lastAttemptSeq == 0 {
-		delete(b.auxPinStates, servedID)
-	}
-}
-
-func classifyOMLXAuxPinHTTPStatus(statusCode int) omlxAuxPinOutcome {
-	switch {
-	case statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices:
-		return omlxAuxPinOutcomeSucceeded
-	case statusCode == http.StatusRequestTimeout,
-		statusCode == http.StatusTooManyRequests:
-		return omlxAuxPinOutcomeRetryable
-	case statusCode == http.StatusNotImplemented:
-		return omlxAuxPinOutcomeUnsupported
-	case statusCode >= http.StatusInternalServerError && statusCode < 600:
-		return omlxAuxPinOutcomeRetryable
-	default:
-		return omlxAuxPinOutcomeUnsupported
-	}
-}
-
-func (b *OMLXBackend) classifyAuxPinOutcome(
-	ctx context.Context,
-	reqCancelErr error,
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	err error,
-) omlxAuxPinOutcome {
-	if b.terminationCauseForBaseURL(snapGen, snapExited, baseURL) != nil {
-		return omlxAuxPinOutcomeCanceled
-	}
-	if err == nil {
-		return omlxAuxPinOutcomeSucceeded
-	}
-	var statusErr *omlxHTTPStatusError
-	if errors.As(err, &statusErr) {
-		if outcome := classifyOMLXAuxPinHTTPStatus(statusErr.statusCode); outcome != omlxAuxPinOutcomeRetryable {
-			return outcome
-		}
-	}
-	// Caller cancellation or caller deadline expiry before a definitive
-	// permanent response never consumes retry budget. Internal per-snapshot
-	// budget timeouts expire attemptCtx while ctx.Err() and reqCancelErr
-	// remain nil.
-	if ctx != nil && ctx.Err() != nil {
-		return omlxAuxPinOutcomeCanceled
-	}
-	if reqCancelErr != nil {
-		return omlxAuxPinOutcomeCanceled
-	}
-	if statusErr != nil {
-		return classifyOMLXAuxPinHTTPStatus(statusErr.statusCode)
-	}
-	if errors.Is(err, errOMLXSettingsRequestFailed) {
-		return omlxAuxPinOutcomeRetryable
-	}
-	return omlxAuxPinOutcomeUnsupported
-}
-
-func (b *OMLXBackend) finishAuxPinAttempt(
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	servedID string,
-	claimSeq uint64,
-	outcome omlxAuxPinOutcome,
-	completedAt time.Time,
-) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.syncAuxPinGenerationLocked()
-	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
-		return false
-	}
-	st := b.auxPinStates[servedID]
-	if st == nil || st.lastAttemptSeq != claimSeq {
-		return false
-	}
-	st.inFlight = false
-	if st.status == omlxAuxPinSucceeded {
-		st.nextRetryAt = time.Time{}
-		return outcome == omlxAuxPinOutcomeSucceeded
-	}
-	switch outcome {
-	case omlxAuxPinOutcomeSucceeded:
-		st.status = omlxAuxPinSucceeded
-		st.nextRetryAt = time.Time{}
-		return true
-	case omlxAuxPinOutcomeUnsupported:
-		st.status = omlxAuxPinUnsupported
-		st.nextRetryAt = time.Time{}
-		return false
-	case omlxAuxPinOutcomeRetryable:
-		st.attempts++
-		if st.attempts >= omlxAuxPinMaxAttempts {
-			st.status = omlxAuxPinExhausted
-			st.nextRetryAt = time.Time{}
-		} else {
-			st.status = omlxAuxPinRetryable
-			st.nextRetryAt = completedAt.Add(omlxAuxPinBackoff(st.attempts))
-		}
-		return false
-	case omlxAuxPinOutcomeCanceled:
-		// Preserve lastAttemptSeq for a dispatched request so short caller
-		// deadlines rotate fairly across candidates without burning retries.
-		return false
-	default:
-		return false
-	}
-}
-
-func (b *OMLXBackend) noteCatalogObservedAuxPins(
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	observedPinnedAuxIDs []string,
-	pinnedByID map[string]bool,
-) {
-	if b == nil || (len(observedPinnedAuxIDs) == 0 && len(pinnedByID) == 0) {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.syncAuxPinGenerationLocked()
-	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
-		return
-	}
-	for _, servedID := range observedPinnedAuxIDs {
-		if servedID == "" {
-			continue
-		}
-		st := b.auxPinStates[servedID]
-		if st == nil {
-			st = &omlxAuxPinState{}
-			b.auxPinStates[servedID] = st
-		}
-		st.status = omlxAuxPinSucceeded
-		st.nextRetryAt = time.Time{}
-	}
-	for servedID, st := range b.auxPinStates {
-		if st != nil && pinnedByID[servedID] {
-			st.status = omlxAuxPinSucceeded
-			st.nextRetryAt = time.Time{}
-		}
-	}
-}
-
-func (b *OMLXBackend) pinAuxiliaryModelsForSnapshot(
-	ctx context.Context,
-	snapGen uint64,
-	snapExited chan struct{},
-	baseURL string,
-	candidates []omlxAuxPinCandidate,
-	pinnedByID map[string]bool,
-) {
-	if b == nil || len(candidates) == 0 {
-		return
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return
-	}
-	pinStart := b.auxPinNow()
-	pinDeadline := pinStart.Add(defaultOMLXAuxPinSnapshotBudget)
-	ordered := b.orderAuxPinCandidates(snapGen, snapExited, baseURL, candidates, pinStart)
-	for _, cand := range ordered {
-		if ctx != nil && ctx.Err() != nil {
-			return
-		}
-		now := b.auxPinNow()
-		if !now.Before(pinDeadline) {
-			return
-		}
-		reqCtx, prevSeq, claimSeq, reqDone, claimed, genCurrent := b.beginAuxPinAttempt(ctx, snapGen, snapExited, baseURL, cand.servedID, now)
-		if !genCurrent {
-			return
-		}
-		if !claimed {
-			continue
-		}
-		remaining := pinDeadline.Sub(b.auxPinNow())
-		if remaining <= 0 || (ctx != nil && ctx.Err() != nil) || reqCtx.Err() != nil {
-			reqDone()
-			b.releaseUnusedAuxPinClaim(snapGen, snapExited, baseURL, cand.servedID, prevSeq, claimSeq)
-			if remaining <= 0 || (ctx != nil && ctx.Err() != nil) {
-				return
-			}
-			if b.terminationCauseForBaseURL(snapGen, snapExited, baseURL) != nil {
-				return
-			}
-			continue
-		}
-		attemptTimeout := min(remaining, defaultOMLXSettingsTimeout)
-		attemptCtx, attemptCancel := context.WithTimeout(reqCtx, attemptTimeout)
-		err := b.configureServedModelSettingsAt(attemptCtx, baseURL, cand.servedID, map[string]any{"is_pinned": true})
-		reqCancelErr := reqCtx.Err()
-		outcome := b.classifyAuxPinOutcome(ctx, reqCancelErr, snapGen, snapExited, baseURL, err)
-		attemptCancel()
-		reqDone()
-		if b.finishAuxPinAttempt(snapGen, snapExited, baseURL, cand.servedID, claimSeq, outcome, b.auxPinNow()) && pinnedByID != nil {
-			pinnedByID[cand.servedID] = true
-		}
-	}
-}
 
 func validateOMLXSettingsJSONNoDuplicateKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -6662,20 +5573,6 @@ func (b *OMLXBackend) ConfigureModelIdleTTL(ctx context.Context, modelID string,
 	}
 	seconds := max(0, int(ttl.Seconds()))
 	return b.ConfigureModelSettings(ctx, modelID, map[string]any{"ttl_seconds": seconds})
-}
-
-// PinLightweightAuxiliaryModel pins lightweight (<= 2 GiB) embedding/reranker
-// models in oMLX via {"is_pinned": true} (CD-09) so LLM prefill never evicts
-// retrieval models into cold reloads. HTTP 401/403/404/422 are skipped cleanly.
-func (b *OMLXBackend) PinLightweightAuxiliaryModel(ctx context.Context, modelID string, sizeBytes uint64) error {
-	if sizeBytes > omlxMaxPinnedAuxModelBytes {
-		return nil
-	}
-	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"is_pinned": true})
-	if err != nil && isOMLXIgnorableSettingsStatus(err) {
-		return nil
-	}
-	return err
 }
 
 // EnsureQwen35A8Prefill enables oMLX's Apple Silicon INT8/A8 prefill path
@@ -8303,60 +7200,16 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		slices.Sort(nextAmbiguousIDs)
 	}
 
-	auxUniqueWireModels := make(map[string]string, len(seenAuxServedByWireID))
-	for wireID, auxServed := range seenAuxServedByWireID {
-		if _, amb := ambiguousAuxWireIDs[wireID]; amb {
-			continue
-		}
-		if auxServedByID[wireID] && wireID != auxServed {
-			continue
-		}
-		auxUniqueWireModels[wireID] = auxServed
-	}
-
-	auxPinAliases := make(map[string]string, len(auxServedByID)+len(embeddingModels))
-	for wireID, servedID := range seenServedByWireID {
-		if _, amb := ambiguousWireIDs[wireID]; amb {
-			continue
-		}
-		if servedByWireID[wireID] != "" || !auxServedByID[servedID] {
-			continue
-		}
-		if exactCatalogIDs[wireID] && wireID != servedID {
-			continue
-		}
-		auxPinAliases[wireID] = servedID
-	}
-
-	if len(embeddingModels) > 0 {
-		embBaseWireCounts := make(map[string]int, len(embeddingModels))
-		for i := range embeddingModels {
-			embBaseWireCounts[embeddingModels[i].ID]++
-		}
-		reservedIDs := make(map[string]struct{}, len(exactCatalogIDs)+len(seenServedByWireID)+len(embeddingModels))
-		for exactID := range exactCatalogIDs {
-			reservedIDs[exactID] = struct{}{}
-		}
-		for wireID := range seenServedByWireID {
-			reservedIDs[wireID] = struct{}{}
-		}
-		claimedEmbIDs := make(map[string]struct{}, len(embeddingModels))
-		for i := range embeddingModels {
-			em := &embeddingModels[i]
-			baseID := em.ID
-			_, chatCollision := servedByWireID[baseID]
-			_, wireAmbiguous := ambiguousWireIDs[baseID]
-			exactOtherCollision := exactCatalogIDs[baseID] && baseID != em.ServedModel
-			_, dupEmbID := claimedEmbIDs[baseID]
-			if chatCollision || wireAmbiguous || exactOtherCollision || dupEmbID {
-				aliasID := disambiguateOMLXAuxWireID(em.ServedModel, baseID, embBaseWireCounts[baseID] > 1, reservedIDs)
-				em.ID = aliasID
-				auxPinAliases[aliasID] = em.ServedModel
-			}
-			reservedIDs[em.ID] = struct{}{}
-			claimedEmbIDs[em.ID] = struct{}{}
-		}
-	}
+	auxUniqueWireModels, auxPinAliases, ambiguousAuxIDs := finalizeOMLXSnapshotAuxCatalog(
+		exactCatalogIDs,
+		seenServedByWireID,
+		servedByWireID,
+		ambiguousWireIDs,
+		seenAuxServedByWireID,
+		ambiguousAuxWireIDs,
+		auxServedByID,
+		embeddingModels,
+	)
 
 	var contentChanged bool
 	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
@@ -8382,6 +7235,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		b.chatWireModels = servedByWireID
 		b.currentChatServedIDs = chatServedByID
 		b.currentAuxServedIDs = auxServedByID
+		b.currentAmbiguousAuxIDs = ambiguousAuxIDs
 		b.auxPinAliases = auxPinAliases
 		b.auxUniqueWireModels = auxUniqueWireModels
 		b.mergeModelAliasesLocked(aliasesByLower)
@@ -8394,7 +7248,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			for _, item := range confirmedUnconfirmedClear {
 				b.clearUnconfirmedAsyncTimeoutIfSeqLocked(item.servedID, item.role, snapGen, observedUnconfirmedSeqs)
 				if item.role == omlxTargetRoleAux {
-					if wireKey := omlxAsyncModelKey(item.servedID); wireKey != "" && servedByWireID[wireKey] == "" {
+					if wireKey := omlxAsyncWireKey(item.servedID); wireKey != "" && servedByWireID[wireKey] == "" && !chatServedByID[item.servedID] {
 						b.clearUnconfirmedAsyncTimeoutIfSeqLocked(item.servedID, omlxTargetRoleAny, snapGen, observedUnconfirmedSeqs)
 					}
 				}
@@ -8609,47 +7463,6 @@ func normalizeOMLXWireModelID(servedID string) string {
 		return ""
 	}
 	return cleaned
-}
-
-const maxOMLXDisambiguatedAuxIDBytes = 148
-
-func disambiguateOMLXAuxWireID(servedID, baseWireID string, forceHash bool, reserved map[string]struct{}) string {
-	const prefix = "omlx-aux--"
-	stem := strings.TrimSpace(baseWireID)
-	if stem == "" {
-		stem = "model"
-	}
-	if !forceHash {
-		plain := prefix + stem
-		if len(plain) <= maxOMLXDisambiguatedAuxIDBytes && ValidModelID(plain) {
-			if _, exists := reserved[plain]; !exists {
-				return plain
-			}
-		}
-	}
-	sum := sha256.Sum256([]byte(servedID))
-	hashSuffix := "--" + hex.EncodeToString(sum[:4])
-	maxStem := maxOMLXDisambiguatedAuxIDBytes - len(prefix) - len(hashSuffix)
-	clippedStem := strings.TrimRight(clip(stem, maxStem), "._:-")
-	if clippedStem == "" {
-		clippedStem = "model"
-	}
-	cand := prefix + clippedStem + hashSuffix
-	if _, exists := reserved[cand]; !exists && ValidModelID(cand) {
-		return cand
-	}
-	for seq := 2; ; seq++ {
-		seqSuffix := fmt.Sprintf("%s-%d", hashSuffix, seq)
-		seqStemMax := maxOMLXDisambiguatedAuxIDBytes - len(prefix) - len(seqSuffix)
-		seqStem := strings.TrimRight(clip(stem, max(seqStemMax, 1)), "._:-")
-		if seqStem == "" {
-			seqStem = "m"
-		}
-		next := prefix + seqStem + seqSuffix
-		if _, exists := reserved[next]; !exists && ValidModelID(next) {
-			return next
-		}
-	}
 }
 
 func isLoopbackHost(host string) bool {
