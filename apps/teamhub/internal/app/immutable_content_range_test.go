@@ -237,6 +237,20 @@ func TestImmutableDownloadFallback(t *testing.T) {
 	}
 }
 
+func TestImmutableDownloadRejectsNegativeSizeBeforeRange(t *testing.T) {
+	t.Parallel()
+	store := &nativeDownloadStore{downloadStore: &downloadStore{}}
+	handler := downloadHandler(&App{artifacts: store}, immutableObjectContent{sizeBytes: -1})
+	response := requestDownload(handler, http.MethodGet, http.Header{"Range": {"bytes=0-0"}})
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Content-Range") != "" ||
+		!strings.Contains(response.Body.String(), `"code":"DOCUMENT_OBJECT_STORE_UNAVAILABLE"`) {
+		t.Fatalf("invalid size status=%d range=%q body=%s", response.Code, response.Header().Get("Content-Range"), response.Body)
+	}
+	if store.heads != 0 || store.opens != 0 || store.ranges != 0 {
+		t.Fatalf("unexpected storage calls: heads=%d opens=%d ranges=%d", store.heads, store.opens, store.ranges)
+	}
+}
+
 func TestImmutableDownloadStorageFailure(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer

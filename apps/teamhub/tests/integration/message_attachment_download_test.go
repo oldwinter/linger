@@ -7,7 +7,60 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 )
+
+func TestSuspendedWikiPageOwnerVersionDownload(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRoomMembershipEnv(t)
+	alice := env.login("alice", alicePassword)
+	const data = "wiki page content"
+	page := uploadTestDocument(t, env, alice, "wiki-upload", "page.txt", "plain_text", "text/plain", data)
+	if _, err := env.pool.Exec(t.Context(), `WITH wiki AS (
+		INSERT INTO personal_wikis(id,tenant_id,owner_actor_id)
+		VALUES('wiki_download',$1,'actor_acme_alice') RETURNING id
+	)
+	INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,wiki_id,status,role)
+	SELECT 'binding_download',$1,$2,'wiki_page',id,'suspended','viewer' FROM wiki`, acmeTenant, page.ID); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := document.New(env.pool).Get(t.Context(), "account_alice", page.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Owner.ID != "actor_acme_alice" || doc.AccessV2.ContentRole != "viewer" || len(doc.From) != 0 {
+		t.Fatalf("expected a read-only owner without active bindings, got owner=%s role=%s sources=%d", doc.Owner.ID, doc.AccessV2.ContentRole, len(doc.From))
+	}
+	var hasCollaborator bool
+	if err := env.pool.QueryRow(t.Context(), `SELECT EXISTS (
+		SELECT 1 FROM document_direct_collaborators WHERE document_id=$1
+	)`, page.ID).Scan(&hasCollaborator); err != nil || hasCollaborator {
+		t.Fatalf("expected no direct collaborators, present=%t err=%v", hasCollaborator, err)
+	}
+
+	url := env.server.URL + "/v0/document-versions/" + page.CurrentVersion.ID
+	if status, _, _ := artifactContentRequest(t, alice, url, http.MethodGet, nil); status != http.StatusOK {
+		t.Errorf("owner version metadata status=%d", status)
+	}
+	etag := `"` + unifiedDocumentDigest([]byte(data)) + `"`
+	for _, tc := range []struct {
+		method  string
+		headers map[string]string
+		status  int
+		body    string
+	}{
+		{http.MethodGet, nil, http.StatusOK, data},
+		{http.MethodHead, nil, http.StatusOK, ""},
+		{http.MethodGet, map[string]string{"Range": "bytes=0-3"}, http.StatusPartialContent, data[:4]},
+		{http.MethodGet, map[string]string{"If-None-Match": etag}, http.StatusNotModified, ""},
+	} {
+		status, headers, body := artifactContentRequest(t, alice, url+"/content", tc.method, tc.headers)
+		if status != tc.status || headers.Get("ETag") != etag || string(body) != tc.body {
+			t.Errorf("%s content expected %d, got %d with ETag=%q length=%d", tc.method, tc.status, status, headers.Get("ETag"), len(body))
+		}
+	}
+}
 
 func TestRoomAttachmentDownload(t *testing.T) {
 	allowParallelIntegrationTest(t)

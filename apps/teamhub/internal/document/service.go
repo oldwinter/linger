@@ -108,6 +108,7 @@ type AccessEnvelopeV2 struct {
 
 type Document struct {
 	currentActorID                                                             string
+	isEffectiveOwner                                                           bool
 	readAt                                                                     time.Time
 	ID, TenantID, Title, Format, RepresentationFormat, Status, DraftCapability string
 	Owner, Creator                                                             Actor

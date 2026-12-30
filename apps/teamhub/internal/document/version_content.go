@@ -94,7 +94,7 @@ func (s *Service) GetVersionDownload(ctx context.Context, accountID, versionID s
 	}
 	access := store.GetAccessibleVersionObjectKeyParams{
 		VersionID: versionID, DocumentID: version.DocumentID, ActorID: documentValue.currentActorID,
-		HasIndependentGrant: documentValue.AccessV2.ContentRole == "owner",
+		HasIndependentGrant: documentValue.isEffectiveOwner || documentValue.AccessV2.ContentRole == "owner",
 	}
 	for _, source := range documentValue.From {
 		switch source.BindingKind {

@@ -61,6 +61,9 @@ func (a *App) streamImmutableContent(
 	content immutableObjectContent,
 	writeHeaders func(*gin.Context, immutableObjectContent),
 ) error {
+	if content.sizeBytes < 0 {
+		return document.ErrObjectStoreUnavailable
+	}
 	interval, err := requestedArtifactRange(c.Request, content)
 	if err != nil {
 		writeHeaders(c, content)
@@ -94,7 +97,7 @@ func (a *App) streamImmutableContent(
 }
 
 func (a *App) openImmutableContent(ctx context.Context, content immutableObjectContent, interval *artifactByteRange) (io.ReadCloser, error) {
-	if a.artifacts == nil || content.sizeBytes < 0 {
+	if a.artifacts == nil {
 		return nil, document.ErrObjectStoreUnavailable
 	}
 	ranged, native := a.artifacts.(artifactstore.RangeObjectStore)

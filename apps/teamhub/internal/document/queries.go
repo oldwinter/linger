@@ -99,7 +99,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 	var value Document
 	var versionID, versionSHA *string
 	var versionNumber *int
-	var manage, write, comment, draftAvailable, wikiPage, hasAnyWikiPageBinding, isEffectiveOwner, canRollbackWikiVersion bool
+	var manage, write, comment, draftAvailable, wikiPage, hasAnyWikiPageBinding, canRollbackWikiVersion bool
 	var projection documentAccessProjection
 	err := scanner.Scan(
 		&value.ID, &value.TenantID, &value.Title, &value.Format, &value.RepresentationFormat, &value.Status,
@@ -108,7 +108,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 		&value.Creator.ID, &value.Creator.Kind, &value.Creator.DisplayName,
 		&versionID, &versionNumber, &versionSHA,
 		&manage, &write, &comment, &draftAvailable,
-		&projection.role, &projection.sourcesJSON, &wikiPage, &hasAnyWikiPageBinding, &isEffectiveOwner,
+		&projection.role, &projection.sourcesJSON, &wikiPage, &hasAnyWikiPageBinding, &value.isEffectiveOwner,
 		&canRollbackWikiVersion,
 		&value.SizeBytes,
 		&value.currentActorID, &value.readAt,
@@ -131,7 +131,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 	active := value.Status == "active"
 	value.Capabilities = Capabilities{
 		Read: true, Write: write, Manage: manage, Delete: manage && active,
-		CanRestore: active && isEffectiveOwner && !hasAnyWikiPageBinding,
+		CanRestore: active && value.isEffectiveOwner && !hasAnyWikiPageBinding,
 		Duplicate:  active && !hasAnyWikiPageBinding,
 		Export:     active, Comment: comment, UseAsContext: active,
 	}
