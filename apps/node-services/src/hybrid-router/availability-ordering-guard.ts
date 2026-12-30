@@ -219,11 +219,8 @@ export class AvailabilityOrderingGuard {
       if (event.generation < this.#pushedGeneration) {
         return { accept: false, staleReason: "stale_generation" };
       }
-    }
-    if (event.generation !== undefined) {
-      const generationBaseline = this.#pushedGeneration ?? 0;
       if (
-        event.generation - generationBaseline >
+        event.generation - this.#pushedGeneration >
         MAX_AVAILABILITY_GENERATION_JUMP
       ) {
         return { accept: false, staleReason: "generation_out_of_range" };
@@ -263,22 +260,25 @@ export class AvailabilityOrderingGuard {
         return { accept: false, staleReason: "unsequenced_event" };
       }
       if (
+        this.#lastEventSeq !== null &&
         event.eventSeq !== undefined &&
-        event.eventSeq > MAX_AVAILABILITY_EVENT_SEQ_JUMP
+        event.eventSeq > this.#lastEventSeq &&
+        event.eventSeq - this.#lastEventSeq > MAX_AVAILABILITY_EVENT_SEQ_JUMP
       ) {
         return { accept: false, staleReason: "event_seq_out_of_range" };
       }
     } else {
       if (event.eventSeq !== undefined) {
-        if (
-          this.#lastEventSeq !== null &&
-          event.eventSeq <= this.#lastEventSeq
-        ) {
-          return { accept: false, staleReason: "stale_event_seq" };
-        }
-        const seqBaseline = this.#lastEventSeq ?? 0;
-        if (event.eventSeq - seqBaseline > MAX_AVAILABILITY_EVENT_SEQ_JUMP) {
-          return { accept: false, staleReason: "event_seq_out_of_range" };
+        if (this.#lastEventSeq !== null) {
+          if (event.eventSeq <= this.#lastEventSeq) {
+            return { accept: false, staleReason: "stale_event_seq" };
+          }
+          if (
+            event.eventSeq - this.#lastEventSeq >
+            MAX_AVAILABILITY_EVENT_SEQ_JUMP
+          ) {
+            return { accept: false, staleReason: "event_seq_out_of_range" };
+          }
         }
       } else {
         if (

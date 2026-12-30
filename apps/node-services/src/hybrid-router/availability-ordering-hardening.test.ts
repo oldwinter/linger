@@ -38,6 +38,17 @@ function silentLogger() {
   });
 }
 
+function postEvent(
+  app: ReturnType<typeof createHybridRouterApp>,
+  payload: Record<string, unknown>,
+) {
+  return app.request("/internal/v1/hybrid-router/availability-events", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
 const yieldEv = (
   extra: Record<string, unknown> = {},
 ): Parameters<AvailabilityOrderingGuard["acceptEvent"]>[0] => ({
@@ -113,7 +124,7 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
   it("blocks MAX_SAFE_INTEGER and excessive forward-jump poisoning in direct acceptEvent without latching cursors", () => {
     const guard = new AvailabilityOrderingGuard(5_000);
 
-    // Unanchored first event cannot jump straight to ceiling or huge counters.
+    // Cold-start events exceeding hard ceilings must reject without latching.
     expect(
       guard.acceptEvent(
         resumeEv({
@@ -127,7 +138,7 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
     expect(
       guard.acceptEvent(
         resumeEv({
-          generation: MAX_AVAILABILITY_GENERATION,
+          generation: MAX_AVAILABILITY_GENERATION + 1,
           eventSeq: 1,
           updatedAtMs: 100_000,
         }),
@@ -138,7 +149,7 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
       guard.acceptEvent(
         resumeEv({
           generation: 1,
-          eventSeq: MAX_AVAILABILITY_EVENT_SEQ,
+          eventSeq: MAX_AVAILABILITY_EVENT_SEQ + 1,
           updatedAtMs: 100_000,
         }),
         100_000,
@@ -208,12 +219,12 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
       ),
     ).toEqual({ accept: false, staleReason: "event_seq_out_of_range" });
 
-    // New epoch with excessive eventSeq must reject without latching generation either.
+    // New epoch with excessive eventSeq jump above anchor must reject without latching generation either.
     expect(
       guard.acceptEvent(
         resumeEv({
           generation: 6,
-          eventSeq: MAX_AVAILABILITY_EVENT_SEQ_JUMP + 1,
+          eventSeq: 10 + MAX_AVAILABILITY_EVENT_SEQ_JUMP + 1,
           updatedAtMs: 100_100,
         }),
         100_100,
@@ -263,6 +274,173 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
     ).toEqual({ accept: true });
   });
 
+  it("establishes cold-start baselines from long-running daemons over HTTP and fs_signal while still blocking post-anchor jump poisoning", async () => {
+    // 1. Cold-start HTTP: high generation (2000) and high eventSeq (50000) both anchor cleanly.
+    let clockMs = 200_000;
+    const ledger = createSavingsLedger({ logger: silentLogger() });
+    const bridgeGen = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+      now: () => clockMs,
+    });
+    const appGen = createHybridRouterApp({ ledger, runtimeBridge: bridgeGen });
+
+    const coldHighGen = await postEvent(appGen, {
+      kind: "memory_arbiter_yield",
+      generation: 2_000,
+      eventSeq: 1,
+      updatedAtMs: clockMs,
+    });
+    expect(coldHighGen.status).toBe(200);
+    expect(await coldHighGen.json()).toMatchObject({
+      applied: true,
+      ordering: { pushed_generation: 2_000, last_event_seq: 1 },
+      runtime_availability: { memoryArbiterYielded: true },
+    });
+
+    // 2. Cold-start HTTP with high eventSeq=50000, supporting global monotonic seq AND per-epoch reset.
+    const bridgeSeq = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+      now: () => clockMs,
+    });
+    const appSeq = createHybridRouterApp({ ledger, runtimeBridge: bridgeSeq });
+
+    const coldHighSeq = await postEvent(appSeq, {
+      kind: "memory_arbiter_yield",
+      generation: 5,
+      eventSeq: 50_000,
+      updatedAtMs: clockMs,
+    });
+    expect(coldHighSeq.status).toBe(200);
+    expect(await coldHighSeq.json()).toMatchObject({
+      applied: true,
+      ordering: { pushed_generation: 5, last_event_seq: 50_000 },
+      runtime_availability: { memoryArbiterYielded: true },
+    });
+
+    // Post-anchor poisoning jumps are rejected without latching.
+    clockMs = 200_050;
+    const poisonGenJump = await postEvent(appSeq, {
+      kind: "memory_arbiter_resume",
+      generation: 5_000,
+      eventSeq: 50_002,
+      updatedAtMs: clockMs,
+    });
+    expect(poisonGenJump.status).toBe(200);
+    expect(await poisonGenJump.json()).toMatchObject({
+      applied: false,
+      stale_reason: "generation_out_of_range",
+      ordering: { pushed_generation: 5, last_event_seq: 50_000 },
+    });
+
+    const poisonSeqJump = await postEvent(appSeq, {
+      kind: "memory_arbiter_resume",
+      generation: 5,
+      eventSeq: 90_000,
+      updatedAtMs: clockMs,
+    });
+    expect(poisonSeqJump.status).toBe(200);
+    expect(await poisonSeqJump.json()).toMatchObject({
+      applied: false,
+      stale_reason: "event_seq_out_of_range",
+      ordering: { pushed_generation: 5, last_event_seq: 50_000 },
+    });
+
+    // Next epoch with monotonic global seq (50000 -> 50001) and next epoch with reset seq (1) both succeed.
+    clockMs = 200_100;
+    const globalMonoNext = await postEvent(appSeq, {
+      kind: "memory_arbiter_resume",
+      generation: 6,
+      eventSeq: 50_001,
+      updatedAtMs: clockMs,
+    });
+    expect(globalMonoNext.status).toBe(200);
+    expect(await globalMonoNext.json()).toMatchObject({
+      applied: true,
+      ordering: { pushed_generation: 6, last_event_seq: 50_001 },
+      runtime_availability: { memoryArbiterYielded: false },
+    });
+
+    clockMs = 200_150;
+    const epochResetNext = await postEvent(appSeq, {
+      kind: "memory_arbiter_yield",
+      generation: 7,
+      eventSeq: 1,
+      updatedAtMs: clockMs,
+    });
+    expect(epochResetNext.status).toBe(200);
+    expect(await epochResetNext.json()).toMatchObject({
+      applied: true,
+      ordering: { pushed_generation: 7, last_event_seq: 1 },
+      runtime_availability: { memoryArbiterYielded: true },
+    });
+
+    // 3. Cold-start fs_signal with high generation/eventSeq yields immediately in <100ms.
+    const dir = await makeTempDir();
+    const signalFile = path.join(dir, "memory-arbiter-event.json");
+    const bridgeFs = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+    });
+    const syncer = startOmlxAvailabilitySync({
+      runtimeBridge: bridgeFs,
+      loopbackLlmUrl: "http://127.0.0.1:8000",
+      availabilityEventFile: signalFile,
+      environment: {},
+      pollIntervalMs: 60_000,
+      logger: silentLogger(),
+      fetchImpl: async () =>
+        Response.json({
+          status: "ok",
+          model_memory_used: 4 * 1024 ** 3,
+          models: [
+            {
+              id: "qwen3-8b-4bit",
+              model_type: "llm",
+              loaded: true,
+              memory_bytes: 4 * 1024 ** 3,
+            },
+          ],
+        }),
+    });
+    try {
+      await syncer.syncNow();
+      const tmp = `${signalFile}.tmp`;
+      await writeFile(
+        tmp,
+        JSON.stringify({
+          kind: "memory_arbiter_yield",
+          generation: 2_000,
+          eventSeq: 50_000,
+        }),
+        "utf8",
+      );
+      await rename(tmp, signalFile);
+      await new Promise<void>((resolve, reject) => {
+        const deadline = setTimeout(
+          () => reject(new Error("cold-start fs_signal yield timed out")),
+          95,
+        );
+        const check = (): void => {
+          if (bridgeFs.getAvailability().memoryArbiterYielded) {
+            clearTimeout(deadline);
+            resolve();
+            return;
+          }
+          setTimeout(check, 2);
+        };
+        check();
+      });
+      expect(bridgeFs.getAvailabilityOrdering()).toMatchObject({
+        pushedGeneration: 2_000,
+        lastEventSeq: 50_000,
+      });
+    } finally {
+      await syncer.stop();
+    }
+  });
+
   it("blocks HTTP POST poisoning with and without bearer auth while preserving PUT /availability replay protection", async () => {
     let clockMs = 100_000;
     const ledger = createSavingsLedger({ logger: silentLogger() });
@@ -274,19 +452,12 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
     // Loopback HTTP app with availabilityEventToken unset (reproduces unauthenticated loopback push).
     const app = createHybridRouterApp({ ledger, runtimeBridge });
 
-    const baselinePush = await app.request(
-      "/internal/v1/hybrid-router/availability-events",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "memory_arbiter_yield",
-          generation: 5,
-          eventSeq: 10,
-          updatedAtMs: 100_000,
-        }),
-      },
-    );
+    const baselinePush = await postEvent(app, {
+      kind: "memory_arbiter_yield",
+      generation: 5,
+      eventSeq: 10,
+      updatedAtMs: 100_000,
+    });
     expect(baselinePush.status).toBe(200);
     expect(runtimeBridge.getAvailability().memoryArbiterYielded).toBe(true);
 
@@ -305,32 +476,18 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
         updatedAtMs: 100_100,
       },
     ]) {
-      const res = await app.request(
-        "/internal/v1/hybrid-router/availability-events",
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(badPayload),
-        },
-      );
+      const res = await postEvent(app, badPayload);
       expect(res.status).toBe(400);
     }
 
     // Excessive jump below the parser ceiling is rejected cleanly by the guard without latching.
     clockMs = 100_100;
-    const jumpRes = await app.request(
-      "/internal/v1/hybrid-router/availability-events",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "memory_arbiter_resume",
-          generation: 500_000,
-          eventSeq: 1,
-          updatedAtMs: 100_100,
-        }),
-      },
-    );
+    const jumpRes = await postEvent(app, {
+      kind: "memory_arbiter_resume",
+      generation: 500_000,
+      eventSeq: 1,
+      updatedAtMs: 100_100,
+    });
     expect(jumpRes.status).toBe(200);
     expect(await jumpRes.json()).toMatchObject({
       applied: false,
@@ -358,19 +515,12 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
     expect(runtimeBridge.getAvailability().memoryArbiterYielded).toBe(false);
 
     // Stale pre-PUT push event is still rejected.
-    const staleReplay = await app.request(
-      "/internal/v1/hybrid-router/availability-events",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "memory_arbiter_yield",
-          generation: 5,
-          eventSeq: 9,
-          updatedAtMs: 99_900,
-        }),
-      },
-    );
+    const staleReplay = await postEvent(app, {
+      kind: "memory_arbiter_yield",
+      generation: 5,
+      eventSeq: 9,
+      updatedAtMs: 99_900,
+    });
     expect(staleReplay.status).toBe(200);
     expect(await staleReplay.json()).toMatchObject({
       applied: false,
@@ -380,19 +530,12 @@ describe("AvailabilityOrderingGuard counter bounds and forward-jump DoS resistan
 
     // Legitimate next-epoch event succeeds after both poison attempts and PUT /availability.
     clockMs = 100_200;
-    const nextLegit = await app.request(
-      "/internal/v1/hybrid-router/availability-events",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "memory_arbiter_yield",
-          generation: 6,
-          eventSeq: 1,
-          updatedAtMs: 100_200,
-        }),
-      },
-    );
+    const nextLegit = await postEvent(app, {
+      kind: "memory_arbiter_yield",
+      generation: 6,
+      eventSeq: 1,
+      updatedAtMs: 100_200,
+    });
     expect(nextLegit.status).toBe(200);
     expect(await nextLegit.json()).toMatchObject({
       applied: true,
@@ -776,6 +919,30 @@ describe("classifyTaskTier defensive fallback for untyped runtime callers", () =
       task: "interactive_chat",
       tier: "interactive_reasoning",
       hybridTaskKind: "interactive_chat",
+    });
+
+    // Explicit unknown task must not fall through to lower-tier modelCallKind or runKind.
+    expect(
+      classifyTaskTier({
+        task: "unknown" as RoutableTaskKind,
+        modelCallKind: "triage",
+      }),
+    ).toEqual({
+      task: "interactive_chat",
+      tier: "interactive_reasoning",
+      hybridTaskKind: "interactive_chat",
+    });
+
+    expect(
+      classifyTaskTier({
+        task: "unknown" as RoutableTaskKind,
+        modelCallKind: "triage",
+        effort: "high",
+      }),
+    ).toEqual({
+      task: "deep_coding",
+      tier: "interactive_reasoning",
+      hybridTaskKind: "deep_coding",
     });
 
     // Strict privacy posture remains fail-closed even with unknown programmatic task.
