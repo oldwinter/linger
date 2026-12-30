@@ -51,6 +51,8 @@ export function formatActionError(
     case "No mounted local vaults are available.":
     case "No mounted local vault is available.":
       return t(m.vaultNotFound);
+    case "VAULT_INVALID_RESPONSE":
+      return fallback;
     default:
       if (!code && message?.startsWith("Mounted vault not found: ")) {
         return t(m.vaultNotFound);

@@ -5,7 +5,7 @@ export function asNonEmptyString(value: unknown): string {
 
 /** Returns a finite non-negative integer count or the provided fallback. */
 export function finiteCountOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     ? value
     : fallback;
 }

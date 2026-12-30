@@ -86,6 +86,7 @@ export function CredentialVaultEntryDialog({
   const totpInputRef = useRef<HTMLInputElement | null>(null);
   const secretInputsRef = useRef<Set<HTMLInputElement>>(new Set());
   const savingRef = useRef(false);
+  const mountedRef = useRef(true);
   const [totpDigits, setTotpDigits] = useState<6 | 8>(
     editingEntry?.totp_digits === 8 ? 8 : 6,
   );
@@ -119,8 +120,10 @@ export function CredentialVaultEntryDialog({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     const inputs = secretInputsRef.current;
     return () => {
+      mountedRef.current = false;
       for (const el of inputs) {
         el.value = "";
       }
@@ -184,26 +187,36 @@ export function CredentialVaultEntryDialog({
     try {
       await onSave(input);
       clearSecretInputs();
-      onClose();
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (cause) {
       // Preserve typed password / TOTP inputs on save failure so the user can
       // fix validation or network errors and retry without re-typing secrets.
-      setError(errorMessage(cause) || t(uxr.vaultSaveFailedFallback));
+      if (mountedRef.current) {
+        setError(errorMessage(cause) || t(uxr.vaultSaveFailedFallback));
+      }
     } finally {
       savingRef.current = false;
       setBusy(false);
     }
   }
 
+  const handleClose = () => {
+    if (savingRef.current || busy) return;
+    onClose();
+  };
+
   return (
     <ModalDialog
+      closeDisabled={busy}
       description={t(m.dialogDescription)}
       footer={
         <div className="flex items-center justify-end gap-2">
           <Button
             data-voice-risk="never"
             disabled={busy}
-            onClick={onClose}
+            onClick={handleClose}
             size="compact"
             tone="secondary"
             type="button"
@@ -222,7 +235,7 @@ export function CredentialVaultEntryDialog({
           </Button>
         </div>
       }
-      onClose={onClose}
+      onClose={handleClose}
       size="md"
       title={isEditing ? t(m.dialogEditTitle) : t(m.dialogAddTitle)}
     >

@@ -41,6 +41,7 @@ import {
 } from "./desktop-bridge";
 import { vaultErrorMessage } from "./vault-error";
 import {
+  bridgeInstanceKey,
   isBridgeActionRefused,
   isValidSavedVaultEntry,
   normalizeRevealedSecret,
@@ -119,9 +120,25 @@ export function LocalCredentialVaultSection({
   bridgeOverride,
   highlight = false,
 }: LocalCredentialVaultSectionProps = {}) {
-  const t = useT();
   const bridge =
     bridgeOverride !== undefined ? bridgeOverride : desktopCredentialVault();
+  return (
+    <LocalCredentialVaultSectionBody
+      bridge={bridge}
+      highlight={highlight}
+      key={bridgeInstanceKey(bridge)}
+    />
+  );
+}
+
+function LocalCredentialVaultSectionBody({
+  bridge,
+  highlight,
+}: {
+  readonly bridge: DesktopCredentialVaultBridge | null | undefined;
+  readonly highlight: boolean;
+}) {
+  const t = useT();
   const sectionRef = useRef<HTMLElement>(null);
 
   const [status, setStatus] = useState<CredentialVaultStatus | null>(null);
@@ -150,6 +167,7 @@ export function LocalCredentialVaultSection({
   const [revealingRef, setRevealingRef] = useState<string | null>(null);
 
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogSessionId, setDialogSessionId] = useState(0);
   const [editingEntry, setEditingEntry] =
     useState<CredentialVaultEntrySummary | null>(null);
   const [editingSecret, setEditingSecret] =
@@ -161,16 +179,14 @@ export function LocalCredentialVaultSection({
   const mountedRef = useRef(true);
   const loadingRef = useRef(false);
   const loadSeqRef = useRef(0);
+  const dialogSessionRef = useRef(0);
   const revealingIdsRef = useRef<Set<string>>(new Set());
   const openingEditRef = useRef(false);
   const mutatingRef = useRef(false);
-  const inFlightSaveRef = useRef<Promise<CredentialVaultEntrySummary> | null>(
-    null,
-  );
 
   const loadVault = useCallback(
     async (options?: { readonly force?: boolean }) => {
-      if (!bridge) {
+      if (!bridge || !mountedRef.current) {
         loadSeqRef.current += 1;
         loadingRef.current = false;
         setLoading(false);
@@ -267,7 +283,8 @@ export function LocalCredentialVaultSection({
     });
   }, [entries, kindFilter, searchQuery]);
 
-  async function handleToggleReveal(vaultRef: string) {
+  async function handleToggleReveal(entry: CredentialVaultEntrySummary) {
+    const vaultRef = entry.vault_ref;
     if (!bridge || revealingIdsRef.current.has(vaultRef)) return;
     if (revealed[vaultRef]) {
       setRevealed((prev) => {
@@ -283,7 +300,10 @@ export function LocalCredentialVaultSection({
     try {
       const rawSecret: unknown = await bridge.reveal(vaultRef);
       if (!mountedRef.current) return;
-      const secret = normalizeRevealedSecret(rawSecret);
+      const secret = normalizeRevealedSecret(rawSecret, {
+        vaultRef,
+        kind: entry.kind,
+      });
       if (secret) {
         const revealedAt = Date.now();
         setTotpNowMs(revealedAt);
@@ -313,8 +333,18 @@ export function LocalCredentialVaultSection({
     try {
       const rawSecret: unknown = await bridge.reveal(entry.vault_ref);
       if (!mountedRef.current) return;
-      setEditingSecret(normalizeRevealedSecret(rawSecret));
+      const secret = normalizeRevealedSecret(rawSecret, {
+        vaultRef: entry.vault_ref,
+        kind: entry.kind,
+      });
+      if (!secret) {
+        setError(vaultErrorMessage(rawSecret, m.actionError));
+        return;
+      }
+      setEditingSecret(secret);
       setEditingEntry(entry);
+      dialogSessionRef.current += 1;
+      setDialogSessionId(dialogSessionRef.current);
       setDialogOpen(true);
     } catch (cause) {
       if (mountedRef.current) {
@@ -327,45 +357,31 @@ export function LocalCredentialVaultSection({
 
   async function handleSaveEntry(input: CredentialVaultSaveInput) {
     if (!bridge) throw new Error(t(m.serviceUnavailable));
-    if (inFlightSaveRef.current) return inFlightSaveRef.current;
-    const task = (async () => {
-      let saved: CredentialVaultEntrySummary;
-      try {
-        const candidate: unknown = await bridge.save(input);
-        if (!isValidSavedVaultEntry(candidate)) {
-          throw new Error(
-            t(vaultErrorMessage(candidate, uxr.vaultSaveFailedFallback)),
-          );
-        }
-        saved = candidate;
-      } catch (cause) {
+    let saved: CredentialVaultEntrySummary;
+    try {
+      const candidate: unknown = await bridge.save(input);
+      if (!isValidSavedVaultEntry(candidate)) {
         throw new Error(
-          t(vaultErrorMessage(cause, uxr.vaultSaveFailedFallback)),
-          {
-            cause,
-          },
+          t(vaultErrorMessage(candidate, uxr.vaultSaveFailedFallback)),
         );
       }
-      const savedRef = saved.vault_ref;
-      if (mountedRef.current) {
-        setRevealed((prev) => {
-          if (!prev[savedRef]) return prev;
-          const next = { ...prev };
-          delete next[savedRef];
-          return next;
-        });
-      }
-      await loadVault({ force: true });
-      return saved;
-    })();
-    inFlightSaveRef.current = task;
-    try {
-      return await task;
-    } finally {
-      if (inFlightSaveRef.current === task) {
-        inFlightSaveRef.current = null;
-      }
+      saved = candidate;
+    } catch (cause) {
+      throw new Error(
+        t(vaultErrorMessage(cause, uxr.vaultSaveFailedFallback)),
+        { cause },
+      );
     }
+    if (!mountedRef.current) return saved;
+    const savedRef = saved.vault_ref;
+    setRevealed((prev) => {
+      if (!prev[savedRef]) return prev;
+      const next = { ...prev };
+      delete next[savedRef];
+      return next;
+    });
+    await loadVault({ force: true });
+    return saved;
   }
 
   async function handleDelete(vaultRef: string) {
@@ -469,6 +485,8 @@ export function LocalCredentialVaultSection({
               onClick={() => {
                 setEditingEntry(null);
                 setEditingSecret(null);
+                dialogSessionRef.current += 1;
+                setDialogSessionId(dialogSessionRef.current);
                 setDialogOpen(true);
               }}
               size="compact"
@@ -762,9 +780,7 @@ export function LocalCredentialVaultSection({
                           aria-pressed={isRevealed}
                           data-voice-risk="never"
                           loading={revealingRef === entry.vault_ref}
-                          onClick={() =>
-                            void handleToggleReveal(entry.vault_ref)
-                          }
+                          onClick={() => void handleToggleReveal(entry)}
                           size="compact"
                           tone="secondary"
                           type="button"
@@ -956,7 +972,9 @@ export function LocalCredentialVaultSection({
           initialContactFields={editingSecret?.contact_fields}
           initialNotes={editingSecret?.notes}
           initialUsername={editingSecret?.username}
+          key={dialogSessionId}
           onClose={() => {
+            if (dialogSessionRef.current !== dialogSessionId) return;
             setDialogOpen(false);
             setEditingEntry(null);
             setEditingSecret(null);

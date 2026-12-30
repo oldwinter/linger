@@ -5,7 +5,7 @@ import { credentialVaultMessages as m } from "./credential-vault.messages";
 const OFFLINE_ERRNO_RE =
   /\b(?:ENOENT|ECONNREFUSED|ENOTSOCK|EPIPE)\b|\\\\\.\\pipe\\/u;
 const UNSAFE_BRIDGE_OR_RUNTIME_RE =
-  /Error invoking remote method|DaemonControlRequestError|\b(?:ENOENT|ECONNREFUSED|ENOTSOCK|EPIPE)\b|\.sock\b|\\\\\.\\pipe\\|\b(?:TypeError|ReferenceError|SyntaxError):|Cannot read propert/u;
+  /Error invoking remote method|DaemonControlRequestError|\b(?:credential-vault|local-vaults|local-daemon|desktop-bridge|secure-form|ipc-main)\.[A-Za-z0-9_-]+\b|\b(?:ENOENT|ECONNREFUSED|ENOTSOCK|EPIPE|EACCES|EPERM|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EISDIR|ENOTDIR|EROFS|EBUSY|EMFILE|ENOSPC|EADDRINUSE|EADDRNOTAVAIL|EAI_AGAIN)\b|\.sock\b|\\\\\.\\pipe\\|\\\\[A-Za-z0-9._-]+\\[^\s'"]+|(?:^|[\s'"(:=])[A-Za-z]:[\\/][^\s'"]+|(?:^|[\s'"(:=])~\/[^\s'"]+|(?:^|[\s'"(:=])\/(?!\/)(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+|(?:^|[\s'"(:=])\/\.[A-Za-z0-9._-]+|\b(?:TypeError|ReferenceError|SyntaxError|RangeError):|Cannot (?:read|destructure) propert|\bis not a function\b/u;
 
 /**
  * Maps Desktop credential-vault IPC / daemon failures to localized user-facing

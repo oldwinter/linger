@@ -804,4 +804,115 @@ describe("Universal Queue / Steer Composer", () => {
     });
     resolveSteer();
   });
+
+  it("does not restore room A draft into room B when room switches while cancel invalidations are pending", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const restoreDraft = vi.fn(() => true);
+    let resolveInvalidation!: () => void;
+    let holdInvalidation = false;
+    const origInvalidate = queryClient.invalidateQueries.bind(queryClient);
+    vi.spyOn(queryClient, "invalidateQueries").mockImplementation((...args) => {
+      if (holdInvalidation) {
+        return new Promise<void>((resolve) => {
+          const prev = resolveInvalidation;
+          resolveInvalidation = () => {
+            prev?.();
+            resolve();
+          };
+        });
+      }
+      return origInvalidate(...args);
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/queued-messages",
+      ({ params }) => ({
+        items:
+          params.roomId === "room-a"
+            ? [
+                makeQueuedItem({
+                  message_id: "qmsg-a1",
+                  raw_message: "draft A 1",
+                  room_id: "room-a",
+                }),
+              ]
+            : [],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel",
+      ({ params }) => {
+        holdInvalidation = true;
+        return {
+          canceled_count: 1,
+          message_id: params.messageId ?? "qmsg-a1",
+          status: "canceled" as const,
+        };
+      },
+    );
+
+    const outcomes: string[] = [];
+    function SwitchableCancelHarness({
+      activeRoomId,
+    }: {
+      activeRoomId: string;
+    }) {
+      const queued = useRoomQueuedMessages({
+        client: runtime.client,
+        roomId: activeRoomId,
+        runStatuses: [makeRunStatus({ room_id: activeRoomId })],
+        tenantId: TENANT_ID,
+      });
+      return (
+        <QueuedMessagesBar
+          actionError={queued.actionError}
+          currentActorId="actor-alice"
+          items={queued.visibleItems}
+          onCancel={async (id) => {
+            const outcome = await queued.cancelMessage(id);
+            outcomes.push(outcome);
+            return outcome;
+          }}
+          onDismissError={queued.dismissError}
+          onRestoreDraft={restoreDraft}
+          onSteer={queued.steerMessage}
+          pendingActionByMessageId={queued.pendingActionByMessageId}
+          showTargetAgents
+        />
+      );
+    }
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <SwitchableCancelHarness activeRoomId="room-a" />
+      </QueryClientProvider>,
+    );
+
+    const cancelBtn = await screen.findByTestId(
+      "queued-message-cancel-qmsg-a1",
+    );
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(holdInvalidation).toBe(true));
+
+    // Switch room in-place while post-cancel query invalidations are still pending.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <SwitchableCancelHarness activeRoomId="room-b" />
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      resolveInvalidation();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(outcomes).toEqual(["stale_room"]));
+    expect(restoreDraft).not.toHaveBeenCalled();
+  });
 });

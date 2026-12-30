@@ -29,6 +29,7 @@ import {
   OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
 } from "../composer-context-gauge";
 import { RoomNoticeRow } from "../room-notice-row";
+import { ContextCompactionFooter } from "./context-compaction-footer";
 
 const actor = {
   id: "agent",
@@ -530,3 +531,101 @@ it("deduplicates same-tick double-clicks on Retry compaction now and threshold p
   );
   expect(configureCalls).toBe(1);
 });
+
+it.each(["resolve", "reject"] as const)(
+  "keeps room B compaction lock intact when room A settles (%s) after an in-place room switch",
+  async (roomAOutcome) => {
+    const { server, client } = createTestTeamHubRuntime();
+    const cache = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const postOrder: string[] = [];
+    const deferredByRoom = new Map<
+      string,
+      { resolve: () => void; reject: (err: Error) => void }
+    >();
+
+    server.on("POST", "/v0/rooms/{roomId}/context-compact", ({ params }) => {
+      const targetRoom = params.roomId ?? "";
+      postOrder.push(targetRoom);
+      return new Promise<Response>((resolve, reject) => {
+        deferredByRoom.set(targetRoom, {
+          resolve: () => resolve(Response.json({ status: "compacted" })),
+          reject,
+        });
+      });
+    });
+
+    const baseEntry = {
+      agent_actor_id: "agent",
+      agent_display_name: "Assistant",
+      runtime_type: "codex" as const,
+      availability: "exact" as const,
+      model: "test",
+      context_window: 10000,
+      compaction_count: 0,
+      can_manage_compaction: true,
+      pi_threshold_control: false,
+      is_local: false,
+      instruction_tier: "minimal" as const,
+    };
+
+    const view = render(
+      <QueryClientProvider client={cache}>
+        <ContextCompactionFooter
+          client={client}
+          entry={baseEntry}
+          inspectingThreshold={false}
+          roomId="room-a"
+          tenantId="tenant"
+          working={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btnA = screen.getByRole("button", { name: "Compact context now" });
+    btnA.click();
+    await waitFor(() => expect(postOrder).toEqual(["room-a"]));
+
+    view.rerender(
+      <QueryClientProvider client={cache}>
+        <ContextCompactionFooter
+          client={client}
+          entry={baseEntry}
+          inspectingThreshold={false}
+          roomId="room-b"
+          tenantId="tenant"
+          working={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btnB = screen.getByRole("button", { name: "Compact context now" });
+    btnB.click();
+    await waitFor(() => expect(postOrder).toEqual(["room-a", "room-b"]));
+
+    // Settle room A while room B is still pending, then immediately click B again.
+    await act(async () => {
+      if (roomAOutcome === "resolve") {
+        deferredByRoom.get("room-a")!.resolve();
+      } else {
+        deferredByRoom.get("room-a")!.reject(new Error("room-a failed"));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    btnB.click();
+    expect(postOrder).toEqual(["room-a", "room-b"]);
+
+    await act(async () => {
+      deferredByRoom.get("room-b")!.resolve();
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Compact context now" }),
+      ).toBeEnabled(),
+    );
+    expect(postOrder).toEqual(["room-a", "room-b"]);
+  },
+);

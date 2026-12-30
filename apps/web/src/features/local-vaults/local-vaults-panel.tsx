@@ -29,6 +29,7 @@ import { dateTimeFormat } from "@/lib/date-format";
 
 import {
   filterLocalVaultStatuses,
+  finiteNonNegativeInt,
   listMountedLocalVaults,
   reindexMountedLocalVault,
   updateMountedLocalVaultAccess,
@@ -48,12 +49,6 @@ import {
 
 export const localVaultsQueryKey = (tenantId: string, computerId?: string) =>
   ["local-vaults", tenantId, computerId ?? "desktop"] as const;
-
-function safeVaultStatCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : 0;
-}
 
 function indexInstant(value: string | undefined) {
   if (typeof value !== "string") return null;
@@ -164,7 +159,7 @@ function LocalVaultsPanelBody({
   const isVaultsReady =
     !vaultsQuery.isPending &&
     !vaultsQuery.isError &&
-    vaultsQuery.data?.online !== false &&
+    vaultsQuery.data?.online === true &&
     vaultsQuery.data?.supported !== false;
 
   const refreshVaults = async (
@@ -377,7 +372,7 @@ function LocalVaultsPanelBody({
             <span>{t(commonMessages.retry)}</span>
           </Button>
         </div>
-      ) : vaultsQuery.data?.online === false ? (
+      ) : vaultsQuery.data?.online !== true ? (
         <div
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-4 text-xs"
           data-local-vaults-offline="true"
@@ -555,17 +550,17 @@ function LocalVaultsPanelBody({
                     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
                       <span>
                         {t(m.noteCountLabel, {
-                          count: safeVaultStatCount(vault.note_count),
+                          count: finiteNonNegativeInt(vault.note_count),
                         })}
                       </span>
                       <span>
                         {t(m.wikilinkCountLabel, {
-                          count: safeVaultStatCount(vault.link_count),
+                          count: finiteNonNegativeInt(vault.link_count),
                         })}
                       </span>
                       <span>
                         {t(m.tagCountLabel, {
-                          count: safeVaultStatCount(vault.tag_count),
+                          count: finiteNonNegativeInt(vault.tag_count),
                         })}
                       </span>
                       {indexedAt ? (

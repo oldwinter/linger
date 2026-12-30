@@ -17,6 +17,8 @@ import {
   isValidFilterPath,
   MAX_RATE_LIMIT_PER_HOUR,
   MIN_RATE_LIMIT_PER_HOUR,
+  normalizeWebhookPickFields,
+  normalizeWebhookWhereRules,
   parseFilterScalarForPath,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
@@ -77,9 +79,8 @@ export function WebhookFormDialog({
 }: WebhookFormDialogProps) {
   const t = useT();
   const isEditing = Boolean(editing);
-  const nextRuleCounter = useRef(
-    Array.isArray(editing?.filters?.where) ? editing.filters.where.length : 0,
-  );
+  const initialWhereRules = normalizeWebhookWhereRules(editing?.filters?.where);
+  const nextRuleCounter = useRef(initialWhereRules.length);
   const submittingRef = useRef(false);
 
   const nameId = useId();
@@ -113,18 +114,10 @@ export function WebhookFormDialog({
   );
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
   const [whereRules, setWhereRules] = useState<WhereRuleDraft[]>(() =>
-    whereRulesToDrafts(
-      Array.isArray(editing?.filters?.where)
-        ? editing.filters.where
-        : undefined,
-    ),
+    whereRulesToDrafts(initialWhereRules),
   );
   const [pickText, setPickText] = useState(() =>
-    Array.isArray(editing?.filters?.pick)
-      ? editing.filters.pick
-          .filter((entry): entry is string => typeof entry === "string")
-          .join(", ")
-      : "",
+    normalizeWebhookPickFields(editing?.filters?.pick).join(", "),
   );
   const [subjectFrom, setSubjectFrom] = useState(
     typeof editing?.filters?.subject_from === "string"

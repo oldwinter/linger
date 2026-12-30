@@ -14,6 +14,7 @@ import uxA11yW2ZhCN from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import uxResilienceSecurityZhCN from "@/i18n/locales/lingerx/ux-resilience-security.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
+import { CredentialVaultEntryDialog } from "./credential-vault-entry-dialog";
 import type {
   CredentialVaultEntrySummary,
   CredentialVaultRevealedSecret,
@@ -744,5 +745,258 @@ describe("LocalCredentialVaultSection", () => {
       ),
     ).toBeVisible();
     expect(screen.getByText("ERP Production")).toBeVisible();
+  });
+
+  it("blocks dialog dismissal while a save is pending and never lets an unmounted dialog close or discard a second entry", async () => {
+    const savedTitles: string[] = [];
+    let resolveFirstSave!: (entry: CredentialVaultEntrySummary) => void;
+    const bridge = makeBridge();
+    vi.mocked(bridge.save)
+      .mockImplementationOnce(
+        (input) =>
+          new Promise((resolve) => {
+            savedTitles.push(input.title);
+            resolveFirstSave = resolve;
+          }),
+      )
+      .mockImplementationOnce(async (input) => {
+        savedTitles.push(input.title);
+        return {
+          ...makeEntries()[0]!,
+          vault_ref: "vault_second_entry",
+          title: input.title,
+          domains: input.domains,
+        };
+      });
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("ERP Production");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add entry" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByLabelText("Entry name"), {
+      target: { value: "QA Vault" },
+    });
+    fireEvent.change(dialog.getByLabelText(/^Bound site domains/), {
+      target: { value: "qa.example.com" },
+    });
+    fireEvent.change(dialog.getByLabelText("Password"), {
+      target: { value: "FirstSecret!1" },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Save encrypted" }));
+
+    await waitFor(() => expect(bridge.save).toHaveBeenCalledTimes(1));
+    // Header Close and footer Cancel MUST both be disabled while saving so
+    // the dialog cannot be dismissed mid-save and drop a subsequent entry.
+    const closeBtn = dialog.getByRole("button", { name: "Close" });
+    const cancelBtn = dialog.getByRole("button", { name: "Cancel" });
+    expect(closeBtn).toBeDisabled();
+    expect(cancelBtn).toBeDisabled();
+    fireEvent.click(closeBtn);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    resolveFirstSave({
+      ...makeEntries()[0]!,
+      vault_ref: "vault_qa",
+      title: "QA Vault",
+      domains: ["qa.example.com"],
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "Add entry" }));
+    const secondDialog = within(screen.getByRole("dialog"));
+    fireEvent.change(secondDialog.getByLabelText("Entry name"), {
+      target: { value: "Second entry" },
+    });
+    fireEvent.change(secondDialog.getByLabelText(/^Bound site domains/), {
+      target: { value: "second.example.com" },
+    });
+    fireEvent.change(secondDialog.getByLabelText("Password"), {
+      target: { value: "SecondSecret!2" },
+    });
+    fireEvent.click(
+      secondDialog.getByRole("button", { name: "Save encrypted" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(savedTitles).toEqual(["QA Vault", "Second entry"]);
+
+    // Standalone dialog unmount guard: settling a pending save after unmount
+    // must never invoke onClose (which could close a newly opened dialog).
+    let resolveDetached!: (entry: CredentialVaultEntrySummary) => void;
+    const onClose = vi.fn();
+    const detached = render(
+      <CredentialVaultEntryDialog
+        editingEntry={null}
+        onClose={onClose}
+        onSave={() =>
+          new Promise((resolve) => {
+            resolveDetached = resolve;
+          })
+        }
+      />,
+    );
+    const detachedDialog = within(screen.getByRole("dialog"));
+    fireEvent.change(detachedDialog.getByLabelText("Entry name"), {
+      target: { value: "Detached" },
+    });
+    fireEvent.change(detachedDialog.getByLabelText(/^Bound site domains/), {
+      target: { value: "detached.example.com" },
+    });
+    fireEvent.click(
+      detachedDialog.getByRole("button", { name: "Save encrypted" }),
+    );
+    await waitFor(() =>
+      expect(
+        detachedDialog.getByRole("button", { name: "Close" }),
+      ).toBeDisabled(),
+    );
+    detached.unmount();
+    resolveDetached(makeEntries()[0]!);
+    await Promise.resolve();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("rejects mismatched or malformed reveal payloads and blocks Edit from opening without valid revealed state", async () => {
+    const bridge = makeBridge();
+    vi.mocked(bridge.reveal)
+      .mockResolvedValueOnce({
+        vault_ref: "vault_other",
+        kind: "login",
+        password: "synthetic-other-secret",
+      })
+      .mockResolvedValueOnce({
+        vault_ref: "vault_erp_prod",
+        kind: "totp",
+        totp_code: "123456",
+      })
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({
+        vault_ref: "vault_other",
+        kind: "login",
+        username: "other@acme.com",
+        notes: "wrong entry notes",
+      });
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("ERP Production");
+
+    // 1. Cross-entry reveal payload must never display another entry's secret.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not complete the vault action. Please try again.",
+    );
+    expect(
+      document.querySelector(
+        '[data-credential-vault-revealed="vault_erp_prod"]',
+      ),
+    ).toBeNull();
+    expect(screen.queryByText("synthetic-other-secret")).toBeNull();
+
+    // 2. Kind-mismatched reveal payload fails closed too.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("123456")).toBeNull();
+
+    // 3. Edit with reveal() -> null fails closed (never opens dialog that could erase private notes).
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Could not complete the vault action. Please try again.",
+    );
+
+    // 4. Edit with cross-entry vault_ref fails closed too.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(4));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bridge.save).not.toHaveBeenCalled();
+  });
+
+  it("isolates late save and delete mutations when switching bridge instances so old entries never replace the active bridge", async () => {
+    const entryA = makeEntries()[0]!;
+    const entryB: CredentialVaultEntrySummary = {
+      ...entryA,
+      vault_ref: "vault_b_current",
+      title: "B current",
+      domains: ["b.example.com"],
+    };
+
+    // Case 1: pending save on bridge A settles after switching to bridge B.
+    let resolveSaveA!: (entry: CredentialVaultEntrySummary) => void;
+    const bridgeA1 = makeBridge([entryA]);
+    vi.mocked(bridgeA1.save).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSaveA = resolve;
+        }),
+    );
+    const bridgeB1 = makeBridge([entryB]);
+
+    const view1 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridgeA1} />,
+    );
+    await screen.findByText("ERP Production");
+    fireEvent.click(screen.getByRole("button", { name: "Add entry" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByLabelText("Entry name"), {
+      target: { value: "Late Save A" },
+    });
+    fireEvent.change(dialog.getByLabelText(/^Bound site domains/), {
+      target: { value: "a.example.com" },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Save encrypted" }));
+    await waitFor(() => expect(bridgeA1.save).toHaveBeenCalledTimes(1));
+
+    view1.rerender(<LocalCredentialVaultSection bridgeOverride={bridgeB1} />);
+    expect(await screen.findByText("B current")).toBeVisible();
+
+    resolveSaveA(entryA);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bridgeA1.list).toHaveBeenCalledTimes(1);
+    expect(bridgeB1.list).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("B current")).toBeVisible();
+    expect(screen.queryByText("ERP Production")).toBeNull();
+    view1.unmount();
+
+    // Case 2: pending delete on bridge A settles after switching to bridge B.
+    let resolveDeleteA!: (res: { ok: boolean }) => void;
+    const bridgeA2 = makeBridge([entryA]);
+    vi.mocked(bridgeA2.delete).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDeleteA = resolve;
+        }),
+    );
+    const bridgeB2 = makeBridge([entryB]);
+
+    const view2 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridgeA2} />,
+    );
+    await screen.findByText("ERP Production");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete ERP Production" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm delete ERP Production" }),
+    );
+    await waitFor(() => expect(bridgeA2.delete).toHaveBeenCalledTimes(1));
+
+    view2.rerender(<LocalCredentialVaultSection bridgeOverride={bridgeB2} />);
+    expect(await screen.findByText("B current")).toBeVisible();
+
+    resolveDeleteA({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bridgeA2.list).toHaveBeenCalledTimes(1);
+    expect(bridgeB2.list).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("B current")).toBeVisible();
+    expect(screen.queryByText("ERP Production")).toBeNull();
   });
 });

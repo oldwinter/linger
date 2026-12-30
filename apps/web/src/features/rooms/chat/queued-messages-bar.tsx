@@ -70,6 +70,7 @@ export function QueuedMessagesBar({
   const expertMode = useInterfaceMode()?.simple === false;
   const pendingIdsRef = useRef<Set<string>>(new Set());
   const restoredIdsRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
   const [recoveryMsgs, setRecoveryMsgs] = useState<
     typeof recoveryLingerxMessages | null
   >(null);
@@ -86,13 +87,21 @@ export function QueuedMessagesBar({
       )
     : [];
   const hasItems = safeItems.length > 0;
+  const activeRoomId = safeItems[0]?.room_id;
+  const activeRoomIdRef = useRef<string | undefined>(activeRoomId);
 
   useEffect(() => {
+    mountedRef.current = true;
     const pendingIds = pendingIdsRef.current;
     return () => {
+      mountedRef.current = false;
       pendingIds.clear();
     };
   }, []);
+
+  useEffect(() => {
+    activeRoomIdRef.current = activeRoomId;
+  }, [activeRoomId]);
 
   useEffect(() => {
     if (!hasItems || recoveryMsgs) return;
@@ -111,7 +120,6 @@ export function QueuedMessagesBar({
     };
   }, [hasItems, recoveryMsgs]);
 
-  const activeRoomId = safeItems[0]?.room_id;
   const visibleFallback =
     fallback &&
     (!activeRoomId || !fallback.roomId || fallback.roomId === activeRoomId)
@@ -142,6 +150,14 @@ export function QueuedMessagesBar({
         onCancel(item.message_id),
         loadRecoveryModule(),
       ]);
+      if (!mountedRef.current) return;
+      if (
+        item.room_id &&
+        activeRoomIdRef.current &&
+        activeRoomIdRef.current !== item.room_id
+      ) {
+        return;
+      }
       const next = mod.applyWithdrawnDraftRecovery({
         itemId: item.message_id,
         onDismiss: () => setFallback(null),

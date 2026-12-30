@@ -18,7 +18,12 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { WebhookFormDialog } from "./webhook-form-dialog";
-import type { WebhookEndpoint } from "./webhook-queries";
+import {
+  buildWebhookFilterPatch,
+  whereRulesToDrafts,
+  type WebhookEndpoint,
+  type WebhookWhereRule,
+} from "./webhook-queries";
 
 afterEach(() => {
   cleanup();
@@ -139,4 +144,119 @@ it("renders WebhookFormDialog cleanly when room members, rooms, or agents contai
   expect(await screen.findByRole("option", { name: "Ops Bot" })).toBeVisible();
   expect(screen.getByRole("option", { name: "ops-handle" })).toBeVisible();
   expect(screen.queryByRole("option", { name: "Alice" })).toBeNull();
+});
+
+it("edits and saves fetched webhooks whose filters.where or filters.pick contain null entries without throwing", async () => {
+  expect(
+    whereRulesToDrafts([
+      null as unknown as WebhookWhereRule,
+      { op: "eq", path: "action", value: "opened" },
+    ]),
+  ).toEqual([
+    {
+      id: "rule-0-action",
+      op: "eq",
+      path: "action",
+      valueText: "opened",
+    },
+  ]);
+  expect(
+    buildWebhookFilterPatch(
+      {
+        pick: [null as unknown as string, "action"],
+        where: [
+          null as unknown as WebhookWhereRule,
+          { op: "eq", path: "action", value: "opened" },
+        ],
+      },
+      {
+        pick: ["action"],
+        where: [{ op: "eq", path: "action", value: "opened" }],
+      },
+    ),
+  ).toBeUndefined();
+
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const endpoint: WebhookEndpoint = {
+    id: "wh_null_filters_edit",
+    tenant_id: tenantId,
+    name: "Null Filter Hook",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: true,
+    filters: {
+      pick: [null as unknown as string, "action"],
+      where: [
+        null as unknown as WebhookWhereRule,
+        { op: "eq", path: "action", value: "opened" },
+      ],
+    },
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_null_filters_edit",
+  };
+
+  let capturedPatch: Record<string, unknown> | null = null;
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [endpoint],
+  }));
+  runtime.server.on(
+    "PATCH",
+    "/v0/tenants/{tenantId}/webhooks/{hookId}",
+    ({ body }) => {
+      capturedPatch = body as Record<string, unknown>;
+      return {
+        ...endpoint,
+        name: "Null Filter Hook Updated",
+        filters: {
+          pick: ["action"],
+          where: [{ op: "eq", path: "action", value: "opened" }],
+        },
+      };
+    },
+  );
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AutomationsWebhooksTab tenantId={tenantId} />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText("Null Filter Hook")).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Edit Null Filter Hook" }),
+  );
+
+  const editDialog = within(
+    await screen.findByRole("dialog", { name: "Edit webhook" }),
+  );
+  expect(editDialog.getByLabelText("JSON path")).toHaveValue("action");
+  expect(editDialog.getByDisplayValue("opened")).toBeVisible();
+  expect(editDialog.getByLabelText("Endpoint name")).toHaveValue(
+    "Null Filter Hook",
+  );
+
+  fireEvent.change(editDialog.getByLabelText("Endpoint name"), {
+    target: { value: "Null Filter Hook Updated" },
+  });
+  fireEvent.click(editDialog.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => expect(capturedPatch).not.toBeNull());
+  expect(capturedPatch).toEqual(
+    expect.objectContaining({
+      name: "Null Filter Hook Updated",
+    }),
+  );
 });

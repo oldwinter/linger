@@ -1177,4 +1177,33 @@ describe("AgentExternalChannelsSection", () => {
     expect(screen.getByText("0 / 200 active")).toBeVisible();
     expect(screen.queryByText(/undefined/i)).toBeNull();
   });
+
+  it("rejects fractional active_count and max_active values instead of displaying decimal counts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () => ({
+          active_count: 0.5,
+          items: [],
+          max_active: 3.25,
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({ items: [] }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+        () => ({ items: [] }),
+      );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("0 / 200 active")).toBeVisible();
+    expect(screen.queryByText(/0\.5|3\.25/)).toBeNull();
+  });
 });

@@ -8,7 +8,11 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DesktopCredentialVaultBridge } from "@/features/credential-vault/desktop-bridge";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  readTeamHubError,
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
@@ -739,4 +743,96 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
       /Cannot read properties|TypeError/,
     );
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes filesystem paths, errno codes, and IPC method names inside typed TeamHubError and TeamHubTransportError across Decline and Fill in %s",
+    async (language) => {
+      await setLanguage(language);
+      const fallbackText =
+        language === "zh-CN"
+          ? zhCN.secureForm.failedReceipt
+          : "Secure form fill could not complete";
+      const unsafePayloads = [
+        "EACCES C:\\Users\\alice\\vault.db",
+        "ETIMEDOUT /home/alice/.lingerx/private",
+        "credential-vault.submitSecureForm",
+      ] as const;
+
+      for (const payload of unsafePayloads) {
+        const parsedServerError = await readTeamHubError(
+          new Response(
+            JSON.stringify({
+              error: { code: "CONFLICT", message: payload },
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 409,
+            },
+          ),
+        );
+        const transportError = new TeamHubTransportError(payload);
+
+        for (const typedError of [parsedServerError, transportError]) {
+          // 1. Decline path
+          const declineView = render(
+            <SecureFormDecision
+              bridgeOverride={makeMockBridge()}
+              card={makeSecureFormCard()}
+              currentActorId={owner.id}
+              messageId="msg_typed_decline"
+              onDecision={vi.fn().mockRejectedValueOnce(typedError)}
+            />,
+          );
+          fireEvent.click(
+            screen.getByRole("button", {
+              name:
+                language === "zh-CN"
+                  ? zhCN.secureForm.declineAction
+                  : "Decline",
+            }),
+          );
+          const declineAlert = await screen.findByRole("alert");
+          expect(declineAlert.textContent).toBe(fallbackText);
+          expect(declineAlert.textContent).not.toMatch(
+            /EACCES|ETIMEDOUT|C:\\Users|\/home\/alice|\.lingerx|credential-vault\.submitSecureForm/i,
+          );
+          declineView.unmount();
+
+          // 2. Post-local-fill onDecision path
+          const fillView = render(
+            <SecureFormDecision
+              bridgeOverride={makeMockBridge()}
+              card={makeSecureFormCard()}
+              currentActorId={owner.id}
+              messageId="msg_typed_fill"
+              onDecision={vi.fn().mockRejectedValueOnce(typedError)}
+            />,
+          );
+          fireEvent.change(screen.getByLabelText(/Username/), {
+            target: { value: "alice@acme.com" },
+          });
+          fireEvent.change(screen.getByLabelText(/Password/), {
+            target: { value: "Secret!123" },
+          });
+          fireEvent.click(
+            screen.getByRole("button", {
+              name:
+                language === "zh-CN"
+                  ? zhCN.secureForm.submitAction.replace(
+                      "{domain}",
+                      "erp.acme.com",
+                    )
+                  : "Fill directly into erp.acme.com",
+            }),
+          );
+          const fillAlert = await screen.findByRole("alert");
+          expect(fillAlert.textContent).toBe(fallbackText);
+          expect(fillAlert.textContent).not.toMatch(
+            /EACCES|ETIMEDOUT|C:\\Users|\/home\/alice|\.lingerx|credential-vault\.submitSecureForm/i,
+          );
+          fillView.unmount();
+        }
+      }
+    },
+  );
 });

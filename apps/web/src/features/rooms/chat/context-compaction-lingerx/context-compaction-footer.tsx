@@ -23,6 +23,11 @@ import { cooldownCopy } from "./cooldown-copy";
 
 const presets = [0, 60, 75, 85] as const;
 type Preset = (typeof presets)[number];
+interface CompactionMutationVariables {
+  readonly target: Preset | "compact";
+  readonly scope: string;
+  readonly token: number;
+}
 const supported = new Set(["pi", "claude", "codex", "antigravity"]);
 
 interface Props {
@@ -84,19 +89,19 @@ function CompactionControls({
   const room = sideChatId ?? roomId;
   const agent = entry.agent_actor_id;
   const scopeKey = `${tenantId}:${room}:${agent}`;
-  const inFlightScopesRef = useRef<Set<string>>(new Set());
-  const activeLockScopeRef = useRef<string | null>(null);
+  const inFlightTokenByScopeRef = useRef<Map<string, number>>(new Map());
   const lockTokenRef = useRef(0);
   useEffect(() => {
-    const inFlightScopes = inFlightScopesRef.current;
+    const inFlightTokens = inFlightTokenByScopeRef.current;
     return () => {
-      lockTokenRef.current += 1;
-      inFlightScopes.delete(scopeKey);
-      if (activeLockScopeRef.current === scopeKey) {
-        activeLockScopeRef.current = null;
-      }
+      inFlightTokens.clear();
     };
-  }, [scopeKey]);
+  }, []);
+  const releaseLock = (scope: string, token: number) => {
+    if (inFlightTokenByScopeRef.current.get(scope) === token) {
+      inFlightTokenByScopeRef.current.delete(scope);
+    }
+  };
   const runtime = entry.runtime_type;
   const pi = runtime === "pi";
   const available = supported.has(runtime ?? "");
@@ -124,10 +129,8 @@ function CompactionControls({
     mutationKey,
     networkMode: "always",
     retry: false,
-    mutationFn: (percent: Preset | "compact") =>
-      percent === "compact"
-        ? request("compact")
-        : request("configure", percent),
+    mutationFn: ({ target }: CompactionMutationVariables) =>
+      target === "compact" ? request("compact") : request("configure", target),
     onSuccess: async (result) => {
       if (result.status === "configured" && pi) {
         cache.setQueryData(inspectKey, result);
@@ -154,11 +157,8 @@ function CompactionControls({
           : []),
       ]);
     },
-    onSettled: () => {
-      if (activeLockScopeRef.current) {
-        inFlightScopesRef.current.delete(activeLockScopeRef.current);
-        activeLockScopeRef.current = null;
-      }
+    onSettled: (_data, _error, variables) => {
+      releaseLock(variables.scope, variables.token);
     },
   });
   const status = update.data?.status;
@@ -166,7 +166,7 @@ function CompactionControls({
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
   function triggerUpdate(target: Preset | "compact") {
-    if (disabled || inFlightScopesRef.current.has(scopeKey)) return;
+    if (disabled || inFlightTokenByScopeRef.current.has(scopeKey)) return;
     if (
       target !== "compact" &&
       (!canSet || inspectingThreshold || selected === target)
@@ -176,27 +176,20 @@ function CompactionControls({
     const lockedScope = scopeKey;
     const token = lockTokenRef.current + 1;
     lockTokenRef.current = token;
-    inFlightScopesRef.current.add(lockedScope);
-    activeLockScopeRef.current = lockedScope;
-    const release = () => {
-      if (lockTokenRef.current === token) {
-        inFlightScopesRef.current.delete(lockedScope);
-        if (activeLockScopeRef.current === lockedScope) {
-          activeLockScopeRef.current = null;
-        }
-      }
-    };
+    inFlightTokenByScopeRef.current.set(lockedScope, token);
     try {
-      update.mutate(target, { onSettled: release });
+      update.mutate({ target, scope: lockedScope, token });
     } catch (error) {
-      release();
+      releaseLock(lockedScope, token);
       throw error;
     }
   }
   function feedback() {
     if (!available) return t(m.unsupported);
     if (status === "unsupported")
-      return t(update.variables === "compact" ? m.unsupported : m.noThreshold);
+      return t(
+        update.variables?.target === "compact" ? m.unsupported : m.noThreshold,
+      );
     if (working || status === "busy") return t(m.busy);
     if (update.isError)
       return update.error instanceof TeamHubError
@@ -212,7 +205,9 @@ function CompactionControls({
       case "suspended":
         return t(m.suspended);
       case "unavailable":
-        return t(update.variables === "compact" ? m.unavailable : m.failed);
+        return t(
+          update.variables?.target === "compact" ? m.unavailable : m.failed,
+        );
       case "configured":
         return t(m.configured);
       default:
@@ -272,7 +267,7 @@ function CompactionControls({
         onClick={() => triggerUpdate("compact")}
       >
         {pending
-          ? t(update.variables === "compact" ? m.compacting : m.saving)
+          ? t(update.variables?.target === "compact" ? m.compacting : m.saving)
           : paused
             ? copy.retry
             : t(m.compact)}

@@ -206,22 +206,56 @@ export function parseFilterScalarForPath(
   return parseScalarInput(trimmed);
 }
 
+function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
+  if (!rule || typeof rule !== "object" || Array.isArray(rule)) return false;
+  const record = rule as { readonly op?: unknown; readonly path?: unknown };
+  return (
+    typeof record.path === "string" &&
+    typeof record.op === "string" &&
+    record.op.trim().length > 0
+  );
+}
+
+/** Drops null or malformed where-filter entries from untrusted payloads. */
+export function normalizeWebhookWhereRules(rules: unknown): WebhookWhereRule[] {
+  if (!Array.isArray(rules)) return [];
+  return rules.filter(isValidWebhookWhereRule);
+}
+
+/** Drops null or non-string pick-field entries from untrusted payloads. */
+export function normalizeWebhookPickFields(pick: unknown): string[] {
+  if (!Array.isArray(pick)) return [];
+  return pick.filter((entry): entry is string => typeof entry === "string");
+}
+
 function canonicalizeWhereRule(rule: WebhookWhereRule): WebhookWhereRule {
+  const path = typeof rule.path === "string" ? rule.path.trim() : "";
   if (rule.op === "exists" || rule.op === "not_exists") {
-    return { op: rule.op, path: rule.path.trim() };
+    return { op: rule.op, path };
   }
   if (rule.op === "in") {
     return {
       op: rule.op,
-      path: rule.path.trim(),
+      path,
       values: Array.isArray(rule.values) ? [...rule.values] : [],
     };
   }
   return {
     op: rule.op,
-    path: rule.path.trim(),
+    path,
     value: rule.value,
   };
+}
+
+function trimmedWebhookPickFields(pick: unknown): string[] {
+  if (!Array.isArray(pick)) return [];
+  const fields: string[] = [];
+  for (const entry of pick) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length > 0) fields.push(trimmed);
+  }
+  return fields;
 }
 
 /**
@@ -233,26 +267,24 @@ export function buildWebhookFilterPatch(
   previous: WebhookFilters | null | undefined,
   next: WebhookFilters,
 ): WebhookFilterPatch | undefined {
-  const prevWhere = (Array.isArray(previous?.where) ? previous.where : []).map(
+  const prev =
+    previous && typeof previous === "object" && !Array.isArray(previous)
+      ? previous
+      : undefined;
+  const prevWhere = normalizeWebhookWhereRules(prev?.where).map(
     canonicalizeWhereRule,
   );
-  const nextWhere = (Array.isArray(next.where) ? next.where : []).map(
+  const nextWhere = normalizeWebhookWhereRules(next.where).map(
     canonicalizeWhereRule,
   );
-  const prevPick = Array.isArray(previous?.pick)
-    ? previous.pick.map((entry) => entry.trim()).filter(Boolean)
-    : [];
-  const nextPick = Array.isArray(next.pick)
-    ? next.pick.map((entry) => entry.trim()).filter(Boolean)
-    : [];
+  const prevPick = trimmedWebhookPickFields(prev?.pick);
+  const nextPick = trimmedWebhookPickFields(next.pick);
   const prevSubject =
-    typeof previous?.subject_from === "string"
-      ? previous.subject_from.trim()
-      : "";
+    typeof prev?.subject_from === "string" ? prev.subject_from.trim() : "";
   const nextSubject =
     typeof next.subject_from === "string" ? next.subject_from.trim() : "";
   const prevContains =
-    typeof previous?.contains === "string" ? previous.contains.trim() : "";
+    typeof prev?.contains === "string" ? prev.contains.trim() : "";
   const nextContains =
     typeof next.contains === "string" ? next.contains.trim() : "";
 
@@ -275,7 +307,7 @@ export function buildWebhookFilterPatch(
 export function whereRulesToDrafts(
   rules: readonly WebhookWhereRule[] | undefined,
 ): WhereRuleDraft[] {
-  return (Array.isArray(rules) ? rules : []).map((rule, index) => ({
+  return normalizeWebhookWhereRules(rules).map((rule, index) => ({
     id: `rule-${index}-${rule.path}`,
     op: rule.op,
     path: rule.path,

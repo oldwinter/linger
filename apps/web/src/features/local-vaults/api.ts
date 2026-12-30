@@ -22,10 +22,47 @@ function isNonArrayObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function finiteNonNegativeCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
+/** Returns a finite non-negative integer count or 0 for malformed/fractional inputs. */
+export function finiteNonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     ? value
     : 0;
+}
+
+function invalidLocalVaultResponseError(): Error {
+  return Object.assign(new Error("VAULT_INVALID_RESPONSE"), {
+    code: "VAULT_INVALID_RESPONSE",
+  });
+}
+
+function normalizeLocalVaultStatus(raw: unknown): LocalVaultStatus | null {
+  if (
+    !isNonArrayObject(raw) ||
+    typeof raw.vault_id !== "string" ||
+    raw.vault_id.trim().length === 0
+  ) {
+    return null;
+  }
+  const item = raw as unknown as LocalVaultStatus;
+  return {
+    ...item,
+    vault_id: item.vault_id.trim(),
+    label: typeof item.label === "string" ? item.label : "",
+    vault_name: typeof item.vault_name === "string" ? item.vault_name : "",
+    is_obsidian_vault: item.is_obsidian_vault === true,
+    access_mode:
+      item.access_mode === "append_inbox" ? "append_inbox" : "read_only",
+    status: typeof item.status === "string" ? item.status : "error",
+    note_count: finiteNonNegativeInt(item.note_count),
+    chunk_count: finiteNonNegativeInt(item.chunk_count),
+    link_count: finiteNonNegativeInt(item.link_count),
+    tag_count: finiteNonNegativeInt(item.tag_count),
+    index_size_bytes: finiteNonNegativeInt(item.index_size_bytes),
+    watcher_mode:
+      typeof item.watcher_mode === "string" ? item.watcher_mode : "",
+    created_at: typeof item.created_at === "string" ? item.created_at : "",
+    updated_at: typeof item.updated_at === "string" ? item.updated_at : "",
+  };
 }
 
 /** Filters malformed/null entries from Local Vault list payloads. */
@@ -33,23 +70,12 @@ export function filterLocalVaultStatuses(
   items: unknown,
 ): readonly LocalVaultStatus[] {
   if (!Array.isArray(items)) return [];
-  return items
-    .filter(
-      (item): item is LocalVaultStatus =>
-        isNonArrayObject(item) &&
-        typeof item.vault_id === "string" &&
-        item.vault_id.trim().length > 0,
-    )
-    .map((item) => ({
-      ...item,
-      label: typeof item.label === "string" ? item.label : "",
-      vault_name: typeof item.vault_name === "string" ? item.vault_name : "",
-      note_count: finiteNonNegativeCount(item.note_count),
-      chunk_count: finiteNonNegativeCount(item.chunk_count),
-      link_count: finiteNonNegativeCount(item.link_count),
-      tag_count: finiteNonNegativeCount(item.tag_count),
-      index_size_bytes: finiteNonNegativeCount(item.index_size_bytes),
-    }));
+  const normalized: LocalVaultStatus[] = [];
+  for (const item of items) {
+    const valid = normalizeLocalVaultStatus(item);
+    if (valid) normalized.push(valid);
+  }
+  return normalized;
 }
 
 function normalizeLocalVaultSearchResult(
@@ -61,8 +87,8 @@ function normalizeLocalVaultSearchResult(
   return {
     ...(record as Partial<LocalVaultSearchResult>),
     query: typeof record?.query === "string" ? record.query : fallbackQuery,
-    total_hits: finiteNonNegativeCount(record?.total_hits),
-    duration_ms: finiteNonNegativeCount(record?.duration_ms),
+    total_hits: finiteNonNegativeInt(record?.total_hits),
+    duration_ms: finiteNonNegativeInt(record?.duration_ms),
     hits,
   };
 }
@@ -88,13 +114,57 @@ function filterLocalVaultReindexItems(
   );
 }
 
+function normalizeHelperKnowledgeSourceEntry(
+  raw: unknown,
+): HelperKnowledgeSourceEntry | null {
+  if (
+    !isNonArrayObject(raw) ||
+    typeof raw.id !== "string" ||
+    raw.id.trim().length === 0
+  ) {
+    return null;
+  }
+  const sourceKind = raw.source_kind;
+  if (
+    sourceKind !== "note" &&
+    sourceKind !== "document" &&
+    sourceKind !== "wiki_page" &&
+    sourceKind !== "local_vault"
+  ) {
+    return null;
+  }
+  const rawMeta = isNonArrayObject(raw.local_vault_meta)
+    ? raw.local_vault_meta
+    : undefined;
+  return {
+    ...(raw as unknown as HelperKnowledgeSourceEntry),
+    id: raw.id.trim(),
+    agent_actor_id:
+      typeof raw.agent_actor_id === "string" ? raw.agent_actor_id : "",
+    source_kind: sourceKind,
+    title: typeof raw.title === "string" ? raw.title : "",
+    ...(rawMeta
+      ? {
+          local_vault_meta: {
+            ...(rawMeta as HelperKnowledgeSourceEntry["local_vault_meta"]),
+            ...(rawMeta.note_count !== undefined
+              ? { note_count: finiteNonNegativeInt(rawMeta.note_count) }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 function filterHelperKnowledgeSources(
   items: unknown,
 ): readonly HelperKnowledgeSourceEntry[] {
   if (!Array.isArray(items)) return [];
   return items.filter(
     (item): item is HelperKnowledgeSourceEntry =>
-      isNonArrayObject(item) && typeof item.id === "string",
+      isNonArrayObject(item) &&
+      typeof item.id === "string" &&
+      item.id.trim().length > 0,
   );
 }
 
@@ -159,7 +229,7 @@ export async function listMountedLocalVaults(params: {
   const record = isNonArrayObject(view) ? view : null;
   return {
     source: "remote",
-    online: Boolean(record?.online),
+    online: record?.online === true,
     supported: typeof record?.supported === "boolean" ? record.supported : true,
     items: filterLocalVaultStatuses(record?.items),
   };
@@ -264,7 +334,7 @@ export async function updateMountedLocalVaultAccess(params: {
 }): Promise<LocalVaultStatus> {
   const desktop = desktopLocalVaults();
   if (desktop) {
-    return await desktop.updateAccess({
+    const res: unknown = await desktop.updateAccess({
       vaultId: params.vaultId,
       accessMode: params.accessMode,
       ...(params.writableSubpath !== undefined
@@ -272,11 +342,14 @@ export async function updateMountedLocalVaultAccess(params: {
         : {}),
       ...(params.label !== undefined ? { label: params.label } : {}),
     });
+    const normalized = normalizeLocalVaultStatus(res);
+    if (!normalized) throw invalidLocalVaultResponseError();
+    return normalized;
   }
   if (!params.computerId) {
     throw new Error("LOCAL_COMPUTER_UNAVAILABLE");
   }
-  const res = await teamHubData(
+  const res: unknown = await teamHubData(
     params.client.PATCH(
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access",
       {
@@ -297,7 +370,9 @@ export async function updateMountedLocalVaultAccess(params: {
       },
     ),
   );
-  return res;
+  const normalized = normalizeLocalVaultStatus(res);
+  if (!normalized) throw invalidLocalVaultResponseError();
+  return normalized;
 }
 
 export async function listHelperKnowledgeSources(params: {
@@ -360,7 +435,7 @@ export async function attachLocalVaultToHelper(params: {
             ...(params.vault.writable_subpath
               ? { writable_subpath: params.vault.writable_subpath }
               : {}),
-            note_count: finiteNonNegativeCount(params.vault.note_count),
+            note_count: finiteNonNegativeInt(params.vault.note_count),
             ...(params.vault.indexed_at
               ? { indexed_at: params.vault.indexed_at }
               : {}),
@@ -369,7 +444,9 @@ export async function attachLocalVaultToHelper(params: {
       },
     ),
   );
-  return res;
+  const normalized = normalizeHelperKnowledgeSourceEntry(res);
+  if (!normalized) throw invalidLocalVaultResponseError();
+  return normalized;
 }
 
 export async function detachKnowledgeSourceFromHelper(params: {
