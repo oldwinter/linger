@@ -7,7 +7,10 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { tenantRoomsQueryKey } from "../bootstrap-queries";
+import { desktopPreviewMessages as m } from "../desktop-preview-window.messages";
 import { videoHoverPreviewCoordinator as coordinator } from "../files/video-hover-preview-lingerx/hover-preview-coordinator";
 import { GlanceLink, usePinnedGlance } from "./index";
 
@@ -99,6 +102,44 @@ describe("Glance", () => {
     }
   });
 
+  it.each([
+    ["en", "New Agent", "New Agent"],
+    ["zh-CN", "New Agent", zhCN.starterAgent.newAgentName],
+    ["en", "Atlas", "Atlas"],
+    ["zh-CN", "Atlas", "Atlas"],
+    ["zh-CN", "", "Room A"],
+  ] as const)(
+    "shows and announces the pinned peer in %s for '%s'",
+    async (language, stored, expected) => {
+      await setLanguage(language);
+      const client = new QueryClient();
+      client.setQueryData(tenantRoomsQueryKey("tenant"), {
+        items: [
+          {
+            id: "r1",
+            kind: "direct",
+            name: "Room A",
+            direct_peer: { kind: "agent", display_name: stored },
+            pinned_at: "today",
+          },
+        ],
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <Pin />
+        </QueryClientProvider>,
+      );
+      enter("Pinned");
+      dwell();
+      const tooltip = screen.getByRole("tooltip");
+      expect(tooltip).toHaveTextContent(expected);
+      // jsdom treats the three spans as inline without the card's flex styles.
+      expect(tooltip).toHaveAccessibleName(
+        `${translate(m.pinned)}${expected}${translate(m.empty)}`,
+      );
+    },
+  );
+
   it("uses cached pinned summaries and redacts unavailable paths without a desktop bridge", () => {
     const client = new QueryClient();
     client.setQueryData(tenantRoomsQueryKey("tenant"), {
@@ -121,6 +162,7 @@ describe("Glance", () => {
     );
     enter("Pinned");
     dwell();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Room A");
     expect(screen.getByRole("tooltip")).toHaveTextContent("Cached note");
     expect(client.isFetching()).toBe(0);
     enter("Photo");

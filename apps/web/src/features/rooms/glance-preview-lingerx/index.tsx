@@ -15,6 +15,7 @@ import { useT } from "@/i18n/use-translation";
 import { tenantRoomsQueryKey } from "../bootstrap-queries";
 import { desktopPreviewMessages as m } from "../desktop-preview-window.messages";
 import { videoHoverPreviewCoordinator as coordinator } from "../files/video-hover-preview-lingerx/hover-preview-coordinator";
+import { roomDisplayName } from "../room-display-name";
 
 interface Glance {
   label: string;
@@ -235,7 +236,7 @@ export function usePinnedGlance(tenantId?: string, roomId?: string) {
       if (!room?.pinned_at) return;
       show({
         label: t(m.pinned),
-        title: room.direct_peer?.display_name ?? room.name,
+        title: roomDisplayName(room, t),
         detail: room.latest_message
           ? markdownPlainText(room.latest_message.raw_message)
           : t(m.empty),
