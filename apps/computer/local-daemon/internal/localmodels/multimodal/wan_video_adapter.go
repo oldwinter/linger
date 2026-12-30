@@ -744,8 +744,11 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	if a.isClosed() {
 		return nil, "", errors.New("wan video adapter is closed")
 	}
-	if err := process.Start(cmd); err != nil {
-		return nil, "", fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, err)
+	tracker := prepareManagedCommandTracker(cmd)
+	startErr := process.Start(cmd)
+	afterStartManagedCommandTracker(cmd, tracker, outputBuf, startErr)
+	if startErr != nil {
+		return nil, "", fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, startErr)
 	}
 
 	exited := make(chan struct{})
@@ -759,7 +762,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	a.mu.Unlock()
 
 	go func() {
-		waitErr := process.Wait(cmd)
+		waitErr := waitManagedCommand(cmd)
 		reapManagedCommandTree(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {

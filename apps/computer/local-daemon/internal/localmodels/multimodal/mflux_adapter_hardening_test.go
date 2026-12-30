@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
@@ -82,6 +83,16 @@ func TestMFluxWanHardeningHelperProcess(_ *testing.T) {
 	}
 	if argsProbe := os.Getenv("LINGER_TEST_HARDENING_ARGS_FILE"); argsProbe != "" {
 		_ = os.WriteFile(argsProbe, []byte(strings.Join(cliArgs, "\n")), 0o600)
+	}
+	if envDump := os.Getenv("LINGER_TEST_LINEAGE_ENV_DUMP_FILE"); envDump != "" {
+		snapshot := strings.Join([]string{
+			"LINGERX_MANAGED=" + os.Getenv("LINGERX_MANAGED"),
+			"LINGERX_DAEMON_INSTANCE=" + os.Getenv("LINGERX_DAEMON_INSTANCE"),
+			"LINGERX_DAEMON_PID=" + os.Getenv("LINGERX_DAEMON_PID"),
+			"LINGERX_OP_ID=" + os.Getenv("LINGERX_OP_ID"),
+			"LINGERX_LAUNCH_ID=" + os.Getenv("LINGERX_LAUNCH_ID"),
+		}, "\n")
+		_ = os.WriteFile(envDump, []byte(snapshot), 0o600)
 	}
 
 	outputPath := ""
@@ -1121,4 +1132,126 @@ func TestMFluxHardening_R2_WebPOddChunkPaddingAndStrictRIFFBounds(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestMultimodalTrackedCLIEnvAndLineageHandoffInvariants(t *testing.T) {
+	// Host spoofed/conflicting LINGERX_* variables must be stripped before
+	// canonical multimodal lineage tags are appended.
+	t.Setenv(process.EnvManaged, "0")
+	t.Setenv(process.EnvDaemonInstance, "spoofed-foreign-daemon")
+	t.Setenv(process.EnvDaemonPID, "999999")
+	t.Setenv(process.EnvOperationID, "spoofed-foreign-op")
+	t.Setenv(process.EnvLaunchID, "spoofed-foreign-launch")
+
+	env1 := buildTrackedMultimodalCLIEnv(os.Environ(), nil, "/usr/bin/env", nil)
+	env2 := buildTrackedMultimodalCLIEnv(os.Environ(), nil, "/usr/bin/env", nil)
+
+	parseTracked := func(raw []string) map[string]string {
+		var parsed map[string]string
+		envOK := true
+		conflict := false
+		for _, entry := range raw {
+			process.RecordPOSIXTrackedEnvEntry(entry, &parsed, &envOK, &conflict)
+		}
+		if !envOK || conflict {
+			t.Fatalf("RecordPOSIXTrackedEnvEntry reported envOK=%v conflict=%v on %v", envOK, conflict, raw)
+		}
+		return parsed
+	}
+
+	tags1 := parseTracked(env1)
+	tags2 := parseTracked(env2)
+
+	wantInst := process.CurrentDaemonInstanceID()
+	wantPID := strconv.Itoa(os.Getpid())
+	for idx, got := range []map[string]string{tags1, tags2} {
+		if got[process.EnvManaged] != "1" {
+			t.Fatalf("env[%d] %s = %q, want 1", idx, process.EnvManaged, got[process.EnvManaged])
+		}
+		if got[process.EnvDaemonInstance] != wantInst {
+			t.Fatalf("env[%d] %s = %q, want %q", idx, process.EnvDaemonInstance, got[process.EnvDaemonInstance], wantInst)
+		}
+		if got[process.EnvDaemonPID] != wantPID {
+			t.Fatalf("env[%d] %s = %q, want %q", idx, process.EnvDaemonPID, got[process.EnvDaemonPID], wantPID)
+		}
+		if !strings.HasPrefix(got[process.EnvOperationID], "mm-") {
+			t.Fatalf("env[%d] %s = %q, want mm-* prefix", idx, process.EnvOperationID, got[process.EnvOperationID])
+		}
+		if got[process.EnvLaunchID] != "" {
+			t.Fatalf("env[%d] pre-Start %s = %q, want empty until process.Start assigns per-launch ID", idx, process.EnvLaunchID, got[process.EnvLaunchID])
+		}
+	}
+	if tags1[process.EnvOperationID] == tags2[process.EnvOperationID] {
+		t.Fatalf("distinct CLI launches shared identical %s %q", process.EnvOperationID, tags1[process.EnvOperationID])
+	}
+
+	// Verify live process.Start lineage handoff on both MFluxAdapter and WanVideoAdapter.
+	dir := t.TempDir()
+	mfluxWrapper := writeHardeningHelperWrapper(t, dir, "mock-mflux-lineage")
+	mfluxDump := filepath.Join(dir, "mflux_lineage.env")
+	mfluxAdapter, err := NewMFluxAdapter(MFluxConfig{
+		BinaryPath: mfluxWrapper,
+		Env: withFakeGoRaceSlice([]string{
+			"LINGER_TEST_HARDENING_HELPER=1",
+			"LINGER_TEST_LINEAGE_ENV_DUMP_FILE=" + mfluxDump,
+		}),
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = mfluxAdapter.Close(context.Background()) })
+	if _, err := mfluxAdapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: "verify mflux lineage env handoff",
+	}); err != nil {
+		t.Fatalf("MFluxAdapter.Generate: %v", err)
+	}
+
+	wanWrapper := writeHardeningHelperWrapper(t, dir, "mock-wan-lineage")
+	wanDump := filepath.Join(dir, "wan_lineage.env")
+	wanAdapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BinaryPath: wanWrapper,
+		ModelDir:   filepath.Join(dir, "Wan2.1-T2V-1.3B-MLX"),
+		Env: withFakeGoRaceSlice([]string{
+			"LINGER_TEST_HARDENING_HELPER=1",
+			"LINGER_TEST_HARDENING_KIND=wan",
+			"LINGER_TEST_LINEAGE_ENV_DUMP_FILE=" + wanDump,
+		}),
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = wanAdapter.Close(context.Background()) })
+	if _, err := wanAdapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "verify wan lineage env handoff",
+	}); err != nil {
+		t.Fatalf("WanVideoAdapter.Generate: %v", err)
+	}
+
+	mfluxChildTags := parseTracked(strings.Split(strings.TrimSpace(mustReadTestFile(t, mfluxDump)), "\n"))
+	wanChildTags := parseTracked(strings.Split(strings.TrimSpace(mustReadTestFile(t, wanDump)), "\n"))
+	for name, childTags := range map[string]map[string]string{"mflux": mfluxChildTags, "wan": wanChildTags} {
+		if childTags[process.EnvManaged] != "1" ||
+			childTags[process.EnvDaemonInstance] != wantInst ||
+			childTags[process.EnvDaemonPID] != wantPID ||
+			!strings.HasPrefix(childTags[process.EnvOperationID], "mm-") ||
+			!strings.HasPrefix(childTags[process.EnvLaunchID], "launch-") {
+			t.Fatalf("%s child received incomplete lineage tags: %+v", name, childTags)
+		}
+	}
+	if mfluxChildTags[process.EnvLaunchID] == wanChildTags[process.EnvLaunchID] {
+		t.Fatalf("mflux and wan launches received identical LINGERX_LAUNCH_ID %q", mfluxChildTags[process.EnvLaunchID])
+	}
+}
+
+func mustReadTestFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(raw)
 }

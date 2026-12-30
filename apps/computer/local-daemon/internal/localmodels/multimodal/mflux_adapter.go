@@ -764,8 +764,11 @@ func (a *MFluxAdapter) runOneShotCLI(
 	if a.isClosed() {
 		return nil, "", errors.New("mflux adapter is closed")
 	}
-	if err := process.Start(cmd); err != nil {
-		return nil, "", fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, err)
+	tracker := prepareManagedCommandTracker(cmd)
+	startErr := process.Start(cmd)
+	afterStartManagedCommandTracker(cmd, tracker, outputBuf, startErr)
+	if startErr != nil {
+		return nil, "", fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, startErr)
 	}
 
 	exited := make(chan struct{})
@@ -779,7 +782,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 	a.mu.Unlock()
 
 	go func() {
-		waitErr := process.Wait(cmd)
+		waitErr := waitManagedCommand(cmd)
 		reapManagedCommandTree(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
@@ -1459,6 +1462,7 @@ func signalSidecarGroupStop(cmd *exec.Cmd) error {
 	if cmd == nil {
 		return nil
 	}
+	signalManagedCommandGroup(cmd, syscall.SIGTERM)
 	err := process.Signal(cmd, syscall.SIGTERM)
 	if errors.Is(err, os.ErrProcessDone) {
 		return nil
@@ -1470,6 +1474,7 @@ func killSidecarGroup(cmd *exec.Cmd) error {
 	if cmd == nil {
 		return nil
 	}
+	signalManagedCommandGroup(cmd, syscall.SIGKILL)
 	err := process.Signal(cmd, syscall.SIGKILL)
 	if errors.Is(err, os.ErrProcessDone) {
 		return nil

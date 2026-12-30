@@ -249,10 +249,17 @@ func buildTrackedMultimodalCLIEnv(hostEnv, extraEnv []string, resolvedBin string
 }
 
 func reapManagedCommandTree(cmd *exec.Cmd) {
-	_ = process.Signal(cmd, syscall.SIGKILL)
-	_ = process.ReapLaunchLineage(cmd, defaultMultimodalLineageReapBudget)
-	_ = process.WaitEmpty(cmd, defaultMultimodalLineageReapBudget)
+	deadline := time.Now().Add(defaultMultimodalLineageReapBudget)
+	reapManagedCommandPlatform(cmd, max(time.Until(deadline), 0))
+	if !process.WaitEmpty(cmd, 0) {
+		_ = process.Signal(cmd, syscall.SIGKILL)
+	}
+	_ = process.ReapLaunchLineage(cmd, max(time.Until(deadline), 0))
+	if !process.WaitEmpty(cmd, 0) {
+		_ = process.WaitEmpty(cmd, max(time.Until(deadline), 0))
+	}
 	process.Release(cmd)
+	releaseManagedCommandTracker(cmd, defaultMultimodalPipeWaitDelay)
 }
 
 func stopManagedProcess(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}, gracefulStopTimeout time.Duration) error {
