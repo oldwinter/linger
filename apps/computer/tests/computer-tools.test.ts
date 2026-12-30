@@ -10817,6 +10817,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       allowLabel: boolean,
     ) => Promise<Record<string, unknown> | string>;
     ensureLabelRecipientHelper: (handle: unknown) => Promise<unknown>;
+    isBrowserClosing: (browser: unknown) => boolean;
     checkClickTargetActionable: (
       locator: { selectorForQuery: () => string },
       rawTarget: string,
@@ -10830,7 +10831,17 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
   const req = createRequire(await realpath(mcpPkgPath));
   const { tools } = req("playwright-core/lib/coreBundle") as {
     tools: {
-      Tab: { prototype: PatchedTabLike };
+      Tab: {
+        new (
+          context: {
+            config: Record<string, unknown>;
+            redactSecrets: (text: string) => string;
+          },
+          page: unknown,
+          onPageClose: () => void,
+        ): PatchedTabLike;
+        prototype: PatchedTabLike;
+      };
     };
   };
 
@@ -11300,7 +11311,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
     // 6. Browser/context/page close triggered by a JS dialog callback during
     //    Phase 1 or Phase 2 (for both before-Tab and after-Tab dialog listener
     //    orders, plus synchronous page.close() _closeWasCalled, client
-    //    browser.close() _closeWasCalled / disconnect, and server
+    //    browser.close() _pendingCloseCount / disconnect, and server
     //    _browser._startedClosing) must fail closed with BROWSER_DISCONNECTED
     //    rather than COMPUTER_TARGET_OCCLUDED (alertdialog), while a live open
     //    page still preempts with alertdialog.
@@ -11351,7 +11362,8 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       let disposed6 = 0;
       let ctxClosed6 = false;
       const clientBrowser6 = {
-        _closeWasCalled: false,
+        _pendingCloseCount: 0,
+        _closeSucceeded: false,
         _isConnected: true,
         isConnected() {
           return this._isConnected;
@@ -11425,7 +11437,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
         } else if (scenario.closeKind === "page") {
           fakePage._closeWasCalled = true;
         } else if (scenario.closeKind === "browser-client") {
-          clientBrowser6._closeWasCalled = true;
+          clientBrowser6._pendingCloseCount = 1;
         } else if (scenario.closeKind === "browser-server") {
           serverBrowser6._startedClosing = true;
         } else if (scenario.closeKind === "browser-disconnected") {
@@ -11488,12 +11500,14 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
     }
 
     // 7. Calling checkClickTargetActionable while a JS dialog is already open
-    //    and whole-browser shutdown has started (_startedClosing or client
-    //    _closeWasCalled) must fail closed at entry with BROWSER_DISCONNECTED,
-    //    while an open browser with an open dialog still reports alertdialog.
+    //    and whole-browser shutdown has started (_startedClosing, pending
+    //    client _pendingCloseCount > 0, or _closeSucceeded) must fail closed
+    //    at entry with BROWSER_DISCONNECTED, while an open browser with an
+    //    open dialog still reports alertdialog.
     for (const entryMode of [
       "server-started-closing",
-      "client-close-called",
+      "client-close-pending",
+      "client-close-succeeded",
       "live-open-browser",
     ] as const) {
       const tab7 = Object.create(tools.Tab.prototype) as PatchedTabLike & {
@@ -11509,7 +11523,8 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
         context: () => ({
           isClosed: () => false,
           browser: () => ({
-            _closeWasCalled: entryMode === "client-close-called",
+            _pendingCloseCount: entryMode === "client-close-pending" ? 1 : 0,
+            _closeSucceeded: entryMode === "client-close-succeeded",
             isConnected: () => true,
           }),
         }),
@@ -11556,7 +11571,175 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
   } finally {
     vi.useRealTimers();
   }
-});
+
+  // 8. Real Browser2.close() refcount regression: pre-dispatch close rejections
+  //    (throwing launch logger on browser.close start or invalid reason
+  //    validation) must decrement _pendingCloseCount back to 0 without setting
+  //    _closeSucceeded so a still-connected browser is never poisoned for
+  //    existing or fresh Tab prechecks, while a concurrent rejected close
+  //    alongside an in-flight valid close keeps isBrowserClosing === true.
+  const executablePath = await resolveChromiumExecutable();
+  if (executablePath) {
+    interface RealBrowserLike {
+      _pendingCloseCount?: number;
+      _closeSucceeded?: boolean;
+      isConnected: () => boolean;
+      newContext: () => Promise<{
+        newPage: () => Promise<{
+          setContent: (html: string) => Promise<void>;
+          locator: (selector: string) => { selectorForQuery: () => string };
+        }>;
+      }>;
+      close: (options?: { reason?: unknown }) => Promise<void>;
+    }
+    const playwrightCore = req("playwright-core") as {
+      chromium: {
+        launch: (options: {
+          headless: boolean;
+          executablePath: string;
+          logger?: {
+            isEnabled: (name: string, severity: string) => boolean;
+            log: (
+              name: string,
+              severity: string,
+              message: string | Error,
+              args: unknown[],
+              hints: { color?: string },
+            ) => void;
+          };
+        }) => Promise<RealBrowserLike>;
+      };
+    };
+
+    let threwLoggerOnce = false;
+    const browser = await playwrightCore.chromium.launch({
+      headless: true,
+      executablePath,
+      logger: {
+        isEnabled: (name) => name === "api",
+        log: (_name, _severity, message) => {
+          if (
+            !threwLoggerOnce &&
+            String(message).includes("browser.close started")
+          ) {
+            threwLoggerOnce = true;
+            throw new Error("synthetic logger boom on browser.close start");
+          }
+        },
+      },
+    });
+    try {
+      const browserProto = Object.getPrototypeOf(browser) as {
+        close: (options?: { reason?: unknown }) => Promise<void>;
+      };
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.setContent('<button id="live-btn">Live Button</button>');
+      const liveLocator = page.locator("#live-btn");
+      const tabCtx = { config: {}, redactSecrets: (text: string) => text };
+      const existingTab = new tools.Tab(tabCtx, page, () => {});
+
+      // 8a. Launch logger throws once on browser.close start (valid options):
+      //     browser remains connected and both existing & fresh Tabs succeed.
+      await expect(
+        browser.close({ reason: "logger-pre-dispatch" }),
+      ).rejects.toThrow("synthetic logger boom on browser.close start");
+      expect(browser.isConnected()).toBe(true);
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(false);
+      await expect(
+        existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+      const freshAfterLogger = new tools.Tab(tabCtx, page, () => {});
+      await expect(
+        freshAfterLogger.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+
+      // 8b. Invalid reason validation error rejects pre-dispatch:
+      //     browser remains connected and both existing & fresh Tabs succeed.
+      await expect(browser.close({ reason: 123 })).rejects.toThrow(
+        "expected string",
+      );
+      expect(browser.isConnected()).toBe(true);
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(false);
+      await expect(
+        existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+      const freshAfterReason = new tools.Tab(tabCtx, page, () => {});
+      await expect(
+        freshAfterReason.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+
+      // 8c. Deterministic concurrent refcount check using real Browser2.close:
+      //     a rejected pre-dispatch close while a valid close is in-flight
+      //     must keep _pendingCloseCount === 1 (isBrowserClosing === true),
+      //     and finishing the valid close must set _closeSucceeded === true.
+      let releaseChannelClose: (() => void) | undefined;
+      let rejectNextChannelClose = false;
+      const controlledBrowser = Object.assign(Object.create(browserProto), {
+        _pendingCloseCount: 0,
+        _closeSucceeded: false,
+        _shouldCloseConnectionOnClose: false,
+        _closedPromise: Promise.resolve(),
+        isConnected: () => true,
+        _channel: {
+          close: () => {
+            if (rejectNextChannelClose) {
+              rejectNextChannelClose = false;
+              return Promise.reject(new Error("pre-dispatch validation boom"));
+            }
+            return new Promise<void>((resolve) => {
+              releaseChannelClose = resolve;
+            });
+          },
+        },
+      }) as {
+        _pendingCloseCount: number;
+        _closeSucceeded: boolean;
+        close: (options?: { reason?: unknown }) => Promise<void>;
+      };
+      const validInFlight = controlledBrowser.close({ reason: "shutdown" });
+      expect(controlledBrowser._pendingCloseCount).toBe(1);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+      rejectNextChannelClose = true;
+      await expect(
+        controlledBrowser.close({ reason: "concurrent-reject" }),
+      ).rejects.toThrow("pre-dispatch validation boom");
+      expect(controlledBrowser._pendingCloseCount).toBe(1);
+      expect(controlledBrowser._closeSucceeded).toBe(false);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+      releaseChannelClose?.();
+      await validInFlight;
+      expect(controlledBrowser._pendingCloseCount).toBe(0);
+      expect(controlledBrowser._closeSucceeded).toBe(true);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+
+      // 8d. Real Chromium concurrent valid close + rejected invalid-reason
+      //     close must fail closed with BROWSER_DISCONNECTED.
+      const validRealClose = browser.close({ reason: "real-shutdown" });
+      await expect(browser.close({ reason: 123 })).rejects.toThrow(
+        "expected string",
+      );
+      let concurrentErr: OccludedPreClickError | undefined;
+      try {
+        await existingTab.checkClickTargetActionable(liveLocator, "e1", 500);
+      } catch (err) {
+        concurrentErr = err as OccludedPreClickError;
+      }
+      expect(concurrentErr?.structuredContent).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+      await validRealClose;
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(true);
+      expect(browser.isConnected()).toBe(false);
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+}, 30_000);
 
 it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
   const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
