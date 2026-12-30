@@ -40,13 +40,20 @@ var tinyPNG = []byte{
 	0x42, 0x60, 0x82,
 }
 
-// tinyMP4 is a valid ISO BMFF MP4 header used by the mock Wan2.1 worker.
+// tinyMP4 is a valid minimal ISO BMFF MP4 container (ftyp + moov + non-empty mdat)
+// used by the mock Wan2.1 worker.
 var tinyMP4 = []byte{
 	0x00, 0x00, 0x00, 0x18,
 	'f', 't', 'y', 'p',
 	'i', 's', 'o', 'm',
 	0x00, 0x00, 0x02, 0x00,
 	'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+	0x00, 0x00, 0x00, 0x0C,
+	'm', 'o', 'o', 'v',
+	0x00, 0x00, 0x00, 0x01,
+	0x00, 0x00, 0x00, 0x0C,
+	'm', 'd', 'a', 't',
+	0x01, 0x02, 0x03, 0x04,
 }
 
 func TestMain(m *testing.M) {

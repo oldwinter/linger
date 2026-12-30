@@ -888,15 +888,237 @@ func TestMFluxHardening_PeakBytesOverflowAndValidJPEGWebPAcceptance(t *testing.T
 		t.Fatalf("truncated JPEG without EOI falsely accepted as %q", mime)
 	}
 
-	// Minimal valid VP8L 1x1 WebP: "RIFF" + uint32(17) + "WEBP" + "VP8L" + uint32(5) + 0x2f + 4B(0).
+	// Minimal valid odd-sized VP8L 1x1 WebP: "RIFF" + uint32(18) + "WEBP" + "VP8L" + uint32(5) + 0x2f + 4B(0) + 1B RIFF pad(0x00).
 	var vp8l bytes.Buffer
 	vp8l.WriteString("RIFF")
-	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(17))
+	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(18))
 	vp8l.WriteString("WEBP")
 	vp8l.WriteString("VP8L")
 	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(5))
-	vp8l.Write([]byte{0x2f, 0x00, 0x00, 0x00, 0x00})
+	vp8l.Write([]byte{0x2f, 0x00, 0x00, 0x00, 0x00, 0x00})
 	if mime, ok := DetectImageMimeType(vp8l.Bytes()); !ok || mime != "image/webp" {
 		t.Fatalf("valid VP8L WebP DetectImageMimeType = (%q, %v), want image/webp", mime, ok)
+	}
+}
+
+// R2 RED->GREEN: P2-3 enforces RIFF 1-byte 0x00 padding on odd-sized chunks and
+// strict 8 + riffSize == len(data) container bounds across VP8, VP8L, VP8X, and
+// trailing/ancillary WebP chunks.
+func TestMFluxHardening_R2_WebPOddChunkPaddingAndStrictRIFFBounds(t *testing.T) {
+	t.Parallel()
+
+	buildRIFF := func(riffSize uint32, body ...[]byte) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("RIFF")
+		_ = binary.Write(&buf, binary.LittleEndian, riffSize)
+		buf.WriteString("WEBP")
+		for _, part := range body {
+			buf.Write(part)
+		}
+		return buf.Bytes()
+	}
+	rawChunk := func(fourCC string, declaredLen uint32, payloadAndPad ...byte) []byte {
+		var buf bytes.Buffer
+		buf.WriteString(fourCC)
+		_ = binary.Write(&buf, binary.LittleEndian, declaredLen)
+		buf.Write(payloadAndPad)
+		return buf.Bytes()
+	}
+
+	vp8l5 := []byte{0x2f, 0x00, 0x00, 0x00, 0x00}
+	vp8l6 := []byte{0x2f, 0x00, 0x00, 0x00, 0x00, 0x00}
+	vp8Even10 := []byte{0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00}
+	vp8Odd11 := []byte{0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00, 0x55}
+	vp8xHdr10 := []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	rejectedWebPs := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "vp8l_odd_unpadded_riff17_missing_pad",
+			raw:  buildRIFF(17, rawChunk("VP8L", 5, vp8l5...)),
+		},
+		{
+			name: "vp8l_odd_unpadded_riff18_truncated_pad_at_eof",
+			raw:  buildRIFF(18, rawChunk("VP8L", 5, vp8l5...)),
+		},
+		{
+			name: "vp8l_odd_riff17_omits_pad_in_riffsize_with_extra_byte",
+			raw:  buildRIFF(17, rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x00)...)),
+		},
+		{
+			name: "vp8l_odd_nonzero_pad_byte",
+			raw:  buildRIFF(18, rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x7f)...)),
+		},
+		{
+			name: "vp8_lossy_odd_unpadded_missing_pad",
+			raw:  buildRIFF(23, rawChunk("VP8 ", 11, vp8Odd11...)),
+		},
+		{
+			name: "vp8_lossy_odd_nonzero_pad_byte",
+			raw:  buildRIFF(24, rawChunk("VP8 ", 11, append(append([]byte(nil), vp8Odd11...), 0xff)...)),
+		},
+		{
+			name: "vp8l_even_with_odd_unpadded_trailing_ancillary_exif",
+			raw: buildRIFF(
+				29,
+				rawChunk("VP8L", 6, vp8l6...),
+				rawChunk("EXIF", 3, 0x49, 0x49, 0x2a),
+			),
+		},
+		{
+			name: "vp8l_even_with_odd_nonzero_padded_ancillary_exif",
+			raw: buildRIFF(
+				30,
+				rawChunk("VP8L", 6, vp8l6...),
+				rawChunk("EXIF", 3, 0x49, 0x49, 0x2a, 0x01),
+			),
+		},
+		{
+			name: "vp8x_with_odd_unpadded_trailing_vp8l_subchunk",
+			raw: buildRIFF(
+				35,
+				rawChunk("VP8X", 10, vp8xHdr10...),
+				rawChunk("VP8L", 5, vp8l5...),
+			),
+		},
+		{
+			name: "vp8x_with_odd_nonzero_pad_iccp_before_vp8l",
+			raw: buildRIFF(
+				48,
+				rawChunk("VP8X", 10, vp8xHdr10...),
+				rawChunk("ICCP", 3, 0x01, 0x02, 0x03, 0xAA),
+				rawChunk("VP8L", 6, vp8l6...),
+			),
+		},
+		{
+			name: "vp8x_with_invalid_short_vp8l_subchunk",
+			raw: buildRIFF(
+				34,
+				rawChunk("VP8X", 10, vp8xHdr10...),
+				rawChunk("VP8L", 4, 0x2f, 0x00, 0x00, 0x00),
+			),
+		},
+		{
+			name: "vp8x_animated_anmf_with_odd_unpadded_vp8l",
+			raw: buildRIFF(
+				59,
+				rawChunk("VP8X", 10, vp8xHdr10...),
+				rawChunk("ANMF", 29, append(make([]byte, 16), rawChunk("VP8L", 5, vp8l5...)...)...),
+			),
+		},
+		{
+			name: "webp_trailing_garbage_past_riff_size",
+			raw:  append(buildRIFF(18, rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x00)...)), 0x00, 0x00),
+		},
+	}
+
+	for _, tc := range rejectedWebPs {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectImageMimeType(tc.raw); ok {
+				t.Fatalf("DetectImageMimeType(%s) falsely accepted malformed WebP as %q", tc.name, mime)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "image/webp")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			llm := &fakeLLMController{
+				models: []LoadedModelInfo{
+					{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(13.7), State: "loaded"},
+				},
+			}
+			arb := NewMemoryArbiter(ArbiterConfig{
+				HostTotalMemoryBytes: 24 * giB,
+				PinnedBytes:          giBFloat(1.3),
+				LLM:                  llm,
+			})
+			defer arb.Close()
+
+			adapter, err := NewMFluxAdapter(MFluxConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+				Arbiter:    arb,
+			})
+			if err != nil {
+				t.Fatalf("NewMFluxAdapter: %v", err)
+			}
+
+			if _, refErr := adapter.Generate(t.Context(), ImageGenerateRequest{
+				Model:               PresetFlux2Klein4BID,
+				Prompt:              "reject malformed webp ref",
+				ReferenceImageBytes: tc.raw,
+			}); !errors.Is(refErr, ErrInvalidImageRequest) {
+				t.Fatalf("ReferenceImageBytes(%s) err = %v, want ErrInvalidImageRequest", tc.name, refErr)
+			}
+			if unloaded := llm.unloadedIDs(); len(unloaded) != 0 {
+				t.Fatalf("malformed WebP ReferenceImageBytes(%s) unloaded 20B LLM: %v", tc.name, unloaded)
+			}
+
+			if _, outErr := adapter.Generate(t.Context(), ImageGenerateRequest{
+				Model:  PresetZImageTurboID,
+				Prompt: "reject malformed webp output",
+			}); !errors.Is(outErr, ErrMFluxSidecarFailed) {
+				t.Fatalf("corrupt WebP output(%s) err = %v, want ErrMFluxSidecarFailed", tc.name, outErr)
+			}
+		})
+	}
+
+	acceptedWebPs := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "vp8l_odd_5byte_with_zero_riff_pad",
+			raw:  buildRIFF(18, rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x00)...)),
+		},
+		{
+			name: "vp8l_even_6byte",
+			raw:  buildRIFF(18, rawChunk("VP8L", 6, vp8l6...)),
+		},
+		{
+			name: "vp8_lossy_even_10byte",
+			raw:  buildRIFF(22, rawChunk("VP8 ", 10, vp8Even10...)),
+		},
+		{
+			name: "vp8_lossy_odd_11byte_with_zero_riff_pad",
+			raw:  buildRIFF(24, rawChunk("VP8 ", 11, append(append([]byte(nil), vp8Odd11...), 0x00)...)),
+		},
+		{
+			name: "vp8l_odd_with_odd_padded_trailing_exif",
+			raw: buildRIFF(
+				30,
+				rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x00)...),
+				rawChunk("EXIF", 3, 0x49, 0x49, 0x2a, 0x00),
+			),
+		},
+		{
+			name: "vp8x_with_odd_padded_iccp_and_odd_padded_vp8l",
+			raw: buildRIFF(
+				48,
+				rawChunk("VP8X", 10, vp8xHdr10...),
+				rawChunk("ICCP", 3, 0x01, 0x02, 0x03, 0x00),
+				rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x00)...),
+			),
+		},
+		{
+			name: "vp8x_animated_anmf_with_odd_padded_vp8l",
+			raw: buildRIFF(
+				60,
+				rawChunk("VP8X", 10, vp8xHdr10...),
+				rawChunk("ANMF", 30, append(make([]byte, 16), rawChunk("VP8L", 5, append(append([]byte(nil), vp8l5...), 0x00)...)...)...),
+			),
+		},
+	}
+
+	for _, tc := range acceptedWebPs {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectImageMimeType(tc.raw); !ok || mime != "image/webp" {
+				t.Fatalf("DetectImageMimeType(%s) = (%q, %v), want (image/webp, true)", tc.name, mime, ok)
+			}
+		})
 	}
 }

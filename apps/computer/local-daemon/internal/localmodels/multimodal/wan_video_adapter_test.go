@@ -22,13 +22,20 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
-// tinyMP4 is a minimal valid ISO BMFF MP4 header used across mock CLI & worker tests.
+// tinyMP4 is a minimal valid ISO BMFF MP4 container (ftyp + moov + non-empty mdat)
+// used across mock CLI & worker tests.
 var tinyMP4 = []byte{
-	0x00, 0x00, 0x00, 0x18, // box size 24
+	0x00, 0x00, 0x00, 0x18, // ftyp box size 24
 	'f', 't', 'y', 'p', // ISO BMFF ftyp box
 	'i', 's', 'o', 'm', // major brand
 	0x00, 0x00, 0x02, 0x00, // minor version
 	'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+	0x00, 0x00, 0x00, 0x0C, // moov box size 12
+	'm', 'o', 'o', 'v',
+	0x00, 0x00, 0x00, 0x01,
+	0x00, 0x00, 0x00, 0x0C, // mdat box size 12 (4 payload bytes)
+	'm', 'd', 'a', 't',
+	0x01, 0x02, 0x03, 0x04,
 }
 
 func runMockWanHelperProcess(args []string) {

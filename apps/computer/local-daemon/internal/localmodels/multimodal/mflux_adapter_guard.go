@@ -566,72 +566,151 @@ func isCompleteValidJPEG(data []byte) bool {
 	return false
 }
 
+func isValidVP8LossyPayload(payload []byte) bool {
+	if len(payload) < 10 || payload[0]&0x01 != 0 {
+		return false
+	}
+	if payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+		return false
+	}
+	w := binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff
+	h := binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff
+	return w > 0 && h > 0
+}
+
+func isValidVP8LosslessPayload(payload []byte) bool {
+	if len(payload) < 5 || payload[0] != 0x2f {
+		return false
+	}
+	bits32 := binary.LittleEndian.Uint32(payload[1:5])
+	w := (bits32 & 0x3fff) + 1
+	h := ((bits32 >> 14) & 0x3fff) + 1
+	return w > 0 && h > 0
+}
+
+func readRIFFChunkChecked(buf []byte) (fourCC string, payload []byte, next uint64, ok bool) {
+	total := uint64(len(buf))
+	if total < 8 || !isPrintableFourCC(buf[0:4]) {
+		return "", nil, 0, false
+	}
+	chunkLen := uint64(binary.LittleEndian.Uint32(buf[4:8]))
+	padded := chunkLen + (chunkLen & 1)
+	if padded > total-8 {
+		return "", nil, 0, false
+	}
+	if chunkLen&1 == 1 && buf[8+chunkLen] != 0x00 {
+		return "", nil, 0, false
+	}
+	return string(buf[0:4]), buf[8 : 8+chunkLen], 8 + padded, true
+}
+
+func isValidWebPAnimFramePayload(payload []byte) bool {
+	if len(payload) <= 16 {
+		return false
+	}
+	rest := payload[16:]
+	sawFrameBitstream := false
+	for len(rest) > 0 {
+		subType, subPayload, next, ok := readRIFFChunkChecked(rest)
+		if !ok {
+			return false
+		}
+		switch subType {
+		case "VP8 ":
+			if !isValidVP8LossyPayload(subPayload) || sawFrameBitstream {
+				return false
+			}
+			sawFrameBitstream = true
+		case "VP8L":
+			if !isValidVP8LosslessPayload(subPayload) || sawFrameBitstream {
+				return false
+			}
+			sawFrameBitstream = true
+		case "ANMF", "VP8X":
+			return false
+		}
+		rest = rest[next:]
+	}
+	return sawFrameBitstream
+}
+
+func hasOnlyValidTrailingWebPChunks(rest []byte) bool {
+	for len(rest) > 0 {
+		subType, _, next, ok := readRIFFChunkChecked(rest)
+		if !ok {
+			return false
+		}
+		if subType == "VP8 " || subType == "VP8L" || subType == "VP8X" || subType == "ANMF" {
+			return false
+		}
+		rest = rest[next:]
+	}
+	return true
+}
+
 func isCompleteValidWebP(data []byte) bool {
 	total := uint64(len(data))
-	if total < 20 {
+	if total < 20 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
 		return false
 	}
 	riffSize := uint64(binary.LittleEndian.Uint32(data[4:8]))
-	if riffSize < 12 || riffSize+8 > total {
+	if riffSize < 12 || riffSize&1 != 0 || 8+riffSize != total {
 		return false
 	}
-	chunkType := string(data[12:16])
-	chunkSize := uint64(binary.LittleEndian.Uint32(data[16:20]))
-	if 12+chunkSize > riffSize || 20+chunkSize > total {
+
+	chunks := data[12:total]
+	firstType, firstPayload, firstNext, ok := readRIFFChunkChecked(chunks)
+	if !ok {
 		return false
 	}
-	switch chunkType {
+	rest := chunks[firstNext:]
+
+	switch firstType {
 	case "VP8 ":
-		if chunkSize < 10 || total < 30 || data[20]&0x01 != 0 {
+		if !isValidVP8LossyPayload(firstPayload) {
 			return false
 		}
-		if data[23] != 0x9d || data[24] != 0x01 || data[25] != 0x2a {
-			return false
-		}
-		w := binary.LittleEndian.Uint16(data[26:28]) & 0x3fff
-		h := binary.LittleEndian.Uint16(data[28:30]) & 0x3fff
-		return w > 0 && h > 0
+		return hasOnlyValidTrailingWebPChunks(rest)
 	case "VP8L":
-		if chunkSize < 5 || total < 25 || data[20] != 0x2f {
+		if !isValidVP8LosslessPayload(firstPayload) {
 			return false
 		}
-		bits32 := binary.LittleEndian.Uint32(data[21:25])
-		w := (bits32 & 0x3fff) + 1
-		h := ((bits32 >> 14) & 0x3fff) + 1
-		return w > 0 && h > 0
+		return hasOnlyValidTrailingWebPChunks(rest)
 	case "VP8X":
-		if chunkSize != 10 || total < 30 || riffSize <= 22 {
+		if len(firstPayload) != 10 || len(rest) == 0 {
 			return false
 		}
-		wMinus1 := uint32(data[24]) | uint32(data[25])<<8 | uint32(data[26])<<16
-		hMinus1 := uint32(data[27]) | uint32(data[28])<<8 | uint32(data[29])<<16
+		wMinus1 := uint32(firstPayload[4]) | uint32(firstPayload[5])<<8 | uint32(firstPayload[6])<<16
+		hMinus1 := uint32(firstPayload[7]) | uint32(firstPayload[8])<<8 | uint32(firstPayload[9])<<16
 		if uint64(wMinus1+1)*uint64(hMinus1+1) > (1 << 32) {
 			return false
 		}
-		// Require at least one valid sub-chunk after the 10-byte VP8X header.
-		pos := uint64(30)
-		containerEnd := 8 + riffSize
 		sawBitstream := false
-		for pos < containerEnd {
-			if containerEnd-pos < 8 {
+		for len(rest) > 0 {
+			subType, subPayload, next, subOK := readRIFFChunkChecked(rest)
+			if !subOK {
 				return false
 			}
-			subType := string(data[pos : pos+4])
-			subLen := uint64(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
-			padded := subLen + (subLen & 1)
-			if subLen > containerEnd-pos-8 {
-				return false
-			}
-			if subType == "VP8 " || subType == "VP8L" || subType == "ANMF" {
-				if subLen > 0 {
-					sawBitstream = true
+			switch subType {
+			case "VP8 ":
+				if !isValidVP8LossyPayload(subPayload) {
+					return false
 				}
+				sawBitstream = true
+			case "VP8L":
+				if !isValidVP8LosslessPayload(subPayload) {
+					return false
+				}
+				sawBitstream = true
+			case "ANMF":
+				if !isValidWebPAnimFramePayload(subPayload) {
+					return false
+				}
+				sawBitstream = true
+			case "VP8X":
+				return false
 			}
-			if padded > containerEnd-pos-8 {
-				pos = containerEnd
-			} else {
-				pos += 8 + padded
-			}
+			rest = rest[next:]
 		}
 		return sawBitstream
 	default:

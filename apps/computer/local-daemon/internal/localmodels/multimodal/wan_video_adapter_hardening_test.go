@@ -452,17 +452,27 @@ func TestWanHardening_CloseAttachedAbortInFlightActiveModelAndStatus(t *testing.
 // empty 8-byte mdat) and 4-byte magic-only / non-WebM EBML stubs must fail closed.
 func TestWanHardening_RejectsPartialTruncatedMP4AndWebMOutputs(t *testing.T) {
 	t.Parallel()
+	ftypOnly24 := []byte{
+		0x00, 0x00, 0x00, 0x18,
+		'f', 't', 'y', 'p',
+		'i', 's', 'o', 'm',
+		0x00, 0x00, 0x02, 0x00,
+		'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+	}
 	// Crashed ffmpeg MP4: valid ftyp followed by mdat with 4 bytes payload and NO moov box.
-	unfinalizedMP4 := append([]byte(nil), tinyMP4...)
+	unfinalizedMP4 := append([]byte(nil), ftypOnly24...)
 	unfinalizedMP4 = append(unfinalizedMP4,
 		0x00, 0x00, 0x00, 0x0C, 'm', 'd', 'a', 't', 0x01, 0x02, 0x03, 0x04,
 	)
 	// Truncated MP4: ftyp declares 64 bytes, only 24 bytes present.
-	truncatedFtyp := append([]byte(nil), tinyMP4...)
+	truncatedFtyp := append([]byte(nil), ftypOnly24...)
 	truncatedFtyp[3] = 0x40
-	// Empty 8-byte size-0 mdat after ftyp.
-	emptyMdatMP4 := append([]byte(nil), tinyMP4...)
-	emptyMdatMP4 = append(emptyMdatMP4, 0x00, 0x00, 0x00, 0x00, 'm', 'd', 'a', 't')
+	// Empty 8-byte size-0 mdat after ftyp + moov.
+	emptyMdatMP4 := append([]byte(nil), ftypOnly24...)
+	emptyMdatMP4 = append(emptyMdatMP4,
+		0x00, 0x00, 0x00, 0x0C, 'm', 'o', 'o', 'v', 0x00, 0x00, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x00, 'm', 'd', 'a', 't',
+	)
 	// Matroska (not WebM) EBML header: 1A 45 DF A3 + size 0x8B (11) + DocType(42 82) len 8 "matroska" + Segment.
 	matroskaStub := []byte{
 		0x1A, 0x45, 0xDF, 0xA3, 0x8B,
@@ -692,8 +702,9 @@ func TestWanHardening_PeakBytesOverflowValidContainersAndHomeSymlinkGuard(t *tes
 	validWebM := []byte{
 		0x1A, 0x45, 0xDF, 0xA3, 0x87, // EBML Header (size 7)
 		0x42, 0x82, 0x84, 'w', 'e', 'b', 'm', // DocType = "webm"
-		0x18, 0x53, 0x80, 0x67, 0x84, // Segment (size 4)
-		0xEC, 0x82, 0x00, 0x00, // non-empty Segment child payload
+		0x18, 0x53, 0x80, 0x67, 0x8B, // Segment (size 11)
+		0x15, 0x49, 0xA9, 0x66, 0x86, // Info (size 6)
+		0x2A, 0xD7, 0xB1, 0x82, 0x03, 0xE8, // TimestampScale
 	}
 	if mime, ok := DetectVideoMimeType(validWebM); !ok || mime != "video/webm" {
 		t.Fatalf("valid WebM DetectVideoMimeType = (%q, %v), want video/webm", mime, ok)
@@ -720,5 +731,173 @@ func TestWanHardening_PeakBytesOverflowValidContainersAndHomeSymlinkGuard(t *tes
 		if err != nil || gotDir != preset.UpstreamModel {
 			t.Fatalf("resolveVerifiedModelDir trusted symlinked $HOME/.cache path: got (%q, %v), want %q", gotDir, err, preset.UpstreamModel)
 		}
+	}
+}
+
+// R2 RED->GREEN: P2-1 requires MP4 containers to contain BOTH movie/fragment
+// metadata (moov or moof) AND a non-empty mdat box; P2-2 requires unknown-size
+// (and known-size) WebM Segments to contain well-formed non-empty EBML child
+// elements rather than EOF, Void-only padding, or truncated/garbage bytes.
+func TestWanHardening_R2_MP4AndWebMContainerCompleteness(t *testing.T) {
+	t.Parallel()
+
+	ftyp24 := []byte{
+		0x00, 0x00, 0x00, 0x18,
+		'f', 't', 'y', 'p',
+		'i', 's', 'o', 'm',
+		0x00, 0x00, 0x02, 0x00,
+		'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+	}
+	moovBox := []byte{0x00, 0x00, 0x00, 0x0C, 'm', 'o', 'o', 'v', 0x00, 0x00, 0x00, 0x01}
+	moofBox := []byte{0x00, 0x00, 0x00, 0x0C, 'm', 'o', 'o', 'f', 0x00, 0x00, 0x00, 0x01}
+	freeBox := []byte{0x00, 0x00, 0x00, 0x08, 'f', 'r', 'e', 'e'}
+	mdatBox := []byte{0x00, 0x00, 0x00, 0x0C, 'm', 'd', 'a', 't', 0xDE, 0xAD, 0xBE, 0xEF}
+	mdat64Box := []byte{
+		0x00, 0x00, 0x00, 0x01, 'm', 'd', 'a', 't',
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
+		0xDE, 0xAD, 0xBE, 0xEF,
+	}
+
+	concat := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+
+	ebmlWebMHeader := []byte{
+		0x1A, 0x45, 0xDF, 0xA3, 0x87,
+		0x42, 0x82, 0x84, 'w', 'e', 'b', 'm',
+	}
+	segUnknownHdr := []byte{
+		0x18, 0x53, 0x80, 0x67,
+		0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	}
+	infoElem := []byte{
+		0x15, 0x49, 0xA9, 0x66, 0x87, // Info (size 7)
+		0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40, // TimestampScale = 1,000,000
+	}
+	tracksElem := []byte{
+		0x16, 0x54, 0xAE, 0x6B, 0x85, // Tracks (size 5)
+		0xAE, 0x83, 0xD7, 0x81, 0x01, // TrackEntry { TrackNumber = 1 }
+	}
+	clusterKnownElem := []byte{
+		0x1F, 0x43, 0xB6, 0x75, 0x89, // Cluster (size 9)
+		0xE7, 0x81, 0x00, // Timestamp = 0
+		0xA3, 0x84, 0x81, 0x00, 0x00, 0x80, // SimpleBlock
+	}
+	clusterUnknownElem := []byte{
+		0x1F, 0x43, 0xB6, 0x75,
+		0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Cluster (unknown size)
+		0xE7, 0x81, 0x00, // Timestamp = 0
+		0xA3, 0x84, 0x81, 0x00, 0x00, 0x80, // SimpleBlock
+	}
+
+	rejectedCases := []struct {
+		name string
+		raw  []byte
+	}{
+		// P2-1 negative cases.
+		{name: "mp4_ftyp_only", raw: ftyp24},
+		{name: "mp4_ftyp_and_free_only", raw: concat(ftyp24, freeBox)},
+		{name: "mp4_ftyp_and_moov_without_mdat", raw: concat(ftyp24, moovBox)},
+		{name: "mp4_ftyp_and_moof_without_mdat", raw: concat(ftyp24, moofBox)},
+		{name: "mp4_ftyp_moov_and_size8_empty_mdat", raw: concat(ftyp24, moovBox, []byte{0x00, 0x00, 0x00, 0x08, 'm', 'd', 'a', 't'})},
+		{name: "mp4_ftyp_moov_and_largesize16_empty_mdat", raw: concat(ftyp24, moovBox, []byte{0x00, 0x00, 0x00, 0x01, 'm', 'd', 'a', 't', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10})},
+		// P2-2 negative cases.
+		{name: "webm_unknown_segment_0byte_eof", raw: concat(ebmlWebMHeader, segUnknownHdr)},
+		{name: "webm_unknown_segment_1byte_vint_0byte_eof", raw: concat(ebmlWebMHeader, []byte{0x18, 0x53, 0x80, 0x67, 0xFF})},
+		{name: "webm_unknown_segment_trailing_nul_garbage", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x00, 0x00})},
+		{name: "webm_unknown_segment_invalid_reserved_id_0xff", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0xFF, 0x81, 0x00})},
+		{name: "webm_unknown_segment_invalid_reserved_id_0x80", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x80, 0x81, 0x00})},
+		{name: "webm_unknown_segment_truncated_child_id", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9})},
+		{name: "webm_unknown_segment_truncated_child_size", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9, 0x66})},
+		{name: "webm_unknown_segment_truncated_child_payload", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9, 0x66, 0x90, 0x2A, 0xD7})},
+		{name: "webm_unknown_segment_void_only_no_media", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0xEC, 0x82, 0x00, 0x00})},
+		{name: "webm_unknown_segment_empty_info_master", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9, 0x66, 0x80})},
+		{name: "webm_unknown_segment_info_with_void_only", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9, 0x66, 0x84, 0xEC, 0x82, 0x00, 0x00})},
+		{name: "webm_unknown_segment_info_with_truncated_lvl2_child", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9, 0x66, 0x85, 0x2A, 0xD7, 0xB1, 0x82, 0x03})},
+		{name: "webm_unknown_segment_corrupt_info_inner_bytes", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x15, 0x49, 0xA9, 0x66, 0x82, 0x00, 0x00})},
+		{name: "webm_unknown_segment_empty_unknown_cluster", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})},
+		{name: "webm_known_segment_void_only_no_media", raw: concat(ebmlWebMHeader, []byte{0x18, 0x53, 0x80, 0x67, 0x84, 0xEC, 0x82, 0x00, 0x00})},
+		{name: "webm_known_segment_trailing_garbage", raw: concat(ebmlWebMHeader, []byte{0x18, 0x53, 0x80, 0x67, 0x8C}, infoElem, []byte{0x00, 0xFF})},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); ok {
+				t.Fatalf("DetectVideoMimeType(%s) falsely accepted malformed container as %q", tc.name, mime)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			if _, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "r2 reject test",
+			}); !errors.Is(genErr, ErrWanWorkerFailed) {
+				t.Fatalf("Generate(%s) error = %v, want ErrWanWorkerFailed", tc.name, genErr)
+			}
+		})
+	}
+
+	knownSegPayload := concat(infoElem, tracksElem, clusterKnownElem)
+	knownSegWebM := concat(
+		ebmlWebMHeader,
+		[]byte{0x18, 0x53, 0x80, 0x67, byte(0x80 | len(knownSegPayload))},
+		knownSegPayload,
+	)
+
+	acceptedCases := []struct {
+		name     string
+		raw      []byte
+		wantMime string
+	}{
+		{name: "mp4_standard_ftyp_moov_mdat", raw: concat(ftyp24, moovBox, mdatBox), wantMime: "video/mp4"},
+		{name: "mp4_non_faststart_ftyp_free_mdat_moov", raw: concat(ftyp24, freeBox, mdatBox, moovBox), wantMime: "video/mp4"},
+		{name: "mp4_largesize64_mdat", raw: concat(ftyp24, moovBox, mdat64Box), wantMime: "video/mp4"},
+		{name: "fmp4_fragmented_ftyp_moov_moof_mdat", raw: concat(ftyp24, moovBox, moofBox, mdatBox), wantMime: "video/mp4"},
+		{name: "fmp4_segment_ftyp_moof_mdat", raw: concat(ftyp24, moofBox, mdatBox), wantMime: "video/mp4"},
+		{name: "webm_known_segment_info_tracks_cluster", raw: knownSegWebM, wantMime: "video/webm"},
+		{name: "webm_unknown_segment_with_known_children", raw: concat(ebmlWebMHeader, segUnknownHdr, infoElem, tracksElem, clusterKnownElem), wantMime: "video/webm"},
+		{name: "webm_unknown_segment_with_unknown_cluster", raw: concat(ebmlWebMHeader, segUnknownHdr, []byte{0xEC, 0x82, 0x00, 0x00}, infoElem, tracksElem, clusterUnknownElem), wantMime: "video/webm"},
+	}
+
+	for _, tc := range acceptedCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); !ok || mime != tc.wantMime {
+				t.Fatalf("DetectVideoMimeType(%s) = (%q, %v), want (%q, true)", tc.name, mime, ok, tc.wantMime)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.wantMime)
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			res, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "r2 positive control",
+			})
+			if genErr != nil || res.ContentType != tc.wantMime || res.SizeBytes != len(tc.raw) {
+				t.Fatalf("Generate(%s) = (%+v, %v), want %s len=%d", tc.name, res, genErr, tc.wantMime, len(tc.raw))
+			}
+		})
 	}
 }

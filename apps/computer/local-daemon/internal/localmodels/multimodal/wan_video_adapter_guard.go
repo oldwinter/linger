@@ -187,9 +187,9 @@ func readBoundedVideo(r io.Reader, limit int64) ([]byte, error) {
 }
 
 // verifyVideoPayloadIntegrity validates complete, un-truncated ISO BMFF MP4
-// box framing (rejecting truncated boxes, empty size-0 mdat stubs, and crashed
-// muxes with mdat but no moov/moof metadata) and EBML WebM DocType="webm"
-// headers with a non-empty Segment element.
+// box framing (requiring both moov/moof metadata and a non-empty mdat box while
+// rejecting truncated or unfinalized mux outputs) and EBML WebM DocType="webm"
+// containers whose Segment carries well-formed non-empty EBML child elements.
 func verifyVideoPayloadIntegrity(data []byte) (string, bool) {
 	if len(data) >= 16 && string(data[4:8]) == "ftyp" {
 		if !isCompleteValidMP4(data) {
@@ -233,7 +233,7 @@ func isCompleteValidMP4(data []byte) bool {
 	}
 
 	pos := uint64(0)
-	sawMoov := false
+	sawMeta := false
 	sawMdat := false
 	for pos < total {
 		if total-pos < 8 {
@@ -279,7 +279,7 @@ func isCompleteValidMP4(data []byte) bool {
 			if boxSize <= headerSize {
 				return false
 			}
-			sawMoov = true
+			sawMeta = true
 		case "mdat":
 			if boxSize <= headerSize {
 				return false
@@ -288,14 +288,22 @@ func isCompleteValidMP4(data []byte) bool {
 		}
 		pos += boxSize
 	}
-	if pos != total {
+	return pos == total && sawMeta && sawMdat
+}
+
+func isCanonicalEBMLVintID(id uint32, width int) bool {
+	switch width {
+	case 1:
+		return id >= 0x81 && id <= 0xFE
+	case 2:
+		return id >= 0x407F && id <= 0x7FFE
+	case 3:
+		return id >= 0x203FFF && id <= 0x3FFFFE
+	case 4:
+		return id >= 0x101FFFFF && id <= 0x1FFFFFFE
+	default:
 		return false
 	}
-	// Reject crashed mux outputs that flushed media data without writing moov/moof.
-	if sawMdat && !sawMoov {
-		return false
-	}
-	return true
 }
 
 func readEBMLVintID(buf []byte) (id uint32, length int, ok bool) {
@@ -312,6 +320,9 @@ func readEBMLVintID(buf []byte) (id uint32, length int, ok bool) {
 			var val uint32
 			for i := 0; i < width; i++ {
 				val = (val << 8) | uint32(buf[i])
+			}
+			if !isCanonicalEBMLVintID(val, width) {
+				return 0, 0, false
 			}
 			return val, width, true
 		}
@@ -346,12 +357,15 @@ func readEBMLVintSize(buf []byte) (size uint64, unknown bool, length int, ok boo
 
 func isCompleteValidWebM(data []byte) bool {
 	total := uint64(len(data))
+	if total < 12 {
+		return false
+	}
 	hdrSize, hdrUnknown, hdrLen, ok := readEBMLVintSize(data[4:])
 	if !ok || hdrUnknown || hdrSize < 4 {
 		return false
 	}
 	hdrStart := uint64(4 + hdrLen)
-	if hdrSize > total-hdrStart {
+	if hdrStart > total || hdrSize > total-hdrStart {
 		return false
 	}
 	hdrEnd := hdrStart + hdrSize
@@ -409,9 +423,163 @@ func isCompleteValidWebM(data []byte) bool {
 			return false
 		}
 		if segUnknown {
-			return total-pos > 0
+			return isValidWebMSegmentPayload(data[pos:total])
 		}
-		return segSize > 0 && segSize <= total-pos
+		if segSize == 0 || segSize > total-pos {
+			return false
+		}
+		if !isValidWebMSegmentPayload(data[pos : pos+segSize]) {
+			return false
+		}
+		pos += segSize
+		return hasOnlyTrailingEBMLGlobalPadding(data[pos:total])
 	}
 	return false
+}
+
+func isWebMSegmentMasterID(id uint32) bool {
+	switch id {
+	case 0x114D9B74, // SeekHead
+		0x1549A966, // Info
+		0x1654AE6B, // Tracks
+		0x1043A770, // Chapters
+		0x1F43B675, // Cluster
+		0x1C53BB6B, // Cues
+		0x1941A469, // Attachments
+		0x1254C367: // Tags
+		return true
+	default:
+		return false
+	}
+}
+
+func hasValidKnownSizeEBMLChildren(buf []byte) bool {
+	total := uint64(len(buf))
+	if total == 0 {
+		return false
+	}
+	pos := uint64(0)
+	nonPaddingCount := 0
+	for pos < total {
+		elemID, idLen, idOK := readEBMLVintID(buf[pos:total])
+		if !idOK {
+			return false
+		}
+		pos += uint64(idLen)
+		elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(buf[pos:total])
+		if !sizeOK || elemUnknown {
+			return false
+		}
+		pos += uint64(sizeLen)
+		if elemSize > total-pos {
+			return false
+		}
+		if elemID != 0xEC && elemID != 0xBF {
+			nonPaddingCount++
+		}
+		pos += elemSize
+	}
+	return pos == total && nonPaddingCount > 0
+}
+
+func consumeUnknownSizeWebMCluster(seg []byte, start, total uint64) (uint64, bool) {
+	pos := start
+	sawChild := false
+	for pos < total {
+		childID, idLen, idOK := readEBMLVintID(seg[pos:total])
+		if !idOK {
+			return 0, false
+		}
+		if isWebMSegmentMasterID(childID) || childID == 0x18538067 {
+			return pos, sawChild
+		}
+		pos += uint64(idLen)
+		childSize, childUnknown, sizeLen, sizeOK := readEBMLVintSize(seg[pos:total])
+		if !sizeOK || childUnknown {
+			return 0, false
+		}
+		pos += uint64(sizeLen)
+		if childSize > total-pos {
+			return 0, false
+		}
+		if childID != 0xEC && childID != 0xBF && childSize > 0 {
+			sawChild = true
+		}
+		pos += childSize
+	}
+	return pos, sawChild
+}
+
+func isValidWebMSegmentPayload(seg []byte) bool {
+	total := uint64(len(seg))
+	if total == 0 {
+		return false
+	}
+	pos := uint64(0)
+	sawContent := false
+	for pos < total {
+		elemID, idLen, idOK := readEBMLVintID(seg[pos:total])
+		if !idOK {
+			return false
+		}
+		pos += uint64(idLen)
+		elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(seg[pos:total])
+		if !sizeOK {
+			return false
+		}
+		pos += uint64(sizeLen)
+
+		if elemID == 0xEC || elemID == 0xBF {
+			if elemUnknown || elemSize > total-pos {
+				return false
+			}
+			pos += elemSize
+			continue
+		}
+		if elemUnknown {
+			if elemID != 0x1F43B675 {
+				return false
+			}
+			nextPos, clusterOK := consumeUnknownSizeWebMCluster(seg, pos, total)
+			if !clusterOK {
+				return false
+			}
+			pos = nextPos
+			sawContent = true
+			continue
+		}
+		if elemSize > total-pos {
+			return false
+		}
+		if isWebMSegmentMasterID(elemID) {
+			if !hasValidKnownSizeEBMLChildren(seg[pos : pos+elemSize]) {
+				return false
+			}
+			sawContent = true
+		}
+		pos += elemSize
+	}
+	return pos == total && sawContent
+}
+
+func hasOnlyTrailingEBMLGlobalPadding(buf []byte) bool {
+	total := uint64(len(buf))
+	pos := uint64(0)
+	for pos < total {
+		elemID, idLen, idOK := readEBMLVintID(buf[pos:total])
+		if !idOK || (elemID != 0xEC && elemID != 0xBF) {
+			return false
+		}
+		pos += uint64(idLen)
+		elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(buf[pos:total])
+		if !sizeOK || elemUnknown {
+			return false
+		}
+		pos += uint64(sizeLen)
+		if elemSize > total-pos {
+			return false
+		}
+		pos += elemSize
+	}
+	return pos == total
 }
