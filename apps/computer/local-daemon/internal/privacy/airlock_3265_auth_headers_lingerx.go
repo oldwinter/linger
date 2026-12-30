@@ -136,7 +136,7 @@ func isAllowedOpaqueProviderAuthToken3265(lowerName, tok string) bool {
 }
 
 func stripAuthProviderKeyPrefix3265(tok string) (string, bool) {
-	for _, pfx := range []string{"sk-proj-", "sk-ant-api03-", "sk-ant-", "sk-svcacct-", "sk-", "pk-", "rk-"} {
+	for _, pfx := range []string{"sk-proj-", "sk-ant-api03-", "sk-ant-", "sk-svcacct-", "sk-", "pk-", "rk-", "AIza"} {
 		if strings.HasPrefix(tok, pfx) && len(tok) > len(pfx) {
 			return tok[len(pfx):], true
 		}

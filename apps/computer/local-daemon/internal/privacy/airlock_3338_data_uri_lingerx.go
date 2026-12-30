@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"encoding/base64"
+	"mime"
 	"strings"
 )
 
@@ -536,37 +537,152 @@ func scanBase64DataURIPayloadEnd3338(s string, payloadStart, limit int, closeDel
 	return lastAcceptedEnd, false
 }
 
-// lenientPercentDecodeCheckInvalid3338 decodes valid %HH octets in one pass
-// and reports whether any malformed % sequence existed, eliminating redundant
-// full-string break-variant scans when all %HH escapes are well-formed.
+// pathUnescapeFast3338 matches url.PathUnescape semantics while jumping between
+// '%' escapes via SIMD strings.IndexByte to avoid per-byte Go loops under -race.
+func pathUnescapeFast3338(s string) (string, bool) {
+	first := strings.IndexByte(s, '%')
+	if first < 0 {
+		return s, true
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	written := 0
+	for i := first; i < len(s); {
+		rel := strings.IndexByte(s[i:], '%')
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		oct, ok := decodePercentOctet(s, pos)
+		if !ok {
+			return "", false
+		}
+		b.WriteString(s[written:pos])
+		b.WriteByte(oct)
+		written = pos + 3
+		i = written
+	}
+	b.WriteString(s[written:])
+	return b.String(), true
+}
+
+// decodeLargePlainDataURI3338 decodes non-base64 data: URIs larger than
+// largeDecodedPercentFixpointThresh3338 with exact decodeDataURI header
+// validation parity and SIMD-accelerated percent unescaping, avoiding double
+// byte/string copies on 600 KiB+ payloads.
+func decodeLargePlainDataURI3338(raw string) (text string, ok bool, handled bool) {
+	if !isDataURI(raw) {
+		return "", false, false
+	}
+	trimmed := strings.TrimSpace(raw)
+	header, payload, found := strings.Cut(trimmed[5:], ",")
+	if !found {
+		return "", false, true
+	}
+	parts := strings.Split(header, ";")
+	mediaType := strings.TrimSpace(parts[0])
+	if equalFoldASCII(mediaType, "base64") {
+		return "", false, false
+	}
+	params := []string{mediaType}
+	for _, part := range parts[1:] {
+		token := strings.TrimSpace(part)
+		if equalFoldASCII(token, "base64") {
+			return "", false, false
+		}
+		if token == "" || !strings.Contains(token, "=") {
+			return "", false, true
+		}
+		params = append(params, token)
+	}
+	if mediaType != "" {
+		if _, _, err := mime.ParseMediaType(strings.Join(params, ";")); err != nil {
+			return "", false, true
+		}
+	}
+	unescaped, validPct := pathUnescapeFast3338(payload)
+	if !validPct || len(unescaped) > maxMultimodalBase64InspectBytes {
+		return "", false, true
+	}
+	return unescaped, true, true
+}
+
+func inspectPercentOctetsFast3338(s string) (hasValid bool, hasInvalid bool) {
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '%')
+		if rel < 0 {
+			return false, hasInvalid
+		}
+		pos := i + rel
+		if _, ok := decodePercentOctet(s, pos); ok {
+			return true, hasInvalid
+		}
+		hasInvalid = true
+		i = pos + 1
+	}
+	return false, hasInvalid
+}
+
+func hasDecodableJSONEscape3338(s string) bool {
+	for i := 0; i+1 < len(s); {
+		rel := strings.IndexByte(s[i:], '\\')
+		if rel < 0 {
+			return false
+		}
+		pos := i + rel
+		if pos+1 >= len(s) {
+			return false
+		}
+		switch s[pos+1] {
+		case '/', 'b', 'f', 'n', 't', 'r', '\\':
+			return true
+		case 'u':
+			if pos+5 < len(s) {
+				if _, ok := parseHex4(s[pos+2 : pos+6]); ok {
+					return true
+				}
+			}
+		}
+		i = pos + 1
+	}
+	return false
+}
+
+// lenientPercentDecodeCheckInvalid3338 decodes valid %HH octets in one
+// SIMD-accelerated pass using strings.IndexByte and reports whether any
+// malformed % sequence existed, eliminating redundant full-string break-variant
+// scans when all %HH escapes are well-formed.
 func lenientPercentDecodeCheckInvalid3338(s string) (decoded string, pctChanged bool, sawInvalid bool) {
-	if strings.IndexByte(s, '%') < 0 {
+	first := strings.IndexByte(s, '%')
+	if first < 0 {
 		return s, false, false
 	}
 	var b strings.Builder
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c == '%' {
-			if oct, ok := decodePercentOctet(s, i); ok {
-				if !pctChanged {
-					b.Grow(len(s))
-					b.WriteString(s[:i])
-					pctChanged = true
-				}
-				b.WriteByte(oct)
-				i += 3
-				continue
+	written := 0
+	for i := first; i < len(s); {
+		rel := strings.IndexByte(s[i:], '%')
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if oct, ok := decodePercentOctet(s, pos); ok {
+			if !pctChanged {
+				b.Grow(len(s))
+				pctChanged = true
 			}
-			sawInvalid = true
+			b.WriteString(s[written:pos])
+			b.WriteByte(oct)
+			written = pos + 3
+			i = written
+			continue
 		}
-		if pctChanged {
-			b.WriteByte(c)
-		}
-		i++
+		sawInvalid = true
+		i = pos + 1
 	}
 	if !pctChanged {
 		return s, false, sawInvalid
 	}
+	b.WriteString(s[written:])
 	return b.String(), true, sawInvalid
 }
 
@@ -596,7 +712,7 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 	if depth >= maxBase64DecodeDepth {
 		if _, pctChanged, _ := lenientPercentDecodeCheckInvalid3338(decodedText); pctChanged && trusted != nil {
 			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		} else if _, uChanged := unescapeJSONUnicodeEscapes(decodedText); uChanged && trusted != nil {
+		} else if _, uChanged := unescapeJSONSlashAndUnicode3305(decodedText); uChanged && trusted != nil {
 			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 		}
 		return
@@ -677,7 +793,7 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 		if trusted != nil {
 			if _, pctChanged, _ := lenientPercentDecodeCheckInvalid3338(rem); pctChanged {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-			} else if _, uChanged := unescapeJSONUnicodeEscapes(rem); uChanged {
+			} else if _, uChanged := unescapeJSONSlashAndUnicode3305(rem); uChanged {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 			}
 		}
@@ -698,22 +814,56 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	cur := decodedText
 	var invalidSample string
+	var intermediates []string
+	decodeSteps := 0
+	failClosedLargeDepth := func() {
+		if trusted != nil {
+			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+			if trusted(strictFastAbortEligibleQueryKind, "") {
+				trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
+			}
+		}
+	}
 	for iter := 0; iter < maxDecodedTextFixpointIters3338; iter++ {
 		advanced := false
 		if strings.IndexByte(cur, '\\') >= 0 {
-			if u, changed := unescapeJSONSlashAndUnicode3305(cur); changed && u != cur {
+			if trusted != nil && decodeSteps >= 1 {
+				if hasDecodableJSONEscape3338(cur) {
+					failClosedLargeDepth()
+					return
+				}
+			} else if u, changed := unescapeJSONSlashAndUnicode3305(cur); changed && u != cur {
 				cur = u
 				advanced = true
+				decodeSteps++
+				if decodeSteps == 1 && trusted == nil {
+					intermediates = append(intermediates, cur)
+				}
 			}
 		}
 		if strings.IndexByte(cur, '%') >= 0 {
-			dec, pctChanged, sawInvalid := lenientPercentDecodeCheckInvalid3338(cur)
-			if sawInvalid && invalidSample == "" {
-				invalidSample = cur
-			}
-			if pctChanged && dec != cur {
-				cur = dec
-				advanced = true
+			if trusted != nil && decodeSteps >= 1 {
+				hasValid, hasInvalid := inspectPercentOctetsFast3338(cur)
+				if hasValid {
+					failClosedLargeDepth()
+					return
+				}
+				if hasInvalid && invalidSample == "" {
+					invalidSample = cur
+				}
+			} else {
+				dec, pctChanged, sawInvalid := lenientPercentDecodeCheckInvalid3338(cur)
+				if sawInvalid && invalidSample == "" {
+					invalidSample = cur
+				}
+				if pctChanged && dec != cur {
+					cur = dec
+					advanced = true
+					decodeSteps++
+					if decodeSteps == 1 && trusted == nil {
+						intermediates = append(intermediates, cur)
+					}
+				}
 			}
 		}
 		if !advanced {
@@ -721,10 +871,17 @@ func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted o
 		}
 	}
 	if trusted != nil {
-		if _, pctChanged, _ := lenientPercentDecodeCheckInvalid3338(cur); pctChanged {
-			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		} else if _, uChanged := unescapeJSONUnicodeEscapes(cur); uChanged {
-			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+		hasValidPct, _ := inspectPercentOctetsFast3338(cur)
+		if hasValidPct || hasDecodableJSONEscape3338(cur) {
+			failClosedLargeDepth()
+			if trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
+		}
+	}
+	for _, mid := range intermediates {
+		if mid != decodedText && mid != cur {
+			appendReadOnlyTextSlot(mid, true, slots)
 		}
 	}
 	if cur != decodedText {

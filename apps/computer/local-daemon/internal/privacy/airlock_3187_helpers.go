@@ -188,6 +188,7 @@ func appendProtocolHeaderValueSlotsWithTracker(trimmed string, strictTracker opa
 			appendBoundedPercentDecodedSlots(frag, true, strictTracker, slots)
 		}
 		appendCompactTokenSubScans(frag, strictTracker, slots)
+		appendCompactShiftedBase64Slots3378(frag, slots)
 		appendStringEncodedInspectionSlots(frag, strictTracker, slots)
 		if strings.ContainsAny(frag, "; \t") {
 			for _, piece := range strings.FieldsFunc(frag, func(r rune) bool {
@@ -198,6 +199,7 @@ func appendProtocolHeaderValueSlotsWithTracker(trimmed string, strictTracker opa
 				}
 				appendReadOnlyTextSlot(piece, true, slots)
 				appendCompactTokenSubScans(piece, strictTracker, slots)
+				appendCompactShiftedBase64Slots3378(piece, slots)
 				appendStringEncodedInspectionSlots(piece, strictTracker, slots)
 				if strings.IndexByte(piece, '%') >= 0 {
 					appendBoundedPercentDecodedSlots(piece, true, strictTracker, slots)

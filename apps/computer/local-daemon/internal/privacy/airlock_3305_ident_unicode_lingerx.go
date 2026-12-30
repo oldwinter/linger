@@ -239,12 +239,13 @@ func isZeroWidthFormatRune3305(r rune) bool {
 		r == 0x17B4 ||
 		r == 0x17B5 ||
 		(r >= 0x180B && r <= 0x180F) ||
+		r == 0x2065 ||
 		r == 0x2800 ||
 		r == 0x3164 ||
 		r == 0xFFA0 ||
 		(r >= 0xFE00 && r <= 0xFE0F) ||
-		(r >= 0xE0000 && r <= 0xE007F) ||
-		(r >= 0xE0100 && r <= 0xE01EF) {
+		(r >= 0xFFF0 && r <= 0xFFF8) ||
+		(r >= 0xE0000 && r <= 0xE0FFF) {
 		return true
 	}
 	return unicode.Is(unicode.Mn, r) ||

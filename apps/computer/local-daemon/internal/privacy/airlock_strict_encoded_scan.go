@@ -59,6 +59,28 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 				return
 			}
 			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
+			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
+		}
+		if len(cands) == 1 && !cands[0].oversizedBase64 {
+			if trimmedRaw := strings.TrimSpace(raw); len(trimmedRaw) > len(cands[0].raw) && isDataURI(trimmedRaw) {
+				if hdr, payload, found := strings.Cut(trimmedRaw[5:], ","); found &&
+					!headerHasBase64Token(hdr) && strings.IndexByte(payload, '%') >= 0 {
+					fullCand := inspectionDataURICandidate{raw: trimmedRaw}
+					if trusted != nil && exceedsDoublePercentAmplification3338(fullCand.raw) {
+						trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+						if trusted(strictFastAbortEligibleQueryKind, "") {
+							trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
+						}
+						return
+					}
+					inspectSingleDataURISlotDepth(fullCand, depth, trusted, slots)
+					if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+						return
+					}
+				}
+			}
 		}
 	}
 	if looksLikeStandaloneBase64(raw) {
@@ -67,6 +89,7 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
 	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
 	appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots)
+	appendDelimitedOrQuotedBase64Slots3378(raw, depth, trusted, slots)
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -97,16 +120,33 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		}
 		return
 	}
-	if _, dec, ok := decodeDataURI(raw); ok {
+	var decodedText string
+	var decodedBytes []byte
+	var decodedOK bool
+	if len(raw) > largeDecodedPercentFixpointThresh3338 {
+		if text, ok, handled := decodeLargePlainDataURI3338(raw); handled {
+			decodedText, decodedOK = text, ok
+		} else if _, dec, ok := decodeDataURI(raw); ok {
+			decodedBytes, decodedOK = dec, true
+		}
+	} else if _, dec, ok := decodeDataURI(raw); ok {
+		decodedBytes, decodedOK = dec, true
+	}
+	if decodedOK {
 		if depth >= maxBase64DecodeDepth {
-			if isValidAuditableTextBytes(dec) && trusted != nil {
+			if decodedBytes == nil {
+				decodedBytes = []byte(decodedText)
+			}
+			if isValidAuditableTextBytes(decodedBytes) && trusted != nil {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 			}
 			return
 		}
-		text := string(dec)
-		appendReadOnlyTextSlot(text, false, slots)
-		appendDecodedTextInspectionSlots(text, depth+1, trusted, slots)
+		if decodedText == "" {
+			decodedText = string(decodedBytes)
+		}
+		appendReadOnlyTextSlot(decodedText, false, slots)
+		appendDecodedTextInspectionSlots(decodedText, depth+1, trusted, slots)
 		return
 	}
 	// Fallback inspection for malformed headers (e.g. duplicate ;base64 or
@@ -339,29 +379,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 				}
 			}
 		}
-		// Inspect individual '/'-separated segments (e.g. paths/URLs carrying
-		// an embedded base64 segment) and bounded suffixes for slash-containing
-		// base64 payloads preceded by a path prefix.
-		segStart := 0
-		slashProbes := 0
-		for j := 0; j <= len(tok); j++ {
-			if j < len(tok) && tok[j] != '/' {
-				continue
-			}
-			seg := tok[segStart:j]
-			if len(seg) >= 12 && seg != tok {
-				tryCandidate(seg)
-			}
-			if !wholeDecoded && j < len(tok) && slashProbes < 8 {
-				slashProbes++
-				if suffix := tok[j+1:]; len(suffix) >= 12 && suffix != tok && !strings.HasPrefix(suffix, "/") {
-					if tryCandidate(suffix) {
-						wholeDecoded = true
-					}
-				}
-			}
-			segStart = j + 1
-		}
+		probeEmbeddedSlashBase643378(tok, wholeDecoded, tryCandidate, trusted)
 	}
 }
 

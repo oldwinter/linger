@@ -749,6 +749,9 @@ func isValidCNResidentID(id string) bool {
 	if len(id) != 18 {
 		return false
 	}
+	if id[0] < '1' || id[0] > '8' {
+		return false
+	}
 	sum := 0
 	for i := 0; i < 17; i++ {
 		if !isDigit(id[i]) {
@@ -757,8 +760,14 @@ func isValidCNResidentID(id string) bool {
 		sum += int(id[i]-'0') * cnIDWeights[i]
 	}
 	year := int(id[6]-'0')*1000 + int(id[7]-'0')*100 + int(id[8]-'0')*10 + int(id[9]-'0')
+	if year < 1900 || year > 2099 {
+		return false
+	}
 	month := int(id[10]-'0')*10 + int(id[11]-'0')
 	day := int(id[12]-'0')*10 + int(id[13]-'0')
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return false
+	}
 	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
 	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
 		return false

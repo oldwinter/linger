@@ -103,7 +103,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 				appendStringEncodedInspectionSlots(typed, trusted, &slots)
 				appendNestedJSONReadOnlySlots(typed, 0, trusted, &slots)
 			case json.Number:
-				appendJSONNumberInspectionSlot(typed, &slots)
+				appendJSONNumberInspectionSlotWithTracker(typed, trusted, &slots)
 			case map[string]any:
 				walkContentObject(typed)
 			case []any:
@@ -117,7 +117,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		case string:
 			addMapKey(parent, key)
 		case json.Number:
-			appendJSONNumberInspectionSlot(val, &slots)
+			appendJSONNumberInspectionSlotWithTracker(val, trusted, &slots)
 		case map[string]any:
 			walkContentObject(val)
 		case []any:
@@ -387,11 +387,13 @@ func collectProviderIDFieldSlots(parent map[string]any, key string, trusted opaq
 		structuredOnly := isKnownProviderIDPrefixToken(raw) || isUUIDShape(raw)
 		appendReadOnlyTextSlot(raw, structuredOnly, slots)
 		appendCompactTokenSubScans(raw, trusted, slots)
+		appendCompactShiftedBase64Slots3378(raw, slots)
 		appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 		return
 	}
 	if len(raw) <= 4096 {
 		appendCompactTokenSubScans(raw, trusted, slots)
+		appendCompactShiftedBase64Slots3378(raw, slots)
 	}
 	appendScalarInspectionSlots(raw, 0, trusted, slots)
 }
@@ -469,7 +471,7 @@ func collectReadOnlyNestedSlots(v any, trusted opaqueTokenChecker, slots *[]text
 	case string:
 		appendScalarInspectionSlots(typed, 0, trusted, slots)
 	case json.Number:
-		appendJSONNumberInspectionSlot(typed, slots)
+		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
