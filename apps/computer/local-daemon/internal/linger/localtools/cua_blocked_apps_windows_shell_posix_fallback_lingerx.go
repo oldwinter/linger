@@ -848,7 +848,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		var hereStrings []string
 		segArgv, groupQuoted, hereStrings = extractPosixHereStrings(segArgv, groupQuoted)
 		var hasHereDoc bool
-		segArgv, groupQuoted, hasHereDoc = extractPosixHereDocMarker(segArgv, groupQuoted)
+		segArgv, _, hasHereDoc = extractPosixHereDocMarker(segArgv, groupQuoted)
 		if len(segArgv) == 0 {
 			continue
 		}
