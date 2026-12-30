@@ -63,24 +63,9 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 				return
 			}
 		}
-		if len(cands) == 1 && !cands[0].oversizedBase64 {
-			if trimmedRaw := strings.TrimSpace(raw); len(trimmedRaw) > len(cands[0].raw) && isDataURI(trimmedRaw) {
-				if hdr, payload, found := strings.Cut(trimmedRaw[5:], ","); found &&
-					!headerHasBase64Token(hdr) && strings.IndexByte(payload, '%') >= 0 {
-					fullCand := inspectionDataURICandidate{raw: trimmedRaw}
-					if trusted != nil && exceedsDoublePercentAmplification3338(fullCand.raw) {
-						trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-						if trusted(strictFastAbortEligibleQueryKind, "") {
-							trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
-						}
-						return
-					}
-					inspectSingleDataURISlotDepth(fullCand, depth, trusted, slots)
-					if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
-						return
-					}
-				}
-			}
+		inspectSpacedPlainDataURICandidates3386(raw, depth, trusted, slots)
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+			return
 		}
 	}
 	if looksLikeStandaloneBase64(raw) {
@@ -126,6 +111,11 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 	if len(raw) > largeDecodedPercentFixpointThresh3338 {
 		if text, ok, handled := decodeLargePlainDataURI3338(raw); handled {
 			decodedText, decodedOK = text, ok
+		} else if dec, ok, handledB64 := decodeLargeBase64DataURI3386(raw); handledB64 {
+			if ok && !isValidAuditableTextBytes(dec) && fastAbortLargeMalformedDataURI3386(raw, trusted) {
+				return
+			}
+			decodedBytes, decodedOK = dec, ok
 		} else if _, dec, ok := decodeDataURI(raw); ok {
 			decodedBytes, decodedOK = dec, true
 		}
@@ -147,6 +137,9 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		}
 		appendReadOnlyTextSlot(decodedText, false, slots)
 		appendDecodedTextInspectionSlots(decodedText, depth+1, trusted, slots)
+		return
+	}
+	if fastAbortLargeMalformedDataURI3386(raw, trusted) {
 		return
 	}
 	// Fallback inspection for malformed headers (e.g. duplicate ;base64 or
@@ -369,6 +362,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 				trusted(strictOversizedBase64RecordKind, "oversized_base64")
 			}
 		}
+		probeGluedEmbeddedBase643386(tok, tryCandidate, trusted)
 		if !hasSlash {
 			continue
 		}

@@ -31,7 +31,7 @@ func isMultilineRuleSeparator3366(s string) bool {
 // stacks (>=8 lines, >=32 chars total) so all-TitleCase 4-char Base64 stacks
 // (such as 20x "Aovz\n") are decoded and evaluated structurally.
 func isNarrowBase64Stack3366(lines []string, totalLen int) bool {
-	return isNarrowBase64Stack3378(lines, totalLen)
+	return isNarrowBase64Stack3386(lines, totalLen)
 }
 
 // shouldTrustNarrowMultilineBinary3366 extends width 1..3 narrow stack binary
@@ -222,7 +222,7 @@ func isShortTwoWordCamelCase3378(tok string) bool {
 }
 
 func isBenignStructuredAlphaWord3378(tok string) bool {
-	return isShortTwoWordCamelCase3378(tok) || isTitleCasePlusAcronym3338(tok)
+	return isBenignStructuredAlphaWord3386(tok)
 }
 
 func isSpaceSplitBenignWordOrIdent3366(tok string) bool {
@@ -517,7 +517,7 @@ func shouldTrustSpaceSplitBinary3366(
 		return false
 	}
 	if (!allOrdinaryProse || isLikelyHorizontalNarrowBinaryProse3366(run)) &&
-		shouldTrustNarrowMultilineBinary3378(run, decoded) {
+		shouldTrustNarrowMultilineBinary3386(run, decoded) {
 		return true
 	}
 	if allWordOrIdent || allOrdinaryProse {
@@ -562,7 +562,7 @@ func shouldTrustSpaceSplitBinary3366(
 		}
 	}
 	if !uniform && len(decoded) < midShortRawURLBinaryAutoBlockBytes {
-		return false
+		return shouldTrustShortNonUniformSpaceSplitBinary3386(run, decoded)
 	}
 	nonPrintable := 0
 	for _, c := range decoded {
@@ -663,7 +663,7 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		if allOrdinaryProse && !narrow {
 			return
 		}
-		if allWordOrIdent && !hasPadOrStdSym && !narrow {
+		if allWordOrIdent && !hasPadOrStdSym && !narrow && !shouldPrecheckWordOrIdentRun3386(sub) {
 			return
 		}
 		if subLen > maxEncoded {
@@ -680,6 +680,7 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		benignStructuredRun := !hasPadOrStdSymAfterLeadBullet && !narrow &&
 			(allSingleCaseOrBenign || (allBenignOrSimpleIdent && wordOrIdentCount > 0))
 		precheckBenign := allOrdinaryProse || isBenignPlusCodeRun3366(sub) ||
+			(allWordOrIdent && !hasPadOrStdSym && !narrow) ||
 			(allWordOrIdentAfterLeadBullet && !hasPadOrStdSymAfterLeadBullet && !narrow) || benignStructuredRun
 		if !precheckBenign && !runCharged {
 			if runsChecked >= maxSpaceSplitB64Runs3366 {
@@ -767,7 +768,7 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		hasNonProse := false
 		allNarrow4 := len(full) >= 8
 		firstLen := len(full[0])
-		uniformW58 := len(full) >= 8 && fullLen >= 60 && firstLen >= 5 && firstLen <= 8
+		uniformW58 := len(full) >= 8 && fullLen >= 60 && firstLen >= 5 && firstLen <= maxWideTitleCaseStackWidth3386
 		for idx, tok := range full {
 			if len(tok) > 4 {
 				allNarrow4 = false
@@ -808,6 +809,19 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 			if isDecodableBase64Slices3366(full, fullLen) {
 				inspectCandidateSlice(full, fullLen)
 			}
+			if !budgetExhausted {
+				if pStart, pEnd, ok := findProseTrimBounds3386(full); ok {
+					spans, nSpans := buildTrimmedSubSliceSpans3386(full, pStart, pStart, pStart, pEnd)
+					for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
+						sub := full[spans[idx].start:spans[idx].end]
+						subLen := 0
+						for _, tok := range sub {
+							subLen += len(tok)
+						}
+						inspectCandidateSlice(sub, subLen)
+					}
+				}
+			}
 			return
 		}
 		trimStartAfterWord := trimStartExt
@@ -818,56 +832,19 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		}
 		trimEnd := len(full)
 		if trimEnd > trimStart && !strings.HasSuffix(full[trimEnd-1], "=") {
-			for trimEnd > trimStart && isOrdinaryProseWord(full[trimEnd-1]) {
+			for trimEnd > trimStart && isSpaceSplitBenignWordOrIdent3366(full[trimEnd-1]) && !strings.ContainsAny(full[trimEnd-1], "+/=") {
 				trimEnd--
 			}
 		}
 		if trimStart > 0 || trimStartExt > 0 || trimEnd < len(full) {
-			var tried [8]uint64
-			triedCount := 0
-			trySub := func(s, e int) {
-				if e-s < 2 || budgetExhausted {
-					return
-				}
-				key := (uint64(s) << 32) | uint64(e)
-				for idx := 0; idx < triedCount; idx++ {
-					if tried[idx] == key {
-						return
-					}
-				}
-				if triedCount < len(tried) {
-					tried[triedCount] = key
-					triedCount++
-				}
+			spans, nSpans := buildTrimmedSubSliceSpans3386(full, trimStart, trimStartAfterWord, trimStartExt, trimEnd)
+			for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
+				sub := full[spans[idx].start:spans[idx].end]
 				subLen := 0
-				for _, tok := range full[s:e] {
+				for _, tok := range sub {
 					subLen += len(tok)
 				}
-				inspectCandidateSlice(full[s:e], subLen)
-			}
-			trySub(trimStart, trimEnd)
-			if trimStartAfterWord > trimStart {
-				trySub(trimStartAfterWord, trimEnd)
-			}
-			if trimStartExt > trimStartAfterWord {
-				trySub(trimStartExt, trimEnd)
-			}
-			if trimEnd < len(full) {
-				if trimStart > 0 {
-					trySub(trimStart, len(full))
-				}
-				if trimStartAfterWord > trimStart {
-					trySub(trimStartAfterWord, len(full))
-				}
-				if trimStartExt > trimStartAfterWord {
-					trySub(trimStartExt, len(full))
-				}
-			}
-			if trimStart > 0 && trimEnd-trimStart >= 1 && len(full[trimStart-1]) <= 3 && !(trimStart == 1 && trimEnd == len(full)) {
-				trySub(trimStart-1, trimEnd)
-			}
-			if trimStartExt > trimStart && trimEnd-trimStartExt >= 1 && len(full[trimStartExt-1]) <= 3 && !(trimStartExt == 1 && trimEnd == len(full)) {
-				trySub(trimStartExt-1, trimEnd)
+				inspectCandidateSlice(sub, subLen)
 			}
 			if isDecodableBase64Slices3366(full, fullLen) {
 				inspectCandidateSlice(full, fullLen)

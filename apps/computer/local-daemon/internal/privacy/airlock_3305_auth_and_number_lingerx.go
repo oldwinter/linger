@@ -23,19 +23,12 @@ func authTokenInspectSubCandidates3305(lowerName, cand string, allowOpaque bool)
 // on provider-key suffixes (after sk-/sk-proj-/sk-ant-/pk-/rk-) while
 // respecting allowOpaque so real provider credentials stay allowed.
 func authTokenInspectProviderSuffixShifts3305(lowerName, suffix string, allowOpaque bool) bool {
-	for offset := 1; offset <= 3 && len(suffix)-offset >= 12; offset++ {
-		sub := suffix[offset:]
-		if sub[0] == '-' || sub[0] == '_' {
-			continue
-		}
+	return visitMod4ShiftTrims3386(suffix, false, true, func(sub string, _ int) bool {
 		if authTokenHasDirectDisallowedSecretOrPII3265(lowerName, sub) {
 			return true
 		}
-		if authTokenCheckBase64Layers3265(lowerName, sub, allowOpaque, 0) {
-			return true
-		}
-	}
-	return false
+		return authTokenCheckBase64Layers3265(lowerName, sub, allowOpaque, 0)
+	})
 }
 
 // authTokenHasDirectUnexemptedSecretOrPII3305 runs all deterministic secret
@@ -112,7 +105,10 @@ func authTokenInspectDecodedText3305(lowerName, text string, depth int) bool {
 		if authTokenCheckEmbeddedBase64InDecoded3305(lowerName, candidate, trimmed, depth) {
 			return true
 		}
-		return authTokenCheckSpaceSplitBase643305(lowerName, candidate, depth)
+		if authTokenCheckSpaceSplitBase643305(lowerName, candidate, depth) {
+			return true
+		}
+		return authTokenCheckDelimitedAndMultilineBase643386(lowerName, candidate, depth, false, false)
 	}
 
 	stateOverflow := false

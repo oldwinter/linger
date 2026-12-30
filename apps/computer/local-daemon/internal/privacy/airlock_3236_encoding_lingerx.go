@@ -621,7 +621,100 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 	runsChecked := 0
 	bridgedBlank := false
 	sawBlank := false
-	var runPrefix uint16
+	runHasPrefix := false
+
+	inspectLines := func(lines []string, totalLen int, hadBlank bool) {
+		if len(lines) < 2 || totalLen < 12 {
+			return
+		}
+		allOrdinaryProse := true
+		allWordOrSnake := true
+		allBenignStructured := true
+		hasPadOrStdSym := false
+		for _, ln := range lines {
+			if !isOrdinaryProseWord(ln) {
+				allOrdinaryProse = false
+			}
+			wordOrSnake := isOrdinaryProseWord(ln) || isAllUpperASCIIWord(ln) ||
+				isUpperSnakeCaseIdentifier(ln) ||
+				isSafeSnakeCaseCodeIdentifier3305(ln) ||
+				(isLowercaseBenignPathSlug(ln) && !hasEdgeOrConsecutiveSlugSep(ln)) ||
+				isCamelCaseCodeIdentifier(ln)
+			if !wordOrSnake {
+				allWordOrSnake = false
+				if !isBenignStructuredAlphaWord3386(ln) && !isSimpleStructuredIdentToken3378(ln) {
+					allBenignStructured = false
+				}
+			}
+			if strings.ContainsAny(ln, "+/=") {
+				hasPadOrStdSym = true
+			}
+		}
+		narrow := isNarrowBase64Stack3386(lines, totalLen)
+		if allOrdinaryProse && !narrow {
+			return
+		}
+		if totalLen > maxEncoded {
+			if trusted != nil && !allWordOrSnake {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
+			return
+		}
+		if !isDecodableBase64Slices3366(lines, totalLen) {
+			return
+		}
+		precheckBenign := (allWordOrSnake || allBenignStructured) && !hasPadOrStdSym && !narrow
+		if !precheckBenign {
+			if runsChecked >= 64 {
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return
+			}
+			runsChecked++
+		}
+		joined := strings.Join(lines, "")
+		decoded, ok := decodeBoundedBase64(joined)
+		if !ok {
+			return
+		}
+		isAuditable := isValidAuditableTextBytes(decoded)
+		isUTF16 := false
+		if !isAuditable {
+			_, isUTF16 = decodeUTF16TextIfLikely(decoded)
+		}
+		isUTF32 := false
+		if !isAuditable && !isUTF16 {
+			_, isUTF32 = decodeUTF32TextIfLikely(decoded)
+		}
+		trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
+			!(hadBlank && len(lines) == 2 && !hasPadOrStdSym && isOrdinaryProseWord(lines[1])) &&
+			shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake || allBenignStructured, allOrdinaryProse)
+
+		if precheckBenign {
+			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
+				return
+			}
+			if runsChecked >= 64 {
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return
+			}
+			runsChecked++
+		}
+		if isAuditable || isUTF16 || isUTF32 {
+			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
+			return
+		}
+		if hadBlank && len(lines) == 2 && !hasPadOrStdSym && isOrdinaryProseWord(lines[1]) {
+			return
+		}
+		if trustBin && trusted != nil {
+			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
+		}
+		inspectDecodedBase64Bytes(joined, decoded, depth, nil, slots)
+	}
 
 	flushRun := func() {
 		if len(run) < 2 {
@@ -637,69 +730,18 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		runBytes = 0
 		bridgedBlank = false
 
-		allOrdinaryProse := true
-		allWordOrSnake := true
-		hasPadOrStdSym := false
-		for _, ln := range lines {
-			if !isOrdinaryProseWord(ln) {
-				allOrdinaryProse = false
-			}
-			if !isOrdinaryProseWord(ln) && !isAllUpperASCIIWord(ln) &&
-				!isUpperSnakeCaseIdentifier(ln) &&
-				!isSafeSnakeCaseCodeIdentifier3305(ln) &&
-				!(isLowercaseBenignPathSlug(ln) && !hasEdgeOrConsecutiveSlugSep(ln)) &&
-				!isCamelCaseCodeIdentifier(ln) {
-				allWordOrSnake = false
-			}
-			if strings.ContainsAny(ln, "+/=") {
-				hasPadOrStdSym = true
-			}
+		inspectLines(lines, totalLen, hadBlank)
+		// If a prefixed run started with leading prose heading lines (e.g. "# Note\n> QUtJ\n- QTAw..."),
+		// also inspect the sub-slice after stripping leading prose lines.
+		trimStart := 0
+		trimmedLen := totalLen
+		for trimStart < len(lines) && isOrdinaryProseWord(lines[trimStart]) && !strings.ContainsAny(lines[trimStart], "+/=") {
+			trimmedLen -= len(lines[trimStart])
+			trimStart++
 		}
-		if allOrdinaryProse && !isNarrowBase64Stack3366(lines, totalLen) {
-			return
+		if trimStart > 0 && len(lines)-trimStart >= 2 && trimmedLen >= 12 {
+			inspectLines(lines[trimStart:], trimmedLen, hadBlank)
 		}
-		if totalLen > maxEncoded {
-			if trusted != nil && !allWordOrSnake {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
-			return
-		}
-		if totalLen < 12 || !isDecodableBase64Slices3366(lines, totalLen) {
-			return
-		}
-		if runsChecked >= 64 {
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
-			return
-		}
-		runsChecked++
-		joined := strings.Join(lines, "")
-		decoded, ok := decodeBoundedBase64(joined)
-		if !ok {
-			return
-		}
-		if isValidAuditableTextBytes(decoded) {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		if _, isUTF16 := decodeUTF16TextIfLikely(decoded); isUTF16 {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		if _, isUTF32 := decodeUTF32TextIfLikely(decoded); isUTF32 {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		// Avoid false-blocking two unrelated paragraphs bridged across a blank
-		// line when the second paragraph is an ordinary prose word without '='.
-		if hadBlank && len(lines) == 2 && !hasPadOrStdSym && isOrdinaryProseWord(lines[1]) {
-			return
-		}
-		if shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) && trusted != nil {
-			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
-		}
-		inspectDecodedBase64Bytes(joined, decoded, depth, nil, slots)
 	}
 
 	start := 0
@@ -713,42 +755,39 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			line = raw[start : start+nl]
 			start += nl + 1
 		}
-		activePrefix := multilinePrefixNone3378
-		if len(run) > 0 {
-			activePrefix = runPrefix
-		}
-		trimmed, prefixKind := stripMultilinePrefix3378(line, activePrefix)
+		trimmed, lineHasPrefix := stripMultilinePrefix3386(line, len(run) > 0 && runHasPrefix)
 		if trimmed == "" {
 			sawBlank = true
-			if allowBlankLines && len(run) > 0 && (prefixKind == multilinePrefixNone3378 || prefixKind == runPrefix) {
+			if allowBlankLines && len(run) > 0 && (!lineHasPrefix || runHasPrefix) {
 				bridgedBlank = true
 				continue
 			}
 			flushRun()
 			continue
 		}
-		if len(run) > 0 && prefixKind != runPrefix {
+		if len(run) > 0 && lineHasPrefix != runHasPrefix {
 			flushRun()
 		}
-		if isMultilineRuleSeparator3366(trimmed) || !isCompactBase64Token(trimmed) {
-			flushRun()
-			continue
-		}
-		if strings.ContainsRune(trimmed, '/') && (isMediaTypeShape(trimmed) || looksLikeBenignSlashToken(trimmed)) {
+		unwrapped := stripMultilineLineWrapper3386(trimmed)
+		if isMultilineRuleSeparator3366(unwrapped) || !isCompactBase64Token(unwrapped) {
 			flushRun()
 			continue
 		}
-		if isUUIDShapeStrict(trimmed) || isGitSHAShape(trimmed) || isPureHexString(trimmed) || isDatedProtocolTag(trimmed) ||
-			(allowBlankLines && (isKnownProviderIDPrefixToken(trimmed) || isSafeSnakeCaseCodeIdentifier3305(trimmed) || isCamelCaseCodeIdentifier(trimmed))) {
+		if strings.ContainsRune(unwrapped, '/') && (isMediaTypeShape(unwrapped) || looksLikeBenignSlashToken(unwrapped)) {
+			flushRun()
+			continue
+		}
+		if isUUIDShapeStrict(unwrapped) || isGitSHAShape(unwrapped) || isPureHexString(unwrapped) || isDatedProtocolTag(unwrapped) ||
+			(allowBlankLines && (isKnownProviderIDPrefixToken(unwrapped) || isSafeSnakeCaseCodeIdentifier3305(unwrapped) || isCamelCaseCodeIdentifier(unwrapped))) {
 			flushRun()
 			continue
 		}
 		if len(run) == 0 {
-			runPrefix = prefixKind
+			runHasPrefix = lineHasPrefix
 		}
-		run = append(run, trimmed)
-		runBytes += len(trimmed)
-		if strings.HasSuffix(trimmed, "=") {
+		run = append(run, unwrapped)
+		runBytes += len(unwrapped)
+		if strings.HasSuffix(unwrapped, "=") {
 			flushRun()
 		}
 	}

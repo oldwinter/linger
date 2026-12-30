@@ -387,13 +387,13 @@ func collectProviderIDFieldSlots(parent map[string]any, key string, trusted opaq
 		structuredOnly := isKnownProviderIDPrefixToken(raw) || isUUIDShape(raw)
 		appendReadOnlyTextSlot(raw, structuredOnly, slots)
 		appendCompactTokenSubScans(raw, trusted, slots)
-		appendCompactShiftedBase64Slots3378(raw, slots)
+		appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 		appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 		return
 	}
 	if len(raw) <= 4096 {
 		appendCompactTokenSubScans(raw, trusted, slots)
-		appendCompactShiftedBase64Slots3378(raw, slots)
+		appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 	}
 	appendScalarInspectionSlots(raw, 0, trusted, slots)
 }

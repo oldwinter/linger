@@ -292,6 +292,8 @@ func (c *airlockCore) opaqueTokenCheckerForSession(sessionID string) opaqueToken
 	hasStrictDoSAborted := false
 	return func(kind opaqueTokenKind, value string) bool {
 		switch kind {
+		case strictModeQueryKind3386:
+			return c.policy != nil && c.policy.Config().Mode == PolicyModeStrict
 		case strictFastAbortEligibleQueryKind:
 			return canStrictFastAbortDoS3338(c)
 		case strictDoSAbortedRecordKind:
