@@ -855,6 +855,13 @@ func New(options Options) (*Daemon, error) {
 				setter.SetMemoryArbiter(sharedArbiter)
 			}
 		}
+		if localMedia != nil && localMedia.yieldPublisher != nil {
+			if pubSetter, ok := options.LocalModels.(interface {
+				SetMemoryArbiterYieldPublisher(*localmodels.MemoryArbiterYieldPublisher)
+			}); ok {
+				pubSetter.SetMemoryArbiterYieldPublisher(localMedia.yieldPublisher)
+			}
+		}
 	}
 	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModelsStateDir, options.LocalModels, sharedArbiter)
 	if localMedia != nil && audioProvider != nil {

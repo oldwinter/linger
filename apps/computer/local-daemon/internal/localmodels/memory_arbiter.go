@@ -92,7 +92,8 @@ type memoryArbiterErrorCarrier interface {
 }
 
 type memoryArbiterHolder struct {
-	guard MemoryArbiterGuard
+	guard          MemoryArbiterGuard
+	yieldPublisher *MemoryArbiterYieldPublisher
 }
 
 // IsMemoryArbiterRefusalCode reports whether code is a structured MemoryArbiter
@@ -474,16 +475,44 @@ func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64
 }
 
 // SetMemoryArbiter attaches or replaces the centralized MemoryArbiterGuard on
-// this Library. Passing nil detaches arbitration.
+// this Library while preserving any wired MemoryArbiterYieldPublisher.
 func (l *Library) SetMemoryArbiter(guard MemoryArbiterGuard) {
-	if l == nil {
-		return
+	if l != nil {
+		var pub *MemoryArbiterYieldPublisher
+		if prev := l.memoryArbiterGuard.Load(); prev != nil {
+			pub = prev.yieldPublisher
+		}
+		l.storeMemoryArbiterHolder(guard, pub)
 	}
-	if guard == nil {
+}
+
+// SetMemoryArbiterYieldPublisher attaches or replaces the yield event publisher.
+func (l *Library) SetMemoryArbiterYieldPublisher(pub *MemoryArbiterYieldPublisher) {
+	if l != nil {
+		var guard MemoryArbiterGuard
+		if prev := l.memoryArbiterGuard.Load(); prev != nil {
+			guard = prev.guard
+		}
+		l.storeMemoryArbiterHolder(guard, pub)
+	}
+}
+
+// MemoryArbiterYieldPublisher returns the attached yield publisher, or nil.
+func (l *Library) MemoryArbiterYieldPublisher() *MemoryArbiterYieldPublisher {
+	if l != nil {
+		if holder := l.memoryArbiterGuard.Load(); holder != nil {
+			return holder.yieldPublisher
+		}
+	}
+	return nil
+}
+
+func (l *Library) storeMemoryArbiterHolder(guard MemoryArbiterGuard, pub *MemoryArbiterYieldPublisher) {
+	if guard == nil && pub == nil {
 		l.memoryArbiterGuard.Store(nil)
 		return
 	}
-	l.memoryArbiterGuard.Store(&memoryArbiterHolder{guard: guard})
+	l.memoryArbiterGuard.Store(&memoryArbiterHolder{guard: guard, yieldPublisher: pub})
 }
 
 // HasMemoryArbiter reports whether this Library has a MemoryArbiterGuard wired.

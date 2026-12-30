@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
@@ -124,6 +125,8 @@ type LocalMediaOptions struct {
 // owner-authenticated loopback HTTP gateway.
 type LocalMediaService struct {
 	arbiter                *multimodal.MemoryArbiter
+	yieldPublisher         *localmodels.MemoryArbiterYieldPublisher
+	arbiterEventSink       atomic.Pointer[func(multimodal.ArbiterEvent)]
 	mflux                  *multimodal.MFluxAdapter
 	wanVideo               *multimodal.WanVideoAdapter
 	onnx                   *multimodal.ONNXAdapter
@@ -327,6 +330,19 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if manager != nil {
 		manager.SetOnAsyncActionSettled(func(_ multimodal.ManagerActionRequest, _ error) {
 			svc.SyncONNXRetrievalFallback()
+		})
+	}
+	if arbiter != nil {
+		if strings.TrimSpace(opts.StateDirectory) != "" {
+			svc.yieldPublisher = localmodels.NewDaemonMemoryArbiterYieldPublisher(opts.StateDirectory, func() bool {
+				return arbiter.AllowModelExecution("", true) == nil && !arbiter.AllowSpeculativeWarmup()
+			})
+		}
+		arbiter.SetOnEvent(func(ev multimodal.ArbiterEvent) {
+			svc.yieldPublisher.ObserveArbiterYield(localmodels.MemoryArbiterYieldStrategy(ev.Kind), "")
+			if fnPtr := svc.arbiterEventSink.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)(ev)
+			}
 		})
 	}
 	return svc, nil
@@ -785,7 +801,11 @@ func (s *LocalMediaService) SetArbiterEventSink(fn func(multimodal.ArbiterEvent)
 	if s == nil || s.arbiter == nil {
 		return
 	}
-	s.arbiter.SetOnEvent(fn)
+	if fn == nil {
+		s.arbiterEventSink.Store(nil)
+		return
+	}
+	s.arbiterEventSink.Store(&fn)
 }
 
 // HardwareAccelStatus returns the current hardware acceleration preference and
@@ -1254,6 +1274,9 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	}
 	if s.arbiter != nil {
 		s.arbiter.Close()
+	}
+	if s.yieldPublisher != nil {
+		_ = s.yieldPublisher.Close(ctx)
 	}
 	done := make(chan struct{})
 	go func() {

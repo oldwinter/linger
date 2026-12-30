@@ -1462,3 +1462,61 @@ finally:
 		t.Fatalf("after OCR inference: got installed=%v loaded=%v running=%v, want true/true/true", installed, loaded, running)
 	}
 }
+
+func TestLocalMediaMemoryArbiterPublishesSeam4CYieldAndResumeSignalFile(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		StateDirectory: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	var sinkCount atomic.Int32
+	svc.SetArbiterEventSink(func(multimodal.ArbiterEvent) {
+		sinkCount.Add(1)
+	})
+
+	signalPath := filepath.Join(stateDir, "local-models", localmodels.MemoryArbiterSignalFilename)
+	waitEvent := func(wantKind string, wantYielded bool) localmodels.MemoryArbiterYieldEvent {
+		t.Helper()
+		deadline := time.Now().Add(95 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if raw, readErr := os.ReadFile(signalPath); readErr == nil && len(raw) > 0 {
+				var ev localmodels.MemoryArbiterYieldEvent
+				if json.Unmarshal(raw, &ev) == nil && ev.Kind == wantKind && ev.MemoryArbiterYielded == wantYielded {
+					return ev
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out (>95ms) waiting for kind=%s yielded=%v in %s", wantKind, wantYielded, signalPath)
+		return localmodels.MemoryArbiterYieldEvent{}
+	}
+
+	lease, err := svc.Arbiter().AcquireExclusive(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityVideo,
+		ModelID:            "wan2.1-t2v-1.3b",
+		EstimatedPeakBytes: 4 << 30,
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive: %v", err)
+	}
+	yieldEv := waitEvent(localmodels.MemoryArbiterEventKindYield, true)
+	if yieldEv.EventSeq != 1 || sinkCount.Load() != 1 {
+		t.Fatalf("unexpected yield event=%+v sinkCount=%d", yieldEv, sinkCount.Load())
+	}
+
+	lease.Release()
+	resumeEv := waitEvent(localmodels.MemoryArbiterEventKindResume, false)
+	if resumeEv.EventSeq != 2 || resumeEv.Generation != yieldEv.Generation {
+		t.Fatalf("unexpected resume event=%+v (yield=%+v)", resumeEv, yieldEv)
+	}
+}
