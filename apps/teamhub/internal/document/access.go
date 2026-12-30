@@ -22,10 +22,7 @@ func CanReadInTx(ctx context.Context, tx pgx.Tx, accountID, documentID string) (
 	if tx == nil || accountID == "" || documentID == "" {
 		return false, ErrInvalidInput
 	}
-	access, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
-		AccountID:  accountID,
-		DocumentID: documentID,
-	})
+	access, err := resolve_human_document_access_v2(ctx, tx, accountID, documentID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -33,6 +30,20 @@ func CanReadInTx(ctx context.Context, tx pgx.Tx, accountID, documentID string) (
 		return false, err
 	}
 	return access.CanRead, nil
+}
+
+// resolve_human_document_access_v2 delegates to ResolveHumanDocumentAccessV2Strict
+// so CanReadInTx enforces root-room participation, side-chat ownership, and
+// active enterprise membership without modifying database migrations.
+func resolve_human_document_access_v2(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID, documentID string,
+) (store.ResolveHumanDocumentAccessV2StrictRow, error) {
+	return store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  accountID,
+		DocumentID: documentID,
+	})
 }
 
 // RecomputeRoomMemberRevocationAccess invalidates the actor's access to every
