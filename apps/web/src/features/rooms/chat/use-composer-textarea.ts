@@ -346,17 +346,49 @@ function useComposerTextareaLayout(
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
-    if (voiceModeActive || !textarea || typeof ResizeObserver === "undefined")
-      return;
+    if (voiceModeActive || !textarea) return;
+    const win = textarea.ownerDocument.defaultView;
+    const readMaxHeight = () => {
+      const parsed = Number.parseFloat(getComputedStyle(textarea).maxHeight);
+      return Number.isFinite(parsed) ? parsed : maximumComposerHeight;
+    };
     let observedWidth: number | undefined;
-    const observer = new ResizeObserver(([entry]) => {
-      if (!entry || entry.contentRect.width === observedWidth) return;
-      observedWidth = entry.contentRect.width;
+    let observedMaxHeight = readMaxHeight();
+
+    const syncOnGeometryChange = () => {
+      observedMaxHeight = readMaxHeight();
       resizeComposer(textarea, customHeightRef.current);
       syncComposerHighlightScroll(textarea, highlightContentRef.current);
-    });
-    observer.observe(textarea);
-    return () => observer.disconnect();
+    };
+
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(([entry]) => {
+            if (!entry) return;
+            const nextMaxHeight = readMaxHeight();
+            if (
+              entry.contentRect.width === observedWidth &&
+              nextMaxHeight === observedMaxHeight
+            ) {
+              return;
+            }
+            observedWidth = entry.contentRect.width;
+            observedMaxHeight = nextMaxHeight;
+            resizeComposer(textarea, customHeightRef.current);
+            syncComposerHighlightScroll(textarea, highlightContentRef.current);
+          })
+        : null;
+    observer?.observe(textarea);
+
+    win?.addEventListener("resize", syncOnGeometryChange);
+    const visualViewport = win?.visualViewport;
+    visualViewport?.addEventListener("resize", syncOnGeometryChange);
+
+    return () => {
+      observer?.disconnect();
+      win?.removeEventListener("resize", syncOnGeometryChange);
+      visualViewport?.removeEventListener("resize", syncOnGeometryChange);
+    };
   }, [highlightContentRef, textareaRef, voiceModeActive]);
 
   useLayoutEffect(() => {
@@ -398,9 +430,20 @@ function resizeComposer(
   const box = textarea.closest<HTMLElement>(".message-composer-box");
 
   if (customHeight !== null) {
-    const maxHeight = computeMaxComposerHeight();
-    const clampedHeight = clampComposerCustomHeight(customHeight);
+    // Clear any prior inline maxHeight first so computed CSS max-height
+    // (including viewport-safe caps on short windows) stays authoritative.
+    textarea.style.maxHeight = "";
     const style = getComputedStyle(textarea);
+    const cssMaxHeight = Number.parseFloat(style.maxHeight);
+    const viewportMaxHeight = computeMaxComposerHeight();
+    const maxHeight =
+      Number.isFinite(cssMaxHeight) && cssMaxHeight > 0
+        ? Math.min(viewportMaxHeight, cssMaxHeight)
+        : viewportMaxHeight;
+    const clampedHeight = Math.min(
+      clampComposerCustomHeight(customHeight),
+      maxHeight,
+    );
     const singleLineHeight = Math.max(
       Number.parseFloat(style.minHeight) || 0,
       (Number.parseFloat(style.lineHeight) || 20) +

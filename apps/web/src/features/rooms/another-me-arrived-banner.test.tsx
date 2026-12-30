@@ -1177,4 +1177,337 @@ describe("AnotherMeArrivedBanner", () => {
       within(region).getByRole("button", { name: zhCN.roomList.dismiss }),
     ).toBeVisible();
   });
+
+  it("R5 P1-1: safe-slot layout accounts for rendered slot height with zero oscillation across 420x300, 420x340, 420x380, and 420x420", () => {
+    const surface = document.createElement("div");
+    surface.className = "app-work-surface";
+    const safeSlot = document.createElement("aside");
+    safeSlot.className = "another-me-arrived-safe-slot";
+    safeSlot.dataset.testid = "another-me-arrived-banner";
+    const pageCard = document.createElement("div");
+    pageCard.className = "app-page-card";
+    const header = document.createElement("header");
+    header.className = "room-header";
+    const composer = document.createElement("div");
+    composer.className = "room-composer-dock";
+    pageCard.append(header, composer);
+    surface.append(safeSlot, pageCard);
+    document.body.append(surface);
+
+    const originalInnerWidth = Object.getOwnPropertyDescriptor(
+      window,
+      "innerWidth",
+    );
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 420,
+    });
+
+    try {
+      // Simulate uniform composer height cap (max-height = H - 56 - 120) with 5-line draft (188px) + 68px chrome.
+      const cases = [
+        { composerH: 192, expectedFloating: "top", height: 300 },
+        { composerH: 232, expectedFloating: "top", height: 340 },
+        { composerH: 256, expectedFloating: null, height: 380 },
+        { composerH: 256, expectedFloating: null, height: 420 },
+      ] as const;
+
+      for (const c of cases) {
+        mockRect(surface, domRect(0, 0, 420, c.height));
+        // Frame 0: floating (safe slot not rendered)
+        mockRect(safeSlot, domRect(0, 0, 0, 0));
+        mockRect(header, domRect(0, 0, 420, 56));
+        mockRect(
+          composer,
+          domRect(0, c.height - c.composerH, 420, c.composerH),
+        );
+        const floatingEval = computeFloatingArrivalLayout(surface, {
+          wasInFlowSafeSlot: false,
+        });
+        expect(floatingEval?.flowSafeSlot).toBe(c.expectedFloating);
+
+        if (c.expectedFloating === "top") {
+          // Frame 1: safe slot (45px) mounted in top flex flow -> shifts header down 45px, composer stays same height!
+          mockRect(safeSlot, domRect(0, 0, 420, 45));
+          mockRect(header, domRect(0, 45, 420, 56));
+          mockRect(
+            composer,
+            domRect(0, c.height - c.composerH, 420, c.composerH),
+          );
+          const inSlotEval = computeFloatingArrivalLayout(surface, {
+            wasInFlowSafeSlot: true,
+          });
+          expect(inSlotEval?.flowSafeSlot).toBe("top");
+        }
+      }
+
+      // Transition from 420x300 (in top safe slot) up to 420x420 -> cleanly exits safe slot and stays floating!
+      mockRect(surface, domRect(0, 0, 420, 420));
+      mockRect(safeSlot, domRect(0, 0, 420, 45));
+      mockRect(header, domRect(0, 45, 420, 56));
+      mockRect(composer, domRect(0, 420 - 256, 420, 256));
+      const exitEval = computeFloatingArrivalLayout(surface, {
+        wasInFlowSafeSlot: true,
+      });
+      expect(exitEval?.flowSafeSlot).toBeNull();
+      expect(exitEval?.maxHeight).toBe(90);
+
+      // Next frame after exit (floating): stays floating with identical 90px room!
+      mockRect(safeSlot, domRect(0, 0, 0, 0));
+      mockRect(header, domRect(0, 0, 420, 56));
+      mockRect(composer, domRect(0, 420 - 256, 420, 256));
+      const settledEval = computeFloatingArrivalLayout(surface, {
+        wasInFlowSafeSlot: false,
+      });
+      expect(settledEval?.flowSafeSlot).toBeNull();
+      expect(settledEval?.maxHeight).toBe(90);
+    } finally {
+      if (originalInnerWidth) {
+        Object.defineProperty(window, "innerWidth", originalInnerWidth);
+      }
+      surface.remove();
+    }
+  });
+
+  it("R5 P2-1: skips content-visibility:hidden, explicit zero-size, clipped zero-size ancestors, and layout-collapsed 0x0 elements while preserving activeElement verification", () => {
+    const view = render(
+      <div className="app-work-surface" data-testid="r5-p2-1-surface">
+        <header className="room-header">
+          <button data-testid="visible-header-btn" type="button">
+            Visible Header Action
+          </button>
+        </header>
+        <div style={{ contentVisibility: "hidden" }}>
+          <div className="room-composer-dock">
+            <textarea
+              aria-label="Content-visibility hidden draft"
+              data-testid="cv-hidden-composer"
+            />
+          </div>
+        </div>
+        <div style={{ height: "0px", overflow: "hidden" }}>
+          <div className="room-composer-dock">
+            <textarea
+              aria-label="Clipped zero-height ancestor draft"
+              data-testid="clipped-zero-ancestor-composer"
+            />
+          </div>
+        </div>
+        <div className="room-composer-dock">
+          <textarea
+            aria-label="Zero-height composer"
+            data-testid="zero-size-composer"
+            style={{ height: "0px" }}
+          />
+        </div>
+        <div className="room-composer-dock">
+          <textarea
+            aria-label="Layout-collapsed 0x0 composer"
+            data-testid="layout-zero-composer"
+          />
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[firstArrival]}
+          onDismiss={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    // Enable layout-engine rect checks by mocking non-zero documentElement box,
+    // leaving layout-zero-composer at 0x0 while visible-header-btn has a real box.
+    const docEl = document.documentElement;
+    const origDocRect = docEl.getBoundingClientRect.bind(docEl);
+    mockRect(docEl, domRect(0, 0, 1280, 800));
+    const visibleBtn = screen.getByTestId("visible-header-btn");
+    mockRect(visibleBtn, domRect(10, 10, 120, 32));
+    vi.spyOn(visibleBtn, "getClientRects").mockReturnValue([
+      domRect(10, 10, 120, 32),
+    ] as unknown as DOMRectList);
+
+    const layoutZeroComposer = screen.getByTestId("layout-zero-composer");
+    mockRect(layoutZeroComposer, domRect(0, 0, 0, 0));
+
+    try {
+      const dismissBtn = screen.getByRole("button", { name: "Dismiss" });
+      dismissBtn.focus();
+      fireEvent.keyDown(dismissBtn, { key: "Escape" });
+
+      view.rerender(
+        <div className="app-work-surface" data-testid="r5-p2-1-surface">
+          <header className="room-header">
+            <button data-testid="visible-header-btn" type="button">
+              Visible Header Action
+            </button>
+          </header>
+          <div style={{ contentVisibility: "hidden" }}>
+            <div className="room-composer-dock">
+              <textarea
+                aria-label="Content-visibility hidden draft"
+                data-testid="cv-hidden-composer"
+              />
+            </div>
+          </div>
+          <div style={{ height: "0px", overflow: "hidden" }}>
+            <div className="room-composer-dock">
+              <textarea
+                aria-label="Clipped zero-height ancestor draft"
+                data-testid="clipped-zero-ancestor-composer"
+              />
+            </div>
+          </div>
+          <div className="room-composer-dock">
+            <textarea
+              aria-label="Zero-height composer"
+              data-testid="zero-size-composer"
+              style={{ height: "0px" }}
+            />
+          </div>
+          <div className="room-composer-dock">
+            <textarea
+              aria-label="Layout-collapsed 0x0 composer"
+              data-testid="layout-zero-composer"
+            />
+          </div>
+          <AnotherMeArrivedBanner
+            arrivals={[]}
+            onDismiss={vi.fn()}
+            onOpen={vi.fn()}
+            position="top-right"
+          />
+        </div>,
+      );
+
+      expect(document.activeElement).toBe(visibleBtn);
+      expect(document.activeElement).not.toBe(document.body);
+    } finally {
+      Object.defineProperty(docEl, "getBoundingClientRect", {
+        configurable: true,
+        value: origDocRect,
+      });
+      view.unmount();
+    }
+  });
+
+  it("R5 P2-2: hands focus cleanly across reflow to portaled safe slot and banner unmount without dropping to body or stealing legitimate external focus", async () => {
+    const view = render(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="r5-p2-2-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="r5-p2-2-header" />
+            <div className="room-composer-dock" data-testid="r5-p2-2-composer">
+              <textarea
+                aria-label="Room draft"
+                data-testid="r5-p2-2-textarea"
+              />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    const textarea = screen.getByTestId("r5-p2-2-textarea");
+    textarea.focus();
+
+    // Focus the Open button on the floating card, recording textarea as pre-banner focus.
+    const floatingOpenBtn = screen.getAllByRole("button", { name: "Open" })[0]!;
+    fireEvent.focus(floatingOpenBtn, { relatedTarget: textarea });
+    floatingOpenBtn.focus();
+    expect(document.activeElement).toBe(floatingOpenBtn);
+
+    // Reflow into 420x300 top safe slot (portaled <aside> replaces floating <aside>).
+    // Focus MUST hand off into the surviving safe-slot Open button rather than dropping to document.body!
+    mockRect(screen.getByTestId("r5-p2-2-surface"), domRect(0, 0, 420, 300));
+    mockRect(screen.getByTestId("r5-p2-2-header"), domRect(0, 0, 420, 56));
+    mockRect(screen.getByTestId("r5-p2-2-composer"), domRect(0, 74, 420, 226));
+    fireEvent(window, new Event("resize"));
+
+    await vi.waitFor(() => {
+      const banner = screen.getByTestId("another-me-arrived-banner");
+      expect(banner).toHaveAttribute("data-safe-slot", "top");
+      const safeSlotOpen = within(banner).getByRole("button", { name: "Open" });
+      expect(document.activeElement).toBe(safeSlotOpen);
+    });
+
+    // If arrivals clear externally while focus is inside the safe slot, focus rescues back to textarea!
+    view.rerender(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="r5-p2-2-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="r5-p2-2-header" />
+            <div className="room-composer-dock" data-testid="r5-p2-2-composer">
+              <textarea
+                aria-label="Room draft"
+                data-testid="r5-p2-2-textarea"
+              />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+    expect(document.activeElement).toBe(textarea);
+
+    // Verify Escape preventDefault + stopPropagation on compact entry as well.
+    view.rerender(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="r5-p2-2-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="r5-p2-2-header" />
+            <div className="room-composer-dock" data-testid="r5-p2-2-composer">
+              <textarea
+                aria-label="Room draft"
+                data-testid="r5-p2-2-textarea"
+              />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    const openBtn = await screen.findByRole("button", { name: "Open" });
+    fireEvent.focus(openBtn, { relatedTarget: textarea });
+    openBtn.focus();
+    const escEvent = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    openBtn.dispatchEvent(escEvent);
+    expect(escEvent.defaultPrevented).toBe(true);
+    view.unmount();
+  });
 });

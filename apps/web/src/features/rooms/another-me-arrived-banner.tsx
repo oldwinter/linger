@@ -24,6 +24,7 @@ import {
   useArrivalLiveAnnouncement,
   type AnotherMeArrival,
 } from "./another-me-arrived";
+import { isFocusLostToBody, tryFocusElement } from "./another-me-arrived-focus";
 import {
   canExpandCompactArrivalEntry,
   computeCollapsedVisibleCount,
@@ -47,6 +48,7 @@ interface PendingFocusRestore {
   readonly fallback: HTMLElement | null;
   readonly neighborId: string | null;
   readonly preferAction: "dismiss" | "open";
+  readonly preferOutsideFirst?: boolean;
 }
 
 function BottomArrivalContent({
@@ -189,6 +191,7 @@ function CompactArrivalEntry({
     (preferAction: "dismiss" | "open") =>
     (event: KeyboardEvent<HTMLButtonElement>) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         triggerDismiss(true, preferAction);
       }
@@ -273,6 +276,7 @@ function FloatingArrivalCard({
     (preferAction: "dismiss" | "open") =>
     (event: KeyboardEvent<HTMLButtonElement>) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         onScheduleFocusRestore(item.messageId, preferAction);
         onDismiss(item.messageId);
@@ -381,6 +385,9 @@ export function AnotherMeArrivedBanner({
   );
   const activeMessageIdsRef = useRef<readonly string[]>([]);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const hadFocusInsideRef = useRef(false);
+  const focusedMessageIdRef = useRef<string | null>(null);
+  const focusedActionRef = useRef<"dismiss" | "open">("open");
   const pendingFocusRestoreRef = useRef<PendingFocusRestore | null>(null);
   const [measurement, setMeasurement] = useState<FloatingArrivalMeasurement>(
     EMPTY_FLOATING_ARRIVAL_MEASUREMENT,
@@ -493,60 +500,188 @@ export function AnotherMeArrivedBanner({
     };
   }, [floatingActive, handleMeasure]);
 
-  // P2-6: Preserve keyboard focus on the Expand/Show fewer toggle when the
-  // button transitions between CompactArrivalEntry and the expanded card list.
-  useLayoutEffect(() => {
-    if (!pendingToggleFocusRef.current) return;
-    pendingToggleFocusRef.current = false;
-    overflowToggleRef.current?.focus();
-  }, [expanded, showCompactEntry]);
+  const runUnifiedFocusRestore = useCallback(
+    (request: {
+      readonly aside: HTMLElement | null;
+      readonly fallback: HTMLElement | null;
+      readonly neighborId: string | null;
+      readonly preferAction: "dismiss" | "open";
+      readonly preferOutsideFirst?: boolean;
+    }) => {
+      if (request.preferOutsideFirst) {
+        const restoredOutside = restoreArrivalFocus({
+          aside: null,
+          container: containerRef.current,
+          fallback: request.fallback,
+          neighborId: null,
+          preferAction: request.preferAction,
+        });
+        if (restoredOutside) {
+          hadFocusInsideRef.current = false;
+          return true;
+        }
+      }
+      const restored = restoreArrivalFocus({
+        aside: request.aside,
+        container: containerRef.current,
+        fallback: request.fallback,
+        neighborId: request.neighborId,
+        preferAction: request.preferAction,
+      });
+      const active =
+        containerRef.current?.ownerDocument?.activeElement ??
+        (typeof document !== "undefined" ? document.activeElement : null);
+      hadFocusInsideRef.current = Boolean(
+        request.aside &&
+        active instanceof Node &&
+        request.aside.contains(active),
+      );
+      return restored;
+    },
+    [],
+  );
 
-  // Restore focus to a surviving banner action, valid original focus, or stable
-  // shell target after explicit Escape or keyboard dismiss.
+  // Unified commit-time focus handoff across:
+  // 1) Explicit Escape / keyboard dismiss,
+  // 2) Expand <-> Show fewer toggle transitions (with fallback if toggle unmounts),
+  // 3) Reflow / portal / compact-list / position switches or item clearance that
+  //    drop focus onto document.body while focus was inside the banner.
   useLayoutEffect(() => {
+    const liveAside = position === "top-right" ? asideRef.current : null;
     const pending = pendingFocusRestoreRef.current;
-    if (!pending) return;
-    if (
-      pending.dismissedId &&
-      items.some((entry) => entry.messageId === pending.dismissedId)
-    ) {
+    if (pending) {
+      if (
+        pending.dismissedId &&
+        items.some((entry) => entry.messageId === pending.dismissedId)
+      ) {
+        return;
+      }
+      pendingFocusRestoreRef.current = null;
+      pendingToggleFocusRef.current = false;
+      runUnifiedFocusRestore({
+        aside: pending.preferOutsideFirst ? asideRef.current : liveAside,
+        fallback: pending.fallback,
+        neighborId: pending.neighborId,
+        preferAction: pending.preferAction,
+        preferOutsideFirst: pending.preferOutsideFirst,
+      });
       return;
     }
-    pendingFocusRestoreRef.current = null;
-    restoreArrivalFocus({
-      aside: position === "top-right" ? asideRef.current : null,
-      container: containerRef.current,
-      fallback: pending.fallback,
-      neighborId: pending.neighborId,
-      preferAction: pending.preferAction,
-    });
-  }, [items, position]);
 
-  // If the entire banner unmounts upon dismissing the last card (e.g. inside
-  // RoomShell), still restore focus to the valid original or stable shell target.
+    if (pendingToggleFocusRef.current) {
+      pendingToggleFocusRef.current = false;
+      if (tryFocusElement(overflowToggleRef.current)) {
+        hadFocusInsideRef.current = true;
+        return;
+      }
+      runUnifiedFocusRestore({
+        aside: asideRef.current,
+        fallback: previousFocusRef.current,
+        neighborId: focusedMessageIdRef.current,
+        preferAction: "open",
+      });
+      return;
+    }
+
+    if (!hadFocusInsideRef.current) return;
+    const doc =
+      asideRef.current?.ownerDocument ??
+      containerRef.current?.ownerDocument ??
+      (typeof document !== "undefined" ? document : null);
+    if (!isFocusLostToBody(doc)) {
+      const active = doc?.activeElement;
+      if (
+        asideRef.current &&
+        active instanceof Node &&
+        !asideRef.current.contains(active)
+      ) {
+        hadFocusInsideRef.current = false;
+      }
+      return;
+    }
+
+    runUnifiedFocusRestore({
+      aside: items.length > 0 ? asideRef.current : null,
+      fallback: previousFocusRef.current,
+      neighborId: focusedMessageIdRef.current,
+      preferAction: focusedActionRef.current,
+    });
+  }, [
+    expanded,
+    flowSafeSlot,
+    hasListToggle,
+    items,
+    position,
+    runUnifiedFocusRestore,
+    showCompactEntry,
+    topSlotEl,
+  ]);
+
+  // If the entire banner unmounts while a keyboard dismiss was pending or while
+  // focus was inside the banner and fell to document.body, restore cleanly.
   useEffect(() => {
     return () => {
       const pending = pendingFocusRestoreRef.current;
-      if (!pending) return;
-      pendingFocusRestoreRef.current = null;
+      if (pending) {
+        pendingFocusRestoreRef.current = null;
+        pendingToggleFocusRef.current = false;
+        hadFocusInsideRef.current = false;
+        restoreArrivalFocus({
+          aside: null,
+          container: containerRef.current,
+          fallback: pending.fallback,
+          neighborId: null,
+          preferAction: pending.preferAction,
+        });
+        return;
+      }
+      if (!hadFocusInsideRef.current) return;
+      hadFocusInsideRef.current = false;
+      const doc =
+        containerRef.current?.ownerDocument ??
+        (typeof document !== "undefined" ? document : null);
+      if (!isFocusLostToBody(doc)) return;
       restoreArrivalFocus({
         aside: null,
         container: containerRef.current,
-        fallback: pending.fallback,
+        fallback: previousFocusRef.current,
         neighborId: null,
-        preferAction: pending.preferAction,
+        preferAction: focusedActionRef.current,
       });
     };
   }, []);
 
   const handleFocusCapture = (event: FocusEvent<HTMLElement>) => {
+    hadFocusInsideRef.current = true;
+    const target = event.target;
+    if (target instanceof HTMLElement) {
+      const card = target.closest<HTMLElement>("[data-message-id]");
+      focusedMessageIdRef.current = card?.dataset.messageId ?? null;
+      focusedActionRef.current = target.hasAttribute("data-voice-close")
+        ? "dismiss"
+        : "open";
+    }
     const from = event.relatedTarget;
+    const doc = asideRef.current?.ownerDocument;
     if (
       from instanceof HTMLElement &&
+      from !== doc?.body &&
+      from !== doc?.documentElement &&
       asideRef.current &&
       !asideRef.current.contains(from)
     ) {
       previousFocusRef.current = from;
+    }
+  };
+
+  const handleBlurCapture = (event: FocusEvent<HTMLElement>) => {
+    const nextTarget = event.relatedTarget;
+    if (
+      nextTarget instanceof HTMLElement &&
+      asideRef.current &&
+      !asideRef.current.contains(nextTarget)
+    ) {
+      hadFocusInsideRef.current = false;
     }
   };
 
@@ -582,24 +717,23 @@ export function AnotherMeArrivedBanner({
     event.preventDefault();
     event.stopPropagation();
     if (isExpanded) {
+      pendingFocusRestoreRef.current = {
+        dismissedId: null,
+        fallback: previousFocusRef.current,
+        neighborId: null,
+        preferAction: "open",
+        preferOutsideFirst: true,
+      };
       setExpanded(false);
+      return;
     }
-    const restored = restoreArrivalFocus({
-      aside: null,
-      container: containerRef.current,
+    runUnifiedFocusRestore({
+      aside: asideRef.current,
       fallback: previousFocusRef.current,
       neighborId: null,
       preferAction: "open",
+      preferOutsideFirst: true,
     });
-    if (!restored) {
-      restoreArrivalFocus({
-        aside: asideRef.current,
-        container: containerRef.current,
-        fallback: null,
-        neighborId: null,
-        preferAction: "open",
-      });
-    }
   };
 
   const liveRegion = announceLive ? (
@@ -627,6 +761,7 @@ export function AnotherMeArrivedBanner({
           data-dismiss-scope={dismissesAll ? "all" : "single"}
           data-notification-position="bottom"
           data-testid="another-me-arrived-banner"
+          onBlurCapture={handleBlurCapture}
           onFocusCapture={handleFocusCapture}
           ref={asideRef}
         >
@@ -669,6 +804,7 @@ export function AnotherMeArrivedBanner({
         data-notification-position="top-right"
         data-safe-slot={flowSafeSlot}
         data-testid="another-me-arrived-banner"
+        onBlurCapture={handleBlurCapture}
         onFocusCapture={handleFocusCapture}
         ref={asideRef}
       >
@@ -717,6 +853,7 @@ export function AnotherMeArrivedBanner({
         data-desktop-no-drag=""
         data-notification-position="top-right"
         data-testid="another-me-arrived-banner"
+        onBlurCapture={handleBlurCapture}
         onFocusCapture={handleFocusCapture}
         ref={asideRef}
         style={floatingStyle}

@@ -1,4 +1,4 @@
-/* global document, getComputedStyle, Node, window */
+/* global document, Element, getComputedStyle, MutationObserver, Node, requestAnimationFrame, window */
 // Run with: node --test apps/web/scripts/another-me-arrival-safe-slot.test.mjs
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -32,6 +32,11 @@ const LONG_WRAPPED_FIVE_LINE_DRAFT = [
   "Line 4: verify composer scroll and header controls",
   "Line 5: confirm final draft text sends cleanly",
 ].join("\n");
+const ULTRA_LONG_TWELVE_LINE_DRAFT = Array.from(
+  { length: 12 },
+  (_, index) =>
+    `Line ${index + 1}: verify zero feedback oscillation across 420x300 to 420x420 viewports`,
+).join("\n");
 
 const SYNTH_ARRIVAL_1 =
   "Synthetic arrival 1: weekly readiness summary prepared for review.";
@@ -751,31 +756,275 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
     }
   }
 
-  // 2. Verify Jump-to-latest button reachability at 420x300 (with short draft) and
-  //    notification position preference switching + persistence across reload
+  // 2. R5 P1-1: Runtime zero-oscillation across 420x300, 420x340, 420x380, 420x420
+  //    (both Web & Desktop layouts, 5-line & 12-line drafts) + live vertical resize
+  //    proving zero stale inline textarea height and working internal scroll
+  for (const layout of [
+    { desktopChrome: false, name: "web" },
+    { desktopChrome: "inset", name: "desktop" },
+  ]) {
+    for (const draftCase of [
+      { kind: "5-line", text: LONG_WRAPPED_FIVE_LINE_DRAFT },
+      { kind: "12-line", text: ULTRA_LONG_TWELVE_LINE_DRAFT },
+    ]) {
+      backend.resetBaseline();
+      backend.resetPosts();
+      const { blockedOutbound, context, page, pageErrors } = await openRoom({
+        desktopChrome: layout.desktopChrome,
+      });
+
+      try {
+        const textarea = page.locator(".room-composer-dock textarea").first();
+        await textarea.click();
+        await textarea.fill(draftCase.text);
+        await page.waitForTimeout(250);
+
+        backend.pushBurst(`osc-${layout.name}-${draftCase.kind}`);
+        const banner = page.getByTestId("another-me-arrived-banner");
+        await expect(banner).toBeVisible({ timeout: 10_000 });
+        await page.waitForTimeout(300);
+
+        for (const viewportHeight of [300, 340, 380, 420]) {
+          await page.setViewportSize({ height: viewportHeight, width: 420 });
+          await page.waitForTimeout(350);
+
+          // Sample 24 consecutive animation frames + MutationObserver attribute flips
+          // to prove strictly zero safe-slot / compact-entry oscillation!
+          const stability = await page.evaluate(
+            () =>
+              new Promise((resolve) => {
+                const slotHistory = [];
+                const compactHistory = [];
+                const composerTops = [];
+                let attrMutations = 0;
+
+                const workSurface = document.querySelector(".app-work-surface");
+                const observer = workSurface
+                  ? new MutationObserver((records) => {
+                      for (const rec of records) {
+                        if (
+                          rec.type === "attributes" &&
+                          rec.target instanceof Element &&
+                          rec.target.getAttribute("data-testid") ===
+                            "another-me-arrived-banner"
+                        ) {
+                          attrMutations += 1;
+                        }
+                      }
+                    })
+                  : null;
+                observer?.observe(workSurface, {
+                  attributeFilter: ["data-compact-entry", "data-safe-slot"],
+                  attributes: true,
+                  subtree: true,
+                });
+
+                let frames = 0;
+                const step = () => {
+                  const aside = document.querySelector(
+                    '[data-testid="another-me-arrived-banner"]',
+                  );
+                  const dock = document.querySelector(".room-composer-dock");
+                  slotHistory.push(
+                    aside
+                      ? (aside.getAttribute("data-safe-slot") ?? "float")
+                      : "none",
+                  );
+                  compactHistory.push(
+                    aside
+                      ? (aside.getAttribute("data-compact-entry") ?? "list")
+                      : "none",
+                  );
+                  composerTops.push(
+                    dock ? Math.round(dock.getBoundingClientRect().top) : -1,
+                  );
+                  frames += 1;
+                  if (frames < 24) {
+                    requestAnimationFrame(step);
+                  } else {
+                    observer?.disconnect();
+                    let slotFlips = 0;
+                    let compactFlips = 0;
+                    for (let i = 1; i < slotHistory.length; i += 1) {
+                      if (slotHistory[i] !== slotHistory[i - 1]) slotFlips += 1;
+                      if (compactHistory[i] !== compactHistory[i - 1])
+                        compactFlips += 1;
+                    }
+                    const minTop = Math.min(...composerTops);
+                    const maxTop = Math.max(...composerTops);
+                    resolve({
+                      attrMutations,
+                      compactFlips,
+                      composerTopSpread: maxTop - minTop,
+                      finalSlot: slotHistory[slotHistory.length - 1],
+                      slotFlips,
+                    });
+                  }
+                };
+                requestAnimationFrame(step);
+              }),
+          );
+
+          const label = `osc/${layout.name}/${draftCase.kind}/420x${viewportHeight}`;
+          assert.equal(
+            stability.slotFlips,
+            0,
+            `${label}: safe-slot oscillated (${JSON.stringify(stability)})`,
+          );
+          assert.equal(
+            stability.compactFlips,
+            0,
+            `${label}: compact-entry oscillated (${JSON.stringify(stability)})`,
+          );
+          assert.equal(
+            stability.attrMutations,
+            0,
+            `${label}: unexpected banner mode mutations (${JSON.stringify(stability)})`,
+          );
+          assert.ok(
+            stability.composerTopSpread <= 1,
+            `${label}: composer vertical jitter detected (${JSON.stringify(stability)})`,
+          );
+
+          const m = await measureControls(page);
+          assert.ok(m.banner, `${label}: banner must remain visible`);
+          assertButtonsFullyReachable(m, label);
+        }
+
+        // Verify live vertical resize updates inline textarea height (no stale clamped height from 420x300!)
+        if (draftCase.kind === "5-line") {
+          await page.setViewportSize({ height: 300, width: 420 });
+          await page.waitForTimeout(300);
+          await textarea.focus();
+          await page.keyboard.type("!");
+          await page.waitForTimeout(200);
+          const at300 = await measureControls(page);
+          assert.ok(
+            at300.textareaScroll.scrollHeight >
+              at300.textareaScroll.clientHeight,
+            `stale-height/${layout.name}: textarea should clamp & scroll at 420x300`,
+          );
+          assert.equal(
+            at300.textareaScroll.overflowY,
+            "auto",
+            `stale-height/${layout.name}: overflowY must be auto at 420x300`,
+          );
+
+          await page.setViewportSize({ height: 420, width: 420 });
+          await page.waitForTimeout(300);
+          const at420 = await measureControls(page);
+          assert.ok(
+            at420.textareaScroll.clientHeight >
+              at300.textareaScroll.clientHeight &&
+              at420.textareaScroll.clientHeight >=
+                at420.textareaScroll.scrollHeight - 1,
+            `stale-height/${layout.name}: inline height stayed stale after growing 420x300 -> 420x420 (${at300.textareaScroll.clientHeight} -> ${at420.textareaScroll.clientHeight}, scrollHeight=${at420.textareaScroll.scrollHeight})`,
+          );
+          assert.equal(
+            at420.textareaScroll.overflowY,
+            "hidden",
+            `stale-height/${layout.name}: overflowY must return to hidden once full draft fits at 420x420`,
+          );
+
+          // Shrink back to 420x300 -> must re-clamp AND restore overflow-y: auto + natural Send!
+          await page.setViewportSize({ height: 300, width: 420 });
+          await page.waitForTimeout(300);
+          const backAt300 = await measureControls(page);
+          assert.equal(
+            backAt300.textareaScroll.overflowY,
+            "auto",
+            `stale-height/${layout.name}: overflowY must return to auto when shrinking 420x420 -> 420x300`,
+          );
+          assertButtonsFullyReachable(
+            backAt300,
+            `stale-height/${layout.name}/backAt300`,
+          );
+
+          backend.resetPosts();
+          await page.mouse.click(
+            backAt300.sendButton.center.x,
+            backAt300.sendButton.center.y,
+          );
+          await expect
+            .poll(() => backend.getPosts().length, { timeout: 5_000 })
+            .toBe(1);
+        }
+
+        assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+        assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+      } finally {
+        await context.close();
+      }
+    }
+  }
+
+  // 3. R5 P2-3: Jump-to-latest button MUST exist, be 100% unobstructed, and respond
+  //    to a natural page.mouse.click at 420x300; then verify Settings preference switch + reload
   backend.resetBaseline();
   const { blockedOutbound, context, page, pageErrors } = await openRoom({
     desktopChrome: false,
   });
   try {
-    await page.evaluate(() => {
+    const scrollBefore = await page.evaluate(() => {
       const timeline = document.querySelector(".room-timeline");
-      if (timeline) {
-        timeline.scrollTop = 0;
-        timeline.dispatchEvent(new Event("scroll", { bubbles: true }));
-      }
+      if (!timeline) return null;
+      timeline.scrollTop = 0;
+      timeline.dispatchEvent(new Event("scroll", { bubbles: true }));
+      return {
+        clientHeight: Math.round(timeline.clientHeight),
+        scrollHeight: Math.round(timeline.scrollHeight),
+        scrollTop: Math.round(timeline.scrollTop),
+      };
     });
-    await page.waitForTimeout(300);
+    assert.ok(
+      scrollBefore &&
+        scrollBefore.scrollHeight > scrollBefore.clientHeight + 80,
+      `Timeline must have scrollable history (${JSON.stringify(scrollBefore)})`,
+    );
+    const jumpLocator = page.locator("button[data-agent-working]");
+    await expect(jumpLocator).toBeVisible({ timeout: 5_000 });
+
     backend.pushBurst("jump-and-pref");
     await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
       timeout: 10_000,
     });
     await page.waitForTimeout(350);
+
     const mJump = await measureControls(page);
-    if (mJump.jumpButton) {
-      assert.equal(mJump.jumpButton.hitsTarget, true);
-      assert.equal(mJump.jumpButton.hitsNotice, false);
-    }
+    assert.ok(
+      mJump.jumpButton,
+      "Jump-to-Latest button (button[data-agent-working]) must exist while arrivals are active",
+    );
+    assert.equal(
+      mJump.jumpButton.fullyVisible,
+      true,
+      `Jump-to-Latest button must be 100% visible (${JSON.stringify(mJump.jumpButton)})`,
+    );
+    assert.equal(
+      mJump.jumpButton.hitsTarget,
+      true,
+      `Jump-to-Latest center elementFromPoint must hit button (${JSON.stringify(mJump.jumpButton)})`,
+    );
+    assert.equal(
+      mJump.jumpButton.hitsNotice,
+      false,
+      "Jump-to-Latest button must not be obscured by arrival notice",
+    );
+
+    // Natural pointer click on Jump-to-Latest center (no force / DOM click / auto-scroll)
+    await page.mouse.click(
+      mJump.jumpButton.center.x,
+      mJump.jumpButton.center.y,
+    );
+    await expect(jumpLocator).toBeHidden({ timeout: 5_000 });
+    const scrollAfter = await page.evaluate(() => {
+      const timeline = document.querySelector(".room-timeline");
+      return timeline ? Math.round(timeline.scrollTop) : 0;
+    });
+    assert.ok(
+      scrollAfter > scrollBefore.scrollTop + 40,
+      `Natural click on Jump-to-Latest must scroll timeline to bottom (${scrollBefore.scrollTop} -> ${scrollAfter})`,
+    );
 
     // Switch preference in Settings -> General and verify reload persistence
     await page.setViewportSize({ width: 1280, height: 800 });

@@ -325,15 +325,29 @@ export function computeFloatingArrivalLayout(
     ? MIN_SINGLE_CARD_HEIGHT_TOUCH_PX
     : MIN_SINGLE_CARD_HEIGHT_DESKTOP_PX;
 
-  // F2: When vertical space between top chrome and bottom obstacles cannot fit
-  // even the compact floating pill without overlapping one of them (e.g.
-  // 420x300 with multi-line draft), switch to an in-flow flex safe slot. Use
-  // hysteresis when already in flow mode so toggling never oscillates.
+  // F2 + P1-1: When vertical space between top chrome and bottom obstacles
+  // cannot fit even the compact floating pill without overlapping one of them,
+  // dock in an in-flow flex safe slot. While already docked, add back ONLY the
+  // rendered height of the safe slot itself (which consumes flex height from
+  // `.app-page-card`) so exit hysteresis compares against true floating room
+  // and never oscillates with uniform composer height constraints.
+  const activeSafeSlotEl = options?.wasInFlowSafeSlot
+    ? container.querySelector<HTMLElement>(".another-me-arrived-safe-slot")
+    : null;
+  const activeSafeSlotRect = activeSafeSlotEl?.getBoundingClientRect();
+  const activeSafeSlotHeight =
+    activeSafeSlotRect && isRectVisible(activeSafeSlotRect)
+      ? Math.min(64, Math.ceil(activeSafeSlotRect.height))
+      : 0;
+  const effectiveAvailableHeight = options?.wasInFlowSafeSlot
+    ? rawAvailableHeight + activeSafeSlotHeight
+    : rawAvailableHeight;
+
   const flowThreshold = options?.wasInFlowSafeSlot
     ? COMPACT_ENTRY_HEIGHT_PX + FLOW_SAFE_SLOT_HYSTERESIS_PX
     : COMPACT_ENTRY_HEIGHT_PX;
 
-  if (rawAvailableHeight < flowThreshold) {
+  if (effectiveAvailableHeight < flowThreshold) {
     const flowSafeSlot: SafeSlotPlacement = hasPrePageCardTopChrome(container)
       ? "bottom"
       : "top";
@@ -350,12 +364,16 @@ export function computeFloatingArrivalLayout(
     };
   }
 
-  if (rawAvailableHeight < minSingleCardHeight) {
+  const floatingAvailableHeight = options?.wasInFlowSafeSlot
+    ? effectiveAvailableHeight
+    : rawAvailableHeight;
+
+  if (floatingAvailableHeight < minSingleCardHeight) {
     return {
       compact: true,
       flowSafeSlot: null,
       isNarrow,
-      maxHeight: rawAvailableHeight,
+      maxHeight: floatingAvailableHeight,
       minimalEntry: true,
       right,
       top,
@@ -365,10 +383,10 @@ export function computeFloatingArrivalLayout(
   }
 
   return {
-    compact: rawAvailableHeight < COMPACT_HEIGHT_THRESHOLD_PX,
+    compact: floatingAvailableHeight < COMPACT_HEIGHT_THRESHOLD_PX,
     flowSafeSlot: null,
     isNarrow,
-    maxHeight: rawAvailableHeight,
+    maxHeight: floatingAvailableHeight,
     minimalEntry: false,
     right,
     top,

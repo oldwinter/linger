@@ -11,6 +11,8 @@ const SHELL_FALLBACK_FOCUS_SELECTORS = [
 function isFocusableElement(el: unknown): el is HTMLElement {
   if (!(el instanceof HTMLElement)) return false;
   if (!el.isConnected) return false;
+  const doc = el.ownerDocument;
+  if (el === doc?.body || el === doc?.documentElement) return false;
   if (
     el.hasAttribute("disabled") ||
     el.getAttribute("aria-disabled") === "true"
@@ -21,16 +23,88 @@ function isFocusableElement(el: unknown): el is HTMLElement {
   return true;
 }
 
+function isExplicitZeroSize(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return trimmed === "0px" || trimmed === "0";
+}
+
+function isClippingOverflow(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim();
+  return normalized === "hidden" || normalized === "clip";
+}
+
 function isRenderedVisible(el: HTMLElement): boolean {
   const doc = el.ownerDocument;
   const win = doc?.defaultView;
   if (!win) return true;
+
+  const docRect = doc.documentElement?.getBoundingClientRect();
+  const hasDocumentLayout = Boolean(
+    docRect && docRect.width > 0 && docRect.height > 0,
+  );
+
   let current: HTMLElement | null = el;
   while (current && current !== doc.documentElement) {
-    const style = win.getComputedStyle(current);
-    if (style.display === "none" || style.visibility === "hidden") {
+    if (current.hidden || current.hasAttribute("inert")) {
       return false;
     }
+    const style = win.getComputedStyle(current);
+    const contentVisibility =
+      style.contentVisibility ||
+      style.getPropertyValue("content-visibility").trim();
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse" ||
+      contentVisibility === "hidden"
+    ) {
+      return false;
+    }
+
+    if (current === el) {
+      if (
+        isExplicitZeroSize(style.width) ||
+        isExplicitZeroSize(style.height) ||
+        isExplicitZeroSize(style.maxWidth) ||
+        isExplicitZeroSize(style.maxHeight)
+      ) {
+        return false;
+      }
+      if (hasDocumentLayout) {
+        if (el.getClientRects().length === 0) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+      }
+    } else {
+      const clipsX =
+        isClippingOverflow(style.overflowX) ||
+        isClippingOverflow(style.overflow);
+      const clipsY =
+        isClippingOverflow(style.overflowY) ||
+        isClippingOverflow(style.overflow);
+      if (
+        clipsX &&
+        (isExplicitZeroSize(style.width) || isExplicitZeroSize(style.maxWidth))
+      ) {
+        return false;
+      }
+      if (
+        clipsY &&
+        (isExplicitZeroSize(style.height) ||
+          isExplicitZeroSize(style.maxHeight))
+      ) {
+        return false;
+      }
+      if (hasDocumentLayout && (clipsX || clipsY)) {
+        const rect = current.getBoundingClientRect();
+        if ((clipsX && rect.width <= 0) || (clipsY && rect.height <= 0)) {
+          return false;
+        }
+      }
+    }
+
     current = current.parentElement;
   }
   return true;
@@ -38,14 +112,26 @@ function isRenderedVisible(el: HTMLElement): boolean {
 
 /**
  * Attempts to focus a candidate element and verifies that it actually became
- * `document.activeElement` (skipping elements inside `display: none` /
- * `visibility: hidden` subtrees or elements whose `.focus()` silently fails).
+ * `document.activeElement` (skipping elements inside `display: none`,
+ * `visibility: hidden/collapse`, `content-visibility: hidden`, or zero-size
+ * collapsed subtrees, or elements whose `.focus()` silently fails).
  */
 export function tryFocusElement(el: unknown): boolean {
   if (!isFocusableElement(el)) return false;
   if (!isRenderedVisible(el)) return false;
   el.focus();
   return el.ownerDocument?.activeElement === el;
+}
+
+export function isFocusLostToBody(doc: Document | null | undefined): boolean {
+  if (!doc) return false;
+  const active = doc.activeElement;
+  return (
+    !active ||
+    active === doc.body ||
+    active === doc.documentElement ||
+    !active.isConnected
+  );
 }
 
 /**

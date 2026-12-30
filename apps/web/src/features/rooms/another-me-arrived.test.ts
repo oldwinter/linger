@@ -1532,16 +1532,18 @@ describe("R4 P2 & P3 regressions", () => {
       return await new Promise(() => undefined);
     });
 
+    interface TransientRoomHookProps {
+      agentActorId: string;
+      anotherMeRoomId: string | undefined;
+      rooms: TeamHubRoomListItem[];
+    }
+    const initialProps: TransientRoomHookProps = {
+      agentActorId: "actor-me",
+      anotherMeRoomId: "room-me",
+      rooms: makeRooms("m1", "Baseline", { latestRoomSeq: 1 }),
+    };
     const { rerender, result } = renderHook(
-      ({
-        agentActorId,
-        anotherMeRoomId,
-        rooms,
-      }: {
-        agentActorId: string;
-        anotherMeRoomId: string | undefined;
-        rooms: TeamHubRoomListItem[];
-      }) =>
+      ({ agentActorId, anotherMeRoomId, rooms }: TransientRoomHookProps) =>
         useAnotherMeArrival({
           accountId: "account-p2-3",
           activeRoomId: "room-other",
@@ -1551,13 +1553,7 @@ describe("R4 P2 & P3 regressions", () => {
           rooms,
           tenantId: "tenant-1",
         }),
-      {
-        initialProps: {
-          agentActorId: "actor-me",
-          anotherMeRoomId: "room-me",
-          rooms: makeRooms("m1", "Baseline", { latestRoomSeq: 1 }),
-        },
-      },
+      { initialProps },
     );
 
     // Jump 1 -> 4 starts GET #1 and shows m4.

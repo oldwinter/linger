@@ -5145,17 +5145,37 @@ button.question-choice:focus-visible {
   padding: 0 0.625rem;
 }
 
-.app-work-surface:has(.another-me-arrived-safe-slot)
+/* Uniform viewport-aware textarea height cap scoped strictly to the Room chat
+   composer so short windows (420x300..420x420) keep Send/Attach visible without
+   any safe-slot-conditional CSS feedback loop. On normal windows (>= 588px),
+   min(400px, ...) resolves to the existing 400px cap unchanged. */
+.app-room-surface .room-composer-dock .message-composer-input {
+  max-height: min(
+    400px,
+    max(
+      40px,
+      calc(
+        100dvh - var(--app-web-topbar-height, 0px) -
+          var(--app-header-height, 56px) - 120px
+      )
+    )
+  );
+}
+
+.app-shell[data-interface="simple"]
+  .app-room-surface
   .room-composer-dock
   .message-composer-input {
-  max-height: max(
-    40px,
-    calc(
-      100dvh - var(--app-web-topbar-height, 0px) -
-        var(--app-header-height, 56px) - 128px
+  max-height: min(
+    400px,
+    max(
+      40px,
+      calc(
+        100dvh - var(--app-web-topbar-height, 0px) -
+          var(--app-header-height, 56px) - 152px
+      )
     )
-  ) !important;
-  overflow-y: auto !important;
+  );
 }
 
 .app-work-surface:has(.another-me-arrived-safe-slot) .app-room-surface {
