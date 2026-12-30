@@ -13,8 +13,8 @@ func validateOriginLink(ctx context.Context, queries *store.Queries, tenantID, a
 	if input.OriginRoomID == "" {
 		return nil
 	}
-	member, err := queries.GetRoomActorMember(ctx, store.GetRoomActorMemberParams{
-		RoomID: input.OriginRoomID, ActorID: actorID,
+	member, err := queries.GetParticipatingOriginRoomActorMember(ctx, store.GetParticipatingOriginRoomActorMemberParams{
+		RoomID: input.OriginRoomID, TenantID: tenantID, ActorID: actorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound

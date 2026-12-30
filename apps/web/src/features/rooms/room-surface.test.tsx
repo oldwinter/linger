@@ -27,9 +27,10 @@ import { seedRoomUpload } from "@/test/document-scenarios";
 import type { RoomRealtimeStatus } from "@/features/teamhub/event-transport";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
-import type {
-  TestRouteHandler,
-  TestRouteRequest,
+import {
+  teamHubErrorResponse,
+  type TestRouteHandler,
+  type TestRouteRequest,
 } from "@/test/teamhub-test-server";
 import {
   type TeamHubRuntime,
@@ -825,6 +826,66 @@ describe("RoomSurface command availability", () => {
     expect(
       await screen.findByRole("button", { name: "Add member" }),
     ).toBeEnabled();
+  });
+
+  it("opens Room settings and rejoins after reload when departed room documents return 404", async () => {
+    const runtime = surfaceRuntime();
+    const room = await teamHubData(
+      runtime.client.api.GET("/v0/rooms/{roomId}", {
+        params: { path: { roomId: "room-all" } },
+      }),
+    );
+    let participation: "joined" | "left" = "left";
+    runtime.server.on("GET", "/v0/rooms/{roomId}", () => ({
+      ...room,
+      participation,
+    }));
+    runtime.server.on("PUT", "/v0/rooms/{roomId}/participation", ({ body }) => {
+      const next = (body as { status: "joined" | "left" }).status;
+      participation = next;
+      return { ...room, participation: next };
+    });
+    const listDocuments = vi.fn(() =>
+      participation === "left"
+        ? teamHubErrorResponse(
+            404,
+            "RESOURCE_NOT_FOUND",
+            "resource was not found",
+          )
+        : { items: [], page: { has_more: false } },
+    );
+    runtime.server.on("GET", "/v0/rooms/{roomId}/documents", listDocuments);
+
+    await renderRoomSurface("room-all", "", runtime);
+    listDocuments.mockClear();
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: translate(roomSurfaceMessages.openDetails, { name: room.name }),
+      }),
+    );
+
+    const panel = await screen.findByTestId("panel-room-settings");
+    const joinButton = await within(panel).findByRole("button", {
+      name: translate(chatMessages.joinRoom, { name: room.name }),
+    });
+    expect(joinButton).toBeVisible();
+    expect(listDocuments).not.toHaveBeenCalled();
+
+    fireEvent.click(joinButton);
+    await waitFor(() => {
+      expect(participation).toBe("joined");
+    });
+    await waitFor(() => {
+      expect(listDocuments).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(
+        within(panel).queryByRole("button", {
+          name: translate(chatMessages.joinRoom, { name: room.name }),
+        }),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it("uses the Direct Room adapter in live mode to hide group controls", async () => {

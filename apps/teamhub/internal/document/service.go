@@ -296,21 +296,12 @@ func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Docum
 		return Page[Document]{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var authorizedRoomID string
-	err = tx.QueryRow(ctx, `
-		SELECT room.id
-		FROM rooms room
-		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		                           AND principal.tenant_id=room.tenant_id
-		JOIN active_room_members member ON member.room_id=room.id
-		                               AND member.tenant_id=room.tenant_id
-		                               AND member.actor_id=principal.id
-		WHERE room.id=$2 AND room.deletion_started_at IS NULL
-	`, input.AccountID, input.RoomID).Scan(&authorizedRoomID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if _, err := store.New(tx).GetParticipatingRoomForDocumentList(ctx, store.GetParticipatingRoomForDocumentListParams{
+		AccountID: input.AccountID,
+		RoomID:    input.RoomID,
+	}); errors.Is(err, pgx.ErrNoRows) {
 		return Page[Document]{}, ErrNotFound
-	}
-	if err != nil {
+	} else if err != nil {
 		return Page[Document]{}, err
 	}
 	listed, err := listRoomIDs(ctx, tx, input, cursor)
@@ -322,7 +313,7 @@ func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Docum
 		page.HasMore = true
 		listed = listed[:input.Limit]
 	}
-	hydrated, err := getMany(ctx, tx, input.AccountID, listedDocumentIDs(listed))
+	hydrated, err := getManyStrict(ctx, tx, input.AccountID, listedDocumentIDs(listed))
 	if err != nil {
 		return Page[Document]{}, err
 	}
