@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1173,4 +1174,501 @@ func TestDownloadHardeningConcurrentDownloadDeleteRelocateAndSearchRaces(t *test
 	if _, err := os.Lstat(weights); err != nil {
 		t.Fatalf("weights missing after concurrent busy TrashDeleteModel calls: %v", err)
 	}
+}
+
+func TestDownloadHardeningLowSpaceMirrorFallbackAndENOSPC(t *testing.T) {
+	withAirgapRestored(t)
+	_, _ = airgap.SetEnabled(false, "test-low-space-mirror-fallback", false)
+
+	t.Run("preflight_low_space_fails_closed_immediately_without_mirror_fallback", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
+			t.Fatal(err)
+		}
+		arch := buildRunnableKitArchive(t, "0.1.0.dev150", strings.Repeat("4", 40), fakeKitPythonConfig{})
+		target := CurrentKitTarget()
+		cnMirror := "https://registry.npmmirror.com/@simplexai/localmodels-" + target + "/-/localmodels-" + target + "-" + arch.npmVersion + ".tgz"
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 150, arch, []string{cnMirror}, nil)
+
+		var mirror1Hits, mirror2Hits, freeSpaceChecks atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case r.Host == "registry.npmmirror.com":
+				mirror1Hits.Add(1)
+				_, _ = w.Write(arch.archiveBytes)
+			case r.Host == "releases.heylinger.com" && strings.HasSuffix(r.URL.Path, ".tgz"):
+				mirror2Hits.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		headroom := uint64(4096)
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+			DiskHeadroomBytes:  &headroom,
+			FreeSpace: func(string) (uint64, error) {
+				freeSpaceChecks.Add(1)
+				return 1024, nil
+			},
+		})
+		defer updater.Close()
+
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err == nil || st.ErrorCode != "disk_insufficient" {
+			t.Fatalf("expected disk_insufficient preflight refusal, got st=%+v err=%v", st, err)
+		}
+		if mirror1Hits.Load() != 0 || mirror2Hits.Load() != 0 {
+			t.Fatalf("expected 0 mirror hits on preflight low disk, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+		if freeSpaceChecks.Load() != 1 {
+			t.Fatalf("expected single preflight check without mirror loop retry, got %d checks", freeSpaceChecks.Load())
+		}
+	})
+
+	t.Run("midstream_enospc_fails_closed_with_disk_insufficient_without_mirror_fallback_or_masking", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
+			t.Fatal(err)
+		}
+		arch := buildRunnableKitArchive(t, "0.1.0.dev151", strings.Repeat("5", 40), fakeKitPythonConfig{})
+		target := CurrentKitTarget()
+		cnMirror := "https://registry.npmmirror.com/@simplexai/localmodels-" + target + "/-/localmodels-" + target + "-" + arch.npmVersion + ".tgz"
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 151, arch, []string{cnMirror}, nil)
+
+		var mirror1Hits, mirror2Hits atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case r.Host == "registry.npmmirror.com":
+				mirror1Hits.Add(1)
+				w.Header().Set("Content-Length", strconv.Itoa(len(arch.archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(arch.archiveBytes)
+			case r.Host == "releases.heylinger.com" && strings.HasSuffix(r.URL.Path, ".tgz"):
+				mirror2Hits.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("mirror 2 unavailable"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+		})
+		updater.writePartChunkFn = func(_ io.Writer, _ []byte) (int, error) {
+			return 0, &os.PathError{Op: "write", Path: "archive.tgz.part", Err: syscall.ENOSPC}
+		}
+		defer updater.Close()
+
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err == nil || st.ErrorCode != "disk_insufficient" {
+			t.Fatalf("expected ENOSPC to fail closed with disk_insufficient (never staging_failed or mirror2 503), got st=%+v err=%v", st, err)
+		}
+		if mirror1Hits.Load() != 1 || mirror2Hits.Load() != 0 {
+			t.Fatalf("expected ENOSPC on mirror 1 to abort without hitting mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+
+		// Cross-platform insufficient-disk classifier checks (ENOSPC + Windows ERROR_DISK_FULL/ERROR_HANDLE_DISK_FULL).
+		if !isInsufficientDiskSpaceErrorForGOOS(&os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC}, "darwin") {
+			t.Fatal("expected syscall.ENOSPC to classify as insufficient disk space")
+		}
+		if !isInsufficientDiskSpaceErrorForGOOS(winErrorDiskFull, "windows") || !isInsufficientDiskSpaceErrorForGOOS(winErrorHandleDiskFull, "windows") {
+			t.Fatal("expected Windows ERROR_DISK_FULL (112) and ERROR_HANDLE_DISK_FULL (39) to classify as insufficient disk space")
+		}
+		if isInsufficientDiskSpaceErrorForGOOS(winErrorDiskFull, "linux") || isInsufficientDiskSpaceErrorForGOOS(winErrorHandleDiskFull, "linux") {
+			t.Fatal("Windows disk-full numeric errnos must not misclassify Linux EHOSTDOWN/ENOTEMPTY")
+		}
+	})
+
+	t.Run("low_space_resume_falls_over_from_range_ignoring_200_mirror_to_206_mirror_and_never_masks_disk_error", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
+			t.Fatal(err)
+		}
+		arch := buildRunnableKitArchive(t, "0.1.0.dev152", strings.Repeat("6", 40), fakeKitPythonConfig{})
+		half := len(arch.archiveBytes) / 2
+		target := CurrentKitTarget()
+		cnMirror := "https://registry.npmmirror.com/@simplexai/localmodels-" + target + "/-/localmodels-" + target + "-" + arch.npmVersion + ".tgz"
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 152, arch, []string{cnMirror}, nil)
+
+		stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+		if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var mirror2Healthy atomic.Bool
+		var mirror2Hits atomic.Int32
+		var mirror2Range atomic.Value
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case r.Host == "registry.npmmirror.com":
+				// Mirror 1 ignores Range and attempts a full 200 OK payload, which exceeds free disk!
+				w.Header().Set("Content-Length", strconv.Itoa(len(arch.archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(arch.archiveBytes)
+			case r.Host == "releases.heylinger.com" && strings.HasSuffix(r.URL.Path, ".tgz"):
+				mirror2Hits.Add(1)
+				mirror2Range.Store(r.Header.Get("Range"))
+				if !mirror2Healthy.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("upstream outage"))
+					return
+				}
+				tail := arch.archiveBytes[half:]
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", half, len(arch.archiveBytes)-1, len(arch.archiveBytes)))
+				w.Header().Set("Content-Length", strconv.Itoa(len(tail)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(tail)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		headroom := uint64(4096)
+		remaining := uint64(len(arch.archiveBytes) - half)
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+			DiskHeadroomBytes:  &headroom,
+			FreeSpace: func(string) (uint64, error) {
+				// Enough free disk for 206 resume (remaining + headroom), NOT enough for full 200 restart.
+				return remaining + headroom, nil
+			},
+		})
+		defer updater.Close()
+
+		// 1. When Mirror 2 fails with 503 after Mirror 1 failed full-restart disk preflight,
+		// Mirror 2 must have been tried for 206 resume, .part must remain intact, and the
+		// returned error must preserve disk_insufficient rather than masking it with 503.
+		stFail, errFail := updater.Apply(context.Background(), KitApplyOptions{})
+		if errFail == nil || stFail.ErrorCode != "disk_insufficient" {
+			t.Fatalf("expected disk_insufficient preserved when mirror 2 returns 503, got st=%+v err=%v", stFail, errFail)
+		}
+		if mirror2Hits.Load() != 1 {
+			t.Fatalf("expected mirror 2 to be tried once for 206 resume, got %d hits", mirror2Hits.Load())
+		}
+		if preserved, readErr := os.ReadFile(partPath); readErr != nil || !bytes.Equal(preserved, arch.archiveBytes[:half]) {
+			t.Fatalf("valid .part must remain intact after low-space 200+503 failure (len=%d err=%v)", len(preserved), readErr)
+		}
+
+		// 2. When Mirror 2 honors Range with 206 Partial Content, failover from Range-ignoring Mirror 1 succeeds!
+		mirror2Healthy.Store(true)
+		stOK, errOK := updater.Apply(context.Background(), KitApplyOptions{ForceRetry: true})
+		if errOK != nil || stOK.State != KitUpdateStateUpToDate {
+			t.Fatalf("expected low-space failover to 206-capable mirror 2 to succeed, got st=%+v err=%v", stOK, errOK)
+		}
+		if gotRange, _ := mirror2Range.Load().(string); gotRange != fmt.Sprintf("bytes=%d-", half) {
+			t.Fatalf("mirror 2 Range header = %q, want bytes=%d-", gotRange, half)
+		}
+	})
+}
+
+func TestDownloadHardeningStallTimeoutPrefixHashDoesNotTripWatchdog(t *testing.T) {
+	withAirgapRestored(t)
+	_, _ = airgap.SetEnabled(false, "test-stall-prefix-hash", false)
+
+	// 1. Slow local .part prefix hashing (> 2x DownloadStallTimeout) must NOT trip stallWatchdog.
+	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	arch := buildRunnableKitArchive(t, "0.1.0.dev155", strings.Repeat("7", 40), fakeKitPythonConfig{})
+	half := len(arch.archiveBytes) / 2
+	rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 155, arch, nil, nil)
+
+	stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+	if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stallNetwork atomic.Bool
+	unblockStall := make(chan struct{})
+	defer close(unblockStall)
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+			_, _ = w.Write(rawManifest)
+		case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+			_, _ = w.Write([]byte(sig))
+		case strings.HasSuffix(r.URL.Path, ".tgz"):
+			tail := arch.archiveBytes[half:]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", half, len(arch.archiveBytes)-1, len(arch.archiveBytes)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(tail)))
+			w.WriteHeader(http.StatusPartialContent)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if stallNetwork.Load() {
+				select {
+				case <-r.Context().Done():
+				case <-unblockStall:
+				}
+				return
+			}
+			_, _ = w.Write(tail)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	slowPrefixWrap := func(r io.Reader) io.Reader {
+		var delayed bool
+		return readerFunc(func(p []byte) (int, error) {
+			if !delayed {
+				delayed = true
+				time.Sleep(90 * time.Millisecond)
+			}
+			return r.Read(p)
+		})
+	}
+
+	updater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:           env.handle,
+		BundledTool:          env.bundled,
+		ToolsRoot:            env.toolsRoot,
+		StateDirectory:       env.stateDir,
+		BaseDirectory:        env.baseDir,
+		UpdateChannel:        KitChannelNext,
+		PublicKeys:           env.signer.publicKeys(),
+		HTTPClient:           newRoutedTLSClient(ts),
+		DisableNpmFallback:   true,
+		DisableAutoCheck:     true,
+		DownloadStallTimeout: 40 * time.Millisecond,
+	})
+	updater.wrapPartPrefixReader = slowPrefixWrap
+	defer updater.Close()
+
+	st, err := updater.Apply(context.Background(), KitApplyOptions{})
+	if err != nil || st.State != KitUpdateStateUpToDate {
+		t.Fatalf("slow local prefix hashing tripped DownloadStallTimeout: st=%+v err=%v", st, err)
+	}
+
+	// 2. Genuine network stall after slow prefix hashing must STILL trip stallWatchdog promptly.
+	env2 := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	stagingRoot2 := filepath.Join(env2.toolsRoot, kitStagingDirName)
+	if err := os.MkdirAll(stagingRoot2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	partPath2 := filepath.Join(stagingRoot2, arch.sha256+".tgz.part")
+	if err := os.WriteFile(partPath2, arch.archiveBytes[:half], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stallNetwork.Store(true)
+
+	updater2 := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:           env2.handle,
+		BundledTool:          env2.bundled,
+		ToolsRoot:            env2.toolsRoot,
+		StateDirectory:       env2.stateDir,
+		BaseDirectory:        env2.baseDir,
+		UpdateChannel:        KitChannelNext,
+		PublicKeys:           env.signer.publicKeys(),
+		HTTPClient:           newRoutedTLSClient(ts),
+		DisableNpmFallback:   true,
+		DisableAutoCheck:     true,
+		DownloadStallTimeout: 40 * time.Millisecond,
+	})
+	updater2.wrapPartPrefixReader = slowPrefixWrap
+	defer updater2.Close()
+
+	st2, err2 := updater2.Apply(context.Background(), KitApplyOptions{})
+	if err2 == nil || st2.ErrorCode != "download_stalled" {
+		t.Fatalf("expected genuine network stall to report download_stalled, got st=%+v err=%v", st2, err2)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) {
+	return f(p)
+}
+
+func TestDownloadHardeningSingleURL416AutoRetryResumeReset(t *testing.T) {
+	withAirgapRestored(t)
+	_, _ = airgap.SetEnabled(false, "test-single-url-416-retry", false)
+
+	t.Run("single_url_416_removes_stale_part_and_retries_offset_zero_in_one_call", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		arch := buildRunnableKitArchive(t, "0.1.0.dev158", strings.Repeat("8", 40), fakeKitPythonConfig{})
+		half := len(arch.archiveBytes) / 2
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 158, arch, nil, nil)
+
+		stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+		if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var tarballHits atomic.Int32
+		var firstRange, secondRange atomic.Value
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case strings.HasSuffix(r.URL.Path, ".tgz"):
+				hit := tarballHits.Add(1)
+				if hit == 1 {
+					firstRange.Store(r.Header.Get("Range"))
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				secondRange.Store(r.Header.Get("Range"))
+				w.Header().Set("Content-Length", strconv.Itoa(len(arch.archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(arch.archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+		})
+		defer updater.Close()
+
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err != nil || st.State != KitUpdateStateUpToDate || st.CurrentVersion != "0.1.0.dev158" {
+			t.Fatalf("expected single-URL 416 to auto-retry from offset 0 and succeed in one Apply call, got st=%+v err=%v", st, err)
+		}
+		if hits := tarballHits.Load(); hits != 2 {
+			t.Fatalf("expected 2 tarball requests (Range -> 416, full -> 200), got %d", hits)
+		}
+		if got1, _ := firstRange.Load().(string); got1 != fmt.Sprintf("bytes=%d-", half) {
+			t.Fatalf("first request Range = %q, want bytes=%d-", got1, half)
+		}
+		if got2, _ := secondRange.Load().(string); got2 != "" {
+			t.Fatalf("offset-0 retry must omit Range header, got %q", got2)
+		}
+	})
+
+	t.Run("persistent_416_at_offset_zero_is_strictly_bounded_to_one_reset_retry", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		arch := buildRunnableKitArchive(t, "0.1.0.dev159", strings.Repeat("9", 40), fakeKitPythonConfig{})
+		half := len(arch.archiveBytes) / 2
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 159, arch, nil, nil)
+
+		stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+		if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var tarballHits atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case strings.HasSuffix(r.URL.Path, ".tgz"):
+				tarballHits.Add(1)
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+		})
+		defer updater.Close()
+
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err == nil || st.ErrorCode != "download_http_error" {
+			t.Fatalf("expected persistent 416 to fail with download_http_error, got st=%+v err=%v", st, err)
+		}
+		if hits := tarballHits.Load(); hits != 2 {
+			t.Fatalf("expected strictly 2 requests (1 Range + 1 offset-0 retry) on persistent 416, got %d", hits)
+		}
+		if _, statErr := os.Lstat(partPath); !os.IsNotExist(statErr) {
+			t.Fatalf("stale .part must remain removed after persistent 416, statErr=%v", statErr)
+		}
+
+		// With no .part file (offset 0 from start), a broken 416 server must make only 1 request (0 retries).
+		st2, err2 := updater.Apply(context.Background(), KitApplyOptions{ForceRetry: true})
+		if err2 == nil || st2.ErrorCode != "download_http_error" {
+			t.Fatalf("expected offset-0 416 to fail immediately, got st=%+v err=%v", st2, err2)
+		}
+		if hits := tarballHits.Load(); hits != 3 {
+			t.Fatalf("offset-0 416 without .part must not retry (want total 3 hits, got %d)", hits)
+		}
+	})
 }

@@ -6,15 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
@@ -28,6 +31,10 @@ const (
 	defaultKitDiskSafetyHeadroomBytes   uint64 = 64 << 20
 	minStallWatchdogPollInterval               = 5 * time.Millisecond
 	defaultMaxStallWatchdogPollInterval        = 250 * time.Millisecond
+
+	winErrorHandleDiskFull              syscall.Errno = 39  // Windows ERROR_HANDLE_DISK_FULL
+	winErrorDiskFull                    syscall.Errno = 112 // Windows ERROR_DISK_FULL
+	diskInsufficientRangeFallbackReason               = "range_restart_disk_insufficient"
 )
 
 // RequiredDownloadDiskBytes computes the free disk bytes needed before writing
@@ -66,20 +73,11 @@ func checkKitUpdaterAirgap(rawURL string) error {
 }
 
 func isKitAirgapError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, airgap.ErrBlocked) {
-		return true
-	}
 	var ke *kitUpdaterError
-	return errors.As(err, &ke) && ke.code == "airgap_blocked"
+	return errors.Is(err, airgap.ErrBlocked) || (errors.As(err, &ke) && ke.code == "airgap_blocked")
 }
 
-func buildKitCheckRedirect(
-	airgapActive func() bool,
-	allowSameLoopbackOrigin bool,
-) func(req *http.Request, via []*http.Request) error {
+func buildKitCheckRedirect(airgapActive func() bool, allowSameLoopbackOrigin bool) func(*http.Request, []*http.Request) error {
 	if airgapActive == nil {
 		airgapActive = airgap.Enabled
 	}
@@ -101,23 +99,17 @@ func buildKitCheckRedirect(
 		if !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil {
 			return errors.New("redirect target must be HTTPS without credentials")
 		}
-		sameLoopback := allowSameLoopbackOrigin &&
-			len(via) > 0 &&
-			via[0] != nil &&
-			via[0].URL != nil &&
-			isLoopbackHostname(via[0].URL.Hostname()) &&
-			sameHubOrigin(via[0].URL, req.URL)
+		sameLoopback := allowSameLoopbackOrigin && len(via) > 0 && via[0] != nil && via[0].URL != nil &&
+			isLoopbackHostname(via[0].URL.Hostname()) && sameHubOrigin(via[0].URL, req.URL)
 		if !sameLoopback {
 			if err := validatePublicHTTPSHost(req.URL.Hostname()); err != nil {
 				return fmt.Errorf("redirect target rejected: %w", err)
 			}
 		}
 		if req.Header != nil {
-			req.Header.Del("Referer")
-			req.Header.Del("Cookie")
-			req.Header.Del("Authorization")
-			req.Header.Del("Proxy-Authorization")
-			req.Header.Del("X-Forwarded-For")
+			for _, h := range []string{"Referer", "Cookie", "Authorization", "Proxy-Authorization", "X-Forwarded-For"} {
+				req.Header.Del(h)
+			}
 			req.Header.Set("User-Agent", kitHTTPUserAgent)
 		}
 		return nil
@@ -154,17 +146,9 @@ func newStallWatchdog(reqCtx context.Context, timeout time.Duration, cancelReq c
 	if timeout <= 0 {
 		return nil
 	}
-	w := &stallWatchdog{
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
-	}
+	w := &stallWatchdog{stopCh: make(chan struct{}), doneCh: make(chan struct{})}
 	w.lastReadNs.Store(time.Now().UnixNano())
-	poll := timeout / 4
-	if poll < minStallWatchdogPollInterval {
-		poll = minStallWatchdogPollInterval
-	} else if poll > defaultMaxStallWatchdogPollInterval {
-		poll = defaultMaxStallWatchdogPollInterval
-	}
+	poll := min(max(timeout/4, minStallWatchdogPollInterval), defaultMaxStallWatchdogPollInterval)
 	go func() {
 		defer close(w.doneCh)
 		ticker := time.NewTicker(poll)
@@ -227,10 +211,8 @@ func inspectExistingPartFile(partPath string, expectedBytes int64, expectedSHA25
 		return 0, false
 	}
 	if size == expectedBytes {
-		h := sha256.New()
-		copied, copyErr := io.Copy(h, io.LimitReader(f, expectedBytes+1))
 		_ = f.Close()
-		if copyErr == nil && copied == expectedBytes && hex.EncodeToString(h.Sum(nil)) == expectedSHA256 {
+		if sha, shaErr := verifyStagedPartDigest(partPath, expectedBytes); shaErr == nil && sha == expectedSHA256 {
 			return expectedBytes, true
 		}
 		_ = os.Remove(partPath)
@@ -304,12 +286,50 @@ func parseStrictContentRange(header string, wantStart, wantTotal int64) error {
 		return fmt.Errorf("unparseable Content-Range %q", sanitizeDiagnosticBodySnippet(trimmed, 80))
 	}
 	if total != wantTotal || start != wantStart || end != wantTotal-1 {
-		return fmt.Errorf(
-			"Content-Range %d-%d/%d does not match expected %d-%d/%d",
-			start, end, total, wantStart, wantTotal-1, wantTotal,
-		)
+		return fmt.Errorf("Content-Range %d-%d/%d does not match expected %d-%d/%d", start, end, total, wantStart, wantTotal-1, wantTotal)
 	}
 	return nil
+}
+
+func isInsufficientDiskSpaceError(err error) bool {
+	return isInsufficientDiskSpaceErrorForGOOS(err, runtime.GOOS)
+}
+
+func isInsufficientDiskSpaceErrorForGOOS(err error, goos string) bool {
+	if err == nil {
+		return false
+	}
+	var ke *kitUpdaterError
+	if errors.As(err, &ke) && ke.code == "disk_insufficient" {
+		return true
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return true
+	}
+	if goos == "windows" {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && (errno == winErrorDiskFull || errno == winErrorHandleDiskFull) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRangeFallbackDiskInsufficientError(err error) bool {
+	var ke *kitUpdaterError
+	return errors.As(err, &ke) && ke.code == "disk_insufficient" && ke.reason == diskInsufficientRangeFallbackReason
+}
+
+func newStagingOrDiskError(err error, fallbackCode string) *kitUpdaterError {
+	if isInsufficientDiskSpaceError(err) {
+		return &kitUpdaterError{
+			code:    "disk_insufficient",
+			message: "insufficient free disk space during download staging: " + sanitizeTransportErrorText(err),
+			err:     err,
+			reason:  "disk_insufficient",
+		}
+	}
+	return &kitUpdaterError{code: fallbackCode, message: sanitizeTransportErrorText(err), err: err}
 }
 
 func (u *KitUpdater) effectiveDiskHeadroomBytes() uint64 {
@@ -326,6 +346,9 @@ func (u *KitUpdater) checkArchiveDiskPreflight(stagingDir string, expectedBytes,
 	}
 	freeBytes, err := freeFn(stagingDir)
 	if err != nil {
+		if isInsufficientDiskSpaceError(err) {
+			return newStagingOrDiskError(err, "staging_failed")
+		}
 		if u != nil && u.freeSpaceFn != nil {
 			return &kitUpdaterError{code: "staging_failed", message: "cannot inspect free disk space: " + sanitizeTransportErrorText(err), err: err}
 		}
@@ -336,42 +359,146 @@ func (u *KitUpdater) checkArchiveDiskPreflight(stagingDir string, expectedBytes,
 		return &kitUpdaterError{
 			code:    "disk_insufficient",
 			message: fmt.Sprintf("insufficient free disk space for download: have %d bytes, need %d bytes", freeBytes, needBytes),
+			reason:  "preflight_disk_insufficient",
 		}
 	}
 	return nil
 }
 
-func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
-	ctx context.Context,
-	rawURL string,
-	expectedBytes int64,
-	expectedSHA256 string,
-	partPath string,
-	progressOffset int64,
-	totalBytes int64,
-) error {
-	if err := checkKitUpdaterAirgap(rawURL); err != nil {
-		return err
+func (u *KitUpdater) copyPartPrefix(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+	if u != nil && u.wrapPartPrefixReader != nil {
+		src = u.wrapPartPrefixReader(src)
 	}
-	if expectedBytes <= 0 || expectedBytes > MaxKitArchiveBytes || !kitHex64Pattern.MatchString(expectedSHA256) {
-		return &kitUpdaterError{
-			code:    "size_mismatch",
-			message: fmt.Sprintf("invalid expected archive size %d or sha256", expectedBytes),
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			nw, wErr := dst.Write(buf[:nr])
+			written += int64(nw)
+			if wErr != nil {
+				return written, wErr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if errors.Is(rErr, io.EOF) {
+			return written, nil
+		}
+		if rErr != nil {
+			return written, rErr
 		}
 	}
-	resumeFrom, alreadyComplete := inspectExistingPartFile(partPath, expectedBytes, expectedSHA256)
-	if alreadyComplete {
-		u.updateStatus(func(s *KitUpdateStatus) {
-			s.State = KitUpdateStateDownloading
-			s.DownloadBytes = totalBytes
-			s.DownloadedBytes = progressOffset + expectedBytes
-			s.SpeedBps = 0
-		})
-		return nil
+}
+
+func (u *KitUpdater) emitDownloadProgress(downloadedBytes, totalBytes, speedBps int64) {
+	u.updateStatus(func(s *KitUpdateStatus) {
+		s.State = KitUpdateStateDownloading
+		s.DownloadBytes = totalBytes
+		s.DownloadedBytes = downloadedBytes
+		s.SpeedBps = speedBps
+	})
+}
+
+func classifyDownloadTransportError(ctx context.Context, err error, watchdog *stallWatchdog, stallMsg string) error {
+	if isKitAirgapError(err) {
+		return &kitUpdaterError{code: "airgap_blocked", message: "Air-Gapped Mode blocked download", err: airgap.ErrBlocked}
 	}
-	if err := u.checkArchiveDiskPreflight(filepath.Dir(partPath), expectedBytes, resumeFrom); err != nil {
-		return err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 	}
+	if watchdog.Stalled() {
+		return &kitUpdaterError{code: "download_stalled", message: stallMsg, err: context.DeadlineExceeded}
+	}
+	return &kitUpdaterError{code: "download_failed", message: sanitizeTransportErrorText(err), err: err}
+}
+
+func (u *KitUpdater) prepareResumedPartPrefix(ctx context.Context, partPath, stagingDir string, expectedBytes, resumeFrom int64, hasher hash.Hash) (*os.File, int64, error) {
+	if resumeFrom <= 0 {
+		return nil, 0, nil
+	}
+	f, openErr := openNoFollowReadWriteExisting(partPath)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, 0, u.checkArchiveDiskPreflight(stagingDir, expectedBytes, 0)
+		}
+		_ = os.Remove(partPath)
+		return nil, 0, newStagingOrDiskError(openErr, "staging_failed")
+	}
+	discard := func(err error) (*os.File, int64, error) {
+		_ = f.Close()
+		_ = os.Remove(partPath)
+		return nil, 0, err
+	}
+	if info, statErr := f.Stat(); statErr != nil || info.Size() != resumeFrom {
+		return discard(&kitUpdaterError{code: "staging_failed", message: "staged partial file changed before resume"})
+	}
+	copiedPrefix, hashErr := u.copyPartPrefix(ctx, hasher, io.LimitReader(f, resumeFrom+1))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = f.Close()
+		return nil, 0, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
+	}
+	if hashErr != nil || copiedPrefix != resumeFrom {
+		if isInsufficientDiskSpaceError(hashErr) {
+			return discard(newStagingOrDiskError(hashErr, "staging_failed"))
+		}
+		return discard(&kitUpdaterError{code: "staging_failed", message: "failed hashing resumed partial prefix"})
+	}
+	if off, seekErr := f.Seek(resumeFrom, io.SeekStart); seekErr != nil || off != resumeFrom {
+		return discard(&kitUpdaterError{code: "staging_failed", message: "failed seeking staged partial file"})
+	}
+	return f, resumeFrom, nil
+}
+
+func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(ctx context.Context, rawURL string, expectedBytes int64, expectedSHA256, partPath string, progressOffset, totalBytes int64) error {
+	for attempt := range 2 {
+		retryFromZero, err := u.downloadVerifiedArchiveAttempt(ctx, rawURL, expectedBytes, expectedSHA256, partPath, progressOffset, totalBytes, attempt == 0)
+		if err == nil || !retryFromZero || attempt > 0 {
+			return err
+		}
+	}
+	return &kitUpdaterError{code: "download_failed", message: "download retry budget exhausted"}
+}
+
+func (u *KitUpdater) downloadVerifiedArchiveAttempt(ctx context.Context, rawURL string, expectedBytes int64, expectedSHA256, partPath string, progressOffset, totalBytes int64, allowResume bool) (bool, error) {
+	if err := checkKitUpdaterAirgap(rawURL); err != nil {
+		return false, err
+	}
+	if expectedBytes <= 0 || expectedBytes > MaxKitArchiveBytes || !kitHex64Pattern.MatchString(expectedSHA256) {
+		return false, &kitUpdaterError{code: "size_mismatch", message: fmt.Sprintf("invalid expected archive size %d or sha256", expectedBytes)}
+	}
+	var resumeFrom int64
+	if allowResume {
+		var alreadyComplete bool
+		resumeFrom, alreadyComplete = inspectExistingPartFile(partPath, expectedBytes, expectedSHA256)
+		if alreadyComplete {
+			u.emitDownloadProgress(progressOffset+expectedBytes, totalBytes, 0)
+			return false, nil
+		}
+	} else {
+		_ = os.Remove(partPath)
+	}
+	stagingDir := filepath.Dir(partPath)
+	if err := u.checkArchiveDiskPreflight(stagingDir, expectedBytes, resumeFrom); err != nil {
+		return false, err
+	}
+
+	hasher := sha256.New()
+	existingFile, resumeFrom, prepErr := u.prepareResumedPartPrefix(ctx, partPath, stagingDir, expectedBytes, resumeFrom, hasher)
+	if prepErr != nil {
+		return false, prepErr
+	}
+	closeExistingFile := func() {
+		if existingFile != nil {
+			_ = existingFile.Close()
+			existingFile = nil
+		}
+	}
+	defer closeExistingFile()
 
 	dlCtx, cancelDL := context.WithTimeout(ctx, u.downloadTimeout)
 	defer cancelDL()
@@ -381,9 +508,9 @@ func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
+			return false, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 		}
-		return &kitUpdaterError{code: "download_failed", message: sanitizeTransportErrorText(err), err: err}
+		return false, &kitUpdaterError{code: "download_failed", message: sanitizeTransportErrorText(err), err: err}
 	}
 	req.Header.Set("User-Agent", artifact.UserAgent)
 	if resumeFrom > 0 {
@@ -393,98 +520,68 @@ func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
 	watchdog := newStallWatchdog(reqCtx, u.downloadStallTimeout, cancelReq)
 	defer watchdog.Stop()
 
+	hostLabel := sanitizeURLHost(rawURL)
 	resp, err := doObserved(u.httpClient, req, "download", "metadata")
 	if err != nil {
-		if isKitAirgapError(err) {
-			return &kitUpdaterError{code: "airgap_blocked", message: "Air-Gapped Mode blocked download", err: airgap.ErrBlocked}
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
-		}
-		if watchdog.Stalled() {
-			return &kitUpdaterError{code: "download_stalled", message: fmt.Sprintf("download timed out waiting for headers from %s", sanitizeURLHost(rawURL)), err: context.DeadlineExceeded}
-		}
-		return &kitUpdaterError{code: "download_failed", message: sanitizeTransportErrorText(err), err: err}
+		return false, classifyDownloadTransportError(ctx, err, watchdog, "download timed out waiting for headers from "+hostLabel)
 	}
 	defer resp.Body.Close()
 	watchdog.Touch()
 
-	var (
-		out    *os.File
-		hasher = sha256.New()
-	)
+	var out *os.File
 	switch {
 	case resumeFrom > 0 && resp.StatusCode == http.StatusPartialContent:
 		if crErr := parseStrictContentRange(resp.Header.Get("Content-Range"), resumeFrom, expectedBytes); crErr != nil {
-			return &kitUpdaterError{code: "range_mismatch", message: crErr.Error()}
+			return false, &kitUpdaterError{code: "range_mismatch", message: crErr.Error()}
 		}
 		wantRemaining := expectedBytes - resumeFrom
 		if resp.ContentLength >= 0 && resp.ContentLength != wantRemaining {
-			return &kitUpdaterError{
-				code:    "size_mismatch",
-				message: fmt.Sprintf("expected %d remaining bytes, server reported %d", wantRemaining, resp.ContentLength),
-			}
+			return false, &kitUpdaterError{code: "size_mismatch", message: fmt.Sprintf("expected %d remaining bytes, server reported %d", wantRemaining, resp.ContentLength)}
 		}
-		existingFile, openErr := openNoFollowReadWriteExisting(partPath)
-		if openErr != nil {
+		if info, statErr := existingFile.Stat(); statErr != nil || !isOwnedSingleRegularFile(info) || info.Size() != resumeFrom {
+			closeExistingFile()
 			_ = os.Remove(partPath)
-			return &kitUpdaterError{code: "staging_failed", message: sanitizeTransportErrorText(openErr), err: openErr}
+			return false, &kitUpdaterError{code: "staging_failed", message: "staged partial file changed before resume"}
 		}
-		info, statErr := existingFile.Stat()
-		if statErr != nil || info.Size() != resumeFrom {
-			_ = existingFile.Close()
-			_ = os.Remove(partPath)
-			return &kitUpdaterError{code: "staging_failed", message: "staged partial file changed before resume"}
-		}
-		copiedPrefix, hashErr := io.Copy(hasher, io.LimitReader(existingFile, resumeFrom+1))
-		if hashErr != nil || copiedPrefix != resumeFrom {
-			_ = existingFile.Close()
-			_ = os.Remove(partPath)
-			return &kitUpdaterError{code: "staging_failed", message: "failed hashing resumed partial prefix"}
-		}
-		if off, seekErr := existingFile.Seek(resumeFrom, io.SeekStart); seekErr != nil || off != resumeFrom {
-			_ = existingFile.Close()
-			_ = os.Remove(partPath)
-			return &kitUpdaterError{code: "staging_failed", message: "failed seeking staged partial file"}
-		}
-		out = existingFile
+		out, existingFile = existingFile, nil
+		watchdog.Touch()
 
 	case resp.StatusCode == http.StatusOK:
 		if resp.ContentLength >= 0 && resp.ContentLength != expectedBytes {
-			return &kitUpdaterError{
-				code:    "size_mismatch",
-				message: fmt.Sprintf("expected %d bytes, server reported %d", expectedBytes, resp.ContentLength),
-			}
+			return false, &kitUpdaterError{code: "size_mismatch", message: fmt.Sprintf("expected %d bytes, server reported %d", expectedBytes, resp.ContentLength)}
 		}
 		if resumeFrom > 0 {
-			if err := u.checkArchiveDiskPreflight(filepath.Dir(partPath), expectedBytes, 0); err != nil {
-				return err
+			if err := u.checkArchiveDiskPreflight(stagingDir, expectedBytes, 0); err != nil {
+				var ke *kitUpdaterError
+				if errors.As(err, &ke) && ke.code == "disk_insufficient" && u.checkArchiveDiskPreflight(stagingDir, expectedBytes, resumeFrom) == nil {
+					ke.reason = diskInsufficientRangeFallbackReason
+				}
+				return false, err
 			}
 			resumeFrom = 0
+			hasher.Reset()
 		}
+		closeExistingFile()
 		_ = os.Remove(partPath)
 		freshOut, openErr := artifact.OpenNewStagedFile(partPath, 0o600)
 		if openErr != nil {
-			return &kitUpdaterError{code: "staging_failed", message: sanitizeTransportErrorText(openErr), err: openErr}
+			return false, newStagingOrDiskError(openErr, "staging_failed")
 		}
 		out = freshOut
+		watchdog.Touch()
 
 	case resumeFrom > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		closeExistingFile()
 		_ = os.Remove(partPath)
-		return &kitUpdaterError{
-			code:       "download_http_error",
-			statusCode: resp.StatusCode,
-			message:    fmt.Sprintf("HTTP %d from %s", resp.StatusCode, sanitizeURLHost(rawURL)),
-		}
+		return allowResume, &kitUpdaterError{code: "download_http_error", statusCode: resp.StatusCode, message: fmt.Sprintf("HTTP %d from %s", resp.StatusCode, hostLabel)}
 
 	default:
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxKitErrorBodyBytes))
-		snippet := sanitizeDiagnosticBodySnippet(string(errBody), maxKitErrorBodySnippet)
-		return &kitUpdaterError{
+		return false, &kitUpdaterError{
 			code:        "download_http_error",
 			statusCode:  resp.StatusCode,
-			bodySnippet: snippet,
-			message:     fmt.Sprintf("HTTP %d from %s", resp.StatusCode, sanitizeURLHost(rawURL)),
+			bodySnippet: sanitizeDiagnosticBodySnippet(string(errBody), maxKitErrorBodySnippet),
+			message:     fmt.Sprintf("HTTP %d from %s", resp.StatusCode, hostLabel),
 		}
 	}
 
@@ -502,12 +599,10 @@ func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
 			if sessionBytes+int64(n) > wantRemaining {
 				_ = out.Close()
 				_ = os.Remove(partPath)
-				return &kitUpdaterError{
-					code:    "size_mismatch",
-					message: fmt.Sprintf("download exceeded declared %d bytes", expectedBytes),
-				}
+				return false, &kitUpdaterError{code: "size_mismatch", message: fmt.Sprintf("download exceeded declared %d bytes", expectedBytes)}
 			}
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
+			wErr := u.writePartChunk(out, buf[:n])
+			if wErr != nil {
 				validLen := resumeFrom + sessionBytes
 				if validLen > 0 {
 					_ = out.Truncate(validLen)
@@ -516,26 +611,18 @@ func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
 				if validLen <= 0 {
 					_ = os.Remove(partPath)
 				}
-				return &kitUpdaterError{code: "staging_failed", message: sanitizeTransportErrorText(wErr), err: wErr}
+				return false, newStagingOrDiskError(wErr, "staging_failed")
 			}
 			sessionBytes += int64(n)
 			_, _ = hasher.Write(buf[:n])
 
-			now := u.now()
-			if now.Sub(lastEmit) >= u.progressInterval {
+			if now := u.now(); now.Sub(lastEmit) >= u.progressInterval {
 				lastEmit = now
-				elapsed := now.Sub(startedAt).Seconds()
 				var speed int64
-				if elapsed > 0 {
+				if elapsed := now.Sub(startedAt).Seconds(); elapsed > 0 {
 					speed = int64(float64(sessionBytes) / elapsed)
 				}
-				totalHave := resumeFrom + sessionBytes
-				u.updateStatus(func(s *KitUpdateStatus) {
-					s.State = KitUpdateStateDownloading
-					s.DownloadBytes = totalBytes
-					s.DownloadedBytes = progressOffset + totalHave
-					s.SpeedBps = speed
-				})
+				u.emitDownloadProgress(progressOffset+resumeFrom+sessionBytes, totalBytes, speed)
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -550,26 +637,17 @@ func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
 			if totalHave <= 0 {
 				_ = os.Remove(partPath)
 			}
-			if isKitAirgapError(readErr) {
-				return &kitUpdaterError{code: "airgap_blocked", message: "Air-Gapped Mode blocked download", err: airgap.ErrBlocked}
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
-			}
-			if watchdog.Stalled() {
-				return &kitUpdaterError{code: "download_stalled", message: fmt.Sprintf("download stalled from %s", sanitizeURLHost(rawURL)), err: context.DeadlineExceeded}
-			}
-			return &kitUpdaterError{code: "download_failed", message: sanitizeTransportErrorText(readErr), err: readErr}
+			return false, classifyDownloadTransportError(ctx, readErr, watchdog, "download stalled from "+hostLabel)
 		}
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
 		_ = os.Remove(partPath)
-		return &kitUpdaterError{code: "staging_failed", message: sanitizeTransportErrorText(err), err: err}
+		return false, newStagingOrDiskError(err, "staging_failed")
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(partPath)
-		return &kitUpdaterError{code: "staging_failed", message: sanitizeTransportErrorText(err), err: err}
+		return false, newStagingOrDiskError(err, "staging_failed")
 	}
 
 	totalHave := resumeFrom + sessionBytes
@@ -577,36 +655,32 @@ func (u *KitUpdater) downloadVerifiedArchiveOnceResumable(
 		if totalHave <= 0 || totalHave > expectedBytes {
 			_ = os.Remove(partPath)
 		}
-		return &kitUpdaterError{
-			code:    "size_mismatch",
-			message: fmt.Sprintf("downloaded %d bytes, expected %d", totalHave, expectedBytes),
-		}
+		return false, &kitUpdaterError{code: "size_mismatch", message: fmt.Sprintf("downloaded %d bytes, expected %d", totalHave, expectedBytes)}
 	}
 
 	streamSHA := hex.EncodeToString(hasher.Sum(nil))
 	diskSHA, verifyErr := verifyStagedPartDigest(partPath, expectedBytes)
 	if verifyErr != nil || streamSHA != expectedSHA256 || diskSHA != expectedSHA256 {
 		_ = os.Remove(partPath)
-		gotSHA := diskSHA
-		if gotSHA == "" {
-			gotSHA = streamSHA
+		if diskSHA == "" {
+			diskSHA = streamSHA
 		}
-		return &kitUpdaterError{
-			code:    "checksum_mismatch",
-			message: fmt.Sprintf("archive sha256 %s does not match manifest %s", gotSHA, expectedSHA256),
-		}
+		return false, &kitUpdaterError{code: "checksum_mismatch", message: fmt.Sprintf("archive sha256 %s does not match manifest %s", diskSHA, expectedSHA256)}
 	}
 
-	elapsed := u.now().Sub(startedAt).Seconds()
 	var finalSpeed int64
-	if elapsed > 0 {
+	if elapsed := u.now().Sub(startedAt).Seconds(); elapsed > 0 {
 		finalSpeed = int64(float64(sessionBytes) / elapsed)
 	}
-	u.updateStatus(func(s *KitUpdateStatus) {
-		s.State = KitUpdateStateDownloading
-		s.DownloadBytes = totalBytes
-		s.DownloadedBytes = progressOffset + expectedBytes
-		s.SpeedBps = finalSpeed
-	})
-	return nil
+	u.emitDownloadProgress(progressOffset+expectedBytes, totalBytes, finalSpeed)
+	return false, nil
+}
+
+func (u *KitUpdater) writePartChunk(out *os.File, chunk []byte) error {
+	if u != nil && u.writePartChunkFn != nil {
+		_, err := u.writePartChunkFn(out, chunk)
+		return err
+	}
+	_, err := out.Write(chunk)
+	return err
 }

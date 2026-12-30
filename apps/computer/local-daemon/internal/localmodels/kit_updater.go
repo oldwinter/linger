@@ -356,6 +356,8 @@ type KitUpdater struct {
 	downloadStallTimeout      time.Duration
 	freeSpaceFn               func(dir string) (uint64, error)
 	diskHeadroomBytes         *uint64
+	wrapPartPrefixReader      func(io.Reader) io.Reader
+	writePartChunkFn          func(io.Writer, []byte) (int, error)
 	now                       func() time.Time
 	lookupDNS                 func(ctx context.Context, host string) (cname string, addrs []string, err error)
 	logger                    *slog.Logger
@@ -1413,7 +1415,7 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 
 	stagingRoot := filepath.Join(u.toolsRoot, kitStagingDirName)
 	if err := privatefs.EnsureDir(stagingRoot); err != nil {
-		return unpackedKitResult{}, &kitUpdaterError{code: "staging_failed", message: err.Error(), err: err}
+		return unpackedKitResult{}, newStagingOrDiskError(err, "staging_failed")
 	}
 
 	var (
@@ -1461,7 +1463,7 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return unpackedKitResult{}, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 			}
-			return unpackedKitResult{}, &kitUpdaterError{code: "unpack_verify_failed", message: err.Error(), err: err}
+			return unpackedKitResult{}, newStagingOrDiskError(err, "unpack_verify_failed")
 		}
 		verifiedRuntimePython = unpackedRuntimePython
 		downloadedOffset = rt.Bytes
@@ -1486,7 +1488,7 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return unpackedKitResult{}, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 		}
-		return unpackedKitResult{}, &kitUpdaterError{code: "unpack_verify_failed", message: err.Error(), err: err}
+		return unpackedKitResult{}, newStagingOrDiskError(err, "unpack_verify_failed")
 	}
 
 	if smokeErr := RunKitSmokeTests(ctx, unpacked.Python, unpacked.ModuleDirectory, KitSmokeOptions{
@@ -2741,7 +2743,10 @@ func (u *KitUpdater) downloadVerifiedArchive(
 	region := u.currentEffectiveRegion()
 	ordered := artifact.OrderURLsByRegion(region, rawURLs)
 
-	var lastErr error
+	var (
+		lastErr      error
+		rangeDiskErr error
+	)
 	for idx, rawURL := range ordered {
 		if err := ctx.Err(); err != nil {
 			return &kitUpdaterError{code: "canceled", message: err.Error(), err: err}
@@ -2764,9 +2769,11 @@ func (u *KitUpdater) downloadVerifiedArchive(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 		}
-		var updErr *kitUpdaterError
-		if errors.As(dlErr, &updErr) && updErr.code == "disk_insufficient" {
-			return dlErr
+		if isInsufficientDiskSpaceError(dlErr) {
+			if !isRangeFallbackDiskInsufficientError(dlErr) {
+				return dlErr
+			}
+			rangeDiskErr = dlErr
 		}
 		if idx+1 < len(ordered) {
 			u.logger.Warn("localmodels.kit_update.mirror_failover",
@@ -2775,6 +2782,9 @@ func (u *KitUpdater) downloadVerifiedArchive(
 				"error", dlErr,
 			)
 		}
+	}
+	if rangeDiskErr != nil {
+		return rangeDiskErr
 	}
 	if lastErr == nil {
 		lastErr = &kitUpdaterError{code: "download_failed", message: "no download URLs available"}
