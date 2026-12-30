@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { defineGlobalProperty } from "@/test/global-properties";
 
@@ -8,6 +9,7 @@ import {
   clearSyncDeliveryReceiptsForAccount,
   findMatchingSyncDeliveryReceipt,
   MAX_SYNC_DELIVERY_RECEIPTS_PER_SCOPE,
+  pruneOrphanSyncDeliveryReceipts,
   readSyncDeliveryReceipts,
   recordSyncDeliveryReceipt,
   removeSyncDeliveryReceipt,
@@ -15,6 +17,10 @@ import {
   SYNC_DELIVERY_RECEIPT_TTL_MS,
   syncDeliveryReceiptStorageKey,
 } from "./room-message-delivery-receipts";
+import {
+  createBrowserRoomMessageOutbox,
+  type PersistedRoomMessageIntent,
+} from "./room-message-outbox";
 
 const scopeA1 = {
   accountId: "account-a",
@@ -39,6 +45,8 @@ describe("room-message-delivery-receipts", () => {
 
   afterEach(() => {
     window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("persists strictly PII-free receipts scoped by account, tenant, and room", () => {
@@ -177,7 +185,10 @@ describe("room-message-delivery-receipts", () => {
     );
     window.sessionStorage.setItem("unrelated-key", "keep");
 
-    removeSyncDeliveryReceipt(scopeA1, "c1", now);
+    removeSyncDeliveryReceipt(scopeA1, "c1", "k-wrong", now);
+    expect(readSyncDeliveryReceipts(scopeA1, now)).toHaveLength(1);
+
+    removeSyncDeliveryReceipt(scopeA1, "c1", "k1", now);
     expect(
       window.sessionStorage.getItem(syncDeliveryReceiptStorageKey(scopeA1)),
     ).toBeNull();
@@ -190,6 +201,77 @@ describe("room-message-delivery-receipts", () => {
     clearAllSyncDeliveryReceipts();
     expect(readSyncDeliveryReceipts(scopeB1, now)).toEqual([]);
     expect(window.sessionStorage.getItem("unrelated-key")).toBe("keep");
+  });
+
+  it("guards receipt removal by (clientId, idempotencyKey) and prunes orphan receipts", async () => {
+    const now = 1_700_000_000_000;
+    recordSyncDeliveryReceipt(
+      scopeA1,
+      { clientId: "c1", idempotencyKey: "k1", serverMessageId: "m1" },
+      now,
+    );
+    recordSyncDeliveryReceipt(
+      scopeA1,
+      { clientId: "c1", idempotencyKey: "k2", serverMessageId: "m2" },
+      now + 1000,
+    );
+    expect(readSyncDeliveryReceipts(scopeA1, now + 1000)).toHaveLength(2);
+
+    // Removing stale (c1, k1) must preserve newer (c1, k2).
+    removeSyncDeliveryReceipt(scopeA1, "c1", "k1", now + 1000);
+    expect(readSyncDeliveryReceipts(scopeA1, now + 1000)).toEqual([
+      {
+        clientId: "c1",
+        idempotencyKey: "k2",
+        recordedAtMs: now + 1000,
+        serverMessageId: "m2",
+      },
+    ]);
+
+    // Pruning drops orphan receipts not kept by predicate and deletes empty key.
+    pruneOrphanSyncDeliveryReceipts(scopeA1, () => false, now + 1000);
+    expect(readSyncDeliveryReceipts(scopeA1, now + 1000)).toEqual([]);
+    expect(
+      window.sessionStorage.getItem(syncDeliveryReceiptStorageKey(scopeA1)),
+    ).toBeNull();
+
+    // Atomic browser IndexedDB receipt removal refuses mismatched idempotencyKey.
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    const outbox = createBrowserRoomMessageOutbox();
+    const newerIntent: PersistedRoomMessageIntent = {
+      attachmentInputs: [],
+      attachments: [],
+      body: "Newer intent",
+      clientId: "c1",
+      contextDocumentVersionIds: [],
+      contextMessages: [],
+      createdAt: Date.now(),
+      documentReferences: [],
+      idempotencyKey: "k2",
+      mentions: [],
+      scope: scopeA1,
+      skillReferences: [],
+      status: "sending",
+      wireBody: "Newer intent",
+    };
+    await outbox.put(newerIntent);
+    expect(
+      await outbox.remove(scopeA1, "c1", {
+        idempotencyKey: "k1",
+        kind: "receipt",
+      }),
+    ).toBe(false);
+    expect(await outbox.list(scopeA1)).toMatchObject([
+      { clientId: "c1", idempotencyKey: "k2" },
+    ]);
+    expect(
+      await outbox.remove(scopeA1, "c1", {
+        idempotencyKey: "k2",
+        kind: "receipt",
+      }),
+    ).toBe(true);
+    expect(await outbox.list(scopeA1)).toEqual([]);
   });
 
   it("ignores malformed or prototype-polluted JSON and stays fail-safe when sessionStorage throws", () => {
@@ -232,7 +314,9 @@ describe("room-message-delivery-receipts", () => {
         }),
       ).not.toThrow();
       expect(readSyncDeliveryReceipts(scopeA1)).toEqual([]);
-      expect(() => removeSyncDeliveryReceipt(scopeA1, "c1")).not.toThrow();
+      expect(() =>
+        removeSyncDeliveryReceipt(scopeA1, "c1", "k1"),
+      ).not.toThrow();
       expect(() =>
         clearSyncDeliveryReceiptsForAccount("account-a"),
       ).not.toThrow();

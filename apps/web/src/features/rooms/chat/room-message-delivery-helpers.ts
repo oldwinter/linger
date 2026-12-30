@@ -213,4 +213,14 @@ export function createLocalMessageId() {
     .slice(2)}`;
 }
 
+export function sameIntentIdentity(
+  left: Pick<PersistedRoomMessageIntent, "clientId" | "idempotencyKey">,
+  right: Pick<PersistedRoomMessageIntent, "clientId" | "idempotencyKey">,
+) {
+  return (
+    left.clientId === right.clientId &&
+    left.idempotencyKey === right.idempotencyKey
+  );
+}
+
 let localMessageSequence = 0;

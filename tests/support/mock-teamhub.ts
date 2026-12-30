@@ -260,6 +260,24 @@ function normalizeAudience(
     .sort((left, right) => left.actor_id.localeCompare(right.actor_id));
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return `{${entries
+    .map(
+      ([key, entryValue]) =>
+        `${JSON.stringify(key)}:${canonicalJson(entryValue)}`,
+    )
+    .join(",")}}`;
+}
+
 export class MockTeamHub {
   accountId: string;
   authenticated: boolean;
@@ -293,7 +311,10 @@ export class MockTeamHub {
     version: 0,
   };
 
-  readonly #messageIdempotency = new Map<string, MockMessage>();
+  readonly #messageIdempotency = new Map<
+    string,
+    { fingerprint: string; message: MockMessage }
+  >();
   readonly #overrides: RouteOverride[] = [];
   #counter = 100;
 
@@ -1192,17 +1213,33 @@ export class MockTeamHub {
         };
       }
       if (method === "POST") {
-        const idempotencyKey = getRequestHeader(
+        const rawIdempotencyKey = getRequestHeader(
           req.headers,
           "idempotency-key",
-        )?.trim();
+        );
+        if (rawIdempotencyKey !== undefined && !rawIdempotencyKey.trim()) {
+          return errorJson(
+            400,
+            "INVALID_IDEMPOTENCY_KEY",
+            "a valid Idempotency-Key is required",
+          );
+        }
+        const idempotencyKey = rawIdempotencyKey?.trim();
+        const payloadFingerprint = canonicalJson(body ?? null);
         const replayKey = idempotencyKey
           ? `${encodeURIComponent(this.accountId)}:${encodeURIComponent(roomId)}:${encodeURIComponent(idempotencyKey)}`
           : undefined;
         if (replayKey) {
           const replayed = this.#messageIdempotency.get(replayKey);
           if (replayed) {
-            return { json: replayed, status: 201 };
+            if (replayed.fingerprint !== payloadFingerprint) {
+              return errorJson(
+                409,
+                "IDEMPOTENCY_KEY_REUSED",
+                "idempotency key was used with different input",
+              );
+            }
+            return { json: replayed.message, status: 201 };
           }
         }
         const input = (body ?? {}) as {
@@ -1252,7 +1289,10 @@ export class MockTeamHub {
           room_seq: room.latest_room_seq,
         };
         if (replayKey) {
-          this.#messageIdempotency.set(replayKey, created);
+          this.#messageIdempotency.set(replayKey, {
+            fingerprint: payloadFingerprint,
+            message: created,
+          });
         }
         return { json: created, status: 201 };
       }

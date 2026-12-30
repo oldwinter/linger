@@ -184,8 +184,10 @@ export function recordSyncDeliveryReceipt(
   const key = syncDeliveryReceiptStorageKey(scope);
   const existing = readSyncDeliveryReceipts(scope, now).filter(
     (entry) =>
-      entry.clientId !== input.clientId &&
-      entry.idempotencyKey !== input.idempotencyKey,
+      !(
+        entry.clientId === input.clientId &&
+        entry.idempotencyKey === input.idempotencyKey
+      ),
   );
   const next: SyncDeliveryReceipt = {
     clientId: input.clientId,
@@ -212,9 +214,10 @@ export function findMatchingSyncDeliveryReceipt(
 export function removeSyncDeliveryReceipt(
   scope: RoomMessageOutboxScope,
   clientId: string,
+  expectedIdempotencyKey: string,
   now = Date.now(),
 ): void {
-  if (!isUsableScope(scope) || !clientId) return;
+  if (!isUsableScope(scope) || !clientId || !expectedIdempotencyKey) return;
   const storage = resolveSessionStorage();
   if (!storage) return;
   const key = syncDeliveryReceiptStorageKey(scope);
@@ -226,8 +229,35 @@ export function removeSyncDeliveryReceipt(
   }
   if (!raw) return;
   const { receipts } = parseStoredReceipts(raw, now);
-  const remaining = receipts.filter((entry) => entry.clientId !== clientId);
+  const remaining = receipts.filter(
+    (entry) =>
+      entry.clientId !== clientId ||
+      entry.idempotencyKey !== expectedIdempotencyKey,
+  );
   writeReceipts(storage, key, remaining);
+}
+
+export function pruneOrphanSyncDeliveryReceipts(
+  scope: RoomMessageOutboxScope,
+  keep: (receipt: SyncDeliveryReceipt) => boolean,
+  now = Date.now(),
+): void {
+  if (!isUsableScope(scope)) return;
+  const storage = resolveSessionStorage();
+  if (!storage) return;
+  const key = syncDeliveryReceiptStorageKey(scope);
+  let raw: string | null;
+  try {
+    raw = storage.getItem(key);
+  } catch {
+    return;
+  }
+  if (!raw) return;
+  const { pruned, receipts } = parseStoredReceipts(raw, now);
+  const kept = receipts.filter(keep);
+  if (pruned || kept.length !== receipts.length) {
+    writeReceipts(storage, key, kept);
+  }
 }
 
 export function clearSyncDeliveryReceiptsForAccount(accountId: string): void {

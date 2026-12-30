@@ -50,6 +50,23 @@ export function roomMessageReceipt(
 
 type Guard = PendingRoomMessage["status"] | PersistedRoomMessageIntent;
 
+/** Atomic receipt cleanup guard: deletes only when stored idempotencyKey matches. */
+export interface ReceiptRemovalGuard {
+  readonly idempotencyKey: string;
+  readonly kind: "receipt";
+}
+
+function isReceiptRemovalGuard(
+  expected: Guard | ReceiptRemovalGuard | undefined,
+): expected is ReceiptRemovalGuard {
+  return (
+    typeof expected === "object" &&
+    expected !== null &&
+    "kind" in expected &&
+    expected.kind === "receipt"
+  );
+}
+
 export interface RoomMessageOutbox {
   expireQuote?(scope: RoomMessageOutboxScope, id: string): Promise<void>;
   clearAccount(accountId: string): Promise<void>;
@@ -65,10 +82,10 @@ export interface RoomMessageOutbox {
   remove(
     scope: RoomMessageOutboxScope,
     clientId: string,
-    expected?: Guard,
+    expected?: Guard | ReceiptRemovalGuard,
     /** Synchronously accept a draft while the deletion can still be rolled back. */
     takeDraft?: () => boolean,
-  ): Promise<void>;
+  ): Promise<boolean | void>;
   renew?(intent: PersistedRoomMessageIntent, until: number): Promise<void>;
   onRemoval?(listener: () => void): () => void;
 }
@@ -150,10 +167,17 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
       );
     },
     async remove(scope, clientId, expected, takeDraft) {
-      if (expected || takeDraft)
-        checkIntent(intents.get(intentKey(scope, clientId)), expected);
+      const key = intentKey(scope, clientId);
+      if (isReceiptRemovalGuard(expected)) {
+        const saved = intents.get(key);
+        if (!saved) return true;
+        if (saved.idempotencyKey !== expected.idempotencyKey) return false;
+        intents.delete(key);
+        return true;
+      }
+      if (expected || takeDraft) checkIntent(intents.get(key), expected);
       if (takeDraft && !takeDraft()) throw new StaleRoomMessageIntent();
-      intents.delete(intentKey(scope, clientId));
+      intents.delete(key);
     },
   };
 }
@@ -296,6 +320,15 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
     },
     async remove(scope, clientId, expected, takeDraft) {
       const key = intentKey(scope, clientId);
+      if (isReceiptRemovalGuard(expected)) {
+        const removed = await removeMatchingIdempotencyKey(
+          transaction,
+          key,
+          expected.idempotencyKey,
+        );
+        if (removed) changes?.postMessage(null);
+        return removed;
+      }
       const remove = (store: IDBObjectStore) => {
         const request = store.delete(key);
         if (takeDraft) {
@@ -321,6 +354,39 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
 }
 
 export const browserRoomMessageOutbox = createBrowserRoomMessageOutbox();
+
+// Atomically delete a durable intent only if its stored idempotencyKey matches.
+// Returns true if the row was deleted or already absent, and false if a newer
+// intent with a different idempotencyKey now owns this clientId.
+async function removeMatchingIdempotencyKey(
+  transaction: OutboxTransactionFactory,
+  key: string,
+  expectedIdempotencyKey: string,
+): Promise<boolean> {
+  const tx = await transaction("readwrite");
+  return new Promise<boolean>((resolve, reject) => {
+    let removed = true;
+    const store = tx.objectStore(intentStore);
+    const read = store.get(key);
+    read.onsuccess = () => {
+      const saved = read.result as StoredIntent | undefined;
+      if (!saved) {
+        removed = true;
+        return;
+      }
+      if (saved.idempotencyKey !== expectedIdempotencyKey) {
+        removed = false;
+        return;
+      }
+      store.delete(key);
+    };
+    read.onerror = () =>
+      reject(read.error ?? tx.error ?? new Error("IndexedDB request failed"));
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    tx.oncomplete = () => resolve(removed);
+  });
+}
 
 // Read and mutate in one transaction. An old snapshot cannot recreate a
 // deleted row, overwrite a receipt, or cancel another tab's active retry.

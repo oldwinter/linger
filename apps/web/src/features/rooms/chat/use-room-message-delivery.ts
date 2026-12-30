@@ -29,6 +29,7 @@ import {
   normalizeRestoredIntent,
   outboxCancelFailedIntent,
   outboxPersistenceFailedIntent,
+  sameIntentIdentity,
   sendingIntent,
   storageFailureDetail,
   withDeliveryLock,
@@ -37,6 +38,7 @@ import {
 } from "./room-message-delivery-helpers";
 import {
   findMatchingSyncDeliveryReceipt,
+  pruneOrphanSyncDeliveryReceipts,
   recordSyncDeliveryReceipt,
   refreshMissingServerMessage,
   removeSyncDeliveryReceipt,
@@ -176,24 +178,57 @@ export function useRoomMessageDelivery({
   const clearReceipt = useCallback(
     async (receipt: OutgoingMessage) => {
       try {
-        await outbox.remove(receipt.scope, receipt.clientId);
-        removeSyncDeliveryReceipt(receipt.scope, receipt.clientId);
+        if (outbox.get) {
+          const latest = await outbox.get(receipt.scope, receipt.clientId);
+          if (latest && latest.idempotencyKey !== receipt.idempotencyKey) {
+            removeSyncDeliveryReceipt(
+              receipt.scope,
+              receipt.clientId,
+              receipt.idempotencyKey,
+            );
+            if (sameScope(activeScope.current, receipt.scope))
+              setOutgoing((items) =>
+                items.filter((item) => !sameIntentIdentity(item, receipt)),
+              );
+            return;
+          }
+        }
+        await outbox.remove(receipt.scope, receipt.clientId, {
+          idempotencyKey: receipt.idempotencyKey,
+          kind: "receipt",
+        });
+        removeSyncDeliveryReceipt(
+          receipt.scope,
+          receipt.clientId,
+          receipt.idempotencyKey,
+        );
         if (sameScope(activeScope.current, receipt.scope))
           setOutgoing((items) =>
-            items.filter((item) => item.clientId !== receipt.clientId),
+            items.filter((item) => !sameIntentIdentity(item, receipt)),
           );
       } catch (error) {
         if (!sameScope(activeScope.current, receipt.scope)) return;
-        setOutgoing((items) => [
-          ...items.filter((item) => item.clientId !== receipt.clientId),
-          {
-            ...receipt,
-            failure: {
-              reason: "outbox_cleanup_failed",
-              storageFull: isStorageFull(error),
+        setOutgoing((items) => {
+          if (
+            items.some(
+              (item) =>
+                item.clientId === receipt.clientId &&
+                item.idempotencyKey !== receipt.idempotencyKey,
+            )
+          ) {
+            return items;
+          }
+          return [
+            ...items.filter((item) => !sameIntentIdentity(item, receipt)),
+            {
+              ...receipt,
+              failure: {
+                reason: "outbox_cleanup_failed",
+                storageFull: isStorageFull(error),
+              },
             },
-          },
-        ]);
+          ];
+        });
       }
     },
     [outbox],
@@ -222,11 +257,16 @@ export function useRoomMessageDelivery({
   }, [clearReceipt]);
 
   useEffect(() => {
+    messagesQueryKeyRef.current = messagesQueryKey;
+  }, [messagesQueryKey]);
+
+  useEffect(() => {
     const scope = {
       accountId: outboxAccountId,
       roomId: outboxRoomId,
       tenantId: outboxTenantId,
     };
+    const scopeMessagesQueryKey = messagesQueryKeyRef.current;
     if (!sameScope(activeScope.current, scope)) setOutgoing([]);
     activeScope.current = scope;
     if (!outboxAccountId || !outboxRoomId || !outboxTenantId) return;
@@ -244,6 +284,23 @@ export function useRoomMessageDelivery({
         // Such a draft belongs to the paused queue, never to automatic retry.
         const saved = await outbox.list(scope);
         if (canceled) return;
+        pruneOrphanSyncDeliveryReceipts(
+          scope,
+          (receipt) =>
+            saved.some(
+              (row) =>
+                row.clientId === receipt.clientId &&
+                row.idempotencyKey === receipt.idempotencyKey,
+            ) ||
+            abortControllersRef.current.has(receipt.clientId) ||
+            unsaved.current.has(receipt.clientId) ||
+            outgoingRef.current.some(
+              (item) =>
+                sameScope(item.scope, scope) &&
+                item.clientId === receipt.clientId &&
+                item.idempotencyKey === receipt.idempotencyKey,
+            ),
+        );
         // Publish the room's initial snapshot even for an empty Outbox.
         // Records awaiting another tab's lock can arrive independently.
         setOutgoing((items) =>
@@ -261,7 +318,7 @@ export function useRoomMessageDelivery({
         await Promise.all(
           saved.map((snapshot) =>
             withDeliveryLock(snapshot, async () => {
-              if (canceled || "awaitingQueueCheck" in snapshot) return;
+              if (canceled) return;
               // The owner may have finished (or logged out) since the initial list.
               const intent = outbox.get
                 ? await outbox.get(scope, snapshot.clientId)
@@ -269,7 +326,6 @@ export function useRoomMessageDelivery({
               if (
                 canceled ||
                 !intent ||
-                "awaitingQueueCheck" in intent ||
                 abortControllersRef.current.has(intent.clientId)
               )
                 return;
@@ -285,13 +341,16 @@ export function useRoomMessageDelivery({
                 await clearReceipt(
                   roomMessageReceipt(intent, syncReceipt.serverMessageId),
                 );
-                refreshMissingServerMessage(
-                  queryClient,
-                  messagesQueryKeyRef.current,
-                  syncReceipt.serverMessageId,
-                );
+                if (!canceled && sameScope(activeScope.current, scope)) {
+                  refreshMissingServerMessage(
+                    queryClient,
+                    scopeMessagesQueryKey,
+                    syncReceipt.serverMessageId,
+                  );
+                }
                 return;
               }
+              if ("awaitingQueueCheck" in intent) return;
               const until = activeLease(intent);
               if (until) {
                 // A crashed owner cannot notify us. Recheck its lease at expiry.
@@ -393,13 +452,12 @@ export function useRoomMessageDelivery({
   );
 
   useEffect(() => {
-    messagesQueryKeyRef.current = messagesQueryKey;
     outgoingRef.current = outgoing;
     commitRef.current = (item) => commitOutgoing(item, { automatic: true });
   });
 
   useEffect(() => {
-    let away = typeof document !== "undefined" && document.hidden;
+    let away = false;
     function onVisibility() {
       if (document.hidden) {
         away = true;
@@ -534,7 +592,7 @@ export function useRoomMessageDelivery({
       : undefined;
     if (!saved || saved.confirmedMessageId || syncReceipt) {
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== current.clientId),
+        items.filter((item) => !sameIntentIdentity(item, current)),
       );
       if (saved)
         await clearReceipt(
@@ -1140,7 +1198,7 @@ export function useRoomMessageDelivery({
     if (!current) return;
     if (current.confirmedMessageId) {
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== clientId),
+        items.filter((item) => !sameIntentIdentity(item, current)),
       );
       void clearReceipt(current);
       return;
@@ -1148,7 +1206,7 @@ export function useRoomMessageDelivery({
     const syncReceipt = findMatchingSyncDeliveryReceipt(current.scope, current);
     if (syncReceipt) {
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== clientId),
+        items.filter((item) => !sameIntentIdentity(item, current)),
       );
       void clearReceipt(
         roomMessageReceipt(current, syncReceipt.serverMessageId),
@@ -1262,7 +1320,7 @@ export function useRoomMessageDelivery({
       removing.current.delete(clientId);
     }
     unsaved.current.delete(clientId);
-    removeSyncDeliveryReceipt(current.scope, clientId);
+    removeSyncDeliveryReceipt(current.scope, clientId, current.idempotencyKey);
     setOutgoing((items) =>
       items.filter(
         (item) =>

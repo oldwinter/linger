@@ -189,4 +189,76 @@ describe("MockTeamHub room capabilities and idempotency alignment", () => {
       "ROOM_MEMBERS_CHANGED",
     );
   });
+
+  it("rejects present-but-blank Idempotency-Key with 400 and conflicting replay payload with 409 (P2-3)", async () => {
+    const mock = new MockTeamHub();
+    const primaryRoom = mock.rooms.find(
+      (room) => room.id === MOCK_PRIMARY_ROOM_ID,
+    )!;
+    const initialCount =
+      mock.messagesByRoom.get(MOCK_PRIMARY_ROOM_ID)?.length ?? 0;
+    const initialSeq = primaryRoom.latest_room_seq;
+
+    for (const blankValue of ["", "   "]) {
+      const blankRes = await sendMockRequest(mock, {
+        body: { raw_message: "Blank key payload" },
+        headers: { "Idempotency-Key": blankValue },
+        method: "POST",
+        path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+      });
+      expect(blankRes.status).toBe(400);
+      expect((blankRes.json as { error: { code: string } }).error.code).toBe(
+        "INVALID_IDEMPOTENCY_KEY",
+      );
+    }
+    expect(mock.messagesByRoom.get(MOCK_PRIMARY_ROOM_ID)?.length).toBe(
+      initialCount,
+    );
+    expect(primaryRoom.latest_room_seq).toBe(initialSeq);
+
+    const first = await sendMockRequest(mock, {
+      body: {
+        raw_message: "Original payload",
+        segments: [{ content: "Original payload", type: "text" }],
+      },
+      headers: { "Idempotency-Key": "idem-conflict-check" },
+      method: "POST",
+      path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+    });
+    expect(first.status).toBe(201);
+    const firstMsg = first.json as MockMessage;
+
+    // Identical payload with reordered keys replays 201 cleanly.
+    const identicalReordered = await sendMockRequest(mock, {
+      body: {
+        segments: [{ type: "text", content: "Original payload" }],
+        raw_message: "Original payload",
+      },
+      headers: { "idempotency-key": "idem-conflict-check" },
+      method: "POST",
+      path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+    });
+    expect(identicalReordered.status).toBe(201);
+    expect(identicalReordered.json).toEqual(firstMsg);
+
+    // Reusing the same Idempotency-Key with a changed payload returns 409
+    // without mutating room history or room sequence.
+    const conflict = await sendMockRequest(mock, {
+      body: {
+        raw_message: "Mutated payload",
+        segments: [{ content: "Mutated payload", type: "text" }],
+      },
+      headers: { "idempotency-key": "idem-conflict-check" },
+      method: "POST",
+      path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+    });
+    expect(conflict.status).toBe(409);
+    expect((conflict.json as { error: { code: string } }).error.code).toBe(
+      "IDEMPOTENCY_KEY_REUSED",
+    );
+    expect(mock.messagesByRoom.get(MOCK_PRIMARY_ROOM_ID)?.length).toBe(
+      initialCount + 1,
+    );
+    expect(primaryRoom.latest_room_seq).toBe(initialSeq + 1);
+  });
 });

@@ -2901,15 +2901,64 @@ describe("Room Message delivery identity", () => {
     });
   });
 
-  it("handles a tab mounted hidden becoming visible without re-POSTing rows that have a sync receipt", async () => {
-    const scope = testOutboxScope("room-hidden-mount");
+  it("does not blind auto-resend an unacknowledged unknown row when a tab mounted hidden becomes visible (P1-1)", async () => {
+    const scope = testOutboxScope("room-hidden-mount-unacked");
     const outbox = createMemoryRoomMessageOutbox();
     await outbox.put({
-      ...persistedIntent(scope, "client-vis", "Started hidden"),
-      idempotencyKey: "idem-vis",
+      ...persistedIntent(scope, "client-hidden-unacked", "Cold hidden row"),
+      idempotencyKey: "idem-hidden-unacked",
       status: "unknown",
     });
     let hidden = true;
+    const hiddenSpy = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => hidden);
+    const createMessage = vi
+      .fn<RoomMessageSender["createMessage"]>()
+      .mockResolvedValue({
+        message: committedMessage(),
+        presentation: { attachments: [], mentions: [] },
+      });
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    try {
+      const { result } = renderHook(
+        () =>
+          useRoomMessageDelivery({
+            composition: sender(createMessage),
+            messagesQueryKey: ["messages", scope.roomId],
+            outbox,
+            outboxScope: scope,
+            roomId: scope.roomId,
+          }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+      act(() => {
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(createMessage).not.toHaveBeenCalled();
+      expect(result.current.outgoing).toMatchObject([
+        { clientId: "client-hidden-unacked", status: "unknown" },
+      ]);
+    } finally {
+      hiddenSpy.mockRestore();
+    }
+  });
+
+  it("reconciles instead of re-POSTing on away-to-visible return when a matching sync receipt exists", async () => {
+    const scope = testOutboxScope("room-away-visible-receipt");
+    const outbox = createMemoryRoomMessageOutbox();
+    await outbox.put({
+      ...persistedIntent(scope, "client-vis", "Returned to foreground"),
+      idempotencyKey: "idem-vis",
+      status: "unknown",
+    });
+    let hidden = false;
     const hiddenSpy = vi
       .spyOn(document, "hidden", "get")
       .mockImplementation(() => hidden);
@@ -2942,6 +2991,8 @@ describe("Room Message delivery identity", () => {
         serverMessageId: "msg-already-acked",
       });
       act(() => {
+        hidden = true;
+        document.dispatchEvent(new Event("visibilitychange"));
         hidden = false;
         document.dispatchEvent(new Event("visibilitychange"));
       });
@@ -2951,6 +3002,339 @@ describe("Room Message delivery identity", () => {
     } finally {
       hiddenSpy.mockRestore();
     }
+  });
+
+  it("preserves a newer same-clientId intent, outgoing row, and receipt when a stale receipt cleanup runs (P1-2)", async () => {
+    const scope = testOutboxScope("room-stale-receipt-race");
+    const storage = createMemoryRoomMessageOutbox();
+    const staleReceipt = roomMessageReceipt(
+      {
+        ...persistedIntent(scope, "c1", "First message"),
+        idempotencyKey: "k1",
+      },
+      "msg-k1",
+    );
+    await storage.put(staleReceipt);
+    recordSyncDeliveryReceipt(scope, {
+      clientId: "c1",
+      idempotencyKey: "k1",
+      serverMessageId: "msg-k1",
+    });
+
+    // Fail the first cleanup so the stale k1 cleanup notice stays on screen.
+    let failNextRemove = true;
+    const outbox = {
+      ...storage,
+      async remove(
+        s: Parameters<typeof storage.remove>[0],
+        id: string,
+        expected?: Parameters<typeof storage.remove>[2],
+        takeDraft?: Parameters<typeof storage.remove>[3],
+      ) {
+        if (failNextRemove) {
+          failNextRemove = false;
+          throw new DOMException("Transient error");
+        }
+        return storage.remove(s, id, expected, takeDraft);
+      },
+    };
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>(
+      () => new Promise(() => {}),
+    );
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages", scope.roomId],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() =>
+      expect(result.current.outgoing[0]).toMatchObject({
+        clientId: "c1",
+        confirmedMessageId: "msg-k1",
+        idempotencyKey: "k1",
+      }),
+    );
+
+    // Meanwhile a newer durable row + sessionStorage receipt with the SAME
+    // clientId ("c1") and a DIFFERENT idempotencyKey ("k2") arrives.
+    const newerIntent = {
+      ...persistedIntent(scope, "c1", "Newer message"),
+      idempotencyKey: "k2",
+      status: "unknown" as const,
+    };
+    await storage.put(newerIntent);
+    recordSyncDeliveryReceipt(scope, {
+      clientId: "c1",
+      idempotencyKey: "k2",
+      serverMessageId: "msg-k2",
+    });
+
+    // Triggering cleanup on the stale k1 row must NEVER delete k2 from IDB
+    // or sessionStorage.
+    await act(async () => {
+      result.current.retryMessage("c1");
+    });
+
+    await waitFor(() => expect(result.current.outgoing).toEqual([]));
+    expect(await storage.list(scope)).toMatchObject([
+      { body: "Newer message", clientId: "c1", idempotencyKey: "k2" },
+    ]);
+    expect(readSyncDeliveryReceipts(scope)).toMatchObject([
+      { clientId: "c1", idempotencyKey: "k2", serverMessageId: "msg-k2" },
+    ]);
+
+    // Also prove an in-flight k1 clearReceipt settling AFTER a newer (c1, k2)
+    // enters React outgoing + IDB + sessionStorage leaves k2 intact everywhere.
+    let releaseStaleRemove!: () => void;
+    const staleRemoveGate = new Promise<void>((resolve) => {
+      releaseStaleRemove = resolve;
+    });
+    const storage2 = createMemoryRoomMessageOutbox();
+    const outbox2 = {
+      ...storage2,
+      async remove(
+        s: Parameters<typeof storage2.remove>[0],
+        id: string,
+        expected?: Parameters<typeof storage2.remove>[2],
+        takeDraft?: Parameters<typeof storage2.remove>[3],
+      ) {
+        if (
+          typeof expected === "object" &&
+          expected !== null &&
+          "kind" in expected &&
+          expected.idempotencyKey === "k1"
+        ) {
+          await staleRemoveGate;
+        }
+        return storage2.remove(s, id, expected, takeDraft);
+      },
+    };
+    const scope2 = testOutboxScope("room-stale-receipt-inflight");
+    await storage2.put(
+      roomMessageReceipt(
+        {
+          ...persistedIntent(scope2, "c1", "First message"),
+          idempotencyKey: "k1",
+        },
+        "msg-k1",
+      ),
+    );
+    recordSyncDeliveryReceipt(scope2, {
+      clientId: "c1",
+      idempotencyKey: "k1",
+      serverMessageId: "msg-k1",
+    });
+    const create2 = vi.fn<RoomMessageSender["createMessage"]>(
+      () => new Promise(() => {}),
+    );
+    const view2 = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(create2),
+          messagesQueryKey: ["messages", scope2.roomId],
+          outbox: outbox2,
+          outboxScope: scope2,
+          roomId: scope2.roomId,
+        }),
+      { wrapper },
+    );
+    // Wait until k1 restore has passed outbox.get and is stalled inside outbox.remove.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    // Start a brand-new send sharing clientId "c1" with a new idempotencyKey "k2".
+    act(() => {
+      void view2.result.current.sendMessage({
+        body: "Newer same clientId",
+        clientId: "c1",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "k2",
+      });
+    });
+    await waitFor(() =>
+      expect(view2.result.current.outgoing).toMatchObject([
+        { clientId: "c1", idempotencyKey: "k2", status: "sending" },
+      ]),
+    );
+    recordSyncDeliveryReceipt(scope2, {
+      clientId: "c1",
+      idempotencyKey: "k2",
+      serverMessageId: "msg-k2",
+    });
+    // Release stale k1 remove: atomic guard returns false and preserves k2 in
+    // IDB, React outgoing, and sessionStorage!
+    await act(async () => {
+      releaseStaleRemove();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(view2.result.current.outgoing).toMatchObject([
+      { clientId: "c1", idempotencyKey: "k2", status: "sending" },
+    ]);
+    expect(await storage2.list(scope2)).toMatchObject([
+      { clientId: "c1", idempotencyKey: "k2" },
+    ]);
+    expect(readSyncDeliveryReceipts(scope2)).toMatchObject([
+      { clientId: "c1", idempotencyKey: "k2", serverMessageId: "msg-k2" },
+    ]);
+    expect(createMessage).not.toHaveBeenCalled();
+  });
+
+  it("reconciles acked awaitingQueueCheck rows and prunes orphan sessionStorage receipts on cold restore (P2-1)", async () => {
+    const scope = testOutboxScope("room-queue-and-orphan");
+    const outbox = createMemoryRoomMessageOutbox();
+
+    // 1. Acked awaitingQueueCheck row with sync receipt -> must be cleaned.
+    const ackedQueued = {
+      ...persistedIntent(scope, "queued-acked-sync", "Queued acked"),
+      awaitingQueueCheck: true,
+      heldByPerson: true as const,
+      idempotencyKey: "idem-queued-sync",
+    };
+    // 2. Confirmed awaitingQueueCheck row -> must be cleaned.
+    const confirmedQueued = {
+      ...roomMessageReceipt(
+        {
+          ...persistedIntent(scope, "queued-confirmed", "Queued confirmed"),
+          idempotencyKey: "idem-queued-confirmed",
+        },
+        "msg-queued-confirmed",
+      ),
+      awaitingQueueCheck: true,
+    };
+    // 3. Unacked awaitingQueueCheck row -> must remain untouched and hidden.
+    const unackedQueued = {
+      ...persistedIntent(scope, "queued-unacked", "Still queued"),
+      awaitingQueueCheck: true,
+      heldByPerson: true as const,
+      idempotencyKey: "idem-queued-unacked",
+    };
+    await outbox.put(ackedQueued);
+    await outbox.put(confirmedQueued);
+    await outbox.put(unackedQueued);
+
+    recordSyncDeliveryReceipt(scope, {
+      clientId: "queued-acked-sync",
+      idempotencyKey: "idem-queued-sync",
+      serverMessageId: "msg-queued-sync",
+    });
+    // 4. Orphan receipt with no durable IDB row -> must be pruned.
+    recordSyncDeliveryReceipt(scope, {
+      clientId: "orphan-client",
+      idempotencyKey: "idem-orphan",
+      serverMessageId: "msg-orphan",
+    });
+
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>();
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages", scope.roomId],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(async () => {
+      expect(await outbox.list(scope)).toMatchObject([
+        { clientId: "queued-unacked", idempotencyKey: "idem-queued-unacked" },
+      ]);
+    });
+    expect(result.current.outgoing).toEqual([]);
+    expect(readSyncDeliveryReceipts(scope)).toEqual([]);
+    expect(
+      window.sessionStorage.getItem(syncDeliveryReceiptStorageKey(scope)),
+    ).toBeNull();
+    expect(createMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not invalidate Room B messages query when Room A restore finishes after a room switch (P2-2)", async () => {
+    const scopeA = testOutboxScope("room-switch-a");
+    const scopeB = testOutboxScope("room-switch-b");
+    const storage = createMemoryRoomMessageOutbox();
+    await storage.put({
+      ...persistedIntent(scopeA, "client-a", "Room A 2B"),
+      idempotencyKey: "idem-a",
+      status: "sending",
+    });
+    recordSyncDeliveryReceipt(scopeA, {
+      clientId: "client-a",
+      idempotencyKey: "idem-a",
+      serverMessageId: "msg-a-missing",
+    });
+
+    let releaseRemoveA!: () => void;
+    const removeAGate = new Promise<void>((resolve) => {
+      releaseRemoveA = resolve;
+    });
+    const removeSpy = vi.fn(
+      async (
+        s: Parameters<typeof storage.remove>[0],
+        id: string,
+        expected?: Parameters<typeof storage.remove>[2],
+      ) => {
+        if (s.roomId === scopeA.roomId) {
+          await removeAGate;
+        }
+        return storage.remove(s, id, expected);
+      },
+    );
+    const outbox = { ...storage, remove: removeSpy };
+    const queryClient = new QueryClient();
+    const keyA = ["messages", scopeA.roomId];
+    const keyB = ["messages", scopeB.roomId];
+    const emptyPage = {
+      pageParams: [undefined],
+      pages: [{ items: [], page: { has_more: false }, snapshot_room_seq: 1 }],
+    };
+    queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(keyA, emptyPage);
+    queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(keyB, emptyPage);
+
+    const { rerender } = renderHook(
+      ({ roomId }: { roomId: string }) =>
+        useRoomMessageDelivery({
+          composition: sender(vi.fn()),
+          messagesQueryKey: ["messages", roomId],
+          outbox,
+          outboxScope: testOutboxScope(roomId),
+          roomId,
+        }),
+      {
+        initialProps: { roomId: scopeA.roomId },
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>
+            {children}
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    await waitFor(() => expect(removeSpy).toHaveBeenCalledOnce());
+    // Switch from Room A to Room B while Room A's outbox.remove is in flight.
+    rerender({ roomId: scopeB.roomId });
+    await act(async () => {
+      releaseRemoveA();
+      await removeSpy.mock.results[0]!.value;
+    });
+
+    expect(queryClient.getQueryState(keyB)?.isInvalidated).toBe(false);
   });
 });
 
