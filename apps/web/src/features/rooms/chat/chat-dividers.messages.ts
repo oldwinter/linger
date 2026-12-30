@@ -5,6 +5,7 @@ export const chatDividersMessages = defineMessages("chatDividers", {
   noticeContextCompactedRange: "{before} → {after} tokens",
   noticeContextCompactedBefore: "{before} tokens before",
   noticeContextCompactedAfter: "{after} tokens",
+  noticeContextCompactedModel: "Compacted with {model}",
   noticeCompactionTriggerAuto: "Automatic",
   noticeCompactionTriggerPeriodic: "Scheduled",
   noticeCompactionTriggerManual: "Manual",

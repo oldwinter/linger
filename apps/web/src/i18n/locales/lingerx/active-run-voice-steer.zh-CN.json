@@ -1,0 +1,9 @@
+{
+  "activeRunVoiceSteer": {
+    "label": "语音纠偏已准备",
+    "hint": "发送到运行中的回合前，请先检查转写内容。",
+    "placeholder": "编辑语音纠偏内容……",
+    "send": "发送纠偏",
+    "cancel": "保留为草稿"
+  }
+}

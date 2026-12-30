@@ -302,6 +302,9 @@ function ContextCompactedDivider({
     tooltipParts.push(appNames[runtimeType]);
   }
   const triggerLabel = compactionTriggerLabel(notice.trigger, t);
+  const modelLabel = notice.model?.trim()
+    ? runtimeModelLabel({ id: notice.model, label: notice.model }, t)
+    : undefined;
   if (triggerLabel) {
     tooltipParts.push(triggerLabel);
   }
@@ -337,6 +340,16 @@ function ContextCompactedDivider({
             <DividerDot />
             <span className="font-medium text-foreground/85 tabular-nums">
               {tokenText}
+            </span>
+          </span>
+        ) : null}
+        {modelLabel ? (
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <DividerDot />
+            <span className="truncate">
+              {t(chatDividersMessages.noticeContextCompactedModel, {
+                model: modelLabel,
+              })}
             </span>
           </span>
         ) : null}
