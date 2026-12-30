@@ -507,3 +507,84 @@ func TestAirlockIssue3366CompatibilityAndZeroFalsePositives(t *testing.T) {
 		checkBearer("sk_proj_dense_ctrl_binary", ctrlDense, http.StatusForbidden)
 	})
 }
+
+func TestAirlockIssue3366SpaceSplitBase64AllocationBudget(t *testing.T) {
+	// Intentionally non-parallel: testing.AllocsPerRun measures process-wide
+	// runtime.MemStats across goroutines and requires exclusive execution.
+	prose20k := strings.Repeat("Can you put the red pen in our bag\n", 20000)
+	aovz64x80 := strings.Repeat(strings.Repeat("Aovz ", 80)+"\n", 64)
+
+	t.Run("prose_20000_lines_o1_allocs", func(t *testing.T) {
+		trustedHits := 0
+		var slotCount int
+		trusted := func(opaqueTokenKind, string) bool {
+			trustedHits++
+			return false
+		}
+		allocs := testing.AllocsPerRun(5, func() {
+			var slots []textSlot
+			appendSpaceSplitBase64Slots3366(prose20k, 0, trusted, &slots)
+			slotCount = len(slots)
+		})
+		t.Logf("prose_20000_lines: allocs/run=%.1f trustedHits=%d slots=%d", allocs, trustedHits, slotCount)
+		if trustedHits != 0 || slotCount != 0 {
+			t.Fatalf("prose_20000_lines: unexpected trustedHits=%d slotCount=%d", trustedHits, slotCount)
+		}
+		if allocs > 5 {
+			t.Fatalf("prose_20000_lines: got %.1f allocs/run, want <= 5 (O(1) scratch reuse)", allocs)
+		}
+	})
+
+	t.Run("qualifying_64x80_aovz_single_decode_allocs", func(t *testing.T) {
+		trustedHits := 0
+		trusted := func(opaqueTokenKind, string) bool {
+			trustedHits++
+			return false
+		}
+		allocs := testing.AllocsPerRun(5, func() {
+			trustedHits = 0
+			var slots []textSlot
+			appendSpaceSplitBase64Slots3366(aovz64x80, 0, trusted, &slots)
+		})
+		t.Logf("qualifying_64x80_aovz: allocs/run=%.1f trustedHits=%d", allocs, trustedHits)
+		if trustedHits != 64 {
+			t.Fatalf("qualifying_64x80_aovz: got trustedHits=%d, want 64", trustedHits)
+		}
+		if allocs > 140 {
+			t.Fatalf("qualifying_64x80_aovz: got %.1f allocs/run, want <= 140 (single decode)", allocs)
+		}
+
+		// End-to-end Strict Airlock request still fails closed with HTTP 403.
+		hdr := http.Header{"Content-Type": []string{"application/json"}}
+		raw, err := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": aovz64x80}))
+		if err != nil {
+			t.Fatalf("encodeCanonicalJSON: %v", err)
+		}
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0)
+	})
+}
+
+func BenchmarkAirlockIssue3366SpaceSplitBase64Allocations(b *testing.B) {
+	prose20k := strings.Repeat("Can you put the red pen in our bag\n", 20000)
+	aovz64x80 := strings.Repeat(strings.Repeat("Aovz ", 80)+"\n", 64)
+
+	b.Run("prose_20000_lines", func(b *testing.B) {
+		trusted := func(opaqueTokenKind, string) bool { return false }
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var slots []textSlot
+			appendSpaceSplitBase64Slots3366(prose20k, 0, trusted, &slots)
+		}
+	})
+
+	b.Run("qualifying_64x80_aovz", func(b *testing.B) {
+		trusted := func(opaqueTokenKind, string) bool { return false }
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var slots []textSlot
+			appendSpaceSplitBase64Slots3366(aovz64x80, 0, trusted, &slots)
+		}
+	})
+}

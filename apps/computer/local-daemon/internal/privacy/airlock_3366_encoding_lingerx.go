@@ -458,66 +458,70 @@ func isDecodableBase64Slices3366(parts []string, totalLen int) bool {
 	return true
 }
 
-func decodeStackBase64Slices3366(parts []string, totalLen int, dst *[192]byte) ([]byte, bool) {
-	if totalLen < 4 || totalLen > 256 || totalLen%4 == 1 {
-		return nil, false
+// decodeBase64SlicesInto3366 concatenates compact Base64/Base64URL slices into
+// rawBuf and decodes them into decBuf, growing each scratch buffer only when
+// its capacity is exceeded so callers reuse one pair of buffers across runs.
+func decodeBase64SlicesInto3366(parts []string, totalLen int, rawBuf, decBuf []byte) ([]byte, []byte, bool) {
+	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
+	if totalLen < 2 || totalLen > maxEncoded || totalLen%4 == 1 {
+		return rawBuf, decBuf[:0], false
 	}
-	var raw [256]byte
-	pos := 0
+	if cap(rawBuf) < totalLen {
+		newCap := min(max(cap(rawBuf)*2, totalLen, 256), maxEncoded)
+		rawBuf = make([]byte, 0, newCap)
+	} else {
+		rawBuf = rawBuf[:0]
+	}
+	hasStdSym := false
+	hasURLSym := false
+	hasPad := false
 	for _, part := range parts {
-		pos += copy(raw[pos:], part)
-	}
-	s := raw[:pos]
-	if len(s) < 4 || len(s)%4 == 1 {
-		return nil, false
-	}
-	outLen := 0
-	for len(s) >= 4 {
-		v0 := base64ValTable3305[s[0]]
-		v1 := base64ValTable3305[s[1]]
-		v2 := base64ValTable3305[s[2]]
-		v3 := base64ValTable3305[s[3]]
-		if v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1 {
-			return nil, false
-		}
-		if v2 == -2 || v3 == -2 {
-			if len(s) != 4 {
-				return nil, false
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if base64ValTable3305[c] == -1 {
+				return rawBuf, decBuf[:0], false
 			}
-			dst[outLen] = byte((v0 << 2) | (v1 >> 4))
-			outLen++
-			if v2 >= 0 {
-				dst[outLen] = byte(((v1 & 0x0F) << 4) | (v2 >> 2))
-				outLen++
-			} else if v3 != -2 {
-				return nil, false
+			switch c {
+			case '+', '/':
+				hasStdSym = true
+			case '-', '_':
+				hasURLSym = true
+			case '=':
+				hasPad = true
 			}
-			return dst[:outLen], outLen > 0
 		}
-		dst[outLen] = byte((v0 << 2) | (v1 >> 4))
-		dst[outLen+1] = byte(((v1 & 0x0F) << 4) | (v2 >> 2))
-		dst[outLen+2] = byte(((v2 & 0x03) << 6) | v3)
-		outLen += 3
-		s = s[4:]
+		if len(rawBuf)+len(part) > maxEncoded {
+			return rawBuf, decBuf[:0], false
+		}
+		rawBuf = append(rawBuf, part...)
 	}
-	if len(s) >= 2 {
-		v0 := base64ValTable3305[s[0]]
-		v1 := base64ValTable3305[s[1]]
-		if v0 < 0 || v1 < 0 {
-			return nil, false
-		}
-		dst[outLen] = byte((v0 << 2) | (v1 >> 4))
-		outLen++
-		if len(s) == 3 {
-			v2 := base64ValTable3305[s[2]]
-			if v2 < 0 {
-				return nil, false
-			}
-			dst[outLen] = byte(((v1 & 0x0F) << 4) | (v2 >> 2))
-			outLen++
-		}
+	if len(rawBuf) < 2 || len(rawBuf)%4 == 1 || (hasStdSym && hasURLSym) {
+		return rawBuf, decBuf[:0], false
 	}
-	return dst[:outLen], outLen > 0
+	var enc *base64.Encoding
+	switch {
+	case hasURLSym && hasPad:
+		enc = base64.URLEncoding
+	case hasURLSym:
+		enc = base64.RawURLEncoding
+	case hasPad:
+		enc = base64.StdEncoding
+	default:
+		enc = base64.RawStdEncoding
+	}
+	maxDecLen := enc.DecodedLen(len(rawBuf))
+	if cap(decBuf) < maxDecLen {
+		maxCap := base64.StdEncoding.DecodedLen(maxEncoded)
+		newCap := min(max(cap(decBuf)*2, maxDecLen, 192), maxCap)
+		decBuf = make([]byte, maxDecLen, newCap)
+	} else {
+		decBuf = decBuf[:maxDecLen]
+	}
+	n, err := enc.Decode(decBuf, rawBuf)
+	if err != nil || n == 0 || n > maxMultimodalBase64InspectBytes {
+		return rawBuf, decBuf[:0], false
+	}
+	return rawBuf, decBuf[:n], true
 }
 
 func hasPrintableTextRun3366(b []byte) bool {
@@ -648,7 +652,10 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		return
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
-	var run []string
+	var runBacking [16]string
+	run := runBacking[:0]
+	var rawScratch []byte
+	var decodeScratch []byte
 	runBytes := 0
 	runsChecked := 0
 	totalDecoded := 0
@@ -688,41 +695,53 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		if !isDecodableBase64Slices3366(sub, subLen) {
 			return
 		}
-		if allOrdinaryProse || isBenignPlusCodeRun3366(sub) {
-			var decoded []byte
-			var ok bool
-			var stackBuf [192]byte
-			if subLen <= 256 {
-				decoded, ok = decodeStackBase64Slices3366(sub, subLen, &stackBuf)
-			} else {
-				decoded, ok = decodeBoundedBase64(strings.Join(sub, ""))
-			}
-			if !ok {
+
+		precheckBenign := allOrdinaryProse || isBenignPlusCodeRun3366(sub)
+		if !precheckBenign {
+			if runsChecked >= maxSpaceSplitB64Runs3366 {
+				budgetExhausted = true
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
 				return
 			}
-			isAuditable := isValidAuditableTextBytes(decoded)
-			_, isUTF16 := decodeUTF16TextIfLikely(decoded)
-			_, isUTF32 := decodeUTF32TextIfLikely(decoded)
-			trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
-				shouldTrustSpaceSplitBinary3366(sub, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)
-			hasPrintable := !isAuditable && !isUTF16 && !isUTF32 && !trustBin && hasPrintableTextRun3366(decoded)
-			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintable {
-				return
-			}
+			runsChecked++
 		}
-		if runsChecked >= maxSpaceSplitB64Runs3366 {
-			budgetExhausted = true
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
-			return
-		}
-		runsChecked++
-		joined := strings.Join(sub, "")
-		decoded, ok := decodeBoundedBase64(joined)
+
+		var decoded []byte
+		var ok bool
+		rawScratch, decoded, ok = decodeBase64SlicesInto3366(sub, subLen, rawScratch, decodeScratch)
+		decodeScratch = decoded
 		if !ok {
 			return
 		}
+
+		isAuditable := isValidAuditableTextBytes(decoded)
+		isUTF16 := false
+		if !isAuditable {
+			_, isUTF16 = decodeUTF16TextIfLikely(decoded)
+		}
+		isUTF32 := false
+		if !isAuditable && !isUTF16 {
+			_, isUTF32 = decodeUTF32TextIfLikely(decoded)
+		}
+		trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
+			shouldTrustSpaceSplitBinary3366(sub, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)
+
+		if precheckBenign {
+			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
+				return
+			}
+			if runsChecked >= maxSpaceSplitB64Runs3366 {
+				budgetExhausted = true
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return
+			}
+			runsChecked++
+		}
+
 		totalDecoded += len(decoded)
 		if totalDecoded > maxMultimodalBase64InspectBytes {
 			budgetExhausted = true
@@ -731,23 +750,12 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 			}
 			return
 		}
-		if isValidAuditableTextBytes(decoded) {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		if _, isUTF16 := decodeUTF16TextIfLikely(decoded); isUTF16 {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		if _, isUTF32 := decodeUTF32TextIfLikely(decoded); isUTF32 {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
+
 		runTrusted := opaqueTokenChecker(nil)
-		if shouldTrustSpaceSplitBinary3366(sub, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse) {
+		if isAuditable || isUTF16 || isUTF32 || trustBin {
 			runTrusted = trusted
 		}
-		inspectDecodedBase64Bytes(joined, decoded, depth, runTrusted, slots)
+		inspectDecodedBase64Bytes(string(rawScratch), decoded, depth, runTrusted, slots)
 	}
 
 	flushRun := func() {
