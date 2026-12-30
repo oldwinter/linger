@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -495,5 +497,161 @@ func TestRetractionDropAckOutboxClearsPausedTargetOutboxMarker(t *testing.T) {
 	}
 	if st.HasPausedTargetOutboxItem(pausedID) || st.PausedTargetOutboxCount() != 0 {
 		t.Fatalf("expected pausedTargetOutbox marker cleared after AckOutbox drop (has=%v count=%d)", st.HasPausedTargetOutboxItem(pausedID), st.PausedTargetOutboxCount())
+	}
+}
+
+type failAckStateDB struct {
+	cache.DB
+	failMode atomic.Int32
+	ackErr   error
+}
+
+func (f *failAckStateDB) Execute(ctx context.Context, sql string, args ...any) error {
+	if strings.Contains(sql, "DELETE FROM outbox_queue") {
+		switch f.failMode.Load() {
+		case 1:
+			return f.ackErr
+		case 2:
+			return context.Canceled
+		}
+	}
+	return f.DB.Execute(ctx, sql, args...)
+}
+
+func TestDrainMessageOutboxClearsPausedMarkerOnlyAfterAckOutboxSucceeds(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID:         "msg_1",
+				TenantID:   "ten_1",
+				RoomID:     "room_general",
+				RawMessage: "Let us verify the build pipeline.",
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	injectedAckErr := errors.New("sqlite ack write failed")
+	var wrappedDB atomic.Pointer[failAckStateDB]
+	baseOpener := cache.NewFastTestOpener()
+	opener := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+		db, err := baseOpener(oCtx, path, busyTimeout)
+		if err != nil {
+			return nil, err
+		}
+		w := &failAckStateDB{DB: db, ackErr: injectedAckErr}
+		wrappedDB.Store(w)
+		return w, nil
+	}
+
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     dir,
+		CacheOpener: opener,
+	})
+	t.Cleanup(st.Close)
+	ctx := context.Background()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	hydrateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := st.WaitBackgroundDrains(hydrateCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains: %v", err)
+	}
+
+	quote := InlineQuote{
+		MessageID:  "msg_1",
+		Text:       "> Alice:\n> Let us verify the build pipeline.",
+		SourceText: "> Alice:\n> Let us verify the build pipeline.",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", quote.Text, nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+		InlineQuotes:     []InlineQuote{quote},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+	if sent, drainErr := st.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected initial target pause, got sent=%d err=%v", sent, drainErr)
+	}
+
+	items, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected 1 paused outbox item, got len=%d err=%v", len(items), err)
+	}
+	pausedID := items[0].ID
+	if !st.HasPausedTargetOutboxItem(pausedID) {
+		t.Fatalf("expected pausedTargetOutbox marker present for id=%d", pausedID)
+	}
+
+	st.mu.Lock()
+	st.recordRetractedIDLocked("room_general", quote.MessageID)
+	st.mu.Unlock()
+
+	dbWrapper := wrappedDB.Load()
+	if dbWrapper == nil {
+		t.Fatal("expected CacheOpener to wrap cache DB")
+	}
+
+	dbWrapper.failMode.Store(1)
+	_, failErr := st.DrainMessageOutbox(ctx)
+	if !errors.Is(failErr, injectedAckErr) {
+		t.Fatalf("expected injectedAckErr from failed AckOutbox, got %v", failErr)
+	}
+	if _, exists, gErr := st.cacheStore.GetOutboxItem(ctx, pausedID); gErr != nil || !exists {
+		t.Fatalf("expected SQLite outbox row preserved on AckOutbox failure (exists=%v err=%v)", exists, gErr)
+	}
+	if !st.HasPausedTargetOutboxItem(pausedID) {
+		t.Fatalf("pausedTargetOutbox marker must remain intact when AckOutbox fails")
+	}
+
+	dbWrapper.failMode.Store(2)
+	_, cancelErr := st.DrainMessageOutbox(ctx)
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from canceled AckOutbox, got %v", cancelErr)
+	}
+	if _, exists, gErr := st.cacheStore.GetOutboxItem(ctx, pausedID); gErr != nil || !exists {
+		t.Fatalf("expected SQLite outbox row preserved on canceled AckOutbox (exists=%v err=%v)", exists, gErr)
+	}
+	if !st.HasPausedTargetOutboxItem(pausedID) {
+		t.Fatalf("pausedTargetOutbox marker must remain intact when AckOutbox is canceled")
+	}
+
+	dbWrapper.failMode.Store(0)
+	_, okErr := st.DrainMessageOutbox(ctx)
+	if !errors.Is(okErr, cache.ErrPermanentOutboxFailure) || !strings.Contains(okErr.Error(), ErrQuotedMessageWithdrawn.Error()) {
+		t.Fatalf("expected permanent ErrQuotedMessageWithdrawn after successful AckOutbox, got %v", okErr)
+	}
+	if _, exists, gErr := st.cacheStore.GetOutboxItem(ctx, pausedID); gErr != nil || exists {
+		t.Fatalf("expected SQLite outbox row removed after AckOutbox (exists=%v err=%v)", exists, gErr)
+	}
+	if st.HasPausedTargetOutboxItem(pausedID) || st.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("expected pausedTargetOutbox cleared after AckOutbox succeeded (has=%v count=%d)", st.HasPausedTargetOutboxItem(pausedID), st.PausedTargetOutboxCount())
 	}
 }

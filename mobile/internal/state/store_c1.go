@@ -679,13 +679,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		return true
 	}
 	var firstTargetErr error
-	sent, err := session.Cache.DrainOutboxFiltered(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) (cbErr error) {
-		defer func() {
-			if cbErr == nil || errors.Is(cbErr, cache.ErrPermanentOutboxFailure) ||
-				(!errors.Is(cbErr, cache.ErrSkipOutboxItem) && !errors.Is(cbErr, cache.ErrStopOutboxDrain) && item.Attempts+1 >= cache.MaxOutboxAttempts) {
-				s.clearPausedTargetOutboxItem(item.ID)
-			}
-		}()
+	sent, err := session.Cache.DrainOutboxFilteredWithAck(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		var pl messageOutboxPayload
 		uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl)
 		roomID := item.TargetID
@@ -902,6 +896,8 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		s.mu.Unlock()
 		_ = s.writeRoomMessagesToCache(dCtx, session, session.Cache, roomID, []api.Message{msg})
 		return nil
+	}, func(item cache.OutboxItem) {
+		s.clearPausedTargetOutboxItem(item.ID)
 	})
 	if err == nil && firstTargetErr != nil {
 		err = firstTargetErr
