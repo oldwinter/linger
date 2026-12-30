@@ -1209,6 +1209,7 @@ func TestOMLXAuxPinSwitchingProtocolsUpgradeClosesImmediatelyWithoutBlocking(t *
 	const embID = "slow-upgrade-emb"
 	var calls atomic.Int32
 	entered := make(chan struct{})
+	var enteredOnce sync.Once
 	releasePeer := make(chan struct{})
 	var releaseOnce sync.Once
 	closePeer := func() { releaseOnce.Do(func() { close(releasePeer) }) }
@@ -1227,13 +1228,13 @@ func TestOMLXAuxPinSwitchingProtocolsUpgradeClosesImmediatelyWithoutBlocking(t *
 			return
 		}
 		defer func() { _ = conn.Close() }()
+		enteredOnce.Do(func() { close(entered) })
 		_, _ = fmt.Fprint(buf, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\n")
 		_ = buf.Flush()
-		close(entered)
 		<-releasePeer
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -1242,22 +1243,33 @@ func TestOMLXAuxPinSwitchingProtocolsUpgradeClosesImmediatelyWithoutBlocking(t *
 		done <- err
 	}()
 
+	var (
+		snapDone bool
+		snapErr  error
+	)
 	select {
 	case <-entered:
-	case err := <-done:
-		t.Fatalf("Snapshot returned before PUT entered: %v", err)
-	case <-time.After(2 * time.Second):
+	case snapErr = <-done:
+		snapDone = true
+		select {
+		case <-entered:
+		default:
+			t.Fatalf("Snapshot returned before PUT entered: %v", snapErr)
+		}
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for PUT handler")
 	}
 
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Snapshot failed on 101 response: %v", err)
+	if !snapDone {
+		select {
+		case snapErr = <-done:
+		case <-time.After(1200 * time.Millisecond):
+			closePeer()
+			t.Fatalf("Snapshot blocked on idle 101 upgraded stream; final err=%v", <-done)
 		}
-	case <-time.After(1200 * time.Millisecond):
-		closePeer()
-		t.Fatalf("Snapshot blocked on idle 101 upgraded stream; final err=%v", <-done)
+	}
+	if snapErr != nil {
+		t.Fatalf("Snapshot failed on 101 response: %v", snapErr)
 	}
 
 	backend.mu.Lock()
