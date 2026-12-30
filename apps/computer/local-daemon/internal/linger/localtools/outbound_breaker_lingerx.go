@@ -1,11 +1,13 @@
 package localtools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,10 +21,10 @@ type OutboundBreaker interface {
 }
 
 var (
-	browserHTTP429Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+429|http(?:/[0-9.]+)?\s+429|too\s+many\s+requests)\b`)
+	browserHTTP429Re   = regexp.MustCompile(`(?i)\b(?:status"?\s*[:=]\s*429|status\s+429|http(?:/[0-9.]+)?\s+429|too\s+many\s+requests)\b`)
 	browserHTTP401Re   = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*(?:status[:\s=]+401|http(?:/[0-9.]+)?\s+401|401\s+unauthorized)\b`)
-	browserHTTP403Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+403|http(?:/[0-9.]+)?\s+403|403\s+forbidden)\b`)
-	browserHTTP503Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+503|http(?:/[0-9.]+)?\s+503|503\s+(?:service\s+)?unavailable)\b`)
+	browserHTTP403Re   = regexp.MustCompile(`(?i)\b(?:status"?\s*[:=]\s*403|status\s+403|http(?:/[0-9.]+)?\s+403|403\s+forbidden)\b`)
+	browserHTTP503Re   = regexp.MustCompile(`(?i)\b(?:status"?\s*[:=]\s*503|status\s+503|http(?:/[0-9.]+)?\s+503|503\s+(?:service\s+)?unavailable)\b`)
 	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*"?Retry-After"?\s*[:=]\s*`)
 )
 
@@ -88,8 +90,10 @@ func (op *operation) checkOutboundBreaker(name string, args json.RawMessage, req
 	return target, nil
 }
 
-// observeOutboundBrowserOutcome records HTTP 429 / 403 / 503 signals observed from a
-// browser tool response so consecutive rejections trip exponential backoff.
+// observeOutboundBrowserOutcome records HTTP 429 / 401 / 403 / 503 signals
+// observed from structured HTTP metadata or actual browser tool errors so
+// consecutive rejections trip exponential backoff without scanning benign
+// webpage prose.
 func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json.RawMessage, callErr error) {
 	if op == nil || op.manager == nil || strings.TrimSpace(targetURL) == "" {
 		return
@@ -98,61 +102,397 @@ func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json
 	if breaker == nil {
 		return
 	}
-	var corpus strings.Builder
-	if callErr != nil {
-		corpus.WriteString(callErr.Error())
-		corpus.WriteByte('\n')
-	}
-	if len(result) > 0 {
-		// Inspect up to 8 KiB of response metadata for HTTP 429/403 status markers.
-		limit := min(len(result), 8192)
-		corpus.Write(result[:limit])
-		appendBrowserOutcomeStrings(&corpus, result[:limit])
-	}
-	text := corpus.String()
-	switch {
-	case browserHTTP429Re.MatchString(text):
-		breaker.RecordOutboundHTTPStatus(targetURL, 429, parseRetryAfter(text, time.Now()))
-	case browserHTTP401Re.MatchString(text):
-		breaker.RecordOutboundHTTPStatus(targetURL, 401, 0)
-	case browserHTTP403Re.MatchString(text):
-		breaker.RecordOutboundHTTPStatus(targetURL, 403, 0)
-	case browserHTTP503Re.MatchString(text):
-		breaker.RecordOutboundHTTPStatus(targetURL, 503, parseRetryAfter(text, time.Now()))
-	case callErr == nil:
-		breaker.RecordOutboundHTTPStatus(targetURL, 200, 0)
-	}
-}
-
-func appendBrowserOutcomeStrings(corpus *strings.Builder, raw []byte) {
-	var decoded any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	status, retryAfter, hasOutcome := extractBrowserOutboundOutcome(result, callErr, time.Now())
+	if !hasOutcome {
 		return
 	}
-	var appendValue func(any)
-	appendValue = func(value any) {
-		switch typed := value.(type) {
-		case string:
-			corpus.WriteByte('\n')
-			corpus.WriteString(typed)
-		case map[string]any:
-			for _, nested := range typed {
-				appendValue(nested)
+	breaker.RecordOutboundHTTPStatus(targetURL, status, retryAfter)
+}
+
+const maxStructuredOutcomeDepth = 3
+
+type browserOutcomeEnvelope struct {
+	IsError           *bool           `json:"isError"`
+	Status            json.RawMessage `json:"status"`
+	StatusCode        json.RawMessage `json:"statusCode"`
+	StatusCodeSnake   json.RawMessage `json:"status_code"`
+	HTTPStatus        json.RawMessage `json:"httpStatus"`
+	HTTPStatusSnake   json.RawMessage `json:"http_status"`
+	HTTPStatusCode    json.RawMessage `json:"httpStatusCode"`
+	HTTPStatusCodeSnk json.RawMessage `json:"http_status_code"`
+	Headers           json.RawMessage `json:"headers"`
+	ResponseHeaders   json.RawMessage `json:"responseHeaders"`
+	ResponseHdrsSnake json.RawMessage `json:"response_headers"`
+	RetryAfter        json.RawMessage `json:"retryAfter"`
+	RetryAfterSnake   json.RawMessage `json:"retry_after"`
+	RetryAfterHeader  json.RawMessage `json:"Retry-After"`
+	RetryAfterSec     json.RawMessage `json:"retryAfterSeconds"`
+	RetryAfterSecSnk  json.RawMessage `json:"retry_after_seconds"`
+	Error             json.RawMessage `json:"error"`
+	Message           json.RawMessage `json:"message"`
+	StructuredContent json.RawMessage `json:"structuredContent"`
+	Meta              json.RawMessage `json:"_meta"`
+	Response          json.RawMessage `json:"response"`
+	HTTP              json.RawMessage `json:"http"`
+	HTTPResponse      json.RawMessage `json:"httpResponse"`
+	HTTPResponseSnake json.RawMessage `json:"http_response"`
+}
+
+type structuredBrowserHTTPOutcome struct {
+	statusCode       int
+	hasStatus        bool
+	retryAfter       time.Duration
+	isError          *bool
+	errorTexts       []string
+	hasExplicitError bool
+}
+
+func extractBrowserOutboundOutcome(result json.RawMessage, callErr error, now time.Time) (int, time.Duration, bool) {
+	meta := inspectStructuredBrowserOutcome(result, now, 0, false)
+	isToolErr := meta.isError != nil && *meta.isError
+
+	if meta.hasStatus {
+		retryAfter := time.Duration(0)
+		if meta.statusCode == http.StatusTooManyRequests || meta.statusCode == http.StatusServiceUnavailable {
+			retryAfter = meta.retryAfter
+			if retryAfter == 0 && callErr != nil {
+				retryAfter = parseRetryAfter(callErr.Error(), now)
 			}
-		case []any:
-			for _, nested := range typed {
-				appendValue(nested)
+		}
+		if isBreakerHTTPStatus(meta.statusCode) {
+			return meta.statusCode, retryAfter, true
+		}
+		if callErr == nil && !isToolErr {
+			return meta.statusCode, 0, true
+		}
+	}
+
+	var errParts []string
+	if callErr != nil {
+		if msg := strings.TrimSpace(callErr.Error()); msg != "" {
+			errParts = append(errParts, msg)
+		}
+	}
+	if len(meta.errorTexts) > 0 {
+		errParts = append(errParts, meta.errorTexts...)
+	}
+	for _, errText := range errParts {
+		if status, retryAfter, ok := classifyBrowserErrorOutcome(errText, meta.retryAfter, now); ok {
+			return status, retryAfter, true
+		}
+	}
+
+	if callErr == nil && !isToolErr && !meta.hasExplicitError {
+		return http.StatusOK, 0, true
+	}
+	return 0, 0, false
+}
+
+func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth int, insideError bool) structuredBrowserHTTPOutcome {
+	var out structuredBrowserHTTPOutcome
+	if depth > maxStructuredOutcomeDepth {
+		return out
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return out
+	}
+	var env browserOutcomeEnvelope
+	if json.Unmarshal(trimmed, &env) != nil {
+		return out
+	}
+	out.isError = env.IsError
+	explicitlyNotError := env.IsError != nil && !*env.IsError
+
+	for _, candidate := range []json.RawMessage{
+		env.Status,
+		env.StatusCode,
+		env.StatusCodeSnake,
+		env.HTTPStatus,
+		env.HTTPStatusSnake,
+		env.HTTPStatusCode,
+		env.HTTPStatusCodeSnk,
+	} {
+		if code, ok := parseStructuredHTTPStatus(candidate); ok {
+			out.statusCode = code
+			out.hasStatus = true
+			break
+		}
+	}
+
+	for _, hdrs := range []json.RawMessage{env.Headers, env.ResponseHeaders, env.ResponseHdrsSnake} {
+		if retry := parseStructuredHeadersRetryAfter(hdrs, now); retry > 0 {
+			out.retryAfter = retry
+			break
+		}
+	}
+	if out.retryAfter == 0 {
+		for _, field := range []json.RawMessage{
+			env.RetryAfterHeader,
+			env.RetryAfter,
+			env.RetryAfterSnake,
+			env.RetryAfterSec,
+			env.RetryAfterSecSnk,
+		} {
+			if retry := parseRetryAfterRawJSON(field, now); retry > 0 {
+				out.retryAfter = retry
+				break
 			}
 		}
 	}
-	appendValue(decoded)
+
+	if errField := bytes.TrimSpace(env.Error); len(errField) > 0 && !bytes.Equal(errField, []byte("null")) {
+		switch errField[0] {
+		case '{':
+			child := inspectStructuredBrowserOutcome(errField, now, depth+1, true)
+			mergeStructuredBrowserOutcome(&out, child, !explicitlyNotError)
+		case '"':
+			if !explicitlyNotError {
+				var errStr string
+				if json.Unmarshal(errField, &errStr) == nil {
+					if errStr = strings.TrimSpace(errStr); errStr != "" {
+						out.hasExplicitError = true
+						out.errorTexts = append(out.errorTexts, errStr)
+					}
+				}
+			}
+		}
+	}
+
+	if insideError {
+		if msgField := bytes.TrimSpace(env.Message); len(msgField) > 0 && msgField[0] == '"' {
+			var msgStr string
+			if json.Unmarshal(msgField, &msgStr) == nil {
+				if msgStr = strings.TrimSpace(msgStr); msgStr != "" {
+					out.hasExplicitError = true
+					out.errorTexts = append(out.errorTexts, msgStr)
+				}
+			}
+		}
+	}
+
+	for _, nested := range []json.RawMessage{
+		env.StructuredContent,
+		env.Meta,
+		env.Response,
+		env.HTTP,
+		env.HTTPResponse,
+		env.HTTPResponseSnake,
+	} {
+		childRaw := bytes.TrimSpace(nested)
+		if len(childRaw) == 0 || childRaw[0] != '{' {
+			continue
+		}
+		child := inspectStructuredBrowserOutcome(childRaw, now, depth+1, insideError)
+		mergeStructuredBrowserOutcome(&out, child, !explicitlyNotError)
+	}
+
+	if depth == 0 && env.IsError != nil && *env.IsError {
+		var contentEnvelope struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(trimmed, &contentEnvelope) == nil {
+			for _, item := range contentEnvelope.Content {
+				if item.Type != "" && item.Type != "text" {
+					continue
+				}
+				if errText := extractPlaywrightErrorText(item.Text); errText != "" {
+					out.errorTexts = append(out.errorTexts, errText)
+				}
+			}
+		}
+	}
+
+	return out
+}
+
+func mergeStructuredBrowserOutcome(dst *structuredBrowserHTTPOutcome, src structuredBrowserHTTPOutcome, includeErrors bool) {
+	if !dst.hasStatus && src.hasStatus {
+		dst.statusCode = src.statusCode
+		dst.hasStatus = true
+	}
+	if dst.retryAfter == 0 && src.retryAfter > 0 {
+		dst.retryAfter = src.retryAfter
+	}
+	if includeErrors {
+		if src.hasExplicitError {
+			dst.hasExplicitError = true
+		}
+		if len(src.errorTexts) > 0 {
+			dst.errorTexts = append(dst.errorTexts, src.errorTexts...)
+		}
+	}
+}
+
+func classifyBrowserErrorOutcome(errText string, fallbackRetryAfter time.Duration, now time.Time) (int, time.Duration, bool) {
+	trimmed := strings.TrimSpace(errText)
+	if trimmed == "" {
+		return 0, 0, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		errMeta := inspectStructuredBrowserOutcome(json.RawMessage(trimmed), now, 0, true)
+		if errMeta.hasStatus {
+			if !isBreakerHTTPStatus(errMeta.statusCode) {
+				return 0, 0, false
+			}
+			retryAfter := time.Duration(0)
+			if errMeta.statusCode == http.StatusTooManyRequests || errMeta.statusCode == http.StatusServiceUnavailable {
+				retryAfter = errMeta.retryAfter
+				if retryAfter == 0 {
+					retryAfter = fallbackRetryAfter
+				}
+			}
+			return errMeta.statusCode, retryAfter, true
+		}
+	}
+	retryFor := func() time.Duration {
+		if fallbackRetryAfter > 0 {
+			return fallbackRetryAfter
+		}
+		return parseRetryAfter(trimmed, now)
+	}
+	switch {
+	case browserHTTP429Re.MatchString(trimmed):
+		return http.StatusTooManyRequests, retryFor(), true
+	case browserHTTP401Re.MatchString(trimmed):
+		return http.StatusUnauthorized, 0, true
+	case browserHTTP403Re.MatchString(trimmed):
+		return http.StatusForbidden, 0, true
+	case browserHTTP503Re.MatchString(trimmed):
+		return http.StatusServiceUnavailable, retryFor(), true
+	default:
+		return 0, 0, false
+	}
+}
+
+func isBreakerHTTPStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests ||
+		statusCode == http.StatusUnauthorized ||
+		statusCode == http.StatusForbidden ||
+		statusCode == http.StatusRequestTimeout ||
+		(statusCode >= 500 && statusCode < 600)
+}
+
+// extractPlaywrightErrorText strips non-error Playwright MCP page/snapshot
+// sections from an isError=true content item so webpage prose appended to a
+// tool error cannot falsely trigger HTTP breaker statuses.
+func extractPlaywrightErrorText(text string) string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	hasSection := false
+	inErrorSection := false
+	inFence := false
+	var errorLines []string
+	var leadingLines []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+		}
+		if !inFence && strings.HasPrefix(trimmed, "### ") {
+			hasSection = true
+			inErrorSection = strings.EqualFold(trimmed, "### Error")
+			continue
+		}
+		if !hasSection {
+			leadingLines = append(leadingLines, line)
+		} else if inErrorSection {
+			errorLines = append(errorLines, line)
+		}
+	}
+	if len(errorLines) > 0 {
+		return strings.TrimSpace(strings.Join(errorLines, "\n"))
+	}
+	if hasSection {
+		return strings.TrimSpace(strings.Join(leadingLines, "\n"))
+	}
+	return strings.TrimSpace(normalized)
+}
+
+func parseStructuredHTTPStatus(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false
+	}
+	var token string
+	if trimmed[0] == '"' {
+		if json.Unmarshal(trimmed, &token) != nil {
+			return 0, false
+		}
+		token = strings.TrimSpace(token)
+	} else {
+		token = string(trimmed)
+	}
+	if len(token) != 3 || !isDecimalRetryAfter(token) {
+		return 0, false
+	}
+	code, err := strconv.Atoi(token)
+	if err != nil || code < 100 || code > 599 {
+		return 0, false
+	}
+	return code, true
+}
+
+func parseStructuredHeadersRetryAfter(raw json.RawMessage, now time.Time) time.Duration {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return 0
+	}
+	var headers map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &headers) != nil {
+		return 0
+	}
+	var keys []string
+	for key := range headers {
+		if strings.EqualFold(strings.TrimSpace(key), "Retry-After") {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if retry := parseRetryAfterRawJSON(headers[key], now); retry > 0 {
+			return retry
+		}
+	}
+	return 0
+}
+
+func parseRetryAfterRawJSON(raw json.RawMessage, now time.Time) time.Duration {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) != nil {
+			return 0
+		}
+		return parseRetryAfterValue(s, now)
+	case '[':
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil {
+			return 0
+		}
+		for _, item := range items {
+			if retry := parseRetryAfterRawJSON(item, now); retry > 0 {
+				return retry
+			}
+		}
+		return 0
+	default:
+		return parseRetryAfterValue(string(trimmed), now)
+	}
 }
 
 const maxBrowserRetryAfter = 24 * time.Hour
 
 // parseRetryAfter extracts the standard Retry-After header from browser relay
-// metadata. Relay errors can be either JSON or a plain response transcript, so
-// this intentionally accepts both quoted and unquoted header values.
+// error metadata. Relay errors can be either JSON or a plain response
+// transcript, so this accepts both quoted and unquoted header values.
 func parseRetryAfter(text string, now time.Time) time.Duration {
 	if decoded, ok := parseRetryAfterJSON(text, now); ok {
 		return decoded
@@ -207,6 +547,13 @@ func parseRetryAfterJSONScalar(value any, now time.Time) (time.Duration, bool) {
 	case string:
 		retry := parseRetryAfterValue(strings.TrimSpace(typed), now)
 		return retry, retry > 0
+	case []any:
+		for _, item := range typed {
+			if retry, ok := parseRetryAfterJSONScalar(item, now); ok {
+				return retry, true
+			}
+		}
+		return 0, false
 	default:
 		return 0, false
 	}
@@ -241,21 +588,24 @@ func parseRetryAfterText(text string, now time.Time) time.Duration {
 
 func parseRetryAfterValue(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
-	value = strings.Trim(value, " \t,;]}\"'")
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if seconds <= 0 {
-			return 0
-		}
-		if seconds > int64(maxBrowserRetryAfter/time.Second) {
-			return maxBrowserRetryAfter
-		}
-		return min(time.Duration(seconds)*time.Second, maxBrowserRetryAfter)
+	value = strings.TrimRight(value, " \t,;]}\"'")
+	value = strings.TrimLeft(value, " \t\"'")
+	if value == "" {
+		return 0
 	}
 	if isDecimalRetryAfter(value) {
-		if strings.HasPrefix(value, "-") {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			return maxBrowserRetryAfter
+		}
+		if seconds == 0 {
 			return 0
 		}
-		return maxBrowserRetryAfter
+		maxSeconds := uint64(maxBrowserRetryAfter / time.Second)
+		if seconds >= maxSeconds {
+			return maxBrowserRetryAfter
+		}
+		return time.Duration(seconds) * time.Second
 	}
 	when, err := http.ParseTime(value)
 	if err != nil || !when.After(now) {
@@ -264,18 +614,14 @@ func parseRetryAfterValue(value string, now time.Time) time.Duration {
 	return min(when.Sub(now), maxBrowserRetryAfter)
 }
 
+// isDecimalRetryAfter enforces RFC 9110 delay-seconds (1*DIGIT): strictly
+// non-empty unsigned ASCII decimal digits without leading '+' or '-'.
 func isDecimalRetryAfter(value string) bool {
 	if value == "" {
 		return false
 	}
-	if value[0] == '-' {
-		value = value[1:]
-	}
-	if value == "" {
-		return false
-	}
-	for _, r := range value {
-		if r < '0' || r > '9' {
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
 			return false
 		}
 	}
