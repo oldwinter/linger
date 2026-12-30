@@ -135,4 +135,57 @@ func TestWorkItemHierarchyLockAndParentVisibilityInvariants(t *testing.T) {
 	}
 	checkLockBeforeRowLock("commands.go", "beginHumanItemCommandWithOptions", "GetWorkItemForHumanForUpdate")
 	checkLockBeforeRowLock("comments.go", "beginAgentCommentCommandWithOptions", "GetWorkItemForAgentForUpdate")
+
+	// Verify #3135 invariants:
+	// 1. validateParentWorkItemInTx checks subtree max depth via GetWorkItemSubtreeMaxDepth (Vector D).
+	// 2. loadHierarchySummaries uses visibility-filtered Human queries (Vector A).
+	// 3. checkCloseGuardInTx filters unresolved children through visibleCloseGuardChildIDs (Vector B).
+	var foundSubtreeCheck, foundHumanParents, foundHumanChildren bool
+	for _, decl := range hierarchyFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			switch {
+			case fn.Name.Name == "validateParentWorkItemInTx" && sel.Sel.Name == "GetWorkItemSubtreeMaxDepth":
+				foundSubtreeCheck = true
+			case fn.Name.Name == "loadHierarchySummaries" && sel.Sel.Name == "ListVisibleWorkItemSummariesByIDsForHuman":
+				foundHumanParents = true
+			case fn.Name.Name == "loadHierarchySummaries" && sel.Sel.Name == "ListVisibleChildWorkItemSummariesByParentsForHuman":
+				foundHumanChildren = true
+			}
+			return true
+		})
+	}
+	if !foundSubtreeCheck || !foundHumanParents || !foundHumanChildren {
+		t.Fatalf("#3135 hierarchy invariants violated: subtree=%v humanParents=%v humanChildren=%v",
+			foundSubtreeCheck, foundHumanParents, foundHumanChildren)
+	}
+
+	closeGuardFile, err := parser.ParseFile(fset, "close_guard.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse close_guard.go: %v", err)
+	}
+	var foundCloseGuardFilter bool
+	for _, decl := range closeGuardFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "checkCloseGuardInTx" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ident, ok := n.(*ast.Ident)
+			if ok && ident.Name == "visibleCloseGuardChildIDs" {
+				foundCloseGuardFilter = true
+			}
+			return true
+		})
+	}
+	if !foundCloseGuardFilter {
+		t.Fatalf("#3135 close_guard invariant violated: checkCloseGuardInTx must call visibleCloseGuardChildIDs")
+	}
 }

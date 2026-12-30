@@ -49,24 +49,28 @@ func (q *Queries) HasWorkItemAcceptance(ctx context.Context, arg HasWorkItemAcce
 
 const isAcceptanceSponsor = `-- name: IsAcceptanceSponsor :one
 SELECT EXISTS (SELECT 1 FROM agent_registrations
- WHERE tenant_id=$1 AND actor_id=$2 AND created_by_actor_id=$3 AND status='active')
+ WHERE tenant_id=$1 AND actor_id=$2
+   AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)=$3::text
+   AND status='active')
 `
 
 type IsAcceptanceSponsorParams struct {
-	TenantID         string `json:"tenant_id"`
-	ActorID          string `json:"actor_id"`
-	CreatedByActorID string `json:"created_by_actor_id"`
+	TenantID       string `json:"tenant_id"`
+	ActorID        string `json:"actor_id"`
+	SponsorActorID string `json:"sponsor_actor_id"`
 }
 
 func (q *Queries) IsAcceptanceSponsor(ctx context.Context, arg IsAcceptanceSponsorParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isAcceptanceSponsor, arg.TenantID, arg.ActorID, arg.CreatedByActorID)
+	row := q.db.QueryRow(ctx, isAcceptanceSponsor, arg.TenantID, arg.ActorID, arg.SponsorActorID)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
 }
 
 const listAcceptanceAgents = `-- name: ListAcceptanceAgents :many
-SELECT actor.id, actor.display_name, registration.created_by_actor_id, registration.status
+SELECT actor.id, actor.display_name,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS effective_owner_actor_id,
+       registration.status
 FROM work_item_assignments assignment
 JOIN actors actor ON actor.id=assignment.actor_id AND actor.tenant_id=assignment.tenant_id
 JOIN agent_registrations registration ON registration.actor_id=actor.id AND registration.tenant_id=actor.tenant_id
@@ -81,10 +85,10 @@ type ListAcceptanceAgentsParams struct {
 }
 
 type ListAcceptanceAgentsRow struct {
-	ID               string `json:"id"`
-	DisplayName      string `json:"display_name"`
-	CreatedByActorID string `json:"created_by_actor_id"`
-	Status           string `json:"status"`
+	ID                    string `json:"id"`
+	DisplayName           string `json:"display_name"`
+	EffectiveOwnerActorID string `json:"effective_owner_actor_id"`
+	Status                string `json:"status"`
 }
 
 func (q *Queries) ListAcceptanceAgents(ctx context.Context, arg ListAcceptanceAgentsParams) ([]ListAcceptanceAgentsRow, error) {
@@ -99,7 +103,7 @@ func (q *Queries) ListAcceptanceAgents(ctx context.Context, arg ListAcceptanceAg
 		if err := rows.Scan(
 			&i.ID,
 			&i.DisplayName,
-			&i.CreatedByActorID,
+			&i.EffectiveOwnerActorID,
 			&i.Status,
 		); err != nil {
 			return nil, err

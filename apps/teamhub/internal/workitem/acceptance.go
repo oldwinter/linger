@@ -86,7 +86,7 @@ func (cmd humanItemCommand) loadAcceptance(ctx context.Context, writing bool) (A
 	q, item, actor := cmd.queries, cmd.item, cmd.actor
 	if actor.ID != item.CreatedByActorID {
 		sponsor, err := q.IsAcceptanceSponsor(ctx, store.IsAcceptanceSponsorParams{
-			TenantID: item.TenantID, ActorID: item.CreatedByActorID, CreatedByActorID: actor.ID,
+			TenantID: item.TenantID, ActorID: item.CreatedByActorID, SponsorActorID: actor.ID,
 		})
 		if err != nil {
 			return Acceptance{}, err
@@ -118,7 +118,7 @@ func (cmd humanItemCommand) loadAcceptance(ctx context.Context, writing bool) (A
 		if review.originalAgent == "" {
 			review.originalAgent = a.ID
 		}
-		if a.ID == review.originalAgent && a.Status == "active" && a.CreatedByActorID == actor.ID {
+		if a.ID == review.originalAgent && a.Status == "active" && a.EffectiveOwnerActorID == actor.ID {
 			review.AgentID, review.AgentName = a.ID, a.DisplayName
 		}
 	}
