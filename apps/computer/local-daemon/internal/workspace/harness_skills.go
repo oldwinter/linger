@@ -172,8 +172,8 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if !ok {
 				continue
 			}
-			meta, ok := parseSkillFrontmatter(raw)
-			if !ok || !safeSkillDiscoveryComponent(meta.Name) {
+			metaName, metaDesc, ok := ParseHarnessSkillManifest(raw)
+			if !ok {
 				continue
 			}
 			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
@@ -185,8 +185,8 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			}
 			seen[canonicalManifest] = true
 			result = append(result, HarnessSkill{
-				Name:        meta.Name,
-				Description: meta.Description,
+				Name:        metaName,
+				Description: metaDesc,
 				Path:        canonicalManifest,
 				Source:      source,
 				Enabled:     true,
@@ -218,6 +218,20 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// ParseHarnessSkillManifest validates and parses raw SKILL.md bytes using the
+// exact 64 KiB size cap, frontmatter parser, and Skill component rules
+// enforced by DiscoverHarnessSkills.
+func ParseHarnessSkillManifest(raw []byte) (name, description string, ok bool) {
+	if len(raw) == 0 || len(raw) > 64*1024 {
+		return "", "", false
+	}
+	meta, valid := parseSkillFrontmatter(raw)
+	if !valid || !safeSkillDiscoveryComponent(meta.Name) {
+		return "", "", false
+	}
+	return meta.Name, meta.Description, true
 }
 
 func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {

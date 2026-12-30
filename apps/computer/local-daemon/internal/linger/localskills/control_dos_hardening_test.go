@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -507,6 +508,425 @@ func TestNestedUnsafeTreePerformsZeroManifestReadsAcrossAllHarnesses(t *testing.
 			}
 			if gotReads := readCounts["architect"]; gotReads != 1 {
 				t.Errorf("runtime=%s manifest read count for architect = %d, want 1", tc.runtimeType, gotReads)
+			}
+		})
+	}
+}
+
+func TestUnreadableNestedSubdirPerformsZeroManifestReadsAcrossAllHarnesses(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 000 does not block owner reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX 000 directory permissions")
+	}
+
+	const secretCanary = "SECRET_UNREADABLE_SUBDIR_CANARY_7741"
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	harnesses := []struct {
+		runtimeType string
+		rootRel     string
+		piAgentDir  string
+	}{
+		{"cursor", filepath.Join(".cursor", "skills"), ""},
+		{"antigravity", filepath.Join(".gemini", "config", "skills"), ""},
+		{"gemini", filepath.Join(".gemini", "skills"), ""},
+		{"opencode", filepath.Join(".config", "opencode", "skills"), ""},
+		{"hermes", filepath.Join(".hermes", "skills"), ""},
+		{"dsh", filepath.Join(".dsh", "skills"), ""},
+		{"pi", filepath.Join("custom-pi", "skills"), "custom-pi"},
+	}
+
+	for _, tc := range harnesses {
+		t.Run("chmod000_references/"+tc.runtimeType, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			root := filepath.Join(home, tc.rootRel)
+			skillDir := filepath.Join(root, "has-unreadable-subdir")
+			refsDir := filepath.Join(skillDir, "references")
+			writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"),
+				"---\nname: has-unreadable-subdir\ndescription: "+secretCanary+"\n---\n", 0o600)
+			writeSkillFile(t, filepath.Join(refsDir, "note.md"), "hidden\n", 0o600)
+			if err := os.Chmod(refsDir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(refsDir, 0o700) })
+
+			piDir := ""
+			if tc.piAgentDir != "" {
+				piDir = filepath.Join(home, tc.piAgentDir)
+			}
+			catalog, err := Open(Options{
+				HomeDirectory: home,
+				PiAgentDir:    piDir,
+				CurrentUID:    os.Getuid(),
+				Now:           func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			readCounts := map[string]int{}
+			catalog.onManifestRead = func(dirPath string) {
+				mu.Lock()
+				readCounts[filepath.Base(dirPath)]++
+				mu.Unlock()
+			}
+
+			scan := testCommand(now)
+			scan.RuntimeType = tc.runtimeType
+			encoded, err := json.Marshal(scan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawOutcome, err := catalog.Handle(context.Background(), encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawOutcome), secretCanary) {
+				t.Fatalf("runtime=%s scan leaked canary: %s", tc.runtimeType, string(rawOutcome))
+			}
+			var failed failedOutcome
+			if err := json.Unmarshal(rawOutcome, &failed); err != nil {
+				t.Fatal(err)
+			}
+			if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_DIRECTORY_UNREADABLE" {
+				t.Fatalf("runtime=%s outcome = %+v, want LOCAL_SKILL_DIRECTORY_UNREADABLE", tc.runtimeType, failed)
+			}
+			if gotReads := readCounts["has-unreadable-subdir"]; gotReads != 0 {
+				t.Errorf("runtime=%s manifest read count = %d, want 0", tc.runtimeType, gotReads)
+			}
+		})
+	}
+
+	t.Run("chmod0100_exec_only_and_chmod000_nested_file_zero_reads", func(t *testing.T) {
+		t.Parallel()
+		for _, modeCase := range []struct {
+			name     string
+			chmodRef os.FileMode
+			chmodSub os.FileMode
+		}{
+			{"exec_only_subdir", 0o600, 0o100},
+			{"unreadable_nested_file", 0o000, 0o700},
+		} {
+			t.Run(modeCase.name, func(t *testing.T) {
+				t.Parallel()
+				home := t.TempDir()
+				skillDir := filepath.Join(home, ".cursor", "skills", "nested-eacces")
+				refsDir := filepath.Join(skillDir, "references")
+				notePath := filepath.Join(refsDir, "note.md")
+				writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"),
+					"---\nname: nested-eacces\ndescription: "+secretCanary+"\n---\n", 0o600)
+				writeSkillFile(t, notePath, "secret\n", 0o600)
+				if err := os.Chmod(notePath, modeCase.chmodRef); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(refsDir, modeCase.chmodSub); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(refsDir, 0o700)
+					_ = os.Chmod(notePath, 0o600)
+				})
+
+				catalog := openTestCatalog(t, home, now)
+				var mu sync.Mutex
+				readCounts := map[string]int{}
+				catalog.onManifestRead = func(dirPath string) {
+					mu.Lock()
+					readCounts[filepath.Base(dirPath)]++
+					mu.Unlock()
+				}
+				scan := testCommand(now)
+				scan.RuntimeType = "cursor"
+				failed := handleOutcome[failedOutcome](t, catalog, scan)
+				if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_DIRECTORY_UNREADABLE" {
+					t.Fatalf("%s outcome = %+v, want LOCAL_SKILL_DIRECTORY_UNREADABLE", modeCase.name, failed)
+				}
+				if gotReads := readCounts["nested-eacces"]; gotReads != 0 {
+					t.Errorf("%s manifest read count = %d, want 0", modeCase.name, gotReads)
+				}
+			})
+		}
+	})
+
+	t.Run("symlinked_vendor_chmod000_references_zero_reads", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		runtimeRoot := filepath.Join(home, ".cursor", "skills")
+		vendorDir := filepath.Join(home, ".agents", "skills", "vendor", "locked-vendor")
+		refsDir := filepath.Join(vendorDir, "references")
+		writeSkillFile(t, filepath.Join(vendorDir, "SKILL.md"),
+			"---\nname: locked-vendor\ndescription: "+secretCanary+"\n---\n", 0o600)
+		writeSkillFile(t, filepath.Join(refsDir, "note.md"), "hidden\n", 0o600)
+		if err := os.MkdirAll(runtimeRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(vendorDir, filepath.Join(runtimeRoot, "locked-vendor")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(refsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(refsDir, 0o700) })
+
+		catalog := openTestCatalog(t, home, now)
+		var mu sync.Mutex
+		readCounts := map[string]int{}
+		catalog.onManifestRead = func(dirPath string) {
+			mu.Lock()
+			readCounts[filepath.Base(dirPath)]++
+			mu.Unlock()
+		}
+		scan := testCommand(now)
+		scan.RuntimeType = "cursor"
+		failed := handleOutcome[failedOutcome](t, catalog, scan)
+		if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_DIRECTORY_UNREADABLE" {
+			t.Fatalf("symlinked vendor chmod 000 outcome = %+v, want LOCAL_SKILL_DIRECTORY_UNREADABLE", failed)
+		}
+		if gotReads := readCounts["locked-vendor"]; gotReads != 0 {
+			t.Errorf("symlinked vendor chmod 000 manifest read count = %d, want 0", gotReads)
+		}
+	})
+}
+
+func TestSymlinkedVendorNativeSkillParityWithZeroReadsOnUnsafeSiblings(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink + literal control-character test")
+	}
+
+	const secretCanary = "SECRET_VENDOR_PARITY_CANARY_6612"
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	harnesses := []struct {
+		runtimeType string
+		rootRel     string
+		piAgentDir  string
+	}{
+		{"cursor", filepath.Join(".cursor", "skills"), ""},
+		{"antigravity", filepath.Join(".gemini", "config", "skills"), ""},
+		{"gemini", filepath.Join(".gemini", "skills"), ""},
+		{"opencode", filepath.Join(".config", "opencode", "skills"), ""},
+		{"hermes", filepath.Join(".hermes", "skills"), ""},
+		{"dsh", filepath.Join(".dsh", "skills"), ""},
+		{"pi", filepath.Join("custom-pi", "skills"), "custom-pi"},
+	}
+
+	for _, tc := range harnesses {
+		t.Run(tc.runtimeType, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			runtimeRoot := filepath.Join(home, tc.rootRel)
+			vendorArchitect := filepath.Join(home, ".agents", "skills", "vendor", "architect")
+			writeSkillFile(t, filepath.Join(vendorArchitect, "SKILL.md"),
+				"---\nname: architect\ndescription: Vendor architect skill\n---\n", 0o600)
+			if err := os.MkdirAll(runtimeRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := createTestDirectoryLink(vendorArchitect, filepath.Join(runtimeRoot, "architect")); err != nil {
+				t.Fatal(err)
+			}
+
+			// Unsafe nested vendor target symlinked from runtime root must perform 0 SKILL.md reads.
+			evilVendor := filepath.Join(home, ".agents", "skills", "vendor", "evil-vendor")
+			writeSkillFile(t, filepath.Join(evilVendor, "SKILL.md"),
+				"---\nname: evil-vendor\ndescription: "+secretCanary+"\n---\n", 0o600)
+			writeSkillFile(t, filepath.Join(evilVendor, "references", "bad\x07.md"), "unsafe\n", 0o600)
+			if err := createTestDirectoryLink(evilVendor, filepath.Join(runtimeRoot, "evil-vendor")); err != nil {
+				t.Fatal(err)
+			}
+
+			// Unsafe local sibling must also perform 0 SKILL.md reads.
+			writeSkillFile(t, filepath.Join(runtimeRoot, "has-ctrl-ref", "SKILL.md"),
+				"---\nname: has-ctrl-ref\ndescription: "+secretCanary+"\n---\n", 0o600)
+			writeSkillFile(t, filepath.Join(runtimeRoot, "has-ctrl-ref", "references", "bad\x07.md"),
+				"unsafe\n", 0o600)
+
+			piDir := ""
+			if tc.piAgentDir != "" {
+				piDir = filepath.Join(home, tc.piAgentDir)
+			}
+			// Verify workspace.DiscoverHarnessSkills parity on a separate clean
+			// fixture home so tracing Catalog.scan on home observes only
+			// Catalog.scan syscalls (0 opens/reads on unsafe sibling SKILL.md).
+			parityHome := t.TempDir()
+			parityRoot := filepath.Join(parityHome, tc.rootRel)
+			parityVendor := filepath.Join(parityHome, ".agents", "skills", "vendor", "architect")
+			writeSkillFile(t, filepath.Join(parityVendor, "SKILL.md"),
+				"---\nname: architect\ndescription: Vendor architect skill\n---\n", 0o600)
+			if err := os.MkdirAll(parityRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := createTestDirectoryLink(parityVendor, filepath.Join(parityRoot, "architect")); err != nil {
+				t.Fatal(err)
+			}
+			parityPiDir := ""
+			if tc.piAgentDir != "" {
+				parityPiDir = filepath.Join(parityHome, tc.piAgentDir)
+			}
+			discovered, err := workspace.DiscoverHarnessSkills(tc.runtimeType, parityHome, parityPiDir)
+			if err != nil {
+				t.Fatalf("DiscoverHarnessSkills(%s) err: %v", tc.runtimeType, err)
+			}
+			if len(discovered) != 1 || discovered[0].Name != "architect" ||
+				discovered[0].Source != tc.runtimeType || !discovered[0].Enabled {
+				t.Fatalf("DiscoverHarnessSkills(%s) = %+v, want [architect source=%s enabled=true]",
+					tc.runtimeType, discovered, tc.runtimeType)
+			}
+
+			catalog, err := Open(Options{
+				HomeDirectory: home,
+				PiAgentDir:    piDir,
+				CurrentUID:    os.Getuid(),
+				Now:           func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			readCounts := map[string]int{}
+			catalog.onManifestRead = func(dirPath string) {
+				mu.Lock()
+				readCounts[filepath.Base(dirPath)]++
+				mu.Unlock()
+			}
+
+			scan := testCommand(now)
+			scan.RuntimeType = tc.runtimeType
+			encoded, err := json.Marshal(scan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawOutcome, err := catalog.Handle(context.Background(), encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawOutcome), secretCanary) {
+				t.Fatalf("runtime=%s scan leaked canary: %s", tc.runtimeType, string(rawOutcome))
+			}
+
+			var scanned scannedOutcome
+			if err := json.Unmarshal(rawOutcome, &scanned); err != nil {
+				t.Fatal(err)
+			}
+			if scanned.Outcome != wire.OutcomeSucceeded {
+				t.Fatalf("runtime=%s scan outcome = %+v, want succeeded", tc.runtimeType, scanned)
+			}
+			byName := make(map[string]Candidate, len(scanned.Items))
+			for _, item := range scanned.Items {
+				byName[item.Name] = item
+			}
+
+			arch, ok := byName["architect"]
+			if !ok {
+				t.Fatalf("runtime=%s vendor architect missing from Catalog.scan: %+v", tc.runtimeType, scanned.Items)
+			}
+			if arch.NativeEnabled == nil || !*arch.NativeEnabled || arch.NativeSource != tc.runtimeType ||
+				arch.Description != "Vendor architect skill" {
+				t.Errorf("runtime=%s vendor architect = %+v, want NativeEnabled=true NativeSource=%s", tc.runtimeType, arch, tc.runtimeType)
+			}
+			if gotReads := readCounts["architect"]; gotReads != 1 {
+				t.Errorf("runtime=%s manifest read count for architect = %d, want 1", tc.runtimeType, gotReads)
+			}
+
+			for _, unsafeName := range []string{"has-ctrl-ref", "evil-vendor"} {
+				cand, exists := byName[unsafeName]
+				if !exists {
+					t.Fatalf("runtime=%s missing unsafe candidate %q in %+v", tc.runtimeType, unsafeName, byName)
+				}
+				if cand.Importability != "unsupported" || cand.ErrorCode != "LOCAL_SKILL_PATH_UNSAFE" ||
+					cand.ManifestExcerpt != "" || cand.NativeEnabled != nil || cand.NativeSource != "" {
+					t.Errorf("runtime=%s unsafe candidate %q = %+v, want LOCAL_SKILL_PATH_UNSAFE zero leak", tc.runtimeType, unsafeName, cand)
+				}
+				if gotReads := readCounts[unsafeName]; gotReads != 0 {
+					t.Errorf("runtime=%s manifest read count for %q = %d, want 0", tc.runtimeType, unsafeName, gotReads)
+				}
+			}
+		})
+	}
+}
+
+func TestBlockScalarFrontmatterNativeEnabledMatchesWorkspaceParity(t *testing.T) {
+	t.Parallel()
+
+	const blockScalarManifest = "---\nname: block-scalar-skill\ndescription: |-\n  ---\n  Notes\n---\nBody\n"
+	const validManifest = "---\nname: valid-native-skill\ndescription: Clean native skill\n---\nBody\n"
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	harnesses := []struct {
+		runtimeType string
+		rootRel     string
+		piAgentDir  string
+	}{
+		{"cursor", filepath.Join(".cursor", "skills"), ""},
+		{"antigravity", filepath.Join(".gemini", "config", "skills"), ""},
+		{"gemini", filepath.Join(".gemini", "skills"), ""},
+		{"opencode", filepath.Join(".config", "opencode", "skills"), ""},
+		{"hermes", filepath.Join(".hermes", "skills"), ""},
+		{"dsh", filepath.Join(".dsh", "skills"), ""},
+		{"pi", filepath.Join("custom-pi", "skills"), "custom-pi"},
+	}
+
+	for _, tc := range harnesses {
+		t.Run(tc.runtimeType, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			root := filepath.Join(home, tc.rootRel)
+			writeSkillFile(t, filepath.Join(root, "block-scalar-skill", "SKILL.md"), blockScalarManifest, 0o600)
+			writeSkillFile(t, filepath.Join(root, "valid-native-skill", "SKILL.md"), validManifest, 0o600)
+
+			piDir := ""
+			if tc.piAgentDir != "" {
+				piDir = filepath.Join(home, tc.piAgentDir)
+			}
+			nativeSkills, err := workspace.DiscoverHarnessSkills(tc.runtimeType, home, piDir)
+			if err != nil {
+				t.Fatalf("DiscoverHarnessSkills(%s) err: %v", tc.runtimeType, err)
+			}
+			if len(nativeSkills) != 1 || nativeSkills[0].Name != "valid-native-skill" {
+				t.Fatalf("DiscoverHarnessSkills(%s) = %+v, want only [valid-native-skill]", tc.runtimeType, nativeSkills)
+			}
+
+			catalog, err := Open(Options{
+				HomeDirectory: home,
+				PiAgentDir:    piDir,
+				CurrentUID:    os.Getuid(),
+				Now:           func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scan := testCommand(now)
+			scan.RuntimeType = tc.runtimeType
+			scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+			if scanned.Outcome != wire.OutcomeSucceeded {
+				t.Fatalf("runtime=%s scan outcome = %+v, want succeeded", tc.runtimeType, scanned)
+			}
+			byName := make(map[string]Candidate, len(scanned.Items))
+			for _, item := range scanned.Items {
+				byName[item.Name] = item
+			}
+
+			blockScalar, ok := byName["block-scalar-skill"]
+			if !ok {
+				t.Fatalf("runtime=%s missing block-scalar-skill in %+v", tc.runtimeType, scanned.Items)
+			}
+			if blockScalar.Importability != "ready" || blockScalar.NativeEnabled != nil || blockScalar.NativeSource != "" {
+				t.Errorf("runtime=%s block-scalar-skill = %+v, want ready with NativeEnabled=nil NativeSource=\"\" matching DiscoverHarnessSkills",
+					tc.runtimeType, blockScalar)
+			}
+
+			validNative, ok := byName["valid-native-skill"]
+			if !ok {
+				t.Fatalf("runtime=%s missing valid-native-skill in %+v", tc.runtimeType, scanned.Items)
+			}
+			if validNative.Importability != "ready" || validNative.NativeEnabled == nil || !*validNative.NativeEnabled ||
+				validNative.NativeSource != tc.runtimeType {
+				t.Errorf("runtime=%s valid-native-skill = %+v, want ready with NativeEnabled=true NativeSource=%s",
+					tc.runtimeType, validNative, tc.runtimeType)
 			}
 		})
 	}

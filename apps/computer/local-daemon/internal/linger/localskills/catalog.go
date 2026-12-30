@@ -437,18 +437,6 @@ func classifyNativeScanError(err error, allowConfigError bool) error {
 	return nil
 }
 
-func isHarnessRuntime(runtimeType string) bool {
-	return runtimeType != "codex" && runtimeType != "claude"
-}
-
-func (c *Catalog) harnessSourceForRoot(runtimeType, root string, rootIdx, rootCount int) string {
-	if rootIdx == rootCount-1 && c.home != "" &&
-		filepath.Clean(root) == filepath.Clean(filepath.Join(c.home, ".agents", "skills")) {
-		return "user"
-	}
-	return runtimeType
-}
-
 func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, error) {
 	// Native inheritance metadata is additive, except bounded scan/config cap
 	// and permission errors which must be reported explicitly with sanitized
@@ -525,7 +513,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 	}
 	seenReadyDirs := map[string]bool{}
-	firstHarnessSource := map[string]string{}
+	harnessTracker := newHarnessNativeTracker(harnessRuntime)
 	type deferredUnsupportedEntry struct {
 		item            Candidate
 		source          string
@@ -589,19 +577,15 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				// status and a zero digest.
 				inCurrentRoot = canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
 				if !inCurrentRoot {
-					ownedByOtherRoot := false
+					owningOtherRoot := ""
 					for otherIdx, otherRoot := range canonicalRoots {
 						if otherIdx != rootIdx && otherRoot != "" && isPathInside(otherRoot, nativePath) {
-							ownedByOtherRoot = true
+							owningOtherRoot = otherRoot
 							break
 						}
 					}
-					if ownedByOtherRoot {
-						if harnessRuntime && !isUnsafeSkillPathSegment(filepath.Base(source)) {
-							if _, exists := firstHarnessSource[nativePath]; !exists {
-								firstHarnessSource[nativePath] = rootSource
-							}
-						}
+					if owningOtherRoot != "" {
+						harnessTracker.recordCrossRoot(source, owningOtherRoot, nativePath, rootSource)
 						continue
 					}
 				}
@@ -621,21 +605,13 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			if item == nil {
 				continue
 			}
-			effectiveHarnessSource := rootSource
-			if harnessRuntime && nativePath != "" {
-				if priorSource, ok := firstHarnessSource[nativePath]; ok {
-					effectiveHarnessSource = priorSource
-				}
-			}
+			effectiveHarnessSource := harnessTracker.effectiveSource(nativePath, rootSource)
 			if item.Importability == "ready" {
 				if nativePath != "" {
 					seenReadyDirs[nativePath] = true
 					delete(deferredUnsupported, nativePath)
 				}
-				if harnessRuntime && len(inspected.manifestBytes) <= maxHarnessNativeManifestBytes {
-					item.NativeSource = effectiveHarnessSource
-					enabled := true
-					item.NativeEnabled = &enabled
+				if harnessTracker.applyReady(item, source, nativePath, effectiveHarnessSource, inspected.manifestBytes) {
 					selectedEnabled = append(selectedEnabled, prioritizedCandidate{candidate: *item, path: nativePath})
 					continue
 				}
@@ -687,22 +663,9 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		item := deferred.item
 		if harnessRuntime {
-			if deferred.manifestTrusted && !isUnsafeCandidateErrorCode(item.ErrorCode) &&
-				!strings.HasPrefix(filepath.Base(deferred.source), ".") && !workspace.IsUnsafeWindowsPathSegment(filepath.Base(deferred.source)) &&
-				!strings.HasPrefix(filepath.Base(nativePath), ".") && !workspace.IsUnsafeWindowsPathSegment(filepath.Base(nativePath)) {
-				if name, description, ok := parseHarnessSkillFrontmatter(deferred.manifestBytes); ok {
-					item.Name = name
-					item.Description = description
-					item.NativeSource = deferred.harnessSource
-					enabled := true
-					item.NativeEnabled = &enabled
-					selectedEnabled = append(selectedEnabled, prioritizedCandidate{candidate: item, path: nativePath})
-					continue
-				}
-			}
-			if !deferred.manifestTrusted || isUnsafeCandidateErrorCode(item.ErrorCode) {
-				item.Description = unsafeCandidateDescription
-				item.ManifestExcerpt = ""
+			if harnessTracker.applyDeferredUnsupported(&item, deferred.source, nativePath, deferred.harnessSource, deferred.manifestTrusted, deferred.manifestBytes) {
+				selectedEnabled = append(selectedEnabled, prioritizedCandidate{candidate: item, path: nativePath})
+				continue
 			}
 			otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: item, path: deferred.source})
 			continue
@@ -729,6 +692,34 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			item.ManifestExcerpt = ""
 		}
 		otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: item, path: deferred.source})
+	}
+
+	for _, nativePath := range harnessTracker.crossRootOrder {
+		if seenReadyDirs[nativePath] {
+			continue
+		}
+		if _, exists := deferredUnsupported[nativePath]; exists {
+			continue
+		}
+		entry := harnessTracker.crossRootByPath[nativePath]
+		candidate, emit, isNative, err := c.inspectCrossRootHarnessEntry(entry)
+		if err != nil {
+			if isPermissionError(err) {
+				return scannedOutcome{}, &catalogError{
+					Code:    "LOCAL_SKILL_DIRECTORY_UNREADABLE",
+					Message: "Local Skill directory could not be read",
+				}
+			}
+			return scannedOutcome{}, err
+		}
+		if !emit {
+			continue
+		}
+		if isNative {
+			selectedEnabled = append(selectedEnabled, prioritizedCandidate{candidate: candidate, path: nativePath})
+		} else {
+			otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: candidate, path: entry.source})
+		}
 	}
 
 	remainingNative := make([]nativeSkill, 0, len(nativeByPath))

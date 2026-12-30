@@ -217,6 +217,9 @@ func inspectCandidateWithHook(root, source string, currentUID int, onManifestRea
 			dir, dirErr = openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, currentUID)
 			if dirErr == nil {
 				defer dir.Close()
+				if !dir.hasRegularFile("SKILL.md") && !dir.hasLinkEntry("SKILL.md") {
+					return candidateInspection{}
+				}
 				var inspected *InspectedSkill
 				inspected, manifestBytes, inspectErr = inspectSkillDirWithHook(dir, currentUID, onManifestRead)
 				if inspectErr == nil && !matchesPackageLookupName(root, source, canonicalSource, inspected.Name) {
@@ -268,13 +271,13 @@ func inspectCandidateWithHook(root, source string, currentUID int, onManifestRea
 	// manifest excerpt or native frontmatter metadata on an unsupported
 	// candidate, so an alphabetically earlier non-security failure (such as
 	// LICENSE.txt) can never mask an unsafe or hard-linked SKILL.md. When a
-	// security error has already been detected (for example in a nested
-	// subdirectory), skip opening SKILL.md completely.
+	// security error, permission error, or untyped I/O error prevented full
+	// nested tree validation, skip opening SKILL.md completely.
 	var (
 		manifestExcerpt string
 		manifestTrusted bool
 	)
-	if dir != nil && !isUnsafeCandidateErrorCode(errorCode) {
+	if dir != nil && permErr == nil && !isUnsafeCandidateErrorCode(errorCode) && (inspectErr == nil || asCatalogError(inspectErr) != nil) {
 		if manifestBytes != nil {
 			manifestTrusted = true
 			manifestExcerpt = formatSafeManifestExcerpt(manifestBytes)
@@ -385,7 +388,10 @@ func isSecurityTreeError(err error) bool {
 	if typed := asCatalogError(err); typed != nil {
 		return isUnsafeCandidateErrorCode(typed.Code)
 	}
-	return isPermissionError(err)
+	// Any untyped OS or permission error (such as EACCES on a nested
+	// subdirectory) prevented complete tree validation and must abort before
+	// opening or reading root SKILL.md.
+	return true
 }
 
 func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]SkillFile, total *int64, scannedEntries *int, onManifestRead func(string)) error {
@@ -551,54 +557,6 @@ func collectSingleFileEntry(root string, dir *skillDir, name, relative string, c
 		SHA256: hex.EncodeToString(digest[:]),
 	})
 	return nil
-}
-
-// parseHarnessSkillFrontmatter parses native harness Skill frontmatter from
-// already-verified SKILL.md bytes using the same bounds and component rules as
-// workspace.DiscoverHarnessSkills without re-reading the file.
-func parseHarnessSkillFrontmatter(raw []byte) (string, string, bool) {
-	if len(raw) == 0 || len(raw) > maxHarnessNativeManifestBytes {
-		return "", "", false
-	}
-	lines := strings.Split(string(raw), "\n")
-	start := 0
-	for start < len(lines) && strings.TrimSpace(strings.TrimSuffix(lines[start], "\r")) == "" {
-		start++
-	}
-	if len(lines)-start < 3 || strings.TrimSpace(strings.TrimSuffix(lines[start], "\r")) != "---" {
-		return "", "", false
-	}
-	var fmLines []string
-	foundClose := false
-	for _, rawLine := range lines[start+1:] {
-		line := strings.TrimSuffix(rawLine, "\r")
-		if strings.TrimSpace(line) == "---" {
-			foundClose = true
-			break
-		}
-		fmLines = append(fmLines, line)
-	}
-	if !foundClose || len(fmLines) == 0 {
-		return "", "", false
-	}
-	var meta struct {
-		Name        string
-		Description string
-	}
-	if yaml.Unmarshal([]byte(strings.Join(fmLines, "\n")+"\n"), &meta) != nil {
-		return "", "", false
-	}
-	meta.Description = strings.TrimSpace(meta.Description)
-	if meta.Name == "" || meta.Name != strings.TrimSpace(meta.Name) || meta.Description == "" || len([]rune(meta.Name)) > 64 {
-		return "", "", false
-	}
-	if strings.HasPrefix(meta.Name, ".") || workspace.IsUnsafeWindowsPathSegment(meta.Name) {
-		return "", "", false
-	}
-	if descRunes := []rune(meta.Description); len(descRunes) > 1024 {
-		meta.Description = string(descRunes[:1024])
-	}
-	return meta.Name, meta.Description, true
 }
 
 func parseSkillFrontmatter(content []byte) (string, string, error) {
