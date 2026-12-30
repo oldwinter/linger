@@ -342,6 +342,7 @@ type WanVideoAdapter struct {
 	inFlightWg  sync.WaitGroup
 	cleanup     supervisedCleanupTracker
 
+	oneShotGate oneShotAdmissionGate
 	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
@@ -457,37 +458,12 @@ func (a *WanVideoAdapter) isClosed() bool {
 	return a.closed
 }
 
-func (a *WanVideoAdapter) beginInFlight(modelID string, setActiveModel bool) (func(), error) {
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return nil, errors.New("wan video adapter is closed")
-	}
-	if !setActiveModel && a.cmd != nil && a.cmdDetached {
-		a.mu.Unlock()
-		return nil, fmt.Errorf("%w: previous generation worker is still exiting", ErrWanWorkerFailed)
-	}
-	a.inFlight++
-	if setActiveModel {
-		a.activeModel = modelID
-	}
-	a.inFlightWg.Add(1)
-	a.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.mu.Lock()
-			if a.inFlight > 0 {
-				a.inFlight--
-			}
-			if a.inFlight == 0 && a.cmd == nil {
-				a.activeModel = ""
-			}
-			a.mu.Unlock()
-			a.inFlightWg.Done()
-		})
-	}, nil
+func (a *WanVideoAdapter) beginInFlight(modelID string, setActiveModel bool) (func(), context.Context, error) {
+	return beginAdapterInFlight(
+		&a.mu, &a.closed, &a.cmd, &a.cmdDetached, &a.closeCtx, &a.closeCancel,
+		&a.inFlight, &a.activeModel, &a.inFlightWg,
+		modelID, setActiveModel, "wan video adapter is closed", ErrWanWorkerFailed,
+	)
 }
 
 // Preflight validates req, rejects closed state and 14B OOM models, and
@@ -546,14 +522,24 @@ func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest
 		return VideoGenerateResult{}, err
 	}
 
-	finishInFlight, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
+	finishInFlight, closeCtx, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
 	if err != nil {
 		return VideoGenerateResult{}, err
 	}
 	defer finishInFlight()
 
+	if a.attachedBaseURL == "" {
+		releaseOneShot, gateErr := a.oneShotGate.acquire(
+			ctx, closeCtx, &a.mu, &a.closed, &a.cmd, "wan video adapter is closed", ErrWanWorkerFailed,
+		)
+		if gateErr != nil {
+			return VideoGenerateResult{}, gateErr
+		}
+		defer releaseOneShot()
+	}
+
 	execCtx, execCancel := context.WithCancel(ctx)
-	stopCloseWatch := context.AfterFunc(a.closeCtx, execCancel)
+	stopCloseWatch := context.AfterFunc(closeCtx, execCancel)
 	defer stopCloseWatch()
 	defer execCancel()
 

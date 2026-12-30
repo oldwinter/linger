@@ -743,3 +743,71 @@ func TestWanLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
 		})
 	}
 }
+
+func TestOneShotAdmissionGateZeroValueAndCloseCancel(t *testing.T) {
+	t.Parallel()
+
+	// 1. Zero-value MFluxAdapter and WanVideoAdapter safely initialize closeCtx in beginInFlight
+	// and unblock queued callers cleanly on Close().
+	var zeroMFlux MFluxAdapter
+	doneMFlux, mfluxCloseCtx, err := zeroMFlux.beginInFlight(PresetZImageTurboID, false)
+	if err != nil || mfluxCloseCtx == nil {
+		t.Fatalf("zero MFluxAdapter.beginInFlight = (%v, %v), want non-nil closeCtx", mfluxCloseCtx, err)
+	}
+	rel1, err := zeroMFlux.oneShotGate.acquire(
+		context.Background(), mfluxCloseCtx, &zeroMFlux.mu, &zeroMFlux.closed, &zeroMFlux.cmd,
+		"mflux adapter is closed", ErrMFluxSidecarFailed,
+	)
+	if err != nil {
+		t.Fatalf("first zero MFlux oneShotGate.acquire: %v", err)
+	}
+
+	queuedCloseErr := make(chan error, 1)
+	doneQueued, queuedCloseCtx, err := zeroMFlux.beginInFlight(PresetZImageTurboID, false)
+	if err != nil {
+		t.Fatalf("second zero MFluxAdapter.beginInFlight: %v", err)
+	}
+	go func() {
+		defer doneQueued()
+		_, qErr := zeroMFlux.oneShotGate.acquire(
+			context.Background(), queuedCloseCtx, &zeroMFlux.mu, &zeroMFlux.closed, &zeroMFlux.cmd,
+			"mflux adapter is closed", ErrMFluxSidecarFailed,
+		)
+		queuedCloseErr <- qErr
+	}()
+	deadline := time.Now().Add(time.Second)
+	for zeroMFlux.oneShotGate.waiting() != 1 {
+		if !time.Now().Before(deadline) {
+			t.Fatal("timed out waiting for zero MFlux second caller to park on oneShotGate")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- zeroMFlux.Close(context.Background())
+	}()
+
+	select {
+	case qErr := <-queuedCloseErr:
+		if qErr == nil || !strings.Contains(qErr.Error(), "mflux adapter is closed") {
+			t.Fatalf("queued zero MFlux acquire on Close = %v, want closed error", qErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("queued zero MFlux acquire did not wake on Close")
+	}
+	rel1()
+	doneMFlux()
+	if cErr := <-closeDone; cErr != nil {
+		t.Fatalf("zero MFlux Close: %v", cErr)
+	}
+
+	// 2. Zero-value WanVideoAdapter rejects beginInFlight after Close().
+	var zeroWan WanVideoAdapter
+	if err := zeroWan.Close(context.Background()); err != nil {
+		t.Fatalf("zero Wan Close: %v", err)
+	}
+	if _, _, err := zeroWan.beginInFlight(PresetWan21T2V13BID, false); err == nil || !strings.Contains(err.Error(), "wan video adapter is closed") {
+		t.Fatalf("closed zero Wan beginInFlight = %v, want closed error", err)
+	}
+}

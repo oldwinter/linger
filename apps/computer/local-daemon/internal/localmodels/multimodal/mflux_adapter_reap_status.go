@@ -1,6 +1,7 @@
 package multimodal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -425,4 +426,160 @@ func markManagedSlotDetached(
 		*detachedFlag = true
 	}
 	mu.Unlock()
+}
+
+func ensureAdapterCloseContextLocked(
+	closeCtx *context.Context,
+	closeCancel *context.CancelFunc,
+	closed bool,
+) (context.Context, context.CancelFunc) {
+	if *closeCtx == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		*closeCtx, *closeCancel = ctx, cancel
+		if closed {
+			cancel()
+		}
+	}
+	return *closeCtx, *closeCancel
+}
+
+func beginAdapterInFlight(
+	mu *sync.Mutex,
+	closed *bool,
+	cmd **exec.Cmd,
+	cmdDetached *bool,
+	closeCtx *context.Context,
+	closeCancel *context.CancelFunc,
+	inFlight *int,
+	activeModel *string,
+	inFlightWg *sync.WaitGroup,
+	modelID string,
+	setActiveModel bool,
+	closedMsg string,
+	busySentinel error,
+) (func(), context.Context, error) {
+	mu.Lock()
+	if *closed {
+		mu.Unlock()
+		return nil, nil, errors.New(closedMsg)
+	}
+	if !setActiveModel && *cmd != nil && *cmdDetached {
+		mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: previous generation worker is still exiting", busySentinel)
+	}
+	cctx, _ := ensureAdapterCloseContextLocked(closeCtx, closeCancel, false)
+	*inFlight++
+	if setActiveModel {
+		*activeModel = modelID
+	}
+	inFlightWg.Add(1)
+	mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mu.Lock()
+			if *inFlight > 0 {
+				*inFlight--
+			}
+			if *inFlight == 0 && *cmd == nil {
+				*activeModel = ""
+			}
+			mu.Unlock()
+			inFlightWg.Done()
+		})
+	}, cctx, nil
+}
+
+// oneShotAdmissionGate serializes managed one-shot generation admission before
+// MemoryArbiter lease requests so queued callers never evict resident LLMs or
+// claim leases while a prior worker is running or still exiting. Zero-value safe.
+type oneShotAdmissionGate struct {
+	initOnce sync.Once
+	ch       chan struct{}
+	waiters  atomic.Int32
+}
+
+func (g *oneShotAdmissionGate) slot() chan struct{} {
+	g.initOnce.Do(func() {
+		g.ch = make(chan struct{}, 1)
+	})
+	return g.ch
+}
+
+func (g *oneShotAdmissionGate) waiting() int32 {
+	return g.waiters.Load()
+}
+
+func (g *oneShotAdmissionGate) acquire(
+	ctx context.Context,
+	closeCtx context.Context,
+	mu *sync.Mutex,
+	closed *bool,
+	cmd **exec.Cmd,
+	closedMsg string,
+	busySentinel error,
+) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mu.Lock()
+	isClosed := *closed
+	mu.Unlock()
+	if isClosed {
+		return nil, errors.New(closedMsg)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var closeDone <-chan struct{}
+	if closeCtx != nil {
+		closeDone = closeCtx.Done()
+	}
+	ch := g.slot()
+	select {
+	case ch <- struct{}{}:
+	default:
+		g.waiters.Add(1)
+		select {
+		case ch <- struct{}{}:
+			g.waiters.Add(-1)
+		case <-closeDone:
+			g.waiters.Add(-1)
+			return nil, errors.New(closedMsg)
+		case <-ctx.Done():
+			g.waiters.Add(-1)
+			mu.Lock()
+			closedNow := *closed
+			mu.Unlock()
+			if closedNow && ctx.Err() == nil {
+				return nil, errors.New(closedMsg)
+			}
+			return nil, ctx.Err()
+		}
+	}
+
+	if err := checkOneShotLaunchAllowed(mu, closed, cmd, closedMsg, busySentinel); err != nil {
+		<-ch
+		return nil, err
+	}
+	if closeDone != nil {
+		select {
+		case <-closeDone:
+			<-ch
+			return nil, errors.New(closedMsg)
+		default:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		<-ch
+		return nil, err
+	}
+
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			<-ch
+		})
+	}, nil
 }

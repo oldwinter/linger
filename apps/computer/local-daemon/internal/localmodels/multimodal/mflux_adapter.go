@@ -330,6 +330,7 @@ type MFluxAdapter struct {
 	inFlightWg  sync.WaitGroup
 	cleanup     supervisedCleanupTracker
 
+	oneShotGate oneShotAdmissionGate
 	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
@@ -487,37 +488,12 @@ func (a *MFluxAdapter) isClosed() bool {
 	return a.closed
 }
 
-func (a *MFluxAdapter) beginInFlight(modelID string, setActiveModel bool) (func(), error) {
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return nil, errors.New("mflux adapter is closed")
-	}
-	if !setActiveModel && a.cmd != nil && a.cmdDetached {
-		a.mu.Unlock()
-		return nil, fmt.Errorf("%w: previous generation worker is still exiting", ErrMFluxSidecarFailed)
-	}
-	a.inFlight++
-	if setActiveModel {
-		a.activeModel = modelID
-	}
-	a.inFlightWg.Add(1)
-	a.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.mu.Lock()
-			if a.inFlight > 0 {
-				a.inFlight--
-			}
-			if a.inFlight == 0 && a.cmd == nil {
-				a.activeModel = ""
-			}
-			a.mu.Unlock()
-			a.inFlightWg.Done()
-		})
-	}, nil
+func (a *MFluxAdapter) beginInFlight(modelID string, setActiveModel bool) (func(), context.Context, error) {
+	return beginAdapterInFlight(
+		&a.mu, &a.closed, &a.cmd, &a.cmdDetached, &a.closeCtx, &a.closeCancel,
+		&a.inFlight, &a.activeModel, &a.inFlightWg,
+		modelID, setActiveModel, "mflux adapter is closed", ErrMFluxSidecarFailed,
+	)
 }
 
 // Generate validates req, verifies the target preset CLI and offline weight
@@ -565,14 +541,24 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 		}
 	}
 
-	finishInFlight, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
+	finishInFlight, closeCtx, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
 	defer finishInFlight()
 
+	if a.attachedBaseURL == "" {
+		releaseOneShot, gateErr := a.oneShotGate.acquire(
+			ctx, closeCtx, &a.mu, &a.closed, &a.cmd, "mflux adapter is closed", ErrMFluxSidecarFailed,
+		)
+		if gateErr != nil {
+			return ImageGenerateResult{}, gateErr
+		}
+		defer releaseOneShot()
+	}
+
 	execCtx, execCancel := context.WithCancel(ctx)
-	stopCloseWatch := context.AfterFunc(a.closeCtx, execCancel)
+	stopCloseWatch := context.AfterFunc(closeCtx, execCancel)
 	defer stopCloseWatch()
 	defer execCancel()
 
