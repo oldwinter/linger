@@ -25,9 +25,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import {
+  createGitHardeningSession,
   hardenedGitEnv,
   hardenedGitPrefixArgs,
   resolveHardenedGitPrefixArgs,
+  type GitHardeningSession,
 } from "../companion/git-hardening.js";
 import {
   terminalStatusWord,
@@ -2296,18 +2298,19 @@ export class HerdrCoreUxV3Service {
     messageId: string,
     label = "",
     isUndoBefore = false,
+    probeSession: GitHardeningSession = createGitHardeningSession(),
   ): Promise<HerdrCoreCheckpointPoint> {
-    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+    const { shadowDir } = await this.#ensureShadowRepo(absRepo, probeSession);
     const { treeOid, capturedCount, skippedLarge, skippedUntracked } =
-      await this.#snapshotTreeIntoShadow(shadowDir, absRepo);
+      await this.#snapshotTreeIntoShadow(shadowDir, absRepo, probeSession);
     const msg = label.trim() || `checkpoint ${messageId}`;
     const commitOid = (
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "commit-tree",
-        treeOid,
-        "-m",
-        msg,
-      ])
+      await runShadowGitAsync(
+        shadowDir,
+        absRepo,
+        ["commit-tree", treeOid, "-m", msg],
+        probeSession,
+      )
     ).trim();
 
     const nowMs = this.#now();
@@ -2386,19 +2389,19 @@ export class HerdrCoreUxV3Service {
         .reverse()
         .find((p) => p.message_id === messageId || p.id === messageId);
       if (!target) return null;
-      const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+      const probeSession = createGitHardeningSession();
+      const { shadowDir } = await this.#ensureShadowRepo(absRepo, probeSession);
       const { treeOid: currentTree } = await this.#snapshotTreeIntoShadow(
         shadowDir,
         absRepo,
+        probeSession,
       );
-      const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
-        "diff-tree",
-        "-r",
-        "--numstat",
-        "-z",
-        currentTree,
-        target.tree_oid,
-      ]);
+      const diffOut = await runShadowGitAsync(
+        shadowDir,
+        absRepo,
+        ["diff-tree", "-r", "--numstat", "-z", currentTree, target.tree_oid],
+        probeSession,
+      );
       return parseNumstatDiff(diffOut, target.id, target.message_id);
     });
   }
@@ -2437,6 +2440,7 @@ export class HerdrCoreUxV3Service {
         );
       if (!target) return null;
 
+      const probeSession = createGitHardeningSession();
       // Mandatory undo safety: create a REAL "before" checkpoint prior to ANY working tree edit.
       // If this fails, throw immediately so the working tree stays 100% untouched.
       const undoPoint = await this.#createCheckpointLocked(
@@ -2445,10 +2449,13 @@ export class HerdrCoreUxV3Service {
         `before-${input.message_id}`,
         "before-rewind",
         true,
+        probeSession,
       );
 
-      const { shadowDir } = await this.#ensureShadowRepo(absRepo);
-      const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
+      const { shadowDir } = await this.#ensureShadowRepo(absRepo, probeSession);
+      const runShadow = (args: readonly string[]): Promise<string> =>
+        runShadowGitAsync(shadowDir, absRepo, args, probeSession);
+      const diffOut = await runShadow([
         "diff-tree",
         "-r",
         "--numstat",
@@ -2460,7 +2467,7 @@ export class HerdrCoreUxV3Service {
 
       // Safely remove files present in undoPoint that did not exist in target.tree_oid,
       // strictly validating containment inside absRepo (no .., no .git, no symlink escape).
-      const delOut = await runShadowGitAsync(shadowDir, absRepo, [
+      const delOut = await runShadow([
         "diff-tree",
         "-r",
         "--name-only",
@@ -2478,7 +2485,7 @@ export class HerdrCoreUxV3Service {
       }
 
       // Validate all target tree paths before restoring via shadow index ONLY (zero writes to main .git/index!).
-      const targetList = await runShadowGitAsync(shadowDir, absRepo, [
+      const targetList = await runShadow([
         "ls-tree",
         "-r",
         "--name-only",
@@ -2495,15 +2502,8 @@ export class HerdrCoreUxV3Service {
         }
       }
 
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "read-tree",
-        target.tree_oid,
-      ]);
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "checkout-index",
-        "-a",
-        "-f",
-      ]);
+      await runShadow(["read-tree", target.tree_oid]);
+      await runShadow(["checkout-index", "-a", "-f"]);
 
       return {
         address: input.address,
@@ -2522,6 +2522,7 @@ export class HerdrCoreUxV3Service {
 
   async #ensureShadowRepo(
     absRepo: string,
+    probeSession?: GitHardeningSession,
   ): Promise<{ readonly shadowDir: string; readonly mainObjectsDir: string }> {
     const { commonDir } = await resolveGitDirsAsync(absRepo);
     const mainObjectsDir = await realpath(path.join(commonDir, "objects"));
@@ -2537,7 +2538,11 @@ export class HerdrCoreUxV3Service {
     if (!hasHead) {
       await mkdir(shadowDir, { recursive: true, mode: 0o700 });
       const env = buildReadOnlyGitEnv();
-      const prefix = await resolveSafeGitArgsForRepo(shadowDir, env);
+      const prefix = await resolveSafeGitArgsForRepo(
+        shadowDir,
+        env,
+        probeSession,
+      );
       await execFileAsync("git", [...prefix, "init", "--bare", shadowDir], {
         cwd: shadowDir,
         env,
@@ -2556,6 +2561,7 @@ export class HerdrCoreUxV3Service {
   async #snapshotTreeIntoShadow(
     shadowDir: string,
     absRepo: string,
+    probeSession?: GitHardeningSession,
   ): Promise<{
     readonly treeOid: string;
     readonly capturedCount: number;
@@ -2565,7 +2571,7 @@ export class HerdrCoreUxV3Service {
     const shadowIndex = path.join(shadowDir, "shadow.index");
     await rm(shadowIndex, { force: true }).catch(() => undefined);
 
-    const trackedSet = await readTrackedFilesAsync(absRepo);
+    const trackedSet = await readTrackedFilesAsync(absRepo, probeSession);
     const collected: {
       readonly relSlash: string;
       readonly tracked: boolean;
@@ -2614,15 +2620,15 @@ export class HerdrCoreUxV3Service {
     const batchSize = 200;
     for (let i = 0; i < paths.length; i += batchSize) {
       const batch = paths.slice(i, i + batchSize);
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "add",
-        "-f",
-        "--",
-        ...batch,
-      ]);
+      await runShadowGitAsync(
+        shadowDir,
+        absRepo,
+        ["add", "-f", "--", ...batch],
+        probeSession,
+      );
     }
     const treeOid = (
-      await runShadowGitAsync(shadowDir, absRepo, ["write-tree"])
+      await runShadowGitAsync(shadowDir, absRepo, ["write-tree"], probeSession)
     ).trim();
     return {
       treeOid,
@@ -2655,24 +2661,26 @@ export class HerdrCoreUxV3Service {
     let landed = false;
     let conflictFiles: string[] | undefined;
 
+    const probeSession = createGitHardeningSession();
     if (
       branchOid === baseOid ||
-      (await isGitAncestorAsync(absRepo, branchOid, baseOid))
+      (await isGitAncestorAsync(absRepo, branchOid, baseOid, probeSession))
     ) {
       status = "merged";
       landed = true;
     } else {
-      const mergeBase = await gitReadOnlyOutput(absRepo, [
-        "merge-base",
-        baseOid,
-        branchOid,
-      ]);
+      const mergeBase = await gitReadOnlyOutput(
+        absRepo,
+        ["merge-base", baseOid, branchOid],
+        probeSession,
+      );
       if (mergeBase) {
         const evaluated = await evaluateSquashZeroWriteAsync(
           absRepo,
           mergeBase,
           baseOid,
           branchOid,
+          probeSession,
         );
         status = evaluated.status;
         landed = status === "squashed" || status === "merged";
@@ -2948,9 +2956,14 @@ export function safeGitConfigArgs(): readonly string[] {
 async function resolveSafeGitArgsForRepo(
   cwd: string,
   env: NodeJS.ProcessEnv,
+  probeSession?: GitHardeningSession,
 ): Promise<readonly string[]> {
-  const resolved = await resolveHardenedGitPrefixArgs(cwd, { exactEnv: env });
+  const resolved = await resolveHardenedGitPrefixArgs(cwd, {
+    exactEnv: env,
+    probeSession,
+  });
   if (!resolved.ok) throw new Error(resolved.reason);
+  if (resolved.gitUnavailable) throw new Error("spawn git ENOENT");
   return resolved.args;
 }
 
@@ -2985,9 +2998,10 @@ async function runShadowGitAsync(
   shadowDir: string,
   absRepo: string,
   args: readonly string[],
+  probeSession?: GitHardeningSession,
 ): Promise<string> {
   const env = buildShadowGitEnv(shadowDir, absRepo);
-  const prefix = await resolveSafeGitArgsForRepo(absRepo, env);
+  const prefix = await resolveSafeGitArgsForRepo(absRepo, env, probeSession);
   const { stdout } = await execFileAsync("git", [...prefix, ...args], {
     cwd: absRepo,
     env,
@@ -2997,10 +3011,13 @@ async function runShadowGitAsync(
   return stdout;
 }
 
-async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
+async function readTrackedFilesAsync(
+  absRepo: string,
+  probeSession?: GitHardeningSession,
+): Promise<Set<string>> {
   try {
     const env = buildReadOnlyGitEnv();
-    const prefix = await resolveSafeGitArgsForRepo(absRepo, env);
+    const prefix = await resolveSafeGitArgsForRepo(absRepo, env, probeSession);
     const { stdout } = await execFileAsync(
       "git",
       [...prefix, "ls-files", "-z"],
@@ -3380,10 +3397,11 @@ function parseDiffTreeNameStatusZ(
 async function gitReadOnlyOutput(
   cwd: string,
   args: readonly string[],
+  probeSession?: GitHardeningSession,
 ): Promise<string> {
   try {
     const env = buildReadOnlyGitEnv();
-    const prefix = await resolveSafeGitArgsForRepo(cwd, env);
+    const prefix = await resolveSafeGitArgsForRepo(cwd, env, probeSession);
     const { stdout } = await execFileAsync("git", [...prefix, ...args], {
       cwd,
       env,
@@ -3400,10 +3418,11 @@ async function isGitAncestorAsync(
   cwd: string,
   ancestor: string,
   descendant: string,
+  probeSession?: GitHardeningSession,
 ): Promise<boolean> {
   try {
     const env = buildReadOnlyGitEnv();
-    const prefix = await resolveSafeGitArgsForRepo(cwd, env);
+    const prefix = await resolveSafeGitArgsForRepo(cwd, env, probeSession);
     await execFileAsync(
       "git",
       [...prefix, "merge-base", "--is-ancestor", ancestor, descendant],
@@ -3420,6 +3439,7 @@ async function evaluateSquashZeroWriteAsync(
   mergeBase: string,
   baseOid: string,
   branchOid: string,
+  probeSession?: GitHardeningSession,
 ): Promise<{
   readonly status: HerdrCoreLandedResult["status"];
   readonly conflictFiles?: string[];
@@ -3428,7 +3448,11 @@ async function evaluateSquashZeroWriteAsync(
   let safePrefix: readonly string[];
   const readOnlyEnv = buildReadOnlyGitEnv();
   try {
-    safePrefix = await resolveSafeGitArgsForRepo(repoRoot, readOnlyEnv);
+    safePrefix = await resolveSafeGitArgsForRepo(
+      repoRoot,
+      readOnlyEnv,
+      probeSession,
+    );
     const { stdout } = await execFileAsync(
       "git",
       [
@@ -3468,26 +3492,17 @@ async function evaluateSquashZeroWriteAsync(
   let allLanded = true;
   let hasUnresolved = false;
   const conflicts: string[] = [];
+  const readBlobOid = (spec: string): Promise<string> =>
+    gitReadOnlyOutput(
+      repoRoot,
+      ["rev-parse", "--verify", "--quiet", spec],
+      probeSession,
+    );
   for (const filePath of filePaths) {
     if (!filePath) continue;
-    const ancBlob = await gitReadOnlyOutput(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${mergeBase}:${filePath}`,
-    ]);
-    const branchBlob = await gitReadOnlyOutput(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${branchOid}:${filePath}`,
-    ]);
-    const baseBlob = await gitReadOnlyOutput(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${baseOid}:${filePath}`,
-    ]);
+    const ancBlob = await readBlobOid(`${mergeBase}:${filePath}`);
+    const branchBlob = await readBlobOid(`${branchOid}:${filePath}`);
+    const baseBlob = await readBlobOid(`${baseOid}:${filePath}`);
     if (!ancBlob && !branchBlob && !baseBlob) {
       allLanded = false;
       hasUnresolved = true;

@@ -1,4 +1,6 @@
 import { execFile, spawn } from "node:child_process";
+import * as fsp from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -9,8 +11,22 @@ export const MAX_DYNAMIC_GIT_DRIVERS = 256;
 export const MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES = 1024;
 export const MAX_DYNAMIC_GIT_OVERRIDE_BYTES = 16 * 1024;
 
-const DANGEROUS_CONFIG_PROBE_REGEX = "^(filter|hook|diff|merge|includeif)\\.";
+const DANGEROUS_CONFIG_PROBE_REGEX =
+  "^(filter|hook|diff|merge|includeif)\\.|^core\\.attributesfile$";
 const REPO_LOCAL_CONFIG_SCOPES = new Set(["local", "worktree", "submodule"]);
+const CONFIG_AFFECTING_ENV_KEYS = new Set([
+  "PATH",
+  "PATHEXT",
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "XDG_CONFIG_HOME",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+]);
+const MAX_GITDIR_FILE_BYTES = 4096;
 const KNOWN_GIT_CONFIG_SCOPES = new Set([
   "system",
   "global",
@@ -32,22 +48,55 @@ export type DynamicGitConfigResult =
       readonly ok: true;
       readonly args: readonly string[];
       readonly pairs: readonly GitConfigPair[];
+      readonly gitUnavailable?: boolean;
     }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly invalidGitDir?: boolean;
+    };
 
 export type HardenedGitPrefixResult =
-  | { readonly ok: true; readonly args: readonly string[] }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: true;
+      readonly args: readonly string[];
+      readonly gitUnavailable?: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly invalidGitDir?: boolean;
+    };
 
 export type HardenedGitSubprocessEnvResult =
   | { readonly ok: true; readonly env: NodeJS.ProcessEnv }
   | { readonly ok: false; readonly reason: string };
+
+/**
+ * Strictly per-request / per-operation cache for dynamic Git config probes.
+ * Callers MUST allocate a fresh session at the entry of each single request or
+ * top-level operation and discard it upon return (never share across requests).
+ */
+export interface GitHardeningSession {
+  readonly asyncProbes: Map<string, Promise<DynamicGitConfigResult>>;
+  readonly syncProbes: Map<string, DynamicGitConfigResult>;
+  probeSpawns: number;
+}
+
+export function createGitHardeningSession(): GitHardeningSession {
+  return {
+    asyncProbes: new Map(),
+    syncProbes: new Map(),
+    probeSpawns: 0,
+  };
+}
 
 export interface GitConfigProbeOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly exactEnv?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
+  readonly probeSession?: GitHardeningSession;
 }
 
 export function gitDevNullPath(
@@ -68,7 +117,6 @@ export function staticHardenedGitConfigPairs(
     ["core.askPass", ""],
     ["core.editor", "false"],
     ["core.gitProxy", ""],
-    ["core.attributesFile", ""],
     ["credential.helper", ""],
     ["sequence.editor", "false"],
     ["protocol.allow", "never"],
@@ -220,6 +268,7 @@ export function parseScopedDangerousGitConfigOverrides(
   }
 
   const keys: string[] = [];
+  let neutralizeAttributesFile = false;
   for (let i = 0; i < decoded.entries.length; i += 2) {
     const scope = decoded.entries[i]!.toLowerCase();
     const key = decoded.entries[i + 1]!;
@@ -229,24 +278,28 @@ export function parseScopedDangerousGitConfigOverrides(
         reason: `Git config safety probe returned unexpected scope: ${scope}.`,
       };
     }
-    if (
-      REPO_LOCAL_CONFIG_SCOPES.has(scope) &&
-      key.toLowerCase().startsWith("includeif.")
-    ) {
-      return {
-        ok: false,
-        reason:
-          "Refusing to run Git on repository with conditional includeIf directive in local Git config.",
-      };
+    const lowerKey = key.toLowerCase();
+    if (REPO_LOCAL_CONFIG_SCOPES.has(scope)) {
+      if (lowerKey.startsWith("includeif.")) {
+        return {
+          ok: false,
+          reason:
+            "Refusing to run Git on repository with conditional includeIf directive in local Git config.",
+        };
+      }
+      if (lowerKey === "core.attributesfile") {
+        neutralizeAttributesFile = true;
+      }
     }
     keys.push(key);
   }
 
-  return collectDangerousDriverOverrides(keys);
+  return collectDangerousDriverOverrides(keys, { neutralizeAttributesFile });
 }
 
 function collectDangerousDriverOverrides(
   entries: readonly string[],
+  options?: { readonly neutralizeAttributesFile?: boolean },
 ): DynamicGitConfigResult {
   const filterDrivers = new Set<string>();
   const hookDrivers = new Set<string>();
@@ -374,6 +427,15 @@ function collectDangerousDriverOverrides(
     }
   }
 
+  if (options?.neutralizeAttributesFile) {
+    if (!pushPair("core.attributesFile", "")) {
+      return {
+        ok: false,
+        reason: "Refusing to run Git: dynamic config override budget exceeded.",
+      };
+    }
+  }
+
   return { ok: true, args, pairs };
 }
 
@@ -417,8 +479,6 @@ function buildConfigProbeArgs(platform: NodeJS.Platform): readonly string[] {
     "-c",
     "core.gitProxy=",
     "-c",
-    "core.attributesFile=",
-    "-c",
     "credential.helper=",
     "-c",
     "sequence.editor=false",
@@ -432,20 +492,69 @@ function buildConfigProbeArgs(platform: NodeJS.Platform): readonly string[] {
   ];
 }
 
-/**
- * Runs a bounded, read-only `git config --includes --show-scope` probe against
- * `cwd` to enumerate repository/included filter, hook, diff, merge, and local
- * `includeIf` entries and generate neutralizing `-c` overrides. Fails closed on
- * any non-benign error, timeout, local `includeIf`, or un-neutralizable key.
- */
-export async function probeDynamicGitConfigOverrides(
-  cwd: string,
-  options?: GitConfigProbeOptions,
-): Promise<DynamicGitConfigResult> {
-  const platform = options?.platform ?? process.platform;
-  const env = options?.exactEnv ?? hardenedGitEnv(options?.env);
-  const timeout = options?.timeoutMs ?? GIT_CONFIG_PROBE_TIMEOUT_MS;
+async function isExistingDirectory(dirPath: string): Promise<boolean> {
+  try {
+    return (await fsp.stat(dirPath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
+/**
+ * Structurally checks whether `cwd/.git` is a regular gitdir pointer file whose
+ * referenced directory does not exist (e.g., a corrupted worktree `.git` file).
+ * Never runs Git and never matches localized stderr prose.
+ */
+async function hasBrokenGitDirFile(cwd: string): Promise<boolean> {
+  try {
+    const dotGit = path.join(cwd, ".git");
+    const lst = await fsp.lstat(dotGit);
+    if (
+      lst.isSymbolicLink() ||
+      !lst.isFile() ||
+      lst.size <= 0 ||
+      lst.size > MAX_GITDIR_FILE_BYTES
+    ) {
+      return false;
+    }
+    const raw = (await fsp.readFile(dotGit, "utf8")).trim();
+    if (!raw.startsWith("gitdir:")) return false;
+    const target = raw.slice("gitdir:".length).trim();
+    if (!target) return true;
+    const resolved = path.isAbsolute(target)
+      ? target
+      : path.resolve(cwd, target);
+    return !(await isExistingDirectory(resolved));
+  } catch {
+    return false;
+  }
+}
+
+function probeSessionCacheKey(
+  cwd: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): string {
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const normalizedCwd = pathApi.resolve(cwd);
+  const envParts: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith("GIT_") || CONFIG_AFFECTING_ENV_KEYS.has(upper)) {
+      envParts.push(`${key}=${value ?? ""}`);
+    }
+  }
+  envParts.sort();
+  return `${platform}\0${timeoutMs}\0${normalizedCwd}\0${envParts.join("\0")}`;
+}
+
+async function runDynamicGitConfigProbe(
+  cwd: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  timeout: number,
+): Promise<DynamicGitConfigResult> {
   try {
     const { stdout } = await execFileAsync(
       "git",
@@ -474,16 +583,71 @@ export async function probeDynamicGitConfigOverrides(
     ) {
       return { ok: true, args: [], pairs: [] };
     }
+    // Missing `git` executable in PATH yields spawn-level ENOENT on an existing cwd;
+    // distinguish from malformed/unreadable config (numeric exit 128) or missing cwd.
+    if (
+      err?.code === "ENOENT" &&
+      err.killed !== true &&
+      !err.signal &&
+      stdoutBytes === 0 &&
+      stderrText.length === 0 &&
+      (await isExistingDirectory(cwd))
+    ) {
+      return { ok: true, args: [], pairs: [], gitUnavailable: true };
+    }
     const detail =
       stderrText ||
       (typeof err?.message === "string" && err.message.trim()
         ? err.message.trim()
         : "unknown probe error");
+    if (
+      err?.code === 128 &&
+      err.killed !== true &&
+      !err.signal &&
+      stdoutBytes === 0 &&
+      (await hasBrokenGitDirFile(cwd))
+    ) {
+      return {
+        ok: false,
+        reason: `Git config safety probe failed closed: ${detail}`,
+        invalidGitDir: true,
+      };
+    }
     return {
       ok: false,
       reason: `Git config safety probe failed closed: ${detail}`,
     };
   }
+}
+
+/**
+ * Runs a bounded, read-only `git config --includes --show-scope` probe against
+ * `cwd` to enumerate repository/included filter, hook, diff, merge, local
+ * `core.attributesFile`, and local `includeIf` entries and generate
+ * neutralizing `-c` overrides. Fails closed on any non-benign error, timeout,
+ * local `includeIf`, or un-neutralizable key.
+ */
+export async function probeDynamicGitConfigOverrides(
+  cwd: string,
+  options?: GitConfigProbeOptions,
+): Promise<DynamicGitConfigResult> {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.exactEnv ?? hardenedGitEnv(options?.env);
+  const timeout = options?.timeoutMs ?? GIT_CONFIG_PROBE_TIMEOUT_MS;
+  const session = options?.probeSession;
+
+  if (!session) {
+    return runDynamicGitConfigProbe(cwd, platform, env, timeout);
+  }
+
+  const key = probeSessionCacheKey(cwd, platform, env, timeout);
+  const cached = session.asyncProbes.get(key);
+  if (cached) return cached;
+
+  session.probeSpawns += 1;
+  const pending = runDynamicGitConfigProbe(cwd, platform, env, timeout);
+  session.asyncProbes.set(key, pending);
+  return pending;
 }
 
 export async function resolveHardenedGitPrefixArgs(
@@ -496,6 +660,7 @@ export async function resolveHardenedGitPrefixArgs(
   return {
     ok: true,
     args: [...hardenedGitPrefixArgs(platform), ...dynamic.args],
+    ...(dynamic.gitUnavailable ? { gitUnavailable: true } : {}),
   };
 }
 
@@ -511,6 +676,12 @@ export async function buildHardenedGitSubprocessEnv(
   const platform = options?.platform ?? process.platform;
   const dynamic = await probeDynamicGitConfigOverrides(cwd, options);
   if (!dynamic.ok) return dynamic;
+  if (dynamic.gitUnavailable) {
+    return {
+      ok: false,
+      reason: "Git executable is not available in PATH.",
+    };
+  }
 
   const env = hardenedGitEnv(options?.env);
   const allPairs: readonly GitConfigPair[] = [
@@ -556,7 +727,15 @@ export function unsafeGitConfigError(reason?: string): {
   };
 }
 
-export async function runHardenedGit(
+export type HardenedGitStderrResult =
+  | { readonly ok: true; readonly stdout: string }
+  | {
+      readonly ok: false;
+      readonly stderr: string;
+      readonly blocked?: boolean;
+    };
+
+export async function runHardenedGitWithStderr(
   cwd: string,
   args: readonly string[],
   options: {
@@ -564,17 +743,70 @@ export async function runHardenedGit(
     readonly maxBuffer: number;
     readonly platform?: NodeJS.Platform;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly probeSession?: GitHardeningSession;
+    readonly extraProbeDir?: string;
   },
-): Promise<HardenedGitExecResult> {
-  const prefix = await resolveHardenedGitPrefixArgs(cwd, {
+): Promise<HardenedGitStderrResult> {
+  const probeOpts: GitConfigProbeOptions = {
     platform: options.platform,
     env: options.env,
-  });
+    probeSession: options.probeSession,
+  };
+  const prefix = await resolveHardenedGitPrefixArgs(cwd, probeOpts);
   if (!prefix.ok) {
-    return { ok: false, blocked: true, reason: prefix.reason };
+    return {
+      ok: false,
+      stderr: prefix.reason,
+      ...(prefix.invalidGitDir ? {} : { blocked: true }),
+    };
   }
+  if (prefix.gitUnavailable) {
+    return { ok: false, stderr: "spawn git ENOENT" };
+  }
+
+  const extraArgs: string[] = [];
+  if (
+    options.extraProbeDir &&
+    (await isExistingDirectory(options.extraProbeDir))
+  ) {
+    const extraProbe = await probeDynamicGitConfigOverrides(
+      options.extraProbeDir,
+      probeOpts,
+    );
+    if (!extraProbe.ok && !extraProbe.invalidGitDir) {
+      return { ok: false, stderr: extraProbe.reason, blocked: true };
+    }
+    if (extraProbe.ok && extraProbe.args.length > 0) {
+      const seen = new Set(prefix.args);
+      let combinedBytes = 0;
+      for (const arg of prefix.args) {
+        combinedBytes += Buffer.byteLength(arg, "utf8") + 1;
+      }
+      for (let i = 0; i < extraProbe.args.length; i += 2) {
+        const pair = extraProbe.args[i + 1];
+        if (pair !== undefined && !seen.has(pair)) {
+          combinedBytes += Buffer.byteLength(pair, "utf8") + 4;
+          if (combinedBytes > MAX_DYNAMIC_GIT_OVERRIDE_BYTES + 2048) {
+            return {
+              ok: false,
+              stderr:
+                "Refusing to run Git: combined dynamic config override budget exceeded.",
+              blocked: true,
+            };
+          }
+          seen.add(pair);
+          extraArgs.push("-c", pair);
+        }
+      }
+    }
+  }
+
   try {
-    const { stdout } = await execFileAsync("git", [...prefix.args, ...args], {
+    const cmdArgs =
+      extraArgs.length > 0
+        ? [...prefix.args, ...extraArgs, ...args]
+        : [...prefix.args, ...args];
+    const { stdout } = await execFileAsync("git", cmdArgs, {
       cwd,
       timeout: options.timeoutMs,
       maxBuffer: options.maxBuffer,
@@ -583,9 +815,34 @@ export async function runHardenedGit(
       windowsHide: true,
     });
     return { ok: true, stdout };
-  } catch {
-    return { ok: false };
+  } catch (error) {
+    const rawStderr = (error as { stderr?: unknown } | undefined)?.stderr;
+    const stderr =
+      typeof rawStderr === "string"
+        ? rawStderr.trim()
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    return { ok: false, stderr };
   }
+}
+
+export async function runHardenedGit(
+  cwd: string,
+  args: readonly string[],
+  options: {
+    readonly timeoutMs: number;
+    readonly maxBuffer: number;
+    readonly platform?: NodeJS.Platform;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly probeSession?: GitHardeningSession;
+  },
+): Promise<HardenedGitExecResult> {
+  const res = await runHardenedGitWithStderr(cwd, args, options);
+  if (res.ok) return { ok: true, stdout: res.stdout };
+  return res.blocked
+    ? { ok: false, blocked: true, reason: res.stderr }
+    : { ok: false };
 }
 
 export async function runHardenedGitBounded(
@@ -596,14 +853,20 @@ export async function runHardenedGitBounded(
     readonly maxCaptureBytes: number;
     readonly platform?: NodeJS.Platform;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly probeSession?: GitHardeningSession;
   },
 ): Promise<HardenedGitBoundedResult> {
   const prefix = await resolveHardenedGitPrefixArgs(cwd, {
     platform: options.platform,
     env: options.env,
+    probeSession: options.probeSession,
   });
   if (!prefix.ok) {
+    if (prefix.invalidGitDir) return { ok: false };
     return { ok: false, blocked: true, reason: prefix.reason };
+  }
+  if (prefix.gitUnavailable) {
+    return { ok: false };
   }
   return new Promise((resolve) => {
     const child = spawn("git", [...prefix.args, ...args], {

@@ -15,9 +15,11 @@ import {
   normalizeWorkspacePath,
 } from "../workspace-grants.js";
 import {
+  createGitHardeningSession,
   runHardenedGit,
   runHardenedGitBounded,
   unsafeGitConfigError,
+  type GitHardeningSession,
   type HardenedGitBoundedResult,
   type HardenedGitExecResult,
 } from "./git-hardening.js";
@@ -242,13 +244,23 @@ function truncateUtf8(
   return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
+interface WorkspaceGitExecContext {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly probeSession?: GitHardeningSession;
+}
+
 async function runGit(
   cwd: string,
   args: readonly string[],
+  ctx?: WorkspaceGitExecContext,
 ): Promise<HardenedGitExecResult> {
   return runHardenedGit(cwd, args, {
     timeoutMs: GIT_TIMEOUT_MS,
     maxBuffer: GIT_MAX_BUFFER,
+    env: ctx?.env,
+    platform: ctx?.platform,
+    probeSession: ctx?.probeSession,
   });
 }
 
@@ -256,10 +268,14 @@ async function runGitDiffBounded(
   cwd: string,
   args: readonly string[],
   maxCaptureBytes: number,
+  ctx?: WorkspaceGitExecContext,
 ): Promise<HardenedGitBoundedResult> {
   return runHardenedGitBounded(cwd, args, {
     timeoutMs: GIT_TIMEOUT_MS,
     maxCaptureBytes,
+    env: ctx?.env,
+    platform: ctx?.platform,
+    probeSession: ctx?.probeSession,
   });
 }
 
@@ -643,14 +659,13 @@ function parseNumstatMap(
 
 async function readGitHeaderSummary(
   rootReal: string,
+  ctx?: WorkspaceGitExecContext,
 ): Promise<GitHeaderSummary> {
-  const statusRes = await runGit(rootReal, [
-    "status",
-    "--porcelain=v2",
-    "--branch",
-    "--",
-    ".",
-  ]);
+  const statusRes = await runGit(
+    rootReal,
+    ["status", "--porcelain=v2", "--branch", "--", "."],
+    ctx,
+  );
   if (!statusRes.ok) {
     return {
       isGit: false,
@@ -671,13 +686,11 @@ async function readGitHeaderSummary(
   const parsed = parsePorcelainV2Status(statusRes.stdout);
   let headSubject = "";
   if (parsed.headSha) {
-    const logRes = await runGit(rootReal, [
-      "log",
-      "-1",
-      "--format=%s",
-      "--",
-      ".",
-    ]);
+    const logRes = await runGit(
+      rootReal,
+      ["log", "-1", "--format=%s", "--", "."],
+      ctx,
+    );
     if (!logRes.ok && logRes.blocked) {
       return {
         isGit: false,
@@ -717,8 +730,14 @@ function formatDisplayPath(realPath: string): string {
 
 export async function summarizeWorkspace(
   ws: ResolvedWorkspaceRoot,
+  options?: WorkspaceGitExecContext,
 ): Promise<WorkspaceSummary> {
-  const git = await readGitHeaderSummary(ws.rootReal);
+  const ctx: WorkspaceGitExecContext = {
+    env: options?.env,
+    platform: options?.platform,
+    probeSession: options?.probeSession ?? createGitHardeningSession(),
+  };
+  const git = await readGitHeaderSummary(ws.rootReal, ctx);
   return {
     id: ws.id,
     name: ws.name,
@@ -1357,6 +1376,9 @@ export async function inspectWorkspaceGit(
   options: {
     readonly diffPath?: string | null;
     readonly staged?: boolean;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly platform?: NodeJS.Platform;
+    readonly probeSession?: GitHardeningSession;
   } = {},
 ): Promise<WorkspaceInspectResult<WorkspaceGitResponse>> {
   if (hasSensitiveDirectorySegment(ws.rootReal)) {
@@ -1436,7 +1458,13 @@ export async function inspectWorkspaceGit(
     diffRelPath = norm.relPath;
   }
 
-  const header = await readGitHeaderSummary(ws.rootReal);
+  const gitCtx: WorkspaceGitExecContext = {
+    env: options.env,
+    platform: options.platform,
+    probeSession: options.probeSession ?? createGitHardeningSession(),
+  };
+
+  const header = await readGitHeaderSummary(ws.rootReal, gitCtx);
   if (header.blockedReason) return unsafeGitConfigError(header.blockedReason);
   if (!header.isGit) {
     return {
@@ -1462,33 +1490,45 @@ export async function inspectWorkspaceGit(
 
   // Merge unstaged + staged numstat counts scoped strictly to ws.rootReal.
   const [wtStat, cachedStat, logRes] = await Promise.all([
-    runGit(ws.rootReal, [
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--relative",
-      "--numstat",
-      "--",
-      ".",
-    ]),
-    runGit(ws.rootReal, [
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--relative",
-      "--cached",
-      "--numstat",
-      "--",
-      ".",
-    ]),
-    runGit(ws.rootReal, [
-      "log",
-      `-n`,
-      String(MAX_GIT_COMMITS),
-      "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
-      "--",
-      ".",
-    ]),
+    runGit(
+      ws.rootReal,
+      [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        "--numstat",
+        "--",
+        ".",
+      ],
+      gitCtx,
+    ),
+    runGit(
+      ws.rootReal,
+      [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        "--cached",
+        "--numstat",
+        "--",
+        ".",
+      ],
+      gitCtx,
+    ),
+    runGit(
+      ws.rootReal,
+      [
+        "log",
+        `-n`,
+        String(MAX_GIT_COMMITS),
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
+        "--",
+        ".",
+      ],
+      gitCtx,
+    ),
   ]);
 
   for (const res of [wtStat, cachedStat, logRes]) {
@@ -1580,6 +1620,7 @@ export async function inspectWorkspaceGit(
       ws.rootReal,
       diffArgs,
       MAX_GIT_DIFF_CAPTURE_BYTES,
+      gitCtx,
     );
     if (!diffRes.ok && diffRes.blocked) {
       return unsafeGitConfigError(diffRes.reason);

@@ -115,7 +115,6 @@ describe("Issue #3379 P0 RCE: hardened Git prefix and dynamic config neutralizat
       "core.askPass=",
       "core.editor=false",
       "core.gitProxy=",
-      "core.attributesFile=",
       "credential.helper=",
       "sequence.editor=false",
       "diff.external=",
@@ -132,6 +131,9 @@ describe("Issue #3379 P0 RCE: hardened Git prefix and dynamic config neutralizat
     }
     expect(posix).toContain("core.hooksPath=/dev/null");
     expect(win32).toContain("core.hooksPath=NUL");
+    // core.attributesFile is neutralized dynamically only for repo-local scopes so user global attributes stay intact.
+    expect(posix).not.toContain("core.attributesFile=");
+    expect(win32).not.toContain("core.attributesFile=");
 
     const env = hardenedGitEnv({
       PATH: "/usr/bin",
