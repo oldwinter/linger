@@ -130,6 +130,7 @@ import {
 } from "./route-loading-surface";
 import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
+import { useArrivalNotificationPosition } from "./arrival-notification-position";
 import { useAccountNotificationPreferences } from "@/features/settings/notification-preferences";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
@@ -323,8 +324,14 @@ function RoomShellReady({
     activeRoomId,
     agentActorId: anotherMe?.agent_actor_id,
     anotherMeRoomId,
+    client,
+    queryClient,
     rooms: roomsQuery.data?.items,
+    tenantId,
   });
+  const arrivalNotificationPosition = useArrivalNotificationPosition(
+    identity.account.id,
+  );
   const [actionCenterState, setActionCenterState] =
     useState<ActionCenterShellState>(() => {
       if (!onRoomRoute) return { open: false, seq: 0 };
@@ -559,17 +566,30 @@ function RoomShellReady({
               anotherMeActorId={anotherMe?.agent_actor_id}
               anotherMeRoomId={anotherMe?.room_id}
               arrivalBanner={
-                arrived.arrival && anotherMeRoomId ? (
-                  <Suspense fallback={null}>
-                    <AnotherMeArrivedBanner
-                      arrival={arrived.arrival}
-                      onDismiss={arrived.dismiss}
-                      onOpen={() =>
-                        openRoom(anotherMeRoomId, arrived.arrival?.messageId)
-                      }
-                    />
-                  </Suspense>
-                ) : null
+                <>
+                  {arrived.arrivals.length > 0 && anotherMeRoomId ? (
+                    <Suspense fallback={null}>
+                      <AnotherMeArrivedBanner
+                        announceLive={false}
+                        arrivals={arrived.arrivals}
+                        onDismiss={arrived.dismiss}
+                        onDismissAll={arrived.dismissAll}
+                        onOpen={(item) =>
+                          openRoom(anotherMeRoomId, item.messageId)
+                        }
+                        position={arrivalNotificationPosition}
+                      />
+                    </Suspense>
+                  ) : null}
+                  <div
+                    aria-atomic="true"
+                    aria-live="polite"
+                    className="sr-only"
+                    data-testid="another-me-arrived-live-region"
+                  >
+                    {arrived.announcement}
+                  </div>
+                </>
               }
               tenantId={tenantId}
             />
@@ -1278,7 +1298,7 @@ function RoomShellContent({
                   ref={setWebTopBarHost}
                 />
               ) : null}
-              <div className="app-work-surface flex min-w-0 flex-1 flex-col">
+              <div className="app-work-surface relative flex min-w-0 flex-1 flex-col">
                 {/* A Room puts this menu button in its own header, so narrow
                   screens keep one top bar there. */}
                 {roomOpen ? null : (
@@ -1308,6 +1328,7 @@ function RoomShellContent({
                     </div>
                   </div>
                 ) : null}
+                <div className="contents" data-arrival-top-slot="" />
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
                   {settingsOpen ? null : (
                     <EngineeringRouteBanner tenantId={tenantId} />

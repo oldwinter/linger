@@ -871,7 +871,7 @@ function useMessageComposer(
       ),
     [draft.highlightContentRef, draft.textareaRef],
   );
-  const resize = useComposerResizeViewport(resizeEnabled);
+  const resize = useComposerResizeViewport(resizeEnabled, draft.textareaRef);
   useComposerTextarea({
     blockQuote,
     submitDraft: sending.send,
@@ -1078,6 +1078,8 @@ function MessageComposerView({
         onRemove: controller.rearviewComposer.removeAttachedEntry,
       }
     : undefined;
+  const effectiveAttachmentError =
+    attachmentError ?? failedUploadMessage(selectedFiles, t);
   const compact =
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
@@ -1211,7 +1213,8 @@ function MessageComposerView({
           }
         />
         <AttachmentError
-          message={attachmentError ?? failedUploadMessage(selectedFiles, t)}
+          message={effectiveAttachmentError}
+          source={attachmentError ? "validation" : "failed-upload"}
         />
         <AttachmentPreviews
           attachments={selectedFiles}
@@ -2351,11 +2354,19 @@ function failedUploadMessage(
   });
 }
 
-function AttachmentError({ message }: { message: string | null }) {
+function AttachmentError({
+  message,
+  source = "failed-upload",
+}: {
+  message: string | null;
+  source?: "failed-upload" | "validation";
+}) {
   if (!message) return null;
   return (
     <p
-      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [border-radius:var(--app-control-radius-large)]"
+      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [overflow-wrap:anywhere] [border-radius:var(--app-control-radius-large)]"
+      data-attachment-error-source={source}
+      data-composer-attachment-error="true"
       role="alert"
     >
       {message}
@@ -2567,8 +2578,16 @@ function AttachmentPreview({
   onRetry: () => void;
 }) {
   const t = useT();
+  const failedErrorId = useId();
   const mediaAnnotation = useOptionalMediaAnnotationHost();
   const { file } = attachment;
+  const failedErrorText =
+    attachment.status === "failed"
+      ? t(composerMessages.fileError, {
+          error: attachment.error ?? t(composerMessages.uploadFailed),
+          name: file.name,
+        })
+      : undefined;
   const [previewOpen, setPreviewOpen] = useState(false);
   const [objectUrl, setObjectUrl] = useState<string>();
   const isImage = file.type.startsWith("image/");
@@ -2665,6 +2684,9 @@ function AttachmentPreview({
   return (
     <div
       className={`flex min-h-7 max-w-44 shrink-0 items-center overflow-hidden rounded-md pl-1.5 pr-0.5 py-0.5 font-(family-name:--app-header-font) text-[11px] font-medium leading-4 [@media(pointer:coarse)]:min-h-8 ${token.surface}`}
+      data-attachment-failed={
+        attachment.status === "failed" ? "true" : undefined
+      }
       style={{
         WebkitBackdropFilter: "blur(6px)",
         backdropFilter: "blur(6px)",
@@ -2702,15 +2724,27 @@ function AttachmentPreview({
           </span>
         </div>
       ) : attachment.status === "failed" ? (
-        <button
-          aria-label={t(composerMessages.retryUpload, { name: file.name })}
-          className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
-          onClick={onRetry}
-          title={attachment.error}
-          type="button"
-        >
-          {file.name}
-        </button>
+        <>
+          <button
+            aria-describedby={failedErrorId}
+            aria-label={t(composerMessages.retryUpload, { name: file.name })}
+            className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
+            onClick={onRetry}
+            title={failedErrorText}
+            type="button"
+          >
+            <span>{file.name}</span>
+            <span
+              data-attachment-inline-error="true"
+              style={{ display: "none" }}
+            >
+              {` · ${attachment.error ?? t(composerMessages.uploadFailed)}`}
+            </span>
+          </button>
+          <span className="sr-only" id={failedErrorId}>
+            {failedErrorText}
+          </span>
+        </>
       ) : (
         <button
           aria-label={t(composerMessages.downloadFile, { name: file.name })}

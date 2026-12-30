@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
-  clampComposerCustomHeight,
+  computeEffectiveComposerMaxHeight,
+  getRoomComposerAvailableHeightSnapshot,
+  subscribeRoomComposerAvailableHeight,
+} from "../composer-viewport-budget";
+import {
   computeMaxComposerHeight,
   isCoarseOrNarrowViewport,
   MIN_COMPOSER_RESIZE_HEIGHT,
@@ -23,6 +33,16 @@ export interface ComposerResizeViewportState {
   readonly resetHeight: () => void;
 }
 
+function clampToBounds(
+  height: number,
+  minHeight: number,
+  maxHeight: number,
+): number {
+  const rounded = Math.round(height);
+  if (!Number.isFinite(rounded)) return minHeight;
+  return Math.max(minHeight, Math.min(maxHeight, rounded));
+}
+
 /**
  * Viewport-aware committed composer height for `useMessageComposer`.
  * Owns the transient drag height so `useComposerTextarea` always applies
@@ -31,8 +51,28 @@ export interface ComposerResizeViewportState {
  */
 export function useComposerResizeViewport(
   enabled: boolean,
+  textareaRef?: RefObject<HTMLTextAreaElement | null>,
 ): ComposerResizeViewportState {
   const storedHeight = useComposerCustomHeight();
+  const subscribeAvailable = useCallback(
+    (listener: () => void) =>
+      enabled ? subscribeRoomComposerAvailableHeight(listener) : () => {},
+    [enabled],
+  );
+  const getAvailableSnapshot = useCallback(() => {
+    if (!enabled) return null;
+    if (textareaRef !== undefined) {
+      return textareaRef.current
+        ? getRoomComposerAvailableHeightSnapshot(textareaRef.current)
+        : null;
+    }
+    return getRoomComposerAvailableHeightSnapshot();
+  }, [enabled, textareaRef]);
+  const roomAvailableHeight = useSyncExternalStore(
+    subscribeAvailable,
+    getAvailableSnapshot,
+    () => null,
+  );
   const [touchOrNarrow, setTouchOrNarrow] = useState(isCoarseOrNarrowViewport);
   const [viewportMaxHeight, setViewportMaxHeight] = useState(() =>
     computeMaxComposerHeight(),
@@ -48,6 +88,8 @@ export function useComposerResizeViewport(
     };
     syncViewport();
     window.addEventListener("resize", syncViewport);
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener("resize", syncViewport);
     const coarseQuery =
       typeof window.matchMedia === "function"
         ? window.matchMedia("(pointer: coarse)")
@@ -60,6 +102,7 @@ export function useComposerResizeViewport(
     narrowQuery?.addEventListener?.("change", syncViewport);
     return () => {
       window.removeEventListener("resize", syncViewport);
+      visualViewport?.removeEventListener("resize", syncViewport);
       coarseQuery?.removeEventListener?.("change", syncViewport);
       narrowQuery?.removeEventListener?.("change", syncViewport);
     };
@@ -75,6 +118,15 @@ export function useComposerResizeViewport(
     }
   }
 
+  const effectiveMaxHeight = computeEffectiveComposerMaxHeight(
+    viewportMaxHeight,
+    roomAvailableHeight,
+  );
+  const effectiveMinHeight = Math.min(
+    MIN_COMPOSER_RESIZE_HEIGHT,
+    effectiveMaxHeight,
+  );
+
   const resetHeight = useCallback(() => {
     setDragHeight(null);
     setIsDragging(false);
@@ -86,14 +138,14 @@ export function useComposerResizeViewport(
     customHeight: !canResize
       ? null
       : dragHeight !== null
-        ? clampComposerCustomHeight(dragHeight)
+        ? clampToBounds(dragHeight, effectiveMinHeight, effectiveMaxHeight)
         : storedHeight !== null
-          ? clampComposerCustomHeight(storedHeight)
+          ? clampToBounds(storedHeight, effectiveMinHeight, effectiveMaxHeight)
           : null,
     dragHeight,
     isDragging,
-    maxHeight: viewportMaxHeight,
-    minHeight: MIN_COMPOSER_RESIZE_HEIGHT,
+    maxHeight: effectiveMaxHeight,
+    minHeight: effectiveMinHeight,
     onDragHeightChange: setDragHeight,
     onDraggingChange: setIsDragging,
     resetHeight,

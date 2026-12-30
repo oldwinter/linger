@@ -18,12 +18,18 @@ import {
 } from "vitest";
 
 import {
+  clearArrivalNotificationPositions,
+  readArrivalNotificationPosition,
+  writeArrivalNotificationPosition,
+} from "@/features/rooms/arrival-notification-position";
+import {
   clearDesktopNotificationPauses,
   setDesktopNotificationPause,
 } from "@/features/rooms/desktop-notification-pause";
 import { beginTeamHubSignOut } from "@/features/teamhub/teamhub-authentication";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import arrivalPositionZhCN from "@/i18n/locales/lingerx/arrival-notification-position.zh-CN.json";
 import subsessionZhCN from "@/i18n/locales/lingerx/subsession-notifications.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import {
@@ -45,6 +51,7 @@ function stubNotification(
 
 beforeEach(() => {
   localStorage.clear();
+  clearArrivalNotificationPositions();
 });
 
 afterEach(() => {
@@ -800,5 +807,86 @@ describe("Sub-session completion notifications setting", () => {
         `${ACCOUNT_PREFERENCE_KEY_PREFIXES.subsessionCompletionNotifications}account-first`,
       ),
     ).toBeNull();
+  });
+});
+
+describe("Arrival notification position setting", () => {
+  it("defaults to Top right, persists changes across remount, supports keyboard navigation, and stays visible when browser notifications are unsupported", () => {
+    vi.stubGlobal("Notification", undefined);
+
+    const { unmount } = render(
+      <DesktopNotificationsSettings accountId="account-pos" embedded />,
+    );
+
+    const group = screen.getByRole("radiogroup", {
+      name: "Notification position",
+    });
+    const topRight = within(group).getByRole("radio", { name: "Top right" });
+    const bottomBanner = within(group).getByRole("radio", {
+      name: "Bottom banner",
+    });
+
+    expect(topRight).toHaveAttribute("aria-checked", "true");
+    expect(topRight).toHaveAttribute("tabindex", "0");
+    expect(bottomBanner).toHaveAttribute("aria-checked", "false");
+    expect(bottomBanner).toHaveAttribute("tabindex", "-1");
+
+    // Keyboard ArrowRight switches immediately and moves focus.
+    topRight.focus();
+    fireEvent.keyDown(topRight, { key: "ArrowRight" });
+    expect(bottomBanner).toHaveAttribute("aria-checked", "true");
+    expect(document.activeElement).toBe(bottomBanner);
+    expect(readArrivalNotificationPosition("account-pos")).toBe("bottom");
+
+    // Remounting preserves the persisted choice.
+    unmount();
+    render(<DesktopNotificationsSettings accountId="account-pos" embedded />);
+    const reloadedGroup = screen.getByRole("radiogroup", {
+      name: "Notification position",
+    });
+    expect(
+      within(reloadedGroup).getByRole("radio", { name: "Bottom banner" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    // Clicking Top right switches back immediately.
+    fireEvent.click(
+      within(reloadedGroup).getByRole("radio", { name: "Top right" }),
+    );
+    expect(
+      within(reloadedGroup).getByRole("radio", { name: "Top right" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(readArrivalNotificationPosition("account-pos")).toBe("top-right");
+  });
+
+  it("falls back safely to Top right on invalid stored value and localizes in zh-CN", async () => {
+    localStorage.setItem(
+      `${ACCOUNT_PREFERENCE_KEY_PREFIXES.arrivalNotificationPosition}account-zh`,
+      "invalid-value",
+    );
+    await setLanguage("zh-CN");
+
+    render(<DesktopNotificationsSettings accountId="account-zh" embedded />);
+
+    const group = screen.getByRole("radiogroup", {
+      name: arrivalPositionZhCN.arrivalNotificationPosition.label,
+    });
+    expect(
+      screen.getByText(
+        arrivalPositionZhCN.arrivalNotificationPosition.description,
+      ),
+    ).toBeVisible();
+    const topRight = within(group).getByRole("radio", {
+      name: arrivalPositionZhCN.arrivalNotificationPosition.topRight,
+    });
+    const bottomBanner = within(group).getByRole("radio", {
+      name: arrivalPositionZhCN.arrivalNotificationPosition.bottomBanner,
+    });
+    expect(topRight).toHaveAttribute("aria-checked", "true");
+    expect(bottomBanner).toHaveAttribute("aria-checked", "false");
+
+    act(() => {
+      writeArrivalNotificationPosition("account-zh", "bottom");
+    });
+    expect(bottomBanner).toHaveAttribute("aria-checked", "true");
   });
 });
