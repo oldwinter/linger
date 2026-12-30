@@ -312,13 +312,23 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
+	if p.baseline != nil && request.Method == http.MethodPost && hasUnexpectedContentEncoding(request.Header) {
+		p.baseline.writeRequestBlockedRPC(writer, parsedBaselineRPC{invalid: true})
+		return
+	}
 	blockBaseline, interceptBaselineList, baselineRPC := p.baseline.shouldInterceptRequest(request.Method, body)
 	if blockBaseline {
-		if baselineRPC.hasList {
+		if baselineRPC.hasList && !baselineRPC.invalid {
 			p.catalog.finish(ErrToolsBaselineBlocked)
 		}
-		p.baseline.writeBlockedRPC(writer, baselineRPC.singleRPCID)
+		p.baseline.writeRequestBlockedRPC(writer, baselineRPC)
 		return
+	}
+	if p.operation.BeforeToolCall != nil && request.Method == http.MethodPost && baselineRPC.hasCall && rpc.Method != "tools/call" {
+		if err := p.operation.BeforeToolCall(); err != nil {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
 		p.writeSpillChunk(writer, rpc)
@@ -352,6 +362,12 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		copyHeaders(upstream.Header, request.Header)
+		if interceptBaselineList {
+			// Clear client Accept-Encoding so Go's HTTP transport negotiates
+			// gzip transparently and never yields opaque compressed payloads
+			// (such as br/deflate) that cannot be baseline-verified.
+			upstream.Header.Del("Accept-Encoding")
+		}
 		upstream.Header.Set("Authorization", "Bearer "+p.descriptor.RelayToken)
 		upstream.Header.Set("X-Linger-Operation-Id", p.operation.OperationID)
 		upstream.Header.Set("X-Linger-Execution-Lease-Id", p.operation.ExecutionLeaseID)

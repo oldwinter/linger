@@ -39,60 +39,202 @@ func newProxyBaselineGuard(descriptor Descriptor, operation OperationIdentity) *
 }
 
 type parsedBaselineRPC struct {
-	isBatch     bool
-	hasList     bool
-	hasCall     bool
-	isCursor    bool
-	id          json.RawMessage
-	callNames   []string
-	singleRPCID json.RawMessage
+	invalid      bool
+	isBatch      bool
+	hasList      bool
+	hasCall      bool
+	hasOther     bool
+	hasReadSpill bool
+	isCursor     bool
+	id           json.RawMessage
+	callNames    []string
+	singleRPCID  json.RawMessage
+}
+
+func (p parsedBaselineRPC) responseID() json.RawMessage {
+	if len(bytes.TrimSpace(p.singleRPCID)) > 0 {
+		return p.singleRPCID
+	}
+	if len(bytes.TrimSpace(p.id)) > 0 {
+		return p.id
+	}
+	return json.RawMessage("null")
 }
 
 func inspectBaselineRPC(body []byte) parsedBaselineRPC {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return parsedBaselineRPC{}
+		return parsedBaselineRPC{invalid: true}
 	}
+	if err := validateStrictJSON(trimmed, maxBaselineRPCJSONDepth); err != nil {
+		return parsedBaselineRPC{invalid: true}
+	}
+
 	var out parsedBaselineRPC
-	inspectOne := func(raw json.RawMessage) {
-		var msg struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params struct {
-				Name   string `json:"name"`
-				Cursor string `json:"cursor"`
-			} `json:"params"`
-		}
-		if json.Unmarshal(raw, &msg) != nil {
+	inspectOne := func(raw json.RawMessage, seenIDs map[string]struct{}) {
+		fields, ok := decodeSerdeStruct(raw)
+		if !ok {
+			out.invalid = true
 			return
 		}
-		switch msg.Method {
+		if hasWrongCaseJSONKey(fields, "jsonrpc", "id", "method", "params", "result", "error") {
+			out.invalid = true
+			return
+		}
+		rawID, hasID := fields["id"]
+		if hasID {
+			idKey, validID := canonicalRPCIDKey(rawID)
+			if !validID {
+				out.invalid = true
+				return
+			}
+			if !out.isBatch && len(out.singleRPCID) == 0 {
+				out.singleRPCID = rawID
+			}
+			if seenIDs != nil {
+				if _, dup := seenIDs[idKey]; dup {
+					out.invalid = true
+					return
+				}
+				seenIDs[idKey] = struct{}{}
+			}
+		}
+		if !fields.required("jsonrpc", isJSONStringIn("2.0")) {
+			out.invalid = true
+			return
+		}
+		rawMethod, hasMethod := fields["method"]
+		if !hasMethod {
+			// Accept only well-formed client-to-server JSON-RPC 2.0 responses
+			// (id + exclusively result or error); fail closed on arbitrary objects.
+			_, hasResult := fields["result"]
+			_, hasError := fields["error"]
+			if !hasID || hasResult == hasError {
+				out.invalid = true
+				return
+			}
+			out.hasOther = true
+			return
+		}
+		if _, hasResult := fields["result"]; hasResult {
+			out.invalid = true
+			return
+		}
+		if _, hasError := fields["error"]; hasError {
+			out.invalid = true
+			return
+		}
+		method, ok := jsonString(rawMethod)
+		if !ok || strings.TrimSpace(method) == "" {
+			out.invalid = true
+			return
+		}
+		trimmedMethod := strings.TrimSpace(method)
+		if (method != "tools/call" && strings.EqualFold(trimmedMethod, "tools/call")) ||
+			(method != "tools/list" && strings.EqualFold(trimmedMethod, "tools/list")) ||
+			(method != "tools/read_spill" && strings.EqualFold(trimmedMethod, "tools/read_spill")) {
+			out.invalid = true
+			return
+		}
+
+		switch method {
 		case "tools/list":
+			if !hasID || !isValidJSONRPCID(rawID, false) {
+				out.invalid = true
+				return
+			}
 			out.hasList = true
-			out.id = msg.ID
-			if strings.TrimSpace(msg.Params.Cursor) != "" {
-				out.isCursor = true
+			out.id = rawID
+			if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
+				paramFields, ok := decodeSerdeStruct(rawParams)
+				if !ok || hasWrongCaseJSONKey(paramFields, "cursor") {
+					out.invalid = true
+					return
+				}
+				if rawCursor, hasCursor := paramFields["cursor"]; hasCursor && !isJSONNull(rawCursor) {
+					cursor, ok := jsonString(rawCursor)
+					if !ok {
+						out.invalid = true
+						return
+					}
+					if cursor != "" {
+						out.isCursor = true
+					}
+				}
 			}
 		case "tools/call":
+			if !hasID || !isValidJSONRPCID(rawID, false) {
+				out.invalid = true
+				return
+			}
+			rawParams, hasParams := fields["params"]
+			if !hasParams || isJSONNull(rawParams) {
+				out.invalid = true
+				return
+			}
+			paramFields, ok := decodeSerdeStruct(rawParams)
+			if !ok || hasWrongCaseJSONKey(paramFields, "name") {
+				out.invalid = true
+				return
+			}
+			rawName, hasName := paramFields["name"]
+			if !hasName || isJSONNull(rawName) {
+				out.invalid = true
+				return
+			}
+			toolName, ok := jsonString(rawName)
+			if !ok || strings.TrimSpace(toolName) == "" || len(toolName) > maxBaselineToolNameBytes {
+				out.invalid = true
+				return
+			}
 			out.hasCall = true
-			out.callNames = append(out.callNames, msg.Params.Name)
+			out.callNames = append(out.callNames, toolName)
 			if len(out.singleRPCID) == 0 {
-				out.singleRPCID = msg.ID
+				out.singleRPCID = rawID
+			}
+		case "tools/read_spill":
+			out.hasReadSpill = true
+			out.hasOther = true
+			if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
+				if !isJSONObject(rawParams) && jsonKind(rawParams) != '[' {
+					out.invalid = true
+					return
+				}
+			}
+		default:
+			out.hasOther = true
+			if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
+				if !isJSONObject(rawParams) && jsonKind(rawParams) != '[' {
+					out.invalid = true
+					return
+				}
 			}
 		}
 	}
-	if trimmed[0] == '[' {
+
+	switch trimmed[0] {
+	case '[':
 		out.isBatch = true
-		var batch []json.RawMessage
-		if json.Unmarshal(trimmed, &batch) == nil {
-			for _, item := range batch {
-				inspectOne(item)
+		batch, ok := jsonArray(trimmed)
+		if !ok || len(batch) == 0 || len(batch) > maxBaselineBatchItems {
+			out.invalid = true
+			return out
+		}
+		seenIDs := make(map[string]struct{}, len(batch))
+		for _, item := range batch {
+			inspectOne(item, seenIDs)
+			if out.invalid {
+				return out
 			}
 		}
 		return out
+	case '{':
+		inspectOne(trimmed, nil)
+		return out
+	default:
+		out.invalid = true
+		return out
 	}
-	inspectOne(trimmed)
-	return out
 }
 
 func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) (blockNow bool, interceptList bool, info parsedBaselineRPC) {
@@ -100,9 +242,13 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 		return false, false, parsedBaselineRPC{}
 	}
 	info = inspectBaselineRPC(body)
-	if info.isBatch && info.hasList {
-		// Fail closed on batched tools/list so an attacker cannot smuggle an
-		// unverified tool catalog alongside another RPC in a batch array.
+	if info.invalid {
+		return true, false, info
+	}
+	if info.isBatch && (info.hasList || info.hasReadSpill || (info.hasCall && info.hasOther)) {
+		// Fail closed on batched tools/list, batched local control RPCs, and
+		// mixed batches containing tools/call so an attacker cannot smuggle an
+		// unverified tool catalog or tool invocation alongside another RPC.
 		return true, false, info
 	}
 	if info.hasCall {
@@ -115,7 +261,19 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 	return false, info.hasList, info
 }
 
+func (g *proxyBaselineGuard) writeRequestBlockedRPC(writer http.ResponseWriter, info parsedBaselineRPC) {
+	if info.invalid {
+		g.writeJSONRPCError(writer, http.StatusBadRequest, info.responseID(), baselineInvalidRequestCode, "Invalid JSON-RPC request")
+		return
+	}
+	g.writeBlockedRPC(writer, info.responseID())
+}
+
 func (g *proxyBaselineGuard) writeBlockedRPC(writer http.ResponseWriter, id json.RawMessage) {
+	g.writeJSONRPCError(writer, http.StatusForbidden, id, baselineJSONRPCErrorCode, "MCP server tools changed and require owner approval before use")
+}
+
+func (g *proxyBaselineGuard) writeJSONRPCError(writer http.ResponseWriter, status int, id json.RawMessage, code int, message string) {
 	rpcID := id
 	if len(bytes.TrimSpace(rpcID)) == 0 {
 		rpcID = json.RawMessage("null")
@@ -131,12 +289,24 @@ func (g *proxyBaselineGuard) writeBlockedRPC(writer http.ResponseWriter, id json
 		JSONRPC: "2.0",
 		ID:      rpcID,
 	}
-	payload.Error.Code = baselineJSONRPCErrorCode
-	payload.Error.Message = "MCP server tools changed and require owner approval before use"
+	payload.Error.Code = code
+	payload.Error.Message = message
 	encoded, _ := json.Marshal(payload)
 	writer.Header().Set("Content-Type", "application/json")
-	writer.WriteHeader(http.StatusForbidden)
+	writer.WriteHeader(status)
 	_, _ = writer.Write(encoded)
+}
+
+func hasUnexpectedContentEncoding(headers http.Header) bool {
+	for _, headerVal := range headers.Values("Content-Encoding") {
+		for _, token := range strings.Split(headerVal, ",") {
+			cleaned := strings.ToLower(strings.TrimSpace(token))
+			if cleaned != "" && cleaned != "identity" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *proxyBaselineGuard) handleToolsListResponse(
@@ -153,6 +323,14 @@ func (g *proxyBaselineGuard) handleToolsListResponse(
 		if _, err := io.Copy(writer, response.Body); err != nil && observed != nil {
 			observed.interrupted = true
 		}
+		return
+	}
+	if hasUnexpectedContentEncoding(response.Header) ||
+		(responseMedia != "" && responseMedia != "application/json" && responseMedia != "text/event-stream") {
+		if catalog != nil {
+			catalog.finish(ErrToolsBaselineBlocked)
+		}
+		g.writeBlockedRPC(writer, info.id)
 		return
 	}
 	rawResp, readErr := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
