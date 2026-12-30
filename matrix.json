@@ -1,0 +1,4274 @@
+[
+  {
+    "phase": "before",
+    "key": "320-en-light",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 320,
+    "height": 568,
+    "lang": "en",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [243, 117.59375, 383.5625, 161.59375],
+        "text": [[277, 131.59375, 371.5625, 147.59375]],
+        "clipped": [63.5625, 51.5625],
+        "tap": {
+          "x": 281,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 264.59375, 102.734375, 292.59375],
+        "text": [[27, 271.34375, 94.734375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 60,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [104.734375, 264.59375, 223.296875, 292.59375],
+        "text": [[112.734375, 271.34375, 215.296875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 164,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [225.296875, 264.59375, 309.15625, 292.59375],
+        "text": [[233.296875, 271.34375, 301.15625, 285.34375]],
+        "clipped": [15.15625, 7.15625],
+        "tap": {
+          "x": 259,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 74,
+      "content": 74,
+      "header": 90,
+      "headerRow": 90,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 18
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 15,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 3,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 15,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 3,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "320-en-dark",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 320,
+    "height": 568,
+    "lang": "en",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [243, 117.59375, 383.5625, 161.59375],
+        "text": [[277, 131.59375, 371.5625, 147.59375]],
+        "clipped": [63.5625, 51.5625],
+        "tap": {
+          "x": 281,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 264.59375, 102.734375, 292.59375],
+        "text": [[27, 271.34375, 94.734375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 60,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [104.734375, 264.59375, 223.296875, 292.59375],
+        "text": [[112.734375, 271.34375, 215.296875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 164,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [225.296875, 264.59375, 309.15625, 292.59375],
+        "text": [[233.296875, 271.34375, 301.15625, 285.34375]],
+        "clipped": [15.15625, 7.15625],
+        "tap": {
+          "x": 259,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 74,
+      "content": 74,
+      "header": 90,
+      "headerRow": 90,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 18
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 15,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 3,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 15,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 3,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "320-zh-CN-light",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 320,
+    "height": 568,
+    "lang": "zh-CN",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [209.6875, 117.59375, 316.890625, 161.59375],
+        "text": [[243.6875, 131.59375, 304.890625, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 263,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 264.59375, 68.84375, 292.59375],
+        "text": [[27, 271.34375, 60.84375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 43,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [70.84375, 264.59375, 162.75, 292.59375],
+        "text": [[78.84375, 271.34375, 154.75, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 116,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [164.75, 264.59375, 225.875, 292.59375],
+        "text": [[172.75, 271.34375, 217.875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 195,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 7,
+      "content": 7,
+      "header": 23,
+      "headerRow": 23,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "320-zh-CN-dark",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 320,
+    "height": 568,
+    "lang": "zh-CN",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [209.6875, 117.59375, 316.890625, 161.59375],
+        "text": [[243.6875, 131.59375, 304.890625, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 263,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 264.59375, 68.84375, 292.59375],
+        "text": [[27, 271.34375, 60.84375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 43,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [70.84375, 264.59375, 162.75, 292.59375],
+        "text": [[78.84375, 271.34375, 154.75, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 116,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [164.75, 264.59375, 225.875, 292.59375],
+        "text": [[172.75, 271.34375, 217.875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 195,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 7,
+      "content": 7,
+      "header": 23,
+      "headerRow": 23,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "360-en-light",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 360,
+    "height": 800,
+    "lang": "en",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [243, 117.59375, 383.5625, 161.59375],
+        "text": [[277, 131.59375, 371.5625, 147.59375]],
+        "clipped": [23.5625, 11.5625],
+        "tap": {
+          "x": 301,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 264.59375, 102.734375, 292.59375],
+        "text": [[27, 271.34375, 94.734375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 60,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [104.734375, 264.59375, 223.296875, 292.59375],
+        "text": [[112.734375, 271.34375, 215.296875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 164,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [225.296875, 264.59375, 309.15625, 292.59375],
+        "text": [[233.296875, 271.34375, 301.15625, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 267,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 34,
+      "content": 34,
+      "header": 50,
+      "headerRow": 50,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "360-en-dark",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 360,
+    "height": 800,
+    "lang": "en",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [243, 117.59375, 383.5625, 161.59375],
+        "text": [[277, 131.59375, 371.5625, 147.59375]],
+        "clipped": [23.5625, 11.5625],
+        "tap": {
+          "x": 301,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 264.59375, 102.734375, 292.59375],
+        "text": [[27, 271.34375, 94.734375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 60,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [104.734375, 264.59375, 223.296875, 292.59375],
+        "text": [[112.734375, 271.34375, 215.296875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 164,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [225.296875, 264.59375, 309.15625, 292.59375],
+        "text": [[233.296875, 271.34375, 301.15625, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 267,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 34,
+      "content": 34,
+      "header": 50,
+      "headerRow": 50,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "360-zh-CN-light",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 360,
+    "height": 800,
+    "lang": "zh-CN",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [209.6875, 117.59375, 316.890625, 161.59375],
+        "text": [[243.6875, 131.59375, 304.890625, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 263,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 264.59375, 68.84375, 292.59375],
+        "text": [[27, 271.34375, 60.84375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 43,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [70.84375, 264.59375, 162.75, 292.59375],
+        "text": [[78.84375, 271.34375, 154.75, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 116,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [164.75, 264.59375, 225.875, 292.59375],
+        "text": [[172.75, 271.34375, 217.875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 195,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "360-zh-CN-dark",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 360,
+    "height": 800,
+    "lang": "zh-CN",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [209.6875, 117.59375, 316.890625, 161.59375],
+        "text": [[243.6875, 131.59375, 304.890625, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 263,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 264.59375, 68.84375, 292.59375],
+        "text": [[27, 271.34375, 60.84375, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 43,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [70.84375, 264.59375, 162.75, 292.59375],
+        "text": [[78.84375, 271.34375, 154.75, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 116,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [164.75, 264.59375, 225.875, 292.59375],
+        "text": [[172.75, 271.34375, 217.875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 195,
+          "y": 278
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "1440-en-light",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 1440,
+    "height": 900,
+    "lang": "en",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [871.9375, 70.796875, 899.9375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 885,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [907.9375, 68.796875, 1074.9375, 100.796875],
+        "text": [[942.9375, 76.796875, 1061.9375, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 991,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [1082.9375, 68.796875, 1223.5, 100.796875],
+        "text": [[1116.9375, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1153,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [266.5, 152.59375, 363.671875, 180.59375],
+        "text": [[278.5, 158.59375, 351.671875, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 315,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [365.671875, 152.59375, 500.515625, 180.59375],
+        "text": [[377.671875, 158.59375, 488.515625, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 433,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [502.515625, 152.59375, 599.828125, 180.59375],
+        "text": [[514.515625, 158.59375, 587.828125, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 551,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "1440-en-dark",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 1440,
+    "height": 900,
+    "lang": "en",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [871.9375, 70.796875, 899.9375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 885,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [907.9375, 68.796875, 1074.9375, 100.796875],
+        "text": [[942.9375, 76.796875, 1061.9375, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 991,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [1082.9375, 68.796875, 1223.5, 100.796875],
+        "text": [[1116.9375, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1153,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [266.5, 152.59375, 363.671875, 180.59375],
+        "text": [[278.5, 158.59375, 351.671875, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 315,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [365.671875, 152.59375, 500.515625, 180.59375],
+        "text": [[377.671875, 158.59375, 488.515625, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 433,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [502.515625, 152.59375, 599.828125, 180.59375],
+        "text": [[514.515625, 158.59375, 587.828125, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 551,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "1440-zh-CN-light",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 1440,
+    "height": 900,
+    "lang": "zh-CN",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [938.609375, 70.796875, 966.609375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 952,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [974.609375, 68.796875, 1108.296875, 100.796875],
+        "text": [[1009.609375, 76.796875, 1095.296875, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1041,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [1116.296875, 68.796875, 1223.5, 100.796875],
+        "text": [[1150.296875, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1169,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [266.5, 152.59375, 327.234375, 180.59375],
+        "text": [[278.5, 158.59375, 315.234375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 296,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [329.234375, 152.59375, 435.375, 180.59375],
+        "text": [[341.234375, 158.59375, 423.375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 382,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [437.375, 152.59375, 510.34375, 180.59375],
+        "text": [[449.375, 158.59375, 498.34375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 473,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "before",
+    "key": "1440-zh-CN-dark",
+    "sha": "3b959f4621785f4e7e309308ddc98343d76992d0",
+    "width": 1440,
+    "height": 900,
+    "lang": "zh-CN",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [938.609375, 70.796875, 966.609375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 952,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [974.609375, 68.796875, 1108.296875, 100.796875],
+        "text": [[1009.609375, 76.796875, 1095.296875, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1041,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [1116.296875, 68.796875, 1223.5, 100.796875],
+        "text": [[1150.296875, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1169,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [266.5, 152.59375, 327.234375, 180.59375],
+        "text": [[278.5, 158.59375, 315.234375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 296,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [329.234375, 152.59375, 435.375, 180.59375],
+        "text": [[341.234375, 158.59375, 423.375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 382,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [437.375, 152.59375, 510.34375, 180.59375],
+        "text": [[449.375, 158.59375, 498.34375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 473,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "320-en-light",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 320,
+    "height": 568,
+    "lang": "en",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [16, 169.59375, 156.5625, 213.59375],
+        "text": [[50, 183.59375, 144.5625, 199.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 191
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 316.59375, 153, 344.59375],
+        "text": [[52.125, 323.34375, 119.859375, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 330
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [157, 316.59375, 291, 344.59375],
+        "text": [[172.71875, 323.34375, 275.28125, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 224,
+          "y": 330
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [19, 348.59375, 153, 376.59375],
+        "text": [[52.0625, 355.34375, 119.921875, 369.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 362
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "320-en-dark",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 320,
+    "height": 568,
+    "lang": "en",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [16, 169.59375, 156.5625, 213.59375],
+        "text": [[50, 183.59375, 144.5625, 199.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 191
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 316.59375, 153, 344.59375],
+        "text": [[52.125, 323.34375, 119.859375, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 330
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [157, 316.59375, 291, 344.59375],
+        "text": [[172.71875, 323.34375, 275.28125, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 224,
+          "y": 330
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [19, 348.59375, 153, 376.59375],
+        "text": [[52.0625, 355.34375, 119.921875, 369.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 362
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "320-zh-CN-light",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 320,
+    "height": 568,
+    "lang": "zh-CN",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [16, 169.59375, 123.203125, 213.59375],
+        "text": [[50, 183.59375, 111.203125, 199.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 69,
+          "y": 191
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 316.59375, 153, 344.59375],
+        "text": [[69.078125, 323.34375, 102.921875, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 330
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [157, 316.59375, 291, 344.59375],
+        "text": [[186.046875, 323.34375, 261.953125, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 224,
+          "y": 330
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [19, 348.59375, 153, 376.59375],
+        "text": [[63.4375, 355.34375, 108.5625, 369.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 362
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "320-zh-CN-dark",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 320,
+    "height": 568,
+    "lang": "zh-CN",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [16, 169.59375, 123.203125, 213.59375],
+        "text": [[50, 183.59375, 111.203125, 199.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 69,
+          "y": 191
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 316.59375, 153, 344.59375],
+        "text": [[69.078125, 323.34375, 102.921875, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 330
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [157, 316.59375, 291, 344.59375],
+        "text": [[186.046875, 323.34375, 261.953125, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 224,
+          "y": 330
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [19, 348.59375, 153, 376.59375],
+        "text": [[63.4375, 355.34375, 108.5625, 369.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 362
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "360-en-light",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 360,
+    "height": 800,
+    "lang": "en",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [16, 169.59375, 156.5625, 213.59375],
+        "text": [[50, 183.59375, 144.5625, 199.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 191
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 316.59375, 173, 344.59375],
+        "text": [[62.125, 323.34375, 129.859375, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 330
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [177, 316.59375, 331, 344.59375],
+        "text": [[202.71875, 323.34375, 305.28125, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 254,
+          "y": 330
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [19, 348.59375, 173, 376.59375],
+        "text": [[62.0625, 355.34375, 129.921875, 369.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 362
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "360-en-dark",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 360,
+    "height": 800,
+    "lang": "en",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [68, 117.59375, 235, 161.59375],
+        "text": [[103, 131.59375, 222, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 151,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [16, 169.59375, 156.5625, 213.59375],
+        "text": [[50, 183.59375, 144.5625, 199.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 86,
+          "y": 191
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [19, 316.59375, 173, 344.59375],
+        "text": [[62.125, 323.34375, 129.859375, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 330
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [177, 316.59375, 331, 344.59375],
+        "text": [[202.71875, 323.34375, 305.28125, 337.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 254,
+          "y": 330
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [19, 348.59375, 173, 376.59375],
+        "text": [[62.0625, 355.34375, 129.921875, 369.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 362
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "360-zh-CN-light",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 360,
+    "height": 800,
+    "lang": "zh-CN",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [209.6875, 117.59375, 316.890625, 161.59375],
+        "text": [[243.6875, 131.59375, 304.890625, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 263,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 264.59375, 173, 292.59375],
+        "text": [[79.078125, 271.34375, 112.921875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [177, 264.59375, 331, 292.59375],
+        "text": [[216.046875, 271.34375, 291.953125, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 254,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [19, 296.59375, 173, 324.59375],
+        "text": [[73.4375, 303.34375, 118.5625, 317.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 310
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "360-zh-CN-dark",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 360,
+    "height": 800,
+    "lang": "zh-CN",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [16, 117.59375, 60, 161.59375],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 38,
+          "y": 139
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [68, 117.59375, 201.6875, 161.59375],
+        "text": [[103, 131.59375, 188.6875, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 134,
+          "y": 139
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [209.6875, 117.59375, 316.890625, 161.59375],
+        "text": [[243.6875, 131.59375, 304.890625, 147.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 263,
+          "y": 139
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [19, 264.59375, 173, 292.59375],
+        "text": [[79.078125, 271.34375, 112.921875, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 278
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [177, 264.59375, 331, 292.59375],
+        "text": [[216.046875, 271.34375, 291.953125, 285.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 254,
+          "y": 278
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [19, 296.59375, 173, 324.59375],
+        "text": [[73.4375, 303.34375, 118.5625, 317.34375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 96,
+          "y": 310
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "1440-en-light",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 1440,
+    "height": 900,
+    "lang": "en",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [871.9375, 70.796875, 899.9375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 885,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [907.9375, 68.796875, 1074.9375, 100.796875],
+        "text": [[942.9375, 76.796875, 1061.9375, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 991,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [1082.9375, 68.796875, 1223.5, 100.796875],
+        "text": [[1116.9375, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1153,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [266.5, 152.59375, 363.671875, 180.59375],
+        "text": [[278.5, 158.59375, 351.671875, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 315,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [365.671875, 152.59375, 500.515625, 180.59375],
+        "text": [[377.671875, 158.59375, 488.515625, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 433,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [502.515625, 152.59375, 599.828125, 180.59375],
+        "text": [[514.515625, 158.59375, 587.828125, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 551,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "1440-en-dark",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 1440,
+    "height": 900,
+    "lang": "en",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "Refresh automations",
+        "rect": [871.9375, 70.796875, 899.9375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 885,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "Show Assistant How",
+        "rect": [907.9375, 68.796875, 1074.9375, 100.796875],
+        "text": [[942.9375, 76.796875, 1061.9375, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 991,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "New automation",
+        "rect": [1082.9375, 68.796875, 1223.5, 100.796875],
+        "text": [[1116.9375, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1153,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "Automations",
+        "rect": [266.5, 152.59375, 363.671875, 180.59375],
+        "text": [[278.5, 158.59375, 351.671875, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 315,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "Inbound Webhooks",
+        "rect": [365.671875, 152.59375, 500.515625, 180.59375],
+        "text": [[377.671875, 158.59375, 488.515625, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 433,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "Look Around",
+        "rect": [502.515625, 152.59375, 599.828125, 180.59375],
+        "text": [[514.515625, 158.59375, 587.828125, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 551,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "Refresh automations",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Show Assistant How",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "New automation",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "Look Around",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "Automations",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "1440-zh-CN-light",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 1440,
+    "height": 900,
+    "lang": "zh-CN",
+    "theme": "light",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [938.609375, 70.796875, 966.609375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 952,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [974.609375, 68.796875, 1108.296875, 100.796875],
+        "text": [[1009.609375, 76.796875, 1095.296875, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1041,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [1116.296875, 68.796875, 1223.5, 100.796875],
+        "text": [[1150.296875, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1169,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [266.5, 152.59375, 327.234375, 180.59375],
+        "text": [[278.5, 158.59375, 315.234375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 296,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [329.234375, 152.59375, 435.375, 180.59375],
+        "text": [[341.234375, 158.59375, 423.375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 382,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [437.375, 152.59375, 510.34375, 180.59375],
+        "text": [[449.375, 158.59375, 498.34375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 473,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  },
+  {
+    "phase": "after",
+    "key": "1440-zh-CN-dark",
+    "sha": "c7054f4e5917e3e656d1f5c45554d84e3f2feadd",
+    "width": 1440,
+    "height": 900,
+    "lang": "zh-CN",
+    "theme": "dark",
+    "controls": {
+      "refresh": {
+        "label": "刷新自动化",
+        "rect": [938.609375, 70.796875, 966.609375, 98.796875],
+        "text": [],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 952,
+          "y": 84
+        }
+      },
+      "teach": {
+        "label": "做一遍给助手看",
+        "rect": [974.609375, 68.796875, 1108.296875, 100.796875],
+        "text": [[1009.609375, 76.796875, 1095.296875, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1041,
+          "y": 84
+        }
+      },
+      "create": {
+        "label": "新建自动化",
+        "rect": [1116.296875, 68.796875, 1223.5, 100.796875],
+        "text": [[1150.296875, 76.796875, 1211.5, 92.796875]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 1169,
+          "y": 84
+        }
+      },
+      "first": {
+        "label": "自动化",
+        "rect": [266.5, 152.59375, 327.234375, 180.59375],
+        "text": [[278.5, 158.59375, 315.234375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 296,
+          "y": 166
+        }
+      },
+      "second": {
+        "label": "入站 Webhook",
+        "rect": [329.234375, 152.59375, 435.375, 180.59375],
+        "text": [[341.234375, 158.59375, 423.375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 382,
+          "y": 166
+        }
+      },
+      "look": {
+        "label": "主动巡检",
+        "rect": [437.375, 152.59375, 510.34375, 180.59375],
+        "text": [[449.375, 158.59375, 498.34375, 174.59375]],
+        "clipped": [0, 0],
+        "tap": {
+          "x": 473,
+          "y": 166
+        }
+      }
+    },
+    "overflow": {
+      "document": 0,
+      "body": 0,
+      "main": 0,
+      "content": 0,
+      "header": 0,
+      "headerRow": 0,
+      "actions": 0,
+      "tabSection": 0,
+      "track": 0
+    },
+    "keyboard": [
+      {
+        "key": "",
+        "label": "刷新自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "做一遍给助手看",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "新建自动化",
+        "focus": true,
+        "selected": null,
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Tab",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "End",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowRight",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "ArrowLeft",
+        "label": "主动巡检",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      },
+      {
+        "key": "Home",
+        "label": "自动化",
+        "focus": true,
+        "selected": "true",
+        "tabIndex": 0,
+        "ring": true,
+        "mainScroll": 0,
+        "trackScroll": 0,
+        "pass": true
+      }
+    ],
+    "actions": {
+      "refresh": [1, 2],
+      "teach": "teach-task-studio",
+      "create": "routine-target-search-input",
+      "look": "automations-look-around-tab"
+    }
+  }
+]
