@@ -14,6 +14,57 @@ type WebhookEndpointWithSecret =
 
 export const WEBHOOK_INVALID_RESPONSE_CODE = "WEBHOOK_INVALID_RESPONSE";
 
+const WEBHOOK_INGEST_PATH_SENTINEL_ORIGIN = "https://webhook.invalid";
+const EXPLICIT_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
+const WHITESPACE_RE = /\s/u;
+
+function hasUnsafeIngestPathChar(value: string): boolean {
+  if (value.includes("\\") || WHITESPACE_RE.test(value)) {
+    return true;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates that a webhook `ingest_path` is a safe same-origin relative path
+ * that cannot throw in `new URL(...)` or resolve to a foreign origin.
+ */
+export function isSafeRelativeWebhookIngestPath(
+  value: unknown,
+): value is string {
+  if (typeof value !== "string" || value.length === 0) {
+    return false;
+  }
+  if (hasUnsafeIngestPathChar(value)) {
+    return false;
+  }
+  if (value.startsWith("//") || EXPLICIT_URL_SCHEME_RE.test(value)) {
+    return false;
+  }
+  const normalized = value.startsWith("/") ? value : `/${value}`;
+  if (normalized.startsWith("//")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(normalized, WEBHOOK_INGEST_PATH_SENTINEL_ORIGIN);
+    return (
+      parsed.origin === WEBHOOK_INGEST_PATH_SENTINEL_ORIGIN &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.pathname.startsWith("/") &&
+      !parsed.pathname.startsWith("//")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isWebhookRecord(
   value: unknown,
 ): value is Record<string, unknown> {
@@ -44,7 +95,7 @@ export function isValidWebhookEndpoint(
   }
   if (
     value.ingest_path !== undefined &&
-    typeof value.ingest_path !== "string"
+    !isSafeRelativeWebhookIngestPath(value.ingest_path)
   ) {
     return false;
   }
@@ -72,8 +123,7 @@ export function isValidWebhookEndpointWithSecret(
   return (
     isWebhookRecord(value) &&
     isValidWebhookEndpoint(value.endpoint, expectedId) &&
-    typeof value.endpoint.ingest_path === "string" &&
-    value.endpoint.ingest_path.trim().length > 0 &&
+    isSafeRelativeWebhookIngestPath(value.endpoint.ingest_path) &&
     typeof value.secret === "string" &&
     value.secret.trim().length > 0
   );
@@ -86,8 +136,7 @@ export function requireValidWebhookEndpoint(
 ): WebhookEndpoint {
   if (
     !isValidWebhookEndpoint(parsed, expectedId) ||
-    typeof parsed.ingest_path !== "string" ||
-    parsed.ingest_path.trim().length === 0
+    !isSafeRelativeWebhookIngestPath(parsed.ingest_path)
   ) {
     throw invalidWebhookResponseError();
   }
