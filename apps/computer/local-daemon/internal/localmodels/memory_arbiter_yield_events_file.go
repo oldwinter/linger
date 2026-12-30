@@ -212,3 +212,49 @@ func checkNonSymlinkSignalTargetInRoot(dirRoot *os.Root) error {
 	}
 	return nil
 }
+
+func resolveMemoryArbiterSignalDir(computerStateDir string, lookup func(string) string) string {
+	if lookup != nil {
+		for _, k := range []string{"LINGER_OMLX_DESCRIPTOR_FILE", "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE", "OMLX_RUNTIME_DESCRIPTOR_FILE"} {
+			if d := strings.TrimSpace(lookup(k)); d != "" && !hasYieldASCIIControl(d) {
+				return filepath.Dir(filepath.Clean(d))
+			}
+		}
+		if d := strings.TrimSpace(lookup("LOCALMODELS_STATE_DIR")); d != "" && !hasYieldASCIIControl(d) {
+			return filepath.Clean(d)
+		}
+	}
+	comp := strings.TrimSpace(computerStateDir)
+	if comp == "" && lookup != nil {
+		comp = strings.TrimSpace(lookup("LINGER_COMPUTER_STATE_DIR"))
+	}
+	if comp != "" && !hasYieldASCIIControl(comp) {
+		return filepath.Join(filepath.Clean(comp), "local-models")
+	}
+	return ""
+}
+
+func hasYieldASCIIControl(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r <= 0x1f || r == 0x7f }) >= 0
+}
+
+func isPrintableASCII(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r >= 0x7f }) < 0
+}
+
+func normalizeYieldEntry(strategy MemoryArbiterYieldStrategy, reason string) (MemoryArbiterYieldStrategy, string) {
+	if s := strings.TrimSpace(string(strategy)); strings.EqualFold(s, string(MemoryArbiterStrategyExclusive)) || strings.EqualFold(s, "exclusive") {
+		return MemoryArbiterStrategyExclusive, sanitizeYieldReason(reason, reasonExclusiveLease)
+	}
+	return MemoryArbiterStrategySoftYield, sanitizeYieldReason(reason, reasonSoftYield)
+}
+
+func sanitizeYieldReason(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxYieldReasonLength ||
+		trimmed == "__proto__" || trimmed == "constructor" || trimmed == "prototype" ||
+		!isPrintableASCII(trimmed) {
+		return fallback
+	}
+	return trimmed
+}

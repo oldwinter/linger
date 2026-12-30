@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -58,6 +59,8 @@ var (
 	ErrInvalidYieldBearerToken = errors.New("hybrid-router availability bearer token contains control characters")
 	// ErrSymlinkedYieldSignalPath reports a symlinked state directory or signal file target.
 	ErrSymlinkedYieldSignalPath = errors.New("refusing symlinked memory-arbiter signal path")
+	// ErrYieldPushHTTPStatus reports a non-2xx HTTP status (including blocked redirects) from hybrid-router push.
+	ErrYieldPushHTTPStatus = errors.New("hybrid-router availability push returned non-2xx status")
 
 	processYieldGenerationSeq atomic.Int64
 )
@@ -94,15 +97,24 @@ type queuedYieldEvent struct {
 }
 
 type yieldQueue struct {
+	sinkName                                           string
 	events                                             []queuedYieldEvent
 	running, coalescing, enqueuedYield, completedYield bool
-	enqueuedTicket, completedTicket                    uint64
+	enqueuedTicket, completedTicket, failedTicket      uint64
+	lastErr                                            error
 	progressCh                                         chan struct{}
 }
 
+type yieldSinkWait struct {
+	target             uint64
+	dropped, satisfied bool
+	err                error
+}
+
+func (s yieldSinkWait) done() bool { return s.satisfied || s.err != nil }
+
 type yieldFlushWaiter struct {
-	fileTarget, httpTarget   uint64
-	fileDropped, httpDropped bool
+	file, http yieldSinkWait
 }
 
 // MemoryArbiterYieldPublisher delivers non-blocking, strictly ordered Seam 4B
@@ -171,7 +183,8 @@ func NewMemoryArbiterYieldPublisher(cfg MemoryArbiterYieldPublisherConfig) (*Mem
 		writeSignalFile: atomicWriteYieldSignalFileContext, httpClient: client,
 		abortCtx: abortCtx, abortCancel: abortCancel,
 		leases: make(map[uint64]activeYieldLeaseEntry), flushWaiters: make(map[*yieldFlushWaiter]struct{}),
-		nextEventSeq: 1, monitorWakeCh: make(chan struct{}, 1),
+		nextEventSeq: 1, fileQ: yieldQueue{sinkName: "file"}, httpQ: yieldQueue{sinkName: "http"},
+		monitorWakeCh: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -187,27 +200,6 @@ func NewDaemonMemoryArbiterYieldPublisher(computerStateDir string, yieldActivePr
 		StateDir: stateDir, PushURL: pushURL, BearerToken: bearer, YieldActiveProbe: yieldActiveProbe,
 	})
 	return pub
-}
-
-func resolveMemoryArbiterSignalDir(computerStateDir string, lookup func(string) string) string {
-	if lookup != nil {
-		for _, k := range []string{"LINGER_OMLX_DESCRIPTOR_FILE", "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE", "OMLX_RUNTIME_DESCRIPTOR_FILE"} {
-			if d := strings.TrimSpace(lookup(k)); d != "" && !hasYieldASCIIControl(d) {
-				return filepath.Dir(filepath.Clean(d))
-			}
-		}
-		if d := strings.TrimSpace(lookup("LOCALMODELS_STATE_DIR")); d != "" && !hasYieldASCIIControl(d) {
-			return filepath.Clean(d)
-		}
-	}
-	comp := strings.TrimSpace(computerStateDir)
-	if comp == "" && lookup != nil {
-		comp = strings.TrimSpace(lookup("LINGER_COMPUTER_STATE_DIR"))
-	}
-	if comp != "" && !hasYieldASCIIControl(comp) {
-		return filepath.Join(filepath.Clean(comp), "local-models")
-	}
-	return ""
 }
 
 func resolveHybridRouterLoopbackPushConfig(lookup func(string) string) (pushURL, bearerToken string) {
@@ -310,7 +302,15 @@ func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	p.mu.Lock()
-	waiter := &yieldFlushWaiter{fileTarget: p.fileQ.enqueuedTicket, httpTarget: p.httpQ.enqueuedTicket}
+	abortErr := p.abortCtx.Err()
+	waiter := &yieldFlushWaiter{
+		file: initYieldSinkWaitLocked(&p.fileQ, p.stateDir != "", abortErr),
+		http: initYieldSinkWaitLocked(&p.httpQ, p.pushURL != "" && p.httpClient != nil, abortErr),
+	}
+	if waiter.file.done() && waiter.http.done() {
+		p.mu.Unlock()
+		return errors.Join(waiter.file.err, waiter.http.err)
+	}
 	if p.flushWaiters == nil {
 		p.flushWaiters = make(map[*yieldFlushWaiter]struct{})
 	}
@@ -323,8 +323,8 @@ func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 	}()
 	for {
 		p.mu.Lock()
-		fileDone := isYieldQueueFlushedLocked(&p.fileQ, &waiter.fileTarget, waiter.fileDropped)
-		httpDone := isYieldQueueFlushedLocked(&p.httpQ, &waiter.httpTarget, waiter.httpDropped)
+		fileState, httpState := waiter.file, waiter.http
+		fileDone, httpDone := fileState.done(), httpState.done()
 		aborted := (!fileDone && !p.fileQ.running) || (!httpDone && !p.httpQ.running)
 		var waitCh chan struct{}
 		if !fileDone {
@@ -334,31 +334,58 @@ func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 		}
 		p.mu.Unlock()
 		if fileDone && httpDone {
-			return nil
+			return errors.Join(fileState.err, httpState.err)
 		}
 		if aborted {
-			if err := p.abortCtx.Err(); err != nil {
-				return err
+			abortCause := p.abortCtx.Err()
+			if abortCause == nil {
+				abortCause = context.Canceled
 			}
-			return context.Canceled
+			return errors.Join(fileState.err, httpState.err, abortCause)
 		}
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
-			return ctx.Err()
+			p.mu.Lock()
+			fState, hState := waiter.file, waiter.http
+			p.mu.Unlock()
+			if fState.done() && hState.done() {
+				return errors.Join(fState.err, hState.err)
+			}
+			return errors.Join(fState.err, hState.err, ctx.Err())
 		}
 	}
 }
 
-func isYieldQueueFlushedLocked(q *yieldQueue, target *uint64, dropped bool) bool {
-	if q.completedTicket < *target {
-		return false
+func initYieldSinkWaitLocked(q *yieldQueue, enabled bool, abortErr error) yieldSinkWait {
+	if !enabled || q.enqueuedTicket == 0 {
+		return yieldSinkWait{satisfied: true}
 	}
-	if dropped && q.completedYield && !q.enqueuedYield && q.completedTicket < q.enqueuedTicket {
-		*target = q.enqueuedTicket
-		return false
+	target := q.enqueuedTicket
+	if q.completedTicket >= target {
+		return yieldSinkWait{target: target, satisfied: true}
 	}
-	return true
+	if q.failedTicket >= target && q.enqueuedTicket == q.failedTicket && q.lastErr != nil {
+		return yieldSinkWait{target: target, err: q.lastErr}
+	}
+	if !q.running {
+		switch {
+		case q.lastErr != nil && abortErr == nil:
+			return yieldSinkWait{target: target, err: q.lastErr}
+		case abortErr != nil:
+			return yieldSinkWait{target: target, err: abortErr}
+		default:
+			return yieldSinkWait{target: target, err: context.Canceled}
+		}
+	}
+	return yieldSinkWait{target: target}
+}
+
+func (p *MemoryArbiterYieldPublisher) waiterSink(w *yieldFlushWaiter, q *yieldQueue) *yieldSinkWait {
+	if q == &p.fileQ {
+		return &w.file
+	}
+	return &w.http
 }
 
 // Close stops background monitoring, emits a clean memory_arbiter_resume event
@@ -473,8 +500,8 @@ func (p *MemoryArbiterYieldPublisher) enqueueTransitionLocked(kind string, yield
 		if writeFn == nil {
 			writeFn = atomicWriteYieldSignalFileContext
 		}
-		p.enqueueQueueLocked(&p.fileQ, ev, func(b []byte) {
-			_ = writeFn(p.abortCtx, p.stateDir, append(bytes.Clone(b), '\n'))
+		p.enqueueQueueLocked(&p.fileQ, ev, func(b []byte) error {
+			return writeFn(p.abortCtx, p.stateDir, append(bytes.Clone(b), '\n'))
 		})
 	}
 	if p.pushURL != "" && p.httpClient != nil {
@@ -489,7 +516,7 @@ func notifyYieldQueueProgressLocked(q *yieldQueue) {
 	q.progressCh = make(chan struct{})
 }
 
-func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev MemoryArbiterYieldEvent, deliver func([]byte)) {
+func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev MemoryArbiterYieldEvent, deliver func([]byte) error) {
 	q.enqueuedTicket++
 	q.enqueuedYield = ev.MemoryArbiterYielded
 	item := queuedYieldEvent{ticket: q.enqueuedTicket, event: ev}
@@ -504,10 +531,8 @@ func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev Memor
 		}
 		q.coalescing = true
 		for w := range p.flushWaiters {
-			if q == &p.fileQ && w.fileTarget >= droppedFrom && w.fileTarget < item.ticket {
-				w.fileTarget, w.fileDropped = item.ticket, true
-			} else if q == &p.httpQ && w.httpTarget >= droppedFrom && w.httpTarget < item.ticket {
-				w.httpTarget, w.httpDropped = item.ticket, true
+			if s := p.waiterSink(w, q); !s.done() && s.target >= droppedFrom && s.target < item.ticket {
+				s.target, s.dropped = item.ticket, true
 			}
 		}
 	} else {
@@ -525,11 +550,55 @@ func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev Memor
 
 func (p *MemoryArbiterYieldPublisher) stopQueueLocked(q *yieldQueue) {
 	q.events, q.running, q.coalescing = nil, false, false
+	if p.abortCtx.Err() == nil && q.failedTicket > q.completedTicket && q.lastErr != nil {
+		for w := range p.flushWaiters {
+			if s := p.waiterSink(w, q); !s.done() && q.failedTicket >= s.target {
+				s.err = q.lastErr
+			}
+		}
+	}
 	notifyYieldQueueProgressLocked(q)
 	p.finishWorkerLocked()
 }
 
-func (p *MemoryArbiterYieldPublisher) runQueue(q *yieldQueue, deliver func([]byte)) {
+func (p *MemoryArbiterYieldPublisher) completeQueueDeliveryLocked(q *yieldQueue, item queuedYieldEvent, deliveryErr error) {
+	if deliveryErr == nil {
+		if item.ticket > q.completedTicket {
+			q.completedTicket, q.completedYield = item.ticket, item.event.MemoryArbiterYielded
+			if q.completedTicket >= q.failedTicket {
+				q.failedTicket, q.lastErr = 0, nil
+			}
+		}
+		for w := range p.flushWaiters {
+			if s := p.waiterSink(w, q); !s.done() && q.completedTicket >= s.target {
+				if s.dropped && q.completedYield && !q.enqueuedYield && q.completedTicket < q.enqueuedTicket {
+					s.target = q.enqueuedTicket
+				} else {
+					s.satisfied = true
+				}
+			}
+		}
+		notifyYieldQueueProgressLocked(q)
+		return
+	}
+	sink := q.sinkName
+	if sink == "" {
+		sink = "yield"
+	}
+	wrappedErr := fmt.Errorf("memory-arbiter %s sink failed delivering %s (eventSeq=%d): %w",
+		sink, item.event.Kind, item.event.EventSeq, deliveryErr)
+	if item.ticket > q.completedTicket && item.ticket >= q.failedTicket {
+		q.failedTicket, q.lastErr = item.ticket, wrappedErr
+	}
+	for w := range p.flushWaiters {
+		if s := p.waiterSink(w, q); !s.done() && item.ticket >= s.target {
+			s.err = wrappedErr
+		}
+	}
+	notifyYieldQueueProgressLocked(q)
+}
+
+func (p *MemoryArbiterYieldPublisher) runQueue(q *yieldQueue, deliver func([]byte) error) {
 	exitedCleanly := false
 	defer func() {
 		if !exitedCleanly {
@@ -551,16 +620,19 @@ func (p *MemoryArbiterYieldPublisher) runQueue(q *yieldQueue, deliver func([]byt
 		q.events = q.events[:len(q.events)-1]
 		q.coalescing = false
 		p.mu.Unlock()
-		if encoded, err := json.Marshal(item.event); err == nil && p.abortCtx.Err() == nil {
-			deliver(encoded)
+		if p.abortCtx.Err() != nil {
+			continue
+		}
+		encoded, err := json.Marshal(item.event)
+		if err == nil {
+			err = deliver(encoded)
+		}
+		if p.abortCtx.Err() == nil {
+			p.mu.Lock()
 			if p.abortCtx.Err() == nil {
-				p.mu.Lock()
-				if item.ticket > q.completedTicket {
-					q.completedTicket, q.completedYield = item.ticket, item.event.MemoryArbiterYielded
-					notifyYieldQueueProgressLocked(q)
-				}
-				p.mu.Unlock()
+				p.completeQueueDeliveryLocked(q, item, err)
 			}
+			p.mu.Unlock()
 		}
 	}
 }
@@ -623,12 +695,12 @@ func (p *MemoryArbiterYieldPublisher) runYieldMonitor() {
 	}
 }
 
-func (p *MemoryArbiterYieldPublisher) postYieldEventHTTP(encoded []byte) {
+func (p *MemoryArbiterYieldPublisher) postYieldEventHTTP(encoded []byte) error {
 	reqCtx, cancel := context.WithTimeout(p.abortCtx, p.httpClient.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.pushURL, bytes.NewReader(encoded))
 	if err != nil {
-		return
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.bearerToken != "" {
@@ -636,10 +708,17 @@ func (p *MemoryArbiterYieldPublisher) postYieldEventHTTP(encoded []byte) {
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return
+		return err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		return fmt.Errorf("%w: redirect status %d refused", ErrYieldPushHTTPStatus, resp.StatusCode)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("%w: status %d", ErrYieldPushHTTPStatus, resp.StatusCode)
+	}
+	return nil
 }
 
 func newLoopbackYieldHTTPClient(timeout time.Duration) *http.Client {
@@ -669,29 +748,4 @@ func nextMemoryArbiterGeneration(now time.Time) int64 {
 			return next
 		}
 	}
-}
-
-func normalizeYieldEntry(strategy MemoryArbiterYieldStrategy, reason string) (MemoryArbiterYieldStrategy, string) {
-	if s := strings.TrimSpace(string(strategy)); strings.EqualFold(s, string(MemoryArbiterStrategyExclusive)) || strings.EqualFold(s, "exclusive") {
-		return MemoryArbiterStrategyExclusive, sanitizeYieldReason(reason, reasonExclusiveLease)
-	}
-	return MemoryArbiterStrategySoftYield, sanitizeYieldReason(reason, reasonSoftYield)
-}
-
-func sanitizeYieldReason(raw, fallback string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > maxYieldReasonLength ||
-		trimmed == "__proto__" || trimmed == "constructor" || trimmed == "prototype" ||
-		!isPrintableASCII(trimmed) {
-		return fallback
-	}
-	return trimmed
-}
-
-func hasYieldASCIIControl(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool { return r <= 0x1f || r == 0x7f }) >= 0
-}
-
-func isPrintableASCII(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r >= 0x7f }) < 0
 }
