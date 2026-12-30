@@ -1,12 +1,61 @@
 package autoreview
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestBreakerAlertJSONRetryAfterOmittedForHaltedStates(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	marshal := func(t *testing.T, alert BreakerAlert) map[string]any {
+		t.Helper()
+		encoded, err := json.Marshal(alert)
+		if err != nil {
+			t.Fatalf("marshal alert: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			t.Fatalf("unmarshal alert: %v", err)
+		}
+		return decoded
+	}
+	assertOmitted := func(t *testing.T, alert *BreakerAlert) {
+		t.Helper()
+		if alert == nil {
+			t.Fatal("expected halted alert")
+		}
+		if _, exists := marshal(t, *alert)["retry_after_until"]; exists {
+			t.Fatalf("halted alert serialized retry_after_until: %+v", alert)
+		}
+	}
+
+	explicitBreaker := NewOutboundCircuitBreaker(CircuitBreakerConfig{Enabled: true}, func() time.Time { return now })
+	assertOmitted(t, explicitBreaker.RecordOutcome("explicit.example", 403, 0))
+
+	transientBreaker := NewOutboundCircuitBreaker(CircuitBreakerConfig{Enabled: true, ConsecutiveErrorThreshold: 1}, func() time.Time { return now })
+	assertOmitted(t, transientBreaker.RecordOutcome("transient.example", 429, 0))
+
+	cooldownBreaker := NewOutboundCircuitBreaker(CircuitBreakerConfig{Enabled: true, ConsecutiveErrorThreshold: 3}, func() time.Time { return now })
+	if alert := cooldownBreaker.RecordOutcome("cooldown.example", 429, 45*time.Second); alert != nil {
+		t.Fatalf("unexpected cooldown notification: %+v", alert)
+	}
+	active := cooldownBreaker.ActiveAlerts()
+	if len(active) != 1 {
+		t.Fatalf("expected one cooldown alert, got %+v", active)
+	}
+	decoded := marshal(t, active[0])
+	retryAfter, ok := decoded["retry_after_until"].(string)
+	if !ok || retryAfter == "" {
+		t.Fatalf("cooldown alert omitted retry_after_until: %+v", decoded)
+	}
+	if _, err := time.Parse(time.RFC3339, retryAfter); err != nil {
+		t.Fatalf("invalid cooldown retry_after_until %q: %v", retryAfter, err)
+	}
+}
 
 func TestSiteDenialRequiresManualResume(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)

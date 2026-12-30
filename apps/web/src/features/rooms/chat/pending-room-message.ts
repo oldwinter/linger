@@ -39,6 +39,7 @@ export interface PendingRoomMessage {
   }>;
   body: string;
   contextMessages: TeamHubMessage[];
+  targetComputerId?: string;
   contextDocumentVersionIds?: readonly string[];
   documentReferences?: readonly unknown[];
   skillReferences?: readonly unknown[];

@@ -175,6 +175,9 @@ function AutoreviewConsoleSectionBody({
     useState<AutoReviewEvaluateResponse | null>(null);
   const [dryRunError, setDryRunError] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [resetBreakerError, setResetBreakerError] = useState<string | null>(
+    null,
+  );
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -189,6 +192,7 @@ function AutoreviewConsoleSectionBody({
   const upsertRulePendingRef = useRef(false);
   const deleteRulePendingRef = useRef(false);
   const resetBreakerPendingRef = useRef(false);
+  const resetBreakerRemainingRef = useRef(0);
   const revokeAutonomyPendingRef = useRef(false);
   const dryRunPendingRef = useRef(false);
 
@@ -262,15 +266,24 @@ function AutoreviewConsoleSectionBody({
 
   const resetBreakerMutation = useMutation({
     mutationFn: (target?: string) => client!.resetBreaker(target),
+    onMutate: () => {
+      setResetBreakerError(null);
+    },
     onError: (err) => {
       setFeedbackNotice(null);
-      setFeedbackError(formatAutoReviewError(err, t));
+      setResetBreakerError(formatAutoReviewError(err, t));
     },
     onSettled: () => {
-      resetBreakerPendingRef.current = false;
+      resetBreakerRemainingRef.current = Math.max(
+        0,
+        resetBreakerRemainingRef.current - 1,
+      );
+      if (resetBreakerRemainingRef.current === 0) {
+        resetBreakerPendingRef.current = false;
+      }
     },
     onSuccess: (_res, target) => {
-      setFeedbackError(null);
+      setResetBreakerError(null);
       setFeedbackNotice(t(m.breakerResetNotice, { target: target || "*" }));
       void queryClient.invalidateQueries({ queryKey });
     },
@@ -468,15 +481,29 @@ function AutoreviewConsoleSectionBody({
       <OutboundBreakerAlertBanner
         alerts={circuitBreakerAlerts}
         isResetting={resetBreakerMutation.isPending}
-        onResetAll={() => {
+        resetError={resetBreakerError}
+        onResetAll={(targets) => {
           if (
+            targets.length === 0 ||
             resetBreakerPendingRef.current ||
             resetBreakerMutation.isPending
           ) {
             return;
           }
           resetBreakerPendingRef.current = true;
-          resetBreakerMutation.mutate("*");
+          resetBreakerRemainingRef.current = targets.length;
+          void (async () => {
+            try {
+              for (const target of targets) {
+                await resetBreakerMutation.mutateAsync(target);
+              }
+            } catch {
+              // The mutation renders the localized failure inline.
+            } finally {
+              resetBreakerRemainingRef.current = 0;
+              resetBreakerPendingRef.current = false;
+            }
+          })();
         }}
         onResetTarget={(target) => {
           if (
@@ -486,6 +513,7 @@ function AutoreviewConsoleSectionBody({
             return;
           }
           resetBreakerPendingRef.current = true;
+          resetBreakerRemainingRef.current = 1;
           resetBreakerMutation.mutate(target);
         }}
       />

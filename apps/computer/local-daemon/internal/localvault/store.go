@@ -943,8 +943,8 @@ func (s *VaultStore) searchIndexedLocked(ctx context.Context, root *os.Root, rec
 
 	var querySQL string
 	if ftsQuery != "" {
-		// Keep a generous ceiling when scanning FTS chunks so multi-chunk notes or
-		// Go-side frontmatter predicates never starve valid lower-ranked notes.
+		// Stream ranked FTS chunks and stop once limit distinct searchable notes
+		// are collected so excluded, symlinked, or multi-chunk rows never starve hits.
 		querySQL = `
 			SELECT n.note_id, n.rel_path, n.title, n.frontmatter_json,
 			       c.heading_path, c.start_line, c.end_line, c.raw_text,
@@ -954,7 +954,7 @@ func (s *VaultStore) searchIndexedLocked(ctx context.Context, root *os.Root, rec
 			JOIN vault_notes n ON n.note_id = c.note_id
 			` + whereSQL + `
 			ORDER BY `
-		// Bring exact filenames into the bounded chunk window so their
+		// Bring exact filenames ahead of lower-ranked body chunks so their
 		// indexed matches retain the snippet and "both" classification.
 		var exact []string
 		for _, hit := range filenames {
@@ -971,11 +971,10 @@ func (s *VaultStore) searchIndexedLocked(ctx context.Context, root *os.Root, rec
 			args = append(args, string(paths))
 		}
 		querySQL += `rank_score ASC, n.rel_path ASC, c.start_line ASC`
-		if len(req.Frontmatter) == 0 {
-			querySQL += ` LIMIT 5000`
-		}
 	} else {
 		// Metadata-only filter search (tags / frontmatter / path_prefix without query text).
+		// Do not apply a premature SQL LIMIT before Go-side searchable/exclusion/frontmatter
+		// filtering; the cursor stops immediately once limit valid hits are collected.
 		querySQL = `
 			SELECT n.note_id, n.rel_path, n.title, n.frontmatter_json,
 			       c.heading_path, c.start_line, c.end_line, c.raw_text,
@@ -985,10 +984,6 @@ func (s *VaultStore) searchIndexedLocked(ctx context.Context, root *os.Root, rec
 			` + whereSQL + `
 			GROUP BY n.note_id
 			ORDER BY n.mtime_ns DESC, n.rel_path ASC`
-		if len(req.Frontmatter) == 0 {
-			querySQL += ` LIMIT ?`
-			args = append(args, limit)
-		}
 	}
 
 	rows, err := s.db.QueryContext(ctx, querySQL, args...)
@@ -1180,7 +1175,7 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 		defer liveRoot.Close()
 	}
 	if strings.TrimSpace(relPath) != "" {
-		norm, verr := ValidateRelativePath(strings.TrimSpace(relPath))
+		norm, verr := ValidateRelativePath(relPath)
 		if verr != nil {
 			return 0, "", "", verr
 		}

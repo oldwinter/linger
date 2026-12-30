@@ -743,14 +743,20 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 				}
 			}
 			if isAuth {
-				unusedExtraProxyAuth := expectedAuth != "" && authHeaderCount > 1 && lowerName != expectedAuth
+				multiDistinctAuth := authHeaderCount > 1
+				unusedExtraAuth := multiDistinctAuth && (expectedAuth == "" || lowerName != expectedAuth)
 				unusedAPIKeyWithAuth := lowerName == "api-key" && hasAuthorizationHeader
-				if (unusedExtraProxyAuth || unusedAPIKeyWithAuth) && strictMode {
+				if (unusedExtraAuth || unusedAPIKeyWithAuth) && strictMode {
 					strictOpaque = true
 				}
-				if len(vals) == 1 && idx == 0 && !(unusedExtraProxyAuth && strictMode) && !unusedAPIKeyWithAuth &&
-					isBenignSingleAuthHeaderValue(lowerName, trimmed) {
-					continue
+				if len(vals) == 1 && idx == 0 && !(unusedExtraAuth && strictMode) && !unusedAPIKeyWithAuth {
+					benign, forceStrictBlock := classifySingleAuthHeaderValue(lowerName, trimmed)
+					if benign {
+						continue
+					}
+					if forceStrictBlock && strictMode {
+						strictOpaque = true
+					}
 				}
 			}
 			if isContentType {

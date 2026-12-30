@@ -107,19 +107,23 @@ func DefaultConfig() Config {
 
 // Alert is an operator-facing record emitted when a domain/service trips.
 type Alert struct {
-	Target            string     `json:"target"`
-	Reason            TripReason `json:"reason"`
-	RequestsLastMin   int        `json:"requests_last_minute"`
-	RequestsLastHour  int        `json:"requests_last_hour"`
-	LimitPerMin       int        `json:"limit_per_minute"`
-	LimitPerHour      int        `json:"limit_per_hour"`
-	ConsecutiveErrors int        `json:"consecutive_errors"`
-	LastStatusCode    int        `json:"last_status_code,omitempty"`
-	TrippedAt         string     `json:"tripped_at"`
-	CooldownUntil     string     `json:"cooldown_until"`
-	ShouldNotify      bool       `json:"should_notify,omitempty"`
-	CanManualReset    bool       `json:"can_manual_reset"`
-	Source            string     `json:"source,omitempty"`
+	Target               string     `json:"target"`
+	State                string     `json:"state"`
+	Kind                 string     `json:"kind"`
+	Reason               TripReason `json:"reason"`
+	RequestsLastMin      int        `json:"requests_last_minute"`
+	RequestsLastHour     int        `json:"requests_last_hour"`
+	LimitPerMin          int        `json:"limit_per_minute"`
+	LimitPerHour         int        `json:"limit_per_hour"`
+	ConsecutiveErrors    int        `json:"consecutive_errors"`
+	LastStatusCode       int        `json:"last_status_code,omitempty"`
+	TrippedAt            string     `json:"tripped_at"`
+	CooldownUntil        string     `json:"cooldown_until"`
+	RetryAfterUntil      string     `json:"retry_after_until,omitempty"`
+	ShouldNotify         bool       `json:"should_notify,omitempty"`
+	CanManualReset       bool       `json:"can_manual_reset"`
+	ManualResumeRequired bool       `json:"manual_resume_required"`
+	Source               string     `json:"source,omitempty"`
 }
 
 // TargetState exposes live counters and circuit state for one external target.
@@ -1305,19 +1309,42 @@ func countRequests(timestamps []time.Time, now time.Time) (lastMin, lastHour int
 
 func makeAlert(b *bucket, cfg Config, now time.Time) Alert {
 	reqMin, reqHour := countRequests(b.timestamps, now)
+	state := "cooldown"
+	if b.halted() {
+		state = "halted"
+	}
+	retryAfterUntil := b.cooldownUntil.UTC().Format(time.RFC3339)
+	if b.halted() {
+		retryAfterUntil = ""
+	}
 	return Alert{
-		Target:            b.target,
-		Reason:            b.tripReason,
-		RequestsLastMin:   reqMin,
-		RequestsLastHour:  reqHour,
-		LimitPerMin:       cfg.MaxRequestsPerMinute,
-		LimitPerHour:      cfg.MaxRequestsPerHour,
-		ConsecutiveErrors: b.consecutiveErrors,
-		LastStatusCode:    b.lastStatusCode,
-		TrippedAt:         b.trippedAt.UTC().Format(time.RFC3339),
-		CooldownUntil:     b.cooldownUntil.UTC().Format(time.RFC3339),
-		CanManualReset:    true,
-		Source:            "teamhub",
+		Target:               b.target,
+		State:                state,
+		Kind:                 alertKind(b.tripReason),
+		Reason:               b.tripReason,
+		RequestsLastMin:      reqMin,
+		RequestsLastHour:     reqHour,
+		LimitPerMin:          cfg.MaxRequestsPerMinute,
+		LimitPerHour:         cfg.MaxRequestsPerHour,
+		ConsecutiveErrors:    b.consecutiveErrors,
+		LastStatusCode:       b.lastStatusCode,
+		TrippedAt:            b.trippedAt.UTC().Format(time.RFC3339),
+		CooldownUntil:        b.cooldownUntil.UTC().Format(time.RFC3339),
+		RetryAfterUntil:      retryAfterUntil,
+		CanManualReset:       true,
+		ManualResumeRequired: b.halted(),
+		Source:               "teamhub",
+	}
+}
+
+func alertKind(reason TripReason) string {
+	switch reason {
+	case TripReasonExplicitDenial:
+		return "explicit_denial"
+	case TripReasonTransientLimit:
+		return "transient_halt"
+	default:
+		return "rate_limit_cooldown"
 	}
 }
 

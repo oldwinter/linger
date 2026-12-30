@@ -23,9 +23,10 @@ type HelperBackend interface {
 
 type messageOutboxPayload struct {
 	api.CreateMessageRequest
-	TenantID     string `json:"tenant_id,omitempty"`
-	HelperID     string `json:"helper_id,omitempty"`
-	DirectPeerID string `json:"direct_peer_id,omitempty"`
+	TenantID     string        `json:"tenant_id,omitempty"`
+	HelperID     string        `json:"helper_id,omitempty"`
+	DirectPeerID string        `json:"direct_peer_id,omitempty"`
+	InlineQuotes []InlineQuote `json:"inline_quotes,omitempty"`
 }
 
 func (s *AppStore) resetHelpersStateLocked() {

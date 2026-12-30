@@ -171,6 +171,32 @@ export function extractAcceptedNotificationRuntimeDirectives(
   return undefined;
 }
 
+/** Check every durable input, even on reclaimed Runs and batched steers.
+ * Slash-command normalization deliberately drops unrelated metadata. */
+export function matchesMessageComputer(
+  messages: readonly Message[],
+  computerId: string | undefined,
+): boolean {
+  return messages.every((message) => {
+    const accepted = (
+      message as Message & { acceptedNotification?: AcceptedNotification }
+    ).acceptedNotification;
+    return (
+      !accepted ||
+      accepted.messages.every((item) => {
+        const fields = item.runtimeDirectives ?? item.runtime_directives;
+        if (
+          !fields ||
+          typeof fields !== "object" ||
+          !("target_computer_id" in fields)
+        )
+          return true;
+        return Boolean(computerId) && fields.target_computer_id === computerId;
+      })
+    );
+  });
+}
+
 /**
  * Reports whether an `acceptedNotification` or Message payload carries an
  * explicit soft-cancel Goal flag (`cancelGoal` / `cancel_goal`).

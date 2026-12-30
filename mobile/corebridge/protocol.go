@@ -204,14 +204,34 @@ type RoomsScopeDTO struct {
 
 // RoomDetailScopeDTO is returned for scope "room:<id>" or "room".
 type RoomDetailScopeDTO struct {
-	RoomID       string                    `json:"room_id"`
-	Room         *api.RoomListItem         `json:"room,omitempty"`
-	Messages     []api.Message             `json:"messages"`
-	HasMore      bool                      `json:"has_more"`
-	Draft        string                    `json:"draft"`
-	RunStatuses  []api.RoomRunStatus       `json:"run_statuses,omitempty"`
-	RunningTasks []api.TenantRunningTask   `json:"running_tasks,omitempty"`
-	ActorAvatars map[string]ResolvedAvatar `json:"actor_avatars"`
+	RoomID              string                    `json:"room_id"`
+	Room                *api.RoomListItem         `json:"room,omitempty"`
+	Messages            []api.Message             `json:"messages"`
+	HasMore             bool                      `json:"has_more"`
+	Draft               string                    `json:"draft"`
+	DraftReplyToID      string                    `json:"draft_reply_to_id,omitempty"`
+	RetractedMessageIDs []string                  `json:"retracted_message_ids,omitempty"`
+	RunStatuses         []api.RoomRunStatus       `json:"run_statuses,omitempty"`
+	RunningTasks        []api.TenantRunningTask   `json:"running_tasks,omitempty"`
+	ActorAvatars        map[string]ResolvedAvatar `json:"actor_avatars"`
+}
+
+// RetractedMessageEventDTO is emitted via EventEnvelope ("message.retracted")
+// whenever one or more messages in a room are withdrawn, hidden, or deleted.
+type RetractedMessageEventDTO struct {
+	WorkspaceScope       string   `json:"workspace_scope,omitempty"`
+	WorkspaceGeneration  uint64   `json:"workspace_generation"`
+	RoomID               string   `json:"room_id"`
+	MessageIDs           []string `json:"message_ids"`
+	DraftCleared         bool     `json:"draft_cleared"`
+	DraftText            string   `json:"draft_text"`
+	DraftReplyToID       string   `json:"draft_reply_to_id,omitempty"`
+	DraftReplyCleared    bool     `json:"draft_reply_cleared"`
+	OutboxUpdatedCount   int      `json:"outbox_updated_count"`
+	OutboxDroppedCount   int      `json:"outbox_dropped_count"`
+	PinsRemovedCount     int      `json:"pins_removed_count"`
+	TimelineRemovedCount int      `json:"timeline_removed_count"`
+	CacheScrubError      string   `json:"cache_scrub_error,omitempty"`
 }
 
 // RunScopeDTO is returned for scope "run:<id>" or "run".

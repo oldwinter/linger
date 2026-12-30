@@ -222,13 +222,23 @@ public struct RoomChatView: View {
                     skills: store.libraryScope.skillManifests,
                     uploads: store.pendingUploads(for: roomId),
                     replyTarget: replyTarget,
+                    retractedNotice: store.retractedNoticesByRoom[roomId],
                     isStreaming: store.isStreamingOrRunning(roomId: roomId),
                     draft: $draftText,
                     onDraftChange: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         store.updateDraft(roomId: roomId, text: $0, workspace: currentWorkspace)
                     },
-                    onClearReply: { replyTarget = nil },
+                    onClearReply: {
+                        replyTarget = nil
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            store.clearReplyQuote(roomId: roomId, workspace: currentWorkspace)
+                            draftText = store.draftText(for: roomId)
+                        }
+                    },
+                    onDismissRetractedNotice: {
+                        store.dismissRetractedQuoteNotice(roomId: roomId)
+                    },
                     onOpenAttach: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         pickerWorkspace = workspace
@@ -329,6 +339,18 @@ public struct RoomChatView: View {
             let latest = store.draftText(for: roomId)
             if latest != draftText {
                 draftText = latest
+            }
+            let latestReply = store.draftReplies[roomId]
+            if latestReply?.id != replyTarget?.id {
+                replyTarget = latestReply
+            }
+            let retracted = store.retractedMessageIdsByRoom[roomId] ?? []
+            if !retracted.isEmpty {
+                if let target = actionTarget, retracted.contains(target.value.id) { actionTarget = nil }
+                if let target = excerptTarget, retracted.contains(target.value.id) { excerptTarget = nil }
+                if let target = forwardTarget, retracted.contains(target.value.id) { forwardTarget = nil }
+                if let target = routineTarget, retracted.contains(target.value.id) { routineTarget = nil }
+                if let target = saveSnippetTarget, retracted.contains(target.value.id) { saveSnippetTarget = nil }
             }
         }
         .task(id: RoomLoad(room: roomId, workspace: currentWorkspace?.id)) {
@@ -465,7 +487,9 @@ public struct RoomChatView: View {
                 },
                 onReplyQuote: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    replyTarget = msg
+                    store.stageReplyQuote(roomId: roomId, message: msg, workspace: sheetWorkspace)
+                    replyTarget = store.draftReplies[roomId]
+                    draftText = store.draftText(for: roomId)
                 },
                 onReplyInThread: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
@@ -1678,7 +1702,9 @@ public struct RoomChatView: View {
 
         Button {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            replyTarget = message
+            store.stageReplyQuote(roomId: roomId, message: message, workspace: workspace)
+            replyTarget = store.draftReplies[roomId]
+            draftText = store.draftText(for: roomId)
         } label: {
             Label(TownL10n.string("ios_chat_reply_action", language: language), systemImage: "arrowshape.turn.up.left")
         }

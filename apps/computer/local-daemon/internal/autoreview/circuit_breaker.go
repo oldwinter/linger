@@ -316,8 +316,7 @@ func (b *OutboundCircuitBreaker) ActiveAlerts() []BreakerAlert {
 	alerts := make([]BreakerAlert, 0)
 	for _, bucket := range b.targets {
 		pruneBucketTimestamps(bucket, now)
-		waiting := bucket.TripReason == TripReasonUpstreamRateLimit || bucket.TripReason == "upstream_error"
-		if bucket.halted() || (!waiting && bucket.CooldownUntil.After(now)) {
+		if bucket.halted() || (bucket.TripReason != "upstream_error" && bucket.CooldownUntil.After(now)) {
 			alerts = append(alerts, b.alertFromBucketLocked(bucket, now))
 		}
 	}
@@ -513,18 +512,41 @@ func (b *OutboundCircuitBreaker) tripLocked(bucket *targetBucket, reason Breaker
 
 func (b *OutboundCircuitBreaker) alertFromBucketLocked(bucket *targetBucket, now time.Time) BreakerAlert {
 	reqMin, reqHour := countWindowRequests(bucket.Timestamps, now)
+	state := "cooldown"
+	if bucket.halted() {
+		state = "halted"
+	}
+	retryAfterUntil := bucket.CooldownUntil.UTC().Format(time.RFC3339)
+	if bucket.halted() {
+		retryAfterUntil = ""
+	}
 	return BreakerAlert{
-		Target:            bucket.Target,
-		Reason:            bucket.TripReason,
-		RequestsLastMin:   reqMin,
-		RequestsLastHour:  reqHour,
-		LimitPerMin:       b.cfg.MaxRequestsPerMinute,
-		LimitPerHour:      b.cfg.MaxRequestsPerHour,
-		ConsecutiveErrors: bucket.ConsecutiveErrors,
-		LastStatusCode:    bucket.LastStatusCode,
-		TrippedAt:         bucket.TrippedAt.UTC().Format(time.RFC3339),
-		CooldownUntil:     bucket.CooldownUntil.UTC().Format(time.RFC3339),
-		CanManualReset:    true,
+		Target:               bucket.Target,
+		State:                state,
+		Kind:                 breakerAlertKind(bucket.TripReason),
+		Reason:               bucket.TripReason,
+		RequestsLastMin:      reqMin,
+		RequestsLastHour:     reqHour,
+		LimitPerMin:          b.cfg.MaxRequestsPerMinute,
+		LimitPerHour:         b.cfg.MaxRequestsPerHour,
+		ConsecutiveErrors:    bucket.ConsecutiveErrors,
+		LastStatusCode:       bucket.LastStatusCode,
+		TrippedAt:            bucket.TrippedAt.UTC().Format(time.RFC3339),
+		CooldownUntil:        bucket.CooldownUntil.UTC().Format(time.RFC3339),
+		RetryAfterUntil:      retryAfterUntil,
+		CanManualReset:       true,
+		ManualResumeRequired: bucket.halted(),
+	}
+}
+
+func breakerAlertKind(reason BreakerTripReason) string {
+	switch reason {
+	case TripReasonExplicitDenial:
+		return "explicit_denial"
+	case TripReasonTransientLimit:
+		return "transient_halt"
+	default:
+		return "rate_limit_cooldown"
 	}
 }
 

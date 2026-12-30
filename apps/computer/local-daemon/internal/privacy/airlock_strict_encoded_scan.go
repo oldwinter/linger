@@ -27,11 +27,15 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 	if raw == "" {
 		return
 	}
-	if depth == 0 && hasZeroWidthFormatRune(raw) {
+	if depth <= maxBase64DecodeDepth && hasZeroWidthFormatRune(raw) {
 		if stripped := stripZeroWidthFormatRunes(raw); stripped != "" && stripped != raw {
-			appendStringEncodedInspectionSlotsDepth(stripped, depth+1, trusted, slots)
+			appendStringEncodedInspectionSlotsNormalized(stripped, depth, trusted, slots)
 		}
 	}
+	appendStringEncodedInspectionSlotsNormalized(raw, depth, trusted, slots)
+}
+
+func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if containsDataSchemeASCII(raw) {
 		for _, cand := range findInspectionDataURICandidates(raw) {
 			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
@@ -48,8 +52,9 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 	raw := cand.raw
 	collectDataURIParameterSlots(raw, trusted, slots)
 	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
-		appendStandaloneBase64InspectionSlotsDepth(payload, depth+1, trusted, slots)
-		appendEmbeddedBase64InspectionSlots(payload, depth+1, trusted, slots)
+		if depth < maxBase64DecodeDepth {
+			appendStringEncodedInspectionSlotsDepth(payload, depth+1, trusted, slots)
+		}
 		return
 	}
 	if _, dec, ok := decodeDataURI(raw); ok {
@@ -397,8 +402,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			prev = s[i-1]
 		}
 		closeDelim := matchingClosingWrapper(prev)
-		if prev == '[' {
+		switch prev {
+		case '[':
 			closeDelim = ']'
+		case '{':
+			closeDelim = '}'
 		}
 		j := i + 5
 		strictWrap := byte(0)
@@ -430,8 +438,8 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 						j++
 						continue
 					}
-					if prev == '[' {
-						strictWrap = '['
+					if prev == '[' || prev == '{' || prev == '`' {
+						strictWrap = prev
 					}
 					break
 				}
@@ -439,11 +447,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			}
 			if seenComma && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
 				j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, closeDelim, prev)
-				if prev == '[' && j < n && s[j] == closeDelim {
-					strictWrap = '['
+				if (prev == '[' || prev == '{' || prev == '`') && j < n && s[j] == closeDelim {
+					strictWrap = prev
 				}
 			}
-			cand := strings.TrimRight(s[i:j], `'"<>)]}`)
+			cand := strings.TrimRight(s[i:j], `'"<>)]}`+"`")
 			if len(cand) > 5 {
 				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})
 			}
@@ -467,16 +475,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)
 		}
 		cand := s[i:j]
-		rawUntrimmed := cand
 		if isStrictDataURIDelimiterPrefix(prev) {
 			strictWrap = prev
 		}
 		if prev != '=' {
-			cand = strings.TrimRight(cand, `'"<>)]}`)
-		}
-		if strictWrap != 0 && strictWrap != '=' && cand != rawUntrimmed {
-			// Leave unmatched trailing wrapper punctuation untouched for RFC validation.
-			strictWrap = 0
+			cand = strings.TrimRight(cand, `'"<>)]}`+"`")
 		}
 		if len(cand) > 5 {
 			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})

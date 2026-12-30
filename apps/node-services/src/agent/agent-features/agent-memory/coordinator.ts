@@ -1,5 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "@linger/service-kit";
 import {
   decodeExecutionContextKey,
   type ExecutionContextRef,
@@ -38,9 +36,14 @@ import {
 } from "./prompts.js";
 import { InvalidMemoryOutputError, memorySectionHeadings } from "./sections.js";
 import {
+  classifyWakeFailure,
+  InitialDiagnosticsDeferrals,
+  isEligibleFinalProtectedRejection,
   MemoryTidyGate,
   memoryTargetKey,
   outputText,
+  reconcileFailureLogDescriptor,
+  remapDreamDiagnosticsError,
   type MemoryTidyResult,
   type MemoryTidyStatus,
 } from "./tidy-gate.js";
@@ -971,6 +974,11 @@ export class AgentMemoryCoordinator {
   readonly #tidyGate = new MemoryTidyGate();
   readonly #dream: AgentMemoryDreamScheduler;
   readonly #dreamEligible = new Set<string>();
+  readonly #diagnosticsDeferred = new InitialDiagnosticsDeferrals<
+    PassMode,
+    WakeTrigger,
+    LocalRuntimeType
+  >();
   readonly #timer: ReturnType<typeof setInterval>;
   constructor(
     private readonly options: {
@@ -1043,6 +1051,7 @@ export class AgentMemoryCoordinator {
         inputs.set(context.ref.agent_id, positions);
       }
       const now = this.#now();
+      this.#diagnosticsDeferred.prune(inputs, now);
       await Promise.all(
         [...inputs].map(([id, positions]) => {
           const signature = positions.sort().join("\n");
@@ -1090,6 +1099,28 @@ export class AgentMemoryCoordinator {
     this.#exhausted.activate(agentId);
   }
 
+  notifyRuntimeReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly LocalRuntimeType[],
+  ): void {
+    if (this.#stop.signal.aborted) return;
+    const now = this.#now();
+    for (const wake of this.#diagnosticsDeferred.drainReadyWakes({
+      computerId,
+      readyRuntimeTypes,
+      nowMs: now,
+      dreamMode: "dream",
+      resolveDreamTrigger: (id) =>
+        this.#dreamEligible.has(id)
+          ? this.#dream.evaluateDue(id, now).reason
+          : undefined,
+    })) {
+      void this.#wake(wake.agentId, wake.signature, wake.trigger, {
+        bypassBackoff: true,
+      });
+    }
+  }
+
   /** Manually triggers one Ops-Diff memory consolidation or Dream pass for agentId. */
   tidy(agentId: string): MemoryTidyResult {
     return this.#tidyGate.evaluate({
@@ -1099,6 +1130,7 @@ export class AgentMemoryCoordinator {
       now: this.#now(),
       onStart: (trimmed) => {
         this.#backoff.delete(trimmed);
+        this.#diagnosticsDeferred.delete(trimmed);
         this.#settled.delete(trimmed);
         this.#dream.resetManual(trimmed);
         void this.#wake(trimmed, undefined, "manual");
@@ -1122,10 +1154,12 @@ export class AgentMemoryCoordinator {
     agentId: string,
     signature?: string,
     trigger?: WakeTrigger,
+    options?: { readonly bypassBackoff?: boolean },
   ): Promise<void> {
     if (this.#stop.signal.aborted) return Promise.resolve();
     const backoff = this.#backoff.get(agentId);
-    if (backoff && backoff.until > this.#now()) return Promise.resolve();
+    if (!options?.bypassBackoff && backoff && backoff.until > this.#now())
+      return Promise.resolve();
     const runs = this.#runs.get(agentId) ?? 0;
     const lastRunAt = this.#lastRunAt.get(agentId);
     const mode: PassMode =
@@ -1157,6 +1191,7 @@ export class AgentMemoryCoordinator {
     const work = this.#advance(agentId, mode, trigger, signature)
       .then((settled) => {
         this.#backoff.delete(agentId);
+        this.#diagnosticsDeferred.delete(agentId);
         if (settled && signature !== undefined)
           this.#settled.set(agentId, signature);
         else this.#settled.delete(agentId);
@@ -1176,27 +1211,35 @@ export class AgentMemoryCoordinator {
       })
       .catch((error) => {
         this.#settled.delete(agentId);
-        if (mode === "dream") {
-          const tripped = this.#dream.recordFailed(agentId, this.#now());
-          if (tripped) {
-            this.options.logger.log(
-              "warn",
-              "agent_memory.dream_circuit_broken",
-              {
-                agentId,
-                maxConsecutiveFailures:
-                  this.#dream.config.maxConsecutiveFailures,
-              },
-            );
-          }
-        }
-        const failures = (backoff?.failures ?? 0) + 1;
-        this.#backoff.set(agentId, {
-          failures,
-          until:
-            this.#now() +
-            Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS),
-        });
+        const now = this.#now();
+        this.#backoff.set(
+          agentId,
+          classifyWakeFailure({
+            deferrals: this.#diagnosticsDeferred,
+            error,
+            agentId,
+            mode,
+            dreamMode: "dream",
+            signature,
+            trigger,
+            nowMs: now,
+            previousFailures: backoff?.failures,
+            retryBaseMs: RETRY_BASE_MS,
+            retryMaxMs: RETRY_MAX_MS,
+            onDreamFailure: () => {
+              if (!this.#dream.recordFailed(agentId, now)) return;
+              this.options.logger.log(
+                "warn",
+                "agent_memory.dream_circuit_broken",
+                {
+                  agentId,
+                  maxConsecutiveFailures:
+                    this.#dream.config.maxConsecutiveFailures,
+                },
+              );
+            },
+          }),
+        );
         this.#log(error, agentId);
       })
       .finally(() => this.#running.delete(agentId));
@@ -1233,6 +1276,7 @@ export class AgentMemoryCoordinator {
       this.#exhausted.forget(agentId);
       this.#dream.forget(agentId);
       this.#dreamEligible.delete(agentId);
+      this.#diagnosticsDeferred.delete(agentId);
       this.#runs.delete(agentId);
       this.#lastRunAt.delete(agentId);
       this.#backoff.delete(agentId);
@@ -2421,7 +2465,11 @@ export class AgentMemoryCoordinator {
       }
     }
 
-    this.#dream.recordAttempt(agentId, reason, now);
+    const previousBloatAttemptAt = this.#dream.recordAttempt(
+      agentId,
+      reason,
+      now,
+    );
     const beforeMetrics = inspectMemoryMetrics(
       document.memory,
       this.#dream.config,
@@ -2452,6 +2500,7 @@ export class AgentMemoryCoordinator {
         reason,
         revision: document.revision,
         metrics: afterStage0Metrics,
+        nowMs: this.#now(),
       })
     ) {
       if (stage0.salvagedCount > 0 || stage0.dedupedCount > 0) {
@@ -2476,6 +2525,7 @@ export class AgentMemoryCoordinator {
           document.revision,
           summary,
           document.memory,
+          { llmInvoked: false },
         );
         logger.log("info", "agent_memory.dream_completed", {
           agentId,
@@ -2495,6 +2545,12 @@ export class AgentMemoryCoordinator {
           outboundRetiredCount: summary.outboundRetiredCount,
         });
       } else {
+        if (
+          reason === "daily_schedule" &&
+          afterStage0Metrics.durableLines > 0
+        ) {
+          this.#dream.restoreBloatAttemptAt(agentId, previousBloatAttemptAt);
+        }
         this.#dream.recordChecked(agentId, slot, document.revision);
       }
       return true;
@@ -2603,6 +2659,10 @@ export class AgentMemoryCoordinator {
         }));
         output = sanitizeDreamOnce(output);
       } catch (error) {
+        const remapped = remapDreamDiagnosticsError(error, shrinkSteps, () => {
+          this.#dream.restoreBloatAttemptAt(agentId, previousBloatAttemptAt);
+        });
+        if (remapped !== undefined) throw remapped;
         if (
           error instanceof ModelCallError &&
           error.kind === "invalid_request" &&
@@ -2638,6 +2698,7 @@ export class AgentMemoryCoordinator {
             error,
             lastProtectedRejection,
             outputSchema,
+            schemaProblem,
           );
         if (finalAttemptEligibleForProtectedSalvage && lastProtectedRejection) {
           salvagedDream = salvageDreamProtectedOps({
@@ -2750,6 +2811,7 @@ export class AgentMemoryCoordinator {
         document.revision,
         summary,
         document.memory,
+        { llmInvoked: true },
       );
       this.observeMemory(agentId, document.memory);
       logger.log("info", "agent_memory.dream_completed", {
@@ -2821,121 +2883,7 @@ export class AgentMemoryCoordinator {
 
   #log(error: unknown, agentId?: string): void {
     if (this.#stop.signal.aborted) return;
-    const standby =
-      error instanceof ModelCallError && error.kind === "local_model_standby";
-    this.options.logger.log(
-      standby ? "info" : "warn",
-      standby
-        ? "agent_memory.reconcile_deferred_standby"
-        : "agent_memory.reconcile_failed",
-      { agentId, error },
-    );
+    const { level, event } = reconcileFailureLogDescriptor(error);
+    this.options.logger.log(level, event, { agentId, error });
   }
-}
-
-function tryParseJsonRecord(text: string): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return isRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function unfenceCandidateText(text: string): string {
-  const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/iu.exec(text);
-  return fenced?.[1] ?? text.trim();
-}
-
-function extractBalancedJsonRecord(
-  text: string,
-): Record<string, unknown> | undefined {
-  let start = text.indexOf("{");
-  while (start >= 0) {
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    let closedAt = -1;
-    for (let i = start; i < text.length; i += 1) {
-      const ch = text[i]!;
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === "{") {
-        depth += 1;
-      } else if (ch === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          closedAt = i;
-          break;
-        }
-      }
-    }
-    if (closedAt < 0) return undefined;
-    const parsed = tryParseJsonRecord(text.slice(start, closedAt + 1));
-    if (parsed !== undefined) return parsed;
-    start = text.indexOf("{", closedAt + 1);
-  }
-  return undefined;
-}
-
-/**
- * Parses the raw structured candidate object from a final-attempt
- * `ModelCallError.output` using the same extraction rules as `runtime-model-call`
- * so Dream salvage eligibility compares structured candidate identity rather
- * than matching error message prose.
- */
-function parseStructuredCandidateRecord(
-  raw: string,
-): Record<string, unknown> | undefined {
-  const direct = tryParseJsonRecord(raw);
-  if (direct !== undefined) return direct;
-  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/giu, "").trim();
-  if (/<think\b/iu.test(cleaned)) return undefined;
-  if (cleaned !== raw) {
-    const afterThink = tryParseJsonRecord(unfenceCandidateText(cleaned));
-    if (afterThink !== undefined) return afterThink;
-  }
-  if (cleaned.startsWith("{")) return undefined;
-  for (const match of cleaned.matchAll(
-    /```(?:json)?\s*\n([\s\S]*?)\n\s*```/giu,
-  )) {
-    const inner = match[1]?.trim();
-    if (!inner) continue;
-    const parsed = tryParseJsonRecord(inner);
-    if (parsed !== undefined) return parsed;
-  }
-  return extractBalancedJsonRecord(cleaned);
-}
-
-function isEligibleFinalProtectedRejection(
-  error: unknown,
-  rejection:
-    | {
-        readonly raw: Record<string, unknown>;
-        readonly sanitized: Record<string, unknown>;
-        readonly error: ProtectedRuleViolationError;
-      }
-    | undefined,
-  outputSchema: Readonly<Record<string, unknown>>,
-): boolean {
-  if (!rejection) return false;
-  if (!(rejection.error instanceof ProtectedRuleViolationError)) return false;
-  if (schemaProblem(outputSchema, rejection.sanitized) !== undefined) {
-    return false;
-  }
-  if (error instanceof ProtectedRuleViolationError) return true;
-  if (!(error instanceof ModelCallError) || error.kind !== "invalid_output") {
-    return false;
-  }
-  if (error.output !== undefined) {
-    const finalRaw = parseStructuredCandidateRecord(error.output);
-    return finalRaw !== undefined && isDeepStrictEqual(finalRaw, rejection.raw);
-  }
-  return true;
 }

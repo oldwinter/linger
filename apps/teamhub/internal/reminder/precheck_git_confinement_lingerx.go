@@ -103,7 +103,7 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		}
 		if expectNonPathVal {
 			expectNonPathVal = false
-			if strings.ContainsRune(arg, '\x00') || (subcommand == "log" && arg == "--") {
+			if strings.ContainsRune(arg, '\x00') || ((subcommand == "log" || subcommand == "blame") && arg == "--") {
 				return parsedReadOnlyGitInvocation{}, false
 			}
 			continue
@@ -146,7 +146,7 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 				}
 				continue
 			}
-			if subcommand == "blame" && arg == "-L" {
+			if subcommand == "blame" && isGitBlameNonPathValueFlag(arg) {
 				expectNonPathVal = true
 				continue
 			}
@@ -190,6 +190,14 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 	}
 	if subcommand == "grep" && !grepHasExplicitPattern && !grepSeenPositionalPattern {
 		return parsedReadOnlyGitInvocation{}, false
+	}
+	if len(inv.lineRangeSpecs) > 0 && hasDisallowedGitFollowRefFlag(subcommand, inv.subArgs) {
+		return parsedReadOnlyGitInvocation{}, false
+	}
+	if subcommand == "log" {
+		if hasFollow, _, _, _ := gitLogFollowPathspec(inv); hasFollow && hasDisallowedGitFollowRefFlag(subcommand, inv.subArgs) {
+			return parsedReadOnlyGitInvocation{}, false
+		}
 	}
 	return inv, true
 }
@@ -252,6 +260,19 @@ func isGitLogNonPathValueFlag(arg string) bool {
 		"--src-prefix", "--dst-prefix", "--line-prefix",
 		"--stat-width", "--stat-name-width", "--stat-count", "--stat-graph-width",
 		"--output-indicator-new", "--output-indicator-old", "--output-indicator-context":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitBlameNonPathValueFlag(arg string) bool {
+	switch arg {
+	case "-L",
+		"--diff-algorithm", "--ignore-rev",
+		"--date", "--encoding",
+		"--since", "--after", "--until", "--before",
+		"--max-count", "--skip":
 		return true
 	default:
 		return false
@@ -418,6 +439,17 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 				(info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(followAbs, info)) {
 				return errors.New("git log --follow pathspec must not be a directory or symlink")
 			}
+		}
+	}
+	if inv.subcommand == "blame" {
+		_, blamePath, blameOK := gitBlameTarget(inv)
+		if !blameOK {
+			return errors.New("git blame requires a single literal non-protected file target")
+		}
+		blameAbs := filepath.Join(effectiveDir, filepath.FromSlash(blamePath))
+		if info, statErr := os.Lstat(blameAbs); statErr == nil &&
+			(info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(blameAbs, info)) {
+			return errors.New("git blame target must not be a directory or symlink")
 		}
 	}
 	return nil

@@ -39,6 +39,7 @@ function sameMessageList(
 
 export function useRoomMessageInteractions(input: {
   accountId?: string;
+  memoryOnly?: boolean;
   canCompose: boolean;
   currentActorId?: string;
   mentionOptions: TeamHubActorRef[];
@@ -72,12 +73,19 @@ export function useRoomMessageInteractions(input: {
       input.accountId
         ? {
             accountId: input.accountId,
+            memoryOnly: input.memoryOnly,
             roomId: input.roomId,
             tenantId: input.tenantId,
             ...(input.threadId ? { threadId: input.threadId } : {}),
           }
         : undefined,
-    [input.accountId, input.roomId, input.tenantId, input.threadId],
+    [
+      input.accountId,
+      input.roomId,
+      input.tenantId,
+      input.threadId,
+      input.memoryOnly,
+    ],
   );
   const [contextSelection, setContextSelection] = useState<{
     messages: TeamHubMessage[];

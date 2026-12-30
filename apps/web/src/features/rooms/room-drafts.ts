@@ -32,6 +32,7 @@ const draftContextMessagesLimit = 10;
 const draftContextMessageBodyMaxLength = 4_000;
 
 export interface RoomDraftScope {
+  memoryOnly?: boolean;
   accountId: string;
   roomId: string;
   tenantId: string;
@@ -39,6 +40,7 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  targetComputerId?: string;
   inlineQuotes?: { messageId: string; text: string }[];
   blockQuote?: RoomBlockQuote;
   contextMessages?: TeamHubMessage[];
@@ -104,6 +106,7 @@ type DraftListener = (change?: DraftChange) => void;
 const draftListeners = new Set<DraftListener>();
 // A failed write may leave a readable older draft. Keep the serialized
 // replacement local to this tab until the next successful write or clear.
+const privateDrafts = new Map<string, string>();
 const pendingDrafts = new Map<string, string | null>();
 
 /** Calls `listener` after any Room composer draft in this tab changes. */
@@ -123,16 +126,23 @@ export function readRoomComposerDraft(
 ): RoomComposerDraft {
   try {
     const key = roomComposerDraftKey(scope);
-    const stored = pendingDrafts.has(key)
-      ? pendingDrafts.get(key)
-      : resolveLocalStorage()?.getItem(key);
+    const stored = scope.memoryOnly
+      ? privateDrafts.get(key)
+      : pendingDrafts.has(key)
+        ? pendingDrafts.get(key)
+        : resolveLocalStorage()?.getItem(key);
     return stored ? parseComposerDraft(stored) : emptyComposerDraft();
   } catch {
     return emptyComposerDraft();
   }
 }
 
-function storeDraft(key: string, value: string | null) {
+function storeDraft(key: string, value: string | null, memoryOnly?: boolean) {
+  if (memoryOnly) {
+    if (value === null) privateDrafts.delete(key);
+    else privateDrafts.set(key, value);
+    return;
+  }
   try {
     if (value === null) window.localStorage.removeItem(key);
     else window.localStorage.setItem(key, value);
@@ -156,12 +166,13 @@ export function writeRoomComposerDraft(
       .map(sanitizeDraftContextMessage);
     if (
       !draft.body &&
+      !draft.targetComputerId &&
       !draft.blockQuote &&
       draft.documentContexts.length === 0 &&
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
     ) {
-      storeDraft(key, null);
+      storeDraft(key, null, scope.memoryOnly);
     } else {
       const {
         contextMessages: _discarded,
@@ -178,6 +189,7 @@ export function writeRoomComposerDraft(
           ...(contextMessages?.length ? { contextMessages } : {}),
           format: composerDraftFormat,
         }),
+        scope.memoryOnly,
       );
     }
     change = { scope, key, hasText: Boolean(draft.body.trim()) };
@@ -201,6 +213,7 @@ function removeStorageMatching(predicate: (key: string) => boolean) {
 }
 
 export function clearRoomDrafts() {
+  privateDrafts.clear();
   const draftKeys = new Set<string>(pendingDrafts.keys());
   const historyKeys: string[] = [];
   let storage: Storage | undefined;
@@ -361,14 +374,18 @@ export function resolveQueuedSubmissionRoute(
   composition: {
     readonly deliveryMode?: string;
     readonly hasQuote?: boolean;
+    readonly targetComputerId?: string;
     readonly documentContexts?: readonly unknown[];
     readonly files: readonly unknown[];
     readonly voiceLiveTurn?: unknown;
   },
   hasPendingLocalQueue: boolean,
+  memoryOnly = false,
 ): "local_queue" | "block_mixed" | "direct_send" {
+  if (memoryOnly) return "direct_send";
   if (composition.deliveryMode === "steer") return "direct_send";
   const textOnly =
+    !composition.targetComputerId &&
     !composition.hasQuote &&
     !composition.files.length &&
     !composition.documentContexts?.length &&
@@ -408,6 +425,7 @@ export function draftStorageEntries(): [string, string][] {
 export function readRoomComposerHistory(
   scope: RoomDraftScope,
 ): RoomComposerHistoryEntry[] {
+  if (scope.memoryOnly) return [];
   try {
     const stored = resolveLocalStorage()?.getItem(
       roomScopeKey(roomComposerHistoryPrefix, scope),
@@ -486,7 +504,11 @@ export function appendRoomComposerHistory(
   scope: RoomDraftScope,
   entry: RoomComposerHistoryEntry,
 ) {
-  if (!entry.body.trim() || entry.body.length > composerHistoryEntryMaxLength) {
+  if (
+    scope.memoryOnly ||
+    !entry.body.trim() ||
+    entry.body.length > composerHistoryEntryMaxLength
+  ) {
     return;
   }
   const entries = readRoomComposerHistory(scope);
@@ -566,6 +588,10 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
         : [candidate.inlineQuote],
     );
     return {
+      ...(typeof candidate.targetComputerId === "string" &&
+      candidate.targetComputerId
+        ? { targetComputerId: candidate.targetComputerId }
+        : {}),
       ...(inlineQuotes.length ? { inlineQuotes } : {}),
       ...(isBlockQuote(candidate.blockQuote)
         ? { blockQuote: candidate.blockQuote }

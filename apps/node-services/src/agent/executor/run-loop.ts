@@ -117,6 +117,7 @@ import {
 } from "./waiting-background-watchdog.js";
 import {
   batchHasCancelGoal,
+  matchesMessageComputer,
   isGoalModeDirectives,
   runtimeDirectivesApplyToRuntime,
   selectBatchRuntimeDirectives,
@@ -341,6 +342,7 @@ export class RunLoop {
         contextTokens?: number,
       ) => void)
     | undefined;
+  readonly #computerId: string | undefined;
   readonly #provider: AgentProvider;
   readonly #runtimeType: RuntimeExecutionFailure["runtime_type"] | undefined;
   readonly #runtimeSession: RuntimeSession;
@@ -427,6 +429,7 @@ export class RunLoop {
     readonly provider: AgentProvider;
     /** The activated Runtime, which a public Run failure names. */
     readonly runtimeName?: string;
+    readonly computerId?: string;
     readonly runtimeSession: RuntimeSession;
     readonly newSession?: boolean;
     readonly previousSession?: PreviousRuntimeSession;
@@ -504,6 +507,7 @@ export class RunLoop {
     this.#onActivityChanged = options.onActivityChanged;
     this.#activationFinishedAtMs = options.activationFinishedAtMs;
     this.#onRunTerminal = options.onRunTerminal;
+    this.#computerId = options.computerId;
     this.#provider = options.provider;
     this.#runtimeType = normalizeLocalRuntimeType(options.runtimeName);
     this.#runtimeSession = options.runtimeSession;
@@ -735,6 +739,7 @@ export class RunLoop {
     // Provider steering carries text only. A command needs a new run.start
     // so its structured arguments and goal lifecycle survive delivery.
     const steerAllowed =
+      matchesMessageComputer(messages, this.#computerId) &&
       allowsSteerDelivery(messages) &&
       !runtimeDirectivesApplyToRuntime(
         selectBatchRuntimeDirectives(messages),
@@ -1453,6 +1458,9 @@ export class RunLoop {
     const { runId, controller } = execution;
     controller.signal.throwIfAborted();
     if (execution.preparationFailure) throw execution.preparationFailure.error;
+    if (!matchesMessageComputer(execution.messages, this.#computerId)) {
+      throw new Error("The selected computer no longer runs this Agent.");
+    }
     let input = this.#prepareRunInput(execution);
     try {
       await this.#beforeStartRun?.(runId);

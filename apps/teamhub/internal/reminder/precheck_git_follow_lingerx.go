@@ -234,6 +234,9 @@ func verifyConfinedGitFollowTarget(
 		return false, false, false
 	}
 
+	if hasDisallowedGitFollowRefFlag(inv.subcommand, inv.subArgs) {
+		return false, false, false
+	}
 	historyOK, validRecords, histTimedOut, histCanceled := inspectConfinedGitFollowHistory(
 		runCtx, parentCtx, execPath, inv, leadRevs, repoRelSlash, env, topLevel,
 	)
@@ -243,7 +246,16 @@ func verifyConfinedGitFollowTarget(
 	if !historyOK {
 		return false, false, false
 	}
-	if validRecords > 0 {
+	lineageOK, lineageRecords, linTimedOut, linCanceled := inspectConfinedGitAllParentLineage(
+		runCtx, parentCtx, execPath, inv, leadRevs, repoRelSlash, env, topLevel,
+	)
+	if linTimedOut || linCanceled {
+		return false, linTimedOut, linCanceled
+	}
+	if !lineageOK {
+		return false, false, false
+	}
+	if validRecords > 0 || lineageRecords > 0 {
 		return true, false, false
 	}
 	return verifyConfinedGitFollowAtEndpoints(
@@ -478,18 +490,31 @@ func collectGitFollowProbeFlags(subArgs []string) []string {
 			skipNext = true
 			continue
 		}
-		name, _, _ := strings.Cut(arg, "=")
-		switch name {
-		case "--all", "--branches", "--tags", "--remotes", "--glob":
+		name, _, hasEq := strings.Cut(arg, "=")
+		switch {
+		case isGitAllRefSelectorFlag(name):
 			if !addedAll {
 				flags = append(flags, "--all")
 				addedAll = true
 			}
-		case "--find-renames", "--find-copies", "--find-copies-harder", "--break-rewrites":
+		case !hasEq && isGitLongFlagPrefix("--author-date-order", name, 10):
+			flags = append(flags, "--author-date-order")
+		case !hasEq && isGitLongFlagPrefix("--date-order", name, 7):
+			flags = append(flags, "--date-order")
+		case !hasEq && isGitLongFlagPrefix("--topo-order", name, 6):
+			flags = append(flags, "--topo-order")
+		case !hasEq && isGitLongFlagPrefix("--reverse", name, 5):
+			flags = append(flags, "--reverse")
+		case !hasEq && isGitLongFlagPrefix("--first-parent", name, 7):
+			flags = append(flags, "--first-parent")
+		case isGitLongFlagPrefix("--find-renames", name, 8),
+			isGitLongFlagPrefix("--find-copies", name, 8),
+			isGitLongFlagPrefix("--find-copies-harder", name, 14),
+			isGitLongFlagPrefix("--break-rewrites", name, 7):
 			flags = append(flags, arg)
 		default:
-			if strings.HasPrefix(arg, "-M") || strings.HasPrefix(arg, "-C") || strings.HasPrefix(arg, "-B") {
-				flags = append(flags, arg)
+			if extracted, ok := extractBundledGitRenameFlag(arg); ok {
+				flags = append(flags, extracted)
 			}
 		}
 	}

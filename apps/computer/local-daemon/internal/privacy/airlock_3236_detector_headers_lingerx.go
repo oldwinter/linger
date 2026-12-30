@@ -217,10 +217,8 @@ func checkComputerCallOutputOpaque(m map[string]any, lowerType string) (string, 
 		return field, true
 	}
 	if normType == "computercalloutput" {
-		if outObj, ok := m["output"].(map[string]any); ok {
-			if field, opaque := checkOpaqueScreenshotFields(outObj, lowerType+".output"); opaque {
-				return field, true
-			}
+		if field, opaque := checkComputerCallOutputValueOpaque3265(m["output"], lowerType+".output", 0); opaque {
+			return field, true
 		}
 	}
 	return "", false
@@ -664,65 +662,6 @@ func countDistinctAuthHeaders(h http.Header) int {
 	return n
 }
 
-// isBenignSingleAuthHeaderValue validates that a single-value LLM auth header
-// has standard credential syntax (Bearer <tok> for Authorization, single
-// compact token for X-Api-Key / X-Goog-Api-Key / Api-Key) and does not smuggle
-// cross-domain secrets, PII, binary blobs, or percent/base64-encoded secrets.
-func isBenignSingleAuthHeaderValue(lowerName, trimmed string) bool {
-	tok := trimmed
-	if lowerName == "authorization" {
-		scheme, rest, ok := strings.Cut(trimmed, " ")
-		if !ok || !equalFoldASCII(strings.TrimSpace(scheme), "bearer") {
-			return false
-		}
-		tok = strings.TrimSpace(rest)
-		if tok == "" {
-			return false
-		}
-	}
-	if len(tok) > 512 || strings.ContainsAny(tok, " \t\r\n,;") {
-		return false
-	}
-	if containsDataSchemeASCII(tok) || needsInvisibleOrFullwidthNormalize(tok) {
-		return false
-	}
-	if authTokenContainsDisallowedSecretOrPII(lowerName, tok) {
-		return false
-	}
-	if strings.IndexByte(tok, '%') >= 0 {
-		cur := tok
-		for range maxPercentDecodeLayers {
-			dec, pctChanged, _ := lenientPercentDecode(cur, false)
-			if !pctChanged || dec == cur {
-				break
-			}
-			if authTokenContainsDisallowedSecretOrPII(lowerName, dec) {
-				return false
-			}
-			cur = dec
-		}
-		if strings.IndexByte(cur, '%') >= 0 {
-			if _, pctChanged, _ := lenientPercentDecode(cur, false); pctChanged {
-				return false
-			}
-		}
-	}
-	if len(tok) >= 12 && !strings.HasPrefix(tok, "sk-") && !strings.HasPrefix(tok, "AIza") {
-		if decoded, ok := decodeBoundedBase64(tok); ok {
-			if hasBinaryFileMagic(decoded) {
-				return false
-			}
-			if isValidAuditableTextBytes(decoded) && authTokenContainsDisallowedSecretOrPII(lowerName, string(decoded)) {
-				return false
-			}
-			if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 && authTokenContainsDisallowedSecretOrPII(lowerName, utf16Text) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func isDisallowedAuthTokenLabel(lowerName, label string) bool {
 	switch label {
 	case "AWS_ACCESS_KEY", "ALIBABA_ACCESS_KEY", "TENCENT_SECRET_ID",
@@ -738,41 +677,6 @@ func isDisallowedAuthTokenLabel(lowerName, label string) bool {
 	default:
 		return false
 	}
-}
-
-func authTokenContainsDisallowedSecretOrPII(lowerName, s string) bool {
-	if len(detectPEMPrivateKeys(s)) > 0 ||
-		len(detectEmails(s)) > 0 ||
-		len(detectSSNs(s)) > 0 ||
-		len(detectCNResidentIDs(s)) > 0 ||
-		len(detectCreditCards(s)) > 0 ||
-		len(detectPhones(s)) > 0 ||
-		len(detectInternalIPs(s)) > 0 {
-		return true
-	}
-	for _, f := range detectTokenAndAssignmentSecrets(s, false, 0, 0) {
-		if isDisallowedAuthTokenLabel(lowerName, f.Label) {
-			return true
-		}
-	}
-	// Also catch prefixed non-matching secrets such as org-AKIA... inside auth tokens.
-	var subSlots []textSlot
-	appendCompactTokenSubScans(s, nil, &subSlots)
-	for _, sl := range subSlots {
-		sub := sl.get()
-		if sub == "" || sub == s {
-			continue
-		}
-		if len(detectSSNs(sub)) > 0 || len(detectCNResidentIDs(sub)) > 0 || len(detectCreditCards(sub)) > 0 {
-			return true
-		}
-		for _, f := range detectTokenAndAssignmentSecrets(sub, false, 0, 0) {
-			if isDisallowedAuthTokenLabel(lowerName, f.Label) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // inspectPreProxyBoundaryHeaders inspects inbound hop-by-hop, Expect,

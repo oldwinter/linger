@@ -588,7 +588,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 	effectiveHeading := strings.TrimSpace(req.Heading)
 	var normRel string
 	if strings.TrimSpace(req.Path) != "" {
-		normRel, err = ValidateRelativePath(strings.TrimSpace(req.Path))
+		normRel, err = ValidateRelativePath(req.Path)
 		if err != nil {
 			return ReadResponse{}, err
 		}

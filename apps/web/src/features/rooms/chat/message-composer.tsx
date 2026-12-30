@@ -171,6 +171,7 @@ export interface MessageComposition {
   validateQueuedSend?: () => boolean;
   clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
+  targetComputerId?: string;
   runtimeDirectives?: TeamHubRuntimeDirectives;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];
@@ -1334,6 +1335,7 @@ function MessageComposerView({
             selectedFiles={selectedFiles}
             sendDisabled={
               controller.disabled ||
+              controller.sendBlocked ||
               submitting ||
               controller.resolvingDocumentLinks > 0 ||
               controller.unresolvedDocuments.length > 0 ||

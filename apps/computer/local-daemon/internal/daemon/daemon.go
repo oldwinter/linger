@@ -1023,6 +1023,7 @@ func New(options Options) (*Daemon, error) {
 		if snapshotter, ok := d.localModels.(localModelSnapshotProvider); ok {
 			d.localAiControl.SetLocalModelsSnapshotter(snapshotter.Snapshot)
 		}
+		wireLocalAiControllerLocalFallback(d.localAiControl, d.localModels)
 		if airlockSource, ok := d.modelSource.(airlockAwareModelSource); ok {
 			airlockSource.SetAirlockProvider(d.localAiControl)
 			d.localAiControl.SetOnAirlockPolicyChange(func() {

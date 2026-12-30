@@ -242,6 +242,16 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 			},
 		})
 	})
+	rt.store.SetOnMessageRetracted(func(ev state.RetractedMessageEvent) {
+		dirty := []string{"core", "rooms", "live", "room:" + ev.RoomID}
+		rt.coalescer.MarkDirty(dirty...)
+		rt.emitEvent(EventEnvelope{
+			Type:  "message.retracted",
+			Rev:   rt.coalescer.Rev(),
+			Dirty: dirty,
+			Data:  toRetractedMessageEventDTO(ev),
+		})
+	})
 
 	if cfg.StartDiscovery && !cfg.DemoMode {
 		rt.store.StartDiscovery(baseCtx)
@@ -1253,9 +1263,14 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			state.SendMessageOptions{
 				PreserveDraft:   p.effectivePreserveDraft(),
 				ClientMessageID: clientMsgID,
+				InlineQuotes:    p.InlineQuotes,
 			},
 		)
 		if err != nil {
+			if errors.Is(err, state.ErrQuotedMessageWithdrawn) {
+				r.coalescer.MarkDirty("core", "room:"+p.RoomID)
+				return nil, "QUOTED_MESSAGE_WITHDRAWN", err
+			}
 			return nil, observedSendCode(p.ObserveDelivery, err), err
 		}
 		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
@@ -1263,15 +1278,28 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "rooms.setDraft":
 		var p struct {
-			RoomID string `json:"room_id"`
-			Text   string `json:"text"`
+			RoomID       string              `json:"room_id"`
+			Text         string              `json:"text"`
+			ReplyToID    *string             `json:"reply_to_id,omitempty"`
+			InlineQuotes []state.InlineQuote `json:"inline_quotes,omitempty"`
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.store.SetDraftFor(ctx, p.RoomID, p.Text)
-		if d := r.demoRef(); d != nil {
-			d.setDraft(p.RoomID, p.Text)
+		if p.ReplyToID != nil || p.InlineQuotes != nil {
+			replyID := ""
+			if p.ReplyToID != nil {
+				replyID = *p.ReplyToID
+			}
+			r.store.SetDraftWithMetaFor(ctx, p.RoomID, p.Text, replyID, p.InlineQuotes)
+			if d := r.demoRef(); d != nil {
+				d.setDraftWithMeta(p.RoomID, p.Text, replyID, p.InlineQuotes)
+			}
+		} else {
+			r.store.SetDraftFor(ctx, p.RoomID, p.Text)
+			if d := r.demoRef(); d != nil {
+				d.setDraft(p.RoomID, p.Text)
+			}
 		}
 		return map[string]any{"room_id": p.RoomID, "seq": r.store.DraftSeq(p.RoomID)}, "", nil
 
@@ -2280,19 +2308,22 @@ func (r *Runtime) buildRoomDetailScope(snap state.Snapshot, demo *demoState, roo
 		}
 	}
 	msgs, hasMore := r.store.RoomMessages(roomID)
+	draftMeta := r.store.GetDraftMeta(roomID)
 	var roomsForAvatars []api.RoomListItem
 	if roomCopy != nil {
 		roomsForAvatars = []api.RoomListItem{*roomCopy}
 	}
 	return RoomDetailScopeDTO{
-		RoomID:       roomID,
-		Room:         roomCopy,
-		Messages:     nonNilSlice(msgs),
-		HasMore:      hasMore,
-		Draft:        r.store.GetDraft(roomID),
-		RunStatuses:  r.store.RoomRunStatuses(roomID),
-		RunningTasks: r.store.RunningTasksForRoom(roomID),
-		ActorAvatars: BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
+		RoomID:              roomID,
+		Room:                roomCopy,
+		Messages:            nonNilSlice(msgs),
+		HasMore:             hasMore,
+		Draft:               r.store.GetDraft(roomID),
+		DraftReplyToID:      draftMeta.ReplyToID,
+		RetractedMessageIDs: r.store.RetractedMessageIDs(roomID),
+		RunStatuses:         r.store.RoomRunStatuses(roomID),
+		RunningTasks:        r.store.RunningTasksForRoom(roomID),
+		ActorAvatars:        BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
 	}
 }
 
@@ -2425,6 +2456,24 @@ func classifyErrorCode(err error) string {
 		return "NOT_FOUND"
 	default:
 		return "ACTION_FAILED"
+	}
+}
+
+func toRetractedMessageEventDTO(ev state.RetractedMessageEvent) RetractedMessageEventDTO {
+	return RetractedMessageEventDTO{
+		WorkspaceScope:       ev.WorkspaceScope,
+		WorkspaceGeneration:  ev.WorkspaceGeneration,
+		RoomID:               ev.RoomID,
+		MessageIDs:           nonNilSlice(ev.MessageIDs),
+		DraftCleared:         ev.DraftCleared,
+		DraftText:            ev.DraftText,
+		DraftReplyToID:       ev.DraftReplyToID,
+		DraftReplyCleared:    ev.DraftReplyCleared,
+		OutboxUpdatedCount:   ev.OutboxUpdatedCount,
+		OutboxDroppedCount:   ev.OutboxDroppedCount,
+		PinsRemovedCount:     ev.PinsRemovedCount,
+		TimelineRemovedCount: ev.TimelineRemovedCount,
+		CacheScrubError:      ev.CacheScrubError,
 	}
 }
 

@@ -473,16 +473,21 @@ func TestAirlockIssue3120R6AndR10HTTPTransportBoundary(t *testing.T) {
 	t.Run("positive_benign_and_auth_headers_allowed", func(t *testing.T) {
 		t.Parallel()
 		googleKey := strings.Join([]string{"AIza", "SyTestFakeGoogleKey0123456789012345"}, "")
-		h := jsonHdr(
-			[2]string{"Authorization", "Bearer " + openAIKey},
-			[2]string{"X-Api-Key", openAIKey},
-			[2]string{"X-Goog-Api-Key", googleKey},
-			[2]string{"OpenAI-Organization", "org-123456"},
-			[2]string{"Anthropic-Beta", "prompt-caching-2024-07-31"},
-			[2]string{"Anthropic-Version", "2023-06-01"},
-			[2]string{"X-Request-Id", "req-12345"},
-		)
-		assertRawRequestStatusBothTransports(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", h, cleanChat, http.StatusOK, 1)
+		// Strict mode (#3265 P1-7) allows at most one provider auth header per request.
+		for _, authHdr := range [][2]string{
+			{"Authorization", "Bearer " + openAIKey},
+			{"X-Api-Key", openAIKey},
+			{"X-Goog-Api-Key", googleKey},
+		} {
+			h := jsonHdr(
+				authHdr,
+				[2]string{"OpenAI-Organization", "org-123456"},
+				[2]string{"Anthropic-Beta", "prompt-caching-2024-07-31"},
+				[2]string{"Anthropic-Version", "2023-06-01"},
+				[2]string{"X-Request-Id", "req-12345"},
+			)
+			assertRawRequestStatusBothTransports(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", h, cleanChat, http.StatusOK, 1)
+		}
 	})
 
 	t.Run("blocked_url_paths_with_redacted_audit", func(t *testing.T) {

@@ -280,18 +280,22 @@ type BreakerTargetState struct {
 
 // BreakerAlert is an operator-facing active alert emitted when a domain/service trips.
 type BreakerAlert struct {
-	Target            string            `json:"target"`
-	Reason            BreakerTripReason `json:"reason"`
-	RequestsLastMin   int               `json:"requests_last_minute"`
-	RequestsLastHour  int               `json:"requests_last_hour"`
-	LimitPerMin       int               `json:"limit_per_minute"`
-	LimitPerHour      int               `json:"limit_per_hour"`
-	ConsecutiveErrors int               `json:"consecutive_errors"`
-	LastStatusCode    int               `json:"last_status_code,omitempty"`
-	TrippedAt         string            `json:"tripped_at"`
-	CooldownUntil     string            `json:"cooldown_until"`
-	ShouldNotify      bool              `json:"should_notify,omitempty"`
-	CanManualReset    bool              `json:"can_manual_reset"`
+	Target               string            `json:"target"`
+	State                string            `json:"state"`
+	Kind                 string            `json:"kind"`
+	Reason               BreakerTripReason `json:"reason"`
+	RequestsLastMin      int               `json:"requests_last_minute"`
+	RequestsLastHour     int               `json:"requests_last_hour"`
+	LimitPerMin          int               `json:"limit_per_minute"`
+	LimitPerHour         int               `json:"limit_per_hour"`
+	ConsecutiveErrors    int               `json:"consecutive_errors"`
+	LastStatusCode       int               `json:"last_status_code,omitempty"`
+	TrippedAt            string            `json:"tripped_at"`
+	CooldownUntil        string            `json:"cooldown_until"`
+	RetryAfterUntil      string            `json:"retry_after_until,omitempty"`
+	ShouldNotify         bool              `json:"should_notify,omitempty"`
+	CanManualReset       bool              `json:"can_manual_reset"`
+	ManualResumeRequired bool              `json:"manual_resume_required"`
 }
 
 // AuditRecord stores one secret-free Auto-review evaluation entry.

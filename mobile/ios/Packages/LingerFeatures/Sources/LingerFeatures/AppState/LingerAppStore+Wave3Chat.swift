@@ -73,6 +73,9 @@ extension LingerAppStore {
         homeTab = .feed
         closedSessions.removeAll()
         draftReplies.removeAll()
+        inlineQuotesByRoom.removeAll()
+        retractedNoticesByRoom.removeAll()
+        retractedMessageIdsByRoom.removeAll()
         newSessionActorID = nil
         roomsInitialSearchQuery = ""
         showRoomCreateSheet = false
@@ -189,14 +192,52 @@ extension LingerAppStore {
 
     func updateDraft(roomId: String, text: String, workspace: WorkspaceLease) {
         guard workspace === currentWorkspace else { return }
+        let withdrawnIds = retractedMessageIdsByRoom[roomId] ?? []
+        let reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft: text,
+            replyTarget: draftReplies[roomId],
+            inlineQuotes: inlineQuotesByRoom[roomId] ?? [],
+            withdrawnIds: withdrawnIds
+        )
+        let effectiveText = reconciled.nextDraft
+        let activeQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(body: effectiveText, quotes: reconciled.nextInlineQuotes)
+        if activeQuotes.isEmpty {
+            inlineQuotesByRoom.removeValue(forKey: roomId)
+        } else {
+            inlineQuotesByRoom[roomId] = activeQuotes
+        }
+        if reconciled.replyCleared {
+            draftReplies.removeValue(forKey: roomId)
+        }
+        let activeReplyId = reconciled.nextReplyTarget?.id ?? ""
         let key = draftStorageKey(for: roomId)
-        isolation.scopedDrafts.edit(key: key, text: text)
+        isolation.scopedDrafts.edit(key: key, text: effectiveText)
+        persistRoomQuoteMeta(
+            roomId: roomId,
+            replyTarget: reconciled.nextReplyTarget,
+            inlineQuotes: activeQuotes
+        )
         draftRevision &+= 1
+        let encodedQuotes: [JSONValue] = activeQuotes.map { q in
+            var obj: [String: JSONValue] = [
+                "message_id": .string(q.messageId),
+                "text": .string(q.text),
+            ]
+            if !q.sourceText.isEmpty {
+                obj["source_text"] = .string(q.sourceText)
+            }
+            return .object(obj)
+        }
         Task {
             guard workspace === currentWorkspace else { return }
             _ = await dispatchWorkspace(
                 type: "rooms.setDraft",
-                payload: .object(["room_id": .string(roomId), "text": .string(text)]),
+                payload: .object([
+                    "room_id": .string(roomId),
+                    "text": .string(effectiveText),
+                    "reply_to_id": .string(activeReplyId),
+                    "inline_quotes": .array(encodedQuotes),
+                ]),
                 workspace: workspace
             )
         }
@@ -247,6 +288,7 @@ extension LingerAppStore {
         if let focusMessageId, !focusMessageId.isEmpty {
             _ = focusCoordinator.requestFocus(roomId: roomId, messageId: focusMessageId)
         }
+        hydratePersistedRoomQuoteMetaIfNeeded(roomId: roomId)
         let loadError = await refreshRoomDetail(roomId: roomId, loadFromServer: true)
         guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
         if let focusMessageId, !focusMessageId.isEmpty,
@@ -402,6 +444,7 @@ extension LingerAppStore {
             return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
         }
         if var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey), detail.roomId == roomId {
+            let previousMessages = roomDetailsById[roomId]?.messages ?? []
             roomAttachmentOwners[roomId] = workspace
             // Preserve local failed messages so user can retry without them vanishing on refresh.
             if let existing = roomDetailsById[roomId] {
@@ -415,8 +458,13 @@ extension LingerAppStore {
                 let existingIds = Set(detail.messages.map(\.id))
                 detail.messages.append(contentsOf: localExtra.filter { !existingIds.contains($0.id) })
             }
+            let knownWithdrawn = (retractedMessageIdsByRoom[roomId] ?? []).union(Set(detail.retractedMessageIds))
+            if !knownWithdrawn.isEmpty {
+                detail.messages = RetractedQuoteGuard.scrubRoomMessages(detail.messages, withdrawnIds: knownWithdrawn)
+            }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
+            reconcileRoomDetailRetractions(roomId: roomId, previousMessages: previousMessages, nextDetail: detail)
             reconcileRunStopRetryState(forRoomId: roomId)
             return loadError
         }
@@ -498,9 +546,61 @@ extension LingerAppStore {
     ) async {
         guard workspace === currentWorkspace else { return }
         let generation = hubGeneration
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withdrawnIds = retractedMessageIdsByRoom[roomId] ?? []
+        let persistedMeta: PersistedDraftQuoteMeta? = {
+            guard draftReplies[roomId] == nil, (inlineQuotesByRoom[roomId] ?? []).isEmpty else { return nil }
+            return isolation.scopedDrafts.openQuoteMeta(key: draftStorageKey(for: roomId))
+        }()
+        let stagedReply = draftReplies[roomId] ?? persistedMeta?.replyTarget
+        let stagedQuotes = (inlineQuotesByRoom[roomId] ?? []).isEmpty
+            ? (persistedMeta?.inlineQuotes ?? [])
+            : (inlineQuotesByRoom[roomId] ?? [])
+        let reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft: text,
+            replyTarget: stagedReply,
+            inlineQuotes: stagedQuotes,
+            withdrawnIds: withdrawnIds,
+            fallbackReplyToId: persistedMeta?.effectiveReplyToId ?? ""
+        )
+        let trimmed = reconciled.nextDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveReplyId: String? = {
+            if let explicit = replyToId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty,
+               !withdrawnIds.contains(explicit)
+            {
+                return explicit
+            }
+            if let targetId = reconciled.nextReplyTarget?.id.trimmingCharacters(in: .whitespacesAndNewlines),
+               !targetId.isEmpty,
+               !withdrawnIds.contains(targetId)
+            {
+                return targetId
+            }
+            return nil
+        }()
+        let activeQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(body: trimmed, quotes: reconciled.nextInlineQuotes)
         let currentUploads = pendingUploads(for: roomId)
+        if (reconciled.draftChanged || reconciled.replyCleared || (replyToId != nil && effectiveReplyId == nil))
+            && trimmed.isEmpty && currentUploads.isEmpty
+        {
+            inlineQuotesByRoom.removeValue(forKey: roomId)
+            draftReplies.removeValue(forKey: roomId)
+            let draftKey = draftStorageKey(for: roomId)
+            isolation.scopedDrafts.edit(key: draftKey, text: "")
+            isolation.scopedDrafts.setQuoteMeta(key: draftKey, meta: nil)
+            retractedNoticesByRoom[roomId] = RetractedQuoteNoticeState(
+                roomId: roomId,
+                kind: .draftQuoteCleared,
+                retractedMessageIds: withdrawnIds
+            )
+            draftRevision &+= 1
+            return
+        }
         guard isComposerSendEnabled(draft: trimmed, uploads: currentUploads) else { return }
+        inlineQuotesByRoom.removeValue(forKey: roomId)
+        draftReplies.removeValue(forKey: roomId)
+        retractedNoticesByRoom.removeValue(forKey: roomId)
+        isolation.scopedDrafts.setQuoteMeta(key: draftStorageKey(for: roomId), meta: nil)
 
         let readyUploads = currentUploads.filter { $0.status == .uploaded && !($0.uploadId?.isEmpty ?? true) }
         let uploadIds = readyUploads.compactMap(\.uploadId)
@@ -538,7 +638,7 @@ extension LingerAppStore {
                 author: author,
                 rawMessage: trimmed,
                 attachments: attachments,
-                replyToMessageId: replyToId,
+                replyToMessageId: effectiveReplyId,
                 createdAt: ISO8601DateFormatter().string(from: Date())
             )
             demoLocalSentMessagesByRoom[roomId, default: []].append(sent)
@@ -554,8 +654,20 @@ extension LingerAppStore {
             "text": .string(trimmed),
             "observe_delivery": .bool(true),
         ]
-        if let replyToId, !replyToId.isEmpty {
-            payload["reply_to_id"] = .string(replyToId)
+        if let effectiveReplyId, !effectiveReplyId.isEmpty {
+            payload["reply_to_id"] = .string(effectiveReplyId)
+        }
+        if !activeQuotes.isEmpty {
+            payload["inline_quotes"] = .array(activeQuotes.map { q in
+                var obj: [String: JSONValue] = [
+                    "message_id": .string(q.messageId),
+                    "text": .string(q.text),
+                ]
+                if !q.sourceText.isEmpty {
+                    obj["source_text"] = .string(q.sourceText)
+                }
+                return .object(obj)
+            })
         }
         if !uploadIds.isEmpty {
             payload["upload_ids"] = .array(uploadIds.map { .string($0) })
@@ -575,6 +687,14 @@ extension LingerAppStore {
                 // Only an explicit zero-value message acknowledges the native outbox.
                 showToast(TownL10n.string("helpers_detail_queued_offline_toast", language: languagePreference))
             }
+        } else if resp.code == "QUOTED_MESSAGE_WITHDRAWN" {
+            completeSend()
+            retractedNoticesByRoom[roomId] = RetractedQuoteNoticeState(
+                roomId: roomId,
+                kind: .draftQuoteCleared,
+                retractedMessageIds: retractedMessageIdsByRoom[roomId] ?? []
+            )
+            draftRevision &+= 1
         } else {
             finishSend(false)
             let author = ActorRefDTO(
@@ -589,7 +709,7 @@ extension LingerAppStore {
                 roomId: roomId,
                 author: author,
                 rawMessage: trimmed,
-                replyToMessageId: replyToId,
+                replyToMessageId: effectiveReplyId,
                 createdAt: ISO8601DateFormatter().string(from: Date()),
                 sendFailed: true
             )

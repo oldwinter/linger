@@ -238,6 +238,8 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.assistantStopReason = ""
 			t.lengthTruncated = false
 			t.truncatedReason = ""
+			t.invalidToolCall = false
+			t.rawToolCallLeak = false
 			t.aborted = false
 			t.compactionAbortRequested = false
 		}
@@ -598,6 +600,7 @@ func (t *piTurn) noteFailure(message string) {
 	t.lengthTruncated = false
 	t.truncatedReason = ""
 	t.invalidToolCall = false
+	t.rawToolCallLeak = false
 	t.failureCode = failureCode
 	t.diagnostics = diagnostics
 	t.mu.Unlock()
@@ -754,6 +757,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		fallbackModel = t.proc.modelID()
 		endpoints = t.proc.providerEndpoints
 	}
+	pinnedModel := t.pinnedModel()
 	t.mu.Lock()
 	requestMaxTokens := t.requestMaxTokens
 	t.requestMaxTokens = 0
@@ -789,6 +793,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.lengthTruncated = false
 		t.truncatedReason = ""
 		t.invalidToolCall = false
+		t.rawToolCallLeak = false
 		t.aborted = message.StopReason == "aborted"
 		switch {
 		case message.StopReason == "error":
@@ -804,6 +809,15 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			if t.failure == "" {
 				t.failure = "Pi assistant message stopped: " + message.StopReason
 			}
+		case message.StopReason == "stop" &&
+			!t.oneShot &&
+			!hadOpenCompositions &&
+			!piMessageHasToolCall(message.Content) &&
+			piIsLocalRawToolCallModel(t.localEngine, pinnedModel, message.Provider, message.Model) &&
+			piHasUnrecoveredRawToolCall(rawText):
+			t.rawToolCallLeak = true
+			t.failure = piRawToolCallFailureText
+			t.diagnostics.Code = "invalid_tool_call"
 		case message.StopReason == "length" && !t.prefillOnly:
 			t.lengthTruncated = true
 			isOverflow := piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens)

@@ -185,8 +185,42 @@ func IsIgnoredDirName(name string) bool {
 	return strings.HasPrefix(trimmed, ".")
 }
 
+// isWindowsReservedDeviceName reports whether a path segment matches a
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN, CONOUT,
+// CONIN$, CONOUT$, COM0-COM9, LPT0-LPT9, including Win32 superscript digits
+// 1-3), bare or with extensions, colons, or trailing ASCII spaces/dots before
+// the stem.
+func isWindowsReservedDeviceName(seg string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(seg), ". ")
+	if trimmed == "" {
+		return false
+	}
+	stem, _, _ := strings.Cut(trimmed, ".")
+	stem, _, _ = strings.Cut(stem, ":")
+	stem = strings.TrimRight(stem, " ")
+	upper := strings.ToUpper(stem)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL", "CONIN", "CONOUT", "CONIN$", "CONOUT$":
+		return true
+	}
+	runes := []rune(upper)
+	if len(runes) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		d := runes[3]
+		return (d >= '0' && d <= '9') || d == '\u00b9' || d == '\u00b2' || d == '\u00b3'
+	}
+	return false
+}
+
 // IsMarkdownFile reports whether a filename is an indexable Markdown note.
 func IsMarkdownFile(name string) bool {
+	if name == "" || strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(name, `\`, "/"), "/") {
+		if isWindowsReservedDeviceName(seg) {
+			return false
+		}
+	}
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" || strings.HasPrefix(lower, ".") {
 		return false
@@ -557,6 +591,12 @@ func ValidateRelativePath(raw string) (string, error) {
 		if strings.HasPrefix(trimmed, ".") || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
 			return "", newVaultError(ErrCodeSensitivePath, "Hidden or ignored vault paths are not accessible.", http.StatusForbidden)
 		}
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
+		}
+		if isWindowsReservedDeviceName(seg) {
+			return "", newVaultError(ErrCodeInvalidPath, "Reserved Windows device names are not allowed in vault paths.", http.StatusBadRequest)
+		}
 		cleanParts = append(cleanParts, seg)
 	}
 	normalized := path.Join(cleanParts...)
@@ -683,6 +723,12 @@ func SafeResolveFile(rootReal, relPath string, exclude ...string) (string, strin
 	for _, seg := range strings.Split(canonRel, "/") {
 		trimmed := strings.TrimSpace(seg)
 		winTrimmed := strings.TrimRight(trimmed, ". ")
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return "", "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
+		}
+		if isWindowsReservedDeviceName(seg) {
+			return "", "", newVaultError(ErrCodeInvalidPath, "Reserved Windows device names are not allowed in vault paths.", http.StatusBadRequest)
+		}
 		if isSensitiveVaultPath(seg) || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
 			return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
 		}

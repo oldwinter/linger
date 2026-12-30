@@ -120,6 +120,15 @@ func (s *Service) CreateMessageWithTxGuard(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
+	if id := request.TargetComputerId; id != nil {
+		if err := lockMessageComputer(ctx, queries, actor, *id); err != nil {
+			return idempotency.Result{}, err
+		}
+		// Task promotion and Live turns have independent execution authorities.
+		if taskInputTarget != nil || content.voiceLiveTurn != nil {
+			return idempotency.Result{}, ErrTargetComputerMismatch
+		}
+	}
 	// Canonical order: Room memberships of the Actors this Message names, then
 	// the Room, then every existing Document this Message references or
 	// attaches. Upload attachments create new Documents in this
@@ -277,6 +286,7 @@ func (s *Service) CreateMessageWithTxGuard(
 		ID: messageID, TenantID: room.TenantID, RoomID: room.ID, Author: actor,
 		DeliveryMode:      deliveryMode,
 		RuntimeDirectives: content.runtimeDirectives,
+		TargetComputerID:  request.TargetComputerId,
 		CancelGoal:        cancelGoal,
 		Content:           messagecreation.Content{RawMessage: content.rawMessage, Segments: segments},
 		ContextMessageIDs: content.contextMessageIDs, Attachments: attachments,
@@ -333,6 +343,22 @@ func (s *Service) CreateMessageWithTxGuard(
 	published, err := messagecreation.Publish(ctx, queries, message)
 	if err != nil {
 		return idempotency.Result{}, err
+	}
+	// Flush the deferred Room Event trigger to resolve all intended and implicit recipients.
+	// Roll back the entire event and its queue if even one would run elsewhere.
+	if id := request.TargetComputerId; id != nil {
+		if err := queries.FlushRoomMessageRecipients(ctx); err != nil {
+			return idempotency.Result{}, err
+		}
+		matched, err := queries.MessageDeliveredOnlyToComputer(ctx, store.MessageDeliveredOnlyToComputerParams{
+			TenantID: room.TenantID, OwnerActorID: actor.ID, ComputerID: *id, MessageID: messageID,
+		})
+		if err != nil {
+			return idempotency.Result{}, err
+		}
+		if !matched {
+			return idempotency.Result{}, ErrTargetComputerMismatch
+		}
 	}
 	if err := maybeAutoTitleSideChat(ctx, queries, room, actor, content.rawMessage); err != nil {
 		return idempotency.Result{}, err

@@ -677,6 +677,24 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.companionStatus = compStatus
 	// Clone slices so post-unlock cache upserts cannot race with store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
+	for i := range s.rooms {
+		rm := &s.rooms[i]
+		if rm.LatestMessage == nil {
+			continue
+		}
+		tombstones := s.retractedMessages[rm.ID]
+		if isRetractedMessageKind(rm.LatestMessage.MessageKind) || tombstones[rm.LatestMessage.ID] {
+			if rm.LatestMessage.ID != "" {
+				s.recordRetractedIDLocked(rm.ID, rm.LatestMessage.ID)
+			}
+			msgs := s.roomMessages[rm.ID]
+			if len(msgs) > 0 {
+				rm.LatestMessage = latestMessageSummaryFrom(msgs[len(msgs)-1])
+			} else {
+				rm.LatestMessage = nil
+			}
+		}
+	}
 	if roomActivityLoaded {
 		s.mergeHostRefreshRunsLocked(activeRuns, failedRunStatusRooms, roomPreGetSeq, activityPreGetSeq, sameTenant)
 		s.runningTasks = runningTasks
@@ -739,7 +757,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	for roomID, msgs := range scannedMsgs {
 		// The legacy inbox scan can finish after a newer detail page.
 		if roomID != s.roomBodies.current {
-			s.roomMessages[roomID] = msgs
+			s.roomMessages[roomID] = s.filterMessagesAgainstTombstonesLocked(roomID, msgs)
 		}
 	}
 	s.rebuildPendingDecisionsLocked()
@@ -785,7 +803,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if superseded {
 			return supSession, supErr
 		}
-		_ = cs.UpsertRooms(ctx, rooms)
+		_ = s.writeRoomsToCache(ctx, session, cs, rooms)
 		_ = cs.UpsertWorkItems(ctx, workItems)
 		if tenantID != "" {
 			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)

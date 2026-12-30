@@ -21359,6 +21359,8 @@ export interface components {
       run_id?: string;
     };
     Message: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
@@ -22006,6 +22008,8 @@ export interface components {
       status: "canceled" | "not_running";
     };
     RoomQueuedMessage: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       message_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
       raw_message: string;
@@ -22556,6 +22560,8 @@ export interface components {
     };
     /** @description context_message_ids are optional context and never satisfy the Message content requirement by themselves. raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is non-empty. */
     MessageCreateRequest: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       /** @description Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED. */
       expected_membership?: {
         actor_id: components["schemas"]["Id"];
@@ -28469,7 +28475,10 @@ export interface components {
         | "minute_quota_exceeded"
         | "hour_quota_exceeded"
         | "consecutive_429_403"
-        | "upstream_rate_limited";
+        | "upstream_rate_limited"
+        | "explicit_denial"
+        | "transient_limit"
+        | "consecutive_upstream_error";
       requests_last_minute: number;
       requests_last_hour: number;
       limit_per_minute: number;
@@ -28480,6 +28489,13 @@ export interface components {
       cooldown_until: string;
       can_manual_reset: boolean;
       source?: string;
+      /** @enum {string} */
+      state?: "halted" | "cooldown";
+      /** @enum {string} */
+      kind?: "explicit_denial" | "rate_limit_cooldown" | "transient_halt";
+      /** Format: date-time */
+      retry_after_until?: string;
+      manual_resume_required?: boolean;
     };
     AutoReviewBreakerTargetState: {
       target: string;

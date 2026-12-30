@@ -332,12 +332,12 @@ func SafeAppendInboxFile(
 	if err != nil {
 		return "", 0, false, err
 	}
-	trimmedRel := strings.TrimSpace(rawRelPath)
+	relTarget := rawRelPath
 	// Strip a redundant leading "<writableSubpath>/" prefix if caller included it.
-	if strings.HasPrefix(trimmedRel, normSub+"/") {
-		trimmedRel = strings.TrimPrefix(trimmedRel, normSub+"/")
+	if strings.HasPrefix(relTarget, normSub+"/") {
+		relTarget = strings.TrimPrefix(relTarget, normSub+"/")
 	}
-	normTarget, err := ValidateRelativePath(trimmedRel)
+	normTarget, err := ValidateRelativePath(relTarget)
 	if err != nil {
 		var ve *VaultError
 		if errors.As(err, &ve) && ve.Code == ErrCodeInvalidPath {
@@ -404,6 +404,19 @@ func safeAppendInboxUnlocked(
 		if exists {
 			if isFileInfoLinkOrReparse(existingInfo) || !existingInfo.Mode().IsRegular() {
 				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, reparse point, or non-regular file.", http.StatusForbidden)
+			}
+			chkFile, chkErr := targetDirRoot.Open(targetBase)
+			if chkErr != nil {
+				if errors.Is(chkErr, os.ErrNotExist) {
+					continue
+				}
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(chkErr, "Cannot inspect target file"), http.StatusForbidden)
+			}
+			chkInfo, chkStatErr := chkFile.Stat()
+			chkSingle := chkStatErr == nil && chkInfo.Mode().IsRegular() && singleLinkFile(chkFile)
+			_ = chkFile.Close()
+			if !chkSingle {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, hardlink, or non-regular file.", http.StatusForbidden)
 			}
 			if mode == "create_only" {
 				return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)

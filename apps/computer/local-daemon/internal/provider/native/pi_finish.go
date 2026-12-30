@@ -36,6 +36,8 @@ const (
 	piDetachedReaperPollCeiling = 500 * time.Millisecond
 	piMaxInvalidToolCallRetries = 2
 	piInvalidToolCallRetryText  = "Your previous tool call failed validation (invalid_tool_call). Retry using only a declared tool name and strictly valid JSON arguments matching its schema, or answer directly without calling a tool."
+	piRawToolCallRetryText      = "Your previous response emitted raw textual <tool_call> markup instead of a structured tool call, or targeted an undeclared tool. Invoke only a currently active declared tool using structured tool calling, or answer directly in plain text."
+	piRawToolCallFailureText    = "Pi local model emitted unrecovered raw tool_call markup"
 )
 
 var (
@@ -206,13 +208,20 @@ func (t *piTurn) drive(prompt string) {
 			t.timing("pi.agent_settled")
 			if !t.oneShot && t.runCtx.Err() == nil && t.proc.alive() && invalidToolCallRetries < piMaxInvalidToolCallRetries {
 				t.mu.Lock()
-				retryToolCall := t.invalidToolCall && !t.aborted && t.steering == nil
+				retryInvalid := t.invalidToolCall && !t.aborted && t.steering == nil
+				retryRawLeak := t.rawToolCallLeak && !t.aborted && t.steering == nil
 				t.mu.Unlock()
-				if retryToolCall {
+				if retryInvalid || retryRawLeak {
 					invalidToolCallRetries++
-					t.timing("pi.invalid_tool_call_retry", "attempt", invalidToolCallRetries)
+					retryPrompt := piInvalidToolCallRetryText
+					if retryRawLeak {
+						t.timing("pi.raw_tool_call_retry", "attempt", invalidToolCallRetries)
+						retryPrompt = piRawToolCallRetryText
+					} else {
+						t.timing("pi.invalid_tool_call_retry", "attempt", invalidToolCallRetries)
+					}
 					t.resetForContinuation()
-					if err := t.sendContinuationPrompt(piInvalidToolCallRetryText); err != nil {
+					if err := t.sendContinuationPrompt(retryPrompt); err != nil {
 						settled = false
 						status, failure = statusFailed, err.Error()
 						if errors.Is(err, ErrPiModelAuthenticationRequired) {
