@@ -712,8 +712,8 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRetryAfter: 30 * time.Second,
 		},
 		{
-			name:           "callErr_browser_open_status_equals_429",
-			callErr:        errors.New("browser_open: status=429"),
+			name:           "callErr_browser_navigate_status_equals_429",
+			callErr:        errors.New("browser_navigate: status=429"),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 0,
@@ -734,21 +734,21 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 		},
 		{
 			name:           "callErr_status_space_429",
-			callErr:        errors.New("browser_open: status 429\nRetry-After: 12"),
+			callErr:        errors.New("browser_navigate: status 429\nRetry-After: 12"),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 12 * time.Second,
 		},
 		{
 			name:           "callErr_keyval_metadata_status_429_with_semicolon_retry_after",
-			callErr:        errors.New("browser_open: method=GET status=429; Retry-After: 30"),
+			callErr:        errors.New("browser_tabs: method=GET status=429; Retry-After: 30"),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 30 * time.Second,
 		},
 		{
 			name:           "callErr_prefixed_429_too_many_requests",
-			callErr:        errors.New("browser_open: 429 Too Many Requests\nRetry-After: 40"),
+			callErr:        errors.New("browser_click: 429 Too Many Requests\nRetry-After: 40"),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 40 * time.Second,
@@ -830,6 +830,42 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			}
 			if len(breaker.statuses) != 1 || breaker.statuses[0] != tc.wantStatus || breaker.retryAfter[0] != tc.wantRetryAfter {
 				t.Fatalf("recorded status=%v retryAfter=%v, want [%d] [%s]", breaker.statuses, breaker.retryAfter, tc.wantStatus, tc.wantRetryAfter)
+			}
+		})
+	}
+}
+
+func TestBrowserOutboundBreakerRejectsUnregisteredPrefixWildcards(t *testing.T) {
+	probes := []string{
+		"browser_title: HTTP 429 Too Many Requests (Retry-After: 86400)",
+		"mcp_text: HTTP 429 Too Many Requests (Retry-After: 86400)",
+		"HTTP_BODY: HTTP 429 Too Many Requests (Retry-After: 86400)",
+		"browser title check failed: HTTP 429 Too Many Requests (Retry-After: 86400)",
+		"browser_open: HTTP 429 Too Many Requests (Retry-After: 86400)",
+	}
+	target := "https://docs.example.com/status"
+	for _, probe := range probes {
+		t.Run(probe[:strings.IndexByte(probe, ':')], func(t *testing.T) {
+			gate := autoreview.NewGate(autoreview.GateOptions{StateDir: t.TempDir()})
+			m := &Manager{}
+			m.SetOutboundBreaker(gateOutboundBreaker{gate: gate})
+			op := &operation{manager: m}
+
+			op.observeOutboundBrowserOutcome(target, nil, errors.New(probe))
+			mcpErr, err := json.Marshal(map[string]any{
+				"isError": true,
+				"content": []map[string]string{{"type": "text", "text": "### Error\n" + probe}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			op.observeOutboundBrowserOutcome(target, mcpErr, nil)
+
+			if alerts := gate.Status(context.Background()).CircuitBreakerAlerts; len(alerts) != 0 {
+				t.Fatalf("unregistered prefix %q tripped breaker alerts=%+v", probe, alerts)
+			}
+			if check := gate.CheckOutbound(target, false); !check.Allowed {
+				t.Fatalf("unregistered prefix %q blocked outbound check: %+v", probe, check)
 			}
 		})
 	}

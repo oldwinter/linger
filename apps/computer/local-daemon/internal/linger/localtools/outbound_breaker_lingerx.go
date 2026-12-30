@@ -22,27 +22,36 @@ type OutboundBreaker interface {
 }
 
 var (
-	browserHTTP429Re               = compileBrowserHTTPStatusRe("429", `too\s+many\s+requests`)
-	browserHTTP401Re               = compileBrowserHTTPStatusRe("401", `unauthorized`)
-	browserHTTP403Re               = compileBrowserHTTPStatusRe("403", `forbidden`)
-	browserHTTP503Re               = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
-	browserHTTP5xxRe               = regexp.MustCompile(`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=)(5[0-9]{2})\b`)
-	retryAfterHeaderRe             = regexp.MustCompile(`(?im)(?:^|[\r\n(,;])\s*"?Retry-After"?\s*[:=]\s*`)
-	browserErrorToolPrefixRe       = regexp.MustCompile(`(?i)^(?:browser|mcp)_[a-z0-9_]+$`)
-	browserErrorCodePrefixRe       = regexp.MustCompile(`^(?:BROWSER|HTTP|MCP|NETWORK|UPSTREAM|RELAY|PROXY|PLAYWRIGHT|CDP)_[A-Z0-9_]+$`)
-	browserErrorTransportWrapperRe = regexp.MustCompile(`(?i)^(?:live\s+browser|native\s+browser|browser(?:\s+[a-z0-9_-]+)?|mcp(?:\s+[a-z0-9_-]+)?|relay(?:\s+[a-z0-9_-]+)?|http|request|fetch|navigation|navigate|playwright|chromium|cdp)(?:\s+[a-z0-9_.-]+){0,4}\s+(?:failed|error|rejected|aborted)$`)
+	browserHTTP429Re   = compileBrowserHTTPStatusRe("429", `too\s+many\s+requests`)
+	browserHTTP401Re   = compileBrowserHTTPStatusRe("401", `unauthorized`)
+	browserHTTP403Re   = compileBrowserHTTPStatusRe("403", `forbidden`)
+	browserHTTP503Re   = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
+	browserHTTP5xxRe   = regexp.MustCompile(`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=)(5[0-9]{2})\b`)
+	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n(,;])\s*"?Retry-After"?\s*[:=]\s*`)
 )
 
-// allowedTransportErrorPrefixTokens lists the exact known error, browser, and
-// transport single-token prefixes permitted to peel once before anchored HTTP
-// status matching. All unknown single-token prefixes are denied by default.
-var allowedTransportErrorPrefixTokens = buildStringSet(
+// allowedBrowserErrorPrefixes is a strictly closed, wildcard-free set of
+// normalized prefixes permitted to peel once before anchored HTTP status
+// matching, complementing the authoritative browserTools (manager.go) and
+// browserReadTools (browser.go) registries. Any unregistered prefix is denied.
+var allowedBrowserErrorPrefixes = buildStringSet(
+	// Internal Playwright browser tools referenced in localtools beyond browserTools.
+	"browser_navigate_forward", "browser_evaluate", "browser_run_code",
+	// Exact JS / Playwright / DOM error classes.
 	"error", "typeerror", "rangeerror", "fetcherror", "networkerror",
 	"httperror", "browsererror", "protocolerror", "timeouterror",
-	"aborterror", "domexception", "playwright", "chromium", "cdp",
-	"mcp", "http", "https", "fetch", "network", "transport", "relay",
-	"proxy", "upstream", "browser", "live_browser", "native_browser",
-	"agent_browser",
+	"aborterror", "domexception",
+	// Exact localtools / transport error codes (no BROWSER_* / HTTP_* / MCP_* wildcards).
+	"browser_error", "browser_unavailable", "browser_failed", "browser_timeout",
+	"browser_busy", "browser_disconnected", "browser_connection_failed",
+	"browser_connection_timeout", "http_error", "network_error", "upstream_error",
+	"relay_error", "proxy_error", "mcp_error", "playwright_error", "cdp_error",
+	// Exact transport / browser failure phrases (no wildcard word spans).
+	"live browser failed", "native browser call failed", "browser call failed",
+	"browser navigation failed", "browser request failed", "browser error",
+	"http request failed", "http request rejected", "http error",
+	"request failed", "request rejected", "fetch failed", "navigation failed",
+	"playwright error", "mcp call failed", "relay error", "relay failed",
 )
 
 func buildStringSet(items ...string) map[string]struct{} {
@@ -633,12 +642,23 @@ func isBrowserTransportErrorPrefix(prefix string) bool {
 	if prefix == "" || strings.Contains(prefix, ":") {
 		return false
 	}
-	if _, ok := allowedTransportErrorPrefixTokens[strings.ToLower(prefix)]; ok {
+	normalized := normalizeBrowserErrorPrefix(prefix)
+	if normalized == "" {
+		return false
+	}
+	if browserTools[normalized] || browserReadTools[normalized] {
 		return true
 	}
-	return browserErrorToolPrefixRe.MatchString(prefix) ||
-		browserErrorCodePrefixRe.MatchString(prefix) ||
-		browserErrorTransportWrapperRe.MatchString(prefix)
+	_, ok := allowedBrowserErrorPrefixes[normalized]
+	return ok
+}
+
+func normalizeBrowserErrorPrefix(prefix string) string {
+	fields := strings.Fields(prefix)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.Join(fields, " "))
 }
 
 func isASCIIWordByte(b byte) bool {
