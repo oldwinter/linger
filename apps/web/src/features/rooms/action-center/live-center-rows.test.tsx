@@ -1,14 +1,156 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { expect, it, vi } from "vitest";
 
-import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubActorRef,
+  TeamHubNeedsYouDecisionItem,
+} from "@/features/teamhub/teamhub-types";
 import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import type { TenantRunningTask } from "../use-room-activity";
 import { InboxWaitingWorkItemRow } from "./action-center-items";
-import { LiveCenterWorkItemRow } from "./live-center-rows";
+import {
+  LiveCenterDecisionCard,
+  LiveCenterWorkItemRow,
+} from "./live-center-rows";
+import { DecisionPopoverView } from "./popover-lingerx/views/decision-view";
+import { TrackingPopoverView } from "./popover-lingerx/views/tracking-view";
+
+const timestamp = "2026-12-12T12:00:00Z";
+
+function makeDecision(
+  title: string,
+  snoozed: boolean,
+): TeamHubNeedsYouDecisionItem {
+  return {
+    card: {
+      card_type: "personal_notice",
+      decision_id: "decision",
+      decision_owner: { display_name: "Owner", id: "owner", kind: "human" },
+      intent: "decision_requested",
+      kind: "runtime_permission",
+      requester: { display_name: "Agent", id: "agent", kind: "agent" },
+      status: "pending",
+      title,
+      version: 1,
+    },
+    created_at: timestamp,
+    decision_id: "decision",
+    message_id: "message",
+    room_id: "room",
+    room_kind: "room",
+    room_member_decision_allowed: false,
+    room_name: "Studio",
+    snoozed,
+    snoozed_until: snoozed ? timestamp : undefined,
+  };
+}
+
+it("wraps the expanded presets and keeps the snoozed time outside the action buttons", () => {
+  function card(snoozed: boolean) {
+    return (
+      <MemoryRouter>
+        <LiveCenterDecisionCard
+          decision={makeDecision("Confirm", snoozed)}
+          locale="en"
+          onInspect={vi.fn()}
+          onNavigate={vi.fn()}
+          onSnooze={vi.fn()}
+          onUnsnooze={vi.fn()}
+          roomsById={new Map()}
+          tenantId="tenant"
+        />
+      </MemoryRouter>
+    );
+  }
+  const { rerender } = render(card(false));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Snooze Confirm · Studio" }),
+  );
+  const presets = screen.getByRole("group", { name: "Snooze" });
+  expect(presets.parentElement).toHaveClass(
+    "flex-wrap",
+    "min-w-0",
+    "max-w-full",
+  );
+  expect(presets.parentElement).not.toHaveClass("shrink-0");
+  expect(within(presets).getByRole("button", { name: "Cancel" })).toBeVisible();
+  rerender(card(true));
+  const time = screen.getByText(/Snoozed until/);
+  expect(time.closest("button")).toBeNull();
+  const unsnooze = screen.getByRole("button", {
+    name: "Unsnooze Confirm · Studio",
+  });
+  expect(unsnooze.parentElement).not.toContainElement(time);
+});
+
+it.each([false, true])(
+  "names popover actions by decision and follow-up, with fallbacks (snoozed=%s)",
+  (snoozed) => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const props = {
+      nowMs: Date.parse(timestamp),
+      onSnooze: vi.fn(),
+      onUnsnooze: vi.fn(),
+      roomsById: new Map(),
+      tenantId: "tenant",
+    };
+    function views(title: string, content: string) {
+      return (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <DecisionPopoverView
+                {...props}
+                decision={makeDecision(title, snoozed)}
+                itemKey="decision"
+              />
+              <TrackingPopoverView
+                {...props}
+                item={{
+                  content,
+                  created_at: timestamp,
+                  due_at: timestamp,
+                  id: "follow-up",
+                  kind: "todo",
+                  overdue: false,
+                  revision: 1,
+                  snoozed,
+                  source_ref: "",
+                  updated_at: timestamp,
+                }}
+                itemKey="tracking"
+                onClose={vi.fn()}
+                onNavigate={vi.fn()}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+    }
+    const action = snoozed ? "Unsnooze" : "Snooze";
+    const check = (target: string) => {
+      const button = screen.getByRole("button", {
+        name: `${action} ${target}`,
+      });
+      expect(button.textContent).toBe(action);
+    };
+    const { rerender } = render(views("Confirm", "Send notes"));
+    check("Confirm · Studio");
+    check("Send notes");
+    rerender(views("  ", "  "));
+    check("Studio");
+    check("follow-up");
+  },
+);
 
 function createTestWorkItemEntry(
   overrides: {

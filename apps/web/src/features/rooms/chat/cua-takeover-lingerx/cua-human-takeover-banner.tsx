@@ -22,6 +22,7 @@ import {
   computeCountdownPercent,
   computeDisplayRemainingMs,
   formatRemainingSeconds,
+  type ResolvedRoomHumanTakeoverView,
   resolveEffectiveDelaySeconds,
   resolveRoomHumanTakeoverView,
 } from "./cua-human-takeover-model";
@@ -121,31 +122,45 @@ function CuaHumanTakeoverBannerActions({
  * mouse/keyboard input has paused local computer control for this room.
  * Zero visual noise when unpaused.
  */
-export function CuaHumanTakeoverBanner({
+export function CuaHumanTakeoverBanner(props: CuaHumanTakeoverBannerProps) {
+  const live = useCuaHumanTakeoverState();
+  const { roomId, stateOverride } = props;
+  const state = stateOverride !== undefined ? stateOverride : live.state;
+  if (!state) return null;
+  const view = resolveRoomHumanTakeoverView(state, roomId);
+  if (!view.isVisible && !view.pendingCapsule) return null;
+
+  return (
+    <TakeoverContent
+      {...props}
+      controlsAvailable={stateOverride !== undefined || live.connectedToDaemon}
+      key={JSON.stringify([roomId, view.pauseId])}
+      state={state}
+      view={view}
+    />
+  );
+}
+
+function TakeoverContent({
   className,
+  controlsAvailable,
   onDismissCapsule,
   onKeepControl,
   onRememberCapsule,
   onResumeNow,
   onStopControl,
   roomId,
-  stateOverride,
-}: CuaHumanTakeoverBannerProps) {
+  state,
+  view,
+}: CuaHumanTakeoverBannerProps & {
+  controlsAvailable: boolean;
+  state: CuaHumanTakeoverState;
+  view: ResolvedRoomHumanTakeoverView;
+}) {
   const t = useT();
-  const live = useCuaHumanTakeoverState();
-  const state = stateOverride !== undefined ? stateOverride : live.state;
-  const controlsAvailable =
-    stateOverride !== undefined ? true : live.connectedToDaemon;
-
-  const view = state ? resolveRoomHumanTakeoverView(state, roomId) : null;
-  const isCountdown = Boolean(view?.isCountdown);
-  const isRunningListenerFault = Boolean(view?.isRunningListenerFault);
-  const isVisible = Boolean(view?.isVisible);
-
-  const anchorKey =
-    state && view
-      ? `${roomId ?? ""}:${view.pauseId ?? ""}:${state.stateSeq ?? 0}:${view.status}:${view.remainingMs}:${state.updatedAt}`
-      : "idle";
+  const { isCountdown, isRunningListenerFault, isVisible, pendingCapsule } =
+    view;
+  const anchorKey = `${state.stateSeq ?? 0}:${view.status}:${view.remainingMs}:${state.updatedAt}`;
   const [anchor, setAnchor] = useState(() => ({
     key: anchorKey,
     monoMs: performance.now(),
@@ -178,12 +193,6 @@ export function CuaHumanTakeoverBanner({
       window.clearInterval(timer);
     };
   }, [isCountdown, anchorKey]);
-
-  const pendingCapsule = view?.pendingCapsule ?? null;
-
-  if ((!isVisible && !pendingCapsule) || !state || !view) {
-    return null;
-  }
 
   if (!isVisible && pendingCapsule) {
     return (

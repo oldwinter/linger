@@ -245,8 +245,9 @@ function RoomRealtimeSyncInner({
             : "bg-[var(--app-status-neutral-text)]"
         }`}
       />
-      <span className="hidden sm:inline">{label}</span>
-      <span className="sr-only sm:hidden">{label}</span>
+      <span className="truncate" style={{ maxWidth: "min(26vw, 8rem)" }}>
+        {label}
+      </span>
     </div>
   );
 }

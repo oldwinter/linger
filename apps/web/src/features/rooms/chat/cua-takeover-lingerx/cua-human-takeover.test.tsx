@@ -379,6 +379,51 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
     expect(container.firstChild).toBeNull();
   });
 
+  it("scopes control errors and pending actions to the current room and pause", async () => {
+    const resume = vi.fn().mockResolvedValue({ ok: false });
+    function banner(roomId: string, pauseId: string) {
+      return (
+        <CuaHumanTakeoverBanner
+          onResumeNow={resume}
+          roomId={roomId}
+          stateOverride={{
+            activeOperations: 1,
+            activeRoomIds: ["A", "B"],
+            manualHold: true,
+            paused: true,
+            pauseId,
+            remainingMs: 0,
+            resumeDelayMs: 3000,
+            status: "paused_manual",
+            updatedAt: "2026-12-22T08:00:01Z",
+          }}
+        />
+      );
+    }
+    const { rerender } = render(banner("A", "one"));
+    const button = () => screen.getByTestId("cua-human-takeover-resume-btn");
+    fireEvent.click(button());
+    expect(await screen.findByRole("alert")).toBeVisible();
+    rerender(banner("B", "one"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(button());
+    expect(await screen.findByRole("alert")).toBeVisible();
+    rerender(banner("B", "two"));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    let finishResume: (result: { ok: boolean }) => void;
+    const pending = new Promise<{ ok: boolean }>((resolve) => {
+      finishResume = resolve;
+    });
+    resume.mockReturnValueOnce(pending);
+    fireEvent.click(button());
+    expect(button()).toBeDisabled();
+    rerender(banner("B", "three"));
+    expect(button()).toBeEnabled();
+    await act(async () => finishResume({ ok: false }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("applies real product light/dark/black theme attributes and exercises Keep Control -> Resume Now -> Stop Control (P2-06)", async () => {
     await setLanguage("zh-CN");
     const pausedCountdown: CuaHumanTakeoverState = {

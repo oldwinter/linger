@@ -5281,7 +5281,7 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
 
     // Quick-create unrelated Goal B while Goal A's spawn is in flight!
     const quickInput = screen.getByPlaceholderText(
-      /What goal do you want to move forward next/i,
+      "What goal do you want to focus on?",
     );
     fireEvent.change(quickInput, { target: { value: "Goal B Quick" } });
     fireEvent.submit(quickInput.closest("form")!);

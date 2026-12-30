@@ -15,6 +15,28 @@ import { roomQueryKey, tenantRoomsQueryKey } from "../room-queries";
 import { RoomRealtimeSync } from "./room-realtime-sync";
 
 describe("Room realtime sync", () => {
+  it("shows one compact status label at mobile widths", () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.events.subscribeRoom = ({ onStatusChange }) => {
+      onStatusChange?.("offline");
+      return () => undefined;
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomRealtimeSync roomId="room-1" tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const label = screen.getByText("Offline");
+    expect(label).toBeVisible();
+    expect(label).not.toHaveClass("hidden");
+    expect(label).not.toHaveClass("sr-only");
+    expect(label).toHaveClass("truncate");
+  });
+
   it("reports a sequence only after the Room projection applies it", async () => {
     const fixture = createTestTeamHubRuntime();
     const onAppliedRoomSeq = vi.fn();

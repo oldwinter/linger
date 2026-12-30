@@ -55,6 +55,7 @@ import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy"
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
+import { modelPickerUxMessages } from "../members/model-picker-ux-lingerx/model-picker-ux-lingerx.messages";
 import type {
   TeamHubActorRef,
   TeamHubRoomMember,
@@ -2059,9 +2060,7 @@ export function RoomChatComposerSection({
                   : privacyChannel.kind === "protected"
                     ? t(m.protectedCloud)
                     : privacyChannel.kind === "direct"
-                      ? t(m.directRuntime, {
-                          runtime: privacyChannel.runtimeLabel,
-                        })
+                      ? t(modelPickerUxMessages.simpleFallbackCloudModelName)
                       : computerName
                         ? t(m.mixedCloud)
                         : t(m.unknown)}

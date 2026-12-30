@@ -129,6 +129,7 @@ function renderTrustPage(
 function seedTrustEndpoints(
   runtime: TestTeamHubRuntime,
   status: TrustNetworkStatusResponse = makeStatus(),
+  peer = makePeer(),
 ) {
   runtime.server.on(
     "GET",
@@ -145,7 +146,7 @@ function seedTrustEndpoints(
     "/v0/tenants/{tenantId}/trust-network/peers",
     () => ({
       items: [
-        makePeer(),
+        peer,
         makePeer({
           id: "tpeer_carol",
           display_name: "Carol",
@@ -174,6 +175,33 @@ function seedTrustEndpoints(
 }
 
 describe("TrustNetworkPage", () => {
+  it("wraps long contact and group names and truncates the selected peer within its column", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const name = "UnbreakablePeerDisplayName".repeat(5).slice(0, 120);
+    seedTrustEndpoints(runtime, makeStatus(), makePeer({ display_name: name }));
+    renderTrustPage(runtime);
+
+    const contact = await screen.findByText(name);
+    expect(contact).toHaveClass("min-w-0", "[overflow-wrap:anywhere]");
+    expect(contact.closest("section")?.parentElement).toHaveClass("min-w-0");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Approvals & A2A" }));
+    const peer = await screen.findByRole("combobox", {
+      name: "Trusted contact",
+    });
+    expect(peer.parentElement).toHaveClass("min-w-0");
+    expect(peer).toHaveClass("min-w-0", "w-full", "max-w-full");
+    expect(screen.getByText(name, { exact: false })).toHaveClass(
+      "min-w-0",
+      "truncate",
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Isolated Groups" }));
+    const member = await screen.findByText(name);
+    expect(member.closest("label")).toHaveClass("min-w-0", "max-w-full");
+    expect(member).toHaveClass("min-w-0", "[overflow-wrap:anywhere]");
+  });
+
   it("generates one-time QR invites, enforces SHA-256 owner approval gate, and shows locked isolated groups", async () => {
     const runtime = createTestTeamHubRuntime();
     seedTrustEndpoints(runtime);
