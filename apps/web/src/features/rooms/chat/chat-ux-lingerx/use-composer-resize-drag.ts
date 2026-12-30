@@ -5,8 +5,13 @@ import {
   useCallback,
   useEffect,
   useRef,
+  useSyncExternalStore,
 } from "react";
 
+import {
+  getRoomComposerEditorHeightSnapshot,
+  subscribeRoomComposerEditorHeight,
+} from "../composer-viewport-budget";
 import {
   MIN_COMPOSER_RESIZE_HEIGHT,
   writeComposerCustomHeight,
@@ -44,7 +49,8 @@ export interface ComposerResizeDragState {
  * Pointer/keyboard drag handling for the top-edge resize handle.
  * Lives in the lazy handle chunk; committed/transient height state stays
  * owned by `useComposerResizeViewport` in the parent through callbacks,
- * so every height application goes through `useComposerTextarea`.
+ * while live rendered auto height is synchronized from `useComposerTextarea`
+ * so ARIA, keyboard stepping, and mouse drag share one exact range.
  */
 export function useComposerResizeDrag({
   canResize,
@@ -69,6 +75,11 @@ export function useComposerResizeDrag({
   readonly resetHeight: () => void;
   readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
 }): ComposerResizeDragState {
+  const liveEditorHeight = useSyncExternalStore(
+    subscribeRoomComposerEditorHeight,
+    getRoomComposerEditorHeightSnapshot,
+    () => null,
+  );
   const dragSessionRef = useRef<{
     handleElement: HTMLDivElement | null;
     id: number;
@@ -145,6 +156,11 @@ export function useComposerResizeDrag({
       : customHeight !== null
         ? clampHeight(customHeight)
         : null;
+  const currentAriaHeight =
+    effectiveCustomHeight ??
+    (liveEditorHeight !== null
+      ? clampHeight(liveEditorHeight)
+      : effectiveMinHeight);
 
   const finishDrag = useCallback(
     (event: PointerEvent<HTMLDivElement>, commit: boolean) => {
@@ -187,6 +203,7 @@ export function useComposerResizeDrag({
       const measured =
         textarea.getBoundingClientRect().height ||
         Number.parseFloat(textarea.style.height) ||
+        liveEditorHeight ||
         effectiveMinHeight;
       const startHeight = clampHeight(measured);
       dragSessionIdRef.current += 1;
@@ -207,7 +224,14 @@ export function useComposerResizeDrag({
       textarea.style.transition = "none";
       onDraggingChange(true);
     },
-    [canResize, clampHeight, effectiveMinHeight, onDraggingChange, textareaRef],
+    [
+      canResize,
+      clampHeight,
+      effectiveMinHeight,
+      liveEditorHeight,
+      onDraggingChange,
+      textareaRef,
+    ],
   );
 
   const onPointerMove = useCallback(
@@ -266,7 +290,9 @@ export function useComposerResizeDrag({
       const current =
         effectiveCustomHeight ??
         clampHeight(
-          textarea?.getBoundingClientRect().height || effectiveMinHeight,
+          textarea?.getBoundingClientRect().height ||
+            liveEditorHeight ||
+            effectiveMinHeight,
         );
       if (event.key === "ArrowUp") {
         event.preventDefault();
@@ -290,6 +316,7 @@ export function useComposerResizeDrag({
       clampHeight,
       effectiveCustomHeight,
       effectiveMinHeight,
+      liveEditorHeight,
       resetHeight,
       textareaRef,
     ],
@@ -301,7 +328,7 @@ export function useComposerResizeDrag({
       "aria-orientation": "horizontal",
       "aria-valuemax": maxHeight,
       "aria-valuemin": effectiveMinHeight,
-      "aria-valuenow": effectiveCustomHeight ?? effectiveMinHeight,
+      "aria-valuenow": currentAriaHeight,
       ...(effectiveCustomHeight !== null
         ? { "data-custom-height": "true" as const }
         : {}),

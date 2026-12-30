@@ -25,11 +25,15 @@ import {
   MIN_COMPOSER_RESIZE_HEIGHT,
 } from "./chat-ux-lingerx/chat-ux-preferences";
 import {
+  applyPreviewStripAllocation,
   clearComposerSafeSlotCompression,
   computeComposerViewportBudget,
+  getRoomComposerDesiredCustomHeight,
   observeComposerViewportBudget,
   publishRoomComposerAvailableHeight,
-  recordComposerSafeSlotCompression,
+  publishRoomComposerEditorHeight,
+  recordComposerUncompressedDockVarHeight,
+  setCompactDockPadding,
 } from "./composer-viewport-budget";
 import type { MessageComposerHandle } from "./message-composer";
 import { translate } from "@/i18n/language";
@@ -354,6 +358,7 @@ function useComposerTextareaLayout(
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
+    const highlightContent = highlightContentRef.current;
     if (voiceModeActive || !textarea) return;
     const win = textarea.ownerDocument.defaultView;
     const isRoomComposer = Boolean(
@@ -456,8 +461,18 @@ function useComposerTextareaLayout(
       win?.removeEventListener("resize", applyResize);
       visualViewport?.removeEventListener("resize", applyResize);
       clearComposerSafeSlotCompression(textarea);
+      const dock = textarea.closest<HTMLElement>(".room-composer-dock");
+      const box = textarea.closest<HTMLElement>(".message-composer-box");
+      const previewStrip =
+        box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+      setCompactDockPadding(dock, false);
+      applyPreviewStripAllocation(previewStrip, null);
+      textarea.style.maxHeight = "";
+      textarea.style.minHeight = "";
+      setCompactEditorPadding(textarea, highlightContent, false);
       if (isRoomComposer) {
         publishRoomComposerAvailableHeight(null);
+        publishRoomComposerEditorHeight(null);
       }
     };
   }, [highlightContentRef, textareaRef, voiceModeActive]);
@@ -520,58 +535,42 @@ function resizeComposer(
   }
 
   const box = textarea.closest<HTMLElement>(".message-composer-box");
+  const dock = textarea.closest<HTMLElement>(".room-composer-dock");
   const isRoomComposer = Boolean(
     textarea.closest(".app-room-surface") &&
     !textarea.closest(".room-document-comment-composer"),
   );
+  const previewStrip =
+    box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+
+  // Always clear prior inline caps/padding first so CSS values and mode switches
+  // (e.g. same-viewport Simple <-> Expert toggle or Voice -> Normal handoff)
+  // re-measure without stale clamps.
+  textarea.style.maxHeight = "";
+  textarea.style.minHeight = "";
+  setCompactEditorPadding(textarea, highlightContent, false);
+
   const budget = computeComposerViewportBudget(textarea);
 
   if (isRoomComposer) {
     publishRoomComposerAvailableHeight(budget?.availableHeight ?? null);
   }
 
-  const previewStrip = box?.querySelector<HTMLElement>('[role="region"]');
-  if (previewStrip) {
-    if (budget !== null) {
-      const previewCompression = Math.max(
-        0,
-        previewStrip.scrollHeight - previewStrip.clientHeight,
-      );
-      const rawWithoutPreviewCap =
-        budget.rawAvailableHeight - previewCompression;
-      if (rawWithoutPreviewCap < 20) {
-        const naturalPreviewHeight = Math.max(
-          previewStrip.scrollHeight,
-          previewStrip.getBoundingClientRect().height,
-        );
-        if (naturalPreviewHeight > 24) {
-          const nextPreviewMax = Math.max(
-            24,
-            Math.floor(naturalPreviewHeight - (20 - rawWithoutPreviewCap)),
-          );
-          previewStrip.style.maxHeight = `${nextPreviewMax}px`;
-          previewStrip.style.overflowY = "auto";
-        }
-      } else if (previewStrip.style.maxHeight) {
-        previewStrip.style.maxHeight = "";
-        previewStrip.style.overflowY = "";
-      }
-    } else if (previewStrip.style.maxHeight) {
-      previewStrip.style.maxHeight = "";
-      previewStrip.style.overflowY = "";
-    }
-  }
-
-  // Always clear prior inline caps/padding first so CSS values and mode switches
-  // (e.g. same-viewport Simple <-> Expert toggle) re-measure without stale clamps.
-  textarea.style.maxHeight = "";
-  textarea.style.minHeight = "";
-  setCompactEditorPadding(textarea, highlightContent, false);
+  setCompactDockPadding(dock, Boolean(budget?.allocation.compactDockPadding));
+  applyPreviewStripAllocation(previewStrip, budget ? budget.allocation : null);
 
   if (customHeight !== null) {
     const style = getComputedStyle(textarea);
     const cssMinHeight = Number.parseFloat(style.minHeight) || 0;
     const viewportMaxHeight = computeMaxComposerHeight();
+    // Separate the user's raw desired custom height from any currently clamped
+    // value passed down by `useComposerResizeViewport`, so with-slot vs
+    // without-slot compression never collapses to 0 and oscillates.
+    const rawDesiredCustom = isRoomComposer
+      ? getRoomComposerDesiredCustomHeight()
+      : null;
+    const desiredCustomHeight =
+      rawDesiredCustom !== null ? rawDesiredCustom : customHeight;
     // Separate automatic 400px cap from user-dragged custom height cap:
     // custom heights can grow up to `computeMaxComposerHeight()` (e.g. 550px on
     // a 1000px window) and are bounded only by real available surface space.
@@ -586,19 +585,25 @@ function resizeComposer(
     const effectiveMinHeight = Math.min(MIN_COMPOSER_RESIZE_HEIGHT, maxHeight);
     const clampedHeight = Math.max(
       effectiveMinHeight,
-      Math.min(clampComposerCustomHeight(customHeight), maxHeight),
+      Math.min(clampComposerCustomHeight(desiredCustomHeight), maxHeight),
     );
     const clampedWithoutSafeSlot = Math.max(
       Math.min(MIN_COMPOSER_RESIZE_HEIGHT, maxHeightWithoutSafeSlot),
       Math.min(
-        clampComposerCustomHeight(customHeight),
+        clampComposerCustomHeight(desiredCustomHeight),
         maxHeightWithoutSafeSlot,
       ),
     );
-    recordComposerSafeSlotCompression(
-      textarea,
-      clampedWithoutSafeSlot - clampedHeight,
-    );
+    if (budget !== null) {
+      recordComposerUncompressedDockVarHeight(
+        textarea,
+        budget.allocationWithoutSafeSlot.previewOuterHeight +
+          clampedWithoutSafeSlot -
+          budget.allocationWithoutSafeSlot.dockPaddingSaved,
+      );
+    } else {
+      clearComposerSafeSlotCompression(textarea);
+    }
     const singleLineHeight = Math.max(
       cssMinHeight,
       (Number.parseFloat(style.lineHeight) || 20) +
@@ -622,6 +627,9 @@ function resizeComposer(
     textarea.style.height = `${clampedHeight}px`;
     textarea.style.overflowY =
       textarea.scrollHeight > clampedHeight ? "auto" : "hidden";
+    if (isRoomComposer) {
+      publishRoomComposerEditorHeight(clampedHeight);
+    }
     return;
   }
 
@@ -657,34 +665,48 @@ function resizeComposer(
   if (!textarea.value) {
     textarea.style.height = "";
     const baselineSingle = cssMinHeight || 40;
-    recordComposerSafeSlotCompression(
-      textarea,
-      Math.min(baselineSingle, maximumHeightWithoutSafeSlot) -
-        Math.min(baselineSingle, maximumHeight),
-    );
+    const emptyHeight = Math.min(baselineSingle, maximumHeight);
+    if (budget !== null) {
+      recordComposerUncompressedDockVarHeight(
+        textarea,
+        budget.allocationWithoutSafeSlot.previewOuterHeight +
+          Math.min(baselineSingle, maximumHeightWithoutSafeSlot) -
+          budget.allocationWithoutSafeSlot.dockPaddingSaved,
+      );
+    } else {
+      clearComposerSafeSlotCompression(textarea);
+    }
+    if (isRoomComposer) {
+      publishRoomComposerEditorHeight(emptyHeight);
+    }
     return;
   }
   // The height it shows now, so a change can ease from it once measured.
   const previousHeight = textarea.style.height;
-  const dock = textarea.closest<HTMLElement>(".room-composer-dock");
   const prevDockMinHeight = dock?.style.minHeight ?? "";
-  if (dock && previousHeight) {
+  const lockDockMinHeight = Boolean(dock && previousHeight);
+  if (lockDockMinHeight && dock) {
     const dockHeight = dock.getBoundingClientRect().height;
     if (dockHeight > 0) {
       dock.style.minHeight = `${dockHeight}px`;
     }
   }
-  textarea.style.height = "auto";
-  const style = getComputedStyle(textarea);
-  const singleLineHeight = Math.max(
-    Number.parseFloat(style.minHeight) || 0,
-    (Number.parseFloat(style.lineHeight) || 20) +
-      (Number.parseFloat(style.paddingTop) || 0) +
-      (Number.parseFloat(style.paddingBottom) || 0),
-  );
-  const contentHeight = textarea.scrollHeight;
-  if (dock && previousHeight) {
-    dock.style.minHeight = prevDockMinHeight;
+  let singleLineHeight: number;
+  let contentHeight: number;
+  try {
+    textarea.style.height = "auto";
+    const style = getComputedStyle(textarea);
+    singleLineHeight = Math.max(
+      Number.parseFloat(style.minHeight) || 0,
+      (Number.parseFloat(style.lineHeight) || 20) +
+        (Number.parseFloat(style.paddingTop) || 0) +
+        (Number.parseFloat(style.paddingBottom) || 0),
+    );
+    contentHeight = textarea.scrollHeight;
+  } finally {
+    if (lockDockMinHeight && dock) {
+      dock.style.minHeight = prevDockMinHeight;
+    }
   }
   if (box && contentHeight > singleLineHeight + 1) {
     box.dataset.multiline = "true";
@@ -695,10 +717,16 @@ function resizeComposer(
     contentHeight,
     maximumHeightWithoutSafeSlot,
   );
-  recordComposerSafeSlotCompression(
-    textarea,
-    resolvedWithoutSafeSlot - resolvedHeight,
-  );
+  if (budget !== null) {
+    recordComposerUncompressedDockVarHeight(
+      textarea,
+      budget.allocationWithoutSafeSlot.previewOuterHeight +
+        resolvedWithoutSafeSlot -
+        budget.allocationWithoutSafeSlot.dockPaddingSaved,
+    );
+  } else {
+    clearComposerSafeSlotCompression(textarea);
+  }
 
   const nextHeight = `${resolvedHeight}px`;
   if (previousHeight && previousHeight !== nextHeight) {
@@ -708,4 +736,7 @@ function resizeComposer(
   }
   textarea.style.height = nextHeight;
   textarea.style.overflowY = contentHeight > maximumHeight ? "auto" : "hidden";
+  if (isRoomComposer) {
+    publishRoomComposerEditorHeight(resolvedHeight);
+  }
 }

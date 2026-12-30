@@ -1760,4 +1760,122 @@ describe("AnotherMeArrivedBanner", () => {
     expect(document.activeElement).not.toBe(document.body);
     view.unmount();
   });
+
+  it("R8 P1-B: renders an operable single-row compact bottom banner on ultra-short viewports (<= 360px) while preserving full bottom banner on normal viewports", () => {
+    const originalInnerHeight = window.innerHeight;
+    const onOpen = vi.fn();
+    const onDismissAll = vi.fn();
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: 300,
+    });
+    try {
+      const view = render(
+        <AnotherMeArrivedBanner
+          arrivals={[thirdArrival, secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={onDismissAll}
+          onOpen={onOpen}
+          position="bottom"
+        />,
+      );
+      const banner = screen.getByTestId("another-me-arrived-banner");
+      expect(banner).toHaveAttribute("data-notification-position", "bottom");
+      expect(banner).toHaveAttribute("data-compact-entry", "true");
+      expect(banner).toHaveAttribute("data-dismiss-scope", "all");
+      expect(banner.textContent).toContain("Another Me");
+      expect(banner.textContent).toContain("3");
+      fireEvent.click(within(banner).getByRole("button", { name: "Open" }));
+      expect(onOpen).toHaveBeenCalledWith(thirdArrival);
+      fireEvent.click(
+        within(banner).getByRole("button", { name: /Dismiss all 3/i }),
+      );
+      expect(onDismissAll).toHaveBeenCalledTimes(1);
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: originalInnerHeight,
+      });
+    }
+  });
+
+  it("R8 P3: clamps 420px layout inside 44px left/right safe-area insets and includes --app-web-topbar-height in first-frame fallback", () => {
+    const originalInnerWidth = window.innerWidth;
+    const originalGetComputedStyle = window.getComputedStyle;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 420,
+    });
+    const styleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((el, pseudo) => {
+        const base = originalGetComputedStyle(el, pseudo);
+        if (
+          el instanceof HTMLElement &&
+          el.dataset.arrivalSafeAreaProbe === "true"
+        ) {
+          return new Proxy(base, {
+            get(target, prop) {
+              if (prop === "paddingLeft") return "44px";
+              if (prop === "paddingRight") return "44px";
+              if (prop === "paddingTop") return "0px";
+              if (prop === "paddingBottom") return "0px";
+              const value = Reflect.get(target, prop);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return base;
+      });
+
+    try {
+      // 1. Pre-measure first-frame fallback (container rect 0x0) includes web topbar and safe-area-inset-left/right.
+      const fallbackView = render(
+        <AnotherMeArrivedBanner
+          arrivals={[firstArrival]}
+          onDismiss={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />,
+      );
+      const fallbackAside = screen.getByTestId("another-me-arrived-banner");
+      expect(fallbackAside.style.top).toContain("--app-web-topbar-height");
+      expect(fallbackAside.style.top).toContain("safe-area-inset-top");
+      expect(fallbackAside.style.maxHeight).toContain(
+        "--app-web-topbar-height",
+      );
+      expect(fallbackAside.style.maxHeight).toContain("safe-area-inset-bottom");
+      fallbackView.unmount();
+
+      // 2. Measured layout on 420px container with 44px left/right safe areas clamps strictly inside [44, 376].
+      const surface = document.createElement("div");
+      surface.className = "app-work-surface";
+      const header = document.createElement("header");
+      header.className = "room-header";
+      surface.appendChild(header);
+      document.body.appendChild(surface);
+      mockRect(surface, domRect(0, 0, 420, 600));
+      mockRect(header, domRect(0, 0, 420, 56));
+      try {
+        const layout = computeFloatingArrivalLayout(surface);
+        expect(layout).not.toBeNull();
+        // right = 44 (safe right) + 12 (edgePad) = 56; leftBound = 44 + 12 = 56; width = 420 - 112 = 308
+        expect(layout!.right).toBe(56);
+        expect(layout!.width).toBe(308);
+        const cardRight = 420 - layout!.right;
+        const cardLeft = cardRight - layout!.width;
+        expect(cardLeft).toBeGreaterThanOrEqual(44);
+        expect(cardRight).toBeLessThanOrEqual(420 - 44);
+      } finally {
+        surface.remove();
+      }
+    } finally {
+      styleSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: originalInnerWidth,
+      });
+    }
+  });
 });

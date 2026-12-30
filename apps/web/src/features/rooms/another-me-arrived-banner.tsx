@@ -1,4 +1,3 @@
-import { Cancel01Icon } from "@hugeicons/core-free-icons";
 import {
   useCallback,
   useEffect,
@@ -9,21 +8,21 @@ import {
   type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
-  type MouseEvent,
-  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 
-import { Button } from "@/components/ui/button";
-import { Icon } from "@/components/ui/icon";
 import { arrivalNotificationPositionMessages as posMessages } from "@/features/settings/arrival-notification-position.messages";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
   useArrivalLiveAnnouncement,
   type AnotherMeArrival,
 } from "./another-me-arrived";
+import {
+  BottomArrivalContent,
+  CompactArrivalEntry,
+  FloatingArrivalCard,
+} from "./another-me-arrived-cards";
 import { isFocusLostToBody, tryFocusElement } from "./another-me-arrived-focus";
 import {
   canExpandCompactArrivalEntry,
@@ -40,8 +39,17 @@ import {
   DEFAULT_ARRIVAL_NOTIFICATION_POSITION,
   type ArrivalNotificationPosition,
 } from "./arrival-notification-position";
-import { ActorAvatar } from "./members/actor-avatar";
 import { roomListMessages as m } from "./room-list.messages";
+
+const BOTTOM_SAFE_PADDING_STYLE: CSSProperties = {
+  paddingLeft: "max(12px, calc(env(safe-area-inset-left, 0px) + 12px))",
+  paddingRight: "max(12px, calc(env(safe-area-inset-right, 0px) + 12px))",
+};
+
+const SLOT_SAFE_PADDING_STYLE: CSSProperties = {
+  paddingLeft: "max(10px, calc(env(safe-area-inset-left, 0px) + 10px))",
+  paddingRight: "max(10px, calc(env(safe-area-inset-right, 0px) + 10px))",
+};
 
 interface PendingFocusRestore {
   readonly dismissedId: string | null;
@@ -49,301 +57,6 @@ interface PendingFocusRestore {
   readonly neighborId: string | null;
   readonly preferAction: "dismiss" | "open";
   readonly preferOutsideFirst?: boolean;
-}
-
-function BottomArrivalContent({
-  compact,
-  dismissesAll,
-  item,
-  onDismiss,
-  onOpen,
-  totalCount,
-}: {
-  readonly compact: boolean;
-  readonly dismissesAll: boolean;
-  readonly item: AnotherMeArrival;
-  readonly onDismiss: (
-    restoreFocus: boolean,
-    preferAction: "dismiss" | "open",
-  ) => void;
-  readonly onOpen: (arrival: AnotherMeArrival) => void;
-  readonly totalCount: number;
-}) {
-  const t = useT();
-  const dismissLabel = dismissesAll
-    ? t(posMessages.dismissAllArrivals, { count: totalCount })
-    : t(m.dismiss);
-  const countLabel =
-    totalCount > 1 ? t(posMessages.totalArrivals, { count: totalCount }) : null;
-
-  const handleEscape =
-    (preferAction: "dismiss" | "open") =>
-    (event: KeyboardEvent<HTMLButtonElement>) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onDismiss(true, preferAction);
-      }
-    };
-  const handleDismissClick = (event: MouseEvent<HTMLButtonElement>) => {
-    onDismiss(event.detail === 0, "dismiss");
-  };
-
-  return (
-    <>
-      <ActorAvatar
-        actorId={item.actorId}
-        kind="agent"
-        name={item.name}
-        size="sm"
-      />
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium text-foreground">
-          {item.name}
-          {countLabel ? (
-            <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-              {`· ${countLabel}`}
-            </span>
-          ) : null}
-        </p>
-        <p
-          className={`${compact ? "line-clamp-2" : "line-clamp-3"} text-sm wrap-anywhere text-muted-foreground`}
-        >
-          {item.text}
-        </p>
-      </div>
-      <Button
-        data-arrival-open=""
-        onClick={() => onOpen(item)}
-        onKeyDown={handleEscape("open")}
-        size="compact"
-        type="button"
-      >
-        {t(commonMessages.open)}
-      </Button>
-      <button
-        aria-label={dismissLabel}
-        className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-        data-voice-close
-        onClick={handleDismissClick}
-        onKeyDown={handleEscape("dismiss")}
-        title={dismissLabel}
-        type="button"
-      >
-        <Icon icon={Cancel01Icon} size={14} />
-      </button>
-    </>
-  );
-}
-
-function CompactArrivalEntry({
-  canExpand,
-  item,
-  onDismiss,
-  onDismissAll,
-  onExpand,
-  onOpen,
-  onOverflowToggleKeyDown,
-  onScheduleFocusRestore,
-  toggleRef,
-  totalCount,
-}: {
-  readonly canExpand: boolean;
-  readonly item: AnotherMeArrival;
-  readonly onDismiss: (messageId: string) => void;
-  readonly onDismissAll?: () => void;
-  readonly onExpand: () => void;
-  readonly onOpen: (arrival: AnotherMeArrival) => void;
-  readonly onOverflowToggleKeyDown: (
-    event: KeyboardEvent<HTMLButtonElement>,
-  ) => void;
-  readonly onScheduleFocusRestore: (
-    dismissedId: string | null,
-    preferAction: "dismiss" | "open",
-  ) => void;
-  readonly toggleRef?: RefObject<HTMLButtonElement | null>;
-  readonly totalCount: number;
-}) {
-  const t = useT();
-  const dismissesAll = totalCount > 1 && Boolean(onDismissAll);
-  const dismissLabel = dismissesAll
-    ? t(posMessages.dismissAllArrivals, { count: totalCount })
-    : t(m.dismiss);
-  const countLabel =
-    totalCount > 1
-      ? t(posMessages.totalArrivals, { count: totalCount })
-      : t(posMessages.totalArrivalsOne);
-
-  const triggerDismiss = (
-    restoreFocus: boolean,
-    preferAction: "dismiss" | "open",
-  ) => {
-    if (restoreFocus) {
-      onScheduleFocusRestore(
-        dismissesAll ? null : item.messageId,
-        preferAction,
-      );
-    }
-    if (dismissesAll && onDismissAll) {
-      onDismissAll();
-    } else {
-      onDismiss(item.messageId);
-    }
-  };
-
-  const handleEscape =
-    (preferAction: "dismiss" | "open") =>
-    (event: KeyboardEvent<HTMLButtonElement>) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        triggerDismiss(true, preferAction);
-      }
-    };
-
-  const handleDismissClick = (event: MouseEvent<HTMLButtonElement>) => {
-    triggerDismiss(event.detail === 0, "dismiss");
-  };
-
-  return (
-    <div
-      className="another-me-arrived-card town-dropdown-enter pointer-events-auto flex h-9 max-w-full shrink-0 items-center gap-2 rounded-full border border-border/90 bg-popover px-2.5 text-foreground shadow-md"
-      data-compact-entry="true"
-      data-desktop-no-drag=""
-      data-dismiss-scope={dismissesAll ? "all" : "single"}
-      data-message-id={item.messageId}
-      data-testid="another-me-arrived-compact-entry"
-    >
-      <ActorAvatar
-        actorId={item.actorId}
-        kind="agent"
-        name={item.name}
-        size="xs"
-      />
-      <p className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-        {item.name}
-        {` · ${countLabel}`}
-      </p>
-      {canExpand ? (
-        <button
-          aria-expanded="false"
-          className="inline-flex h-6 shrink-0 items-center rounded-full border border-border/80 bg-transparent px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-          data-testid="another-me-arrived-overflow-toggle"
-          onClick={onExpand}
-          onKeyDown={onOverflowToggleKeyDown}
-          ref={toggleRef}
-          type="button"
-        >
-          {t(posMessages.expandArrivals)}
-        </button>
-      ) : null}
-      <button
-        className="inline-flex h-6 shrink-0 items-center rounded-full border border-border bg-transparent px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-        data-arrival-open=""
-        onClick={() => onOpen(item)}
-        onKeyDown={handleEscape("open")}
-        type="button"
-      >
-        {t(commonMessages.open)}
-      </button>
-      <button
-        aria-label={dismissLabel}
-        className="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-        data-voice-close
-        onClick={handleDismissClick}
-        onKeyDown={handleEscape("dismiss")}
-        title={dismissLabel}
-        type="button"
-      >
-        <Icon icon={Cancel01Icon} size={12} />
-      </button>
-    </div>
-  );
-}
-
-function FloatingArrivalCard({
-  compact,
-  item,
-  onDismiss,
-  onOpen,
-  onScheduleFocusRestore,
-}: {
-  readonly compact: boolean;
-  readonly item: AnotherMeArrival;
-  readonly onDismiss: (messageId: string) => void;
-  readonly onOpen: (arrival: AnotherMeArrival) => void;
-  readonly onScheduleFocusRestore: (
-    dismissedId: string,
-    preferAction: "dismiss" | "open",
-  ) => void;
-}) {
-  const t = useT();
-  const handleCardEscape =
-    (preferAction: "dismiss" | "open") =>
-    (event: KeyboardEvent<HTMLButtonElement>) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onScheduleFocusRestore(item.messageId, preferAction);
-        onDismiss(item.messageId);
-      }
-    };
-  const handleCardDismissClick = (event: MouseEvent<HTMLButtonElement>) => {
-    if (event.detail === 0) {
-      onScheduleFocusRestore(item.messageId, "dismiss");
-    }
-    onDismiss(item.messageId);
-  };
-
-  return (
-    <div
-      className={`another-me-arrived-card town-dropdown-enter pointer-events-auto flex w-full shrink-0 items-start gap-2.5 rounded-xl border border-border/90 bg-popover ${compact ? "px-3 py-2.5" : "p-3"} text-foreground shadow-md`}
-      data-desktop-no-drag=""
-      data-message-id={item.messageId}
-      data-testid="another-me-arrived-card"
-    >
-      <div className="mt-0.5 shrink-0">
-        <ActorAvatar
-          actorId={item.actorId}
-          kind="agent"
-          name={item.name}
-          size="sm"
-        />
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center justify-between gap-2">
-          <p className="min-w-0 flex-1 truncate text-sm font-medium leading-5 text-foreground">
-            {item.name}
-          </p>
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              data-arrival-open=""
-              onClick={() => onOpen(item)}
-              onKeyDown={handleCardEscape("open")}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(commonMessages.open)}
-            </Button>
-            <button
-              aria-label={t(m.dismiss)}
-              className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-              data-voice-close
-              onClick={handleCardDismissClick}
-              onKeyDown={handleCardEscape("dismiss")}
-              type="button"
-            >
-              <Icon icon={Cancel01Icon} size={14} />
-            </button>
-          </div>
-        </div>
-        <p className="mt-1 line-clamp-2 text-xs leading-relaxed wrap-anywhere text-muted-foreground">
-          {item.text}
-        </p>
-      </div>
-    </div>
-  );
 }
 
 export interface AnotherMeArrivedBannerProps {
@@ -804,13 +517,16 @@ export function AnotherMeArrivedBanner({
         {liveRegion}
         <aside
           aria-label={t(m.anotherMeArrived)}
-          className={`flex min-w-0 shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 ${shortBottomViewport ? "py-1.5" : "py-2"}`}
+          className={`flex min-w-0 shrink-0 items-center ${shortBottomViewport ? "h-9 gap-2 py-0.5" : "gap-3 py-2"} border-t border-app-border bg-app-surface`}
+          data-compact={shortBottomViewport ? "true" : undefined}
+          data-compact-entry={shortBottomViewport ? "true" : undefined}
           data-dismiss-scope={dismissesAll ? "all" : "single"}
           data-notification-position="bottom"
           data-testid="another-me-arrived-banner"
           onBlurCapture={handleBlurCapture}
           onFocusCapture={handleFocusCapture}
           ref={asideRef}
+          style={BOTTOM_SAFE_PADDING_STYLE}
         >
           <BottomArrivalContent
             compact={shortBottomViewport}
@@ -831,7 +547,7 @@ export function AnotherMeArrivedBanner({
     );
   }
 
-  // F2 + P3: Dedicated document-flow safe slot for extreme short space. When
+  // Dedicated document-flow safe slot for extreme short space. When
   // `[data-arrival-top-slot]` is available in RoomShell, portal the top slot
   // before `.app-page-card` so DOM and Tab order match visual order without
   // overwriting the user's `top-right` preference.
@@ -839,8 +555,8 @@ export function AnotherMeArrivedBanner({
     const useTopPortal = flowSafeSlot === "top" && topSlotEl !== null;
     const slotClassName =
       flowSafeSlot === "top"
-        ? `another-me-arrived-safe-slot ${useTopPortal ? "" : "order-first "}relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-b border-border/60 bg-app-surface px-2.5 py-1`
-        : "another-me-arrived-safe-slot relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-t border-border/60 bg-app-surface px-2.5 py-1";
+        ? `another-me-arrived-safe-slot ${useTopPortal ? "" : "order-first "}relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-b border-border/60 bg-app-surface py-1`
+        : "another-me-arrived-safe-slot relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-t border-border/60 bg-app-surface py-1";
     const safeSlotAside = (
       <aside
         aria-label={t(m.anotherMeArrived)}
@@ -855,6 +571,7 @@ export function AnotherMeArrivedBanner({
         onBlurCapture={handleBlurCapture}
         onFocusCapture={handleFocusCapture}
         ref={asideRef}
+        style={SLOT_SAFE_PADDING_STYLE}
       >
         <CompactArrivalEntry
           canExpand={false}
@@ -889,11 +606,14 @@ export function AnotherMeArrivedBanner({
       }
     : {
         left: "auto",
-        maxHeight: "calc(100% - var(--app-header-height, 56px) - 24px)",
-        maxWidth: "calc(100% - 2rem)",
+        maxHeight:
+          "calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - var(--app-web-topbar-height, 0px) - var(--app-header-height, 56px) - 24px)",
+        maxWidth:
+          "calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 2rem)",
         right: "calc(env(safe-area-inset-right, 0px) + 16px)",
-        top: "calc(env(safe-area-inset-top, 0px) + var(--app-header-height, 56px) + 8px)",
-        width: "min(20.5rem, calc(100% - 2rem))",
+        top: "calc(env(safe-area-inset-top, 0px) + var(--app-web-topbar-height, 0px) + var(--app-header-height, 56px) + 8px)",
+        width:
+          "min(20.5rem, calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 2rem))",
       };
 
   const scrollableListStyle: CSSProperties | undefined = isScrollable

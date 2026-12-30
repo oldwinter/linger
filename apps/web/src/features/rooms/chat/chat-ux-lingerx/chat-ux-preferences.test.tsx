@@ -13,7 +13,10 @@ import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticated-state";
 import { defineGlobalProperty } from "@/test/global-properties";
 
-import { publishRoomComposerAvailableHeight } from "../composer-viewport-budget";
+import {
+  publishRoomComposerAvailableHeight,
+  publishRoomComposerEditorHeight,
+} from "../composer-viewport-budget";
 import { useRoomTimelineScroll } from "../use-room-timeline-scroll";
 import {
   clearChatUxPreferences,
@@ -573,6 +576,70 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
       expect(readComposerCustomHeight()).toBe(135);
     } finally {
       publishRoomComposerAvailableHeight(null);
+      publishRoomComposerEditorHeight(null);
+    }
+  });
+
+  it("R8 P2-A: reports real rendered auto height (400px) on 1280x1000 in aria-valuenow and aligns keyboard/mouse range", () => {
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn(() => ({
+        addEventListener: vi.fn(),
+        matches: false,
+        removeEventListener: vi.fn(),
+      })),
+    });
+    publishRoomComposerAvailableHeight(876);
+    publishRoomComposerEditorHeight(400);
+    writeComposerCustomHeight(null);
+
+    function AutoHeightResizeHarness() {
+      const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+      const viewport = useComposerResizeViewport(true);
+      return (
+        <div>
+          <ComposerResizeHandle textareaRef={textareaRef} viewport={viewport} />
+          <textarea
+            aria-label="Draft"
+            data-testid="auto-resize-ta"
+            ref={textareaRef}
+            style={{ height: `${viewport.customHeight ?? 400}px` }}
+          />
+        </div>
+      );
+    }
+
+    try {
+      render(<AutoHeightResizeHarness />);
+      const handle = screen.getByTestId("composer-resize-handle");
+      // Auto long draft rendered at 400px on 1280x1000 -> ARIA reports 72/400/550 (NOT 72/72/550!).
+      expect(handle).toHaveAttribute("aria-valuemin", "72");
+      expect(handle).toHaveAttribute("aria-valuenow", "400");
+      expect(handle).toHaveAttribute("aria-valuemax", "550");
+
+      // Keyboard ArrowUp steps from real 400px -> 424px; ArrowDown steps 424 -> 400px.
+      fireEvent.keyDown(handle, { key: "ArrowUp" });
+      expect(handle).toHaveAttribute("aria-valuenow", "424");
+      expect(readComposerCustomHeight()).toBe(424);
+      fireEvent.keyDown(handle, { key: "ArrowDown" });
+      expect(handle).toHaveAttribute("aria-valuenow", "400");
+      expect(readComposerCustomHeight()).toBe(400);
+
+      // Double-click resets back to automatic mode, returning aria-valuenow to live 400px.
+      fireEvent.doubleClick(handle);
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handle).toHaveAttribute("aria-valuenow", "400");
+    } finally {
+      publishRoomComposerAvailableHeight(null);
+      publishRoomComposerEditorHeight(null);
     }
   });
 });

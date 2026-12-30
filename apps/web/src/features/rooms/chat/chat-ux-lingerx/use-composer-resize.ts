@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
   getRoomComposerAvailableHeightSnapshot,
+  publishRoomComposerDesiredCustomHeight,
   subscribeRoomComposerAvailableHeight,
 } from "../composer-viewport-budget";
 import {
@@ -95,6 +102,14 @@ export function useComposerResizeViewport(
       setIsDragging(false);
     }
   }
+
+  const rawDesiredHeight = !canResize ? null : (dragHeight ?? storedHeight);
+  useLayoutEffect(() => {
+    publishRoomComposerDesiredCustomHeight(rawDesiredHeight);
+    return () => {
+      publishRoomComposerDesiredCustomHeight(null);
+    };
+  }, [rawDesiredHeight]);
 
   const effectiveMaxHeight =
     roomAvailableHeight !== null

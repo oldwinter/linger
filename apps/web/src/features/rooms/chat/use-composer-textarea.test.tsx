@@ -8,15 +8,19 @@ import { computeFloatingArrivalLayout } from "../another-me-arrived-layout";
 import {
   getComposerSafeSlotCompression,
   publishRoomComposerAvailableHeight,
+  publishRoomComposerDesiredCustomHeight,
+  publishRoomComposerEditorHeight,
 } from "./composer-viewport-budget";
 import { useComposerTextarea } from "./use-composer-textarea";
 
 function TestComposerHost({
   body,
   customHeight = null,
+  voiceModeEntered = false,
 }: {
   readonly body: string;
   readonly customHeight?: number | null;
+  readonly voiceModeEntered?: boolean;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const sheetTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -82,7 +86,7 @@ function TestComposerHost({
       stagedQuoteReply: null,
     } as never,
     ref: null,
-    voiceModeEntered: false,
+    voiceModeEntered,
   });
 
   return (
@@ -119,6 +123,8 @@ function rect(top: number, height: number, width = 420): DOMRect {
 describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
   afterEach(() => {
     publishRoomComposerAvailableHeight(null);
+    publishRoomComposerDesiredCustomHeight(null);
+    publishRoomComposerEditorHeight(null);
     vi.restoreAllMocks();
   });
 
@@ -137,7 +143,8 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
             get(target, prop) {
               if (prop === "maxHeight") return simulatedMaxHeight;
               if (prop === "minHeight") return "40px";
-              if (prop === "lineHeight") return "22px";
+              if (prop === "boxSizing") return "border-box";
+              if (prop === "lineHeight") return "20px";
               if (prop === "paddingTop") return "8px";
               if (prop === "paddingBottom") return "8px";
               const value = Reflect.get(target, prop);
@@ -482,5 +489,351 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
       wasInFlowSafeSlot: true,
     });
     expect(layout?.flowSafeSlot).toBe("top");
+  });
+
+  it("R8 P1-A: preserves raw desired custom height (500px) when safe slot clamps prop (275px) so compression stays 33px with zero oscillation", () => {
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 560,
+    });
+    publishRoomComposerDesiredCustomHeight(500);
+    const { getByTestId } = render(
+      <div className="app-work-surface" data-testid="work-surface">
+        <div className="app-page-card">
+          <main className="app-room-surface" data-testid="room-surface">
+            <header className="room-header" data-testid="room-header" />
+            <div className="room-chat-column">
+              <div className="room-composer-dock" data-testid="composer-dock">
+                <TestComposerHost
+                  body={"Line ".repeat(80)}
+                  customHeight={275}
+                />
+              </div>
+            </div>
+          </main>
+        </div>
+        <aside
+          className="another-me-arrived-safe-slot"
+          data-safe-slot="bottom"
+          data-testid="another-me-arrived-banner"
+        />
+      </div>,
+    );
+
+    const workSurface = getByTestId("work-surface");
+    const safeSlot = getByTestId("another-me-arrived-banner");
+    const roomSurface = getByTestId("room-surface");
+    const header = getByTestId("room-header");
+    const dock = getByTestId("composer-dock");
+    const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 340,
+    });
+    vi.spyOn(workSurface, "getBoundingClientRect").mockReturnValue(
+      rect(0, 560, 800),
+    );
+    vi.spyOn(safeSlot, "getBoundingClientRect").mockReturnValue(
+      rect(515, 45, 800),
+    );
+    vi.spyOn(roomSurface, "getBoundingClientRect").mockReturnValue(
+      rect(0, 515, 800),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(0, 44, 800));
+    // 560 - 44 (header) - 196 (dock chrome + preview + footer) = 320 without slot -> capped by 560*0.55 = 308!
+    // With 45px bottom safe slot -> 320 - 45 = 275 -> compression = 308 - 275 = 33px!
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 275;
+      return rect(515 - (taH + 196), taH + 196, 800);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 275;
+      return rect(0, taH, 720);
+    });
+
+    fireEvent(window, new Event("resize"));
+    expect(textarea.style.height).toBe("275px");
+    expect(textarea.style.maxHeight).toBe("275px");
+    expect(getComposerSafeSlotCompression(workSurface)).toBe(33);
+
+    // Raw gap between header (44 + 12 = 56) and dock top (515 - 471 = 44, - 10 = 34):
+    // raw = -22; effective = -22 + 45 - 33 = -10 < 52 -> stays locked in bottom safe slot!
+    document.documentElement.setAttribute("data-desktop-shell", "");
+    try {
+      const layout = computeFloatingArrivalLayout(workSurface, {
+        wasInFlowSafeSlot: true,
+      });
+      expect(layout?.flowSafeSlot).toBe("bottom");
+    } finally {
+      document.documentElement.removeAttribute("data-desktop-shell");
+    }
+  });
+
+  it("R8 P1-C: deducts .app-work-surface 40px top padding and intermediate vertical borders without double-counting safe slot", () => {
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 380,
+    });
+    const { getByTestId } = render(
+      <div
+        className="app-work-surface"
+        data-testid="work-surface"
+        style={{ paddingTop: "40px" }}
+      >
+        <div className="contents" data-arrival-top-slot="">
+          <aside
+            className="another-me-arrived-safe-slot"
+            data-safe-slot="top"
+            data-testid="another-me-arrived-banner"
+          />
+        </div>
+        <div
+          className="app-page-card"
+          style={{ borderTop: "2px solid transparent" }}
+        >
+          <main className="app-room-surface" data-testid="room-surface">
+            <header className="room-header" data-testid="room-header" />
+            <div className="room-chat-column">
+              <div className="room-timeline" data-testid="room-timeline" />
+              <div className="room-composer-dock" data-testid="composer-dock">
+                <TestComposerHost body={"Line ".repeat(60)} />
+              </div>
+            </div>
+          </main>
+        </div>
+      </div>,
+    );
+
+    const workSurface = getByTestId("work-surface");
+    const safeSlot = getByTestId("another-me-arrived-banner");
+    const roomSurface = getByTestId("room-surface");
+    const header = getByTestId("room-header");
+    const dock = getByTestId("composer-dock");
+    const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 260,
+    });
+    vi.spyOn(workSurface, "getBoundingClientRect").mockReturnValue(
+      rect(0, 380, 1280),
+    );
+    vi.spyOn(safeSlot, "getBoundingClientRect").mockReturnValue(
+      rect(40, 45, 1280),
+    );
+    vi.spyOn(roomSurface, "getBoundingClientRect").mockReturnValue(
+      rect(85, 295, 1280),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+      rect(85, 56, 1280),
+    );
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 120;
+      return rect(380 - (taH + 68), taH + 68, 1280);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 120;
+      return rect(0, taH, 720);
+    });
+
+    fireEvent(window, new Event("resize"));
+    // 380 - 40 (work-surface paddingTop) - 45 (safe slot, counted once!) - 2 (page-card border)
+    // - 56 (header) - 68 (dock chrome) - 50 (timeline reserve) = 119px!
+    expect(textarea.style.maxHeight).toBe("119px");
+    expect(textarea.style.height).toBe("119px");
+  });
+
+  it("R8 P2-B: clears stale normal-mode maxHeight (124px) on Normal -> Voice -> Normal handoff and overrides CSS min-height (40px) at 24px budget", () => {
+    let surfaceHeight = 300;
+    const originalGetComputedStyle = window.getComputedStyle;
+    const getComputedStyleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((el, pseudo) => {
+        const base = originalGetComputedStyle(el, pseudo);
+        if (
+          el instanceof HTMLTextAreaElement &&
+          el.dataset.testid === "composer-ta"
+        ) {
+          return new Proxy(base, {
+            get(target, prop) {
+              if (prop === "minHeight") return el.style.minHeight || "40px";
+              if (prop === "maxHeight") return el.style.maxHeight || "400px";
+              if (prop === "boxSizing") return "border-box";
+              if (prop === "lineHeight") return "20px";
+              if (prop === "paddingTop") return el.style.paddingTop || "6px";
+              if (prop === "paddingBottom")
+                return el.style.paddingBottom || "6px";
+              if (prop === "getPropertyValue") {
+                return (name: string) => {
+                  if (name === "min-height")
+                    return el.style.minHeight || "40px";
+                  if (name === "max-height")
+                    return el.style.maxHeight || "400px";
+                  if (name === "line-height") return "20px";
+                  if (name === "padding-top")
+                    return el.style.paddingTop || "6px";
+                  if (name === "padding-bottom")
+                    return el.style.paddingBottom || "6px";
+                  return target.getPropertyValue(name);
+                };
+              }
+              const value = Reflect.get(target, prop);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return base;
+      });
+    // Provide measurable width & mirror scrollHeight for voice mode.
+    const originalCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(
+      (tag: string, opts?: ElementCreationOptions) => {
+        const el = originalCreateElement(tag, opts);
+        if (tag === "textarea") {
+          Object.defineProperty(el, "scrollHeight", {
+            configurable: true,
+            get: () => 144,
+          });
+        }
+        return el;
+      },
+    );
+
+    try {
+      defineGlobalProperty(window, "innerHeight", {
+        configurable: true,
+        value: 600,
+      });
+      const renderTree = (voiceModeEntered: boolean) => (
+        <div className="app-work-surface" data-testid="work-surface">
+          <div className="app-page-card">
+            <main className="app-room-surface" data-testid="room-surface">
+              <header className="room-header" data-testid="room-header" />
+              <div className="room-chat-column">
+                <div className="room-composer-dock" data-testid="composer-dock">
+                  <TestComposerHost
+                    body={"Line ".repeat(50)}
+                    voiceModeEntered={voiceModeEntered}
+                  />
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      );
+      const { getByTestId, rerender } = render(renderTree(false));
+      const workSurface = getByTestId("work-surface");
+      const roomSurface = getByTestId("room-surface");
+      const header = getByTestId("room-header");
+      const dock = getByTestId("composer-dock");
+      const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
+
+      Object.defineProperty(textarea, "scrollHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(textarea, "clientWidth", {
+        configurable: true,
+        value: 300,
+      });
+      vi.spyOn(workSurface, "getBoundingClientRect").mockImplementation(() =>
+        rect(0, surfaceHeight, 420),
+      );
+      vi.spyOn(roomSurface, "getBoundingClientRect").mockImplementation(() =>
+        rect(0, surfaceHeight, 420),
+      );
+      vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+        rect(0, 56, 420),
+      );
+      vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+        const taH = Number.parseFloat(textarea.style.height) || 124;
+        return rect(surfaceHeight - (taH + 120), taH + 120, 420);
+      });
+      vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+        const taH = Number.parseFloat(textarea.style.height) || 124;
+        return rect(0, taH, 300);
+      });
+
+      // Normal mode at surfaceHeight=300: available = 300 - 56 - 120 = 124px -> sets maxHeight=124px.
+      fireEvent(window, new Event("resize"));
+      expect(textarea.style.maxHeight).toBe("124px");
+      expect(textarea.style.height).toBe("124px");
+
+      // Expand surface to 340 (available = 164px) and enter Voice Mode:
+      // stale 124px maxHeight MUST be cleared so 144px voice content fits unclipped!
+      surfaceHeight = 340;
+      rerender(renderTree(true));
+      expect(textarea.style.maxHeight).toBe("160px");
+      expect(textarea.style.height).toBe("144px");
+      expect(textarea.style.overflowY).toBe("hidden");
+
+      // Shrink surface to 200 (available = 24px < CSS min-height 40px):
+      // voice mode overrides minHeight so CSS min-height 40px does not push it open!
+      surfaceHeight = 200;
+      fireEvent(window, new Event("resize"));
+      expect(textarea.style.height).toBe("24px");
+      expect(textarea.style.minHeight).toBe("24px");
+      expect(textarea.style.maxHeight).toBe("24px");
+      expect(textarea.style.overflowY).toBe("auto");
+
+      // Exit Voice Mode back to Normal Mode at surfaceHeight=340:
+      // symmetrically restores normal mode layout without stale voice clamps!
+      surfaceHeight = 340;
+      rerender(renderTree(false));
+      expect(textarea.style.minHeight).toBe("");
+      expect(textarea.style.maxHeight).toBe("164px");
+      expect(textarea.style.height).toBe("164px");
+      expect(textarea.style.overflowY).toBe("auto");
+    } finally {
+      getComputedStyleSpy.mockRestore();
+    }
+  });
+
+  it("R8 P3: restores dock.style.minHeight in try/finally even if measurement throws", () => {
+    const { getByTestId } = render(
+      <div className="app-work-surface">
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" />
+            <div className="room-chat-column">
+              <div
+                className="room-composer-dock"
+                data-testid="composer-dock"
+                style={{ minHeight: "12px" }}
+              >
+                <TestComposerHost body="Initial draft" />
+              </div>
+            </div>
+          </main>
+        </div>
+      </div>,
+    );
+    const dock = getByTestId("composer-dock");
+    const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
+    textarea.style.height = "60px";
+    vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(rect(0, 140, 420));
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      get() {
+        throw new Error("simulated layout probe failure");
+      },
+    });
+    let caughtError: unknown = null;
+    const onError = (event: ErrorEvent) => {
+      event.preventDefault();
+      caughtError = event.error;
+    };
+    window.addEventListener("error", onError);
+    try {
+      fireEvent(window, new Event("resize"));
+    } finally {
+      window.removeEventListener("error", onError);
+    }
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).toBe(
+      "simulated layout probe failure",
+    );
+    expect(dock.style.minHeight).toBe("12px");
   });
 });

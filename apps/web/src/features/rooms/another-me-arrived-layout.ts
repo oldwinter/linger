@@ -1,6 +1,9 @@
 import type { AnotherMeArrival } from "./another-me-arrived";
 import { restoreArrivalFocus } from "./another-me-arrived-focus";
-import { getComposerSafeSlotCompression } from "./chat/composer-viewport-budget";
+import {
+  getComposerSafeSlotCompression,
+  measureSafeSlotVerticalFootprint,
+} from "./chat/composer-viewport-budget";
 
 export { restoreArrivalFocus };
 
@@ -121,11 +124,46 @@ function isInsideClosedPanelSidebar(element: Element): boolean {
   return Boolean(sidebar && sidebar.getAttribute("data-open") !== "true");
 }
 
+function measureSafeAreaInsets(
+  doc: Document,
+  win: Window | null,
+): {
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+} {
+  const zero = { bottom: 0, left: 0, right: 0, top: 0 };
+  if (!win || !doc.body) return zero;
+  const probe = doc.createElement("div");
+  probe.dataset.arrivalSafeAreaProbe = "true";
+  probe.style.cssText =
+    "position:fixed;inset:0;visibility:hidden;pointer-events:none;" +
+    "padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);";
+  doc.body.appendChild(probe);
+  try {
+    const style = win.getComputedStyle(probe);
+    const parse = (v: string) => {
+      const n = Number.parseFloat(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    return {
+      bottom: parse(style.paddingBottom),
+      left: parse(style.paddingLeft),
+      right: parse(style.paddingRight),
+      top: parse(style.paddingTop),
+    };
+  } finally {
+    probe.remove();
+  }
+}
+
 function nodeAffectsLayoutObstacles(
   node: Node,
   container: HTMLElement,
 ): boolean {
   if (!(node instanceof Element)) return false;
+  if (node.hasAttribute("data-arrival-safe-area-probe")) return false;
   if (node.parentElement === container) return true;
   if (
     node.matches(OBSERVED_OBSTACLES_SELECTOR) ||
@@ -176,6 +214,41 @@ export function computeFloatingArrivalLayout(
   const doc = container.ownerDocument;
   const win = doc.defaultView;
   const viewportWidth = win?.innerWidth ?? containerRect.width;
+  const viewportHeight = win?.innerHeight ?? containerRect.height;
+  const safeInsets = measureSafeAreaInsets(doc, win);
+  const containerStyle = win?.getComputedStyle(container);
+  const containerPadLeft = Math.max(
+    0,
+    Number.parseFloat(containerStyle?.paddingLeft ?? "0") || 0,
+  );
+  const containerPadRight = Math.max(
+    0,
+    Number.parseFloat(containerStyle?.paddingRight ?? "0") || 0,
+  );
+  const containerPadTop = Math.max(
+    0,
+    Number.parseFloat(containerStyle?.paddingTop ?? "0") || 0,
+  );
+  const containerPadBottom = Math.max(
+    0,
+    Number.parseFloat(containerStyle?.paddingBottom ?? "0") || 0,
+  );
+  const leftSafeInset = Math.max(
+    containerPadLeft,
+    Math.max(0, safeInsets.left - containerRect.left),
+  );
+  const rightSafeInset = Math.max(
+    containerPadRight,
+    Math.max(0, containerRect.right - (viewportWidth - safeInsets.right)),
+  );
+  const topSafeInset = Math.max(
+    containerPadTop,
+    Math.max(0, safeInsets.top - containerRect.top),
+  );
+  const bottomSafeInset = Math.max(
+    containerPadBottom,
+    Math.max(0, containerRect.bottom - (viewportHeight - safeInsets.bottom)),
+  );
   const isNarrow =
     containerRect.width < NARROW_CONTAINER_BREAKPOINT_PX ||
     viewportWidth < NARROW_VIEWPORT_BREAKPOINT_PX;
@@ -188,9 +261,9 @@ export function computeFloatingArrivalLayout(
   const verticalGap = isNarrow ? 8 : 12;
 
   // 1. Right obstacles first so we know the horizontal floating column before
-  // evaluating top/bottom obstacles. Maximized and narrow full-width panels do
-  // not reserve a right column; their top toolbars are cleared in step 2.
-  let rightInset = 0;
+  // evaluating top/bottom obstacles. Clamp against both left and right safe
+  // area insets so cards and close buttons never cross into notch/safe zones.
+  let rightInset = rightSafeInset;
   const roomSurface = container.querySelector<HTMLElement>(".app-room-surface");
   if (roomSurface) {
     const mainRect = roomSurface.getBoundingClientRect();
@@ -216,9 +289,10 @@ export function computeFloatingArrivalLayout(
   }
 
   const right = Math.ceil(rightInset + edgePad);
+  const leftBound = Math.ceil(leftSafeInset + edgePad);
   const availableWidth = Math.max(
     0,
-    Math.floor(containerRect.width - right - edgePad),
+    Math.floor(containerRect.width - right - leftBound),
   );
   const desktopTargetWidth = Math.min(
     DESKTOP_FLOATING_WIDTH_PX,
@@ -235,9 +309,9 @@ export function computeFloatingArrivalLayout(
   const columnLeft = columnRight - width;
 
   // 2. Top obstacles overlapping the floating column: external web topbar,
-  // mobile non-room chrome, desktop frame bar, room header, voice capsule,
-  // wrapped banner, and maximized / narrow full-width detail panel toolbars.
-  let topInset = 0;
+  // container top safe/padding inset, mobile non-room chrome, desktop frame bar,
+  // room header, voice capsule, wrapped banner, and detail panel toolbars.
+  let topInset = topSafeInset;
   const webTopbar = doc.querySelector<HTMLElement>(".app-web-topbar");
   if (webTopbar) {
     const barRect = webTopbar.getBoundingClientRect();
@@ -301,7 +375,7 @@ export function computeFloatingArrivalLayout(
   // 3. Bottom obstacles overlapping the floating column: chat composer,
   // scroll-to-latest button, marked meeting carry bar, and bot-fm mini bar.
   // Never skip a bottom obstacle when `relTop <= top`; clamp unconditionally.
-  let bottomLimit = containerRect.height - edgePad;
+  let bottomLimit = containerRect.height - bottomSafeInset - edgePad;
 
   for (const obstacle of container.querySelectorAll<HTMLElement>(
     BOTTOM_OBSTACLE_SELECTOR,
@@ -329,22 +403,21 @@ export function computeFloatingArrivalLayout(
   // F1 + F2: When vertical space between top chrome and bottom obstacles
   // cannot fit even the compact floating pill without overlapping one of them,
   // dock in an in-flow flex safe slot. While already docked, add back the
-  // rendered height of the safe slot itself MINUS any vertical compression that
-  // the safe slot imposed on the Room composer textarea, so exit hysteresis
-  // compares against the true uncompressed floating room and never oscillates.
+  // exact outer vertical footprint of the safe slot MINUS the live vertical
+  // compression the safe slot imposed on the Room composer dock, so exit
+  // hysteresis compares against the true uncompressed floating room at every
+  // frame (including mid-transition) without oscillation.
   const activeSafeSlotEl = options?.wasInFlowSafeSlot
     ? container.querySelector<HTMLElement>(".another-me-arrived-safe-slot")
     : null;
-  const activeSafeSlotRect = activeSafeSlotEl?.getBoundingClientRect();
-  const activeSafeSlotHeight =
-    activeSafeSlotRect && isRectVisible(activeSafeSlotRect)
-      ? Math.min(64, Math.ceil(activeSafeSlotRect.height))
-      : 0;
+  const activeSafeSlotFootprint = activeSafeSlotEl
+    ? Math.min(72, measureSafeSlotVerticalFootprint(activeSafeSlotEl, win))
+    : 0;
   const composerCompressionPx = options?.wasInFlowSafeSlot
     ? getComposerSafeSlotCompression(container)
     : 0;
   const effectiveAvailableHeight = options?.wasInFlowSafeSlot
-    ? rawAvailableHeight + activeSafeSlotHeight - composerCompressionPx
+    ? rawAvailableHeight + activeSafeSlotFootprint - composerCompressionPx
     : rawAvailableHeight;
 
   const flowThreshold = options?.wasInFlowSafeSlot
