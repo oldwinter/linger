@@ -387,6 +387,7 @@ type storedToolsBaselineFile struct {
 	UpdatedAt       string                       `json:"updated_at"`
 	Servers         map[string]ToolBaselineEntry `json:"servers"`
 	RejectedDigests map[string]string            `json:"rejected_digests,omitempty"`
+	RejectedEntries map[string]ToolBaselineEntry `json:"rejected_entries,omitempty"`
 }
 
 type pendingDriftRecord struct {

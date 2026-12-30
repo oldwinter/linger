@@ -101,9 +101,12 @@ func TestIssue3375P2_5GetAndNonToolPostBlockedWhenRejectedDriftedOrCorrupted(t *
 		`{"jsonrpc":"2.0","id":2,"method":"resources/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"prompts/list"}`,
 		`{"jsonrpc":"2.0","id":4,"method":"ping"}`,
+	}
+	handshakePosts := []string{
+		`{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 	}
-	for _, payload := range nonToolPosts {
+	for _, payload := range append(append([]string(nil), nonToolPosts...), handshakePosts...) {
 		r := doJSONPost(t, ep, payload)
 		_ = r.Body.Close()
 		if r.StatusCode != http.StatusOK {
@@ -111,7 +114,7 @@ func TestIssue3375P2_5GetAndNonToolPostBlockedWhenRejectedDriftedOrCorrupted(t *
 		}
 	}
 
-	assertAllBlockedZeroUpstream := func(stage string) {
+	assertAllBlockedZeroUpstream := func(stage string, blockHandshake bool) {
 		t.Helper()
 		beforeHits := upstreamHits.Load()
 		beforeTokens := tokenHits.Load()
@@ -127,7 +130,15 @@ func TestIssue3375P2_5GetAndNonToolPostBlockedWhenRejectedDriftedOrCorrupted(t *
 			t.Fatalf("[%s] GET bypassed: status=%d body=%s hitsDelta=%d tokenDelta=%d",
 				stage, gResp.StatusCode, gBody, upstreamHits.Load()-beforeHits, tokenHits.Load()-beforeTokens)
 		}
-		for _, payload := range append(nonToolPosts, `[{"jsonrpc":"2.0","id":5,"method":"ping"},{"jsonrpc":"2.0","id":6,"method":"resources/list"}]`) {
+		blockedPosts := append(append([]string(nil), nonToolPosts...),
+			`[{"jsonrpc":"2.0","id":5,"method":"ping"},{"jsonrpc":"2.0","id":6,"method":"resources/list"}]`,
+			`[{"jsonrpc":"2.0","id":7,"method":"initialize"}]`,
+		)
+		if blockHandshake {
+			blockedPosts = append(blockedPosts, handshakePosts...)
+			blockedPosts = append(blockedPosts, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		}
+		for _, payload := range blockedPosts {
 			r := doJSONPost(t, ep, payload)
 			_ = r.Body.Close()
 			if r.StatusCode != http.StatusForbidden || upstreamHits.Load() != beforeHits || tokenHits.Load() != beforeTokens {
@@ -145,7 +156,7 @@ func TestIssue3375P2_5GetAndNonToolPostBlockedWhenRejectedDriftedOrCorrupted(t *
 	} else {
 		_ = r.Body.Close()
 	}
-	assertAllBlockedZeroUpstream("drifted")
+	assertAllBlockedZeroUpstream("drifted", false)
 
 	// 2. Rejected server blocks GET and non-tool POSTs with 0 upstream hits.
 	driftMu.Lock()
@@ -154,13 +165,20 @@ func TestIssue3375P2_5GetAndNonToolPostBlockedWhenRejectedDriftedOrCorrupted(t *
 	if _, err := store.Reject(pend.ServerKey, pend.PendingDigest); err != nil {
 		t.Fatalf("Reject failed: %v", err)
 	}
-	assertAllBlockedZeroUpstream("rejected")
+	assertAllBlockedZeroUpstream("rejected", false)
+	for _, payload := range handshakePosts {
+		r := doJSONPost(t, ep, payload)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("[rejected] MCP handshake %s status=%d, want 200", payload, r.StatusCode)
+		}
+	}
 
-	// 3. Corrupted store (FailClosed == true) blocks GET and non-tool POSTs with 0 upstream hits.
+	// 3. Corrupted store (FailClosed == true) blocks EVERYTHING including initialize & tools/list with 0 upstream hits.
 	if err := os.WriteFile(filepath.Join(stateDir, ToolsBaselineFileName), []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	assertAllBlockedZeroUpstream("store_corrupted")
+	assertAllBlockedZeroUpstream("store_corrupted", true)
 }
 
 func TestIssue3375P2_6OutputGuardGzipSSEAndOmittedContentType(t *testing.T) {

@@ -20,13 +20,35 @@ func (p *proxy) handleGuardedToolsCallResponse(
 	observed *catalogWriter,
 ) {
 	if hasUnexpectedContentEncoding(response.Header) {
+		if responseMedia == "text/event-stream" {
+			decomp, ok := openStreamingDecompressor(response.Header, response.Body, proxyToolOutputBufferCapBytes)
+			if !ok {
+				writer.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer decomp.Close()
+			copyHeaders(writer.Header(), response.Header)
+			writer.Header().Del("Content-Encoding")
+			writer.Header().Del("Content-Length")
+			writer.WriteHeader(response.StatusCode)
+			if err := http.NewResponseController(writer).Flush(); err != nil {
+				if observed != nil {
+					observed.interrupted = true
+				}
+				return
+			}
+			if interrupted := p.guard.streamGuardedSSE(p.descriptor.Name, writer, decomp); interrupted && observed != nil {
+				observed.interrupted = true
+			}
+			return
+		}
 		decoded, ok := decodeBoundedCompressedBody(response.Header, response.Body, proxyToolOutputBufferCapBytes)
 		if !ok {
 			writer.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		var out []byte
-		if responseMedia == "text/event-stream" || (responseMedia != "application/json" && looksLikeSSE(decoded)) {
+		if responseMedia != "application/json" && looksLikeSSE(decoded) {
 			out, _ = p.guard.maskSSEBytes(p.descriptor.Name, decoded)
 		} else {
 			out, _ = p.guard.maskPayloadOrRaw(p.descriptor.Name, decoded)
@@ -77,6 +99,85 @@ func (p *proxy) handleGuardedToolsCallResponse(
 	writer.WriteHeader(response.StatusCode)
 	if _, err := writer.Write(out); err != nil && observed != nil {
 		observed.interrupted = true
+	}
+}
+
+var errCompressedStreamLimitExceeded = errors.New("compressed SSE stream exceeded output guard decompression cap")
+
+type boundedDecompressReader struct {
+	rc        io.ReadCloser
+	remaining int64
+}
+
+func (b *boundedDecompressReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			return 0, errCompressedStreamLimitExceeded
+		}
+		return 0, err
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.rc.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *boundedDecompressReader) Close() error {
+	return b.rc.Close()
+}
+
+func isValidZlibHeader(hdr []byte) bool {
+	if len(hdr) < 2 {
+		return false
+	}
+	cmf, flg := hdr[0], hdr[1]
+	if cmf&0x0f != 8 || cmf>>4 > 7 {
+		return false
+	}
+	if flg&0x20 != 0 {
+		return false
+	}
+	return (uint16(cmf)*256+uint16(flg))%31 == 0
+}
+
+func openStreamingDecompressor(headers http.Header, body io.Reader, capBytes int) (io.ReadCloser, bool) {
+	encodings := parseContentEncodings(headers)
+	if len(encodings) != 1 {
+		return nil, false
+	}
+	switch encodings[0] {
+	case "gzip", "x-gzip":
+		gz, err := gzip.NewReader(body)
+		if err != nil {
+			return nil, false
+		}
+		return &boundedDecompressReader{rc: gz, remaining: int64(capBytes)}, true
+	case "deflate":
+		br := bufio.NewReader(body)
+		hdr, err := br.Peek(2)
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, false
+		}
+		if len(hdr) == 0 {
+			return nil, false
+		}
+		if isValidZlibHeader(hdr) {
+			zr, zErr := zlib.NewReader(br)
+			if zErr != nil {
+				return nil, false
+			}
+			return &boundedDecompressReader{rc: zr, remaining: int64(capBytes)}, true
+		}
+		return &boundedDecompressReader{rc: flate.NewReader(br), remaining: int64(capBytes)}, true
+	default:
+		return nil, false
 	}
 }
 
@@ -142,47 +243,60 @@ func (g *proxyOutputGuard) maskPayloadOrRaw(serverName string, body []byte) ([]b
 	if changed {
 		return masked, true
 	}
-	if len(body) > g.currentLimit() && !isJSONRPCBinaryMediaResult(body) {
+	if len(body) > g.currentLimit() && !isValidJSONRPCResponse(body) {
 		return g.maskRawTextResponse(serverName, body)
 	}
 	return body, false
 }
 
-// isJSONRPCBinaryMediaResult reports whether body is a valid JSON-RPC 2.0
-// response whose content items carry non-text binary media (image/audio) so
-// benign image/audio tool outputs are preserved without raw-text truncation.
-func isJSONRPCBinaryMediaResult(body []byte) bool {
+// isValidJSONRPCResponse reports whether body is a valid JSON-RPC 2.0 response
+// object or non-empty response batch so valid JSON-RPC responses (within the
+// text limit or carrying non-text binary media) are never corrupted by raw-text
+// truncation.
+func isValidJSONRPCResponse(body []byte) bool {
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return false
+	}
+	isEnvelope := func(obj map[string]any) bool {
+		if obj == nil {
+			return false
+		}
+		if version, _ := obj["jsonrpc"].(string); version != "2.0" {
+			return false
+		}
+		_, hasResult := obj["result"]
+		_, hasError := obj["error"]
+		return hasResult || hasError
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if trimmed[0] == '[' {
+		var batch []any
+		if err := dec.Decode(&batch); err != nil || len(batch) == 0 {
+			return false
+		}
+		var trailing any
+		if !errors.Is(dec.Decode(&trailing), io.EOF) {
+			return false
+		}
+		for _, rawItem := range batch {
+			obj, ok := rawItem.(map[string]any)
+			if !ok || !isEnvelope(obj) {
+				return false
+			}
+		}
+		return true
 	}
 	var env map[string]any
-	if json.Unmarshal(trimmed, &env) != nil {
+	if err := dec.Decode(&env); err != nil {
 		return false
 	}
-	if version, _ := env["jsonrpc"].(string); version != "2.0" {
+	var trailing any
+	if !errors.Is(dec.Decode(&trailing), io.EOF) {
 		return false
 	}
-	resultObj, ok := env["result"].(map[string]any)
-	if !ok || resultObj == nil {
-		return false
-	}
-	items, ok := resultObj["content"].([]any)
-	if !ok || len(items) == 0 {
-		return false
-	}
-	hasMedia := false
-	for _, rawItem := range items {
-		item, ok := rawItem.(map[string]any)
-		if !ok {
-			continue
-		}
-		kind, _ := item["type"].(string)
-		if kind == "image" || kind == "audio" {
-			hasMedia = true
-		}
-	}
-	return hasMedia
+	return isEnvelope(env)
 }
 
 func looksLikeSSE(body []byte) bool {
@@ -218,6 +332,7 @@ func (g *proxyOutputGuard) writeGuardedSSE(
 ) (changedAny bool, interrupted bool) {
 	reader := bufio.NewReaderSize(src, 32*1024)
 	firstLine := true
+	skipLeadingLF := false
 	var metaLines []string
 	var dataLines []string
 	eventBytes := 0
@@ -271,7 +386,7 @@ func (g *proxyOutputGuard) writeGuardedSSE(
 	}
 
 	for {
-		line, eof, err := readSSELine(reader, proxyToolOutputBufferCapBytes-eventBytes)
+		line, eof, err := readSSELine(reader, proxyToolOutputBufferCapBytes-eventBytes, &skipLeadingLF)
 		if firstLine {
 			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
 			firstLine = false
@@ -285,10 +400,14 @@ func (g *proxyOutputGuard) writeGuardedSSE(
 				if !emitEvent(true) {
 					return changedAny, interrupted
 				}
-				if drainErr := drainUntilSSEBoundary(reader); drainErr != nil {
+				if drainErr := drainUntilSSEBoundary(reader, &skipLeadingLF); drainErr != nil {
 					return changedAny, interrupted
 				}
 				continue
+			}
+			if errors.Is(err, errCompressedStreamLimitExceeded) {
+				interrupted = true
+				return changedAny, interrupted
 			}
 			if len(line) > 0 {
 				appendSSELine(line, &metaLines, &dataLines, &eventBytes)
@@ -334,7 +453,7 @@ func appendSSELine(line string, metaLines, dataLines *[]string, eventBytes *int)
 	*metaLines = append(*metaLines, line)
 }
 
-func readSSELine(reader *bufio.Reader, remainingBudget int) (string, bool, error) {
+func readSSELine(reader *bufio.Reader, remainingBudget int, skipLeadingLF *bool) (string, bool, error) {
 	if remainingBudget < 0 {
 		remainingBudget = 0
 	}
@@ -347,14 +466,17 @@ func readSSELine(reader *bufio.Reader, remainingBudget int) (string, bool, error
 			}
 			return buf.String(), true, err
 		}
+		if *skipLeadingLF {
+			*skipLeadingLF = false
+			if b == '\n' {
+				continue
+			}
+		}
 		if b == '\n' {
 			return buf.String(), false, nil
 		}
 		if b == '\r' {
-			next, peekErr := reader.Peek(1)
-			if peekErr == nil && len(next) == 1 && next[0] == '\n' {
-				_, _ = reader.ReadByte()
-			}
+			*skipLeadingLF = true
 			return buf.String(), false, nil
 		}
 		if buf.Len() >= remainingBudget {
@@ -364,18 +486,21 @@ func readSSELine(reader *bufio.Reader, remainingBudget int) (string, bool, error
 	}
 }
 
-func drainUntilSSEBoundary(reader *bufio.Reader) error {
+func drainUntilSSEBoundary(reader *bufio.Reader, skipLeadingLF *bool) error {
 	emptyLine := false
 	for {
 		b, err := reader.ReadByte()
 		if err != nil {
 			return err
 		}
-		if b == '\r' {
-			next, peekErr := reader.Peek(1)
-			if peekErr == nil && len(next) == 1 && next[0] == '\n' {
-				_, _ = reader.ReadByte()
+		if *skipLeadingLF {
+			*skipLeadingLF = false
+			if b == '\n' {
+				continue
 			}
+		}
+		if b == '\r' {
+			*skipLeadingLF = true
 			b = '\n'
 		}
 		if b == '\n' {
