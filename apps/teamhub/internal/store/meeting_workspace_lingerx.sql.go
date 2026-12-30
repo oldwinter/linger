@@ -43,15 +43,62 @@ JOIN public.rooms room
 JOIN public.rooms access_room
   ON access_room.id = COALESCE(room.parent_room_id, room.id)
  AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
  AND access_room.deleted_at IS NULL
  AND access_room.deletion_started_at IS NULL
 WHERE capture.id = $2::text
   AND capture.tenant_id = $3::text
+  AND capture.hidden_at IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $1::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND em.account_id = owner_actor.account_id
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
   AND (
-      capture.created_by_actor_id = $1::text
+      (
+          capture.created_by_actor_id = $1::text
+          AND (
+              access_room.direct_human_actor_id = $1::text
+              OR access_room.channel_human_actor_id = $1::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = $1::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = $1::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = $1::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
       OR EXISTS (
           SELECT 1
           FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
           WHERE membership.tenant_id = capture.tenant_id
             AND membership.room_id = access_room.id
             AND membership.actor_id = $1::text
@@ -62,6 +109,71 @@ WHERE capture.id = $2::text
                   AND departed.actor_id = membership.actor_id
                   AND departed.participation_epoch_id = membership.membership_epoch_id
                   AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
             )
       )
   )
@@ -91,8 +203,9 @@ type AuthorizeMeetingWorkspaceCaptureRow struct {
 	IsHidden                         bool               `json:"is_hidden"`
 }
 
-// Authorizes a Human actor in tenant_id to access a capture session when they
-// created it or actively belong to its Room.
+// Authorizes an active Human actor in tenant_id to access a non-hidden capture
+// session in an active root Room or depth-1 Thread when they own the personal
+// Room as creator or hold active non-departed membership above any rejoin floor.
 func (q *Queries) AuthorizeMeetingWorkspaceCapture(ctx context.Context, arg AuthorizeMeetingWorkspaceCaptureParams) (AuthorizeMeetingWorkspaceCaptureRow, error) {
 	row := q.db.QueryRow(ctx, authorizeMeetingWorkspaceCapture, arg.OwnerActorID, arg.CaptureSessionID, arg.TenantID)
 	var i AuthorizeMeetingWorkspaceCaptureRow
@@ -499,6 +612,7 @@ FROM public.rooms room
 JOIN public.rooms access_room
   ON access_room.id = COALESCE(room.parent_room_id, room.id)
  AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
  AND access_room.deleted_at IS NULL
  AND access_room.deletion_started_at IS NULL
 WHERE capture.id = $1::text
@@ -516,11 +630,56 @@ WHERE capture.id = $1::text
         AND hidden.owner_actor_id = $3::text
         AND hidden.capture_session_id = capture.id
   )
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $3::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND em.account_id = owner_actor.account_id
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
   AND (
-      capture.created_by_actor_id = $3::text
+      (
+          capture.created_by_actor_id = $3::text
+          AND (
+              access_room.direct_human_actor_id = $3::text
+              OR access_room.channel_human_actor_id = $3::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = $3::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = $3::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = $3::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
       OR EXISTS (
           SELECT 1
           FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
           WHERE membership.tenant_id = capture.tenant_id
             AND membership.room_id = access_room.id
             AND membership.actor_id = $3::text
@@ -531,6 +690,71 @@ WHERE capture.id = $1::text
                   AND departed.actor_id = membership.actor_id
                   AND departed.participation_epoch_id = membership.membership_epoch_id
                   AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
             )
       )
   )
@@ -543,8 +767,10 @@ type ForceMarkCaptureQuickNotesPendingParams struct {
 	OwnerActorID string `json:"owner_actor_id"`
 }
 
-// Strictly scoped to a finalized, non-hidden capture in tenant_id that the
-// caller owns or actively belongs to.
+// Strictly scoped to a finalized, non-hidden capture in tenant_id inside an
+// active root Room or depth-1 Thread where an active Human caller owns the
+// personal Room as creator or holds active non-departed membership above any
+// rejoin floor.
 func (q *Queries) ForceMarkCaptureQuickNotesPending(ctx context.Context, arg ForceMarkCaptureQuickNotesPendingParams) (string, error) {
 	row := q.db.QueryRow(ctx, forceMarkCaptureQuickNotesPending, arg.ID, arg.TenantID, arg.OwnerActorID)
 	var status string

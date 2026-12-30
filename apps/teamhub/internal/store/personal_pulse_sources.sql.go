@@ -382,11 +382,61 @@ func (q *Queries) ListPublishedPersonalWikiAllDirsForPulse(ctx context.Context, 
 
 const listPulseFinalizedMeetingsWithNotesInRange = `-- name: ListPulseFinalizedMeetingsWithNotesInRange :many
 WITH member_rooms AS MATERIALIZED (
-    SELECT room.id, room.parent_room_id
+    SELECT
+        room.id,
+        room.parent_room_id,
+        membership.membership_epoch_id,
+        membership.joined_at,
+        coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
+        (
+            coalesce(parent_floor.floor_room_seq, 0) > 0
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = membership.room_id
+                      AND prior_departure.actor_id = membership.actor_id
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_removed
+                    WHERE prior_removed.room_id = membership.room_id
+                      AND prior_removed.tenant_id = membership.tenant_id
+                      AND prior_removed.event_type = 'room.member.removed'
+                      AND prior_removed.resource_id = membership.actor_id
+                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_added
+                    WHERE prior_added.room_id = membership.room_id
+                      AND prior_added.tenant_id = membership.tenant_id
+                      AND prior_added.event_type = 'room.member.added'
+                      AND prior_added.resource_id = membership.actor_id
+                    OFFSET 1
+                    LIMIT 1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_left
+                    WHERE prior_left.room_id = membership.room_id
+                      AND prior_left.tenant_id = membership.tenant_id
+                      AND prior_left.event_type = 'room.participation.changed'
+                      AND prior_left.resource_id = membership.actor_id
+                      AND prior_left.payload ->> 'status' = 'left'
+                      AND prior_left.room_seq <= parent_floor.floor_room_seq
+                )
+            )
+        )::boolean AS has_parent_rejoin_floor
     FROM public.room_members membership
     JOIN public.rooms room
       ON room.id = membership.room_id
      AND room.tenant_id = membership.tenant_id
+    LEFT JOIN public.room_membership_event_floors parent_floor
+      ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+     AND parent_floor.room_id = membership.room_id
     WHERE membership.actor_id = $2::text
       AND membership.tenant_id = $1::text
       AND room.deleted_at IS NULL
@@ -401,11 +451,44 @@ WITH member_rooms AS MATERIALIZED (
       )
 ),
 accessible_rooms AS (
-    SELECT mr.id AS room_id
+    SELECT
+        mr.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        mr.parent_floor_seq AS target_floor_seq,
+        mr.has_parent_rejoin_floor AS rejoin_floor_active
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
     UNION ALL
-    SELECT thread.id AS room_id
+    SELECT
+        thread.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
+        (
+            mr.has_parent_rejoin_floor
+            OR (
+                coalesce(thread_floor.floor_room_seq, 0) > 0
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = mr.id
+                          AND prior_departure.actor_id = $2::text
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = mr.id
+                          AND prior_added.tenant_id = $1::text
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = $2::text
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+            )
+        )::boolean AS rejoin_floor_active
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
@@ -414,6 +497,9 @@ accessible_rooms AS (
      AND thread.tenant_id = $1::text
      AND thread.deleted_at IS NULL
      AND thread.deletion_started_at IS NULL
+    LEFT JOIN public.room_membership_event_floors thread_floor
+      ON thread_floor.membership_epoch_id = mr.membership_epoch_id
+     AND thread_floor.room_id = thread.id
 )
 SELECT
     capture.id,
@@ -434,6 +520,29 @@ JOIN public.capture_sessions capture
  AND capture.tenant_id = $1::text
 WHERE capture.status = 'finalized'
   AND capture.hidden_at IS NULL
+  AND (
+      NOT accessible.rejoin_floor_active
+      OR (
+          CASE
+              WHEN accessible.target_floor_seq > 0 THEN
+                  COALESCE(
+                      (
+                          SELECT cap_ev.room_seq > accessible.target_floor_seq
+                          FROM public.room_events cap_ev
+                          WHERE cap_ev.room_id = capture.room_id
+                            AND cap_ev.tenant_id = capture.tenant_id
+                            AND cap_ev.event_type = 'capture.session.changed'
+                            AND cap_ev.resource_id = capture.id
+                          ORDER BY cap_ev.room_seq ASC
+                          LIMIT 1
+                      ),
+                      capture.created_at >= accessible.floor_joined_at
+                  )
+              ELSE
+                  capture.created_at >= accessible.floor_joined_at
+          END
+      )
+  )
   AND NOT EXISTS (
       SELECT 1
       FROM public.hidden_meetings hidden
@@ -603,11 +712,62 @@ func (q *Queries) ListPulseOwnerMeetingSpeakerBindings(ctx context.Context, arg 
 
 const listRecentBidirectionalConversationsForPulse = `-- name: ListRecentBidirectionalConversationsForPulse :many
 WITH member_rooms AS MATERIALIZED (
-    SELECT room.id, room.name, room.parent_room_id
+    SELECT
+        room.id,
+        room.name,
+        room.parent_room_id,
+        membership.membership_epoch_id,
+        membership.joined_at,
+        coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
+        (
+            coalesce(parent_floor.floor_room_seq, 0) > 0
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = membership.room_id
+                      AND prior_departure.actor_id = membership.actor_id
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_removed
+                    WHERE prior_removed.room_id = membership.room_id
+                      AND prior_removed.tenant_id = membership.tenant_id
+                      AND prior_removed.event_type = 'room.member.removed'
+                      AND prior_removed.resource_id = membership.actor_id
+                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_added
+                    WHERE prior_added.room_id = membership.room_id
+                      AND prior_added.tenant_id = membership.tenant_id
+                      AND prior_added.event_type = 'room.member.added'
+                      AND prior_added.resource_id = membership.actor_id
+                    OFFSET 1
+                    LIMIT 1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_left
+                    WHERE prior_left.room_id = membership.room_id
+                      AND prior_left.tenant_id = membership.tenant_id
+                      AND prior_left.event_type = 'room.participation.changed'
+                      AND prior_left.resource_id = membership.actor_id
+                      AND prior_left.payload ->> 'status' = 'left'
+                      AND prior_left.room_seq <= parent_floor.floor_room_seq
+                )
+            )
+        )::boolean AS has_parent_rejoin_floor
     FROM public.room_members membership
     JOIN public.rooms room
       ON room.id = membership.room_id
      AND room.tenant_id = membership.tenant_id
+    LEFT JOIN public.room_membership_event_floors parent_floor
+      ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+     AND parent_floor.room_id = membership.room_id
     WHERE membership.actor_id = $5::text
       AND membership.tenant_id = $1::text
       AND room.deleted_at IS NULL
@@ -631,11 +791,46 @@ WITH member_rooms AS MATERIALIZED (
       )
 ),
 accessible_rooms AS (
-    SELECT mr.id AS room_id, mr.name AS room_name
+    SELECT
+        mr.id AS room_id,
+        mr.name AS room_name,
+        mr.joined_at AS floor_joined_at,
+        mr.parent_floor_seq AS target_floor_seq,
+        mr.has_parent_rejoin_floor AS rejoin_floor_active
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
     UNION ALL
-    SELECT thread.id AS room_id, thread.name AS room_name
+    SELECT
+        thread.id AS room_id,
+        thread.name AS room_name,
+        mr.joined_at AS floor_joined_at,
+        coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
+        (
+            mr.has_parent_rejoin_floor
+            OR (
+                coalesce(thread_floor.floor_room_seq, 0) > 0
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = mr.id
+                          AND prior_departure.actor_id = $5::text
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = mr.id
+                          AND prior_added.tenant_id = $1::text
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = $5::text
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+            )
+        )::boolean AS rejoin_floor_active
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
@@ -646,6 +841,9 @@ accessible_rooms AS (
      AND thread.deletion_started_at IS NULL
      AND thread.archived_at IS NULL
      AND NOT thread.memory_excluded
+    LEFT JOIN public.room_membership_event_floors thread_floor
+      ON thread_floor.membership_epoch_id = mr.membership_epoch_id
+     AND thread_floor.room_id = thread.id
     WHERE NOT EXISTS (
         SELECT 1
         FROM public.work_item_room_links work_room
@@ -673,6 +871,31 @@ JOIN public.actors author
 WHERE msg.message_kind = 'conversation'
   AND msg.card_context_message_id IS NULL
   AND char_length(btrim(msg.body)) >= 6
+  AND (
+      NOT accessible.rejoin_floor_active
+      OR (
+          CASE
+              WHEN accessible.target_floor_seq > 0 AND msg.room_seq IS NOT NULL THEN
+                  msg.room_seq > accessible.target_floor_seq
+              WHEN accessible.target_floor_seq > 0 AND msg.room_seq IS NULL THEN
+                  COALESCE(
+                      (
+                          SELECT msg_ev.room_seq > accessible.target_floor_seq
+                          FROM public.room_events msg_ev
+                          WHERE msg_ev.tenant_id = msg.tenant_id
+                            AND msg_ev.room_id = msg.room_id
+                            AND msg_ev.event_type = 'message.created'
+                            AND msg_ev.resource_id = msg.id
+                          ORDER BY msg_ev.room_seq ASC
+                          LIMIT 1
+                      ),
+                      msg.created_at >= accessible.floor_joined_at
+                  )
+              ELSE
+                  msg.created_at >= accessible.floor_joined_at
+          END
+      )
+  )
   AND NOT EXISTS (
     SELECT 1 FROM agent_runtime_inputs withdrawn
     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=msg.id
@@ -706,7 +929,8 @@ type ListRecentBidirectionalConversationsForPulseRow struct {
 
 // Reads both the owner's messages and peer/agent replies in active Rooms where
 // the owner is an active (non-departed) member so Pulse understands full
-// conversational context without leaking departed or deleting Rooms.
+// conversational context without leaking departed, deleting, or gap-window
+// records from before a rejoin epoch floor.
 func (q *Queries) ListRecentBidirectionalConversationsForPulse(ctx context.Context, arg ListRecentBidirectionalConversationsForPulseParams) ([]ListRecentBidirectionalConversationsForPulseRow, error) {
 	rows, err := q.db.Query(ctx, listRecentBidirectionalConversationsForPulse,
 		arg.TenantID,
@@ -744,11 +968,62 @@ func (q *Queries) ListRecentBidirectionalConversationsForPulse(ctx context.Conte
 
 const listRecentHumanConversationMessagesForPulse = `-- name: ListRecentHumanConversationMessagesForPulse :many
 WITH member_rooms AS MATERIALIZED (
-    SELECT room.id, room.name, room.parent_room_id
+    SELECT
+        room.id,
+        room.name,
+        room.parent_room_id,
+        membership.membership_epoch_id,
+        membership.joined_at,
+        coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
+        (
+            coalesce(parent_floor.floor_room_seq, 0) > 0
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = membership.room_id
+                      AND prior_departure.actor_id = membership.actor_id
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_removed
+                    WHERE prior_removed.room_id = membership.room_id
+                      AND prior_removed.tenant_id = membership.tenant_id
+                      AND prior_removed.event_type = 'room.member.removed'
+                      AND prior_removed.resource_id = membership.actor_id
+                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_added
+                    WHERE prior_added.room_id = membership.room_id
+                      AND prior_added.tenant_id = membership.tenant_id
+                      AND prior_added.event_type = 'room.member.added'
+                      AND prior_added.resource_id = membership.actor_id
+                    OFFSET 1
+                    LIMIT 1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_left
+                    WHERE prior_left.room_id = membership.room_id
+                      AND prior_left.tenant_id = membership.tenant_id
+                      AND prior_left.event_type = 'room.participation.changed'
+                      AND prior_left.resource_id = membership.actor_id
+                      AND prior_left.payload ->> 'status' = 'left'
+                      AND prior_left.room_seq <= parent_floor.floor_room_seq
+                )
+            )
+        )::boolean AS has_parent_rejoin_floor
     FROM public.room_members membership
     JOIN public.rooms room
       ON room.id = membership.room_id
      AND room.tenant_id = membership.tenant_id
+    LEFT JOIN public.room_membership_event_floors parent_floor
+      ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+     AND parent_floor.room_id = membership.room_id
     WHERE membership.actor_id = $2::text
       AND membership.tenant_id = $1::text
       AND room.deleted_at IS NULL
@@ -765,11 +1040,46 @@ WITH member_rooms AS MATERIALIZED (
       )
 ),
 accessible_rooms AS (
-    SELECT mr.id AS room_id, mr.name AS room_name
+    SELECT
+        mr.id AS room_id,
+        mr.name AS room_name,
+        mr.joined_at AS floor_joined_at,
+        mr.parent_floor_seq AS target_floor_seq,
+        mr.has_parent_rejoin_floor AS rejoin_floor_active
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
     UNION ALL
-    SELECT thread.id AS room_id, thread.name AS room_name
+    SELECT
+        thread.id AS room_id,
+        thread.name AS room_name,
+        mr.joined_at AS floor_joined_at,
+        coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
+        (
+            mr.has_parent_rejoin_floor
+            OR (
+                coalesce(thread_floor.floor_room_seq, 0) > 0
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = mr.id
+                          AND prior_departure.actor_id = $2::text
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = mr.id
+                          AND prior_added.tenant_id = $1::text
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = $2::text
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+            )
+        )::boolean AS rejoin_floor_active
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
@@ -780,6 +1090,9 @@ accessible_rooms AS (
      AND thread.deletion_started_at IS NULL
      AND thread.archived_at IS NULL
      AND NOT thread.memory_excluded
+    LEFT JOIN public.room_membership_event_floors thread_floor
+      ON thread_floor.membership_epoch_id = mr.membership_epoch_id
+     AND thread_floor.room_id = thread.id
 )
 SELECT
     msg.id,
@@ -796,6 +1109,31 @@ WHERE msg.author_actor_id = $2::text
   AND msg.message_kind = 'conversation'
   AND msg.card_context_message_id IS NULL
   AND char_length(btrim(msg.body)) >= 6
+  AND (
+      NOT accessible.rejoin_floor_active
+      OR (
+          CASE
+              WHEN accessible.target_floor_seq > 0 AND msg.room_seq IS NOT NULL THEN
+                  msg.room_seq > accessible.target_floor_seq
+              WHEN accessible.target_floor_seq > 0 AND msg.room_seq IS NULL THEN
+                  COALESCE(
+                      (
+                          SELECT msg_ev.room_seq > accessible.target_floor_seq
+                          FROM public.room_events msg_ev
+                          WHERE msg_ev.tenant_id = msg.tenant_id
+                            AND msg_ev.room_id = msg.room_id
+                            AND msg_ev.event_type = 'message.created'
+                            AND msg_ev.resource_id = msg.id
+                          ORDER BY msg_ev.room_seq ASC
+                          LIMIT 1
+                      ),
+                      msg.created_at >= accessible.floor_joined_at
+                  )
+              ELSE
+                  msg.created_at >= accessible.floor_joined_at
+          END
+      )
+  )
   AND NOT EXISTS (
     SELECT 1 FROM agent_runtime_inputs withdrawn
     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=msg.id
@@ -933,11 +1271,61 @@ func (q *Queries) ListRecentOwnerDocumentsForPulse(ctx context.Context, arg List
 
 const listRecentOwnerRoutineRunsForPulse = `-- name: ListRecentOwnerRoutineRunsForPulse :many
 WITH member_rooms AS MATERIALIZED (
-    SELECT room.id, room.parent_room_id
+    SELECT
+        room.id,
+        room.parent_room_id,
+        membership.membership_epoch_id,
+        membership.joined_at,
+        coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
+        (
+            coalesce(parent_floor.floor_room_seq, 0) > 0
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = membership.room_id
+                      AND prior_departure.actor_id = membership.actor_id
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_removed
+                    WHERE prior_removed.room_id = membership.room_id
+                      AND prior_removed.tenant_id = membership.tenant_id
+                      AND prior_removed.event_type = 'room.member.removed'
+                      AND prior_removed.resource_id = membership.actor_id
+                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_added
+                    WHERE prior_added.room_id = membership.room_id
+                      AND prior_added.tenant_id = membership.tenant_id
+                      AND prior_added.event_type = 'room.member.added'
+                      AND prior_added.resource_id = membership.actor_id
+                    OFFSET 1
+                    LIMIT 1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_left
+                    WHERE prior_left.room_id = membership.room_id
+                      AND prior_left.tenant_id = membership.tenant_id
+                      AND prior_left.event_type = 'room.participation.changed'
+                      AND prior_left.resource_id = membership.actor_id
+                      AND prior_left.payload ->> 'status' = 'left'
+                      AND prior_left.room_seq <= parent_floor.floor_room_seq
+                )
+            )
+        )::boolean AS has_parent_rejoin_floor
     FROM public.room_members membership
     JOIN public.rooms room
       ON room.id = membership.room_id
      AND room.tenant_id = membership.tenant_id
+    LEFT JOIN public.room_membership_event_floors parent_floor
+      ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+     AND parent_floor.room_id = membership.room_id
     WHERE membership.actor_id = $5::text
       AND membership.tenant_id = $1::text
       AND room.deleted_at IS NULL
@@ -952,11 +1340,44 @@ WITH member_rooms AS MATERIALIZED (
       )
 ),
 accessible_rooms AS (
-    SELECT mr.id AS room_id
+    SELECT
+        mr.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        mr.parent_floor_seq AS target_floor_seq,
+        mr.has_parent_rejoin_floor AS rejoin_floor_active
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
     UNION ALL
-    SELECT thread.id AS room_id
+    SELECT
+        thread.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
+        (
+            mr.has_parent_rejoin_floor
+            OR (
+                coalesce(thread_floor.floor_room_seq, 0) > 0
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = mr.id
+                          AND prior_departure.actor_id = $5::text
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = mr.id
+                          AND prior_added.tenant_id = $1::text
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = $5::text
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+            )
+        )::boolean AS rejoin_floor_active
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
@@ -965,6 +1386,9 @@ accessible_rooms AS (
      AND thread.tenant_id = $1::text
      AND thread.deleted_at IS NULL
      AND thread.deletion_started_at IS NULL
+    LEFT JOIN public.room_membership_event_floors thread_floor
+      ON thread_floor.membership_epoch_id = mr.membership_epoch_id
+     AND thread_floor.room_id = thread.id
 )
 SELECT
     run.id,
@@ -984,6 +1408,25 @@ JOIN public.room_reminders reminder
  AND reminder.tenant_id = run.tenant_id
 WHERE run.status IN ('succeeded', 'failed')
   AND (run.status = 'failed' OR char_length(btrim(run.summary)) >= 10)
+  AND (
+      NOT accessible.rejoin_floor_active
+      OR (
+          run.started_at >= accessible.floor_joined_at
+          AND (
+              accessible.target_floor_seq = 0
+              OR run.message_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM public.messages run_msg
+                  WHERE run_msg.id = run.message_id
+                    AND run_msg.tenant_id = run.tenant_id
+                    AND run_msg.room_id = run.room_id
+                    AND run_msg.room_seq IS NOT NULL
+                    AND run_msg.room_seq <= accessible.target_floor_seq
+              )
+          )
+      )
+  )
   AND coalesce(run.finished_at, run.started_at) >= $2::timestamptz
   AND coalesce(run.finished_at, run.started_at) < $3::timestamptz
 ORDER BY coalesce(run.finished_at, run.started_at) DESC, run.id DESC
