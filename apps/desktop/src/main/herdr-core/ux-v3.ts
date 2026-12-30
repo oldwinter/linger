@@ -5,13 +5,11 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
 import {
   chmod,
   type FileHandle,
   lstat,
   mkdir,
-  open,
   readdir,
   readFile,
   realpath,
@@ -32,10 +30,19 @@ import {
   type GitHardeningSession,
 } from "../companion/git-hardening.js";
 import {
+  isHardlinkedRegularFile,
+  isValidPreOpenRegularFileIdentity,
+} from "../companion/workspace-path-guard.js";
+import {
   terminalStatusWord,
   type HerdrCorePtyUsage,
   type HerdrCoreTerminal,
 } from "./types.js";
+import {
+  hasContainedRegularFile,
+  readBoundedRegularFileUtf8,
+  withRegularFile,
+} from "./ux-v3-file-io.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1327,6 +1334,7 @@ export class HerdrCoreUxV3Service {
             return { start, end, items: items.reverse() };
           })
         : null;
+    if (entry.source_path && before !== 0 && !page) return null;
     const start = page?.start ?? 0;
     const items = page?.items ?? [];
     let end = page?.end ?? 0;
@@ -1468,7 +1476,14 @@ export class HerdrCoreUxV3Service {
         }
         const fullPath = path.join(subDir, f.name);
         const linfo = await lstat(fullPath).catch(() => null);
-        if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+        if (
+          !linfo ||
+          !linfo.isFile() ||
+          linfo.isSymbolicLink() ||
+          isHardlinkedRegularFile(linfo)
+        ) {
+          continue;
+        }
         candidates.push({
           fullPath,
           relPath: path.join(proj.name, f.name),
@@ -1531,7 +1546,14 @@ export class HerdrCoreUxV3Service {
             }
             const fullPath = path.join(dayDir, f.name);
             const linfo = await lstat(fullPath).catch(() => null);
-            if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+            if (
+              !linfo ||
+              !linfo.isFile() ||
+              linfo.isSymbolicLink() ||
+              isHardlinkedRegularFile(linfo)
+            ) {
+              continue;
+            }
             candidates.push({
               fullPath,
               relPath: path.join(y.name, m.name, d.name, f.name),
@@ -1583,7 +1605,14 @@ export class HerdrCoreUxV3Service {
       );
       const fullPath = path.join(rootDir, relPath);
       const linfo = await lstat(fullPath).catch(() => null);
-      if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
+      if (
+        !linfo ||
+        !linfo.isFile() ||
+        linfo.isSymbolicLink() ||
+        isHardlinkedRegularFile(linfo)
+      ) {
+        continue;
+      }
       candidates.push({
         fullPath,
         relPath,
@@ -2593,6 +2622,14 @@ export class HerdrCoreUxV3Service {
           await walk(full, relSlash);
           continue;
         }
+        const linfo = await lstat(full, { bigint: true }).catch(() => null);
+        if (
+          !linfo ||
+          isHardlinkedRegularFile(linfo) ||
+          !isValidPreOpenRegularFileIdentity(linfo)
+        ) {
+          continue;
+        }
         const tracked = trackedSet.has(relSlash);
         if (!tracked) {
           untrackedCount += 1;
@@ -2601,9 +2638,7 @@ export class HerdrCoreUxV3Service {
             continue;
           }
         }
-        const linfo = await lstat(full).catch(() => null);
-        if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
-        if (linfo.size > MAX_CHECKPOINT_FILE_BYTES) {
+        if (linfo.size > BigInt(MAX_CHECKPOINT_FILE_BYTES)) {
           skippedLarge += 1;
           continue;
         }
@@ -2770,35 +2805,6 @@ async function* reverseArchiveLines(fh: FileHandle, end: number) {
       length = 0;
       right = newline;
     }
-  }
-}
-
-async function withRegularFile<T>(
-  fullPath: string,
-  read: (fh: FileHandle, size: number) => Promise<T>,
-): Promise<T | null> {
-  try {
-    const linfo = await lstat(fullPath);
-    if (!linfo.isFile() || linfo.isSymbolicLink()) return null;
-    const flags =
-      fsConstants.O_RDONLY |
-      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
-    const fh = await open(fullPath, flags);
-    try {
-      const finfo = await fh.stat();
-      if (
-        !finfo.isFile() ||
-        finfo.ino !== linfo.ino ||
-        finfo.dev !== linfo.dev
-      ) {
-        return null;
-      }
-      return await read(fh, finfo.size);
-    } finally {
-      await fh.close();
-    }
-  } catch {
-    return null;
   }
 }
 
@@ -3077,52 +3083,6 @@ function isValidGitRefName(ref: string): boolean {
   return true;
 }
 
-async function readBoundedRegularFileUtf8(
-  fullPath: string,
-  maxBytes: number,
-): Promise<string | null> {
-  const linfo = await lstat(fullPath).catch(() => null);
-  if (!linfo) return null;
-  if (linfo.isSymbolicLink()) {
-    throw new Error("Unexpected symlink while reading git ref file");
-  }
-  if (!linfo.isFile()) return null;
-  if (linfo.size > maxBytes) {
-    throw new Error("Git ref file exceeds maximum allowed size");
-  }
-  const flags =
-    fsConstants.O_RDONLY |
-    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
-    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-  const fh = await open(fullPath, flags);
-  try {
-    const finfo = await fh.stat();
-    if (!finfo.isFile() || finfo.ino !== linfo.ino || finfo.dev !== linfo.dev) {
-      throw new Error("Git ref file changed during read");
-    }
-    if (finfo.size > maxBytes) {
-      throw new Error("Git ref file exceeds maximum allowed size");
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const chunkSize = Math.min(maxBytes + 1, 64 * 1024);
-    for (;;) {
-      const remaining = maxBytes + 1 - total;
-      const buf = Buffer.alloc(Math.min(chunkSize, remaining));
-      const { bytesRead } = await fh.read(buf, 0, buf.length, total);
-      if (bytesRead <= 0) break;
-      total += bytesRead;
-      if (total > maxBytes) {
-        throw new Error("Git ref file exceeds maximum allowed size");
-      }
-      chunks.push(buf.subarray(0, bytesRead));
-    }
-    return Buffer.concat(chunks, total).toString("utf8");
-  } finally {
-    await fh.close();
-  }
-}
-
 async function readContainedRefFile(
   realBaseDir: string,
   relRefPath: string,
@@ -3156,35 +3116,25 @@ async function isResolvedDirectory(
   return Boolean(targetInfo?.isDirectory());
 }
 
-async function hasContainedRegularFile(
-  realBaseDir: string,
-  relName: string,
-  maxBytes: number,
-): Promise<boolean> {
-  const fullPath = path.resolve(realBaseDir, relName);
-  if (!isPathWithinDir(realBaseDir, fullPath)) return false;
-  const realTarget = await realpath(fullPath).catch(() => null);
-  if (!realTarget || !isPathWithinDir(realBaseDir, realTarget)) return false;
-  const linfo = await lstat(realTarget).catch(() => null);
-  return Boolean(
-    linfo &&
-    !linfo.isSymbolicLink() &&
-    linfo.isFile() &&
-    linfo.size <= maxBytes,
-  );
-}
-
 async function isPlausibleCommonGitDir(realDir: string): Promise<boolean> {
   const dirInfo = await stat(realDir).catch(() => null);
   if (!dirInfo?.isDirectory()) return false;
   if (!(await isResolvedDirectory(realDir, "objects"))) return false;
-  if (await hasContainedRegularFile(realDir, "HEAD", MAX_GIT_REF_FILE_BYTES)) {
+  if (
+    await hasContainedRegularFile(
+      realDir,
+      "HEAD",
+      MAX_GIT_REF_FILE_BYTES,
+      isPathWithinDir,
+    )
+  ) {
     return true;
   }
   return hasContainedRegularFile(
     realDir,
     "packed-refs",
     MAX_GIT_PACKED_REFS_BYTES,
+    isPathWithinDir,
   );
 }
 
@@ -3209,7 +3159,12 @@ async function resolveGitDirsAsync(
   const gitDirInfo = await stat(realGitDir).catch(() => null);
   if (
     !gitDirInfo?.isDirectory() ||
-    !(await hasContainedRegularFile(realGitDir, "HEAD", MAX_GIT_REF_FILE_BYTES))
+    !(await hasContainedRegularFile(
+      realGitDir,
+      "HEAD",
+      MAX_GIT_REF_FILE_BYTES,
+      isPathWithinDir,
+    ))
   ) {
     throw new Error("Not a valid git directory");
   }

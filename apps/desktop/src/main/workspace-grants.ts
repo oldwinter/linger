@@ -3,6 +3,10 @@ import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  canonicalizeSegmentForSecurityCheck,
+  hasWindowsAdsPath,
+} from "./companion/workspace-path-guard.js";
 import type { WorkspaceGrant } from "./config.js";
 import {
   isAbsolutePlatformPath,
@@ -101,27 +105,56 @@ export function normalizeWorkspacePath(
   return normalized.replace(/\/+$/, "");
 }
 
+const WINDOWS_DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/u;
+
+function canonicalizeWindowsPathForSecurity(normalizedWinPath: string): string {
+  const segments = normalizedWinPath.split("\\");
+  const drive = segments[0] ?? "";
+  const cleaned: string[] = [drive];
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = canonicalizeSegmentForSecurityCheck(segments[i]!);
+    if (seg.length > 0) cleaned.push(seg);
+  }
+  return cleaned.length <= 1 ? `${drive}\\` : cleaned.join("\\");
+}
+
+function normalizeWorkspacePathForSecurityCompare(
+  rawPath: string,
+  platform: NodeJS.Platform,
+): string {
+  const normalized = normalizeWorkspacePath(rawPath, platform);
+  return platform === "win32"
+    ? canonicalizeWindowsPathForSecurity(normalized)
+    : normalized;
+}
+
 /**
- * Reports whether `candidate` names a disallowed Windows root (Win32 device
- * namespace, UNC network path or subpath, drive root, `C:\Users`, or OS/system
- * directories) after stripping valid `\\?\` / `\\?\UNC\` extended prefixes and
- * normalizing separators and `..` segments. Safe to call on any host platform.
+ * Reports whether `candidate` names a disallowed Windows root (control chars,
+ * Win32 device namespace, UNC network path or subpath, NTFS ADS alias,
+ * drive-relative path, drive root, `C:\Users`, or OS/system directories) after
+ * stripping valid `\\?\` / `\\?\UNC\` extended prefixes and canonicalizing
+ * segments. Safe to call on any host platform.
  */
 export function isDisallowedWindowsWorkspaceRoot(candidate: string): boolean {
+  if (hasControlChars(candidate)) return true;
   const trimmed = candidate.trim();
   if (isWindowsDeviceNamespacePath(trimmed)) return true;
   const stripped = stripWindowsExtendedPrefix(trimmed);
   if (/^[\\/]{2}/u.test(stripped)) {
     return true;
   }
-  if (/^[A-Za-z]:(?:[\\/]|$)/u.test(stripped)) {
-    const winPosix = path.win32
-      .normalize(stripped)
+  if (/^[A-Za-z]:/u.test(stripped)) {
+    if (hasWindowsAdsPath(trimmed, "win32")) {
+      return true;
+    }
+    if (WINDOWS_DRIVE_RELATIVE_RE.test(stripped)) {
+      return true;
+    }
+    const winPosix = canonicalizeWindowsPathForSecurity(
+      path.win32.normalize(stripped),
+    )
       .replace(/\\/gu, "/")
       .replace(/\/+$/u, "")
-      .split("/")
-      .map((seg, idx) => (idx === 0 ? seg : seg.replace(/[. ]+$/u, "")))
-      .join("/")
       .toLowerCase();
     return (
       /^[a-z]:$/u.test(winPosix) ||
@@ -130,6 +163,12 @@ export function isDisallowedWindowsWorkspaceRoot(candidate: string): boolean {
         winPosix,
       )
     );
+  }
+  if (
+    (stripped.startsWith("\\") || /::\$[A-Za-z0-9_]+/u.test(stripped)) &&
+    hasWindowsAdsPath(trimmed, "win32")
+  ) {
+    return true;
   }
   return false;
 }
@@ -218,6 +257,11 @@ export function validateWorkspaceGrantPath(
       "Refusing to grant Windows device namespace path as a workspace",
     );
   }
+  if (platform === "win32" && hasWindowsAdsPath(resolvedPath, "win32")) {
+    throw new Error(
+      "Refusing to grant Windows alternate data stream path as a workspace",
+    );
+  }
   if (platform === "win32" && isDisallowedWindowsWorkspaceRoot(resolvedPath)) {
     throw new Error(
       "Refusing to grant disallowed Windows root directory as a workspace",
@@ -227,7 +271,10 @@ export function validateWorkspaceGrantPath(
     throw new Error("Workspace path is invalid");
   }
 
-  const normalized = normalizeWorkspacePath(resolvedPath, platform);
+  const normalized = normalizeWorkspacePathForSecurityCompare(
+    resolvedPath,
+    platform,
+  );
   if (isFilesystemRoot(normalized, platform)) {
     throw new Error("Refusing to grant filesystem root as a workspace");
   }
@@ -237,7 +284,7 @@ export function validateWorkspaceGrantPath(
   const homeDir = options.homeDir ?? os.homedir();
   const normalizedHome =
     homeDir && isAbsolutePlatformPath(homeDir, platform)
-      ? normalizeWorkspacePath(homeDir, platform)
+      ? normalizeWorkspacePathForSecurityCompare(homeDir, platform)
       : undefined;
 
   if (
@@ -262,30 +309,38 @@ export function validateWorkspaceGrantPath(
       `${systemDrive}\\System Volume Information`,
     );
     if (env.APPDATA && isAbsolutePlatformPath(env.APPDATA, platform)) {
-      if (sameWorkspaceGrantPath(normalized, env.APPDATA, platform)) {
+      const canonicalAppData = normalizeWorkspacePathForSecurityCompare(
+        env.APPDATA,
+        platform,
+      );
+      if (sameWorkspaceGrantPath(normalized, canonicalAppData, platform)) {
         throw new Error(
           "Refusing to grant sensitive application data directory as a workspace",
         );
       }
       blockedSubtrees.push(
-        platformPath.join(env.APPDATA, "Linger"),
-        platformPath.join(env.APPDATA, "LingerX"),
-        platformPath.join(env.APPDATA, "SimplexAI"),
+        platformPath.join(canonicalAppData, "Linger"),
+        platformPath.join(canonicalAppData, "LingerX"),
+        platformPath.join(canonicalAppData, "SimplexAI"),
       );
     }
     if (
       env.LOCALAPPDATA &&
       isAbsolutePlatformPath(env.LOCALAPPDATA, platform)
     ) {
-      if (sameWorkspaceGrantPath(normalized, env.LOCALAPPDATA, platform)) {
+      const canonicalLocalAppData = normalizeWorkspacePathForSecurityCompare(
+        env.LOCALAPPDATA,
+        platform,
+      );
+      if (sameWorkspaceGrantPath(normalized, canonicalLocalAppData, platform)) {
         throw new Error(
           "Refusing to grant sensitive application data directory as a workspace",
         );
       }
       blockedSubtrees.push(
-        platformPath.join(env.LOCALAPPDATA, "Linger"),
-        platformPath.join(env.LOCALAPPDATA, "LingerX"),
-        platformPath.join(env.LOCALAPPDATA, "SimplexAI"),
+        platformPath.join(canonicalLocalAppData, "Linger"),
+        platformPath.join(canonicalLocalAppData, "LingerX"),
+        platformPath.join(canonicalLocalAppData, "SimplexAI"),
       );
     }
   } else {
@@ -294,7 +349,7 @@ export function validateWorkspaceGrantPath(
 
   if (normalizedHome) {
     for (const container of HOME_EXACT_PROTECTED_CONTAINERS) {
-      const candidate = normalizeWorkspacePath(
+      const candidate = normalizeWorkspacePathForSecurityCompare(
         platformPath.join(normalizedHome, ...container.split("/")),
         platform,
       );
@@ -314,12 +369,14 @@ export function validateWorkspaceGrantPath(
   const rawTempDir = options.tempDir ?? os.tmpdir();
   const normalizedTempDir =
     rawTempDir && isAbsolutePlatformPath(rawTempDir, platform)
-      ? normalizeWorkspacePath(rawTempDir, platform)
+      ? normalizeWorkspacePathForSecurityCompare(rawTempDir, platform)
       : undefined;
 
   const lingerHome = env.LINGER_HOME;
   if (lingerHome && isAbsolutePlatformPath(lingerHome, platform)) {
-    blockedSubtrees.push(normalizeWorkspacePath(lingerHome, platform));
+    blockedSubtrees.push(
+      normalizeWorkspacePathForSecurityCompare(lingerHome, platform),
+    );
   }
 
   if (options.protectedPaths) {
@@ -332,7 +389,10 @@ export function validateWorkspaceGrantPath(
 
   for (const blocked of blockedSubtrees) {
     if (!isAbsolutePlatformPath(blocked, platform)) continue;
-    const canonicalBlocked = normalizeWorkspacePath(blocked, platform);
+    const canonicalBlocked = normalizeWorkspacePathForSecurityCompare(
+      blocked,
+      platform,
+    );
     if (isWithinWorkspaceGrant(canonicalBlocked, normalized, platform)) {
       // Allow sandboxed test runners whose TMPDIR lives inside LingerX's
       // application-data directory without relaxing protection of the app-data

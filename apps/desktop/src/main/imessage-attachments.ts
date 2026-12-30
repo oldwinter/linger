@@ -12,6 +12,11 @@ import path from "node:path";
 
 import { channelIdempotencyKey } from "@linger/service-kit/channel-bridge";
 
+import {
+  isHardlinkedRegularFile,
+  isValidOpenedRegularFileIdentity,
+  isValidPreOpenRegularFileIdentity,
+} from "./companion/workspace-path-guard.js";
 import type { IMsgAttachment, IMsgMessage } from "./imsg-rpc.js";
 
 export interface InboundAttachment {
@@ -127,24 +132,34 @@ export function createSafeAttachmentReader(
   ): Promise<Uint8Array | undefined> => {
     try {
       const rootReal = await realpath(attachmentsRoot);
-      const linfo = await lstat(filePath);
-      if (linfo.isSymbolicLink() || !linfo.isFile()) return undefined;
+      const linfo = await lstat(filePath, { bigint: true });
+      if (
+        isHardlinkedRegularFile(linfo) ||
+        !isValidPreOpenRegularFileIdentity(linfo)
+      ) {
+        return undefined;
+      }
       const targetReal = await realpath(filePath);
       const prefix = rootReal.endsWith(path.sep)
         ? rootReal
         : `${rootReal}${path.sep}`;
       if (!targetReal.startsWith(prefix)) return undefined;
 
-      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      const openFlags =
+        fsConstants.O_RDONLY |
+        (typeof fsConstants.O_NOFOLLOW === "number"
+          ? fsConstants.O_NOFOLLOW
+          : 0) |
+        (typeof fsConstants.O_NONBLOCK === "number"
+          ? fsConstants.O_NONBLOCK
+          : 0);
       const handle = await open(targetReal, openFlags);
       try {
-        const finfo = await handle.stat();
+        const finfo = await handle.stat({ bigint: true });
         if (
-          !finfo.isFile() ||
-          finfo.dev !== linfo.dev ||
-          finfo.ino !== linfo.ino ||
-          finfo.size <= 0 ||
-          finfo.size > maxBytes
+          !isValidOpenedRegularFileIdentity(linfo, finfo) ||
+          finfo.size <= 0n ||
+          finfo.size > BigInt(Math.max(0, Math.floor(maxBytes)))
         ) {
           return undefined;
         }

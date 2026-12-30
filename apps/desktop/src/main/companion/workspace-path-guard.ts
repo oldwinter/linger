@@ -80,8 +80,9 @@ export function validateOpenedRegularFileStat(
 
 /**
  * Verifies a pre-open BigInt `lstat` describes an ordinary non-symlink,
- * non-hardlinked regular file with a non-zero 64-bit unsigned inode (accepting
- * bit-63-set NTFS FileIds decoded as signed BigInt64) and non-negative device.
+ * single-link regular file (`nlink === 1n`, rejecting virtual/network filesystems
+ * reporting `0n`) with a non-zero 64-bit unsigned inode (accepting bit-63-set
+ * NTFS FileIds decoded as signed BigInt64) and non-negative device.
  */
 export function isValidPreOpenRegularFileIdentity(
   preOpenStat: RegularFileIdentityBigIntStat,
@@ -89,8 +90,7 @@ export function isValidPreOpenRegularFileIdentity(
   return (
     !preOpenStat.isSymbolicLink() &&
     preOpenStat.isFile() &&
-    preOpenStat.nlink >= 0n &&
-    preOpenStat.nlink <= 1n &&
+    preOpenStat.nlink === 1n &&
     preOpenStat.dev >= 0n &&
     BigInt.asUintN(64, preOpenStat.ino) !== 0n
   );
@@ -431,6 +431,23 @@ export function isSensitiveFilePath(relPath: string): boolean {
   return false;
 }
 
+const WINDOWS_RESERVED_DEVICE_NAME_RE =
+  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(?:\.|$)/;
+
+function toAsciiLowerCase(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    out +=
+      code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : value[i]!;
+  }
+  return out;
+}
+
+function isWindowsReservedDeviceSegment(canonicalSeg: string): boolean {
+  return WINDOWS_RESERVED_DEVICE_NAME_RE.test(toAsciiLowerCase(canonicalSeg));
+}
+
 export function normalizeWorkspaceRelPath(
   rawPath: string | null | undefined,
 ): { readonly ok: true; readonly relPath: string } | WorkspaceInspectError {
@@ -499,6 +516,14 @@ export function normalizeWorkspaceRelPath(
         status: 403,
         code: "FORBIDDEN_PATH",
         message: "Git internal metadata cannot be accessed directly.",
+      };
+    }
+    if (isWindowsReservedDeviceSegment(canonicalSeg)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PATH",
+        message: "Workspace path contains a reserved Windows device name.",
       };
     }
   }
@@ -792,9 +817,9 @@ export async function isUnsafeWorkingTreeDiffTargetAsync(
   if (!norm.ok) return true;
   if (!norm.relPath) return true;
   const candidateAbs = path.join(rootReal, norm.relPath);
-  let lst: Stats;
+  let lst: BigIntStats;
   try {
-    lst = await fsp.lstat(candidateAbs);
+    lst = await fsp.lstat(candidateAbs, { bigint: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -803,11 +828,9 @@ export async function isUnsafeWorkingTreeDiffTargetAsync(
     return true;
   }
   if (isHardlinkedRegularFile(lst)) return true;
-  if (lst.isSymbolicLink()) {
-    const confined = await resolveConfinedTargetAsync(rootReal, norm.relPath);
-    if (!confined.ok || isSensitiveFilePath(confined.relFromRoot)) {
-      return true;
-    }
+  const confined = await resolveConfinedTargetAsync(rootReal, norm.relPath);
+  if (!confined.ok || isSensitiveFilePath(confined.relFromRoot)) {
+    return true;
   }
   return false;
 }
