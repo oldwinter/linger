@@ -204,7 +204,7 @@ export function AccountMoreDialog({
 
   const { mutate: generateSources } = generate;
   // TeamHub lists only Connections that are not revoked.
-  const visibleConnections = connections.data?.connections ?? [];
+  const visibleConnections = objectEntries(connections.data?.connections);
   const flowConnection = visibleConnections.find(
     (connection) => connection.id === flowConnectionId,
   );
@@ -239,8 +239,10 @@ export function AccountMoreDialog({
     if (!startWith || startedWith.current) return;
     if (!apps.data || !connections.data) return;
     startedWith.current = true;
-    const app = apps.data.apps.find((item) => item.key === startWith);
-    const own = connections.data.connections.filter(
+    const app = objectEntries(apps.data.apps).find(
+      (item) => item.key === startWith,
+    );
+    const own = objectEntries(connections.data.connections).filter(
       (connection) => connection.provider === startWith,
     );
     if (
@@ -272,9 +274,11 @@ export function AccountMoreDialog({
     generate.mutate(result.sources);
   }
 
-  const profileApps = (apps.data?.apps ?? []).filter(
+  const profileApps = objectEntries(apps.data?.apps).filter(
     (app) =>
+      Array.isArray(app.capabilities) &&
       app.capabilities.includes("personal_wiki_import") &&
+      typeof app.key === "string" &&
       profileSourcePolicy(app.key).selection !== "unsupported",
   );
   const busy = createConnection.isPending || generate.isPending;
@@ -1021,6 +1025,14 @@ function AppConnectRow({
         </div>
       ) : null}
     </div>
+  );
+}
+
+function objectEntries<T>(entries: readonly T[] | null | undefined): T[] {
+  if (!Array.isArray(entries)) return [];
+  return entries.filter(
+    (entry): entry is T =>
+      Boolean(entry) && typeof entry === "object" && !Array.isArray(entry),
   );
 }
 

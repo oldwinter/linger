@@ -191,6 +191,76 @@ describe("AccountMoreDialog", () => {
       gmailButton.parentElement?.querySelector('[data-builtin-logo="gmail"]'),
     ).toBeTruthy();
   });
+
+  it("renders valid connections and apps when the lists contain null entries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const listed = await runtime.client.listExternalConnections();
+    const valid = listed.connections[0]!;
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [null as never, valid],
+    });
+    const apps = await runtime.client.listExternalApps();
+    const validApp =
+      apps.apps.find((app) => app.key === "notion") ?? apps.apps[0]!;
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...apps,
+      apps: [
+        null as never,
+        { key: "x", capabilities: null } as never,
+        validApp,
+      ],
+    });
+
+    renderDialog(runtime);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(
+      await within(dialog).findByText(validApp.display_name),
+    ).toBeVisible();
+    expect(within(dialog).queryByText("broken")).toBeNull();
+  });
+
+  it("renders valid entries when connections and apps are not arrays or contain nested arrays", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const listed = await runtime.client.listExternalConnections();
+    const valid = listed.connections[0]!;
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: {} as never,
+    });
+    const apps = await runtime.client.listExternalApps();
+    const validApp =
+      apps.apps.find((app) => app.key === "notion") ?? apps.apps[0]!;
+    vi.spyOn(runtime.client, "listExternalApps")
+      .mockResolvedValueOnce({ ...apps, apps: "bad" as never })
+      .mockResolvedValue({
+        ...apps,
+        apps: [[] as never, validApp],
+      });
+
+    const { unmount } = renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(
+      await within(dialog).findByText(
+        "Profile apps are unavailable right now.",
+      ),
+    ).toBeVisible();
+    unmount();
+
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [[] as never, valid],
+    });
+    renderDialog(runtime);
+    const recovered = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(
+      await within(recovered).findByText(validApp.display_name),
+    ).toBeVisible();
+  });
 });
 
 function installDesktopOAuth() {

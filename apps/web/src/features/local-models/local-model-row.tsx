@@ -499,7 +499,7 @@ export function ModelRow({
   const boundAgentNames = usedByAgentNames(
     entry,
     assignableAgents,
-    view.computer.computer_id,
+    view.computer?.computer_id ?? "",
   );
   const agentsUse = selectedForAgents || boundAgentNames.length > 0;
   // A stopped model the Agents use resumes; one no Agent uses, or one short
@@ -533,7 +533,7 @@ export function ModelRow({
   const progress = downloadPercent(steadyModel);
   // One recommendation pill: live-memory recommendation before download, and
   // the best fit for this computer once it is installed.
-  const isMac = view.computer.host?.platform === "darwin";
+  const isMac = view.computer?.host?.platform === "darwin";
   const bestForHost =
     (status === "loaded" || status === "idle") && Boolean(model.best_for_host);
   const recommendation =

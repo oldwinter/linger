@@ -62,6 +62,15 @@ export interface HerdrCoreCockpitCardProps {
   readonly onStatusRefresh?: () => void;
 }
 
+function objectEntries<T>(entries: readonly T[] | null | undefined): T[] {
+  return Array.isArray(entries)
+    ? entries.filter(
+        (entry): entry is T =>
+          Boolean(entry) && typeof entry === "object" && !Array.isArray(entry),
+      )
+    : [];
+}
+
 function formatCoreIdentity(status: HerdrCoreStatusResponse): string | null {
   const version = status.version?.trim();
   const coreName = status.core_name?.trim();
@@ -186,7 +195,9 @@ export function HerdrCoreCockpitCard({
     refetchInterval: isAvailable ? 15_000 : false,
   });
 
-  const terminals = providedTerminals ?? terminalsQuery.data?.terminals ?? [];
+  const terminals = objectEntries(
+    providedTerminals ?? terminalsQuery.data?.terminals,
+  );
   const blockedTerminals = terminals.filter(
     (term) => term.state === "live" && terminalStatusWord(term) === "blocked",
   );
@@ -200,7 +211,7 @@ export function HerdrCoreCockpitCard({
       (term) => term.state === "live" && terminalStatusWord(term) === "working",
     ).length;
   const blockedCount = resolvedStatus?.blocked_count ?? blockedTerminals.length;
-  const machines = resolvedStatus?.machines ?? [];
+  const machines = objectEntries(resolvedStatus?.machines);
   const totalMachines = machines.length + (isAvailable ? 1 : 0);
   const onlineMachines =
     machines.filter((entry) => isMachineConnected(entry)).length +
@@ -609,10 +620,10 @@ function CockpitVerboseDetails({
             />
             {coreName || t(m.localMachine)}
           </span>
-          {machines.map((machine) => (
+          {machines.map((machine, index) => (
             <span
               className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-1.5 py-0.5 text-foreground"
-              key={machine.name}
+              key={machine.name || `machine-${index}`}
             >
               <span
                 aria-hidden="true"
