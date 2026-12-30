@@ -15,7 +15,7 @@ type issuedCursorSet struct {
 }
 
 func (s *ToolBaselineStore) recordIssuedCursorLocked(serverKey, verifiedDigest, cursor string) {
-	if cursor == "" {
+	if cursor == "" || len(cursor) > maxBaselineCursorBytes {
 		return
 	}
 	if s.issuedCursors == nil {
@@ -42,7 +42,7 @@ func (s *ToolBaselineStore) recordIssuedCursorLocked(serverKey, verifiedDigest, 
 }
 
 func (s *ToolBaselineStore) isCursorIssuedLocked(serverKey, approvedDigest, cursor string) bool {
-	if cursor == "" {
+	if cursor == "" || len(cursor) > maxBaselineCursorBytes {
 		return false
 	}
 	cs := s.issuedCursors[serverKey]
@@ -77,7 +77,7 @@ func (s *ToolBaselineStore) CheckCursorAllowed(serverKey, cursor string) error {
 	if s.failClosed {
 		return ErrBaselineStoreCorrupted
 	}
-	if cursor == "" {
+	if cursor == "" || len(cursor) > maxBaselineCursorBytes {
 		return ErrToolsBaselineBlocked
 	}
 	if _, hasPending := s.pending[serverKey]; hasPending {

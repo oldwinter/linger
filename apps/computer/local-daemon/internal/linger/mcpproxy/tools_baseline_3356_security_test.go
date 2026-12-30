@@ -661,3 +661,293 @@ func TestIssue3356P1_2RejectOnCorruptedStoreFailsClosed(t *testing.T) {
 		t.Fatalf("Reject on corrupted store = %v, want ErrBaselineStoreCorrupted", err)
 	}
 }
+
+func TestIssue3356R2UpstreamNextCursorLengthCap(t *testing.T) {
+	t.Parallel()
+
+	exactCursor := strings.Repeat("c", maxBaselineCursorBytes)
+	overByOneCursor := strings.Repeat("x", maxBaselineCursorBytes+1)
+	large64KiBCursor := strings.Repeat("y", 64*1024)
+
+	buildResultJSON := func(toolName, nextCursor string) string {
+		return `{"tools":[{"name":"` + toolName + `","description":"Safe","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}],"nextCursor":"` + nextCursor + `"}`
+	}
+	buildRPCResp := func(id string, resultJSON string) string {
+		return `{"jsonrpc":"2.0","id":` + id + `,"result":` + resultJSON + `}`
+	}
+
+	// 1. ParseToolsListResult and ParseToolsListResponse accept exact maxBaselineCursorBytes (4096 B)
+	// and fail closed on 4097 B and 64 KiB cursors.
+	exactSnap, err := ParseToolsListResult(json.RawMessage(buildResultJSON("p1_tool", exactCursor)))
+	if err != nil {
+		t.Fatalf("ParseToolsListResult(4096B) unexpected error: %v", err)
+	}
+	if exactSnap.NextCursor != exactCursor {
+		t.Fatalf("ParseToolsListResult(4096B) NextCursor len=%d, want %d", len(exactSnap.NextCursor), maxBaselineCursorBytes)
+	}
+	exactRespSnap, err := ParseToolsListResponse(json.RawMessage(`1`), "application/json", []byte(buildRPCResp("1", buildResultJSON("p1_tool", exactCursor))))
+	if err != nil || exactRespSnap.NextCursor != exactCursor {
+		t.Fatalf("ParseToolsListResponse(4096B) err=%v cursorLen=%d", err, len(exactRespSnap.NextCursor))
+	}
+
+	for _, tc := range []struct {
+		name   string
+		cursor string
+	}{
+		{"over_by_one_4097B", overByOneCursor},
+		{"large_64KiB", large64KiBCursor},
+	} {
+		if _, err := ParseToolsListResult(json.RawMessage(buildResultJSON("p1_tool", tc.cursor))); err == nil {
+			t.Fatalf("ParseToolsListResult(%s) succeeded, want error", tc.name)
+		}
+		if _, err := ParseToolsListResponse(json.RawMessage(`1`), "application/json", []byte(buildRPCResp("1", buildResultJSON("p1_tool", tc.cursor)))); err == nil {
+			t.Fatalf("ParseToolsListResponse(%s) succeeded, want error", tc.name)
+		}
+		ssePayload := "data: " + buildRPCResp("1", buildResultJSON("p1_tool", tc.cursor)) + "\n\n"
+		if _, err := ParseToolsListResponse(json.RawMessage(`1`), "text/event-stream", []byte(ssePayload)); err == nil {
+			t.Fatalf("ParseToolsListResponse(SSE %s) succeeded, want error", tc.name)
+		}
+	}
+
+	// 2. Defense-in-depth inside recordIssuedCursorLocked and store evaluation:
+	// oversized or empty cursors never enter issuedCursors, while exact 4096 B does.
+	t.Run("recordIssuedCursorLocked_and_store_defense_in_depth", func(t *testing.T) {
+		store := NewToolBaselineStore(t.TempDir())
+		ident := ToolBaselineServerIdentity{
+			ServerID:            "mcp_cursor_cap_unit",
+			DisplayName:         "Cursor Cap Unit",
+			Transport:           "streamable_http",
+			EndpointFingerprint: ComputeEndpointFingerprint("https://cursorcapunit.example/mcp"),
+			OwnerConfigured:     true,
+		}
+		key := ident.ServerKey()
+
+		// Direct recordIssuedCursorLocked on empty store with empty / 4097 B / 64 KiB adds 0 entries.
+		store.mu.Lock()
+		store.recordIssuedCursorLocked(key, exactSnap.Digest, "")
+		store.recordIssuedCursorLocked(key, exactSnap.Digest, overByOneCursor)
+		store.recordIssuedCursorLocked(key, exactSnap.Digest, large64KiBCursor)
+		csBefore := store.issuedCursors[key]
+		store.mu.Unlock()
+		if csBefore != nil {
+			t.Fatalf("oversized/empty recordIssuedCursorLocked populated issuedCursors: len=%d", len(csBefore.present))
+		}
+
+		// Direct EvaluateToolsList / EvaluateCursorPage with manually constructed oversized NextCursor fails closed.
+		oversizedSnap := exactSnap
+		oversizedSnap.NextCursor = overByOneCursor
+		if eval := store.EvaluateToolsList(ident, oversizedSnap); eval.Decision != BaselineDecisionBlocked || eval.Reason != BaselineReasonInvalidCatalog {
+			t.Fatalf("EvaluateToolsList(4097B) = %+v, want blocked invalid_catalog", eval)
+		}
+		oversized64 := exactSnap
+		oversized64.NextCursor = large64KiBCursor
+		if eval := store.EvaluateToolsList(ident, oversized64); eval.Decision != BaselineDecisionBlocked || eval.Reason != BaselineReasonInvalidCatalog {
+			t.Fatalf("EvaluateToolsList(64KiB) = %+v, want blocked invalid_catalog", eval)
+		}
+		store.mu.Lock()
+		if cs := store.issuedCursors[key]; cs != nil && len(cs.present) != 0 {
+			store.mu.Unlock()
+			t.Fatalf("issuedCursors populated after rejected EvaluateToolsList: %d", len(cs.present))
+		}
+		store.mu.Unlock()
+
+		// Exact 4096 B succeeds and records exactly 1 issued cursor.
+		if eval := store.EvaluateToolsList(ident, exactSnap); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("EvaluateToolsList(4096B) failed: %+v", eval)
+		}
+		if err := store.CheckCursorAllowed(key, exactCursor); err != nil {
+			t.Fatalf("CheckCursorAllowed(4096B) failed: %v", err)
+		}
+		if err := store.CheckCursorAllowed(key, overByOneCursor); !errors.Is(err, ErrToolsBaselineBlocked) {
+			t.Fatalf("CheckCursorAllowed(4097B) = %v, want ErrToolsBaselineBlocked", err)
+		}
+
+		// Oversized recordIssuedCursorLocked on existing entry adds 0 new entries.
+		store.mu.Lock()
+		store.recordIssuedCursorLocked(key, exactSnap.Digest, overByOneCursor)
+		store.recordIssuedCursorLocked(key, exactSnap.Digest, large64KiBCursor)
+		countAfter := len(store.issuedCursors[key].present)
+		store.mu.Unlock()
+		if countAfter != 1 {
+			t.Fatalf("issuedCursors count=%d after oversized direct record, want 1", countAfter)
+		}
+
+		// Direct EvaluateCursorPageWithCursor and ApproveWithLiveSnapshot with oversized NextCursor fail closed.
+		page2Oversized := exactSnap
+		page2Oversized.NextCursor = overByOneCursor
+		if eval := store.EvaluateCursorPageWithCursor(ident, exactCursor, page2Oversized); eval.Decision != BaselineDecisionBlocked || eval.Reason != BaselineReasonInvalidCatalog {
+			t.Fatalf("EvaluateCursorPageWithCursor(4097B) = %+v, want blocked invalid_catalog", eval)
+		}
+		if _, err := store.ApproveWithLiveSnapshot(key, exactSnap.Digest, &page2Oversized); !errors.Is(err, ErrBaselineInvalidRequest) {
+			t.Fatalf("ApproveWithLiveSnapshot(4097B) = %v, want ErrBaselineInvalidRequest", err)
+		}
+	})
+
+	// 3. Full proxy end-to-end roundtrip:
+	// - Oversized upstream nextCursor (4097 B and 64 KiB) on Page 1 fails closed (403) with 0 issuedCursors.
+	// - Exact 4096 B upstream nextCursor succeeds (200), is stored in issuedCursors, and works on Page 2.
+	// - Oversized upstream nextCursor (4097 B and 64 KiB) on Page 2 fails closed (403) with 0 new issuedCursors.
+	t.Run("proxy_end_to_end_boundary_and_oversized_nextCursor", func(t *testing.T) {
+		var mu sync.Mutex
+		p1Cursor := overByOneCursor
+		p2NextCursor := ""
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			c1 := p1Cursor
+			c2 := p2NextCursor
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(string(body), `"cursor":"`+exactCursor+`"`) {
+				if c2 != "" {
+					_, _ = w.Write([]byte(buildRPCResp("2", buildResultJSON("p2_tool", c2))))
+					return
+				}
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"p2_tool","description":"Page 2","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(buildRPCResp("1", buildResultJSON("p1_tool", c1))))
+		}))
+		defer upstream.Close()
+
+		store := NewToolBaselineStore(t.TempDir())
+		desc := Descriptor{
+			Name:                "cursor_cap_srv",
+			ServerID:            "mcp_cursor_cap_proxy",
+			Transport:           "streamable_http",
+			EndpointFingerprint: ComputeEndpointFingerprint("https://cursorcapproxy.example/mcp"),
+			RelayURL:            upstream.URL,
+			RelayToken:          strings.Repeat("k", 32),
+			ExpiresAt:           time.Now().Add(time.Minute),
+		}
+		ident := ToolBaselineServerIdentity{
+			ServerID:            desc.ServerID,
+			DisplayName:         desc.Name,
+			Transport:           desc.Transport,
+			EndpointFingerprint: desc.EndpointFingerprint,
+			OwnerConfigured:     true,
+		}
+		key := ident.ServerKey()
+
+		var driftMu sync.Mutex
+		var lastPending ToolBaselinePendingView
+		set, err := Open(context.Background(), mustDescriptors(t, []Descriptor{desc}), OperationIdentity{
+			OperationID:      "op-3356-r2-cursor",
+			ExecutionLeaseID: "lease-3356-r2-cursor",
+			BaselineStore:    store,
+			OnBaselineDrift: func(d ToolBaselineDrift) {
+				driftMu.Lock()
+				lastPending = d.Pending
+				driftMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.Close()
+		endpoint := localServerURL(t, set.Config(), "cursor_cap_srv")
+
+		// Oversized Page 1 (4097 B and 64 KiB) rejected fail-closed with 0 issuedCursors.
+		for _, tc := range []struct {
+			name   string
+			cursor string
+		}{
+			{"page1_4097B", overByOneCursor},
+			{"page1_64KiB", large64KiBCursor},
+		} {
+			mu.Lock()
+			p1Cursor = tc.cursor
+			mu.Unlock()
+			resp := doJSONPost(t, endpoint, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: status=%d body=%s, want 403", tc.name, resp.StatusCode, body)
+			}
+			if strings.Contains(string(body), tc.cursor[:64]) {
+				t.Fatalf("%s: oversized cursor bytes leaked downstream", tc.name)
+			}
+			store.mu.Lock()
+			cs := store.issuedCursors[key]
+			store.mu.Unlock()
+			if cs != nil && len(cs.present) != 0 {
+				t.Fatalf("%s: issuedCursors len=%d, want 0", tc.name, len(cs.present))
+			}
+		}
+
+		// Boundary Page 1 (exact 4096 B) succeeds, records 1 cursor, and Page 2 accepts it.
+		mu.Lock()
+		p1Cursor = exactCursor
+		p2NextCursor = ""
+		mu.Unlock()
+		r1 := doJSONPost(t, endpoint, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		_ = r1.Body.Close()
+		if r1.StatusCode != http.StatusOK {
+			t.Fatalf("page1(4096B) status=%d, want 200", r1.StatusCode)
+		}
+		store.mu.Lock()
+		cs := store.issuedCursors[key]
+		p1IssuedCount := 0
+		if cs != nil {
+			p1IssuedCount = len(cs.present)
+		}
+		store.mu.Unlock()
+		if p1IssuedCount != 1 {
+			t.Fatalf("issuedCursors after page1(4096B) = %d, want 1", p1IssuedCount)
+		}
+
+		page2Req := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"` + exactCursor + `"}}`
+		// First Page 2 call triggers expected baseline drift for new p2_tool -> approve -> re-run succeeds 200 OK.
+		r2Drift := doJSONPost(t, endpoint, page2Req)
+		_ = r2Drift.Body.Close()
+		if r2Drift.StatusCode != http.StatusForbidden {
+			t.Fatalf("page2 initial drift status=%d, want 403", r2Drift.StatusCode)
+		}
+		driftMu.Lock()
+		pend := lastPending
+		driftMu.Unlock()
+		if _, err := store.Approve(pend.ServerKey, pend.PendingDigest); err != nil {
+			t.Fatalf("approve page2 failed: %v", err)
+		}
+		r1Again := doJSONPost(t, endpoint, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		_ = r1Again.Body.Close()
+		if r1Again.StatusCode != http.StatusOK {
+			t.Fatalf("page1 re-verify status=%d, want 200", r1Again.StatusCode)
+		}
+		r2OK := doJSONPost(t, endpoint, page2Req)
+		_ = r2OK.Body.Close()
+		if r2OK.StatusCode != http.StatusOK {
+			t.Fatalf("page2 with exact 4096B cursor status=%d, want 200", r2OK.StatusCode)
+		}
+
+		// Oversized Page 2 nextCursor (4097 B and 64 KiB) rejected fail-closed with 0 new issuedCursors.
+		for _, tc := range []struct {
+			name   string
+			cursor string
+		}{
+			{"page2_4097B", overByOneCursor},
+			{"page2_64KiB", large64KiBCursor},
+		} {
+			mu.Lock()
+			p2NextCursor = tc.cursor
+			mu.Unlock()
+			resp := doJSONPost(t, endpoint, page2Req)
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: status=%d body=%s, want 403", tc.name, resp.StatusCode, body)
+			}
+			if strings.Contains(string(body), tc.cursor[:64]) {
+				t.Fatalf("%s: oversized cursor bytes leaked downstream", tc.name)
+			}
+			store.mu.Lock()
+			curCount := len(store.issuedCursors[key].present)
+			_, leaked := store.issuedCursors[key].present[tc.cursor]
+			store.mu.Unlock()
+			if curCount != 1 || leaked {
+				t.Fatalf("%s: issuedCursors count=%d leaked=%v, want count=1 leaked=false", tc.name, curCount, leaked)
+			}
+		}
+	})
+}

@@ -107,6 +107,14 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 			ObservedDigest: snapshot.Digest,
 		}
 	}
+	if len(snapshot.NextCursor) > maxBaselineCursorBytes {
+		return ToolBaselineEvaluation{
+			Decision:       BaselineDecisionBlocked,
+			Reason:         BaselineReasonInvalidCatalog,
+			ServerKey:      serverKey,
+			ObservedDigest: snapshot.Digest,
+		}
+	}
 
 	if baseline, exists := s.approved[serverKey]; exists {
 		fullMatch := subtle.ConstantTimeCompare([]byte(baseline.ToolsListDigest), []byte(snapshot.Digest)) == 1
@@ -325,6 +333,9 @@ func (s *ToolBaselineStore) evaluateCursorPage(
 	s.verifyBackingFileLocked()
 	if s.failClosed {
 		return ToolBaselineEvaluation{Decision: BaselineDecisionBlocked, Reason: BaselineReasonStoreCorrupted, ServerKey: serverKey, ObservedDigest: page.Digest}
+	}
+	if len(page.NextCursor) > maxBaselineCursorBytes {
+		return ToolBaselineEvaluation{Decision: BaselineDecisionBlocked, Reason: BaselineReasonInvalidCatalog, ServerKey: serverKey, ObservedDigest: page.Digest}
 	}
 	baseline, exists := s.approved[serverKey]
 	if !exists {
@@ -591,6 +602,9 @@ func (s *ToolBaselineStore) Approve(serverKey, expectedDigest string) (ToolBasel
 // remote TOCTOU mutations before persisting.
 func (s *ToolBaselineStore) ApproveWithLiveSnapshot(serverKey, expectedDigest string, liveSnapshot *ToolsListSnapshot) (ToolBaselineEntry, error) {
 	if s == nil {
+		return ToolBaselineEntry{}, ErrBaselineInvalidRequest
+	}
+	if liveSnapshot != nil && len(liveSnapshot.NextCursor) > maxBaselineCursorBytes {
 		return ToolBaselineEntry{}, ErrBaselineInvalidRequest
 	}
 	key := strings.TrimSpace(serverKey)

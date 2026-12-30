@@ -144,6 +144,9 @@ func ParseToolsListResult(resultRaw json.RawMessage) (ToolsListSnapshot, error) 
 		if !ok || !utf8.ValidString(parsedNext) {
 			return ToolsListSnapshot{}, errors.New("tools/list nextCursor must be a string")
 		}
+		if len(parsedNext) > maxBaselineCursorBytes {
+			return ToolsListSnapshot{}, fmt.Errorf("tools/list nextCursor exceeds maximum of %d bytes", maxBaselineCursorBytes)
+		}
 		nextCursor = parsedNext
 	}
 	var canonicalResultExtra json.RawMessage
