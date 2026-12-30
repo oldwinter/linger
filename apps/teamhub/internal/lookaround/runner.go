@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
 
@@ -41,26 +42,16 @@ func newDefaultLiveRunnerTransport() http.RoundTripper {
 		Timeout:   defaultRunnerDialTimeout,
 		KeepAlive: defaultRunnerDialTimeout,
 	}
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		cloned := base.Clone()
-		cloned.DialContext = dialer.DialContext
-		cloned.TLSHandshakeTimeout = defaultRunnerTLSHandshakeTimeout
-		cloned.ExpectContinueTimeout = defaultRunnerExpectContinueTimeout
-		cloned.IdleConnTimeout = defaultRunnerIdleConnTimeout
-		// Node Services holds the HTTP response open until the Look Around sweep
-		// finishes (up to MaxMaxDurationSec = 1800s); total request lifetime is
-		// bounded per request by callCtx.
-		cloned.ResponseHeaderTimeout = 0
-		return cloned
-	}
-	return &http.Transport{
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       defaultRunnerIdleConnTimeout,
-		TLSHandshakeTimeout:   defaultRunnerTLSHandshakeTimeout,
-		ExpectContinueTimeout: defaultRunnerExpectContinueTimeout,
-	}
+	cloned := airgap.CloneDefaultTransport()
+	cloned.DialContext = airgap.WrapDialContext(dialer.DialContext, nil, "sync", "unknown")
+	cloned.TLSHandshakeTimeout = defaultRunnerTLSHandshakeTimeout
+	cloned.ExpectContinueTimeout = defaultRunnerExpectContinueTimeout
+	cloned.IdleConnTimeout = defaultRunnerIdleConnTimeout
+	// Node Services holds the HTTP response open until the Look Around sweep
+	// finishes (up to MaxMaxDurationSec = 1800s); total request lifetime is
+	// bounded per request by callCtx.
+	cloned.ResponseHeaderTimeout = 0
+	return cloned
 }
 
 func computeRunnerCallTimeout(maxDurationSec int) time.Duration {

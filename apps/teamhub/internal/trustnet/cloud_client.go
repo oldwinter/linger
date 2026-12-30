@@ -168,16 +168,10 @@ func newHTTPPeerRelayClientWithPolicy(
 
 func hardenPeerRelayTransport(base http.RoundTripper, policy netaddr.DialPolicy) http.RoundTripper {
 	if base == nil {
-		if def, ok := http.DefaultTransport.(*http.Transport); ok {
-			cloned := def.Clone()
-			cloned.Proxy = nil
-			cloned.DialContext = netaddr.DialContext(policy, defaultPeerDialTimeout)
-			return cloned
-		}
-		return &http.Transport{
-			Proxy:       nil,
-			DialContext: netaddr.DialContext(policy, defaultPeerDialTimeout),
-		}
+		cloned := airgap.CloneDefaultTransport()
+		cloned.Proxy = nil
+		cloned.DialContext = netaddr.DialContext(policy, defaultPeerDialTimeout)
+		return cloned
 	}
 	if tr, ok := base.(*http.Transport); ok {
 		cloned := tr.Clone()
