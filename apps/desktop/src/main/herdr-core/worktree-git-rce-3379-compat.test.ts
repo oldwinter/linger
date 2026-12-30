@@ -88,6 +88,44 @@ function initRepo(
   return realpathSync.native(repoDir);
 }
 
+function createPosixGitShim(
+  dir: string,
+  name: string,
+  mode: "probes" | "all",
+  baseEnv: NodeJS.ProcessEnv = process.env,
+) {
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const shimDir = path.join(dir, `${name}-bin`);
+  const logPath = path.join(dir, `${name}.log`);
+  mkdirSync(shimDir, { recursive: true });
+  const body =
+    mode === "probes"
+      ? [
+          "#!/bin/sh",
+          `for arg in "$@"; do`,
+          `  if [ "$arg" = "--get-regexp" ]; then printf '%s\\n' "$PWD" >> "${logPath}"; break; fi`,
+          "done",
+          `exec "${realGit}" "$@"`,
+          "",
+        ]
+      : [
+          "#!/bin/sh",
+          `printf '%s\\t%s\\n' "$(pwd -P)" "$*" >> "${logPath}"`,
+          `exec "${realGit}" "$@"`,
+          "",
+        ];
+  const shimPath = path.join(shimDir, "git");
+  writeFileSync(shimPath, body.join("\n"), "utf8");
+  chmodSync(shimPath, 0o755);
+  return {
+    env: { ...baseEnv, PATH: `${shimDir}:${baseEnv.PATH ?? ""}` },
+    readLog: () =>
+      existsSync(logPath)
+        ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean)
+        : [],
+  };
+}
+
 describe("Issue #3379 R2: compatibility, error consistency, and per-request probe caching", () => {
   const cleanups: (() => Promise<void> | void)[] = [];
 
@@ -605,37 +643,10 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
 
     // 2. End-to-end live HTTP /herdr-core/worktrees/status probe-spawn count via a real git wrapper shim (POSIX).
     if (process.platform !== "win32") {
-      const realGit = execFileSync("which", ["git"], {
-        encoding: "utf8",
-      }).trim();
-      const shimDir = path.join(baseDir, "git-shim-bin");
-      const probeLog = path.join(baseDir, "git-probes.log");
-      mkdirSync(shimDir, { recursive: true });
-      const shimPath = path.join(shimDir, "git");
-      writeFileSync(
-        shimPath,
-        [
-          "#!/bin/sh",
-          `for arg in "$@"; do`,
-          `  if [ "$arg" = "--get-regexp" ]; then`,
-          `    printf '%s\\n' "$PWD" >> "${probeLog}"`,
-          "    break",
-          "  fi",
-          "done",
-          `exec "${realGit}" "$@"`,
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      chmodSync(shimPath, 0o755);
-
-      const shimmedEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        PATH: `${shimDir}:${process.env.PATH ?? ""}`,
-      };
+      const shim = createPosixGitShim(baseDir, "git-shim", "probes");
       const service = new HerdrCoreWorktreeService({
         stateDir,
-        env: shimmedEnv,
+        env: shim.env,
         detectPr: async () => null,
       });
       const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
@@ -654,12 +665,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       };
       expect(body1.is_git).toBe(true);
       expect(body1.dirty_count).toBe(2);
-
-      const probesAfterReq1 = readFileSync(probeLog, "utf8")
-        .trim()
-        .split("\n")
-        .filter(Boolean);
-      expect(probesAfterReq1.length).toBe(1);
+      expect(shim.readLog().length).toBe(1);
 
       // Mutate .git/config between requests to inject a repo-local includeIf:
       // Request 2 MUST run a fresh probe (ZERO cross-request caching!) and immediately fail closed with 403.
@@ -674,56 +680,11 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       );
       expect(resp2.status).toBe(403);
       expect(await resp2.text()).toContain("UNSAFE_GIT_CONFIG");
-
-      const probesAfterReq2 = readFileSync(probeLog, "utf8")
-        .trim()
-        .split("\n")
-        .filter(Boolean);
-      expect(probesAfterReq2.length).toBe(2);
+      expect(shim.readLog().length).toBe(2);
     }
   });
 
   it("R3 Finding 1: fails closed (403 UNSAFE_GIT_CONFIG) on nonexistent or symlink repo-local include.path while allowing valid local/global include.path with <= 1 probe on ordinary repos", async () => {
-    const createPosixGitShim = (
-      dir: string,
-      name: string,
-      mode: "probes" | "all",
-      baseEnv: NodeJS.ProcessEnv = process.env,
-    ) => {
-      const realGit = execFileSync("which", ["git"], {
-        encoding: "utf8",
-      }).trim();
-      const shimDir = path.join(dir, `${name}-bin`);
-      const logPath = path.join(dir, `${name}.log`);
-      mkdirSync(shimDir, { recursive: true });
-      const body =
-        mode === "probes"
-          ? [
-              "#!/bin/sh",
-              `for arg in "$@"; do`,
-              `  if [ "$arg" = "--get-regexp" ]; then printf '%s\\n' "$PWD" >> "${logPath}"; break; fi`,
-              "done",
-              `exec "${realGit}" "$@"`,
-              "",
-            ]
-          : [
-              "#!/bin/sh",
-              `printf '%s\\t%s\\n' "$(pwd -P)" "$*" >> "${logPath}"`,
-              `exec "${realGit}" "$@"`,
-              "",
-            ];
-      const shimPath = path.join(shimDir, "git");
-      writeFileSync(shimPath, body.join("\n"), "utf8");
-      chmodSync(shimPath, 0o755);
-      return {
-        env: { ...baseEnv, PATH: `${shimDir}:${baseEnv.PATH ?? ""}` },
-        readLog: () =>
-          existsSync(logPath)
-            ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean)
-            : [],
-      };
-    };
-
     const baseDir = makeTempDir("linger-git-rce-3379-r3-inc-");
     const fakeHome = path.join(baseDir, "home");
     const xdgConfig = path.join(fakeHome, ".config");
@@ -889,10 +850,18 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     expect(created.ok).toBe(true);
     if (!created.ok) return;
     const wtDir = realpathSync.native(created.data.path);
+    const unmanagedWtRaw = path.join(wtRoot, "unmanaged-dangling");
+    runSetupGit(repoDir, [
+      "worktree",
+      "add",
+      "-b",
+      "linger/unmanaged-dangling",
+      unmanagedWtRaw,
+    ]);
+    const unmanagedWtDir = realpathSync.native(unmanagedWtRaw);
 
-    // Valid linked worktree is NOT broken and still runs its single probe.
-    expect(await hasBrokenGitDirFile(wtDir)).toBe(false);
     const validSession = createGitHardeningSession();
+    expect(await hasBrokenGitDirFile(wtDir)).toBe(false);
     expect(
       (
         await probeDynamicGitConfigOverrides(wtDir, {
@@ -902,39 +871,22 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     ).toBe(true);
     expect(validSession.probeSpawns).toBe(1);
 
-    // Corrupt linked worktree .git pointer to a nonexistent gitdir target.
-    writeFileSync(
-      path.join(wtDir, ".git"),
-      "gitdir: /nonexistent/target\n",
-      "utf8",
-    );
-    expect(await hasBrokenGitDirFile(wtDir)).toBe(true);
-
-    let shimmedEnv: NodeJS.ProcessEnv = process.env;
-    let allSpawnsLog: string | undefined;
-    if (process.platform !== "win32") {
-      const realGit = execFileSync("which", ["git"], {
-        encoding: "utf8",
-      }).trim();
-      const shimDir = path.join(baseDir, "dangling-git-shim");
-      allSpawnsLog = path.join(baseDir, "all-git-spawns.log");
-      mkdirSync(shimDir, { recursive: true });
-      const shimPath = path.join(shimDir, "git");
+    // Corrupt linked worktree .git pointers to a nonexistent gitdir target.
+    for (const dir of [wtDir, unmanagedWtDir]) {
       writeFileSync(
-        shimPath,
-        `#!/bin/sh\nprintf '%s\\t%s\\n' "$(pwd -P)" "$*" >> "${allSpawnsLog}"\nexec "${realGit}" "$@"\n`,
+        path.join(dir, ".git"),
+        "gitdir: /nonexistent/target\n",
         "utf8",
       );
-      chmodSync(shimPath, 0o755);
-      shimmedEnv = {
-        ...process.env,
-        PATH: `${shimDir}:${process.env.PATH ?? ""}`,
-      };
     }
-    const readSpawns = () =>
-      allSpawnsLog && existsSync(allSpawnsLog)
-        ? readFileSync(allSpawnsLog, "utf8").trim().split("\n").filter(Boolean)
-        : [];
+    expect(await hasBrokenGitDirFile(wtDir)).toBe(true);
+
+    const shim =
+      process.platform !== "win32"
+        ? createPosixGitShim(baseDir, "all-git-spawns", "all")
+        : null;
+    const shimmedEnv = shim?.env ?? process.env;
+    const readSpawns = () => shim?.readLog() ?? [];
 
     // 1. Direct probe, hardened runner, workspace inspector, and inspectStatus execute 0 git spawns.
     const directSession = createGitHardeningSession();
@@ -959,7 +911,10 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     const wsSession = createGitHardeningSession();
     const inspected = await inspectWorkspaceGit(
       makeWorkspaceRoot(wtDir, "ws_dangling"),
-      { env: shimmedEnv, probeSession: wsSession },
+      {
+        env: shimmedEnv,
+        probeSession: wsSession,
+      },
     );
     expect(inspected.ok && inspected.data.is_git).toBe(false);
     expect(wsSession.probeSpawns).toBe(0);
@@ -973,22 +928,63 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     expect(statusRes.ok && statusRes.data.is_git).toBe(false);
     expect(readSpawns()).toEqual([]);
 
-    // 2. removeWorktree returns 500 GIT_FAILED with 0 git spawns inside the dangling worktree.
-    const rmRes = await service.removeWorktree({
-      repo_path: repoDir,
-      path: wtDir,
-      force: false,
-    });
-    expect(rmRes).toMatchObject({ ok: false, status: 500, code: "GIT_FAILED" });
+    // 2. Non-force removeWorktree (explicit repo_path + ledger lookup + HTTP) executes 0 total git spawns.
+    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+    const httpHeaders = {
+      authorization: `Bearer ${bridge.token()}`,
+      "content-type": "application/json",
+    };
+    for (const payload of [
+      { repo_path: repoDir, path: wtDir, force: false },
+      { path: wtDir, force: false },
+      { repo_path: repoDir, path: unmanagedWtDir, force: false },
+    ]) {
+      expect(await service.removeWorktree(payload)).toMatchObject({
+        ok: false,
+        status: 500,
+        code: "GIT_FAILED",
+      });
+      const resp = await fetch(
+        `http://127.0.0.1:${port}/herdr-core/worktrees/remove`,
+        {
+          method: "POST",
+          headers: httpHeaders,
+          body: JSON.stringify(payload),
+        },
+      );
+      expect(resp.status).toBe(500);
+      expect(await resp.text()).toContain("GIT_FAILED");
+    }
     expect(existsSync(wtDir)).toBe(true);
+    expect(readSpawns()).toEqual([]);
+
+    // 3. Path/repo validation still rejects disallowed/unrelated dangling dirs before 500 GIT_FAILED.
     expect(
-      readSpawns().filter((line) => line.startsWith(`${wtDir}\t`)),
-    ).toEqual([]);
+      await service.removeWorktree({
+        repo_path: "/",
+        path: wtDir,
+        force: false,
+      }),
+    ).toMatchObject({ ok: false, status: 403, code: "SENSITIVE_FILE_BLOCKED" });
+    const unrelatedDir = path.join(baseDir, "unrelated-dangling");
+    mkdirSync(unrelatedDir, { recursive: true });
+    writeFileSync(
+      path.join(unrelatedDir, ".git"),
+      "gitdir: /nonexistent/other\n",
+      "utf8",
+    );
     expect(
-      readSpawns().filter(
-        (line) =>
-          line.includes(" status ") || line.includes(" worktree remove "),
-      ),
-    ).toEqual([]);
+      await service.removeWorktree({ path: unrelatedDir, force: false }),
+    ).toMatchObject({ ok: false, status: 400, code: "NOT_GIT_REPO" });
+    expect(readSpawns()).toEqual([]);
+    expect(
+      await service.removeWorktree({
+        repo_path: repoDir,
+        path: unrelatedDir,
+        force: false,
+      }),
+    ).toMatchObject({ ok: false, status: 404, code: "NOT_FOUND" });
   });
 });
