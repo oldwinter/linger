@@ -32,15 +32,26 @@ const isolatedDocumentPreviewCSPPrefix = "object-src 'none'; base-uri 'none'; fo
 
 const documentPreviewPermissionsPolicy = "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=(), bluetooth=(), interest-cohort=()"
 
-func documentPreviewFrameAncestors(cfg config.Config) string {
+func documentPreviewFrameAncestors(cfg config.Config, isolated bool) string {
 	blockedPreviewOrigin := ""
 	if cfg.HasDistinctDocumentPreviewOrigin() {
 		if parsed, err := config.ParseOrigin(cfg.DocumentPreviewPublicOrigin); err == nil {
 			blockedPreviewOrigin = parsed
 		}
 	}
-	seen := make(map[string]struct{}, 1+len(cfg.CORSAllowedOrigins))
-	ancestors := make([]string, 0, 1+len(cfg.CORSAllowedOrigins))
+	seen := make(map[string]struct{}, 2+len(cfg.CORSAllowedOrigins))
+	ancestors := make([]string, 0, 2+len(cfg.CORSAllowedOrigins))
+	if !isolated {
+		// Non-isolated previews run inside `sandbox allow-scripts` (opaque
+		// origin, no allow-same-origin) on TeamHub's main listener or behind a
+		// same-origin reverse proxy. Including 'self' allows same-origin web
+		// framing even when PublicWebURL/CORSAllowedOrigins are unset or
+		// reached via a local proxy host, while still blocking third-party
+		// clickjacking and sandboxed-to-sandboxed framing. Isolated preview
+		// origins host unsandboxed documents across rooms/tenants and MUST
+		// NEVER include 'self'.
+		ancestors = append(ancestors, "'self'")
+	}
 	add := func(origin string) {
 		if origin == "" || origin == blockedPreviewOrigin {
 			return
@@ -70,7 +81,7 @@ func documentPreviewFrameAncestors(cfg config.Config) string {
 }
 
 func documentPreviewCSPForConfig(cfg config.Config, isolated bool) string {
-	frameAncestors := documentPreviewFrameAncestors(cfg)
+	frameAncestors := documentPreviewFrameAncestors(cfg, isolated)
 	if isolated {
 		return isolatedDocumentPreviewCSPPrefix + frameAncestors
 	}
