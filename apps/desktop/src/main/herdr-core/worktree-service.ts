@@ -1,12 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import {
+import fs, {
   closeSync,
   constants as fsConstants,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
   read,
   readFileSync,
   readSync,
@@ -24,6 +22,11 @@ import type {
   DesktopWorktreeOpenRequest,
   DesktopWorktreeOpenResult,
 } from "../../shared/api.js";
+import {
+  validateBigIntFileSize,
+  validateOpenedRegularFileIdentity,
+  validatePreOpenRegularFileIdentity,
+} from "../companion/workspace-path-guard.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
@@ -1914,9 +1917,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
           )
         : MAX_FILE_READ_BYTES;
 
-    // Open with O_NOFOLLOW | O_NONBLOCK (where supported on POSIX) and verify
-    // the opened file descriptor via fstatSync so last-moment symlink swaps or
-    // FIFOs / special device files cannot bypass checks or block the main thread.
+    // Validate pre-open BigInt lstat against post-open BigInt fstat so TOCTOU
+    // swaps, hardlinks, FIFOs, and zero/mismatched 64-bit inodes fail closed.
     const openFlags =
       fsConstants.O_RDONLY |
       (fsConstants.O_NOFOLLOW ?? 0) |
@@ -1927,17 +1929,16 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     let bytesRead = 0;
     let buf: Buffer;
     try {
-      fd = openSync(resolved.realPath, openFlags);
-      const st = fstatSync(fd);
-      if (!st.isFile()) {
-        return {
-          ok: false,
-          status: 400,
-          code: "NOT_A_FILE",
-          message: "Target path is not a regular file.",
-        };
-      }
-      fileSize = st.size;
+      const preOpenStat = fs.lstatSync(resolved.realPath, { bigint: true });
+      const preErr = validatePreOpenRegularFileIdentity(preOpenStat);
+      if (preErr) return preErr;
+      fd = fs.openSync(resolved.realPath, openFlags);
+      const st = fs.fstatSync(fd, { bigint: true });
+      const postErr = validateOpenedRegularFileIdentity(preOpenStat, st);
+      if (postErr) return postErr;
+      const sizeCheck = validateBigIntFileSize(st.size);
+      if (!sizeCheck.ok) return sizeCheck;
+      fileSize = sizeCheck.sizeBytes;
       if (range) {
         const result = readLineRange(
           fd,
@@ -1954,7 +1955,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         fd = undefined;
         return result;
       }
-      const toRead = Math.min(fileSize, maxBytes);
+      const maxBytesBig = BigInt(maxBytes);
+      const toRead = Number(st.size < maxBytesBig ? st.size : maxBytesBig);
       buf = Buffer.alloc(toRead);
       while (bytesRead < toRead) {
         const n = readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
@@ -2010,7 +2012,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     } finally {
       if (fd !== undefined) {
         try {
-          closeSync(fd);
+          fs.closeSync(fd);
         } catch {
           // Ignore close errors.
         }

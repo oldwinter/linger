@@ -1,5 +1,9 @@
-import { realpathSync } from "node:fs";
-import * as fsp from "node:fs/promises";
+import fs, {
+  constants as fsConstants,
+  type BigIntStats,
+  type Stats,
+} from "node:fs";
+import fsp, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -21,6 +25,240 @@ export interface ConfinedWorkspaceTarget {
   readonly relFromRoot: string;
   readonly absPath: string;
   readonly realPath: string;
+}
+
+export interface ConfinedFileReadData {
+  readonly ok: true;
+  readonly sizeBytes: number;
+  readonly bytes: Buffer;
+}
+
+export interface RegularFileLinkStat {
+  isFile(): boolean;
+  readonly nlink: number | bigint;
+}
+
+export interface RegularFileIdentityBigIntStat {
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+  readonly nlink: bigint;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+/**
+ * Reports whether `stat` describes a regular file with multiple hardlinks.
+ * Directories naturally have `nlink >= 2` on POSIX and must never be rejected.
+ */
+export function isHardlinkedRegularFile(stat: RegularFileLinkStat): boolean {
+  if (!stat.isFile()) return false;
+  return typeof stat.nlink === "bigint" ? stat.nlink > 1n : stat.nlink > 1;
+}
+
+export function validateOpenedRegularFileStat(
+  stat: RegularFileLinkStat,
+  hardlinkMessage = "Hardlinked files cannot be inspected.",
+): WorkspaceInspectError | null {
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      status: 400,
+      code: "NOT_A_FILE",
+      message: "Target path is not a regular file.",
+    };
+  }
+  if (isHardlinkedRegularFile(stat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: hardlinkMessage,
+    };
+  }
+  return null;
+}
+
+/**
+ * Verifies a pre-open BigInt `lstat` describes an ordinary non-symlink,
+ * non-hardlinked regular file with a non-zero 64-bit unsigned inode (accepting
+ * bit-63-set NTFS FileIds decoded as signed BigInt64) and non-negative device.
+ */
+export function isValidPreOpenRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+): boolean {
+  return (
+    !preOpenStat.isSymbolicLink() &&
+    preOpenStat.isFile() &&
+    preOpenStat.nlink >= 0n &&
+    preOpenStat.nlink <= 1n &&
+    preOpenStat.dev >= 0n &&
+    BigInt.asUintN(64, preOpenStat.ino) !== 0n
+  );
+}
+
+/**
+ * Verifies that an opened file descriptor's 64-bit BigInt `fstat` matches the
+ * pre-open BigInt `lstat` without precision loss and never fails open on zero
+ * 64-bit inodes or negative device values.
+ */
+export function isValidOpenedRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+  openedStat: Pick<
+    RegularFileIdentityBigIntStat,
+    "isFile" | "nlink" | "dev" | "ino"
+  >,
+): boolean {
+  if (!isValidPreOpenRegularFileIdentity(preOpenStat)) {
+    return false;
+  }
+  const preIno = BigInt.asUintN(64, preOpenStat.ino);
+  const openedIno = BigInt.asUintN(64, openedStat.ino);
+  if (
+    !openedStat.isFile() ||
+    openedStat.nlink < 0n ||
+    openedStat.nlink > 1n ||
+    openedStat.dev < 0n ||
+    openedIno === 0n
+  ) {
+    return false;
+  }
+  return openedIno === preIno && openedStat.dev === preOpenStat.dev;
+}
+
+export function validatePreOpenRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+  hardlinkMessage = "Hardlinked files cannot be inspected.",
+): WorkspaceInspectError | null {
+  if (preOpenStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Unexpected symlink swap while opening workspace file.",
+    };
+  }
+  const baseErr = validateOpenedRegularFileStat(preOpenStat, hardlinkMessage);
+  if (baseErr) return baseErr;
+  if (!isValidPreOpenRegularFileIdentity(preOpenStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Unable to verify regular file identity.",
+    };
+  }
+  return null;
+}
+
+export function validateOpenedRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+  openedStat: Pick<
+    RegularFileIdentityBigIntStat,
+    "isFile" | "nlink" | "dev" | "ino"
+  >,
+  hardlinkMessage = "Hardlinked files cannot be inspected.",
+): WorkspaceInspectError | null {
+  if (isHardlinkedRegularFile(openedStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: hardlinkMessage,
+    };
+  }
+  if (!isValidOpenedRegularFileIdentity(preOpenStat, openedStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Hardlinked or modified files cannot be inspected.",
+    };
+  }
+  return null;
+}
+
+export function validateBigIntFileSize(
+  size: bigint,
+): { readonly ok: true; readonly sizeBytes: number } | WorkspaceInspectError {
+  if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "READ_FAILED",
+      message: "Unable to read workspace file.",
+    };
+  }
+  return { ok: true, sizeBytes: Number(size) };
+}
+
+const DISALLOWED_EXACT_UNIX_ROOTS: ReadonlySet<string> = new Set([
+  "/",
+  "/home",
+  "/users",
+  "/tmp",
+  "/opt",
+  "/private",
+  "/private/tmp",
+  "/volumes",
+]);
+
+const DISALLOWED_SUBTREE_UNIX_ROOTS: readonly string[] = [
+  "/etc",
+  "/private/etc",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/boot",
+  "/root",
+  "/system",
+  "/library",
+  "/applications",
+];
+
+function isPosixEqualOrInside(prefix: string, target: string): boolean {
+  if (target === prefix) return true;
+  const withSlash = prefix.endsWith("/") ? prefix : `${prefix}/`;
+  return target.startsWith(withSlash);
+}
+
+/**
+ * Checks whether a POSIX-style path targets a disallowed OS root or system
+ * subtree across all platforms, while still allowing strict child directories
+ * inside the active host temp directory (such as macOS `/private/var/folders/.../T/<repo>`).
+ */
+export function isDisallowedPosixSystemPath(
+  posixPath: string,
+  allowedTempBasesLower: readonly string[],
+): boolean {
+  const normalized = path.posix
+    .normalize(posixPath.replace(/\\/gu, "/"))
+    .replace(/\/+$/u, "")
+    .toLowerCase();
+  const canonical = normalized === "" ? "/" : normalized;
+  if (DISALLOWED_EXACT_UNIX_ROOTS.has(canonical)) return true;
+  for (const prefix of DISALLOWED_SUBTREE_UNIX_ROOTS) {
+    if (isPosixEqualOrInside(prefix, canonical)) return true;
+  }
+  if (
+    isPosixEqualOrInside("/var", canonical) ||
+    isPosixEqualOrInside("/private/var", canonical)
+  ) {
+    const isStrictTempChild = allowedTempBasesLower.some(
+      (base) =>
+        base.length > 0 &&
+        canonical !== base &&
+        isPosixEqualOrInside(base, canonical),
+    );
+    if (!isStrictTempChild) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const SENSITIVE_EXACT_NAMES = new Set([
@@ -103,7 +341,7 @@ export function hasWindowsAdsPath(
 
 export function tryNativeRealpathSync(targetPath: string): string {
   try {
-    return realpathSync.native(targetPath);
+    return fs.realpathSync.native(targetPath);
   } catch {
     return path.resolve(targetPath);
   }
@@ -330,7 +568,7 @@ export function resolveConfinedTarget(
   let canonicalRoot: string;
   try {
     canonicalRoot = normalizePlatformPath(
-      realpathSync.native(rootReal),
+      fs.realpathSync.native(rootReal),
       process.platform,
     );
   } catch (error) {
@@ -351,17 +589,29 @@ export function resolveConfinedTarget(
     };
   }
   let rawRealPath: string;
+  let targetStat: Stats;
   try {
-    rawRealPath = realpathSync.native(absPath);
+    rawRealPath = fs.realpathSync.native(absPath);
+    targetStat = fs.lstatSync(rawRealPath);
   } catch (error) {
     return mapRealpathError(error);
   }
-  return finalizeConfinedTarget(
+  const finalized = finalizeConfinedTarget(
     canonicalRoot,
     norm.relPath,
     absPath,
     rawRealPath,
   );
+  if (!finalized.ok) return finalized;
+  if (isHardlinkedRegularFile(targetStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Hardlinked files cannot be inspected.",
+    };
+  }
+  return finalized;
 }
 
 export async function resolveConfinedTargetAsync(
@@ -394,15 +644,170 @@ export async function resolveConfinedTargetAsync(
     };
   }
   let rawRealPath: string;
+  let targetStat: Stats;
   try {
     rawRealPath = await fsp.realpath(absPath);
+    targetStat = await fsp.lstat(rawRealPath);
   } catch (error) {
     return mapRealpathError(error);
   }
-  return finalizeConfinedTarget(
+  const finalized = finalizeConfinedTarget(
     canonicalRoot,
     norm.relPath,
     absPath,
     rawRealPath,
   );
+  if (!finalized.ok) return finalized;
+  if (isHardlinkedRegularFile(targetStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Hardlinked files cannot be inspected.",
+    };
+  }
+  return finalized;
+}
+
+/**
+ * Atomically opens and reads a bounded prefix of a confined regular file while
+ * refusing symlinks, FIFOs, TOCTOU inode swaps, and hardlinked regular files.
+ */
+export async function readConfinedRegularFileAsync(
+  realPath: string,
+  maxBytes: number,
+): Promise<ConfinedFileReadData | WorkspaceInspectError> {
+  let linfo: BigIntStats;
+  try {
+    linfo = await fsp.lstat(realPath, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        message: "File not found.",
+      };
+    }
+    return {
+      ok: false,
+      status: 403,
+      code: "READ_FAILED",
+      message: "Unable to read workspace file.",
+    };
+  }
+  const preStatErr = validatePreOpenRegularFileIdentity(
+    linfo,
+    "Hardlinked files cannot be read.",
+  );
+  if (preStatErr) return preStatErr;
+
+  const openFlags =
+    fsConstants.O_RDONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+
+  let handle: FileHandle | undefined;
+  try {
+    handle = await fsp.open(realPath, openFlags);
+    const st = await handle.stat({ bigint: true });
+    const postErr = validateOpenedRegularFileIdentity(
+      linfo,
+      st,
+      "Hardlinked files cannot be read.",
+    );
+    if (postErr) return postErr;
+    const sizeCheck = validateBigIntFileSize(st.size);
+    if (!sizeCheck.ok) return sizeCheck;
+    const maxBytesBig = BigInt(Math.max(0, Math.floor(maxBytes)));
+    const toRead = Number(st.size < maxBytesBig ? st.size : maxBytesBig);
+    const buf = Buffer.alloc(toRead);
+    let bytesRead = 0;
+    while (bytesRead < toRead) {
+      const { bytesRead: n } = await handle.read(
+        buf,
+        bytesRead,
+        toRead - bytesRead,
+        bytesRead,
+      );
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+    return {
+      ok: true,
+      sizeBytes: sizeCheck.sizeBytes,
+      bytes: buf.subarray(0, bytesRead),
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        message: "File not found.",
+      };
+    }
+    if (code === "EISDIR") {
+      return {
+        ok: false,
+        status: 400,
+        code: "NOT_A_FILE",
+        message: "Target path is not a regular file.",
+      };
+    }
+    if (code === "ELOOP") {
+      return {
+        ok: false,
+        status: 403,
+        code: "FORBIDDEN_PATH",
+        message: "Unexpected symlink swap while opening workspace file.",
+      };
+    }
+    return {
+      ok: false,
+      status: 403,
+      code: "READ_FAILED",
+      message: "Unable to read workspace file.",
+    };
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Reports whether a working-tree path appearing in a git diff is unsafe to
+ * expose (invalid relative path, hardlinked regular file, escaping or sensitive
+ * symlink target, or unreadable metadata). Missing paths (deleted files) return
+ * false so ordinary deletion diffs remain visible.
+ */
+export async function isUnsafeWorkingTreeDiffTargetAsync(
+  rootReal: string,
+  relPath: string,
+): Promise<boolean> {
+  const norm = normalizeWorkspaceRelPath(relPath);
+  if (!norm.ok) return true;
+  if (!norm.relPath) return true;
+  const candidateAbs = path.join(rootReal, norm.relPath);
+  let lst: Stats;
+  try {
+    lst = await fsp.lstat(candidateAbs);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    return true;
+  }
+  if (isHardlinkedRegularFile(lst)) return true;
+  if (lst.isSymbolicLink()) {
+    const confined = await resolveConfinedTargetAsync(rootReal, norm.relPath);
+    if (!confined.ok || isSensitiveFilePath(confined.relFromRoot)) {
+      return true;
+    }
+  }
+  return false;
 }
