@@ -121,24 +121,160 @@ func (s *Store) RememberWorkspace(h HostProfile, key CredentialBinding) error {
 	return s.prefs.Set(workspaceProofKey(h.ID), proof)
 }
 
-func (s *Store) ForgetWorkspaceProof(id string) error {
-	if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
-		return err
+func buildStoredHostRecords(hosts []HostProfile, proofs map[string][]byte, migrated map[string]bool) []storedHostProfile {
+	records := make([]storedHostProfile, len(hosts))
+	for i, h := range hosts {
+		rec := storedHostProfile{HostProfile: h}
+		if proof := proofs[h.ID]; len(proof) > 0 {
+			rec.WorkspaceProof = append([]byte(nil), proof...)
+			rec.WorkspaceProofMigrated = true
+		} else if migrated[h.ID] {
+			rec.WorkspaceProofMigrated = true
+		}
+		records[i] = rec
 	}
+	return records
+}
+
+// WorkspaceProofFor returns the ownership-matched workspace proof bytes for
+// host id using only in-memory config state (zero prefs I/O). It returns
+// shouldClear=false if expectedAddedAt is non-zero and the host has already
+// been replaced by a newer pairing incarnation, or if key derives a proof that
+// differs from the current embedded proof.
+func (s *Store) WorkspaceProofFor(id string, expectedAddedAt time.Time, key CredentialBinding) (proof []byte, shouldClear bool) {
+	if id == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var (
+		host  HostProfile
+		found bool
+	)
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			host = s.hosts[i]
+			found = true
+			break
+		}
+	}
+	if found && !expectedAddedAt.IsZero() && !host.AddedAt.Equal(expectedAddedAt) {
+		return nil, false
+	}
+	cur := s.workspaceProofs[id]
+	if found && key != (CredentialBinding{}) {
+		if derived := key.proof(host); len(derived) > 0 {
+			if len(cur) > 0 && !hmac.Equal(cur, derived) {
+				return nil, false
+			}
+			return derived, true
+		}
+	}
+	if len(cur) > 0 {
+		return append([]byte(nil), cur...), true
+	}
+	return nil, true
+}
+
+func (s *Store) ForgetWorkspaceProof(id string) error {
+	return s.forgetWorkspaceProof(id, nil, false)
+}
+
+// ForgetWorkspaceProofIfMatches revokes the workspace proof for id only when
+// the stored proof matches expectedProof (or, when expectedProof is empty,
+// deletes an unmigrated legacy pref key without touching any newly-written
+// embedded proof). All prefs I/O executes strictly outside s.mu so host
+// preference bridges can re-enter Store getters without deadlocking.
+func (s *Store) ForgetWorkspaceProofIfMatches(id string, expectedProof []byte) error {
+	if len(expectedProof) == 0 {
+		return s.forgetWorkspaceProof(id, nil, true)
+	}
+	return s.forgetWorkspaceProof(id, expectedProof, false)
+}
+
+func (s *Store) forgetWorkspaceProof(id string, expectedProof []byte, legacyOnly bool) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.workspaceProofs[id]) == 0 {
+	cur := s.workspaceProofs[id]
+	migrated := s.workspaceProofMigrated[id]
+	if legacyOnly {
+		hasEmbedded := len(cur) > 0
+		s.mu.Unlock()
+		if hasEmbedded || migrated {
+			return nil
+		}
+		return s.prefs.Delete(workspaceProofKey(id))
+	}
+	if len(expectedProof) > 0 && len(cur) > 0 && !hmac.Equal(cur, expectedProof) {
+		s.mu.Unlock()
 		return nil
 	}
-	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
-	delete(nextProofs, id)
-	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
-	nextMigrated[id] = true
-	if err := s.persistHostsLocked(s.hosts, nextProofs, nextMigrated); err != nil {
-		return err
+	hadEmbedded := len(cur) > 0
+	var (
+		prevProof    []byte
+		prevMigrated bool
+		mySeq        uint64
+		records      []storedHostProfile
+	)
+	if hadEmbedded {
+		prevProof = append([]byte(nil), cur...)
+		prevMigrated = migrated
+		delete(s.workspaceProofs, id)
+		s.workspaceProofMigrated[id] = true
+		s.hostsWriteSeq++
+		mySeq = s.hostsWriteSeq
+		records = buildStoredHostRecords(s.hosts, s.workspaceProofs, s.workspaceProofMigrated)
 	}
-	s.workspaceProofs = nextProofs
-	s.workspaceProofMigrated = nextMigrated
+	s.mu.Unlock()
+
+	rollback := func() {
+		if !hadEmbedded {
+			return
+		}
+		s.mu.Lock()
+		if s.hostsWriteSeq == mySeq {
+			s.workspaceProofs[id] = prevProof
+			if prevMigrated {
+				s.workspaceProofMigrated[id] = true
+			} else {
+				delete(s.workspaceProofMigrated, id)
+			}
+			s.hostsWriteSeq++
+		}
+		s.mu.Unlock()
+	}
+
+	if len(expectedProof) == 0 || hadEmbedded {
+		if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
+			rollback()
+			return err
+		}
+	} else if !migrated {
+		var saved []byte
+		if s.prefs.Get(workspaceProofKey(id), &saved) && hmac.Equal(saved, expectedProof) {
+			if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
+				return err
+			}
+		}
+	}
+	if !hadEmbedded {
+		return nil
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		if err := s.prefs.Set(prefsHostsKey, records); err != nil {
+			if attempt == 0 {
+				rollback()
+			}
+			return err
+		}
+		s.mu.RLock()
+		if s.hostsWriteSeq == mySeq {
+			s.mu.RUnlock()
+			return nil
+		}
+		mySeq = s.hostsWriteSeq
+		records = buildStoredHostRecords(s.hosts, s.workspaceProofs, s.workspaceProofMigrated)
+		s.mu.RUnlock()
+	}
 	return nil
 }
 

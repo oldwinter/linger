@@ -1,15 +1,18 @@
 package corebridge
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/state"
 )
 
 func TestCoreBridgeRetractedQuoteDemoAndEvents(t *testing.T) {
@@ -352,4 +355,198 @@ func mustMarshalJSON(t *testing.T, v any) json.RawMessage {
 		t.Fatal(err)
 	}
 	return b
+}
+
+type reentryHostPrefsBridge struct {
+	*fakeHostBridge
+	hookMu        sync.Mutex
+	onPrefsDelete func(key string)
+	onPrefsSet    func(key string)
+}
+
+func (b *reentryHostPrefsBridge) CallHost(reqJSON []byte) ([]byte, error) {
+	var req HostCallRequest
+	if err := json.Unmarshal(reqJSON, &req); err != nil {
+		return nil, err
+	}
+	switch req.Op {
+	case "prefs.get":
+		key, _ := req.Args["key"].(string)
+		b.fakeHostBridge.mu.Lock()
+		b.fakeHostBridge.ops = append(b.fakeHostBridge.ops, req.Op)
+		val, found := b.fakeHostBridge.prefs[key]
+		b.fakeHostBridge.mu.Unlock()
+		payload := map[string]any{"found": found}
+		if found {
+			payload["value"] = json.RawMessage(val)
+		}
+		raw, _ := json.Marshal(payload)
+		return json.Marshal(HostCallResponse{V: SchemaVersion, OK: true, Data: raw})
+	case "prefs.set":
+		key, _ := req.Args["key"].(string)
+		valRaw, _ := json.Marshal(req.Args["value"])
+		b.hookMu.Lock()
+		fn := b.onPrefsSet
+		b.hookMu.Unlock()
+		if fn != nil {
+			fn(key)
+		}
+		b.fakeHostBridge.mu.Lock()
+		b.fakeHostBridge.ops = append(b.fakeHostBridge.ops, req.Op)
+		b.fakeHostBridge.prefs[key] = valRaw
+		b.fakeHostBridge.mu.Unlock()
+		return json.Marshal(HostCallResponse{V: SchemaVersion, OK: true})
+	case "prefs.delete":
+		key, _ := req.Args["key"].(string)
+		b.hookMu.Lock()
+		fn := b.onPrefsDelete
+		b.hookMu.Unlock()
+		if fn != nil {
+			fn(key)
+		}
+		b.fakeHostBridge.mu.Lock()
+		b.fakeHostBridge.ops = append(b.fakeHostBridge.ops, req.Op)
+		delete(b.fakeHostBridge.prefs, key)
+		b.fakeHostBridge.mu.Unlock()
+		return json.Marshal(HostCallResponse{V: SchemaVersion, OK: true})
+	default:
+		return b.fakeHostBridge.CallHost(reqJSON)
+	}
+}
+
+func TestCoreBridgeHostPrefsDeleteOnQuote401ReentryNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	var armed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/me":
+			_, _ = w.Write([]byte(`{"account":{"id":"acct_1","email":"a@example.com"},"actors":[{"id":"act_1","tenant_id":"ten_1","kind":"human","display_name":"Alex"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants":
+			_, _ = w.Write([]byte(`{"items":[{"id":"ten_1","name":"Team"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/ten_1/rooms":
+			_, _ = w.Write([]byte(`{"items":[{"id":"room_1","tenant_id":"ten_1","kind":"group","name":"Alpha"}],"page":{"has_more":false}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_1/messages/msg_q_cb401":
+			armed.Store(true)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"token revoked"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"items":[],"page":{"has_more":false}}`))
+		}
+	}))
+	defer srv.Close()
+
+	host := &reentryHostPrefsBridge{fakeHostBridge: newFakeHostBridge()}
+	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), Platform: "android", UseHostPrefs: true})
+	rt, err := Start(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			_ = rt.Stop()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := rt.store.ConfigurePreviewHost(ctx, srv.URL, "tok_1", "", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue an offline message with an inline quote whose preflight GET will 401.
+	rt.store.SetOnline(false)
+	q := state.InlineQuote{MessageID: "msg_q_cb401", Text: "> Alice:\n> Q_CB401", SourceText: "> Alice:\n> Q_CB401"}
+	if _, err := rt.store.SendMessageWithOptions(ctx, "room_1", q.Text+"\n\nkeep cb401", nil, nil, state.SendMessageOptions{
+		InlineQuotes: []state.InlineQuote{q},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	var (
+		deleteSeen   atomic.Bool
+		setHostsSeen atomic.Bool
+		reenterOnce  sync.Once
+		reenterDone  atomic.Bool
+		reenterErr   error
+		snapErr      error
+		reenterCh    = make(chan struct{})
+	)
+	reenter := func() {
+		_ = rt.store.ReplaySession(ctx)
+		snapReq, _ := json.Marshal(SnapshotRequest{Scopes: []string{"app"}})
+		if _, err := rt.Snapshot(snapReq); err != nil && snapErr == nil {
+			snapErr = err
+		}
+		reenterOnce.Do(func() {
+			_, reenterErr = rt.store.DrainMessageOutbox(ctx)
+			reenterDone.Store(true)
+			close(reenterCh)
+		})
+	}
+	host.hookMu.Lock()
+	host.onPrefsDelete = func(key string) {
+		if armed.Load() && strings.HasPrefix(key, "linger.workspace.v1.") {
+			deleteSeen.Store(true)
+			reenter()
+		}
+	}
+	host.onPrefsSet = func(key string) {
+		if armed.Load() && key == "linger.hosts.v1" {
+			setHostsSeen.Store(true)
+			reenter()
+		}
+	}
+	host.hookMu.Unlock()
+
+	rt.store.SetOnline(true)
+
+	select {
+	case <-reenterCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock: CoreBridge UseHostPrefs prefs.delete/prefs.set hung on synchronous reentry during quote 401")
+	}
+
+	// Wait briefly for both prefs.delete and prefs.set to finish on the auto-drain goroutine.
+	deadline := time.Now().Add(5 * time.Second)
+	for !(deleteSeen.Load() && setHostsSeen.Load() && rt.store.Snapshot().Phase == state.PhaseExpired) {
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if !deleteSeen.Load() || !setHostsSeen.Load() {
+		t.Fatalf("expected both prefs.delete and prefs.set via HostBridge, got delete=%v set=%v", deleteSeen.Load(), setHostsSeen.Load())
+	}
+	if !reenterDone.Load() || reenterErr != nil || snapErr != nil {
+		t.Fatalf("expected clean synchronous reentry, got done=%v reenterErr=%v snapErr=%v", reenterDone.Load(), reenterErr, snapErr)
+	}
+	if rt.store.Snapshot().Phase != state.PhaseExpired {
+		t.Fatalf("expected PhaseExpired, got %v", rt.store.Snapshot().Phase)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- rt.Stop()
+	}()
+	select {
+	case stopErr := <-stopDone:
+		stopped = true
+		if stopErr != nil {
+			t.Fatalf("Runtime.Stop failed: %v", stopErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock: Runtime.Stop hung after UseHostPrefs quote 401 reentry")
+	}
 }

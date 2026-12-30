@@ -679,11 +679,16 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		msgs     []api.Message
 	}
 	var (
-		firstTargetErr     error
-		pendingNotify      bool
-		pendingMsgEmbeds   []pendingMsgEmbed
-		pendingScrubEmbeds []pendingScrubEmbed
+		firstTargetErr        error
+		pendingNotify         bool
+		pendingDeferredClears []deferredWorkspaceProofClear
+		pendingMsgEmbeds      []pendingMsgEmbed
+		pendingScrubEmbeds    []pendingScrubEmbed
 	)
+	onAck := func(item cache.OutboxItem) {
+		s.clearPausedTargetOutboxItem(item.ID)
+		s.clearCommittedOutboxItem(item.ID)
+	}
 	sent, err := s.drainMessageOutboxItems(ctx, session.Cache, matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		// Always reload the live SQLite outbox row before inspecting or mutating
 		// it so a newer durable scrub performed while an earlier row was in flight
@@ -750,9 +755,12 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 		if pl.DirectPeerID != "" {
 			room, err := session.Client.OpenDirectRoom(dCtx, session.TenantID, pl.DirectPeerID)
-			accepted, needsNotify := s.acceptReplayResultNoNotify(session, err)
+			accepted, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, err)
 			if needsNotify {
 				pendingNotify = true
+			}
+			if deferredClear.hasWork() {
+				pendingDeferredClears = append(pendingDeferredClears, deferredClear)
 			}
 			if !accepted || s.OutboxSession() != session {
 				return cache.ErrStopOutboxDrain
@@ -781,7 +789,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 			alreadyCommitted, pfErr := s.preflightOutboxQuotes(
 				dCtx, callerCtx, session, &item, roomID, &pl,
 				&sendID, &sendCtx, &sendEntry, cleanupSend,
-				unlockDrain, relockDrain, &pendingNotify,
+				unlockDrain, relockDrain, onAck, &pendingNotify, &pendingDeferredClears,
 			)
 			if pfErr != nil {
 				return pfErr
@@ -792,7 +800,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 
 		if strings.TrimSpace(pl.TargetComputerID) != "" {
-			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr, &pendingNotify); skipErr != nil {
+			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr, &pendingNotify, &pendingDeferredClears); skipErr != nil {
 				return skipErr
 			}
 			if roomID != "" {
@@ -817,9 +825,12 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		if errors.As(sendErr, &preflightErr) {
 			return sendErr
 		}
-		accepted, needsNotify := s.acceptReplayResultNoNotify(session, sendErr)
+		accepted, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, sendErr)
 		if needsNotify {
 			pendingNotify = true
+		}
+		if deferredClear.hasWork() {
+			pendingDeferredClears = append(pendingDeferredClears, deferredClear)
 		}
 		if !accepted {
 			return cache.ErrStopOutboxDrain
@@ -857,20 +868,20 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 			pendingMsgEmbeds = append(pendingMsgEmbeds, pendingMsgEmbed{roomID: roomID, msgs: filtered})
 		}
 		return nil
-	}, func(item cache.OutboxItem) {
-		s.clearPausedTargetOutboxItem(item.ID)
-		s.clearCommittedOutboxItem(item.ID)
-	})
+	}, onAck)
 	if err == nil && firstTargetErr != nil {
 		err = firstTargetErr
 	}
 	if sent > 0 || err != nil {
 		s.RefreshCacheStats(ctx, session)
 	}
-	// Release messageDrainMu strictly BEFORE running host callbacks (s.notify /
-	// onRetracted) and Step-2/3 external embeddings so slow embedders never stall
-	// RevalidatePausedTargetOutboxForComputer and callbacks can safely re-enter.
+	// Release messageDrainMu strictly BEFORE running host preference clears,
+	// host callbacks (s.notify / onRetracted), and Step-2/3 external embeddings
+	// so host bridges and callbacks can safely re-enter without deadlocking.
 	unlockDrain()
+	for _, dc := range pendingDeferredClears {
+		dc.run()
+	}
 	if sent > 0 || err != nil || pendingNotify {
 		s.notify()
 	}

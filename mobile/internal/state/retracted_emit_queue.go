@@ -12,6 +12,8 @@ type pendingRetractedEmit struct {
 	tenantID               string
 	cache                  *cache.Store
 	gen                    uint64
+	connGen                uint64
+	allowExpired           bool
 	roomID                 string
 	unhydratedDraftCleared bool
 	fallbackDraft          string
@@ -97,6 +99,12 @@ func (s *AppStore) popNextRetractedEmitLocked() (pendingRetractedEmit, bool) {
 func (s *AppStore) deliverRetractedEmitItem(item pendingRetractedEmit) {
 	s.mu.RLock()
 	emitSame := s.sameWorkspaceCacheLocked(item.scope, item.tenantID, item.cache, item.gen)
+	emitExpired := !emitSame && item.allowExpired &&
+		!s.biometricLocked &&
+		(s.closeCtx == nil || s.closeCtx.Err() == nil) &&
+		s.phase == PhaseExpired &&
+		s.workspaceScope == "" &&
+		s.connGen == item.connGen
 	cb := s.onMessageRetracted
 	ev := cloneRetractedMessageEvent(item.ev)
 	if emitSame {
@@ -112,8 +120,46 @@ func (s *AppStore) deliverRetractedEmitItem(item pendingRetractedEmit) {
 		ev.DraftReplyToID = liveMeta.ReplyToID
 	}
 	s.mu.RUnlock()
-	if emitSame && cb != nil {
+	if (emitSame || emitExpired) && cb != nil {
 		cb(ev)
+	}
+}
+
+func (s *AppStore) deliverRetractedEmitItemSafe(item pendingRetractedEmit) {
+	defer func() {
+		_ = recover()
+	}()
+	s.deliverRetractedEmitItem(item)
+}
+
+// drainRetractedEmitQueueSafe drains queued RetractedMessageEvents while
+// isolating any callback panic so an already-unwinding panic (for example,
+// from SetNotifier before normal draining starts) is never replaced or
+// accompanied by stranded queued events.
+func (s *AppStore) drainRetractedEmitQueueSafe() {
+	s.retractedEmitMu.Lock()
+	if s.retractedEmitActive || len(s.retractedEmitQueue) == 0 {
+		s.retractedEmitMu.Unlock()
+		return
+	}
+	s.retractedEmitActive = true
+	s.retractedEmitMu.Unlock()
+
+	defer func() {
+		s.retractedEmitMu.Lock()
+		s.retractedEmitActive = false
+		s.retractedEmitMu.Unlock()
+	}()
+
+	for {
+		s.retractedEmitMu.Lock()
+		item, ok := s.popNextRetractedEmitLocked()
+		if !ok {
+			s.retractedEmitMu.Unlock()
+			return
+		}
+		s.retractedEmitMu.Unlock()
+		s.deliverRetractedEmitItemSafe(item)
 	}
 }
 
@@ -121,8 +167,8 @@ func (s *AppStore) deliverRetractedEmitItem(item pendingRetractedEmit) {
 // FIFO order with ZERO locks held across the callback so same-goroutine or
 // cross-goroutine re-entry from HostBridge.OnEvent never deadlocks. If a
 // callback panics while subsequent events are queued, remaining queued events
-// are drained cleanly before the original panic unwinds, and
-// retractedEmitActive is always reset to false.
+// are drained safely (isolating secondary panics) before the original panic
+// unwinds, and retractedEmitActive is always reset to false.
 func (s *AppStore) drainRetractedEmitQueue() {
 	s.retractedEmitMu.Lock()
 	if s.retractedEmitActive || len(s.retractedEmitQueue) == 0 {
@@ -133,8 +179,7 @@ func (s *AppStore) drainRetractedEmitQueue() {
 	s.retractedEmitMu.Unlock()
 
 	active := true
-	// Outermost defer guarantees retractedEmitActive resets even if a secondary
-	// callback panics during unwind draining.
+	// Outermost defer guarantees retractedEmitActive resets on any exit path.
 	defer func() {
 		if active {
 			s.retractedEmitMu.Lock()
@@ -143,8 +188,8 @@ func (s *AppStore) drainRetractedEmitQueue() {
 		}
 	}()
 	// Inner defer runs first on panic unwind: drains any remaining queued items
-	// while keeping retractedEmitActive=true, then lets the original panic keep
-	// unwinding to the caller's recover().
+	// with secondary-panic isolation while keeping retractedEmitActive=true,
+	// then lets the original panic keep unwinding to the caller's recover().
 	defer func() {
 		if !active {
 			return
@@ -159,7 +204,7 @@ func (s *AppStore) drainRetractedEmitQueue() {
 				return
 			}
 			s.retractedEmitMu.Unlock()
-			s.deliverRetractedEmitItem(item)
+			s.deliverRetractedEmitItemSafe(item)
 		}
 	}()
 
@@ -178,11 +223,17 @@ func (s *AppStore) drainRetractedEmitQueue() {
 }
 
 func (s *AppStore) runRetractionPostLockEffects(eff retractionPostLockEffects) RetractedMessageEvent {
+	drained := false
 	if eff.hasEmit {
 		// Enqueue strictly BEFORE s.notify() and external embedding (and strictly
 		// AFTER any messageDrainMu release) so synchronous retractions invoked
 		// inside SetNotifier always enqueue behind this event ([A, B]).
 		s.enqueueRetractedEmit(eff.emitItem)
+		defer func() {
+			if !drained {
+				s.drainRetractedEmitQueueSafe()
+			}
+		}()
 	}
 	if len(eff.scrubbedSurviving) > 0 {
 		s.refreshScrubbedMessageEmbeddings(eff.scrubCtx, eff.scope, eff.tenantID, eff.cache, eff.gen, eff.scrubbedSurviving)
@@ -191,6 +242,7 @@ func (s *AppStore) runRetractionPostLockEffects(eff retractionPostLockEffects) R
 		s.notify()
 	}
 	if eff.hasEmit {
+		drained = true
 		s.drainRetractedEmitQueue()
 		s.mu.RLock()
 		if s.sameWorkspaceCacheLocked(eff.scope, eff.tenantID, eff.cache, eff.gen) {

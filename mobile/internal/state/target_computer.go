@@ -13,6 +13,67 @@ import (
 
 const maxPausedTargetOutboxEntries = 512
 
+// TargetComputerError represents a fail-closed rejection when a pinned
+// target_computer_id is offline, revoked/unavailable, or mismatched with the
+// room's agent recipient. Callers inspect Code rather than matching prose.
+type TargetComputerError struct {
+	Code       string
+	ComputerID string
+	Err        error
+	PersistErr error
+}
+
+func (e *TargetComputerError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if msg := targetComputerLocalizedMessage(e.Code); msg != "" {
+		return msg
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	if e.PersistErr != nil {
+		return e.PersistErr.Error()
+	}
+	return e.Code
+}
+
+func (e *TargetComputerError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	var errs []error
+	if e.Err != nil {
+		errs = append(errs, e.Err)
+	}
+	if e.PersistErr != nil {
+		errs = append(errs, e.PersistErr)
+	}
+	return errs
+}
+
+// TargetComputerCode exposes the canonical code for api.ClassifyTargetComputerError.
+func (e *TargetComputerError) TargetComputerCode() string {
+	if e == nil {
+		return ""
+	}
+	return e.Code
+}
+
+func targetComputerLocalizedMessage(code string) string {
+	switch code {
+	case api.ErrCodeTargetComputerOffline:
+		return i18n.T("state.err.target_computer_offline")
+	case api.ErrCodeTargetComputerUnavailable:
+		return i18n.T("state.err.target_computer_unavailable")
+	case api.ErrCodeTargetComputerMismatch:
+		return i18n.T("state.err.target_computer_mismatch")
+	default:
+		return ""
+	}
+}
+
 type pausedOutboxMarker struct {
 	roomID           string
 	targetComputerID string
@@ -354,6 +415,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	pl *messageOutboxPayload,
 	firstTargetErr *error,
 	pendingNotify *bool,
+	pendingDeferredClears *[]deferredWorkspaceProofClear,
 ) error {
 	targetID := strings.TrimSpace(pl.TargetComputerID)
 	if targetID == "" {
@@ -544,9 +606,12 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	// offline/revoked target computer never triggers silent fallback or blind replay.
 	if session.Client != nil && strings.TrimSpace(session.TenantID) != "" {
 		liveComputers, listErr := session.Client.ListLocalComputers(dCtx, session.TenantID)
-		accepted, needsNotify := s.acceptReplayResultNoNotify(session, listErr)
+		accepted, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, listErr)
 		if needsNotify && pendingNotify != nil {
 			*pendingNotify = true
+		}
+		if deferredClear.hasWork() && pendingDeferredClears != nil {
+			*pendingDeferredClears = append(*pendingDeferredClears, deferredClear)
 		}
 		if !accepted || s.OutboxSession() != session {
 			return cache.ErrStopOutboxDrain

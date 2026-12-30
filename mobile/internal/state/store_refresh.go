@@ -34,17 +34,21 @@ func identityDenied(err error) bool {
 }
 
 func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
-	var streamCancel context.CancelFunc
+	var (
+		streamCancel context.CancelFunc
+		clearProof   deferredWorkspaceProofClear
+	)
 	s.mu.Lock()
 	if s.client == client && s.connGen == gen && seq >= s.appliedRefreshSeq {
 		s.appliedRefreshSeq = seq
-		s.expireWorkspaceLocked()
+		clearProof = s.expireWorkspaceDeferredLocked()
 		s.sseState = realtime.StateExpired
 		streamCancel = s.streamCancel
 		s.streamCancel = nil
 		s.stream = nil
 	}
 	s.mu.Unlock()
+	clearProof.run()
 	if streamCancel != nil {
 		streamCancel()
 	}
@@ -200,6 +204,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		return sess, supErr
 	}
 	accountChanged := false
+	var clearProof deferredWorkspaceProofClear
 	if myRefreshSeq < s.observedIdentitySeq {
 		if s.observedAccountID != accountID {
 			// A newer refresh already observed a different account (even if unchanged
@@ -222,7 +227,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 		accountChanged = identityChanged && hasBinding
 		if accountChanged {
-			s.clearWorkspaceLocked()
+			clearProof = s.clearWorkspaceDeferredLocked()
 			if recheck != nil {
 				s.rechecking = recheck
 			}
@@ -231,6 +236,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.observedAccountID = accountID
 	}
 	s.mu.Unlock()
+	clearProof.run()
 	if accountChanged {
 		s.notify()
 	}
@@ -250,7 +256,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			_, _ = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
 		}
 		s.appliedRefreshSeq = myRefreshSeq
-		s.expireWorkspaceLocked()
+		clearProof := s.expireWorkspaceDeferredLocked()
 		if relaytransport.IsPhoneRevokedError(tenantErr) {
 			s.sseState = realtime.StateExpired
 		}
@@ -258,6 +264,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.streamCancel = nil
 		s.stream = nil
 		s.mu.Unlock()
+		clearProof.run()
 		if streamCancel != nil {
 			streamCancel()
 		}
@@ -289,8 +296,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			h, ok := s.cfg.ActiveHost()
 			if ok && h.DeviceID != "" && st.HostID != "" && h.Mode == config.HostModeCompanion && st.HostID != h.ID && s.connGen == connGen && s.client == client && myRefreshSeq >= s.appliedRefreshSeq {
 				s.appliedRefreshSeq = myRefreshSeq
-				s.expireWorkspaceLocked()
+				clearProof := s.expireWorkspaceDeferredLocked()
 				s.mu.Unlock()
+				clearProof.run()
 				s.notify()
 				return OutboxSession{}, api.ErrUnauthorized
 			}

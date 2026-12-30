@@ -474,6 +474,7 @@ type Store struct {
 	hosts                  []HostProfile
 	workspaceProofs        map[string][]byte
 	workspaceProofMigrated map[string]bool
+	hostsWriteSeq          uint64
 	app                    AppPreferences
 	roomOrgs               map[string]RoomSidebarOrganization
 }
@@ -519,18 +520,11 @@ func cloneWorkspaceProofMigrated(in map[string]bool) map[string]bool {
 }
 
 func (s *Store) persistHostsLocked(hosts []HostProfile, proofs map[string][]byte, migrated map[string]bool) error {
-	records := make([]storedHostProfile, len(hosts))
-	for i, h := range hosts {
-		rec := storedHostProfile{HostProfile: h}
-		if proof := proofs[h.ID]; len(proof) > 0 {
-			rec.WorkspaceProof = append([]byte(nil), proof...)
-			rec.WorkspaceProofMigrated = true
-		} else if migrated[h.ID] {
-			rec.WorkspaceProofMigrated = true
-		}
-		records[i] = rec
+	if err := s.prefs.Set(prefsHostsKey, buildStoredHostRecords(hosts, proofs, migrated)); err != nil {
+		return err
 	}
-	return s.prefs.Set(prefsHostsKey, records)
+	s.hostsWriteSeq++
+	return nil
 }
 
 // Load reloads hosts and preferences from the underlying backend.
@@ -562,6 +556,7 @@ func (s *Store) Load() {
 		s.workspaceProofs = map[string][]byte{}
 		s.workspaceProofMigrated = map[string]bool{}
 	}
+	s.hostsWriteSeq++
 
 	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
 	found := s.prefs.Get(prefsAppKey, &saved)

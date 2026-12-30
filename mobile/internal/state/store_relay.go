@@ -65,6 +65,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 	var (
 		streamCancel context.CancelFunc
 		shouldNotify bool
+		clearProofs  []deferredWorkspaceProofClear
 	)
 	s.mu.Lock()
 	if s.connGen != gen {
@@ -76,7 +77,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 			if saved, ok := s.cfg.Host(hostID); ok &&
 				saved.HostPublicKey == expectedHostPubKey &&
 				saved.AddedAt.Equal(expectedAddedAt) {
-				_ = s.cfg.ForgetWorkspaceProof(hostID)
+				clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, expectedAddedAt, config.CredentialBinding{}))
 				activeHost, hasActive := s.cfg.ActiveHost()
 				sameActivePairing := hasActive &&
 					activeHost.ID == hostID &&
@@ -86,7 +87,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 					(s.identityHostID == "" || s.identityHostID == hostID)
 				if sameActivePairing && (s.identityHostID == hostID || s.client != nil || s.connectCancel != nil || s.workspaceScope != "") {
 					s.invalidateRefreshLocked()
-					s.expireWorkspaceLocked()
+					clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
 					s.relayPendingCode = ""
 					s.sseState = realtime.StateExpired
 					s.transientError = api.PresentError(err)
@@ -98,6 +99,9 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 			}
 		}
 		s.mu.Unlock()
+		for _, cp := range clearProofs {
+			cp.run()
+		}
 		if streamCancel != nil {
 			streamCancel()
 		}
@@ -107,9 +111,9 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 		return
 	}
 	s.invalidateRefreshLocked()
-	s.expireWorkspaceLocked()
+	clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
 	if hostID != "" && s.identityHostID != hostID {
-		_ = s.cfg.ForgetWorkspaceProof(hostID)
+		clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, expectedAddedAt, config.CredentialBinding{}))
 	}
 	s.relayPendingCode = ""
 	s.sseState = realtime.StateExpired
@@ -118,6 +122,9 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 	s.streamCancel = nil
 	s.stream = nil
 	s.mu.Unlock()
+	for _, cp := range clearProofs {
+		cp.run()
+	}
 	if streamCancel != nil {
 		streamCancel()
 	}
@@ -411,15 +418,18 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 	defer waitCancel()
 
 	failPending := func(err error) {
-		var streamCancel context.CancelFunc
+		var (
+			streamCancel context.CancelFunc
+			clearProofs  []deferredWorkspaceProofClear
+		)
 		s.mu.Lock()
 		if s.connGen == myGen {
 			s.relayPendingCode = ""
 			if relayPendingErrorPhase(err) == PhaseExpired {
 				s.invalidateRefreshLocked()
-				s.expireWorkspaceLocked()
+				clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
 				if hostID != "" && s.identityHostID != hostID {
-					_ = s.cfg.ForgetWorkspaceProof(hostID)
+					clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, time.Time{}, config.CredentialBinding{}))
 				}
 				s.sseState = realtime.StateExpired
 				streamCancel = s.streamCancel
@@ -436,6 +446,9 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 			s.statusMessage = ""
 		}
 		s.mu.Unlock()
+		for _, cp := range clearProofs {
+			cp.run()
+		}
 		if streamCancel != nil {
 			streamCancel()
 		}
@@ -672,8 +685,9 @@ func (s *AppStore) handleRelayRefreshDenial(gen uint64, client *api.Client, err 
 		s.mu.Unlock()
 		return
 	}
-	streamCancel := s.setRelayRefreshFailureLocked(err)
+	streamCancel, clearProof := s.setRelayRefreshFailureLocked(err)
 	s.mu.Unlock()
+	clearProof.run()
 	if streamCancel != nil {
 		streamCancel()
 	}
@@ -682,15 +696,15 @@ func (s *AppStore) handleRelayRefreshDenial(gen uint64, client *api.Client, err 
 
 // setRelayRefreshFailureLocked handles an authoritative access denial.
 // Transient failures use markInitialRefreshRetry with the original pairing.
-func (s *AppStore) setRelayRefreshFailureLocked(err error) context.CancelFunc {
+func (s *AppStore) setRelayRefreshFailureLocked(err error) (context.CancelFunc, deferredWorkspaceProofClear) {
 	s.invalidateRefreshLocked()
-	s.expireWorkspaceLocked()
+	clearProof := s.expireWorkspaceDeferredLocked()
 	s.sseState = realtime.StateExpired
 	streamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
 	s.transientError = api.PresentError(err)
-	return streamCancel
+	return streamCancel, clearProof
 }
 
 func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {

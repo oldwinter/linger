@@ -250,8 +250,9 @@ func (s *AppStore) bindWorkspaceSession(
 		}
 		current, err := s.cfg.UpdateActiveHostIdentity(h.ID, account, tenant)
 		if err != nil || !current {
-			s.expireWorkspaceLocked()
+			clearProof := s.expireWorkspaceDeferredLocked()
 			s.mu.Unlock()
+			clearProof.run()
 			if err != nil {
 				return OutboxSession{}, false, err
 			}
@@ -613,52 +614,88 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	}
 }
 
-func (s *AppStore) expireWorkspaceLocked() {
+type deferredWorkspaceProofClear struct {
+	cfg           *config.Store
+	hostID        string
+	expectedProof []byte
+}
+
+func (d deferredWorkspaceProofClear) hasWork() bool {
+	return d.cfg != nil && d.hostID != ""
+}
+
+func (d deferredWorkspaceProofClear) run() {
+	if !d.hasWork() {
+		return
+	}
+	_ = d.cfg.ForgetWorkspaceProofIfMatches(d.hostID, d.expectedProof)
+}
+
+func (s *AppStore) prepareWorkspaceProofClearLocked(hostID string, expectedAddedAt time.Time, key config.CredentialBinding) deferredWorkspaceProofClear {
+	if s.cfg == nil || hostID == "" {
+		return deferredWorkspaceProofClear{}
+	}
+	proof, shouldClear := s.cfg.WorkspaceProofFor(hostID, expectedAddedAt, key)
+	if !shouldClear {
+		return deferredWorkspaceProofClear{}
+	}
+	return deferredWorkspaceProofClear{
+		cfg:           s.cfg,
+		hostID:        hostID,
+		expectedProof: proof,
+	}
+}
+
+func (s *AppStore) expireWorkspaceDeferredLocked() deferredWorkspaceProofClear {
 	s.phase = PhaseExpired
 	s.observedAccountID = ""
-	s.clearWorkspaceLocked()
+	return s.clearWorkspaceDeferredLocked()
 }
 
 // A change of account invalidates the old owner's data and offline proof,
-// even when the connection is still authorized for the new account.
-func (s *AppStore) clearWorkspaceLocked() {
+// even when the connection is still authorized for the new account. Callers
+// must run the returned deferred clear strictly after releasing s.mu (and
+// messageDrainMu) so host preference bridges never re-enter under locks.
+func (s *AppStore) clearWorkspaceDeferredLocked() deferredWorkspaceProofClear {
 	invokeCancelFuncs(s.resetRoomOrgSyncLocked())
 	old := s.cacheStore
 	s.cacheStore = nil
+	hostID := s.identityHostID
+	addedAt := s.profileAddedAt
+	key := s.workspaceKey
 	s.resetWorkspaceLocked()
 	if old != nil {
 		s.bgWG.Go(func() {
 			_ = old.Close()
 		})
 	}
-	if s.identityHostID != "" {
-		_ = s.cfg.ForgetWorkspaceProof(s.identityHostID)
-	}
+	return s.prepareWorkspaceProofClearLocked(hostID, addedAt, key)
 }
 
 // A stale response, including a permanent error, must not consume a
 // pending item. An authentication or phone revocation failure revokes replay
-// for the whole batch and clears workspace proof immediately.
+// for the whole batch and clears workspace proof immediately after unlocking.
 func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
-	accepted, needsNotify := s.acceptReplayResultNoNotify(session, err)
+	accepted, needsNotify, clearProof := s.acceptReplayResultNoNotify(session, err)
+	clearProof.run()
 	if needsNotify {
 		s.notify()
 	}
 	return accepted
 }
 
-func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) (accepted bool, needsNotify bool) {
+func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) (accepted bool, needsNotify bool, clearProof deferredWorkspaceProofClear) {
 	s.mu.Lock()
 	if s.workspaceGen != session.Generation || s.connGen != session.connGen {
 		s.mu.Unlock()
-		return false, false
+		return false, false, deferredWorkspaceProofClear{}
 	}
 	if !errors.Is(err, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(err) {
 		s.mu.Unlock()
-		return true, false
+		return true, false, deferredWorkspaceProofClear{}
 	}
 	s.invalidateRefreshLocked()
-	s.expireWorkspaceLocked()
+	clearProof = s.expireWorkspaceDeferredLocked()
 	if relaytransport.IsPhoneRevokedError(err) {
 		s.sseState = realtime.StateExpired
 		s.transientError = api.PresentError(err)
@@ -670,7 +707,7 @@ func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) 
 	if streamCancel != nil {
 		streamCancel()
 	}
-	return false, true
+	return false, true, clearProof
 }
 
 func (s *AppStore) invalidateRefreshLocked() {

@@ -32,6 +32,69 @@ func wrapOutboxPreflightReadError(err error) error {
 	return outboxPreflightReadError{err: err}
 }
 
+// outboxAttemptAccountedError marks a send/preflight failure whose SQLite
+// attempt increment or MaxOutboxAttempts/permanent exhaustion has already been
+// persisted (for example, before unlocking messageDrainMu to run host
+// retraction callbacks) so drainMessageOutboxItems does not double-charge it.
+type outboxAttemptAccountedError struct {
+	err       error
+	exhausted bool
+}
+
+func (e outboxAttemptAccountedError) Error() string { return e.err.Error() }
+func (e outboxAttemptAccountedError) Unwrap() error { return e.err }
+
+func (s *AppStore) ackOutboxItem(
+	ctx context.Context,
+	cs *cache.Store,
+	item cache.OutboxItem,
+	onAck func(cache.OutboxItem),
+) error {
+	s.outboxMu.Lock()
+	ackErr := cs.AckOutbox(ctx, item.ID)
+	if ackErr == nil && onAck != nil {
+		onAck(item)
+	}
+	s.outboxMu.Unlock()
+	return ackErr
+}
+
+func (s *AppStore) recordOutboxTransientFailure(
+	ctx context.Context,
+	cs *cache.Store,
+	item cache.OutboxItem,
+	sendErr error,
+	onAck func(cache.OutboxItem),
+) (exhausted bool, missing bool, dbErr error) {
+	// Read the authoritative live SQLite Attempts count under outboxMu.Lock()
+	// so re-entrant drains that already incremented Attempts never miss
+	// exhaustion at MaxOutboxAttempts.
+	s.outboxMu.Lock()
+	liveItem, exists, getErr := cs.GetOutboxItem(ctx, item.ID)
+	if getErr != nil {
+		s.outboxMu.Unlock()
+		return false, false, getErr
+	}
+	if !exists {
+		if onAck != nil {
+			onAck(item)
+		}
+		s.outboxMu.Unlock()
+		return false, true, nil
+	}
+	if liveItem.Attempts+1 >= cache.MaxOutboxAttempts {
+		ackErr := cs.AckOutbox(ctx, item.ID)
+		if ackErr == nil && onAck != nil {
+			onAck(liveItem)
+		}
+		s.outboxMu.Unlock()
+		return ackErr == nil, false, ackErr
+	}
+	markErr := cs.MarkOutboxAttempt(ctx, item.ID, sendErr.Error())
+	s.outboxMu.Unlock()
+	return false, false, markErr
+}
+
 // sameWorkspaceCacheLocked reports whether (scope, tenantID, cs) still refers
 // to the active unlocked, non-expired, non-closed workspace cache. Same-owner
 // reachability transitions (SetOnline(false/true)) advance workspaceGen without
@@ -354,15 +417,6 @@ func (s *AppStore) drainMessageOutboxItems(
 	if matchFn != nil {
 		items = slices.DeleteFunc(items, func(item cache.OutboxItem) bool { return !matchFn(item) })
 	}
-	ackItem := func(item cache.OutboxItem) error {
-		s.outboxMu.Lock()
-		ackErr := cs.AckOutbox(ctx, item.ID)
-		if ackErr == nil && onAck != nil {
-			onAck(item)
-		}
-		s.outboxMu.Unlock()
-		return ackErr
-	}
 	var lastErr error
 	for _, item := range items {
 		if ctx.Err() != nil {
@@ -379,49 +433,32 @@ func (s *AppStore) drainMessageOutboxItems(
 			if errors.As(sendErr, &preflightErr) {
 				return sent, preflightErr.err
 			}
+			var accountedErr outboxAttemptAccountedError
+			if errors.As(sendErr, &accountedErr) {
+				if accountedErr.exhausted {
+					lastErr = accountedErr.err
+					continue
+				}
+				return sent, accountedErr.err
+			}
 			if errors.Is(sendErr, cache.ErrPermanentOutboxFailure) {
-				if ackErr := ackItem(item); ackErr != nil {
+				if ackErr := s.ackOutboxItem(ctx, cs, item, onAck); ackErr != nil {
 					return sent, ackErr
 				}
 				lastErr = sendErr
 				continue
 			}
-			// Read the authoritative live SQLite Attempts count under outboxMu.Lock()
-			// so re-entrant drains that already incremented Attempts never miss
-			// exhaustion at MaxOutboxAttempts.
-			s.outboxMu.Lock()
-			liveItem, exists, getErr := cs.GetOutboxItem(ctx, item.ID)
-			if getErr != nil {
-				s.outboxMu.Unlock()
-				return sent, getErr
+			exhausted, _, dbErr := s.recordOutboxTransientFailure(ctx, cs, item, sendErr, onAck)
+			if dbErr != nil {
+				return sent, dbErr
 			}
-			if !exists {
-				if onAck != nil {
-					onAck(item)
-				}
-				s.outboxMu.Unlock()
-				return sent, sendErr
-			}
-			if liveItem.Attempts+1 >= cache.MaxOutboxAttempts {
-				ackErr := cs.AckOutbox(ctx, item.ID)
-				if ackErr == nil && onAck != nil {
-					onAck(liveItem)
-				}
-				s.outboxMu.Unlock()
-				if ackErr != nil {
-					return sent, ackErr
-				}
+			if exhausted {
 				lastErr = sendErr
 				continue
-			}
-			markErr := cs.MarkOutboxAttempt(ctx, item.ID, sendErr.Error())
-			s.outboxMu.Unlock()
-			if markErr != nil {
-				return sent, markErr
 			}
 			return sent, sendErr
 		}
-		if ackErr := ackItem(item); ackErr != nil {
+		if ackErr := s.ackOutboxItem(ctx, cs, item, onAck); ackErr != nil {
 			return sent, ackErr
 		}
 		sent++

@@ -1695,14 +1695,15 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			sessCancel()
 			s.mu.Lock()
 			if s.connGen == myGen {
+				var clearProofs []deferredWorkspaceProofClear
 				s.connSessionCtx = nil
 				s.connSessionCancel = nil
 				s.relayPendingCode = ""
 				if relayPendingErrorPhase(probeErr) == PhaseExpired {
 					s.invalidateRefreshLocked()
-					s.expireWorkspaceLocked()
+					clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
 					if s.identityHostID != hostID {
-						_ = s.cfg.ForgetWorkspaceProof(hostID)
+						clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, profile.AddedAt, config.CredentialBinding{}))
 					}
 					s.sseState = realtime.StateExpired
 				} else {
@@ -1710,6 +1711,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				}
 				s.transientError = api.PresentError(probeErr)
 				s.mu.Unlock()
+				for _, cp := range clearProofs {
+					cp.run()
+				}
 				s.notify()
 			} else {
 				s.mu.Unlock()
@@ -1799,11 +1803,14 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 					return
 				}
 				if identityDenied(err) {
-					var streamCancel context.CancelFunc
+					var (
+						streamCancel context.CancelFunc
+						clearProof   deferredWorkspaceProofClear
+					)
 					s.mu.Lock()
 					if s.connGen == myGen {
 						s.invalidateRefreshLocked()
-						s.expireWorkspaceLocked()
+						clearProof = s.expireWorkspaceDeferredLocked()
 						s.sseState = realtime.StateExpired
 						if relaytransport.IsPhoneRevokedError(err) {
 							s.transientError = api.PresentError(err)
@@ -1815,6 +1822,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 						s.stream = nil
 					}
 					s.mu.Unlock()
+					clearProof.run()
 					if streamCancel != nil {
 						streamCancel()
 					}
@@ -1869,10 +1877,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		if identityDenied(err) {
 			connCancel()
+			var clearProof deferredWorkspaceProofClear
 			s.mu.Lock()
 			if s.connGen == myGen {
 				s.invalidateRefreshLocked()
-				s.expireWorkspaceLocked()
+				clearProof = s.expireWorkspaceDeferredLocked()
 				s.sseState = realtime.StateExpired
 				if relaytransport.IsPhoneRevokedError(err) {
 					s.transientError = api.PresentError(err)
@@ -1881,6 +1890,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				}
 			}
 			s.mu.Unlock()
+			clearProof.run()
 			s.notify()
 			return err
 		}
@@ -2273,10 +2283,11 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 				return
 			}
 			s.invalidateRefreshLocked()
-			s.expireWorkspaceLocked()
+			clearProof := s.expireWorkspaceDeferredLocked()
 			s.sseState = realtime.StateExpired
 			s.transientError = i18n.Tf("state.toast.session_expired_err", map[string]any{"err": message})
 			s.mu.Unlock()
+			clearProof.run()
 			s.notify()
 		},
 	}, realtime.StreamOptions{})
@@ -2332,6 +2343,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.pauseWorkspaceLocked()
 	}
 	needHydrate := false
+	var clearProof deferredWorkspaceProofClear
 	switch st {
 	case realtime.StateConnected:
 		// Some older hosts omit stream.resync. Catch up once per reconnect here.
@@ -2347,7 +2359,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		}
 	case realtime.StateExpired:
 		s.invalidateRefreshLocked()
-		s.expireWorkspaceLocked()
+		clearProof = s.expireWorkspaceDeferredLocked()
 		s.transientError = i18n.T("state.toast.session_expired")
 	}
 	changed := s.sseState != prevSSE ||
@@ -2358,6 +2370,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
+	clearProof.run()
 	if st == realtime.StateConnected && needHydrate {
 		s.scheduleCoalescedRefresh(ctx, gen)
 		s.endBackgroundDrain()

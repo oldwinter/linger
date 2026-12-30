@@ -14,70 +14,10 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 const maxCommittedOutboxItems = 512
-
-// TargetComputerError represents a fail-closed rejection when a pinned
-// target_computer_id is offline, revoked/unavailable, or mismatched with the
-// room's agent recipient. Callers inspect Code rather than matching prose.
-type TargetComputerError struct {
-	Code       string
-	ComputerID string
-	Err        error
-	PersistErr error
-}
-
-func (e *TargetComputerError) Error() string {
-	if e == nil {
-		return ""
-	}
-	if msg := targetComputerLocalizedMessage(e.Code); msg != "" {
-		return msg
-	}
-	if e.Err != nil {
-		return e.Err.Error()
-	}
-	if e.PersistErr != nil {
-		return e.PersistErr.Error()
-	}
-	return e.Code
-}
-
-func (e *TargetComputerError) Unwrap() []error {
-	if e == nil {
-		return nil
-	}
-	var errs []error
-	if e.Err != nil {
-		errs = append(errs, e.Err)
-	}
-	if e.PersistErr != nil {
-		errs = append(errs, e.PersistErr)
-	}
-	return errs
-}
-
-// TargetComputerCode exposes the canonical code for api.ClassifyTargetComputerError.
-func (e *TargetComputerError) TargetComputerCode() string {
-	if e == nil {
-		return ""
-	}
-	return e.Code
-}
-
-func targetComputerLocalizedMessage(code string) string {
-	switch code {
-	case api.ErrCodeTargetComputerOffline:
-		return i18n.T("state.err.target_computer_offline")
-	case api.ErrCodeTargetComputerUnavailable:
-		return i18n.T("state.err.target_computer_unavailable")
-	case api.ErrCodeTargetComputerMismatch:
-		return i18n.T("state.err.target_computer_mismatch")
-	default:
-		return ""
-	}
-}
 
 func (s *AppStore) registerInFlightSend(ctx context.Context, roomID string, refIDs []string) (uint64, context.Context, *inFlightSend, bool) {
 	refSet := make(map[string]bool, len(refIDs))
@@ -368,7 +308,9 @@ func (s *AppStore) preflightOutboxQuotes(
 	cleanupSend func(),
 	unlockDrain func(),
 	relockDrain func(),
+	onAck func(cache.OutboxItem),
 	pendingNotify *bool,
+	pendingDeferredClears *[]deferredWorkspaceProofClear,
 ) (alreadyCommitted bool, err error) {
 	checkedOK := make(map[string]bool)
 	maxRounds := max(8, len(pl.InlineQuotes)+len(pl.ContextMessageIDs)+4)
@@ -408,6 +350,7 @@ func (s *AppStore) preflightOutboxQuotes(
 		var (
 			confirmedWithdrawn []string
 			firstCheckErr      error
+			replayTeardownErr  error
 			stopDrain          bool
 			interrupted        bool
 		)
@@ -417,11 +360,12 @@ func (s *AppStore) preflightOutboxQuotes(
 				interrupted = true
 				break
 			}
-			accepted, needsNotify := s.acceptReplayResultNoNotify(session, checkErr)
-			if needsNotify && pendingNotify != nil {
-				*pendingNotify = true
+			if errors.Is(checkErr, api.ErrUnauthorized) || relaytransport.IsPhoneRevokedError(checkErr) {
+				replayTeardownErr = checkErr
+				stopDrain = true
+				break
 			}
-			if !accepted || s.OutboxSession() != session {
+			if s.OutboxSession() != session {
 				stopDrain = true
 				break
 			}
@@ -442,16 +386,57 @@ func (s *AppStore) preflightOutboxQuotes(
 		if len(confirmedWithdrawn) > 0 {
 			cleanupSend()
 			effects := s.applyRetractionsPhase1And2Only(s.closeContext(), session, roomID, confirmedWithdrawn, true, 0, false)
+			var deferredClear deferredWorkspaceProofClear
+			if replayTeardownErr != nil {
+				effects.scrubbedSurviving = nil
+				if effects.hasEmit {
+					effects.emitItem.allowExpired = true
+					effects.emitItem.connGen = session.connGen
+				}
+				var needsNotify bool
+				_, needsNotify, deferredClear = s.acceptReplayResultNoNotify(session, replayTeardownErr)
+				if needsNotify && pendingNotify != nil {
+					*pendingNotify = true
+				}
+			}
+			var accountedErr error
+			if firstCheckErr != nil && !stopDrain {
+				if errors.Is(firstCheckErr, cache.ErrPermanentOutboxFailure) {
+					if ackErr := s.ackOutboxItem(dCtx, session.Cache, *item, onAck); ackErr != nil {
+						accountedErr = wrapOutboxPreflightReadError(ackErr)
+					} else {
+						accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: true}
+					}
+				} else if exhausted, _, accErr := s.recordOutboxTransientFailure(dCtx, session.Cache, *item, firstCheckErr, onAck); accErr != nil {
+					accountedErr = wrapOutboxPreflightReadError(accErr)
+				} else {
+					accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: exhausted}
+				}
+			}
 			unlockDrain()
+			deferredClear.run()
 			s.runRetractionPostLockEffects(effects)
 			relockDrain()
 			if stopDrain || dCtx.Err() != nil || s.OutboxSession() != session {
 				return false, cache.ErrStopOutboxDrain
 			}
+			if accountedErr != nil {
+				return false, accountedErr
+			}
 			if firstCheckErr != nil {
 				return false, firstCheckErr
 			}
 			continue
+		}
+		if replayTeardownErr != nil {
+			_, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, replayTeardownErr)
+			if needsNotify && pendingNotify != nil {
+				*pendingNotify = true
+			}
+			if pendingDeferredClears != nil && deferredClear.hasWork() {
+				*pendingDeferredClears = append(*pendingDeferredClears, deferredClear)
+			}
+			return false, cache.ErrStopOutboxDrain
 		}
 		if stopDrain {
 			return false, cache.ErrStopOutboxDrain
