@@ -26,6 +26,7 @@ export {
   attachmentErrorNeedsAllocationSync,
   getTrackedConstrainedPreviewItemCount,
   previewStripNeedsAllocationSync,
+  syncFocusedPreviewStripVisibility,
 } from "./composer-preview-allocation";
 
 const FALLBACK_MIN_LINE_HEIGHT_PX = 20;

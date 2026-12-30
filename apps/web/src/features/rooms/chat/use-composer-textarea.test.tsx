@@ -1628,8 +1628,9 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     });
     vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
       const taH = Number.parseFloat(textarea.style.height) || 26;
+      const aMb = Number.parseFloat(alertEl.style.marginBottom) || 0;
       const aH =
-        alertEl.style.position === "absolute" ? 0 : alertNaturalHeight + 8;
+        alertEl.style.position === "absolute" ? 0 : alertNaturalHeight + aMb;
       const pMb = region.style.marginBottom
         ? Number.parseFloat(region.style.marginBottom)
         : 8;
@@ -1725,5 +1726,250 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     expect(alertEl.getAttribute("data-compact-error-mode")).toBe(
       "inline-in-chip",
     );
+  });
+
+  it("R13: reveals already-focused strip control after narrow resize without blur, preserves manual scroll at fixed width, handles opposite direction, and ignores focus outside strip", () => {
+    let surfaceHeight = 800;
+    let boxWidth = 750;
+    const alertNaturalHeight = 72;
+
+    const { getByTestId } = render(
+      <div className="app-shell" data-interface="simple">
+        <div className="app-work-surface" data-testid="r13-work">
+          <aside
+            className="another-me-arrived-safe-slot"
+            data-testid="r13-slot"
+          />
+          <div className="app-room-surface" data-testid="r13-room">
+            <header className="room-header" data-testid="r13-header" />
+            <div className="room-timeline" data-testid="r13-timeline" />
+            <div className="room-composer-dock" data-testid="r13-dock">
+              <TestComposerHost
+                body="x"
+                previewSlot={
+                  <>
+                    <p
+                      data-attachment-error-source="failed-upload"
+                      data-composer-attachment-error="true"
+                      data-testid="r13-alert"
+                      role="alert"
+                      style={{ marginBottom: "8px" }}
+                    >
+                      r1.png: Upload gateway 503
+                    </p>
+                    <div
+                      data-testid="r13-region"
+                      role="region"
+                      style={{
+                        columnGap: "8px",
+                        marginBottom: "8px",
+                        paddingLeft: "4px",
+                        paddingRight: "4px",
+                      }}
+                    >
+                      {[0, 1, 2].map((idx) => (
+                        <div
+                          data-attachment-failed="true"
+                          data-testid={`r13-chip-${idx}`}
+                          key={idx}
+                        >
+                          <button
+                            data-testid={`r13-retry-${idx}`}
+                            type="button"
+                          >
+                            <span>{`r${idx + 1}.png`}</span>
+                            <span
+                              data-attachment-inline-error="true"
+                              style={{ display: "none" }}
+                            >
+                              {" · Upload 503"}
+                            </span>
+                          </button>
+                          <button data-testid={`r13-rm-${idx}`} type="button">
+                            x
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                }
+              />
+            </div>
+          </div>
+        </div>
+      </div>,
+    );
+
+    const work = getByTestId("r13-work");
+    const slot = getByTestId("r13-slot");
+    const room = getByTestId("r13-room");
+    const header = getByTestId("r13-header");
+    const timeline = getByTestId("r13-timeline");
+    const dock = getByTestId("r13-dock");
+    const alertEl = getByTestId("r13-alert");
+    const box = alertEl.closest<HTMLElement>(".message-composer-box")!;
+    const region = getByTestId("r13-region");
+    const textarea = screen.getByTestId<HTMLTextAreaElement>("composer-ta");
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 26,
+    });
+    Object.defineProperty(region, "clientWidth", {
+      configurable: true,
+      get: () => boxWidth,
+    });
+    Object.defineProperty(region, "scrollWidth", {
+      configurable: true,
+      get: () => Math.max(boxWidth, 528),
+    });
+    vi.spyOn(work, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, surfaceHeight, boxWidth + 43),
+    );
+    vi.spyOn(slot, "getBoundingClientRect").mockReturnValue(rect(0, 45, 420));
+    vi.spyOn(room, "getBoundingClientRect").mockImplementation(() =>
+      rect(45, surfaceHeight - 45, boxWidth + 43),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+      rect(45, 56, 420),
+    );
+    vi.spyOn(box, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, 140, boxWidth),
+    );
+    vi.spyOn(region, "getBoundingClientRect").mockImplementation(() => ({
+      bottom: 195,
+      height: 35,
+      left: 21,
+      right: 21 + boxWidth,
+      toJSON: () => ({}),
+      top: 160,
+      width: boxWidth,
+      x: 21,
+      y: 160,
+    }));
+    vi.spyOn(alertEl, "getBoundingClientRect").mockImplementation(() => {
+      if (
+        alertEl.style.position === "absolute" &&
+        alertEl.style.height === "1px"
+      ) {
+        return rect(0, 1, 1);
+      }
+      return rect(0, alertNaturalHeight, boxWidth);
+    });
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 26;
+      const aMb = Number.parseFloat(alertEl.style.marginBottom) || 0;
+      const aH =
+        alertEl.style.position === "absolute" ? 0 : alertNaturalHeight + aMb;
+      const pMb = region.style.marginBottom
+        ? Number.parseFloat(region.style.marginBottom)
+        : 8;
+      const total = 86 + aH + 35 + pMb + taH;
+      return rect(surfaceHeight - total, total, boxWidth + 43);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 26;
+      return rect(0, taH, boxWidth);
+    });
+
+    for (let idx = 0; idx < 3; idx += 1) {
+      const chip = getByTestId(`r13-chip-${idx}`);
+      const retry = getByTestId(`r13-retry-${idx}`);
+      const rm = getByTestId(`r13-rm-${idx}`);
+      const offset = 4 + idx * 176;
+      vi.spyOn(chip, "getBoundingClientRect").mockImplementation(() => ({
+        bottom: 195,
+        height: 35,
+        left: 21 + offset - region.scrollLeft,
+        right: 21 + offset + 168 - region.scrollLeft,
+        toJSON: () => ({}),
+        top: 160,
+        width: 168,
+        x: 21 + offset - region.scrollLeft,
+        y: 160,
+      }));
+      vi.spyOn(retry, "getBoundingClientRect").mockImplementation(() => ({
+        bottom: 195,
+        height: 35,
+        left: 21 + offset + 22 - region.scrollLeft,
+        right: 21 + offset + 134 - region.scrollLeft,
+        toJSON: () => ({}),
+        top: 160,
+        width: 112,
+        x: 21 + offset + 22 - region.scrollLeft,
+        y: 160,
+      }));
+      vi.spyOn(rm, "getBoundingClientRect").mockImplementation(() => ({
+        bottom: 195,
+        height: 35,
+        left: 21 + offset + 134 - region.scrollLeft,
+        right: 21 + offset + 166 - region.scrollLeft,
+        toJSON: () => ({}),
+        top: 160,
+        width: 32,
+        x: 21 + offset + 134 - region.scrollLeft,
+        y: 160,
+      }));
+    }
+
+    // Baseline at 1280x800: focus r3 remove button while all 3 chips fit
+    fireEvent(window, new Event("resize"));
+    const rm3 = getByTestId("r13-rm-2");
+    rm3.focus();
+    expect(document.activeElement).toBe(rm3);
+    expect(region.scrollLeft).toBe(0);
+    timeline.scrollTop = 90;
+
+    let blurCount = 0;
+    let extraFocusCount = 0;
+    rm3.addEventListener("blur", () => {
+      blurCount += 1;
+    });
+    region.addEventListener("focusin", () => {
+      extraFocusCount += 1;
+    });
+
+    // Shrink 1280x800 -> 420x300 without touching focus: r3 chip revealed cleanly
+    surfaceHeight = 300;
+    boxWidth = 377;
+    fireEvent(window, new Event("resize"));
+    expect(document.activeElement).toBe(rm3);
+    expect(blurCount).toBe(0);
+    expect(extraFocusCount).toBe(0);
+    expect(region.scrollLeft).toBe(151);
+    expect(timeline.scrollTop).toBe(90);
+
+    // Manual horizontal scroll at fixed width must NOT snap back on re-measure
+    region.scrollLeft = 0;
+    fireEvent(window, new Event("resize"));
+    expect(region.scrollLeft).toBe(0);
+
+    // Wide -> narrow round-trip re-reveals focused r3 cleanly
+    surfaceHeight = 800;
+    boxWidth = 750;
+    region.scrollLeft = 0;
+    fireEvent(window, new Event("resize"));
+    surfaceHeight = 300;
+    boxWidth = 377;
+    fireEvent(window, new Event("resize"));
+    expect(document.activeElement).toBe(rm3);
+    expect(region.scrollLeft).toBe(151);
+
+    // Opposite direction: focus r1 (leftmost), pre-scroll right, then resize width -> scrolls left to 0
+    const retry1 = getByTestId("r13-retry-0");
+    retry1.focus();
+    region.scrollLeft = 151;
+    boxWidth = 390;
+    fireEvent(window, new Event("resize"));
+    expect(document.activeElement).toBe(retry1);
+    expect(region.scrollLeft).toBe(0);
+
+    // Focus outside strip (textarea): resizing at already-compacted state keeps manual scrollLeft untouched
+    textarea.focus();
+    region.scrollLeft = 60;
+    boxWidth = 377;
+    fireEvent(window, new Event("resize"));
+    expect(document.activeElement).toBe(textarea);
+    expect(region.scrollLeft).toBe(60);
   });
 });

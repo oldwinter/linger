@@ -249,8 +249,14 @@ function createIsolatedBackend() {
       parsed.pathname ===
         `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/message-attachment-uploads`
     ) {
-      await readBody(req);
-      if (uploadFailureMessage !== null) {
+      const uploadBody = await readBody(req);
+      const nameMatch = uploadBody?.match(/filename="([^"]+)"/);
+      const uploadedName = nameMatch ? nameMatch[1] : "synthetic-preview.png";
+      const resolvedFailure =
+        typeof uploadFailureMessage === "function"
+          ? uploadFailureMessage(uploadedName)
+          : uploadFailureMessage;
+      if (resolvedFailure !== null) {
         res.writeHead(503, {
           "content-type": "application/json; charset=utf-8",
         });
@@ -258,7 +264,7 @@ function createIsolatedBackend() {
           JSON.stringify({
             error: {
               code: "service_unavailable",
-              message: uploadFailureMessage,
+              message: resolvedFailure,
             },
           }),
         );
@@ -273,7 +279,7 @@ function createIsolatedBackend() {
         JSON.stringify({
           created_at: "2026-11-15T10:00:00.000Z",
           expires_at: "2026-11-16T10:00:00.000Z",
-          filename: "synthetic-preview.png",
+          filename: uploadedName,
           id,
           media_type: "image/png",
           room_id: MOCK_PRIMARY_ROOM_ID,
@@ -4445,6 +4451,501 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
         backend.setUploadFailure(null);
         await context.close();
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 15. R13 Focused-Resize Preservation: 8-case matrix ({Simple, Expert} x
+  //     {all3fail, 2ok1fail} x {remove r3, retry r3}) + round-trip wide/narrow,
+  //     opposite pre-scrolled direction, manual scroll, and focus-outside control
+  // ---------------------------------------------------------------------------
+  const selectThreeFilesViaRealChooser = async (page, interfaceMode) => {
+    const files = [
+      { buffer: SYNTH_RECT_PNG_BUFFER, mimeType: "image/png", name: "r1.png" },
+      {
+        buffer: SYNTH_RECT_PNG_ALT_BUFFER,
+        mimeType: "image/png",
+        name: "r2.png",
+      },
+      {
+        buffer: SYNTH_RECT_PNG_REPLACEMENT_BUFFER,
+        mimeType: "image/png",
+        name: "r3.png",
+      },
+    ];
+    if (interfaceMode === "simple") {
+      await page
+        .locator('.room-composer-dock button[aria-haspopup="menu"]')
+        .first()
+        .click();
+      await page.waitForTimeout(120);
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        page.locator('[role="menuitem"]').first().click(),
+      ]);
+      await chooser.setFiles(files);
+    } else {
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        page.locator(".composer-attach-button").first().click(),
+      ]);
+      await chooser.setFiles(files);
+    }
+  };
+
+  const probeR13FocusedChip = (page) =>
+    page.evaluate(() => {
+      const region = document.querySelector(
+        '.message-composer-box [role="region"]',
+      );
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const chip = active?.closest('[data-attachment-failed="true"]') ?? null;
+      const retryBtn = chip?.querySelector("button:first-of-type") ?? null;
+      const filenameSpan =
+        retryBtn?.querySelector("span:first-of-type") ?? null;
+
+      const visAcrossAncestors = (el) => {
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        if (b.width <= 0 || b.height <= 0) {
+          return { hitsSelf: false, visFrac: 0 };
+        }
+        let left = Math.max(0, b.left);
+        let top = Math.max(0, b.top);
+        let right = Math.min(window.innerWidth, b.right);
+        let bottom = Math.min(window.innerHeight, b.bottom);
+        let cur = el.parentElement;
+        while (cur) {
+          const cs = getComputedStyle(cur);
+          const clipX = /(auto|scroll|hidden|clip)/.test(cs.overflowX);
+          const clipY = /(auto|scroll|hidden|clip)/.test(cs.overflowY);
+          if (clipX || clipY) {
+            const cr = cur.getBoundingClientRect();
+            if (clipX) {
+              left = Math.max(left, cr.left);
+              right = Math.min(right, cr.right);
+            }
+            if (clipY) {
+              top = Math.max(top, cr.top);
+              bottom = Math.min(bottom, cr.bottom);
+            }
+          }
+          cur = cur.parentElement;
+        }
+        const visW = Math.max(0, right - left);
+        const visH = Math.max(0, bottom - top);
+        const area = Math.max(1, b.width * b.height);
+        const cx = Math.round(b.left + b.width / 2);
+        const cy = Math.round(b.top + b.height / 2);
+        const hit =
+          cx >= 0 &&
+          cy >= 0 &&
+          cx < window.innerWidth &&
+          cy < window.innerHeight
+            ? document.elementFromPoint(cx, cy)
+            : null;
+        return {
+          hitsSelf: Boolean(hit && (hit === el || el.contains(hit))),
+          visFrac: Math.round(((visW * visH) / area) * 10000) / 10000,
+        };
+      };
+
+      const tl = document.querySelector(".room-timeline");
+      const ta = document.querySelector(".room-composer-dock textarea");
+      const tracker = window.__r13FocusTracker;
+      return {
+        activeAriaLabel: active?.getAttribute("aria-label") ?? null,
+        activeSameNode: tracker ? active === tracker.target : null,
+        activeVis: visAcrossAncestors(active),
+        blurCount: tracker?.blurCount ?? 0,
+        chipVis: visAcrossAncestors(chip),
+        extraFocusCount: tracker?.extraFocusCount ?? 0,
+        filenameText: filenameSpan?.textContent ?? null,
+        filenameVis: visAcrossAncestors(filenameSpan),
+        regionClientWidth: region ? Math.round(region.clientWidth) : 0,
+        regionScrollLeft: region ? Math.round(region.scrollLeft) : 0,
+        regionScrollWidth: region ? Math.round(region.scrollWidth) : 0,
+        taValue: ta?.value ?? "",
+        timelineHeight: tl ? Math.round(tl.getBoundingClientRect().height) : 0,
+        timelineScrollTop: tl ? Math.round(tl.scrollTop) : 0,
+        windowScrollY: Math.round(window.scrollY),
+      };
+    });
+
+  const sample120FramesStability = (page) =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const region = document.querySelector(
+            '.message-composer-box [role="region"]',
+          );
+          const tl = document.querySelector(".room-timeline");
+          const tracker = window.__r13FocusTracker;
+          const scrollLefts = [];
+          const tlTops = [];
+          let activeDrifted = false;
+          let frame = 0;
+          const step = () => {
+            scrollLefts.push(region ? Math.round(region.scrollLeft) : 0);
+            tlTops.push(tl ? Math.round(tl.scrollTop) : 0);
+            if (tracker && document.activeElement !== tracker.target) {
+              activeDrifted = true;
+            }
+            frame += 1;
+            if (frame >= 120) {
+              resolve({
+                activeDrifted,
+                frameCount: frame,
+                scrollLeftSpread:
+                  Math.max(...scrollLefts) - Math.min(...scrollLefts),
+                tlScrollTopSpread: Math.max(...tlTops) - Math.min(...tlTops),
+              });
+              return;
+            }
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        }),
+    );
+
+  // 8-case matrix: {simple (420x300), expert (420x305)} x {all3fail, 2ok1fail} x {remove r3, retry r3}
+  let r13CaseIndex = 0;
+  for (const mode of ["simple", "expert"]) {
+    const narrowHeight = mode === "simple" ? 300 : 305;
+    for (const combo of ["all3fail", "2ok1fail"]) {
+      for (const action of ["remove", "retry"]) {
+        r13CaseIndex += 1;
+        const tag = `r13-${mode}-${combo}-${action}`;
+        const activateKey = r13CaseIndex % 2 === 0 ? "Enter" : "Space";
+        backend.resetBaseline();
+        backend.setUploadFailure((filename) => {
+          if (combo === "all3fail") {
+            if (filename === "r1.png") return ERR_260_A;
+            if (filename === "r2.png") return ERR_260_B;
+            return ERR_260_C;
+          }
+          return filename === "r3.png" ? ERR_260_C : null;
+        });
+
+        const { blockedOutbound, context, page, pageErrors } = await openRoom({
+          interfaceMode: mode,
+          viewport: { height: 800, width: 1280 },
+        });
+        try {
+          const ta = page.locator(".room-composer-dock textarea").first();
+          await ta.fill("x");
+          await page.evaluate(() => {
+            const tl = document.querySelector(".room-timeline");
+            if (tl) {
+              tl.scrollTop = 0;
+              tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+            }
+          });
+          await expect(page.locator("button[data-agent-working]")).toBeVisible({
+            timeout: 5_000,
+          });
+          backend.pushArrivals(tag, 3);
+          await expect(
+            page.getByTestId("another-me-arrived-banner"),
+          ).toBeVisible({ timeout: 10_000 });
+
+          await selectThreeFilesViaRealChooser(page, mode);
+          const expectedFailedBefore = combo === "all3fail" ? 3 : 1;
+          await expect(
+            page.locator(
+              '.message-composer-box [data-attachment-failed="true"]',
+            ),
+          ).toHaveCount(expectedFailedBefore, { timeout: 10_000 });
+          if (combo === "2ok1fail") {
+            await expect(
+              page.locator('.message-composer-box [role="region"] img'),
+            ).toHaveCount(2, { timeout: 10_000 });
+          }
+          await page.waitForTimeout(250);
+
+          // Click textarea, then Shift+Tab x1 (remove r3) or x2 (retry r3)
+          await ta.click();
+          const shiftTabs = action === "remove" ? 1 : 2;
+          for (let s = 0; s < shiftTabs; s += 1) {
+            await page.keyboard.press("Shift+Tab");
+            await page.waitForTimeout(60);
+          }
+
+          const expectedAria =
+            action === "remove"
+              ? `${ZH_REMOVE_PREFIX} r3.png`
+              : `${ZH_RETRY_PREFIX} r3.png`;
+
+          // Record exact focused DOM node + blur/focusin counters BEFORE resize
+          await page.evaluate(() => {
+            const region = document.querySelector(
+              '.message-composer-box [role="region"]',
+            );
+            const target = document.activeElement;
+            const tracker = {
+              blurCount: 0,
+              extraFocusCount: 0,
+              target,
+            };
+            target?.addEventListener("blur", () => {
+              tracker.blurCount += 1;
+            });
+            region?.addEventListener("focusin", () => {
+              tracker.extraFocusCount += 1;
+            });
+            window.__r13FocusTracker = tracker;
+          });
+
+          const before = await probeR13FocusedChip(page);
+          assert.equal(
+            before.activeAriaLabel,
+            expectedAria,
+            `${tag}: pre-focus`,
+          );
+          assert.equal(before.activeVis?.visFrac, 1, `${tag}: pre-activeVis`);
+          assert.equal(before.filenameVis?.visFrac, 1, `${tag}: pre-fileVis`);
+
+          // Directly shrink viewport with ZERO Tab/mouse/extra focus calls
+          await page.setViewportSize({ height: narrowHeight, width: 420 });
+          await page.waitForTimeout(300);
+
+          const after = await probeR13FocusedChip(page);
+          assert.equal(
+            after.activeSameNode,
+            true,
+            `${tag}: focus node drifted`,
+          );
+          assert.equal(
+            after.activeAriaLabel,
+            expectedAria,
+            `${tag}: aria drifted`,
+          );
+          assert.equal(after.blurCount, 0, `${tag}: unexpected blur on resize`);
+          assert.equal(
+            after.extraFocusCount,
+            0,
+            `${tag}: unexpected focusin on resize`,
+          );
+          assert.equal(
+            after.activeVis?.visFrac,
+            1,
+            `${tag}: focused button clipped (${JSON.stringify(after)})`,
+          );
+          assert.equal(
+            after.activeVis?.hitsSelf,
+            true,
+            `${tag}: focused button occluded (${JSON.stringify(after)})`,
+          );
+          assert.equal(
+            after.filenameVis?.visFrac,
+            1,
+            `${tag}: filename clipped (${JSON.stringify(after)})`,
+          );
+          assert.equal(
+            after.filenameVis?.hitsSelf,
+            true,
+            `${tag}: filename occluded (${JSON.stringify(after)})`,
+          );
+          assert.equal(after.chipVis?.visFrac, 1, `${tag}: chip clipped`);
+          assert.ok(
+            after.regionScrollLeft > 0,
+            `${tag}: expected minimal scrollLeft > 0`,
+          );
+          assert.equal(after.taValue, "x", `${tag}: draft changed`);
+          assert.equal(after.windowScrollY, 0, `${tag}: window scrolled`);
+          assert.ok(after.timelineHeight >= 50, `${tag}: timeline < 50px`);
+
+          // Confirm 120-frame stability with zero oscillation or outer jump
+          const stab = await sample120FramesStability(page);
+          assert.equal(stab.frameCount, 120);
+          assert.equal(
+            stab.activeDrifted,
+            false,
+            `${tag}: focus drifted in 120f`,
+          );
+          assert.equal(
+            stab.scrollLeftSpread,
+            0,
+            `${tag}: scrollLeft oscillated`,
+          );
+          assert.equal(
+            stab.tlScrollTopSpread,
+            0,
+            `${tag}: timeline scrolled in 120f`,
+          );
+
+          // Only AFTER r3 is confirmed visible & stable, activate with real Space/Enter!
+          if (action === "remove") {
+            await page.keyboard.press(activateKey);
+            await expect(
+              page.locator(
+                `.message-composer-box button[aria-label="${ZH_REMOVE_PREFIX} r3.png"]`,
+              ),
+            ).toHaveCount(0, { timeout: 5_000 });
+            if (combo === "all3fail") {
+              await expect(
+                page.locator(
+                  '.message-composer-box [data-attachment-failed="true"]',
+                ),
+              ).toHaveCount(2, { timeout: 5_000 });
+            } else {
+              await expect(
+                page.locator('.message-composer-box [role="region"] img'),
+              ).toHaveCount(2, { timeout: 5_000 });
+              await expect(
+                page.locator(
+                  '.message-composer-box [data-attachment-failed="true"]',
+                ),
+              ).toHaveCount(0, { timeout: 5_000 });
+            }
+          } else {
+            backend.setUploadFailure((filename) =>
+              filename === "r3.png" ? null : ERR_260_A,
+            );
+            await page.keyboard.press(activateKey);
+            const expectedImgsAfter = combo === "all3fail" ? 1 : 3;
+            await expect(
+              page.locator('.message-composer-box [role="region"] img'),
+            ).toHaveCount(expectedImgsAfter, { timeout: 10_000 });
+            const expectedFailedAfter = combo === "all3fail" ? 2 : 0;
+            await expect(
+              page.locator(
+                '.message-composer-box [data-attachment-failed="true"]',
+              ),
+            ).toHaveCount(expectedFailedAfter, { timeout: 5_000 });
+          }
+          assert.equal(
+            await ta.inputValue(),
+            "x",
+            `${tag}: draft lost after action`,
+          );
+          assert.deepEqual(
+            blockedOutbound,
+            [],
+            "Zero outbound network requests",
+          );
+          assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+        } finally {
+          backend.setUploadFailure(null);
+          await context.close();
+        }
+      }
+    }
+  }
+
+  // R13 Controls: (a) wide->narrow->wide->narrow round-trip + manual scroll at fixed width,
+  // (b) opposite pre-scrolled direction (r1 focused, pre-scrolled right -> resize scrolls left),
+  // (c) focus outside strip (textarea) keeps focus & manual scroll intact.
+  {
+    backend.resetBaseline();
+    backend.setUploadFailure((filename) => {
+      if (filename === "r1.png") return ERR_260_A;
+      if (filename === "r2.png") return ERR_260_B;
+      return ERR_260_C;
+    });
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      interfaceMode: "simple",
+      viewport: { height: 800, width: 1280 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill("x");
+      backend.pushArrivals("r13-controls", 3);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await selectThreeFilesViaRealChooser(page, "simple");
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(3, { timeout: 10_000 });
+      await page.waitForTimeout(250);
+
+      // (a) Round-trip 1280x800 -> 420x300 -> 1280x800 -> 420x300 keeping focus on r3 Remove
+      await ta.click();
+      await page.keyboard.press("Shift+Tab");
+      await page.setViewportSize({ height: 300, width: 420 });
+      await page.waitForTimeout(250);
+      assert.equal((await probeR13FocusedChip(page)).activeVis?.visFrac, 1);
+
+      // Manual scroll at fixed 420x300 stays preserved
+      await page.evaluate(() => {
+        const region = document.querySelector(
+          '.message-composer-box [role="region"]',
+        );
+        if (region) region.scrollLeft = 0;
+      });
+      await page.waitForTimeout(200);
+      assert.equal((await probeR13FocusedChip(page)).regionScrollLeft, 0);
+
+      // Widen -> narrow again re-reveals r3 cleanly
+      await page.setViewportSize({ height: 800, width: 1280 });
+      await page.waitForTimeout(250);
+      await page.setViewportSize({ height: 300, width: 420 });
+      await page.waitForTimeout(250);
+      const afterRoundTrip = await probeR13FocusedChip(page);
+      assert.equal(
+        afterRoundTrip.activeAriaLabel,
+        `${ZH_REMOVE_PREFIX} r3.png`,
+      );
+      assert.equal(afterRoundTrip.activeVis?.visFrac, 1);
+      assert.equal(afterRoundTrip.filenameVis?.visFrac, 1);
+      assert.equal(afterRoundTrip.activeVis?.hitsSelf, true);
+
+      // (b) Opposite pre-scrolled direction: focus r1 Retry, manually scroll far right, then resize 420x300 -> 440x300 -> 420x300
+      for (let s = 0; s < 5; s += 1) {
+        await page.keyboard.press("Shift+Tab");
+        await page.waitForTimeout(50);
+      }
+      assert.equal(
+        (await probeR13FocusedChip(page)).activeAriaLabel,
+        `${ZH_RETRY_PREFIX} r1.png`,
+      );
+      await page.evaluate(() => {
+        const region = document.querySelector(
+          '.message-composer-box [role="region"]',
+        );
+        if (region) region.scrollLeft = region.scrollWidth;
+      });
+      await page.setViewportSize({ height: 300, width: 440 });
+      await page.waitForTimeout(250);
+      const oppAfter = await probeR13FocusedChip(page);
+      assert.equal(oppAfter.activeAriaLabel, `${ZH_RETRY_PREFIX} r1.png`);
+      assert.equal(oppAfter.regionScrollLeft, 0);
+      assert.equal(oppAfter.activeVis?.visFrac, 1);
+      assert.equal(oppAfter.filenameVis?.visFrac, 1);
+      assert.equal(oppAfter.activeVis?.hitsSelf, true);
+
+      // (c) Focus outside strip (textarea): manual scrollLeft stays untouched across 440x300 -> 420x300 and focus stays in textarea
+      await ta.focus();
+      await page.evaluate(() => {
+        const region = document.querySelector(
+          '.message-composer-box [role="region"]',
+        );
+        if (region) region.scrollLeft = 40;
+      });
+      await page.setViewportSize({ height: 300, width: 420 });
+      await page.waitForTimeout(250);
+      const outside = await page.evaluate(() => {
+        const region = document.querySelector(
+          '.message-composer-box [role="region"]',
+        );
+        const taEl = document.querySelector(".room-composer-dock textarea");
+        return {
+          focusInTa: document.activeElement === taEl,
+          scrollLeft: region ? Math.round(region.scrollLeft) : -1,
+        };
+      });
+      assert.equal(outside.focusInTa, true);
+      assert.equal(outside.scrollLeft, 40);
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
     }
   }
 });

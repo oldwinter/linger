@@ -42,6 +42,7 @@ import {
   publishRoomComposerEditorHeight,
   recordComposerUncompressedDockVarHeight,
   setCompactDockPadding,
+  syncFocusedPreviewStripVisibility,
 } from "./composer-viewport-budget";
 import type { MessageComposerHandle } from "./message-composer";
 import { translate } from "@/i18n/language";
@@ -516,6 +517,7 @@ function useComposerTextareaLayout(
       setCompactDockPadding(dock, false);
       applyPreviewStripAllocation(previewStrip, null);
       applyAttachmentErrorAllocation(box, alertEl, null);
+      syncFocusedPreviewStripVisibility(previewStrip, null);
       textarea.style.maxHeight = "";
       textarea.style.minHeight = "";
       setCompactEditorPadding(textarea, highlightContent, false);
@@ -628,6 +630,10 @@ function resizeComposer(
   applyAttachmentErrorAllocation(
     box,
     alertEl,
+    budget ? budget.allocation : null,
+  );
+  syncFocusedPreviewStripVisibility(
+    previewStrip,
     budget ? budget.allocation : null,
   );
 

@@ -13,6 +13,13 @@ export interface AttachmentErrorAllocationTarget {
   readonly attachmentErrorMode: AttachmentErrorAllocationMode;
 }
 
+interface StripLayoutSnapshot {
+  readonly allocationKey: string;
+  readonly childCount: number;
+  readonly clientWidth: number;
+  readonly scrollWidth: number;
+}
+
 const MIN_COMPACT_FAILED_CHIP_WIDTH_PX = 168;
 
 const appliedPreviewMarginSavedByStrip = new WeakMap<HTMLElement, number>();
@@ -23,11 +30,42 @@ const constrainedPreviewItemsByStrip = new WeakMap<
   Set<HTMLElement>
 >();
 const focusRevealCleanupByStrip = new WeakMap<HTMLElement, () => void>();
+const lastStripLayoutByStrip = new WeakMap<HTMLElement, StripLayoutSnapshot>();
 const naturalAlertOuterByEl = new WeakMap<
   HTMLElement,
   { readonly height: number; readonly text: string; readonly width: number }
 >();
 const compactedFailedChipsByBox = new WeakMap<HTMLElement, Set<HTMLElement>>();
+
+function readStripLayoutSnapshot(
+  previewStrip: HTMLElement,
+  allocation:
+    | (PreviewStripAllocationTarget & Partial<AttachmentErrorAllocationTarget>)
+    | null,
+): StripLayoutSnapshot {
+  const allocationKey = allocation
+    ? `${allocation.attachmentErrorMode ?? "null"}:${allocation.attachmentErrorMaxHeight ?? "null"}:${allocation.previewMaxHeight ?? "null"}:${allocation.previewMarginBottom ?? "null"}`
+    : "none";
+  return {
+    allocationKey,
+    childCount: previewStrip.childElementCount,
+    clientWidth: Math.round(previewStrip.clientWidth),
+    scrollWidth: Math.round(previewStrip.scrollWidth),
+  };
+}
+
+function stripLayoutChanged(
+  prev: StripLayoutSnapshot | undefined,
+  next: StripLayoutSnapshot,
+): boolean {
+  return (
+    !prev ||
+    prev.clientWidth !== next.clientWidth ||
+    prev.scrollWidth !== next.scrollWidth ||
+    prev.childCount !== next.childCount ||
+    prev.allocationKey !== next.allocationKey
+  );
+}
 
 function revealHorizontallyInStrip(
   region: HTMLElement,
@@ -337,9 +375,23 @@ export function measureNaturalPreviewStripHeight(
  */
 export function previewStripNeedsAllocationSync(
   previewStrip: HTMLElement | null,
-  allocation: PreviewStripAllocationTarget | null,
+  allocation:
+    | (PreviewStripAllocationTarget & Partial<AttachmentErrorAllocationTarget>)
+    | null,
 ): boolean {
   if (!previewStrip) return false;
+  if (allocation) {
+    const active = previewStrip.ownerDocument.activeElement;
+    if (active instanceof HTMLElement && previewStrip.contains(active)) {
+      const next = readStripLayoutSnapshot(previewStrip, allocation);
+      if (
+        next.scrollWidth > next.clientWidth &&
+        stripLayoutChanged(lastStripLayoutByStrip.get(previewStrip), next)
+      ) {
+        return true;
+      }
+    }
+  }
   const targetHeight = allocation?.previewMaxHeight ?? null;
   const tracked = constrainedPreviewItemsByStrip.get(previewStrip);
   if (targetHeight === null) {
@@ -390,6 +442,7 @@ export function applyPreviewStripAllocation(
   const win = previewStrip.ownerDocument.defaultView;
   if (!allocation) {
     unbindPreviewStripFocusReveal(previewStrip);
+    lastStripLayoutByStrip.delete(previewStrip);
     if (previewStrip.style.maxHeight) {
       previewStrip.style.maxHeight = "";
       previewStrip.style.overflowY = "";
@@ -791,4 +844,32 @@ export function applyAttachmentErrorAllocation(
   alertEl.style.maxHeight = maxH;
   alertEl.style.overflowY = "auto";
   alertEl.style.lineHeight = "16px";
+}
+
+/**
+ * After strip size or allocation updates complete, keeps an already-focused
+ * control inside the attachment strip (along with its attachment chip/filename)
+ * horizontally in view with a minimal `scrollLeft` adjustment when clipped,
+ * without stealing focus, scrolling outer containers, or overriding manual
+ * scrolling while layout size and allocation stay unchanged.
+ */
+export function syncFocusedPreviewStripVisibility(
+  previewStrip: HTMLElement | null,
+  allocation:
+    | (PreviewStripAllocationTarget & AttachmentErrorAllocationTarget)
+    | null,
+): void {
+  if (!previewStrip || !allocation) {
+    if (previewStrip) lastStripLayoutByStrip.delete(previewStrip);
+    return;
+  }
+  const next = readStripLayoutSnapshot(previewStrip, allocation);
+  const prev = lastStripLayoutByStrip.get(previewStrip);
+  const changed = stripLayoutChanged(prev, next);
+  lastStripLayoutByStrip.set(previewStrip, next);
+  if (!changed || next.scrollWidth <= next.clientWidth) return;
+  const active = previewStrip.ownerDocument.activeElement;
+  if (active instanceof HTMLElement && previewStrip.contains(active)) {
+    revealHorizontallyInStrip(previewStrip, active);
+  }
 }
