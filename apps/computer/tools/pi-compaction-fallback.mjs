@@ -23,21 +23,27 @@ const QUOTA_CODES = new Set([
   "quota_exceeded",
 ]);
 
-const LOCAL_OR_BYOK_KEYS = [
-  "localOnly",
-  "local_only",
-  "offline",
-  "flightMode",
-  "flight_mode",
-  "airgap",
-  "byok",
-  "localmodelsByok",
-  "localmodels-byok",
-];
-
 function hasStrictPrivacyBoundary(value, depth = 0) {
   if (!isPlainRecord(value) || depth > 3) return false;
   if (STRICT_PRIVACY_KEYS.some((key) => value[key] === true)) return true;
+  if (value.parse_failed === true) return true;
+  const boundary =
+    typeof value.boundary === "string"
+      ? value.boundary.trim().toLowerCase()
+      : "";
+  if (
+    [
+      "local",
+      "local_only",
+      "local-only",
+      "offline",
+      "flight",
+      "airgap",
+      "airlock",
+      "strict",
+    ].includes(boundary)
+  )
+    return true;
   const mode = typeof value.mode === "string" ? value.mode.toLowerCase() : "";
   if (
     ["local", "local-only", "offline", "flight", "airgap", "strict"].includes(
@@ -56,20 +62,6 @@ function hasStrictPrivacyBoundary(value, depth = 0) {
   );
 }
 
-function hasPrivacySignal(value, depth = 0) {
-  if (!isPlainRecord(value) || depth > 3) return false;
-  if (
-    STRICT_PRIVACY_KEYS.some((key) => key in value) ||
-    LOCAL_OR_BYOK_KEYS.some((key) => key in value) ||
-    ["boundary", "mode", "level"].some((key) => key in value)
-  ) {
-    return true;
-  }
-  return [value.airlock, value.privacyAirlock, value.privacy_airlock].some(
-    (nested) => hasPrivacySignal(nested, depth + 1),
-  );
-}
-
 export function compactionPrivacyBoundary(ctx = {}) {
   const candidates = [
     ctx.compactionPrivacy,
@@ -80,15 +72,11 @@ export function compactionPrivacyBoundary(ctx = {}) {
   ];
   const supplied = candidates.find((candidate) => candidate !== undefined);
   const strict = candidates.some(hasStrictPrivacyBoundary);
-  const signal = candidates.some(hasPrivacySignal);
   const boundary =
     supplied && typeof supplied.boundary === "string"
       ? supplied.boundary.trim().toLowerCase()
       : "";
-  const unknown =
-    !supplied ||
-    Boolean(supplied && !signal) ||
-    (signal && !boundary && !strict);
+  const unknown = !supplied || (!strict && boundary !== "cloud");
   return { strict, unknown, supplied: supplied !== undefined };
 }
 

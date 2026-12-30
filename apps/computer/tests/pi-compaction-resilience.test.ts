@@ -396,6 +396,71 @@ it("keeps cloud fallback out of strict local privacy boundaries", async () => {
   ).toBeUndefined();
 });
 
+it.each([
+  { boundary: "unknown" },
+  { boundary: "airlock" },
+  { boundary: "offline" },
+  { boundary: "local_only" },
+  { boundary: "strict" },
+  { boundary: "cloud", parse_failed: true },
+  { boundary: "" },
+])("fails closed for privacy boundary %j", async (privacy) => {
+  const fallback = await import(
+    new URL("../tools/pi-compaction-fallback.mjs", import.meta.url).href
+  );
+  const result = fallback.compactionPrivacyBoundary({
+    compactionPrivacy: privacy,
+  });
+  expect(result.strict || result.unknown).toBe(true);
+  expect(
+    fallback.selectCompactionFallbackModel({
+      currentModel: { provider: "openai", id: "gpt-a" },
+      candidates: [{ provider: "openai", id: "gpt-b" }],
+      privacy: result,
+    }),
+  ).toBeUndefined();
+});
+
+it("allows only an explicit cloud boundary to use one same-provider fallback", async () => {
+  const fallback = await import(
+    new URL("../tools/pi-compaction-fallback.mjs", import.meta.url).href
+  );
+  const privacy = fallback.compactionPrivacyBoundary({
+    compactionPrivacy: { boundary: "cloud" },
+  });
+  expect(privacy).toEqual({ strict: false, unknown: false, supplied: true });
+  expect(
+    fallback.selectCompactionFallbackModel({
+      currentModel: { provider: "openai", id: "gpt-a" },
+      candidates: [{ provider: "openai", id: "gpt-b" }],
+      privacy,
+    }),
+  ).toEqual({ provider: "openai", id: "gpt-b" });
+});
+
+it("returns aborted when fallback compaction is canceled without arming cooldown", async () => {
+  const pi = await import(new URL("../tools/pi-mcp.mjs", import.meta.url).href);
+  const fallbackError = Object.assign(new Error("stopped"), {
+    name: "AbortError",
+  });
+  const result = await pi.runGuardedCompaction({
+    preparation,
+    contextWindow: 65536,
+    modelMaxTokens: 4096,
+    customInstructions: undefined,
+    conductCompress: vi.fn(async () => ({
+      ok: false,
+      error: { code: "rate_limit" },
+    })),
+    fallbackCompaction: vi.fn(async () => ({
+      ok: false,
+      error: fallbackError,
+    })),
+    retryDelayMs: 0,
+  });
+  expect(result).toMatchObject({ status: "aborted" });
+});
+
 it("indexes the visible result after shortening, clearing or restoring a bulky output", async () => {
   const { compactedResultIndex } = await import(
     new URL("../tools/pi-ui-masking.mjs", import.meta.url).href

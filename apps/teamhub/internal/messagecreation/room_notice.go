@@ -352,7 +352,17 @@ func (n Notice) Text(author store.Actor) string {
 		return fmt.Sprintf("%s updated local search (%s; %d results).", author.DisplayName, strings.Join(sources, ", "), n.Limit)
 	case "context_compacted":
 		if n.FallbackModel != "" {
-			return fmt.Sprintf("Context compacted with fallback model %s", n.FallbackModel)
+			text := fmt.Sprintf("Context compacted with fallback model %s", n.FallbackModel)
+			switch {
+			case n.TokensBefore != nil && n.TokensAfter != nil:
+				return fmt.Sprintf("%s · %s → %s tokens", text, formatCompactNoticeTokens(*n.TokensBefore), formatCompactNoticeTokens(*n.TokensAfter))
+			case n.TokensBefore != nil:
+				return fmt.Sprintf("%s · %s tokens before", text, formatCompactNoticeTokens(*n.TokensBefore))
+			case n.TokensAfter != nil:
+				return fmt.Sprintf("%s · %s tokens", text, formatCompactNoticeTokens(*n.TokensAfter))
+			default:
+				return text
+			}
 		}
 		switch {
 		case n.TokensBefore != nil && n.TokensAfter != nil:

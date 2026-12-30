@@ -341,6 +341,17 @@ func TestFilterLocalRunUsageCompactionTokenDetailsAndStatsExtraction(t *testing.
 	if compactions != 1 || model != "gpt-5.4" || fallback != "" || pre == nil || *pre != 195100 || post == nil || *post != 51300 {
 		t.Fatalf("stats = (%d, %q, %q, %v, %v)", compactions, model, fallback, pre, post)
 	}
+	noCompactionFallback := usages[0]
+	noCompactionFallback.CompactionCount = nil
+	noCompactionFallback.CompactionFallbackModel = "gpt-5.4-mini"
+	if _, _, fallback, _, _ := extractCompactionNoticeStats([]RunUsage{noCompactionFallback}, false); fallback != "" {
+		t.Fatalf("fallback extracted without compaction count: %q", fallback)
+	}
+	sameModelFallback := usages[0]
+	sameModelFallback.CompactionFallbackModel = "gpt-5.4"
+	if _, _, fallback, _, _ := extractCompactionNoticeStats([]RunUsage{sameModelFallback}, false); fallback != "" {
+		t.Fatalf("same-model fallback extracted: %q", fallback)
+	}
 
 	// Zero values normalize to nil; negative values are rejected.
 	zeroRaw := json.RawMessage(`[{"provider":"anthropic","model":"claude-sonnet-4-6","input":10,"cache_read":0,"cache_write":0,"output":5,"compaction_count":1,"compaction_pre_tokens":0,"compaction_post_tokens":0}]`)

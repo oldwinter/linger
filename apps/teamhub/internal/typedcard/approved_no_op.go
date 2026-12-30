@@ -30,8 +30,8 @@ func NormalizeApprovedNoOp(result DecisionResult) DecisionResult {
 	}
 	if result.Data != nil {
 		raw, err := json.Marshal(result.Data)
-		if err != nil || json.Unmarshal(raw, &fields) != nil {
-			return result
+		if err == nil {
+			_ = json.Unmarshal(raw, &fields)
 		}
 	}
 	if (fields.Applied != nil && *fields.Applied) || (fields.Changed != nil && *fields.Changed) {
@@ -40,7 +40,10 @@ func NormalizeApprovedNoOp(result DecisionResult) DecisionResult {
 		}
 		return result
 	}
-	reason := strings.TrimSpace(fields.OutcomeReasonCode)
+	reason := strings.TrimSpace(result.OutcomeReasonCode)
+	if _, ok := approvedNoOpReasons[reason]; !ok {
+		reason = strings.TrimSpace(fields.OutcomeReasonCode)
+	}
 	if reason == "" {
 		reason = strings.TrimSpace(fields.ReasonCode)
 	}
@@ -70,13 +73,31 @@ func NormalizeApprovedNoOp(result DecisionResult) DecisionResult {
 	return result
 }
 
-func approvedNoOpNoticeText(decisionID string, result decisionStoredResult) (string, bool) {
+func approvedNoOpReason(result decisionStoredResult) (string, bool) {
 	if result.OutcomeCode != OutcomeCodeApprovedNoOp {
 		return "", false
 	}
-	reason := result.OutcomeReasonCode
+	reason := strings.TrimSpace(result.OutcomeReasonCode)
 	if _, ok := approvedNoOpReasons[reason]; !ok {
 		reason = OutcomeReasonNoChangesNeeded
 	}
+	return reason, true
+}
+
+func approvedNoOpNoticeText(decisionID, status string, result decisionStoredResult) (string, bool) {
+	if status != "succeeded" {
+		return "", false
+	}
+	reason, ok := approvedNoOpReason(result)
+	if !ok {
+		return "", false
+	}
 	return fmt.Sprintf("Decision %s was approved, but no changes were made (reason: %s).", decisionID, reason), true
+}
+
+func approvedNoOpNoticeOrFallback(decisionID, status string, result decisionStoredResult, fallback string) string {
+	if text, ok := approvedNoOpNoticeText(decisionID, status, result); ok {
+		return text
+	}
+	return fallback
 }

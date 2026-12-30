@@ -1695,8 +1695,6 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 	if len(decision.Result) > 0 {
 		if err := json.Unmarshal(decision.Result, &result); err != nil {
 			return "", err
-		} else if text, ok := approvedNoOpNoticeText(decisionID, result); ok {
-			return text, nil
 		}
 	}
 	switch decision.Kind {
@@ -1705,13 +1703,13 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		if err := json.Unmarshal(decision.View, &view); err != nil {
 			return "", err
 		}
-		return connectorWriteNoticeText(decisionID, view.Title, decision.Status, answer.Comment, result), nil
+		return approvedNoOpNoticeOrFallback(decisionID, decision.Status, result, connectorWriteNoticeText(decisionID, view.Title, decision.Status, answer.Comment, result)), nil
 	case DecisionKindAgentChange:
 		var view AgentChangeView
 		if err := json.Unmarshal(decision.View, &view); err != nil {
 			return "", err
 		}
-		return agentChangeNoticeText(decisionID, view, decision.Status, answer.Comment, result), nil
+		return approvedNoOpNoticeOrFallback(decisionID, decision.Status, result, agentChangeNoticeText(decisionID, view, decision.Status, answer.Comment, result)), nil
 	case DecisionKindRuntimePermission:
 		var view RuntimePermissionCard
 		if err := json.Unmarshal(decision.View, &view); err != nil {

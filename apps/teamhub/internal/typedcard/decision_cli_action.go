@@ -567,9 +567,9 @@ func cliActionConfirmationNoticeText(decisionID string, view CliActionConfirmati
 	prefix := fmt.Sprintf("CLI action confirmation %s (%s): ", decisionID, view.ActionCode)
 	switch status {
 	case "succeeded":
-		if result.OutcomeCode == OutcomeCodeApprovedNoOp {
+		if reason, ok := approvedNoOpReason(result); ok {
 			return prefix + "the sponsor approved it, but no changes were made (reason: " +
-				result.OutcomeReasonCode + ")."
+				reason + ")."
 		}
 		text := prefix + "the sponsor approved it and TeamHub ran it."
 		if len(result.Data) > 0 && string(result.Data) != "null" {

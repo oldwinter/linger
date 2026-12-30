@@ -720,9 +720,12 @@ func extractCompactionNoticeStats(usages []RunUsage, allowLastFallback bool) (co
 			if model == "" {
 				model = strings.TrimSpace(entry.Model)
 			}
-		}
-		if fallbackModel == "" {
-			fallbackModel = strings.TrimSpace(entry.CompactionFallbackModel)
+			if fallbackModel == "" {
+				candidate := strings.TrimSpace(entry.CompactionFallbackModel)
+				if candidate != "" && candidate != model {
+					fallbackModel = candidate
+				}
+			}
 		}
 		if preTokens == nil && entry.CompactionPreTokens != nil && *entry.CompactionPreTokens > 0 {
 			v := *entry.CompactionPreTokens

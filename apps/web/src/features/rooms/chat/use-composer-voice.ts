@@ -178,12 +178,17 @@ export function useComposerVoiceTurn({
         if (snapshot.body.length > TEAMHUB_MESSAGE_MAX_LENGTH)
           throw new Error(messageLengthError());
         if (agentWorking) {
+          if (activeRunVoiceDraft) {
+            for (const material of activeRunVoiceDraft.materials)
+              claimedMaterialIds.current.delete(material.id);
+          }
           snapshot = { ...snapshot, deliveryMode: "steer" };
           setActiveRunVoiceDraft({
             body: snapshot.body,
             composition: snapshot,
             materials,
           });
+          updateBody("");
           onQueued?.();
           return;
         }
@@ -296,15 +301,13 @@ export function useComposerVoiceTurn({
   });
   const bindVoiceSession = voiceSession?.bind;
   const voiceRoomId = voiceModeTarget?.roomId;
-  const previousAgentWorking = useRef(agentWorking);
   useEffect(() => {
-    if (previousAgentWorking.current && !agentWorking && activeRunVoiceDraft) {
+    if (!agentWorking && activeRunVoiceDraft) {
       updateBody(activeRunVoiceDraft.body);
       for (const material of activeRunVoiceDraft.materials)
         claimedMaterialIds.current.delete(material.id);
       setActiveRunVoiceDraft(undefined);
     }
-    previousAgentWorking.current = agentWorking;
   }, [activeRunVoiceDraft, agentWorking, claimedMaterialIds, updateBody]);
   const previousVoiceRoomId = useRef(voiceRoomId);
   useEffect(() => {

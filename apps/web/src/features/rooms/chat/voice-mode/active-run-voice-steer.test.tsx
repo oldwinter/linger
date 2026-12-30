@@ -49,4 +49,37 @@ describe("ActiveRunVoiceSteer", () => {
     expect(onCancel).toHaveBeenCalledOnce();
     expect(onSend).not.toHaveBeenCalled();
   });
+
+  it("sends with Cmd/Ctrl+Enter and keeps the draft on a visible failure", async () => {
+    const onSend = vi.fn(async () => false);
+    render(
+      <ActiveRunVoiceSteer
+        draft={draft}
+        onCancel={vi.fn()}
+        onChange={vi.fn()}
+        onSend={onSend}
+      />,
+    );
+    fireEvent.keyDown(screen.getByRole("textbox"), {
+      key: "Enter",
+      ctrlKey: true,
+    });
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toBeVisible());
+    expect(screen.getByRole("textbox")).toHaveValue(draft.body);
+  });
+
+  it("uses Escape to keep the edited text as a draft", () => {
+    const onCancel = vi.fn();
+    render(
+      <ActiveRunVoiceSteer
+        draft={{ ...draft, body: "edited correction" }}
+        onCancel={onCancel}
+        onChange={vi.fn()}
+        onSend={vi.fn(async () => true)}
+      />,
+    );
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledOnce();
+  });
 });
