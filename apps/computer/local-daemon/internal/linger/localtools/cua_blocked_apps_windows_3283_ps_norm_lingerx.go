@@ -329,8 +329,10 @@ func foldPowerShellStringExprDepth(s string, depth int) (string, bool) {
 		return "", false
 	}
 	// Bare unquoted static literal word (no PowerShell operators/metacharacters).
+	// Unquoted leading `@` denotes PowerShell splatting (`@a`) or here-strings,
+	// while mid-word `@` (e.g. `user@example.com`) remains a static literal.
 	if s[0] != '\'' && s[0] != '"' && s[0] != '(' && !strings.HasPrefix(s, "$(") {
-		if strings.ContainsAny(s, "$+()[]{}|&;\"'\r\n") {
+		if s[0] == '@' || strings.ContainsAny(s, "$+()[]{}|&;\"'\r\n") {
 			return "", false
 		}
 		return unescapePowerShellBackticks(s), true

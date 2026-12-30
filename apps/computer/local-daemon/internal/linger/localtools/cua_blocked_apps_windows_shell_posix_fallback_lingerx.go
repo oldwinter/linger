@@ -307,6 +307,20 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 		if strings.HasPrefix(low, "-") {
 			return "", "", nil, false
 		}
+		if !sawC {
+			if tok == "<<<" || tok == "0<<<" {
+				if i+1 < len(args) {
+					return args[i+1], "", nil, true
+				}
+				return "", "", nil, false
+			}
+			if rest, ok := strings.CutPrefix(tok, "0<<<"); ok && rest != "" {
+				return rest, "", nil, true
+			}
+			if rest, ok := strings.CutPrefix(tok, "<<<"); ok && rest != "" {
+				return rest, "", nil, true
+			}
+		}
 		if sawC {
 			return extractPosixCCommand(args[i:]), "", nil, true
 		}
@@ -560,6 +574,16 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			segStart = i + 1
 		case '<', '>':
+			if ch == '<' && i+2 < n && raw[i+1] == '<' && raw[i+2] == '<' {
+				if cur.Len() > 0 && cur.String() != "0" {
+					flushTok()
+				}
+				cur.WriteString("<<<")
+				hasTok = true
+				flushTok()
+				i += 2
+				continue
+			}
 			if i+1 < n && raw[i+1] == '(' {
 				segUnsaf = true
 			}
@@ -780,6 +804,10 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 			}
 			continue
 		}
+		if nextIdx, matched := skipPosixExternalWrapperPrefix(argv, idx); matched {
+			idx = nextIdx
+			continue
+		}
 		break
 	}
 	if idx >= len(argv) {
@@ -815,6 +843,11 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			continue
 		}
 		segArgv, _ := substitutePosixSegmentVars(groupArgv, groupQuoted, vars)
+		var hereStrings []string
+		segArgv, _, hereStrings = extractPosixHereStrings(segArgv, groupQuoted)
+		if len(segArgv) == 0 {
+			continue
+		}
 		if bindings, mutHome, isBindingOnly := extractPosixSegmentVarBindings(segArgv); isBindingOnly {
 			if mutHome {
 				homeMutated = true
@@ -871,8 +904,11 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			continue
 		}
 		if isPosixXargsCommand(argv[0]) {
-			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut, depth, allowTailFallback)...)
+			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0, depth, allowTailFallback)...)
 			continue
+		}
+		if len(hereStrings) > 0 {
+			out = append(out, analyzePosixHereStringsForCommand(argv, hereStrings, segHomeMutated, depth, allowTailFallback)...)
 		}
 		if curPrevPipedOut && isPosixStdinReadingShell(argv) {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX piped shell stdin execution"))
@@ -889,7 +925,8 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		if windowsStructuredLauncherKindForExe(argv[0]) != winStructuredLauncherNone ||
 			windowsWrapperKindForExe(argv[0]) != winWrapperNone ||
-			isWindowsIndirectLauncher(argv[0]) {
+			isWindowsIndirectLauncher(argv[0]) ||
+			(seg.unsafe && isPosixScriptInterpreter(argv[0])) {
 			for _, a := range argv[1:] {
 				if hasUnsafePosixVarInLauncherArg(a, segHomeMutated) {
 					out = append(out, windowsFailClosedBlockedAppDesktop("unresolved POSIX variable in launcher argument"))
