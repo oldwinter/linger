@@ -308,6 +308,11 @@ func readEBMLVintSize(buf []byte) (uint64, bool, int, bool) {
 	return val, allOnes, width, true
 }
 
+func readMatroskaNumericVint(buf []byte) (uint64, int, bool) {
+	val, _, width, ok := readEBMLVintSize(buf)
+	return val, width, ok
+}
+
 func isCompleteValidWebM(data []byte) bool {
 	total := uint64(len(data))
 	if total < 12 {
@@ -421,7 +426,7 @@ func hasValidKnownSizeEBMLChildren(buf []byte, checkNestedMasters bool) bool {
 }
 
 func hasValidXiphLacedFrames(frameData []byte) bool {
-	if len(frameData) < 2 {
+	if len(frameData) < 2 || frameData[0] == 0 {
 		return false
 	}
 	numLaces, pos := int(frameData[0]), 1
@@ -467,23 +472,20 @@ func stepEBMLLaceSize(prevSize, rawDelta, bias, rem, sum uint64) (uint64, bool) 
 }
 
 func hasValidEBMLLacedFrames(frameData []byte) bool {
-	if len(frameData) < 2 {
+	if len(frameData) < 2 || frameData[0] == 0 {
 		return false
 	}
 	numLaces := int(frameData[0])
-	if numLaces == 0 {
-		return true
-	}
-	prevSize, unknown, pos, ok := readEBMLVintSize(frameData[1:])
+	prevSize, pos, ok := readMatroskaNumericVint(frameData[1:])
 	pos++
-	if !ok || unknown || prevSize == 0 || pos >= len(frameData) || prevSize >= uint64(len(frameData)-pos) {
+	if !ok || prevSize == 0 || pos >= len(frameData) || prevSize >= uint64(len(frameData)-pos) {
 		return false
 	}
 	sum := prevSize
 	for i := 1; i < numLaces; i++ {
-		rawDelta, deltaUnknown, w, deltaOK := readEBMLVintSize(frameData[pos:])
+		rawDelta, w, deltaOK := readMatroskaNumericVint(frameData[pos:])
 		pos += w
-		if !deltaOK || deltaUnknown || pos >= len(frameData) {
+		if !deltaOK || pos >= len(frameData) {
 			return false
 		}
 		bias := (uint64(1) << (7*uint(w) - 1)) - 1
@@ -497,8 +499,8 @@ func hasValidEBMLLacedFrames(frameData []byte) bool {
 }
 
 func isValidWebMBlockPayload(buf []byte) bool {
-	trackNum, trackUnknown, trackLen, ok := readEBMLVintSize(buf)
-	if !ok || trackUnknown || trackNum == 0 || len(buf) <= trackLen+3 {
+	trackNum, trackLen, ok := readMatroskaNumericVint(buf)
+	if !ok || trackNum == 0 || len(buf) <= trackLen+3 {
 		return false
 	}
 	frameData := buf[trackLen+3:]
@@ -508,7 +510,7 @@ func isValidWebMBlockPayload(buf []byte) bool {
 	case 0x01:
 		return hasValidXiphLacedFrames(frameData)
 	case 0x02:
-		if len(frameData) < 2 {
+		if len(frameData) < 2 || frameData[0] == 0 {
 			return false
 		}
 		numFrames, payloadLen := int(frameData[0])+1, len(frameData)-1

@@ -980,7 +980,7 @@ func TestWanHardening_R3_WebMClusterBlockPayloadCompleteness(t *testing.T) {
 		{name: "known_cluster_header_only_4byte_simpleblock_zero_frame_bytes", raw: unknownSegment(knownCluster(timestampZero1B, []byte{0xA3, 0x84, 0x81, 0x00, 0x00, 0x80}))},
 		{name: "unknown_cluster_header_only_4byte_simpleblock_zero_frame_bytes", raw: unknownSegment(unknownCluster(timestampZero1B, []byte{0xA3, 0x84, 0x81, 0x00, 0x00, 0x80}))},
 		{name: "known_cluster_simpleblock_track_zero", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0x80, 0x00, 0x00, 0x80, 0x01}))},
-		{name: "known_cluster_simpleblock_track_unknown_all_ones", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0xFF, 0x00, 0x00, 0x80, 0x01}))},
+		{name: "known_cluster_simpleblock_track_invalid_zero_marker", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0x00, 0x00, 0x00, 0x80, 0x01}))},
 		{name: "known_cluster_simpleblock_xiph_lace_zero_frame_bytes", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0x81, 0x00, 0x00, 0x82, 0x00}))},
 		{name: "known_cluster_simpleblock_fixed_lace_mismatch", raw: unknownSegment(knownCluster([]byte{0xA3, 0x88, 0x81, 0x00, 0x00, 0x84, 0x01, 0xAA, 0xBB, 0xCC}))},
 		{name: "known_cluster_simpleblock_ebml_lace_truncated", raw: unknownSegment(knownCluster([]byte{0xA3, 0x86, 0x81, 0x00, 0x00, 0x86, 0x01, 0x82}))},
@@ -1078,6 +1078,285 @@ func TestWanHardening_R3_WebMClusterBlockPayloadCompleteness(t *testing.T) {
 			})
 			if genErr != nil || res.ContentType != "video/webm" || res.SizeBytes != len(tc.raw) {
 				t.Fatalf("Generate(%s) = (%+v, %v), want video/webm len=%d", tc.name, res, genErr, len(tc.raw))
+			}
+		})
+	}
+}
+
+// R4 RED->GREEN:
+//   - P2-1: Numeric Matroska VINTs inside SimpleBlock/Block (track number,
+//     unsigned first EBML lace size, and signed range-shifted EBML lace deltas)
+//     do NOT reserve all-one data bits (0xFF = 127 / +64, 0x7FFF = 16383 / +8192),
+//     whereas EBML Element IDs and non-streaming Element Data Sizes keep strict
+//     all-one rejection.
+//   - P3-1: Matroska forbids single-frame lacing (laceCountByte == 0, i.e.,
+//     frameCount == 1) whenever lacing mode (Xiph, fixed-size, or EBML) is
+//     non-zero in SimpleBlock or Block.
+func TestWanHardening_R4_WebMNumericVintAndSingleFrameLacing(t *testing.T) {
+	t.Parallel()
+
+	concat := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	ebmlSize := func(n int) []byte {
+		switch {
+		case n < 0x7F:
+			return []byte{byte(0x80 | n)}
+		case n < 0x3FFF:
+			return []byte{byte(0x40 | (n >> 8)), byte(n)}
+		case n < 0x1FFFFF:
+			return []byte{byte(0x20 | (n >> 16)), byte(n >> 8), byte(n)}
+		default:
+			return []byte{byte(0x10 | (n >> 24)), byte(n >> 16), byte(n >> 8), byte(n)}
+		}
+	}
+	ebmlElem := func(id []byte, parts ...[]byte) []byte {
+		body := concat(parts...)
+		return concat(id, ebmlSize(len(body)), body)
+	}
+	vp8Frame := func(size int) []byte {
+		hdr := []byte{0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x10, 0x00, 0x10, 0x00}
+		if size <= len(hdr) {
+			return append([]byte(nil), hdr[:size]...)
+		}
+		out := make([]byte, size)
+		copy(out, hdr)
+		for i := len(hdr); i < size; i++ {
+			out[i] = byte(0x41 + (i % 26))
+		}
+		return out
+	}
+
+	ebmlHeader := ebmlElem(
+		[]byte{0x1A, 0x45, 0xDF, 0xA3},
+		[]byte{0x42, 0x86, 0x81, 0x01},
+		[]byte{0x42, 0xF7, 0x81, 0x01},
+		[]byte{0x42, 0xF2, 0x81, 0x04},
+		[]byte{0x42, 0xF3, 0x81, 0x08},
+		[]byte{0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'},
+		[]byte{0x42, 0x87, 0x81, 0x02},
+		[]byte{0x42, 0x85, 0x81, 0x02},
+	)
+	vp8Info := ebmlElem(
+		[]byte{0x15, 0x49, 0xA9, 0x66},
+		[]byte{0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40},
+		[]byte{0x4D, 0x80, 0x84, 'L', 'a', 'v', 'f'},
+		[]byte{0x57, 0x41, 0x84, 'L', 'a', 'v', 'f'},
+	)
+	vp8Tracks := func(trackNum uint16) []byte {
+		trackBytes := []byte{byte(trackNum)}
+		if trackNum > 0xFF {
+			trackBytes = []byte{byte(trackNum >> 8), byte(trackNum)}
+		}
+		trackEntry := ebmlElem(
+			[]byte{0xAE},
+			ebmlElem([]byte{0xD7}, trackBytes),
+			ebmlElem([]byte{0x73, 0xC5}, trackBytes),
+			[]byte{0x83, 0x81, 0x01},
+			[]byte{0x86, 0x85, 'V', '_', 'V', 'P', '8'},
+			ebmlElem([]byte{0xE0}, []byte{0xB0, 0x81, 0x10}, []byte{0xBA, 0x81, 0x10}),
+		)
+		return ebmlElem([]byte{0x16, 0x54, 0xAE, 0x6B}, trackEntry)
+	}
+	simpleBlock := func(trackVint []byte, flags byte, parts ...[]byte) []byte {
+		return ebmlElem([]byte{0xA3}, trackVint, []byte{0x00, 0x00, flags}, concat(parts...))
+	}
+	blockGroup := func(trackVint []byte, flags byte, parts ...[]byte) []byte {
+		blk := ebmlElem([]byte{0xA1}, trackVint, []byte{0x00, 0x00, flags}, concat(parts...))
+		return ebmlElem([]byte{0xA0}, []byte{0x9B, 0x81, 0x28}, blk)
+	}
+	vp8WebM := func(trackNum uint16, unknownSeg, unknownCluster bool, mediaElem []byte) []byte {
+		ts := []byte{0xE7, 0x81, 0x00}
+		var cluster []byte
+		if unknownCluster {
+			cluster = concat([]byte{0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, ts, mediaElem)
+		} else {
+			cluster = ebmlElem([]byte{0x1F, 0x43, 0xB6, 0x75}, ts, mediaElem)
+		}
+		if unknownSeg {
+			return concat(ebmlHeader, []byte{0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, vp8Info, vp8Tracks(trackNum), cluster)
+		}
+		return concat(ebmlHeader, ebmlElem([]byte{0x18, 0x53, 0x80, 0x67}, vp8Info, vp8Tracks(trackNum), cluster))
+	}
+
+	acceptedCases := []struct {
+		name string
+		raw  []byte
+	}{
+		// P2-1(a): Track number 127 encoded as 1-byte numeric VINT 0xFF (plus 2-byte 0x7FFF = track 16383).
+		{
+			name: "vp8_simpleblock_track_127_vint_0xff_known_segment",
+			raw:  vp8WebM(127, false, false, simpleBlock([]byte{0xFF}, 0x80, vp8Frame(24))),
+		},
+		{
+			name: "vp8_simpleblock_track_127_vint_0xff_unknown_segment_unknown_cluster",
+			raw:  vp8WebM(127, true, true, simpleBlock([]byte{0xFF}, 0x80, vp8Frame(24))),
+		},
+		{
+			name: "vp8_blockgroup_block_track_127_vint_0xff",
+			raw:  vp8WebM(127, false, false, blockGroup([]byte{0xFF}, 0x00, vp8Frame(24))),
+		},
+		{
+			name: "vp8_simpleblock_track_16383_vint_0x7fff",
+			raw:  vp8WebM(16383, false, false, simpleBlock([]byte{0x7F, 0xFF}, 0x80, vp8Frame(24))),
+		},
+		// P2-1(b): First EBML lace size 127 encoded as 1-byte numeric VINT 0xFF (plus 2-byte 0x7FFF = 16383).
+		{
+			name: "vp8_simpleblock_ebml_lace_first_size_127_vint_0xff",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x01, 0xFF}, vp8Frame(127), vp8Frame(32))),
+		},
+		{
+			name: "vp8_blockgroup_block_ebml_lace_first_size_127_vint_0xff",
+			raw:  vp8WebM(1, false, false, blockGroup([]byte{0x81}, 0x06, []byte{0x01, 0xFF}, vp8Frame(127), vp8Frame(32))),
+		},
+		{
+			name: "vp8_simpleblock_ebml_lace_first_size_16383_vint_0x7fff",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x01, 0x7F, 0xFF}, vp8Frame(16383), vp8Frame(16))),
+		},
+		// P2-1(c): Signed EBML lace delta +64 encoded as 1-byte numeric VINT 0xFF (127 - 63 = +64), and +8192 as 0x7FFF.
+		{
+			name: "vp8_simpleblock_ebml_lace_signed_delta_plus64_vint_0xff",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x02, 0xBF, 0xFF}, vp8Frame(63), vp8Frame(127), vp8Frame(48))),
+		},
+		{
+			name: "vp8_blockgroup_block_ebml_lace_signed_delta_plus64_vint_0xff",
+			raw:  vp8WebM(1, false, false, blockGroup([]byte{0x81}, 0x06, []byte{0x02, 0xBF, 0xFF}, vp8Frame(63), vp8Frame(127), vp8Frame(48))),
+		},
+		{
+			name: "vp8_simpleblock_ebml_lace_signed_delta_plus8192_vint_0x7fff",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x02, 0xA0, 0x7F, 0xFF}, vp8Frame(32), vp8Frame(8224), vp8Frame(32))),
+		},
+		// P2-1(d): Combined triple-0xFF block (track 127 = 0xFF, first EBML lace 127 = 0xFF, signed delta +64 = 0xFF -> 191B).
+		{
+			name: "vp8_simpleblock_combined_track127_first127_delta_plus64_all_0xff",
+			raw:  vp8WebM(127, false, false, simpleBlock([]byte{0xFF}, 0x86, []byte{0x02, 0xFF, 0xFF}, vp8Frame(127), vp8Frame(191), vp8Frame(40))),
+		},
+		// P3-1 paired 2-frame positive lacing controls (laceCountByte == 1 -> frameCount == 2).
+		{
+			name: "vp8_simpleblock_2frame_xiph_lacing",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x82, []byte{0x01, 0x18}, vp8Frame(24), vp8Frame(20))),
+		},
+		{
+			name: "vp8_simpleblock_2frame_fixed_lacing",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x84, []byte{0x01}, vp8Frame(24), vp8Frame(24))),
+		},
+	}
+
+	for _, tc := range acceptedCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); !ok || mime != "video/webm" {
+				t.Fatalf("DetectVideoMimeType(%s) = (%q, %v), want (video/webm, true)", tc.name, mime, ok)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/webm")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			res, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "r4 positive vp8 webm",
+			})
+			if genErr != nil || res.ContentType != "video/webm" || res.SizeBytes != len(tc.raw) {
+				t.Fatalf("Generate(%s) = (%+v, %v), want video/webm len=%d", tc.name, res, genErr, len(tc.raw))
+			}
+		})
+	}
+
+	rejectedCases := []struct {
+		name string
+		raw  []byte
+	}{
+		// P3-1: Forbidden single-frame lacing (laceCountByte == 0, frameCount == 1) across Xiph, fixed-size, and EBML lacing.
+		{
+			name: "vp8_simpleblock_single_frame_xiph_lacing_lace_count_0",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x82, []byte{0x00}, vp8Frame(24))),
+		},
+		{
+			name: "vp8_blockgroup_block_single_frame_xiph_lacing_lace_count_0",
+			raw:  vp8WebM(1, false, false, blockGroup([]byte{0x81}, 0x02, []byte{0x00}, vp8Frame(24))),
+		},
+		{
+			name: "vp8_simpleblock_single_frame_fixed_lacing_lace_count_0",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x84, []byte{0x00}, vp8Frame(24))),
+		},
+		{
+			name: "vp8_blockgroup_block_single_frame_fixed_lacing_lace_count_0",
+			raw:  vp8WebM(1, false, false, blockGroup([]byte{0x81}, 0x04, []byte{0x00}, vp8Frame(24))),
+		},
+		{
+			name: "vp8_simpleblock_single_frame_ebml_lacing_lace_count_0",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x00}, vp8Frame(24))),
+		},
+		{
+			name: "vp8_blockgroup_block_single_frame_ebml_lacing_lace_count_0",
+			raw:  vp8WebM(1, false, false, blockGroup([]byte{0x81}, 0x06, []byte{0x00}, vp8Frame(24))),
+		},
+		{
+			name: "vp8_unknown_segment_unknown_cluster_single_frame_ebml_lacing",
+			raw:  vp8WebM(1, true, true, simpleBlock([]byte{0x81}, 0x86, []byte{0x00}, vp8Frame(24))),
+		},
+		// P2-1 paired boundary & Element-ID / Element-Size negative controls.
+		{
+			name: "vp8_simpleblock_track_zero_2byte_vint_0x4000",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x40, 0x00}, 0x80, vp8Frame(24))),
+		},
+		{
+			name: "vp8_simpleblock_track_127_0xff_without_frame_bytes",
+			raw:  vp8WebM(127, false, false, simpleBlock([]byte{0xFF}, 0x80)),
+		},
+		{
+			name: "vp8_simpleblock_ebml_lace_first_size_127_0xff_missing_second_frame",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x01, 0xFF}, vp8Frame(127))),
+		},
+		{
+			name: "vp8_simpleblock_ebml_lace_signed_delta_plus64_0xff_truncated_payload",
+			raw:  vp8WebM(1, false, false, simpleBlock([]byte{0x81}, 0x86, []byte{0x02, 0xBF, 0xFF}, vp8Frame(63), vp8Frame(127))),
+		},
+		{
+			name: "vp8_simpleblock_unknown_element_size_0xff_still_rejected",
+			raw:  vp8WebM(1, false, false, concat([]byte{0xA3, 0xFF, 0x81, 0x00, 0x00, 0x80}, vp8Frame(16))),
+		},
+		{
+			name: "vp8_cluster_reserved_element_id_0x7fff_still_rejected",
+			raw:  vp8WebM(1, false, false, []byte{0x7F, 0xFF, 0x81, 0x00}),
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); ok {
+				t.Fatalf("DetectVideoMimeType(%s) falsely accepted invalid WebM container as %q", tc.name, mime)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/webm")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			if _, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "r4 reject vp8 webm",
+			}); !errors.Is(genErr, ErrWanWorkerFailed) {
+				t.Fatalf("Generate(%s) error = %v, want ErrWanWorkerFailed", tc.name, genErr)
 			}
 		})
 	}
