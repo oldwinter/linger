@@ -360,9 +360,13 @@ class EdgeOfflineStreamGuardTest {
         val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
         try {
             val ws = EdgeStreamWorkspaceContext(scope = "ws_1", generation = 2uL, isDemoMode = false)
+            lateinit var controller: EdgeOfflineStreamController
             val gateway = RecordingGateway { type, _ ->
                 when (type) {
                     "edge.streamOfflineEmergency" -> {
+                        // User taps Stop while the start RPC is already executing on IO.
+                        controller.stopStream()
+                        assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)
                         val dto = EdgeStreamStartDto(
                             streamId = "orphan_stream_9",
                             accepted = true,
@@ -388,7 +392,7 @@ class EdgeOfflineStreamGuardTest {
                 }
             }
 
-            val controller = EdgeOfflineStreamController(
+            controller = EdgeOfflineStreamController(
                 scope = scope,
                 gateway = gateway,
                 workspaceProvider = { ws },
@@ -396,12 +400,8 @@ class EdgeOfflineStreamGuardTest {
                 mainDispatcher = mainQueue,
             )
 
-            controller.startStream("Will cancel before start ack")
+            controller.startStream("Will cancel while start RPC in flight")
             assertEquals(EdgeOfflineStreamStatus.STARTING, controller.state.value.status)
-
-            // User taps Stop before IO dispatch settles on main thread.
-            controller.stopStream()
-            assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)
 
             ioQueue.drainAll()
             mainQueue.drainAll()
@@ -426,10 +426,18 @@ class EdgeOfflineStreamGuardTest {
         val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
         try {
             val ws = EdgeStreamWorkspaceContext(scope = "ws_1", generation = 2uL, isDemoMode = false)
+            lateinit var controller: EdgeOfflineStreamController
             val gateway = RecordingGateway { type, payload ->
                 when (type) {
                     "edge.streamOfflineEmergency" -> {
                         val q = (payload as? JsonObject)?.get("question")?.jsonPrimitive?.content.orEmpty()
+                        if (q == "Prompt A") {
+                            // Stop A while its start RPC is in flight -> ZERO wildcard cancels may run.
+                            controller.stopStream()
+                            assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)
+                            // Queue Prompt B while A still holds the serialized dispatch lock.
+                            controller.startStream("Prompt B")
+                        }
                         val id = if (q == "Prompt A") "id_A" else "id_B"
                         val dto = EdgeStreamStartDto(
                             streamId = id,
@@ -456,7 +464,7 @@ class EdgeOfflineStreamGuardTest {
                 }
             }
 
-            val controller = EdgeOfflineStreamController(
+            controller = EdgeOfflineStreamController(
                 scope = scope,
                 gateway = gateway,
                 workspaceProvider = { ws },
@@ -464,31 +472,31 @@ class EdgeOfflineStreamGuardTest {
                 mainDispatcher = mainQueue,
             )
 
-            // 1. Start A (in STARTING; IO call runs, main settlement is held).
+            // 1. Start A; draining ioQueue runs A (which triggers stop + queues B), cancels id_A
+            // strictly before releasing the dispatch lock, then starts and settles B.
             controller.startStream("Prompt A")
             assertEquals(EdgeOfflineStreamStatus.STARTING, controller.state.value.status)
-            ioQueue.drainAll() // dispatches start("Prompt A") -> returns id_A, queued on mainQueue
-
-            // 2. Stop A while still STARTING -> ZERO cancel calls may be dispatched yet.
-            controller.stopStream()
-            assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)
             ioQueue.drainAll()
-            assertTrue(gateway.calls.none { it.first == "edge.cancelOfflineEmergencyStream" })
-
-            // 3. Start B -> IO runs and main settles B immediately (actually drain both: A orphan + B active).
-            controller.startStream("Prompt B")
-            ioQueue.drainAll() // dispatches start("Prompt B") -> returns id_B, queued on mainQueue
-            mainQueue.drainAll() // A settles as stale -> queues cancel(id_A); B settles as STREAMING(id_B)
-            ioQueue.drainAll() // executes cancel(id_A)
+            mainQueue.drainAll()
+            ioQueue.drainAll()
 
             assertEquals("id_B", controller.state.value.streamId)
             assertEquals(EdgeOfflineStreamStatus.STREAMING, controller.state.value.status)
 
-            val cancelCalls = gateway.calls.filter { it.first == "edge.cancelOfflineEmergencyStream" }
-            assertEquals(1, cancelCalls.size)
-            assertEquals("id_A", (cancelCalls[0].second as? JsonObject)?.get("stream_id")?.jsonPrimitive?.content)
+            val callOrder = gateway.calls.map { (type, payload) ->
+                val obj = payload as? JsonObject
+                when (type) {
+                    "edge.streamOfflineEmergency" -> "start:${obj?.get("question")?.jsonPrimitive?.content}"
+                    "edge.cancelOfflineEmergencyStream" -> "cancel:${obj?.get("stream_id")?.jsonPrimitive?.content}"
+                    else -> type
+                }
+            }
+            assertEquals(
+                listOf("start:Prompt A", "cancel:id_A", "start:Prompt B"),
+                callOrder,
+            )
 
-            // 4. Stream B receives its deltas cleanly and completes.
+            // 2. Stream B receives its deltas cleanly.
             controller.handleStreamEvent(deltaEvent("id_B", 1L, "Stream B ", scope = "ws_1", gen = 2uL))
             controller.handleStreamEvent(deltaEvent("id_B", 2L, "healthy.", scope = "ws_1", gen = 2uL))
             assertEquals("Stream B healthy.", controller.state.value.text)

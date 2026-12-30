@@ -6,6 +6,11 @@ import Observation
 /// Observable Swift 6 strict-concurrency controller managing workspace-scoped
 /// on-device offline emergency streaming (`edge.streamOfflineEmergency`,
 /// `edge.cancelOfflineEmergencyStream`, and `edge.stream` events).
+///
+/// All CoreBridge edge-stream dispatches are serialized through a `@MainActor`
+/// FIFO gate so concurrent `startStream` calls cannot race across
+/// `CoreBridgeRuntime`'s reentrant actor / concurrent `ffiQueue` against Go's
+/// single active-stream slot (`mobile/internal/state/edge_stream.go:205-211`).
 @MainActor
 @Observable
 public final class EdgeOfflineStreamController {
@@ -19,6 +24,11 @@ public final class EdgeOfflineStreamController {
 
     private var requestSeq: UInt64 = 0
     private var activeLease: WorkspaceLease?
+
+    @ObservationIgnored
+    private var dispatchBusy = false
+    @ObservationIgnored
+    private var dispatchWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         bridge: any CoreBridgeClient,
@@ -74,67 +84,73 @@ public final class EdgeOfflineStreamController {
         state = beginTx.state
         activeLease = workspace
 
-        if let prevId = Self.normalizedStreamID(beginTx.streamIdToCancel) {
-            let cancelLease = prevLease ?? workspace
-            if cancelLease.isCurrent {
-                _ = await bridge.dispatch(
-                    type: "edge.cancelOfflineEmergencyStream",
-                    payload: .object(["stream_id": .string(prevId)]),
-                    workspace: cancelLease
-                )
+        await withSerializedDispatch {
+            if let prevId = Self.normalizedStreamID(beginTx.streamIdToCancel) {
+                let cancelLease = prevLease ?? workspace
+                if cancelLease.isCurrent {
+                    _ = await bridge.dispatch(
+                        type: "edge.cancelOfflineEmergencyStream",
+                        payload: .object(["stream_id": .string(prevId)]),
+                        workspace: cancelLease
+                    )
+                }
             }
-        }
 
-        guard requestSeq == mySeq, workspace.isCurrent, capturedEpoch == epochProvider() else {
-            return
-        }
+            // Re-check sequence & workspace strictly inside the serialized gate before calling Go
+            // so stopped or superseded calls never spawn wasted inference or supersede a newer winner.
+            guard requestSeq == mySeq, workspace.isCurrent, capturedEpoch == epochProvider() else {
+                return
+            }
 
-        var payloadFields: [String: JSONValue] = ["question": .string(cleanQuestion)]
-        if !cleanHint.isEmpty {
-            payloadFields["source_hint"] = .string(cleanHint)
-        }
-        let resp = await bridge.dispatch(
-            type: "edge.streamOfflineEmergency",
-            payload: .object(payloadFields),
-            workspace: workspace
-        )
+            var payloadFields: [String: JSONValue] = ["question": .string(cleanQuestion)]
+            if !cleanHint.isEmpty {
+                payloadFields["source_hint"] = .string(cleanHint)
+            }
+            let resp = await bridge.dispatch(
+                type: "edge.streamOfflineEmergency",
+                payload: .object(payloadFields),
+                workspace: workspace
+            )
 
-        let decodedStart: EdgeStreamStartDTO? = resp.ok ? (try? resp.data?.decode(EdgeStreamStartDTO.self)) : nil
+            let decodedStart: EdgeStreamStartDTO? = resp.ok ? (try? resp.data?.decode(EdgeStreamStartDTO.self)) : nil
 
-        guard requestSeq == mySeq, workspace.isCurrent, capturedEpoch == epochProvider() else {
-            if let orphanId = Self.normalizedStreamID(decodedStart?.streamId), workspace.isCurrent {
+            guard requestSeq == mySeq, workspace.isCurrent, capturedEpoch == epochProvider() else {
+                // Cancel any orphan stream strictly inside the serialized gate before releasing
+                // so a queued newer startStream never races against this cancel.
+                if let orphanId = Self.normalizedStreamID(decodedStart?.streamId), workspace.isCurrent {
+                    _ = await bridge.dispatch(
+                        type: "edge.cancelOfflineEmergencyStream",
+                        payload: .object(["stream_id": .string(orphanId)]),
+                        workspace: workspace
+                    )
+                }
+                return
+            }
+
+            if !resp.ok {
+                if resp.code == "WORKSPACE_CHANGED" || resp.code == "STALE_SCOPE" {
+                    onWorkspaceChanged()
+                    resetForScopeChange()
+                    return
+                }
+                state = EdgeOfflineStreamGuard.failStart(
+                    current: state,
+                    code: resp.code,
+                    message: resp.message
+                )
+                return
+            }
+
+            let startDto = decodedStart ?? EdgeStreamStartDTO(accepted: false)
+            let acceptTx = EdgeOfflineStreamGuard.acceptStart(current: state, start: startDto)
+            state = acceptTx.state
+            if let orphanId = Self.normalizedStreamID(acceptTx.streamIdToCancel), workspace.isCurrent {
                 _ = await bridge.dispatch(
                     type: "edge.cancelOfflineEmergencyStream",
                     payload: .object(["stream_id": .string(orphanId)]),
                     workspace: workspace
                 )
             }
-            return
-        }
-
-        if !resp.ok {
-            if resp.code == "WORKSPACE_CHANGED" || resp.code == "STALE_SCOPE" {
-                onWorkspaceChanged()
-                resetForScopeChange()
-                return
-            }
-            state = EdgeOfflineStreamGuard.failStart(
-                current: state,
-                code: resp.code,
-                message: resp.message
-            )
-            return
-        }
-
-        let startDto = decodedStart ?? EdgeStreamStartDTO(accepted: false)
-        let acceptTx = EdgeOfflineStreamGuard.acceptStart(current: state, start: startDto)
-        state = acceptTx.state
-        if let orphanId = Self.normalizedStreamID(acceptTx.streamIdToCancel), workspace.isCurrent {
-            _ = await bridge.dispatch(
-                type: "edge.cancelOfflineEmergencyStream",
-                payload: .object(["stream_id": .string(orphanId)]),
-                workspace: workspace
-            )
         }
     }
 
@@ -143,9 +159,9 @@ public final class EdgeOfflineStreamController {
         let stopTx = EdgeOfflineStreamGuard.requestStop(current: state)
         state = stopTx.state
         // Never dispatch a wildcard cancel while STARTING; the requestSeq bump guarantees
-        // any delayed start response cancels its exact orphan stream_id once returned.
+        // queued starts skip Go and any in-flight start cancels its exact orphan stream_id.
         if let id = Self.normalizedStreamID(stopTx.streamIdToCancel) {
-            await dispatchCancel(streamId: id)
+            await dispatchCancelSerialized(streamId: id)
         }
     }
 
@@ -167,7 +183,7 @@ public final class EdgeOfflineStreamController {
         )
         state = resetTx.state
         if let id = Self.normalizedStreamID(resetTx.streamIdToCancel) {
-            await dispatchCancel(streamId: id)
+            await dispatchCancelSerialized(streamId: id)
         }
     }
 
@@ -185,13 +201,8 @@ public final class EdgeOfflineStreamController {
         state = resetTx.state
         activeLease = workspace
         if let id = Self.normalizedStreamID(resetTx.streamIdToCancel), let cancelLease = prevLease, cancelLease.isCurrent {
-            let bridgeRef = bridge
-            Task {
-                _ = await bridgeRef.dispatch(
-                    type: "edge.cancelOfflineEmergencyStream",
-                    payload: .object(["stream_id": .string(id)]),
-                    workspace: cancelLease
-                )
+            Task { @MainActor in
+                await self.dispatchCancelSerialized(streamId: id, lease: cancelLease)
             }
         }
     }
@@ -208,6 +219,26 @@ public final class EdgeOfflineStreamController {
         )
     }
 
+    private func withSerializedDispatch(
+        _ operation: @MainActor () async -> Void
+    ) async {
+        if dispatchBusy {
+            await withCheckedContinuation { cont in
+                dispatchWaiters.append(cont)
+            }
+        }
+        dispatchBusy = true
+        defer {
+            if !dispatchWaiters.isEmpty {
+                let next = dispatchWaiters.removeFirst()
+                next.resume()
+            } else {
+                dispatchBusy = false
+            }
+        }
+        await operation()
+    }
+
     private static func normalizedStreamID(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -215,14 +246,17 @@ public final class EdgeOfflineStreamController {
         return trimmed
     }
 
-    private func dispatchCancel(streamId: String) async {
+    private func dispatchCancelSerialized(streamId: String, lease explicitLease: WorkspaceLease? = nil) async {
         guard let cleanId = Self.normalizedStreamID(streamId) else { return }
-        let lease = activeLease ?? workspaceProvider()
+        let lease = explicitLease ?? activeLease ?? workspaceProvider()
         guard let lease, lease.isCurrent else { return }
-        _ = await bridge.dispatch(
-            type: "edge.cancelOfflineEmergencyStream",
-            payload: .object(["stream_id": .string(cleanId)]),
-            workspace: lease
-        )
+        await withSerializedDispatch {
+            guard lease.isCurrent else { return }
+            _ = await bridge.dispatch(
+                type: "edge.cancelOfflineEmergencyStream",
+                payload: .object(["stream_id": .string(cleanId)]),
+                workspace: lease
+            )
+        }
     }
 }

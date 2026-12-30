@@ -1,17 +1,21 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Seam over CoreBridge so EdgeOfflineStreamController stays JVM-testable. */
@@ -37,31 +41,42 @@ data class EdgeStreamWorkspaceContext(
  * Coordinates workspace-scoped on-device offline emergency streaming (`edge.streamOfflineEmergency`,
  * `edge.cancelOfflineEmergencyStream`, and `edge.stream` events) while keeping
  * `LingerAppViewModel` lean.
+ *
+ * Lock ordering invariant: `dispatchMutex` (outer, IO-only) -> `stateLock` (leaf, in-memory only).
+ * Every Go edge-stream gateway transition is strictly serialized through `dispatchMutex` so
+ * reordered coroutines can never supersede a newer stream in Go's single active-stream slot,
+ * stopped epochs skip Go completely, and any in-flight superseded start cancels its exact orphan
+ * stream ID strictly before a subsequent start enters Go.
  */
 class EdgeOfflineStreamController(
     private val scope: CoroutineScope,
     private val gateway: EdgeOfflineStreamGateway = NativeEdgeOfflineStreamGateway,
     private val workspaceProvider: () -> EdgeStreamWorkspaceContext,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    @Suppress("UNUSED_PARAMETER") mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
+    private val dispatchMutex = Mutex()
     private val stateLock = Any()
     private val requestEpoch = AtomicLong(0L)
+    private val closed = AtomicBoolean(false)
     private val _state = MutableStateFlow(EdgeOfflineStreamState())
     val state: StateFlow<EdgeOfflineStreamState> = _state.asStateFlow()
 
     fun startStream(question: String, sourceHint: String = "") {
         val cleanQuestion = question.trim()
         if (cleanQuestion.isEmpty()) return
+        val cleanHint = sourceHint.trim().lowercase()
         val ws = workspaceProvider()
-        val epoch = requestEpoch.incrementAndGet()
 
+        val epoch: Long
         val previousStreamToCancel: String?
         synchronized(stateLock) {
+            if (closed.get()) return
+            epoch = requestEpoch.incrementAndGet()
             val transition = EdgeOfflineStreamGuard.beginStart(
                 current = _state.value,
                 question = cleanQuestion,
-                sourceHint = sourceHint,
+                sourceHint = cleanHint,
                 workspaceScope = ws.scope,
                 workspaceGeneration = ws.generation,
                 isDemoMode = ws.isDemoMode,
@@ -72,7 +87,7 @@ class EdgeOfflineStreamController(
 
         if (!gateway.isActive) {
             synchronized(stateLock) {
-                if (requestEpoch.get() == epoch) {
+                if (!closed.get() && requestEpoch.get() == epoch) {
                     _state.value = EdgeOfflineStreamGuard.failStart(
                         current = _state.value,
                         code = "EDGE_UNAVAILABLE",
@@ -83,82 +98,131 @@ class EdgeOfflineStreamController(
             return
         }
 
-        val cleanHint = sourceHint.trim().lowercase()
         scope.launch(ioDispatcher) {
-            if (!previousStreamToCancel.isNullOrBlank()) {
-                gateway.dispatch(
-                    "edge.cancelOfflineEmergencyStream",
-                    buildJsonObject { put("stream_id", previousStreamToCancel) },
-                )
-            }
-            val payload = buildJsonObject {
-                put("question", cleanQuestion)
-                if (cleanHint.isNotEmpty()) {
-                    put("source_hint", cleanHint)
+            dispatchMutex.withLock {
+                // Cancel any previously active concrete stream ID first so it never leaks even
+                // if this start epoch was already stopped or superseded before entering Go.
+                if (!previousStreamToCancel.isNullOrBlank()) {
+                    dispatchCancelLocked(previousStreamToCancel)
                 }
-            }
-            val resp = gateway.dispatch("edge.streamOfflineEmergency", payload)
-            withContext(mainDispatcher) {
-                if (requestEpoch.get() != epoch) {
-                    // Canceled or superseded while RPC was in-flight: cancel any orphan stream.
-                    val orphanId = resp.data?.takeIf { resp.ok }?.let { raw ->
-                        runCatching { CoreBridgeJson.decodeFromJsonElement<EdgeStreamStartDto>(raw) }
-                            .getOrNull()
-                            ?.streamId
-                            ?.takeIf { it.isNotBlank() }
-                    }
-                    if (orphanId != null) {
-                        dispatchCancelAsync(orphanId)
-                    }
-                    return@withContext
-                }
-                if (!resp.ok) {
-                    if (resp.code == "WORKSPACE_CHANGED" || resp.code == "STALE_SCOPE") {
-                        resetForScopeChange()
-                        return@withContext
-                    }
-                    synchronized(stateLock) {
-                        _state.value = EdgeOfflineStreamGuard.failStart(
-                            current = _state.value,
-                            code = resp.code,
-                            message = resp.message,
-                        )
-                    }
-                    return@withContext
-                }
-                val startDto = resp.data?.let { raw ->
-                    runCatching { CoreBridgeJson.decodeFromJsonElement<EdgeStreamStartDto>(raw) }.getOrNull()
-                } ?: EdgeStreamStartDto(accepted = false)
 
-                val orphanToCancel: String?
+                // Re-check epoch and closed strictly before invoking Go so stopped or superseded
+                // epochs never spawn wasted inference or supersede a newer winning stream.
+                if (!isActive || closed.get() || requestEpoch.get() != epoch) {
+                    return@withLock
+                }
+
+                if (!gateway.isActive) {
+                    synchronized(stateLock) {
+                        if (!closed.get() && requestEpoch.get() == epoch) {
+                            _state.value = EdgeOfflineStreamGuard.failStart(
+                                current = _state.value,
+                                code = "EDGE_UNAVAILABLE",
+                                message = null,
+                            )
+                        }
+                    }
+                    return@withLock
+                }
+
+                val payload = buildJsonObject {
+                    put("question", cleanQuestion)
+                    if (cleanHint.isNotEmpty()) {
+                        put("source_hint", cleanHint)
+                    }
+                }
+                val resp = try {
+                    gateway.dispatch("edge.streamOfflineEmergency", payload)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    synchronized(stateLock) {
+                        if (!closed.get() && requestEpoch.get() == epoch) {
+                            _state.value = EdgeOfflineStreamGuard.failStart(
+                                current = _state.value,
+                                code = "EDGE_STREAM_FAILED",
+                                message = err.message,
+                            )
+                        }
+                    }
+                    return@withLock
+                }
+
+                val decodedStart = resp.data?.takeIf { resp.ok }?.let { raw ->
+                    runCatching { CoreBridgeJson.decodeFromJsonElement<EdgeStreamStartDto>(raw) }.getOrNull()
+                }
+
+                var orphanToCancel: String? = null
+                var workspaceResetNeeded = false
                 synchronized(stateLock) {
-                    val transition = EdgeOfflineStreamGuard.acceptStart(_state.value, startDto)
-                    _state.value = transition.state
-                    orphanToCancel = transition.streamIdToCancel
+                    if (!isActive || closed.get() || requestEpoch.get() != epoch) {
+                        // Canceled, closed, or superseded while RPC was in flight: cancel orphan
+                        // right here inside dispatchMutex before any newer start can enter Go.
+                        orphanToCancel = decodedStart?.streamId?.trim()?.takeIf { it.isNotEmpty() }
+                    } else if (!resp.ok) {
+                        if (resp.code == "WORKSPACE_CHANGED" || resp.code == "STALE_SCOPE") {
+                            workspaceResetNeeded = true
+                        } else {
+                            _state.value = EdgeOfflineStreamGuard.failStart(
+                                current = _state.value,
+                                code = resp.code,
+                                message = resp.message,
+                            )
+                        }
+                    } else {
+                        val startDto = decodedStart ?: EdgeStreamStartDto(accepted = false)
+                        val transition = EdgeOfflineStreamGuard.acceptStart(_state.value, startDto)
+                        _state.value = transition.state
+                        orphanToCancel = transition.streamIdToCancel?.trim()?.takeIf { it.isNotEmpty() }
+                    }
                 }
-                if (!orphanToCancel.isNullOrBlank()) {
-                    dispatchCancelAsync(orphanToCancel)
+
+                if (workspaceResetNeeded) {
+                    val nextWs = workspaceProvider()
+                    val resetCancelId: String?
+                    synchronized(stateLock) {
+                        if (!closed.get() && requestEpoch.get() == epoch) {
+                            requestEpoch.incrementAndGet()
+                            val transition = EdgeOfflineStreamGuard.resetForWorkspaceChange(
+                                current = _state.value,
+                                nextScope = nextWs.scope,
+                                nextGeneration = nextWs.generation,
+                                isDemoMode = nextWs.isDemoMode,
+                            )
+                            _state.value = transition.state
+                            resetCancelId = transition.streamIdToCancel
+                        } else {
+                            resetCancelId = null
+                        }
+                    }
+                    if (!resetCancelId.isNullOrBlank()) {
+                        dispatchCancelLocked(resetCancelId)
+                    }
+                    return@withLock
                 }
+
+                orphanToCancel?.let { dispatchCancelLocked(it) }
             }
         }
     }
 
     fun stopStream() {
-        requestEpoch.incrementAndGet()
         val idToCancel: String?
         synchronized(stateLock) {
+            requestEpoch.incrementAndGet()
             val transition = EdgeOfflineStreamGuard.requestStop(_state.value)
             _state.value = transition.state
             idToCancel = transition.streamIdToCancel
         }
         // Only cancel on Go when a concrete stream_id exists; if still STARTING,
-        // the epoch bump ensures any delayed start response cancels its own orphan stream_id.
+        // the epoch bump ensures queued starts skip Go and in-flight starts cancel their exact orphan.
         if (!idToCancel.isNullOrBlank() && gateway.isActive) {
             dispatchCancelAsync(idToCancel)
         }
     }
 
     fun retryLastPrompt() {
+        if (closed.get()) return
         val cur = _state.value
         if (cur.question.isBlank()) return
         startStream(question = cur.question, sourceHint = cur.sourceHint)
@@ -166,9 +230,9 @@ class EdgeOfflineStreamController(
 
     fun clearResponse() {
         val ws = workspaceProvider()
-        requestEpoch.incrementAndGet()
         val idToCancel: String?
         synchronized(stateLock) {
+            requestEpoch.incrementAndGet()
             val transition = EdgeOfflineStreamGuard.resetForWorkspaceChange(
                 current = _state.value,
                 nextScope = ws.scope,
@@ -185,9 +249,29 @@ class EdgeOfflineStreamController(
 
     fun resetForScopeChange() {
         val ws = workspaceProvider()
-        requestEpoch.incrementAndGet()
         val idToCancel: String?
         synchronized(stateLock) {
+            requestEpoch.incrementAndGet()
+            val transition = EdgeOfflineStreamGuard.resetForWorkspaceChange(
+                current = _state.value,
+                nextScope = ws.scope,
+                nextGeneration = ws.generation,
+                isDemoMode = ws.isDemoMode,
+            )
+            _state.value = transition.state
+            idToCancel = transition.streamIdToCancel
+        }
+        if (!idToCancel.isNullOrBlank() && gateway.isActive) {
+            dispatchCancelAsync(idToCancel)
+        }
+    }
+
+    fun close() {
+        val ws = workspaceProvider()
+        val idToCancel: String?
+        synchronized(stateLock) {
+            if (closed.getAndSet(true)) return
+            requestEpoch.incrementAndGet()
             val transition = EdgeOfflineStreamGuard.resetForWorkspaceChange(
                 current = _state.value,
                 nextScope = ws.scope,
@@ -205,6 +289,7 @@ class EdgeOfflineStreamController(
     fun handleStreamEvent(event: EdgeStreamEventDto) {
         val ws = workspaceProvider()
         synchronized(stateLock) {
+            if (closed.get()) return
             _state.value = EdgeOfflineStreamGuard.applyEvent(
                 current = _state.value,
                 event = event,
@@ -215,15 +300,30 @@ class EdgeOfflineStreamController(
         }
     }
 
+    private fun dispatchCancelLocked(streamId: String) {
+        if (!gateway.isActive) return
+        val cleanId = streamId.trim()
+        if (cleanId.isEmpty()) return
+        try {
+            gateway.dispatch(
+                "edge.cancelOfflineEmergencyStream",
+                buildJsonObject { put("stream_id", cleanId) },
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best-effort cancel; never wedge subsequent stream transitions.
+        }
+    }
+
     private fun dispatchCancelAsync(streamId: String) {
         if (!gateway.isActive) return
         val cleanId = streamId.trim()
         if (cleanId.isEmpty()) return
         scope.launch(ioDispatcher) {
-            gateway.dispatch(
-                "edge.cancelOfflineEmergencyStream",
-                buildJsonObject { put("stream_id", cleanId) },
-            )
+            dispatchMutex.withLock {
+                dispatchCancelLocked(cleanId)
+            }
         }
     }
 }

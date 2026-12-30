@@ -64,6 +64,90 @@ enum class EdgeOfflineStreamStatus {
     FAILED,
 }
 
+/**
+ * Immutable persistent chunk chain enabling O(1) delta append without quadratic
+ * string copying during hot streaming, while materializing a cached [String] on demand.
+ */
+class EdgeStreamTextBuffer private constructor(
+    private val prev: EdgeStreamTextBuffer?,
+    private val chunk: String,
+    val charLength: Int,
+    val utf8Bytes: Int,
+    val hasNonBlank: Boolean,
+) {
+    @Volatile
+    private var cachedText: String? = if (prev == null) chunk else null
+
+    internal fun append(delta: String, deltaUtf8Bytes: Int): EdgeStreamTextBuffer {
+        if (delta.isEmpty()) return this
+        return EdgeStreamTextBuffer(
+            prev = if (charLength == 0) null else this,
+            chunk = delta,
+            charLength = charLength + delta.length,
+            utf8Bytes = utf8Bytes + deltaUtf8Bytes,
+            hasNonBlank = hasNonBlank || delta.isNotBlank(),
+        )
+    }
+
+    fun materialize(): String {
+        cachedText?.let { return it }
+        val parts = ArrayList<String>()
+        var cursor: EdgeStreamTextBuffer? = this
+        while (cursor != null) {
+            val cached = cursor.cachedText
+            if (cached != null) {
+                if (cached.isNotEmpty()) parts.add(cached)
+                break
+            }
+            if (cursor.chunk.isNotEmpty()) {
+                parts.add(cursor.chunk)
+            }
+            cursor = cursor.prev
+        }
+        val sb = StringBuilder(charLength)
+        for (i in parts.lastIndex downTo 0) {
+            sb.append(parts[i])
+        }
+        val built = sb.toString()
+        cachedText = built
+        return built
+    }
+
+    internal fun compact(): EdgeStreamTextBuffer {
+        if (prev == null) return this
+        val flat = materialize()
+        if (flat.isEmpty()) return EMPTY
+        return EdgeStreamTextBuffer(
+            prev = null,
+            chunk = flat,
+            charLength = charLength,
+            utf8Bytes = utf8Bytes,
+            hasNonBlank = hasNonBlank,
+        )
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EdgeStreamTextBuffer) return false
+        if (charLength != other.charLength || utf8Bytes != other.utf8Bytes) return false
+        return materialize() == other.materialize()
+    }
+
+    override fun hashCode(): Int = materialize().hashCode()
+
+    override fun toString(): String = materialize()
+
+    companion object {
+        val EMPTY = EdgeStreamTextBuffer(
+            prev = null,
+            chunk = "",
+            charLength = 0,
+            utf8Bytes = 0,
+            hasNonBlank = false,
+        )
+    }
+}
+
 data class EdgeOfflineStreamState(
     val workspaceScope: String? = null,
     val workspaceGeneration: ULong? = null,
@@ -73,8 +157,8 @@ data class EdgeOfflineStreamState(
     val streamId: String? = null,
     val lastSeq: Long = 0L,
     val status: EdgeOfflineStreamStatus = EdgeOfflineStreamStatus.IDLE,
-    val text: String = "",
     val accumulatedChars: Int = 0,
+    val textTruncated: Boolean = false,
     val engineKind: String = "",
     val provider: String = "",
     val modelId: String = "",
@@ -86,7 +170,14 @@ data class EdgeOfflineStreamState(
     val errorCode: String? = null,
     val errorMessage: String? = null,
     internal val pendingEvents: List<EdgeStreamEventDto> = emptyList(),
+    internal val textBuffer: EdgeStreamTextBuffer = EdgeStreamTextBuffer.EMPTY,
 ) {
+    val text: String
+        get() = textBuffer.materialize()
+
+    val textUtf8Bytes: Int
+        get() = textBuffer.utf8Bytes
+
     val isStreaming: Boolean
         get() = status == EdgeOfflineStreamStatus.STARTING || status == EdgeOfflineStreamStatus.STREAMING
 
@@ -94,7 +185,7 @@ data class EdgeOfflineStreamState(
         get() = status == EdgeOfflineStreamStatus.CANCELED
 
     val hasOutput: Boolean
-        get() = text.isNotBlank()
+        get() = textBuffer.hasNonBlank
 
     val isTerminal: Boolean
         get() = status == EdgeOfflineStreamStatus.COMPLETED ||
@@ -115,6 +206,7 @@ data class EdgeStreamTransition(
 object EdgeOfflineStreamGuard {
     const val MAX_PENDING_EVENTS = 64
     const val MAX_PENDING_BYTES = 256 * 1024
+    const val MAX_ACCUMULATED_TEXT_BYTES = 256 * 1024
     const val MAX_DELTA_BYTES = 16 * 1024
     const val MAX_ERROR_MESSAGE_BYTES = 1024
     const val MAX_CITATIONS = 16
@@ -128,6 +220,18 @@ object EdgeOfflineStreamGuard {
     fun pendingBufferCount(state: EdgeOfflineStreamState): Int =
         state.pendingEvents.size
 
+    fun utf8ByteLength(input: String): Int {
+        if (input.isEmpty()) return 0
+        var total = 0
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            total += utf8CodePointBytes(cp)
+            i += Character.charCount(cp)
+        }
+        return total
+    }
+
     fun truncateUtf8Bytes(input: String, maxBytes: Int): String {
         if (maxBytes <= 0 || input.isEmpty()) return ""
         var usedBytes = 0
@@ -135,17 +239,19 @@ object EdgeOfflineStreamGuard {
         while (i < input.length) {
             val cp = input.codePointAt(i)
             val charCount = Character.charCount(cp)
-            val cpBytes = when {
-                cp <= 0x7F -> 1
-                cp <= 0x7FF -> 2
-                cp <= 0xFFFF -> 3
-                else -> 4
-            }
+            val cpBytes = utf8CodePointBytes(cp)
             if (usedBytes + cpBytes > maxBytes) break
             usedBytes += cpBytes
             i += charCount
         }
         return if (i == input.length) input else input.substring(0, i)
+    }
+
+    private fun utf8CodePointBytes(cp: Int): Int = when {
+        cp <= 0x7F -> 1
+        cp <= 0x7FF -> 2
+        cp <= 0xFFFF -> 3
+        else -> 4
     }
 
     fun clampEvent(event: EdgeStreamEventDto): EdgeStreamEventDto {
@@ -194,7 +300,7 @@ object EdgeOfflineStreamGuard {
         return total
     }
 
-    private fun utf8Size(s: String): Int = s.toByteArray(Charsets.UTF_8).size
+    private fun utf8Size(s: String): Int = utf8ByteLength(s)
 
     private fun isTerminalPhase(phase: String): Boolean = when (phase.trim().lowercase()) {
         "completed", "canceled", "failed" -> true
@@ -341,6 +447,7 @@ object EdgeOfflineStreamGuard {
             errorCode = null,
             errorMessage = null,
             pendingEvents = emptyList(),
+            textBuffer = current.textBuffer.compact(),
         )
         return EdgeStreamTransition(state = next, streamIdToCancel = activeId)
     }
@@ -401,26 +508,41 @@ object EdgeOfflineStreamGuard {
 
         return when (clamped.phase.trim().lowercase()) {
             "delta" -> {
-                val nextText = current.text + clamped.delta
-                val nextChars = maxOf(clamped.accumulatedChars, nextText.length)
+                val deltaBytes = utf8ByteLength(clamped.delta)
+                val remainingBytes = (MAX_ACCUMULATED_TEXT_BYTES - current.textBuffer.utf8Bytes).coerceAtLeast(0)
+                val acceptedDelta: String
+                val acceptedBytes: Int
+                val hitCap: Boolean
+                if (deltaBytes <= remainingBytes) {
+                    acceptedDelta = clamped.delta
+                    acceptedBytes = deltaBytes
+                    hitCap = false
+                } else {
+                    acceptedDelta = truncateUtf8Bytes(clamped.delta, remainingBytes)
+                    acceptedBytes = utf8ByteLength(acceptedDelta)
+                    hitCap = true
+                }
+                val nextBuffer = current.textBuffer.append(acceptedDelta, acceptedBytes)
+                val nextChars = maxOf(clamped.accumulatedChars, nextBuffer.charLength)
                 current.copy(
                     status = EdgeOfflineStreamStatus.STREAMING,
                     lastSeq = clamped.seq,
-                    text = nextText,
                     accumulatedChars = nextChars,
+                    textTruncated = current.textTruncated || hitCap,
                     engineKind = nextEngineKind,
                     provider = nextProvider,
                     modelId = nextModelId,
                     usedFallback = nextFallback,
                     errorCode = null,
                     errorMessage = null,
+                    textBuffer = nextBuffer,
                 )
             }
 
             "completed" -> current.copy(
                 status = EdgeOfflineStreamStatus.COMPLETED,
                 lastSeq = clamped.seq,
-                accumulatedChars = maxOf(clamped.accumulatedChars, current.text.length),
+                accumulatedChars = maxOf(clamped.accumulatedChars, current.textBuffer.charLength),
                 engineKind = nextEngineKind,
                 provider = nextProvider,
                 modelId = nextModelId,
@@ -432,12 +554,13 @@ object EdgeOfflineStreamGuard {
                 errorCode = null,
                 errorMessage = null,
                 pendingEvents = emptyList(),
+                textBuffer = current.textBuffer.compact(),
             )
 
             "canceled" -> current.copy(
                 status = EdgeOfflineStreamStatus.CANCELED,
                 lastSeq = clamped.seq,
-                accumulatedChars = maxOf(clamped.accumulatedChars, current.text.length),
+                accumulatedChars = maxOf(clamped.accumulatedChars, current.textBuffer.charLength),
                 engineKind = nextEngineKind,
                 provider = nextProvider,
                 modelId = nextModelId,
@@ -446,12 +569,13 @@ object EdgeOfflineStreamGuard {
                 errorCode = null,
                 errorMessage = null,
                 pendingEvents = emptyList(),
+                textBuffer = current.textBuffer.compact(),
             )
 
             "failed" -> current.copy(
                 status = EdgeOfflineStreamStatus.FAILED,
                 lastSeq = clamped.seq,
-                accumulatedChars = maxOf(clamped.accumulatedChars, current.text.length),
+                accumulatedChars = maxOf(clamped.accumulatedChars, current.textBuffer.charLength),
                 engineKind = nextEngineKind,
                 provider = nextProvider,
                 modelId = nextModelId,
@@ -460,6 +584,7 @@ object EdgeOfflineStreamGuard {
                 errorCode = clamped.errorCode.trim().takeIf { it.isNotEmpty() } ?: "EDGE_STREAM_FAILED",
                 errorMessage = clamped.errorMessage.trim().takeIf { it.isNotEmpty() },
                 pendingEvents = emptyList(),
+                textBuffer = current.textBuffer.compact(),
             )
 
             else -> current
