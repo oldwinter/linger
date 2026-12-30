@@ -273,7 +273,7 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 				Confidence: 1.0,
 				Source:     SourceDeterministic,
 			})
-		} else if enableHighEntropy && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
+		} else if enableHighEntropy && len(atom) >= minEntropyLen && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
 			trimmed := strings.TrimRight(atom, ".")
 			findings = append(findings, Finding{
 				Start:      start,
@@ -285,14 +285,18 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 				Confidence: 0.85,
 				Source:     SourceDeterministic,
 			})
-		} else if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
-			findings = append(findings, dotFindings...)
-		} else if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
-			findings = append(findings, embeddedFindings...)
+		} else if len(atom) >= 12 {
+			if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
+				findings = append(findings, dotFindings...)
+			} else if len(atom) >= 16 {
+				if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
+					findings = append(findings, embeddedFindings...)
+				}
+			}
 		}
 
 		// 2. Bearer / Basic auth tokens (capture only the credential value).
-		if strings.EqualFold(atom, "Bearer") || strings.EqualFold(atom, "Basic") {
+		if (len(atom) == 6 && strings.EqualFold(atom, "Bearer")) || (len(atom) == 5 && strings.EqualFold(atom, "Basic")) {
 			at := skipHorizontalSpace(input, i)
 			end := scanValueEnd(input, at)
 			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
@@ -310,13 +314,13 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 		}
 
 		// 3. Named credential assignments (JSON, env, shell, headers).
-		if isCredentialFieldName(atom) {
+		if len(atom) >= 6 {
 			at := i
 			if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
 				at++
 			}
 			at = skipHorizontalSpace(input, at)
-			if at < len(input) && (input[at] == ':' || input[at] == '=') {
+			if at < len(input) && (input[at] == ':' || input[at] == '=') && isCredentialFieldName(atom) {
 				at = skipHorizontalSpace(input, at+1)
 				valStart, valEnd := extractAssignedValue(input, at)
 				if valEnd-valStart >= 6 {
@@ -362,7 +366,13 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 }
 
 func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
+	if len(token) < 15 {
+		return "", "", ""
+	}
 	token = strings.TrimRight(token, ".")
+	if len(token) < 15 {
+		return "", "", ""
+	}
 	if (strings.HasPrefix(token, "sk-") || strings.HasPrefix(token, "pk-") || strings.HasPrefix(token, "rk-")) && len(token) >= 19 {
 		return CategoryAPIKey, "API_KEY", RiskHigh
 	}
@@ -397,8 +407,10 @@ func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
 	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_")) && len(token) >= 24 {
 		return CategoryAPIKey, "STRIPE_LIVE_KEY", RiskHigh
 	}
-	if parts := strings.Split(token, "."); len(parts) == 3 && strings.HasPrefix(parts[0], "ey") && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
-		return CategoryJWT, "JWT_TOKEN", RiskHigh
+	if len(token) >= 34 && strings.HasPrefix(token, "ey") && strings.IndexByte(token, '.') >= 12 {
+		if parts := strings.Split(token, "."); len(parts) == 3 && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
+			return CategoryJWT, "JWT_TOKEN", RiskHigh
+		}
 	}
 	return "", "", ""
 }
@@ -478,7 +490,7 @@ func isUUIDShape(s string) bool {
 }
 
 func detectInternalIPs(input string) []Finding {
-	if strings.IndexByte(input, '.') < 0 {
+	if !hasIPv4DotTriple(input) {
 		return nil
 	}
 	matches := ipv4Pattern.FindAllStringIndex(input, -1)

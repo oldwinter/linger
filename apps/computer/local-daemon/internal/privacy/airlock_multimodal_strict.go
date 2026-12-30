@@ -525,29 +525,7 @@ func exceedsStandaloneBase64InspectBudget(raw string) bool {
 }
 
 func decodeBoundedBase64(raw string) ([]byte, bool) {
-	compact := strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '\t', '\r', '\n':
-			return -1
-		default:
-			return r
-		}
-	}, raw)
-	if len(compact) < 2 || len(compact) > base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes) {
-		return nil, false
-	}
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
-	} {
-		decoded, err := enc.DecodeString(compact)
-		if err == nil && len(decoded) > 0 && len(decoded) <= maxMultimodalBase64InspectBytes {
-			return decoded, true
-		}
-	}
-	return nil, false
+	return decodeBoundedBase64Fast3305(raw)
 }
 
 func parseStrictMediaType(raw string) (string, bool) {

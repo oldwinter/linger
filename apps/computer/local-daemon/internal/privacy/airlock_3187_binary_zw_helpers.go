@@ -105,22 +105,6 @@ func isPureASCIIWord(tok string) bool {
 	return true
 }
 
-// hasIrreversibleNonTextByte reports whether decoded bytes already contain a
-// NUL, disallowed ASCII control byte, or invalid UTF-8 byte before the trailing
-// 3-byte UTF-8 boundary, so appending more base64 bytes can never produce valid
-// auditable text.
-func hasIrreversibleNonTextByte(b []byte) bool {
-	for _, c := range b {
-		if c == 0 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f {
-			return true
-		}
-	}
-	if len(b) <= 3 {
-		return false
-	}
-	return !utf8.Valid(b[:len(b)-3])
-}
-
 func hasHighEntropyShapeSampled(token string, minEntropy float64) bool {
 	if len(token) <= maxHighEntropyTokenLen {
 		return hasHighEntropyShape(token, minEntropy)
@@ -144,7 +128,8 @@ func isHighEntropyCandidate3187(input string, start, end int, minLen int, minEnt
 		return false
 	}
 	if isUUIDShape(token) || isGitSHAShape(token) || isHexDigestToken(token) ||
-		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) {
+		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) ||
+		isSafeSnakeCaseCodeIdentifier3305(token) {
 		return false
 	}
 	if isBenignURLOrPathComponent(input, start, end, token) {
@@ -577,7 +562,7 @@ func (d *HybridDetector) detectZeroWidthStripped(
 	if !hasZeroWidthFormatRune(text) {
 		return nil
 	}
-	stripped, origStart, origEnd := stripZeroWidthFormatRunesWithMap(text)
+	stripped := stripZeroWidthFormatRunes(text)
 	if stripped == "" || stripped == text {
 		return nil
 	}
@@ -600,6 +585,7 @@ func (d *HybridDetector) detectZeroWidthStripped(
 	if len(raw) == 0 {
 		return nil
 	}
+	_, origStart, origEnd := stripZeroWidthFormatRunesWithMap(text)
 	mapped := make([]Finding, 0, len(raw))
 	for _, f := range raw {
 		if f.Start < 0 || f.End <= f.Start || f.End > len(origEnd) {

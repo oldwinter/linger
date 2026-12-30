@@ -109,9 +109,15 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 
 	t.Run("non_rfc2397_prose_and_malformed_data_untouched_all_modes", func(t *testing.T) {
 		t.Parallel()
-		proses := []string{
+		proseAllModes := []string{
 			"Data: apples; pears, plums",
 			"Data:text/plain; note=one, two words",
+			"data: foo; bar, baz",
+			"Data: 1, 2, 3",
+			"data:apples;pears,plums",
+			"data:text/plain;not a param,plums",
+		}
+		malformedMediaParams := []string{
 			"data:text/plain;base64;note=one,SGk=",
 			"data:text/plain;base64;base64,SGk=",
 			"data:text/plain;note=one;ba\u017fe64,SGk=",
@@ -139,13 +145,9 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 			"data:text/plain;note=one,a<b",
 			"data:text/plain;note=one,a{b}",
 			"data:text/plain;note=one,{{foo}}",
-			"data: foo; bar, baz",
-			"Data: 1, 2, 3",
-			"data:apples;pears,plums",
-			"data:text/plain;not a param,plums",
 		}
 		for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
-			for _, prose := range proses {
+			for _, prose := range proseAllModes {
 				body := chatMessagesBody(map[string]any{"role": "user", "content": prose})
 				wantRaw, err := encodeCanonicalJSON(body)
 				if err != nil {
@@ -153,6 +155,19 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 				}
 				assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", body, string(wantRaw))
 			}
+		}
+		// Non-Strict modes preserve non-RFC-2397 strings verbatim on the wire,
+		// while Strict mode fails closed on non-charset media parameters (#3305 P0-4).
+		for _, prose := range malformedMediaParams {
+			body := chatMessagesBody(map[string]any{"role": "user", "content": prose})
+			wantRaw, err := encodeCanonicalJSON(body)
+			if err != nil {
+				t.Fatalf("encodeCanonicalJSON: %v", err)
+			}
+			for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+				assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", body, string(wantRaw))
+			}
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", body)
 		}
 	})
 

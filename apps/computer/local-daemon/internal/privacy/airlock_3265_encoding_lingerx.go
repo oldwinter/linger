@@ -12,53 +12,6 @@ const (
 	maxCamelCaseCodeIdentifierLen    = 256
 )
 
-// isZeroWidthFormatRune3265 matches every Unicode non-spacing combining mark
-// (unicode.Mn), Unicode format control (unicode.Cf), Hangul invisible fillers
-// (U+115F, U+1160, U+3164, U+FFA0), Khmer inherent vowels (U+17B4, U+17B5),
-// Mongolian variation selectors/vowel separator (U+180B..U+180F), variation
-// selectors, and the Unicode Tag block with a zero-allocation ASCII fast path.
-func isZeroWidthFormatRune3265(r rune) bool {
-	if r < 0x80 {
-		return false
-	}
-	return r == 0x00AD ||
-		r == 0x115F ||
-		r == 0x1160 ||
-		r == 0x17B4 ||
-		r == 0x17B5 ||
-		(r >= 0x180B && r <= 0x180F) ||
-		r == 0x3164 ||
-		r == 0xFFA0 ||
-		(r >= 0xFE00 && r <= 0xFE0F) ||
-		(r >= 0xE0000 && r <= 0xE007F) ||
-		(r >= 0xE0100 && r <= 0xE01EF) ||
-		unicode.Is(unicode.Mn, r) ||
-		unicode.Is(unicode.Me, r) ||
-		unicode.Is(unicode.Cf, r)
-}
-
-// normalizeConfusableASCIIRune3265 maps fullwidth ASCII (U+FF01..U+FF5E),
-// every non-ASCII Unicode Zs space separator plus Braille Pattern Blank
-// (U+2800), and every Unicode Dash_Punctuation (unicode.Pd, including U+058A,
-// U+2010..U+2015, U+FE58, U+FE63) plus minus sign (U+2212) to their canonical
-// ASCII equivalents while leaving benign CJK punctuation outside those ranges
-// intact.
-func normalizeConfusableASCIIRune3265(r rune) (rune, bool) {
-	if r < 0x80 {
-		return r, false
-	}
-	if r >= 0xFF01 && r <= 0xFF5E {
-		return r - 0xFEE0, true
-	}
-	if r == 0x2212 || unicode.Is(unicode.Pd, r) {
-		return '-', true
-	}
-	if r == 0x2800 || unicode.Is(unicode.Zs, r) {
-		return ' ', true
-	}
-	return r, false
-}
-
 // decodeUTF32TextIfLikely decodes UTF-32LE or UTF-32BE byte payloads (with or
 // without BOM, minimum 16 bytes / 4 scalar values) into UTF-8 text when at
 // least 75% of 4-byte code units carry zero high 16-bit halves and every
@@ -164,12 +117,14 @@ func isStrictOpaqueShortRawURLBinary3265(compact string, decoded []byte) bool {
 	}
 	var (
 		hasNul               bool
+		nulCount             int
 		controlNonWhitespace int
 		nonPrintable         int
 	)
 	for _, c := range decoded {
 		if c == 0 {
 			hasNul = true
+			nulCount++
 			controlNonWhitespace++
 			nonPrintable++
 			continue
@@ -186,7 +141,8 @@ func isStrictOpaqueShortRawURLBinary3265(compact string, decoded []byte) bool {
 	if !hasNul && utf8Valid && controlNonWhitespace == 0 {
 		return false
 	}
-	explicitControlBinary := hasNul && controlNonWhitespace*3 >= len(decoded)
+	explicitControlBinary := (hasNul && controlNonWhitespace*3 >= len(decoded)) ||
+		(nulCount >= 3 && nulCount*20 >= len(decoded) && controlNonWhitespace >= 4 && !utf8Valid)
 	if len(decoded) < midShortRawURLBinaryAutoBlockBytes {
 		if explicitControlBinary {
 			return true
@@ -210,14 +166,4 @@ func isStrictOpaqueShortRawURLBinary3265(compact string, decoded []byte) bool {
 
 func isCamelCaseCodeIdentifier3265(s string) bool {
 	return isCamelCaseCodeIdentifier3290(s)
-}
-
-func isValidUnwrappedBase64RunContinuation3265(
-	s string,
-	tokEnd, limit int,
-	prev byte,
-	firstUnesc string,
-	firstWasOrdinaryProse bool,
-) bool {
-	return isValidUnwrappedBase64RunContinuation3290(s, tokEnd, limit, prev, firstUnesc, firstWasOrdinaryProse)
 }

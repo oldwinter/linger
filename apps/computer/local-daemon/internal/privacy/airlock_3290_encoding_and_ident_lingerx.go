@@ -1,15 +1,9 @@
 package privacy
 
 import (
-	"bytes"
 	"strings"
 	"unicode"
 	"unicode/utf8"
-)
-
-const (
-	maxLenientUnwrappedLookaheadTokens3290 = 64
-	maxLenientUnwrappedLookaheadBytes3290  = 512
 )
 
 // lenientPercentDecodeBreakWidth3290 decodes every valid %HH octet and
@@ -97,76 +91,11 @@ func emitInvalidPercentBreakVariants3290(s string, plusAsSpace bool, emit func(s
 	}
 }
 
-// findEmbeddedCamelCaseKnownSecret3290 scans an alphanumeric token for known
-// fixed-format API key prefixes (AWS AKIA/ASIA, Tencent AKID, Alibaba LTAI,
-// Google AIza) starting at a CamelCase boundary so attackers cannot disguise
-// real cloud keys inside CamelCase identifiers such as
-// PrefixTestAKIA0000TESTFAKE9999Suffix.
+// findEmbeddedCamelCaseKnownSecret3290 delegates to the hardened 3305 matcher
+// covering uppercase left neighbors (XAKIA...) and acronym/version right
+// boundaries (...9999V2Handler, ...9999HTTPHandler).
 func findEmbeddedCamelCaseKnownSecret3290(atom string) (relStart, relEnd int, cat EntityCategory, label string, risk RiskLevel, ok bool) {
-	n := len(atom)
-	if n < 16 || (strings.IndexByte(atom, 'A') < 0 && strings.IndexByte(atom, 'L') < 0) {
-		return 0, 0, "", "", "", false
-	}
-	for i := 0; i <= n-16; i++ {
-		if i > 0 {
-			prev := atom[i-1]
-			if !((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '-' || prev == '.') {
-				continue
-			}
-		}
-		tail := atom[i:]
-		switch atom[i] {
-		case 'A':
-			if (strings.HasPrefix(tail, "AKIA") || strings.HasPrefix(tail, "ASIA")) && len(tail) >= 20 && isUpperAlphaNum(tail[:20]) {
-				end := i + 20
-				if isCamelBoundaryRight3290(atom, end) {
-					return i, end, CategoryAPIKey, "AWS_ACCESS_KEY", RiskHigh, true
-				}
-			}
-			if strings.HasPrefix(tail, "AKID") && len(tail) >= 36 && isAlphaNumStr(tail[:36]) {
-				end := i + 36
-				if isCamelBoundaryRight3290(atom, end) {
-					return i, end, CategoryAPIKey, "TENCENT_SECRET_ID", RiskHigh, true
-				}
-			}
-			if strings.HasPrefix(tail, "AIza") && len(tail) >= 39 && isBase64URLStr3290(tail[:39]) {
-				end := i + 39
-				if isCamelBoundaryRight3290(atom, end) {
-					return i, end, CategoryAPIKey, "GOOGLE_API_KEY", RiskHigh, true
-				}
-			}
-		case 'L':
-			if strings.HasPrefix(tail, "LTAI") && len(tail) >= 16 {
-				end := i + 4
-				limit := min(n, i+28)
-				for end < limit && isAlphaNum(atom[end]) {
-					if end-i >= 16 && isCamelBoundaryRight3290(atom, end) {
-						break
-					}
-					end++
-				}
-				if end-i >= 16 && end-i <= 28 && hasDigit3290(atom[i+4:end]) && isCamelBoundaryRight3290(atom, end) {
-					return i, end, CategoryAPIKey, "ALIBABA_ACCESS_KEY", RiskHigh, true
-				}
-			}
-		}
-	}
-	return 0, 0, "", "", "", false
-}
-
-func isCamelBoundaryRight3290(s string, pos int) bool {
-	if pos >= len(s) {
-		return true
-	}
-	c := s[pos]
-	if !isAlphaNum(c) {
-		return true
-	}
-	if c >= 'a' && c <= 'z' {
-		return true
-	}
-	// A TitleCase word immediately following an all-caps key (e.g. "...9999Suffix").
-	return c >= 'A' && c <= 'Z' && pos+1 < len(s) && s[pos+1] >= 'a' && s[pos+1] <= 'z'
+	return findEmbeddedCamelCaseKnownSecret3305(atom)
 }
 
 func isBase64URLStr3290(s string) bool {
@@ -462,18 +391,11 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 	if n >= 24 && wordsChecked >= 6 && wordsLenGE5 == 0 && wordsLen4Exact*5 >= wordsChecked*4 {
 		return false
 	}
-	if n >= 64 {
-		if wordsLenGE5 < 2 {
-			return false
-		}
-		if dec, ok := decodeBoundedBase64(s); ok {
-			if hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec) {
-				return false
-			}
-			if nulCount := bytes.Count(dec, []byte{0}); nulCount >= 3 && nulCount*20 >= len(dec) {
-				return false
-			}
-		}
+	if n >= 32 && hasCamelCaseBase64BinaryDisguise3305(s) {
+		return false
+	}
+	if n >= 64 && wordsLenGE5 < 2 {
+		return false
 	}
 	if n >= 24 && (wordsLenGE5 == 0 || wordsWithVowel < wordsChecked || lowerVowelsInWords*10 < lowerCharsInWords*3) &&
 		shannonEntropy(s) >= 4.6 {
@@ -532,46 +454,10 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 	return true
 }
 
-// hasProviderIDExplicitBinarySuffix3290 reports whether a provider-ID-prefixed
-// token (call_, resp_, chatcmpl-, etc.) carries a binary Base64 suffix:
-// file magic, explicit NUL/control-heavy binary, or dense non-NUL invalid-UTF-8
-// binary (>=24 B with >=75% invalid UTF-8 & >=80% non-printable, or >=32 B
-// with >=66% invalid UTF-8 & >=75% non-printable), while preserving real
-// short alphanumeric call_/chatcmpl- IDs and pure-hex resp_/file_ IDs.
+// hasProviderIDExplicitBinarySuffix3290 delegates to the 3305 checker covering
+// 16..23 B dense invalid-UTF-8 binary suffixes in addition to >=24 B blobs.
 func hasProviderIDExplicitBinarySuffix3290(compact string) bool {
-	if !isKnownProviderIDPrefixToken(compact) {
-		return false
-	}
-	sep := strings.IndexAny(compact, "_-")
-	if sep < 0 || sep+12 > len(compact) {
-		return false
-	}
-	suffix := compact[sep+1:]
-	if len(suffix) < 12 || isPureHexString(suffix) || isPureHexOrHyphenHex(suffix) {
-		return false
-	}
-	dec, ok := decodeBoundedBase64(suffix)
-	if !ok {
-		return false
-	}
-	if hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec) {
-		return true
-	}
-	if len(dec) < 24 || utf8.Valid(dec) {
-		return false
-	}
-	nonPrintable := 0
-	for _, c := range dec {
-		if c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7e) {
-			continue
-		}
-		nonPrintable++
-	}
-	invalidUTF8 := countInvalidUTF8Bytes3265(dec)
-	if len(dec) >= 32 {
-		return invalidUTF8*3 >= len(dec)*2 && nonPrintable*4 >= len(dec)*3
-	}
-	return invalidUTF8*4 >= len(dec)*3 && nonPrintable*5 >= len(dec)*4
+	return hasProviderIDExplicitBinarySuffix3305(compact)
 }
 
 func isKnownPureHexProviderID3290(compact string) bool {
@@ -586,10 +472,8 @@ func isKnownPureHexProviderID3290(compact string) bool {
 	return isPureHexString(suffix) || isPureHexOrHyphenHex(suffix)
 }
 
-// shouldTrustMultilineWrappedBinary3290 decides whether a decoded non-text
-// multi-line Base64 run should arm Strict opaque_binary_base64 blocking. It
-// covers narrow uniform line widths (2, 3, 4, 6, 8+) and uneven wraps >= 40 B
-// while keeping stacked benign identifiers and prose free of false positives.
+// shouldTrustMultilineWrappedBinary3290 delegates to the 3305 multiline
+// wrapped-binary classifier covering width-1 and TitleCase width-2 stacks.
 func shouldTrustMultilineWrappedBinary3290(
 	lines []string,
 	decoded []byte,
@@ -597,39 +481,7 @@ func shouldTrustMultilineWrappedBinary3290(
 	allWordOrSnake bool,
 	allOrdinaryProse bool,
 ) bool {
-	if hasPadOrStdSym || hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
-		return true
-	}
-	if len(lines) < 2 {
-		return false
-	}
-	firstLen := len(lines[0])
-	uniformAll := firstLen >= 2
-	for idx, ln := range lines {
-		if idx < len(lines)-1 && len(ln) != firstLen {
-			uniformAll = false
-			break
-		}
-		if idx == len(lines)-1 && len(ln) > firstLen {
-			uniformAll = false
-			break
-		}
-	}
-	// Very narrow uniform chunks (2..3 chars across >=8 lines) never occur as
-	// ordinary identifier lists.
-	if uniformAll && firstLen <= 3 && len(lines) >= 8 && !allOrdinaryProse && len(decoded) >= minShortRawURLBinaryAutoBlockBytes {
-		return true
-	}
-	if allWordOrSnake {
-		return false
-	}
-	if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
-		return true
-	}
-	uniformShort := uniformAll && ((firstLen >= 16 && len(lines) >= 2) ||
-		(firstLen >= 8 && len(lines) >= 3) ||
-		(firstLen >= 2 && len(lines) >= 4))
-	return uniformShort && len(decoded) >= minShortRawURLBinaryAutoBlockBytes
+	return shouldTrustMultilineWrappedBinary3305(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse)
 }
 
 // isStrictDataURIDelimiterPrefixRune3290 reports whether r is any ASCII or
@@ -681,7 +533,7 @@ func trimRightDataURIWrapperRunes3290(s string, trimSentencePunct bool) string {
 		last := s[len(s)-1]
 		if last < 0x80 {
 			switch last {
-			case '\'', '"', '<', '>', ')', ']', '}', '`', '|':
+			case '\'', '"', '<', '>', ')', ']', '}', '`', '|', '^':
 				s = s[:len(s)-1]
 				continue
 			case '.', '!', '?', ';', ',', ':':
@@ -703,92 +555,4 @@ func trimRightDataURIWrapperRunes3290(s string, trimSentencePunct bool) string {
 		break
 	}
 	return s
-}
-
-// isValidUnwrappedBase64RunContinuation3290 extends unwrapped data:;base64,
-// lookahead to prevent 1-char, 2-char, and TitleCase Base64-decodable chunks
-// (e.g. 16+ "Im lm" pairs before an encoded secret) from exhausting the
-// lookahead window via isOrdinaryProseWord, while still stopping cleanly on
-// ordinary trailing English prose ("is a greeting.", "JSON is the output format.").
-func isValidUnwrappedBase64RunContinuation3290(
-	s string,
-	tokEnd, limit int,
-	prev byte,
-	firstUnesc string,
-	firstWasOrdinaryProse bool,
-) bool {
-	var joined strings.Builder
-	joined.WriteString(firstUnesc)
-	hasNonProse := !firstWasOrdinaryProse
-	singleCharCount := 0
-	shortChunkCount := 0
-	titleCaseCount := 0
-	if len(firstUnesc) == 1 {
-		singleCharCount = 1
-	}
-	if len(firstUnesc) <= 2 {
-		shortChunkCount = 1
-	}
-	if len(firstUnesc) >= 2 && firstUnesc[0] >= 'A' && firstUnesc[0] <= 'Z' {
-		titleCaseCount = 1
-	}
-	pos := tokEnd
-
-	for step := 1; step < maxLenientUnwrappedLookaheadTokens3290; step++ {
-		tok, nextPos, trimmedRight, ok := peekUnwrappedBase64RunToken(s, pos, limit, prev)
-		if !ok {
-			return false
-		}
-		unesc := unescapePercentIfNeeded(tok)
-		if unesc == "" || joined.Len()+len(unesc) > maxLenientUnwrappedLookaheadBytes3290 {
-			return false
-		}
-		if len(unesc) == 1 {
-			singleCharCount++
-			if singleCharCount >= 4 {
-				hasNonProse = true
-			}
-		}
-		if len(unesc) <= 2 {
-			shortChunkCount++
-		}
-		if len(unesc) >= 2 && unesc[0] >= 'A' && unesc[0] <= 'Z' {
-			titleCaseCount++
-		}
-		if !isOrdinaryProseWord(unesc) {
-			hasNonProse = true
-		}
-		joined.WriteString(unesc)
-		cand := joined.String()
-
-		if strings.ContainsRune(unesc, '=') {
-			if hasValidTrailingBase64Pad(cand) {
-				if _, decOK := decodeBoundedBase64(cand); decOK {
-					return true
-				}
-			}
-			if unesc == "=" && len(cand)%4 == 3 && !trimmedRight {
-				pos = nextPos
-				continue
-			}
-			return false
-		}
-		if len(cand)%4 == 0 {
-			if hasNonProse || (len(cand) >= 8 && (shortChunkCount >= 4 || titleCaseCount >= 4)) {
-				if dec, decOK := decodeBoundedBase64(cand); decOK {
-					if isValidAuditableTextBytes(dec) {
-						return true
-					}
-					if singleCharCount >= 4 && isShortLineBinaryContinuation(cand, dec) {
-						return true
-					}
-				}
-			}
-		}
-		if trimmedRight {
-			return false
-		}
-		pos = nextPos
-	}
-	return false
 }

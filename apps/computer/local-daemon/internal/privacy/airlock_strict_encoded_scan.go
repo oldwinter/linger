@@ -15,6 +15,7 @@ const (
 type inspectionDataURICandidate struct {
 	raw               string
 	strictWrapperKind byte
+	oversizedBase64   bool
 }
 
 // appendStringEncodedInspectionSlots inspects all data: URI headers/bodies
@@ -31,6 +32,9 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 	if depth <= maxBase64DecodeDepth && hasZeroWidthFormatRune(raw) {
 		if stripped := stripZeroWidthFormatRunes(raw); stripped != "" && stripped != raw {
 			appendStringEncodedInspectionSlotsNormalized(stripped, depth, trusted, slots)
+		}
+		if nlNorm, hasLineSep := normalizeUnicodeLineSeparatorsToNewline3305(raw); hasLineSep && nlNorm != "" && nlNorm != raw {
+			appendStringEncodedInspectionSlotsNormalized(nlNorm, depth, trusted, slots)
 		}
 	}
 	appendStringEncodedInspectionSlotsNormalized(raw, depth, trusted, slots)
@@ -50,8 +54,23 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+	if cand.oversizedBase64 {
+		if trusted != nil {
+			trusted(strictOversizedBase64RecordKind, "oversized_base64")
+		}
+		return
+	}
 	raw := cand.raw
 	collectDataURIParameterSlots(raw, trusted, slots)
+	if beforeFrag, frag, hasFrag := strings.Cut(raw, "#"); hasFrag && frag != "" {
+		appendReadOnlyTextSlot(frag, false, slots)
+		if depth < maxBase64DecodeDepth {
+			appendStringEncodedInspectionSlotsDepth(frag, depth+1, trusted, slots)
+		}
+		if beforeFrag != "" {
+			raw = beforeFrag
+		}
+	}
 	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
 		if depth < maxBase64DecodeDepth {
 			appendStringEncodedInspectionSlotsDepth(payload, depth+1, trusted, slots)
@@ -148,6 +167,7 @@ func appendDecodedTextInspectionSlots(decodedText string, depth int, trusted opa
 		appendReadOnlyTextSlot(unescaped, false, slots)
 		appendStringEncodedInspectionSlotsDepth(unescaped, depth, trusted, slots)
 	}
+	appendDecodedPercentSlotsDepth3305(decodedText, depth, trusted, slots)
 	appendStringEncodedInspectionSlotsDepth(decodedText, depth, trusted, slots)
 	appendNestedJSONReadOnlySlots(decodedText, 0, trusted, slots)
 }
@@ -231,7 +251,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		}
 		if isOrdinaryProseWord(cand) || isUUIDShape(cand) || isGitSHAShape(cand) ||
 			isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) ||
-			isCamelCaseCodeIdentifier(cand) {
+			isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) {
 			return false
 		}
 		candidates++
@@ -442,6 +462,8 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			closeDelim = '}'
 		case '|':
 			closeDelim = '|'
+		case '^':
+			closeDelim = '^'
 		}
 		closeRune := rune(0)
 		if closeDelim == 0 && prevRune >= 0x80 {
@@ -449,6 +471,7 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 		}
 		j := i + 5
 		strictWrap := byte(0)
+		oversized := false
 		if closeDelim != 0 {
 			seenComma := false
 			commaIdx := -1
@@ -477,7 +500,7 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 						j++
 						continue
 					}
-					if prev == '[' || prev == '{' || prev == '`' || prev == '|' {
+					if prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^' {
 						strictWrap = prev
 					}
 					break
@@ -485,14 +508,14 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 				j++
 			}
 			if seenComma && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
-				j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, closeDelim, prev)
-				if (prev == '[' || prev == '{' || prev == '`' || prev == '|') && j < n && s[j] == closeDelim {
+				j, oversized = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, closeDelim, prev)
+				if (prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^') && j < n && s[j] == closeDelim {
 					strictWrap = prev
 				}
 			}
 			cand := trimRightDataURIWrapperRunes3290(s[i:j], false)
 			if len(cand) > 5 {
-				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})
+				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
 			}
 			i = j
 			if i < n && s[i] == closeDelim {
@@ -517,7 +540,7 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			j++
 		}
 		if commaIdx >= 0 && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
-			j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)
+			j, oversized = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)
 		}
 		cand := s[i:j]
 		if isStrictDataURIDelimiterPrefixRune3290(prevRune) {
@@ -531,7 +554,7 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			cand = trimRightDataURIWrapperRunes3290(cand, false)
 		}
 		if len(cand) > 5 {
-			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})
+			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
 		}
 		i = j
 		if closeRune != 0 && i < n && s[i] >= 0x80 {
@@ -544,6 +567,9 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 }
 
 func stringHasStrictOpaqueDataURI(s string) bool {
+	if !mayContainDataSchemeAfterNormalize3305(s) {
+		return false
+	}
 	if rawStrictOpaqueDataURI(s) {
 		return true
 	}
@@ -577,9 +603,15 @@ func rawStrictOpaqueDataURI(s string) bool {
 }
 
 func isStrictOpaqueInspectionDataURI(cand inspectionDataURICandidate) bool {
+	if cand.oversizedBase64 {
+		return true
+	}
 	header, payload, found := strings.Cut(cand.raw[5:], ",")
 	if !found {
 		return false
+	}
+	if hasStrictDisallowedDataURIHeaderParams3305(header) {
+		return true
 	}
 	parts := strings.Split(header, ";")
 	base := strings.TrimSpace(parts[0])

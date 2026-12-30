@@ -392,16 +392,17 @@ func TestAirlockIssue3120R4EmbeddedDataURIAndUnicodeEscapes(t *testing.T) {
 
 	t.Run("positive_rfc2397_prose_preserved_untouched", func(t *testing.T) {
 		t.Parallel()
-		for _, prose := range []string{
-			"Data:text/plain; note=one, two words",
-			"data:text/plain;base64;note=one,SGk=",
-			"data:text/plain;note=one,hello>",
-			"data:text/plain;char%73et=utf-8,caf%C3%A9",
-		} {
+		for _, prose := range []string{"Data:text/plain; note=one, two words", "data:text/plain;char%73et=utf-8,caf%C3%A9"} {
 			body := chatMessagesBody(map[string]any{"role": "user", "content": prose})
 			wantRaw, _ := encodeCanonicalJSON(body)
 			assertExactUpstreamBodyBothTransports(t, PolicyModeStrict, "/v1/chat/completions", body, string(wantRaw))
 			assertExactUpstreamBodyBothTransports(t, PolicyModeStandard, "/v1/chat/completions", body, string(wantRaw))
+		}
+		for _, covert := range []string{"data:text/plain;base64;note=one,SGk=", "data:text/plain;note=one,hello>"} {
+			body := chatMessagesBody(map[string]any{"role": "user", "content": covert})
+			wantRaw, _ := encodeCanonicalJSON(body)
+			assertExactUpstreamBodyBothTransports(t, PolicyModeStandard, "/v1/chat/completions", body, string(wantRaw))
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", body)
 		}
 	})
 }
@@ -978,8 +979,11 @@ func TestAirlockIssue3120R2DatedModelsTimestampsScalingAndProseBase64(t *testing
 
 	t.Run("non_final_base64_prose_trailing_punctuation_allowed_and_secrets_blocked", func(t *testing.T) {
 		t.Parallel()
-		benign := chatMessagesBody(map[string]any{"role": "user", "content": "Read data:text/plain;base64;note=one,SGk=."})
-		assertAllowedCleanBothTransports(t, PolicyModeStrict, "/v1/chat/completions", benign)
+		cleanCharset := chatMessagesBody(map[string]any{"role": "user", "content": "Read <data:text/plain;charset=utf-8;base64,SGk=>."})
+		assertAllowedCleanBothTransports(t, PolicyModeStrict, "/v1/chat/completions", cleanCharset)
+		nonFinal := chatMessagesBody(map[string]any{"role": "user", "content": "Read data:text/plain;base64;note=one,SGk=."})
+		assertAllowedCleanBothTransports(t, PolicyModeStandard, "/v1/chat/completions", nonFinal)
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", nonFinal)
 		for _, tc := range []struct{ content, leak string }{
 			{"Read data:application/pdf;base64;note=one," + pdfB64 + ".", ""},
 			{"Read data:text/plain;base64;note=one," + pdfB64 + ".", ""},
