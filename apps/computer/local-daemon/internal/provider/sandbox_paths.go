@@ -25,6 +25,34 @@ func appendManagedRuntimeToolReadOnlyPaths(readOnlyPaths []string, spec Operatio
 	return appendExistingReadOnlyPath(readOnlyPaths, webAccessCfg)
 }
 
+// appendCodexManagedReadOnlyPaths appends Linger-projected Codex configuration,
+// hook, and rule paths under runtimeHomePath to ReadOnlyPaths on platforms
+// whose OS sandbox supports per-file read-only rules inside a writable
+// directory without stripping parent directory rights:
+//
+//   - darwin (Seatbelt) and windows (NTFS DACL): seal existing config.toml,
+//     hooks.json, rules, and .linger-config paths under CODEX_HOME while
+//     preserving sibling runtime writes inside CODEX_HOME.
+//   - linux (Landlock): intentionally omitted in non-readOnlySweep mode because
+//     Landlock's addAllowedTree omits every strict ancestor of any excluded
+//     ReadOnlyPaths entry, which strips writeDir | readDir from CODEX_HOME
+//     (breaking sibling file creation, atomic renames, and readdir). Linux
+//     Landlock/bwrap per-file sealing is tracked alongside Claude in issue
+//     #2903. Read-only sweeps continue to seal the entire runtimeHomePath.
+func appendCodexManagedReadOnlyPaths(readOnlyPaths []string, goos, runtimeHomePath string) []string {
+	if goos == "linux" {
+		return readOnlyPaths
+	}
+	cleanHome, ok := cleanAbsoluteSandboxCandidate(runtimeHomePath)
+	if !ok {
+		return readOnlyPaths
+	}
+	for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
+		readOnlyPaths = appendExistingReadOnlyPath(readOnlyPaths, filepath.Join(cleanHome, rel))
+	}
+	return readOnlyPaths
+}
+
 // appendClaudeSettingsReadOnlyPaths appends Claude Code user settings paths to
 // ReadOnlyPaths on platforms whose OS sandbox supports per-file read-only rules
 // inside a writable directory without stripping parent directory rights:

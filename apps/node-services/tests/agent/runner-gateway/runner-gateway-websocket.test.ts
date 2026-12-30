@@ -641,6 +641,120 @@ describe("Runner Gateway WebSocket", () => {
     );
   });
 
+  it.each(["send_callback_error", "socket_not_open"] as const)(
+    "tears down cleanly without onSessionError when a peer crashes mid-send during frame draining (%s)",
+    async (failureMode) => {
+      const onSessionError = vi.fn();
+      const fixture = await startFixture({ onSessionError });
+      const accept = fixture.gateway.acceptConnection.bind(fixture.gateway);
+      vi.spyOn(fixture.gateway, "acceptConnection").mockImplementationOnce(
+        async (principal, frame, peer, options) => {
+          const connection = await accept(principal, frame, peer, options);
+          const originalReceive = connection.receive.bind(connection);
+          connection.receive = async (envelope) => {
+            if (envelope.type === "runner.heartbeat") {
+              const serverSocket = (
+                peer as unknown as {
+                  webSocket: {
+                    readyState: number;
+                    send: (
+                      data: string,
+                      callback?: (error?: Error) => void,
+                    ) => void;
+                  };
+                }
+              ).webSocket;
+              if (failureMode === "send_callback_error") {
+                vi.spyOn(serverSocket, "send").mockImplementationOnce(
+                  (_data, callback) => {
+                    callback?.(new Error("EPIPE"));
+                  },
+                );
+              } else {
+                Object.defineProperty(serverSocket, "readyState", {
+                  value: WebSocket.CLOSING,
+                  configurable: true,
+                });
+              }
+              await peer.send({
+                type: "runner.reconciled",
+                protocol_version: "2",
+                runner_id: "runner-local",
+                connection_epoch: 1,
+              });
+            }
+            return originalReceive(envelope);
+          };
+          return connection;
+        },
+      );
+      const socket = new WebSocket(fixture.url, {
+        headers: { Authorization: "Bearer runner-secret" },
+      });
+      const incoming = messages(socket);
+      await opened(socket);
+      socket.send(JSON.stringify(hello()));
+      expect((await incoming.next()).value).toMatchObject({
+        type: "runner.welcome",
+      });
+      const closed = onceClosed(socket);
+      socket.send(JSON.stringify(heartbeatFrame()));
+      await closed;
+      await vi.waitFor(
+        async () => {
+          expect(await serverConnectionCount(fixture.server)).toBe(0);
+          expect(
+            fixture.gateway.isLocalComputerExecutionReady("runner-local"),
+          ).toBe(false);
+        },
+        { timeout: 2_500 },
+      );
+      expect(onSessionError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still reports non-transport errors thrown by receive(envelope) to onSessionError", async () => {
+    const onSessionError = vi.fn();
+    const fixture = await startFixture({ onSessionError });
+    const boom = new Error("unexpected receive handler failure");
+    const accept = fixture.gateway.acceptConnection.bind(fixture.gateway);
+    vi.spyOn(fixture.gateway, "acceptConnection").mockImplementationOnce(
+      async (principal, frame, peer, options) => {
+        const connection = await accept(principal, frame, peer, options);
+        const originalReceive = connection.receive.bind(connection);
+        connection.receive = async (envelope) => {
+          if (envelope.type === "runner.heartbeat") {
+            throw boom;
+          }
+          return originalReceive(envelope);
+        };
+        return connection;
+      },
+    );
+    const socket = new WebSocket(fixture.url, {
+      headers: { Authorization: "Bearer runner-secret" },
+    });
+    const incoming = messages(socket);
+    await opened(socket);
+    socket.send(JSON.stringify(hello()));
+    expect((await incoming.next()).value).toMatchObject({
+      type: "runner.welcome",
+    });
+    const closed = onceClosed(socket);
+    socket.send(JSON.stringify(heartbeatFrame()));
+    expect(await closed).toMatchObject({
+      code: 1011,
+      reason: "Runner service failure",
+    });
+    expect(onSessionError).toHaveBeenCalledWith(
+      boom,
+      expect.objectContaining({
+        computerId: "runner-local",
+        phase: "runner.heartbeat",
+      }),
+    );
+  });
+
   it("replays large tool output and settles both Agents on a shared Computer connection", async () => {
     const fixture = await startFixture();
     const agentIds = ["agent-reviewer", "agent-helper"];

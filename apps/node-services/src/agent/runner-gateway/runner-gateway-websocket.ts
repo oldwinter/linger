@@ -723,6 +723,16 @@ export class RunnerSocketSession {
     if (this.#closed) {
       return;
     }
+    if (
+      error instanceof RunnerWebSocketTransportError &&
+      error.socket === this.#webSocket
+    ) {
+      // Peer crashed or closed mid-send during frame draining; tear down the
+      // dead transport cleanly without reporting a fatal session error.
+      this.#finish();
+      this.#webSocket.terminate();
+      return;
+    }
     this.#onError?.(error, {
       computerId: this.#credential.runnerId,
       phase: this.#processingFrame?.type ?? "session.transport",
@@ -842,14 +852,22 @@ export class WebSocketPeer implements RunnerGatewayPeer {
       throw new Error(reason);
     }
     if (this.webSocket.readyState !== WebSocket.OPEN) {
-      throw new Error("Runner WebSocket is closed");
+      throw new RunnerWebSocketTransportError(
+        "Runner WebSocket is closed",
+        this.webSocket,
+      );
     }
     let sent: Promise<void> | undefined;
     const write = () => {
       sent = new Promise<void>((resolve, reject) => {
         this.webSocket.send(JSON.stringify(envelope), (error) => {
           if (error) {
-            reject(new Error("Runner WebSocket send failed"));
+            reject(
+              new RunnerWebSocketTransportError(
+                "Runner WebSocket send failed",
+                this.webSocket,
+              ),
+            );
             return;
           }
           resolve();
@@ -880,6 +898,14 @@ export class WebSocketPeer implements RunnerGatewayPeer {
 }
 
 class RunnerCredentialScopeError extends Error {}
+class RunnerWebSocketTransportError extends Error {
+  constructor(
+    message: string,
+    readonly socket: RunnerSocket,
+  ) {
+    super(message);
+  }
+}
 
 const assertCredentialClaims = (
   credential: RunnerGatewayCredential,
