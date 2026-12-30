@@ -261,8 +261,10 @@ func (s *Store) flushRemoveHostRollbackUnderIOMu(snap removeHostRollbackSnapshot
 					s.roomOrgs = map[string]RoomSidebarOrganization{}
 				}
 				restoredAny := false
+				skippedAny := false
 				for key, org := range snap.removedRoomOrgs {
 					if s.roomOrgScopeRev[key] != snap.removedRoomOrgRevs[key] {
+						skippedAny = true
 						continue
 					}
 					if _, exists := s.roomOrgs[key]; !exists {
@@ -272,12 +274,14 @@ func (s *Store) flushRemoveHostRollbackUnderIOMu(snap removeHostRollbackSnapshot
 					}
 				}
 				if restoredAny {
-					if !snap.prevRoomOrgsDirty && s.roomOrgsRev == snap.myRoomOrgsRev {
+					if !skippedAny && !snap.prevRoomOrgsDirty && s.roomOrgsRev == snap.myRoomOrgsRev {
 						s.roomOrgsDirty = false
 					} else {
 						s.roomOrgsDirty = true
 					}
 					s.roomOrgsRev++
+				} else if skippedAny {
+					s.roomOrgsDirty = true
 				}
 			}
 		}

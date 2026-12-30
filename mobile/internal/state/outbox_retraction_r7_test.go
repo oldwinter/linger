@@ -452,120 +452,230 @@ func TestV2R7CCloseFencesPausedUpdateHostRTTAfterTenants403(t *testing.T) {
 func TestV2R7DSecretsSetHookWaitingOnCloseNeverDeadlocksInWaitAllClosingWorkspaceScopes(t *testing.T) {
 	t.Parallel()
 
-	srv, err := testutil.NewFakeServer(false)
-	if err != nil {
-		t.Fatalf("NewFakeServer: %v", err)
-	}
-	t.Cleanup(srv.Close)
+	t.Run("valid_renewal_with_deferred_teardown_releases_closing_scopes_before_secrets_set", func(t *testing.T) {
+		t.Parallel()
 
-	const secretA = "SECRET_A_R7D"
-	upstreamURL, _ := url.Parse(srv.URL)
-	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_r7d":
-			http.SetCookie(w, &http.Cookie{
-				Name:  api.SessionCookieName,
-				Value: "renewed_cookie_r7d",
-				Path:  "/",
-			})
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(api.Message{
-				ID: "msg_a_r7d", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
-			})
-			return
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_b_r7d":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"expired"}}`))
-			return
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
 		}
-		rp.ServeHTTP(w, r)
-	}))
-	t.Cleanup(proxy.Close)
+		t.Cleanup(srv.Close)
 
-	dataDir := t.TempDir()
-	rawPrefs := config.NewMemoryPreferencesBackend()
-	rawSecrets := config.NewMemorySecretsBackend()
-	secrets := &hookedSecretsBackend{inner: rawSecrets}
-	cfgStore := config.NewStore(rawPrefs, secrets)
-	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dataDir})
-	closed := false
-	t.Cleanup(func() {
-		if !closed {
-			st.Close()
-		}
-	})
+		const secretA = "SECRET_A_R7D"
+		upstreamURL, _ := url.Parse(srv.URL)
+		rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_r7d":
+				http.SetCookie(w, &http.Cookie{
+					Name:  api.SessionCookieName,
+					Value: "renewed_cookie_r7d",
+					Path:  "/",
+				})
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.Message{
+					ID: "msg_a_r7d", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
+				})
+				return
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_b_r7d":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			rp.ServeHTTP(w, r)
+		}))
+		t.Cleanup(proxy.Close)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
-		t.Fatalf("LoginDirect: %v", err)
-	}
-	waitInitialConnectSettled(t, ctx, st)
-
-	scope := st.OutboxSession().Scope
-	msgA := api.Message{ID: "msg_a_r7d", TenantID: "ten_1", RoomID: "room_general", RawMessage: secretA, MessageKind: "text"}
-	if err := st.Cache().UpsertMessages(ctx, []api.Message{msgA}); err != nil {
-		t.Fatalf("UpsertMessages: %v", err)
-	}
-	qA := InlineQuote{MessageID: "msg_a_r7d", Text: "> Alice:\n> " + secretA, SourceText: "> Alice:\n> " + secretA}
-	qB := InlineQuote{MessageID: "msg_b_r7d", Text: "> Bob:\n> KEEP_B_R7D", SourceText: "> Bob:\n> KEEP_B_R7D"}
-	st.mu.Lock()
-	st.online = false
-	st.mu.Unlock()
-	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\n"+qB.Text+"\n\nkeep outbox r7d", nil, nil, SendMessageOptions{
-		InlineQuotes: []InlineQuote{qA, qB},
-	}); err != nil {
-		t.Fatalf("offline enqueue: %v", err)
-	}
-	st.SetDraftWithMetaFor(ctx, "room_general", qA.Text+"\n\nkeep draft r7d", "msg_a_r7d", []InlineQuote{qA})
-	st.mu.Lock()
-	st.online = true
-	st.mu.Unlock()
-
-	var (
-		armed         atomic.Bool
-		secretHookHit atomic.Bool
-		closeReturned atomic.Bool
-		closeTimedOut atomic.Bool
-		closeOnce     sync.Once
-	)
-	secrets.mu.Lock()
-	secrets.onSet = func(key string) {
-		if !armed.Load() || !strings.HasSuffix(key, ":credential") {
-			return
-		}
-		secretHookHit.Store(true)
-		closeOnce.Do(func() {
-			done := make(chan struct{})
-			go func() {
+		dataDir := t.TempDir()
+		rawPrefs := config.NewMemoryPreferencesBackend()
+		rawSecrets := config.NewMemorySecretsBackend()
+		secrets := &hookedSecretsBackend{inner: rawSecrets}
+		cfgStore := config.NewStore(rawPrefs, secrets)
+		st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dataDir})
+		closed := false
+		t.Cleanup(func() {
+			if !closed {
 				st.Close()
-				closed = true
-				close(done)
-			}()
-			select {
-			case <-done:
-				closeReturned.Store(true)
-			case <-time.After(4 * time.Second):
-				closeTimedOut.Store(true)
 			}
 		})
-	}
-	secrets.mu.Unlock()
 
-	armed.Store(true)
-	_, _ = st.DrainMessageOutbox(ctx)
-	armed.Store(false)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st)
 
-	if !secretHookHit.Load() {
-		t.Fatal("expected deferred SecretsBackend.Set hook to fire")
-	}
-	if closeTimedOut.Load() || !closeReturned.Load() {
-		t.Fatal("R7 D regression: Close() deadlocked inside SecretsBackend.Set hook waiting on waitAllClosingWorkspaceScopes")
-	}
-	dbPath := filepath.Join(dataDir, "cache", "workspaces-v1", scope+".sqlite")
-	assertReopenedSQLiteScrubbedA(t, ctx, dbPath, "room_general", "msg_a_r7d", secretA, "keep draft r7d", "keep outbox r7d")
+		scope := st.OutboxSession().Scope
+		msgA := api.Message{ID: "msg_a_r7d", TenantID: "ten_1", RoomID: "room_general", RawMessage: secretA, MessageKind: "text"}
+		if err := st.Cache().UpsertMessages(ctx, []api.Message{msgA}); err != nil {
+			t.Fatalf("UpsertMessages: %v", err)
+		}
+		qA := InlineQuote{MessageID: "msg_a_r7d", Text: "> Alice:\n> " + secretA, SourceText: "> Alice:\n> " + secretA}
+		qB := InlineQuote{MessageID: "msg_b_r7d", Text: "> Bob:\n> KEEP_B_R7D", SourceText: "> Bob:\n> KEEP_B_R7D"}
+		st.mu.Lock()
+		st.online = false
+		st.mu.Unlock()
+		if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\n"+qB.Text+"\n\nkeep outbox r7d", nil, nil, SendMessageOptions{
+			InlineQuotes: []InlineQuote{qA, qB},
+		}); err != nil {
+			t.Fatalf("offline enqueue: %v", err)
+		}
+		st.SetDraftWithMetaFor(ctx, "room_general", qA.Text+"\n\nkeep draft r7d", "msg_a_r7d", []InlineQuote{qA})
+		st.mu.Lock()
+		st.online = true
+		// Queue a deferred workspace teardown barrier to verify flushPostDrainEffects
+		// releases closingWorkspaceScopes strictly before invoking SecretsBackend.Set.
+		dummyDone := make(chan struct{})
+		dummyCache, cErr := cache.OpenWith(ctx, ":memory:", cache.NewFastTestOpener())
+		if cErr != nil {
+			st.mu.Unlock()
+			t.Fatalf("open dummy cache: %v", cErr)
+		}
+		if st.closingWorkspaceScopes == nil {
+			st.closingWorkspaceScopes = map[string][]chan struct{}{}
+		}
+		st.closingWorkspaceScopes["r7d_deferred_scope"] = append(st.closingWorkspaceScopes["r7d_deferred_scope"], dummyDone)
+		st.pendingPostDrainTeardowns = append(st.pendingPostDrainTeardowns, workspaceTeardown{
+			oldCache:  dummyCache,
+			scope:     "r7d_deferred_scope",
+			closeDone: dummyDone,
+		})
+		st.mu.Unlock()
+
+		var (
+			armed         atomic.Bool
+			secretHookHit atomic.Bool
+			closeReturned atomic.Bool
+			closeTimedOut atomic.Bool
+			closeOnce     sync.Once
+		)
+		secrets.mu.Lock()
+		secrets.onSet = func(key string) {
+			if !armed.Load() || !strings.HasSuffix(key, ":credential") {
+				return
+			}
+			secretHookHit.Store(true)
+			closeOnce.Do(func() {
+				done := make(chan struct{})
+				go func() {
+					st.Close()
+					closed = true
+					close(done)
+				}()
+				select {
+				case <-done:
+					closeReturned.Store(true)
+				case <-time.After(4 * time.Second):
+					closeTimedOut.Store(true)
+				}
+			})
+		}
+		secrets.mu.Unlock()
+
+		armed.Store(true)
+		_, _ = st.DrainMessageOutbox(ctx)
+		armed.Store(false)
+
+		if !secretHookHit.Load() {
+			t.Fatal("expected deferred SecretsBackend.Set hook to fire")
+		}
+		if closeTimedOut.Load() || !closeReturned.Load() {
+			t.Fatal("R7 D regression: Close() deadlocked inside SecretsBackend.Set hook waiting on waitAllClosingWorkspaceScopes")
+		}
+		dbPath := filepath.Join(dataDir, "cache", "workspaces-v1", scope+".sqlite")
+		assertReopenedSQLiteScrubbedA(t, ctx, dbPath, "room_general", "msg_a_r7d", secretA, "keep draft r7d", "keep outbox r7d")
+	})
+
+	t.Run("expired_401_skips_stale_secret_and_scrubs_cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+
+		const secretA = "SECRET_A_R7D_401"
+		upstreamURL, _ := url.Parse(srv.URL)
+		rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_r7d_401":
+				http.SetCookie(w, &http.Cookie{
+					Name:  api.SessionCookieName,
+					Value: "renewed_cookie_r7d_401",
+					Path:  "/",
+				})
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.Message{
+					ID: "msg_a_r7d_401", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
+				})
+				return
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_b_r7d_401":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"expired"}}`))
+				return
+			}
+			rp.ServeHTTP(w, r)
+		}))
+		t.Cleanup(proxy.Close)
+
+		dataDir := t.TempDir()
+		rawPrefs := config.NewMemoryPreferencesBackend()
+		rawSecrets := config.NewMemorySecretsBackend()
+		secrets := &hookedSecretsBackend{inner: rawSecrets}
+		cfgStore := config.NewStore(rawPrefs, secrets)
+		st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dataDir})
+		t.Cleanup(st.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st)
+
+		scope := st.OutboxSession().Scope
+		msgA := api.Message{ID: "msg_a_r7d_401", TenantID: "ten_1", RoomID: "room_general", RawMessage: secretA, MessageKind: "text"}
+		if err := st.Cache().UpsertMessages(ctx, []api.Message{msgA}); err != nil {
+			t.Fatalf("UpsertMessages: %v", err)
+		}
+		qA := InlineQuote{MessageID: "msg_a_r7d_401", Text: "> Alice:\n> " + secretA, SourceText: "> Alice:\n> " + secretA}
+		qB := InlineQuote{MessageID: "msg_b_r7d_401", Text: "> Bob:\n> KEEP_B_R7D", SourceText: "> Bob:\n> KEEP_B_R7D"}
+		st.mu.Lock()
+		st.online = false
+		st.mu.Unlock()
+		if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\n"+qB.Text+"\n\nkeep outbox r7d_401", nil, nil, SendMessageOptions{
+			InlineQuotes: []InlineQuote{qA, qB},
+		}); err != nil {
+			t.Fatalf("offline enqueue: %v", err)
+		}
+		st.SetDraftWithMetaFor(ctx, "room_general", qA.Text+"\n\nkeep draft r7d_401", "msg_a_r7d_401", []InlineQuote{qA})
+		st.mu.Lock()
+		st.online = true
+		st.mu.Unlock()
+
+		var armed, secretHookHit atomic.Bool
+		secrets.mu.Lock()
+		secrets.onSet = func(key string) {
+			if armed.Load() && strings.HasSuffix(key, ":credential") {
+				secretHookHit.Store(true)
+			}
+		}
+		secrets.mu.Unlock()
+
+		armed.Store(true)
+		_, _ = st.DrainMessageOutbox(ctx)
+		armed.Store(false)
+
+		if secretHookHit.Load() {
+			t.Fatal("expected expired 401 renewal op to skip SecretsBackend.Set")
+		}
+		st.Close()
+		dbPath := filepath.Join(dataDir, "cache", "workspaces-v1", scope+".sqlite")
+		assertReopenedSQLiteScrubbedA(t, ctx, dbPath, "room_general", "msg_a_r7d_401", secretA, "keep draft r7d_401", "keep outbox r7d_401")
+	})
 }
 
 func TestV2R7GCloseOfStillVerifiedWorkspacePersistsRenewedCookieAndMatchingProof(t *testing.T) {

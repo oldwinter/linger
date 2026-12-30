@@ -492,6 +492,7 @@ func (c *Client) RunLocalArenaDebate(ctx context.Context, req LocalArenaDebateRe
 	if httpClient == nil {
 		httpClient = c.http
 	}
+	reqAuthEpoch := c.AuthEpoch()
 	start := time.Now()
 	resp, err := httpClient.Do(httpReq)
 	rtt := time.Since(start)
@@ -505,7 +506,7 @@ func (c *Client) RunLocalArenaDebate(ctx context.Context, req LocalArenaDebateRe
 	mode := c.mode
 	c.mu.Unlock()
 	if mode == AuthModeDirect {
-		c.captureSessionCookie(resp)
+		c.captureSessionCookieForEpoch(resp, reqAuthEpoch)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))

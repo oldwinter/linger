@@ -227,30 +227,31 @@ func (e *APIError) IsConflict() bool {
 
 // ClientConfig configures a unified Linger Mobile API client.
 type ClientConfig struct {
-	BaseURL               string
-	FallbackURL           string
-	RelayURL              string
-	RelayURLs             []string
-	RelaySPKIPins         map[string][]string
-	RelayStaticPublicKeys map[string]string
-	LANNoiseURLs          []string
-	VPNNoiseURLs          []string
-	HostPublicKey         string
-	PhonePrivateKey       []byte
-	PreferredRoute        string
-	Mode                  AuthMode
-	Token                 string
-	TLSFingerprint        string
-	AllowPlainHTTP        bool
-	Timeout               time.Duration
-	OnTokenChanged        func(newToken string)
-	OnRouteChanged        func(via, endpoint string)
-	OnRouteEvent          func(relaytransport.RouteEvent)
-	OnRTTUpdated          func(time.Duration)
-	OnRelayWelcome        func(relaytransport.WelcomePayload)
-	OnRelayWelcomeSeq     func(relaytransport.WelcomePayload, uint64, relaytransport.WelcomeSecuritySnapshot)
-	OnRelayApproved       func()
-	OnRelayRevoked        func(error)
+	BaseURL                 string
+	FallbackURL             string
+	RelayURL                string
+	RelayURLs               []string
+	RelaySPKIPins           map[string][]string
+	RelayStaticPublicKeys   map[string]string
+	LANNoiseURLs            []string
+	VPNNoiseURLs            []string
+	HostPublicKey           string
+	PhonePrivateKey         []byte
+	PreferredRoute          string
+	Mode                    AuthMode
+	Token                   string
+	TLSFingerprint          string
+	AllowPlainHTTP          bool
+	Timeout                 time.Duration
+	OnTokenChanged          func(newToken string)
+	OnTokenChangedWithEpoch func(newToken string, authEpoch uint64)
+	OnRouteChanged          func(via, endpoint string)
+	OnRouteEvent            func(relaytransport.RouteEvent)
+	OnRTTUpdated            func(time.Duration)
+	OnRelayWelcome          func(relaytransport.WelcomePayload)
+	OnRelayWelcomeSeq       func(relaytransport.WelcomePayload, uint64, relaytransport.WelcomeSecuritySnapshot)
+	OnRelayApproved         func()
+	OnRelayRevoked          func(error)
 }
 
 // Client is a thread-safe HTTP/SSE client for Companion Gateway, Direct TeamHub,
@@ -281,9 +282,11 @@ type Client struct {
 	routeSeq                 uint64
 	mode                     AuthMode
 	token                    string
+	authEpoch                uint64
 	tlsFingerprint           string
 	allowPlainHTTP           bool
 	onTokenChanged           func(string)
+	onTokenChangedEpoch      func(string, uint64)
 	onRouteChanged           func(via, endpoint string)
 	onRouteEvent             func(relaytransport.RouteEvent)
 	onRTTUpdated             func(time.Duration)
@@ -384,21 +387,23 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		primaryURL:        primary,
-		fallbackURL:       fallback,
-		vpnURLs:           vpnURLs,
-		preferredRoute:    relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
-		token:             cfg.Token,
-		tlsFingerprint:    cfg.TLSFingerprint,
-		allowPlainHTTP:    cfg.AllowPlainHTTP,
-		onTokenChanged:    cfg.OnTokenChanged,
-		onRouteChanged:    cfg.OnRouteChanged,
-		onRouteEvent:      cfg.OnRouteEvent,
-		onRTTUpdated:      cfg.OnRTTUpdated,
-		onRelayWelcome:    cfg.OnRelayWelcome,
-		onRelayWelcomeSeq: cfg.OnRelayWelcomeSeq,
-		routeSeqClock:     &atomic.Uint64{},
-		transport:         transport,
+		primaryURL:          primary,
+		fallbackURL:         fallback,
+		vpnURLs:             vpnURLs,
+		preferredRoute:      relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
+		token:               cfg.Token,
+		authEpoch:           1,
+		tlsFingerprint:      cfg.TLSFingerprint,
+		allowPlainHTTP:      cfg.AllowPlainHTTP,
+		onTokenChanged:      cfg.OnTokenChanged,
+		onTokenChangedEpoch: cfg.OnTokenChangedWithEpoch,
+		onRouteChanged:      cfg.OnRouteChanged,
+		onRouteEvent:        cfg.OnRouteEvent,
+		onRTTUpdated:        cfg.OnRTTUpdated,
+		onRelayWelcome:      cfg.OnRelayWelcome,
+		onRelayWelcomeSeq:   cfg.OnRelayWelcomeSeq,
+		routeSeqClock:       &atomic.Uint64{},
+		transport:           transport,
 	}
 	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg, c)
 	if err != nil {
@@ -940,6 +945,7 @@ func (c *Client) doJSONWithStatus(ctx context.Context, client *http.Client, meth
 	if err != nil {
 		return 0, err
 	}
+	reqAuthEpoch := c.AuthEpoch()
 	req, err := c.buildRequest(ctx, method, fullURL, bodyReader, mergedHeaders)
 	if err != nil {
 		return 0, err
@@ -959,7 +965,7 @@ func (c *Client) doJSONWithStatus(ctx context.Context, client *http.Client, meth
 	c.mu.Unlock()
 
 	if mode == AuthModeDirect {
-		c.captureSessionCookie(resp)
+		c.captureSessionCookieForEpoch(resp, reqAuthEpoch)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))
@@ -1050,15 +1056,6 @@ func (c *Client) OpenSSE(ctx context.Context, path string) (*http.Response, erro
 		return nil, parseAPIError(resp.StatusCode, raw)
 	}
 	return resp, nil
-}
-
-func (c *Client) captureSessionCookie(resp *http.Response) {
-	for _, ck := range resp.Cookies() {
-		if ck.Name == SessionCookieName && ck.Value != "" {
-			c.SetToken(ck.Value)
-			return
-		}
-	}
 }
 
 func parseAPIError(statusCode int, raw []byte) *APIError {

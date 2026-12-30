@@ -634,6 +634,7 @@ func (s *AppStore) RotateActiveToken(ctx context.Context) error {
 	}
 	if err == nil {
 		s.workspaceKey = config.BindCredentials(resp.Token, noise)
+		s.persistedSecret = resp.Token
 		s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
 	} else {
 		s.transientError = api.PresentError(err)

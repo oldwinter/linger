@@ -1056,9 +1056,7 @@ func TestV2R6P2_7RenewedCookieDuringQuotePreflightDefersSecretsSetPastMessageDra
 			})
 			return
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_b_r6p2_7":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"expired"}}`))
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		rp.ServeHTTP(w, r)

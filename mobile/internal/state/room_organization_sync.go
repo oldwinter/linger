@@ -517,6 +517,9 @@ func (s *AppStore) Close() {
 			s.closedWhileVerifiedConnGen = s.connGen
 			s.closedWhileVerifiedGen = s.verifiedLifetimeGen
 			s.closedWhileVerifiedKey = s.workspaceKey
+			if s.client != nil {
+				s.closedWhileVerifiedToken = s.client.Token()
+			}
 		}
 	}
 	s.mu.Unlock()

@@ -205,14 +205,18 @@ type AppStore struct {
 	closedWhileVerifiedConnGen      uint64
 	closedWhileVerifiedGen          uint64
 	closedWhileVerifiedKey          config.CredentialBinding
+	closedWhileVerifiedToken        string
 	secretFlushActive               bool
 	nextVerifiedLifetimeGen         uint64
 	verifiedLifetimeGen             uint64
-	revokedVerifiedGens             map[uint64]struct{}
+	minValidVerifiedGen             uint64
 	verifiedProofKey                map[uint64]config.CredentialBinding
+	verifiedProofToken              map[uint64]string
 	verifiedProofHost               map[uint64]config.HostProfile
 	verifiedHostOpGen               map[uint64]uint64
 	lastVerifiedGenByConn           map[uint64]uint64
+	persistedSecret                 string
+	workspaceNoisePriv              []byte
 	drainDepth                      int
 	deferHostIODepth                int
 	pendingPostDrainTeardowns       []workspaceTeardown
@@ -1609,6 +1613,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.BindCredentials(token, noisePriv)
+	s.persistedSecret = token
+	s.workspaceNoisePriv = append([]byte(nil), noisePriv...)
 	s.identityHostID = profile.ID
 	s.profileAddedAt = profile.AddedAt
 	prevConnectCancel := s.connectCancel
@@ -1661,6 +1667,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.connSessionCtx = nil
 			s.identityHostID = ""
 			s.workspaceKey = config.CredentialBinding{}
+			s.persistedSecret = ""
+			s.workspaceNoisePriv = nil
 			s.phase = PhaseDisconnected
 			s.sseState = realtime.StateDisconnected
 			s.transientError = api.PresentError(err)
@@ -1706,8 +1714,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		Token:                 token,
 		TLSFingerprint:        profile.TLSFingerprint,
 		AllowPlainHTTP:        profile.AllowPlainHTTP,
-		OnTokenChanged: func(newToken string) {
-			s.handleTokenChanged(hostID, profile.AddedAt, myGen, newToken, noisePriv)
+		OnTokenChangedWithEpoch: func(newToken string, authEpoch uint64) {
+			s.handleTokenChanged(hostID, profile.AddedAt, myGen, newToken, noisePriv, authEpoch)
 		},
 		OnRouteChanged: func(via, ep string) {
 			s.handleRouteChanged(myGen, via, ep)
@@ -2098,6 +2106,8 @@ func (s *AppStore) detachDisconnectLocked() disconnectCleanup {
 	s.verifiedLifetimeGen = 0
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.CredentialBinding{}
+	s.persistedSecret = ""
+	s.workspaceNoisePriv = nil
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
 	s.activeVia, s.activeRouteTier, s.activeEndpoint = "", "", ""

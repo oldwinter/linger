@@ -1490,3 +1490,107 @@ func TestV2R10_3RemoveHostIfOpGenRollbackNeverResurrectsExplicitlyResetDefaultSc
 		})
 	}
 }
+
+func TestV2R11_4RemoveHostIfOpGenRollbackKeepsRoomOrgsDirtyWhenOneScopeDeleted(t *testing.T) {
+	t.Parallel()
+
+	for iter := range 3 {
+		t.Run("iter_"+string(rune('1'+iter)), func(t *testing.T) {
+			t.Parallel()
+
+			prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+			secrets := NewMemorySecretsBackend()
+			s := NewStore(prefs, secrets)
+
+			hostA := HostProfile{
+				ID:         "host_r11_4_a",
+				Mode:       HostModeDirect,
+				AccountID:  "acct_r11_4_1",
+				TenantID:   "ten_r11_4",
+				PrimaryURL: "https://a.r11-4.invalid",
+				AddedAt:    time.Unix(1700007000+int64(iter), 0).UTC(),
+			}
+			if err := s.UpsertHost(hostA); err != nil {
+				t.Fatalf("UpsertHost A: %v", err)
+			}
+			scope1 := RoomOrganizationScopeKey(hostA.ID, "acct_r11_4_1")
+			scope2 := RoomOrganizationScopeKey(hostA.ID, "acct_r11_4_2")
+			org1 := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+				PinnedOrder: []string{"room_s1_a", "room_s1_b"},
+			})
+			org2 := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+				PinnedOrder: []string{"room_s2_a", "room_s2_b"},
+			})
+			if err := s.SetRoomSidebarOrganization(scope1, org1); err != nil {
+				t.Fatalf("SetRoomSidebarOrganization scope1: %v", err)
+			}
+			if err := s.SetRoomSidebarOrganization(scope2, org2); err != nil {
+				t.Fatalf("SetRoomSidebarOrganization scope2: %v", err)
+			}
+
+			setEntered := make(chan struct{})
+			releaseSet := make(chan struct{})
+			failErr := errors.New("simulated hosts Set failure during RemoveHostIfOpGen(A)")
+			var blockOnce atomic.Bool
+			blockOnce.Store(true)
+			prefs.mu.Lock()
+			prefs.onSet = func(key string, v any, callInner func() error) error {
+				if key == prefsHostsKey && blockOnce.CompareAndSwap(true, false) {
+					close(setEntered)
+					<-releaseSet
+					return failErr
+				}
+				return callInner()
+			}
+			prefs.mu.Unlock()
+
+			opGenA := s.BeginHostOp(hostA.ID)
+			remDone := make(chan error, 1)
+			go func() {
+				remDone <- s.RemoveHostIfOpGen(hostA.ID, opGenA)
+			}()
+
+			select {
+			case <-setEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for RemoveHostIfOpGen(A) hosts Set")
+			}
+
+			// Delete scope1 while RemoveHostIfOpGen(A) is blocked at hosts Set.
+			if err := s.DeleteRoomSidebarOrganization(scope1); err != nil {
+				t.Fatalf("DeleteRoomSidebarOrganization(scope1): %v", err)
+			}
+
+			close(releaseSet)
+			if err := <-remDone; !errors.Is(err, failErr) {
+				t.Fatalf("RemoveHostIfOpGen(A) err = %v, want %v", err, failErr)
+			}
+			if err := s.FlushPrefs(); err != nil {
+				t.Fatalf("FlushPrefs after rollback: %v", err)
+			}
+
+			// Verify live RAM: host A restored, scope2 restored, scope1 stays deleted.
+			if _, ok := s.Host(hostA.ID); !ok {
+				t.Fatal("R11 #4 regression: live store lost host A")
+			}
+			if live1, ok := s.RoomSidebarOrganization(scope1); ok || len(live1.PinnedOrder) != 0 {
+				t.Fatalf("R11 #4 regression: live store resurrected deleted scope1: ok=%v got=%+v", ok, live1)
+			}
+			if live2, ok := s.RoomSidebarOrganization(scope2); !ok || !slices.Equal(live2.PinnedOrder, org2.PinnedOrder) {
+				t.Fatalf("R11 #4 regression: live store lost scope2: ok=%v got=%+v want=%+v", ok, live2, org2)
+			}
+
+			// Verify reopened config.Store: scope1 stays deleted on disk and scope2 survives.
+			reopened := NewStore(prefs.inner, secrets)
+			if _, ok := reopened.Host(hostA.ID); !ok {
+				t.Fatal("R11 #4 regression: reopened store lost host A")
+			}
+			if disk1, ok := reopened.RoomSidebarOrganization(scope1); ok || len(disk1.PinnedOrder) != 0 {
+				t.Fatalf("R11 #4 regression: reopened store resurrected deleted scope1 on disk: ok=%v got=%+v", ok, disk1)
+			}
+			if disk2, ok := reopened.RoomSidebarOrganization(scope2); !ok || !slices.Equal(disk2.PinnedOrder, org2.PinnedOrder) {
+				t.Fatalf("R11 #4 regression: reopened store lost scope2 on disk: ok=%v got=%+v want=%+v", ok, disk2, org2)
+			}
+		})
+	}
+}
