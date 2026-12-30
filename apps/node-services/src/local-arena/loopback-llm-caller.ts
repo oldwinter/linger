@@ -469,6 +469,10 @@ export function createLoopbackLlmCaller(
         runtime = postDiscoveryRuntime;
       }
 
+      if (resolvedModelId === undefined) {
+        throw new LocalChatRuntimeUnavailableError("non-chat-models-only");
+      }
+
       const buildHeaders = (
         activeRuntime: ResolvedLoopbackOmlxTarget,
       ): Record<string, string> => {
@@ -547,6 +551,7 @@ export function createLoopbackLlmCaller(
           throw error;
         }
         if (
+          retriedModelId !== undefined &&
           retryRuntime.descriptorGeneration === retryGeneration &&
           retriedModelId !== effectiveModelId
         ) {

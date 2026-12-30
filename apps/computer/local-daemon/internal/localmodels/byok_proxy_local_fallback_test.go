@@ -343,3 +343,242 @@ func TestByokPathProxyAirlockLocalFallbackRedirectAndCancelSafety(t *testing.T) 
 		t.Fatalf("cloud=%d external=%d, want 0/0", cloudHits.Load(), externalHits.Load())
 	}
 }
+
+func TestSelectLoadedLoopbackChatModelRejectsAllNonChatModelsAndSelectsValidChat(t *testing.T) {
+	t.Parallel()
+
+	ep := &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18302/v1"}
+
+	disallowedRows := []struct {
+		name string
+		row  wire.LocalModel
+	}{
+		{
+			name: "rerank_capability_bge_reranker_v2",
+			row: wire.LocalModel{
+				ID:           "bge-reranker-v2",
+				Name:         "bge-reranker-v2",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"rerank"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "ocr_capability_generic_id",
+			row: wire.LocalModel{
+				ID:           "doc-reader-v1",
+				Name:         "doc-reader-v1",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"ocr"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "asr_capability",
+			row: wire.LocalModel{
+				ID:           "voice-input-v1",
+				Name:         "voice-input-v1",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"asr"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "tts_capability",
+			row: wire.LocalModel{
+				ID:           "voice-synth-v1",
+				Name:         "voice-synth-v1",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"tts"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "embedding_capability",
+			row: wire.LocalModel{
+				ID:           "vec-v1",
+				Name:         "vec-v1",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"embedding"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "image_video_speech_transcribe_capabilities",
+			row: wire.LocalModel{
+				ID:           "media-gen-v1",
+				Name:         "media-gen-v1",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"image", "video", "speech", "transcribe"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "vision_only_without_chat_capability",
+			row: wire.LocalModel{
+				ID:           "encoder-only-v1",
+				Name:         "encoder-only-v1",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"vision"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "mixed_chat_and_rerank_capability_rejected",
+			row: wire.LocalModel{
+				ID:           "hybrid-reranker",
+				Name:         "hybrid-reranker",
+				Engine:       EngineOMLX,
+				State:        "loaded",
+				Capabilities: []string{"chat", "rerank"},
+				Endpoint:     ep,
+			},
+		},
+		{
+			name: "empty_capabilities_bge_reranker_id",
+			row: wire.LocalModel{
+				ID:       "bge-reranker-v2-m3",
+				Name:     "bge-reranker-v2-m3",
+				Engine:   EngineOMLX,
+				State:    "loaded",
+				Endpoint: ep,
+			},
+		},
+		{
+			name: "empty_capabilities_paddleocr_id",
+			row: wire.LocalModel{
+				ID:       "paddleocr-v4",
+				Name:     "paddleocr-v4",
+				Engine:   EngineOMLX,
+				State:    "loaded",
+				Endpoint: ep,
+			},
+		},
+		{
+			name: "empty_capabilities_pp_ocrv6_id",
+			row: wire.LocalModel{
+				ID:       "pp-ocrv6-medium",
+				Name:     "pp-ocrv6-medium",
+				Engine:   EngineOMLX,
+				State:    "loaded",
+				Endpoint: ep,
+			},
+		},
+		{
+			name: "empty_capabilities_whisper_asr_id",
+			row: wire.LocalModel{
+				ID:       "whisper-large-v3-turbo",
+				Name:     "whisper-large-v3-turbo",
+				Engine:   EngineOMLX,
+				State:    "loaded",
+				Endpoint: ep,
+			},
+		},
+		{
+			name: "empty_capabilities_kokoro_tts_id",
+			row: wire.LocalModel{
+				ID:       "kokoro-v1.1-zh",
+				Name:     "kokoro-v1.1-zh",
+				Engine:   EngineOMLX,
+				State:    "loaded",
+				Endpoint: ep,
+			},
+		},
+		{
+			name: "empty_capabilities_sherpa_engine",
+			row: wire.LocalModel{
+				ID:       "sensevoice-small",
+				Name:     "sensevoice-small",
+				Engine:   "sherpa-onnx",
+				State:    "loaded",
+				Endpoint: ep,
+			},
+		},
+		{
+			name: "onnx_runtime_engine_even_with_generic_id",
+			row: wire.LocalModel{
+				ID:           "local-aux-model",
+				Name:         "local-aux-model",
+				Engine:       "onnx-runtime",
+				State:        "loaded",
+				Capabilities: []string{"chat"},
+				Endpoint:     ep,
+			},
+		},
+	}
+
+	for _, tc := range disallowedRows {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := &wire.LocalModelsSnapshot{
+				Available: true,
+				Models:    []wire.LocalModel{tc.row},
+			}
+			if got, _, served, ok := selectLoadedLoopbackChatModel(snap); ok {
+				t.Fatalf("selectLoadedLoopbackChatModel(%s) selected id=%q served=%q caps=%v, want ok=false",
+					tc.name, got.ID, served, got.Capabilities)
+			}
+			resolver := NewLibraryLocalFallbackResolver(nil, func() *wire.LocalModelsSnapshot {
+				return snap
+			}, "")
+			if target, ok, err := resolver(context.Background(), privacy.ProtocolOpenAIChat); err != nil || ok {
+				t.Fatalf("NewLibraryLocalFallbackResolver(%s) = (%+v, %v, %v), want ok=false err=nil",
+					tc.name, target, ok, err)
+			}
+		})
+	}
+
+	// Mixed snapshot: skips loaded non-chat oMLX models and selects valid chat model.
+	allNonChat := make([]wire.LocalModel, 0, len(disallowedRows)+1)
+	for _, tc := range disallowedRows {
+		allNonChat = append(allNonChat, tc.row)
+	}
+	allNonChat = append(allNonChat, wire.LocalModel{
+		ID:           "qwen35--Qwen3.5-9B-oQ4e",
+		Name:         "Qwen3.5-9B-oQ4e",
+		PiModel:      "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+		Engine:       EngineOMLX,
+		State:        "loaded",
+		Capabilities: []string{"chat", "vision"},
+		Endpoint:     &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18399/v1"},
+	})
+	selected, baseURL, served, ok := selectLoadedLoopbackChatModel(&wire.LocalModelsSnapshot{
+		Available: true,
+		Models:    allNonChat,
+	})
+	if !ok || selected == nil || selected.ID != "qwen35--Qwen3.5-9B-oQ4e" || baseURL != "http://127.0.0.1:18399/v1" || served != "Qwen3.5-9B-oQ4e" {
+		t.Fatalf("mixed snapshot selection = (%+v, %q, %q, %v), want qwen35--Qwen3.5-9B-oQ4e", selected, baseURL, served, ok)
+	}
+
+	// Valid chat model with empty capabilities (and non-OCR name containing "ocr" inside a word like "socrates-7b") remains eligible.
+	for _, validRow := range []wire.LocalModel{
+		{
+			ID:       "Qwen3-8B-Q4_K_M",
+			Name:     "Qwen3-8B-Q4_K_M",
+			Engine:   "llama.cpp",
+			State:    "loaded",
+			Endpoint: ep,
+		},
+		{
+			ID:       "socrates-7b-instruct",
+			Name:     "socrates-7b-instruct",
+			Engine:   EngineOMLX,
+			State:    "loaded",
+			Endpoint: ep,
+		},
+	} {
+		got, _, _, found := selectLoadedLoopbackChatModel(&wire.LocalModelsSnapshot{
+			Available: true,
+			Models:    []wire.LocalModel{validRow},
+		})
+		if !found || got == nil || got.ID != validRow.ID {
+			t.Fatalf("valid chat row %q rejected: found=%v got=%+v", validRow.ID, found, got)
+		}
+	}
+}

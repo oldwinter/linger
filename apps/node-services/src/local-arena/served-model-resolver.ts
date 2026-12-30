@@ -4,7 +4,7 @@ const MODELS_DISCOVERY_TIMEOUT_MS = 3_000;
 const MODELS_CACHE_TTL_MS = 30_000;
 const MAX_MODELS_RESPONSE_BYTES = 256 * 1024;
 const NON_CHAT_MODEL_RE =
-  /(?:embed|embedding|rerank|bge-|whisper|sensevoice|kokoro|tts|asr|transcrib)/iu;
+  /(?:embed|embedding|rerank|reranker|bge-|paddleocr|pp-?ocr|got-?ocr|whisper|sensevoice|funasr|paraformer|cosyvoice|kokoro|sherpa|parakeet|chattts|melotts|transcrib|markitdown|(?:^|[^a-z0-9])(?:ocr|asr|stt|tts)(?:v?\d|[0-9._:/-]|$))/iu;
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -45,13 +45,20 @@ export function buildLoopbackModelsListUrl(chatCompletionsUrl: URL): URL {
   return url;
 }
 
-function selectPreferredChatModel(
+/**
+ * Selects the first chat-capable model ID from `/v1/models`, returning
+ * `undefined` when every served model matches `NON_CHAT_MODEL_RE`.
+ */
+export function selectPreferredChatModel(
   models: readonly string[],
 ): string | undefined {
   for (const id of models) {
-    if (!NON_CHAT_MODEL_RE.test(id)) return id;
+    const trimmed = id.trim();
+    if (trimmed && !NON_CHAT_MODEL_RE.test(trimmed)) {
+      return trimmed;
+    }
   }
-  return models[0];
+  return undefined;
 }
 
 function extractModelIdsFromList(payload: unknown): string[] {
@@ -128,7 +135,7 @@ export class LoopbackServedModelResolver {
     readonly beforeProbe?: () => void;
     readonly isGenerationCurrent?: (generation: number) => boolean;
     readonly signal?: AbortSignal;
-  }): Promise<string> {
+  }): Promise<string | undefined> {
     const raw = options.requestedModelId.trim();
     const adapterSep = raw.indexOf("::");
     const basePart = adapterSep > 0 ? raw.slice(0, adapterSep) : raw;
@@ -147,6 +154,9 @@ export class LoopbackServedModelResolver {
       isGenerationCurrent: options.isGenerationCurrent,
       signal: options.signal,
     });
+    if (resolvedBase === undefined) {
+      return undefined;
+    }
     return `${resolvedBase}${adapterSuffix}`;
   }
 
@@ -162,7 +172,7 @@ export class LoopbackServedModelResolver {
     readonly beforeProbe?: () => void;
     readonly isGenerationCurrent?: (generation: number) => boolean;
     readonly signal?: AbortSignal;
-  }): Promise<string> {
+  }): Promise<string | undefined> {
     const candidate = stripPiProviderPrefix(options.baseModelId);
     const lower = candidate.toLowerCase();
     const isSentinel =
@@ -171,7 +181,11 @@ export class LoopbackServedModelResolver {
       lower === "default" ||
       lower === "local-default";
 
-    if (options.descriptorChatModel && !options.forceProbe) {
+    if (
+      options.descriptorChatModel &&
+      !options.forceProbe &&
+      !NON_CHAT_MODEL_RE.test(options.descriptorChatModel)
+    ) {
       if (isSentinel) {
         return options.descriptorChatModel;
       }
@@ -200,10 +214,17 @@ export class LoopbackServedModelResolver {
       signal: options.signal,
     });
     if (models.length === 0) {
+      if (
+        isSentinel &&
+        options.descriptorChatModel &&
+        NON_CHAT_MODEL_RE.test(options.descriptorChatModel)
+      ) {
+        return undefined;
+      }
       return candidate;
     }
     if (isSentinel) {
-      return selectPreferredChatModel(models) ?? candidate;
+      return selectPreferredChatModel(models);
     }
     for (const served of models) {
       if (served === candidate) return served;
