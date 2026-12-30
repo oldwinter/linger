@@ -42,7 +42,16 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 
 func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if containsDataSchemeASCII(raw) {
-		for _, cand := range findInspectionDataURICandidates(raw) {
+		cands := findInspectionDataURICandidates(raw)
+		if trusted != nil && len(cands) > 0 && cands[len(cands)-1].oversizedBase64 {
+			trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			return
+		}
+		for _, cand := range cands {
+			if trusted != nil && exceedsDoublePercentAmplification3338(cand.raw) {
+				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+				return
+			}
 			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
 		}
 	}
@@ -61,6 +70,10 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		return
 	}
 	raw := cand.raw
+	if trusted != nil && exceedsDoublePercentAmplification3338(raw) {
+		trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+		return
+	}
 	collectDataURIParameterSlots(raw, trusted, slots)
 	if beforeFrag, frag, hasFrag := strings.Cut(raw, "#"); hasFrag && frag != "" {
 		appendReadOnlyTextSlot(frag, false, slots)
@@ -155,21 +168,7 @@ func decodePercentBestEffort(s string) string {
 }
 
 func appendDecodedTextInspectionSlots(decodedText string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if decodedText == "" {
-		return
-	}
-	if trusted != nil {
-		if reason, opaque := findStrictOpaqueStringTree(decodedText, 0, 0); opaque {
-			recordStrictOpaqueReason(trusted, reason)
-		}
-	}
-	if unescaped, changed := unescapeJSONUnicodeEscapes(decodedText); changed {
-		appendReadOnlyTextSlot(unescaped, false, slots)
-		appendStringEncodedInspectionSlotsDepth(unescaped, depth, trusted, slots)
-	}
-	appendDecodedPercentSlotsDepth3305(decodedText, depth, trusted, slots)
-	appendStringEncodedInspectionSlotsDepth(decodedText, depth, trusted, slots)
-	appendNestedJSONReadOnlySlots(decodedText, 0, trusted, slots)
+	appendDecodedTextFixpointSlots3338(decodedText, depth, trusted, slots)
 }
 
 func recordStrictOpaqueReason(trusted opaqueTokenChecker, reason string) {
@@ -312,13 +311,25 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			wholeDecoded = tryCandidate(tok)
 		}
 		if isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
-			if sep := strings.IndexAny(tok, "_-"); sep > 0 && len(tok)-sep-1 >= 12 {
-				suffix := tok[sep+1:]
-				suffixTrusted := trusted
-				if len(tok) <= 64 && !strings.ContainsAny(tok, "+/=") && !hasProviderIDExplicitBinarySuffix3290(tok) {
-					suffixTrusted = nil
+			suffixTrusted := trusted
+			if len(tok) <= 64 && !strings.ContainsAny(tok, "+/=") && !hasProviderIDExplicitBinarySuffix3290(tok) {
+				suffixTrusted = nil
+			}
+			checks := 0
+			segStart := 0
+			for j := 0; j <= len(tok) && checks < maxProviderIDDelimChecks3338; j++ {
+				if j < len(tok) && tok[j] != '_' && tok[j] != '-' {
+					continue
 				}
-				tryCandidateWithTracker(suffix, suffixTrusted)
+				if segStart > 0 && j-segStart >= 12 {
+					checks++
+					tryCandidateWithTracker(tok[segStart:j], suffixTrusted)
+				}
+				if j < len(tok) && len(tok)-j-1 >= 12 {
+					checks++
+					tryCandidateWithTracker(tok[j+1:], suffixTrusted)
+				}
+				segStart = j + 1
 			}
 		}
 		if !hasSlash {
@@ -515,6 +526,10 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			}
 			cand := trimRightDataURIWrapperRunes3290(s[i:j], false)
 			if len(cand) > 5 {
+				if len(out) >= maxDataURICandidatesPerString3338 {
+					out = append(out, inspectionDataURICandidate{oversizedBase64: true})
+					return out
+				}
 				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
 			}
 			i = j
@@ -554,6 +569,10 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			cand = trimRightDataURIWrapperRunes3290(cand, false)
 		}
 		if len(cand) > 5 {
+			if len(out) >= maxDataURICandidatesPerString3338 {
+				out = append(out, inspectionDataURICandidate{oversizedBase64: true})
+				return out
+			}
 			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
 		}
 		i = j
@@ -588,14 +607,17 @@ func rawStrictOpaqueDataURI(s string) bool {
 	if !containsDataSchemeASCII(s) {
 		return false
 	}
-	for _, cand := range findDataURICandidates(s) {
-		parsed, ok := parseRFC2397DataURI(s[cand.start:cand.end], nil)
-		if ok && isStrictOpaqueParsedDataURI(parsed) {
+	// Check bounded inspection candidates first so excessive (>256) data: URI
+	// fan-out payloads fail closed immediately without walking all 30k-125k
+	// URIs in findDataURICandidates.
+	for _, cand := range findInspectionDataURICandidates(s) {
+		if isStrictOpaqueInspectionDataURI(cand) {
 			return true
 		}
 	}
-	for _, cand := range findInspectionDataURICandidates(s) {
-		if isStrictOpaqueInspectionDataURI(cand) {
+	for _, cand := range findDataURICandidates(s) {
+		parsed, ok := parseRFC2397DataURI(s[cand.start:cand.end], nil)
+		if ok && isStrictOpaqueParsedDataURI(parsed) {
 			return true
 		}
 	}
@@ -673,6 +695,9 @@ func isStdBase64TokenByte(c byte) bool {
 }
 
 func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) []Finding {
+	if len(input) < minLen || strings.IndexByte(input, '/') < 0 {
+		return nil
+	}
 	var findings []Finding
 	for i := 0; i < len(input); {
 		if !isStdBase64TokenByte(input[i]) {

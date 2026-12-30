@@ -51,7 +51,11 @@ func authTokenCheckBase64AtDepthLimit3290(raw string) bool {
 		return true
 	}
 	for _, run := range extractPrintableTextRuns(dec) {
-		if authTokenHasInnerDisallowedSecretOrPII3290(run) {
+		if containsDataSchemeASCII(run) || authTokenHasInnerDisallowedSecretOrPII3290(run) {
+			return true
+		}
+		if decRun, pctChanged, _ := lenientPercentDecode(run, false); pctChanged &&
+			(containsDataSchemeASCII(decRun) || authTokenHasInnerDisallowedSecretOrPII3290(decRun)) {
 			return true
 		}
 	}

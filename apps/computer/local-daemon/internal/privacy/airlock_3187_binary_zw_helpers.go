@@ -445,7 +445,8 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	if hasMagic {
 		return true
 	}
-	if len(decoded) >= minBinaryBase64AutoBlockBytes && !isLowercaseBenignPathSlug(compact) && !isUpperSnakeCaseIdentifier(compact) {
+	if len(decoded) >= minBinaryBase64AutoBlockBytes && !isLowercaseBenignPathSlug(compact) &&
+		(!isUpperSnakeCaseIdentifier(compact) || hasUpperSnakeExplicitBinary3338(decoded)) {
 		return true
 	}
 	hasNulOrBadUTF8 := bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded)
@@ -604,46 +605,53 @@ func (d *HybridDetector) detectZeroWidthStripped(
 	return mapped
 }
 
-func hasConsecutiveDigits(s string, minRun int) bool {
-	run := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] >= '0' && s[i] <= '9' {
-			run++
-			if run >= minRun {
-				return true
-			}
-			continue
-		}
-		run = 0
-	}
-	return false
-}
-
 func hasCreditCardDigitRun(s string) bool {
 	digits := 0
-	for i := 0; i < len(s); i++ {
+	n := len(s)
+	for i := 0; i < n; {
 		c := s[i]
 		if c >= '0' && c <= '9' {
-			digits++
+			start := i
+			for i < n && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			runLen := i - start
+			if runLen > 19 {
+				digits = 0
+				continue
+			}
+			digits += runLen
 			if digits >= 13 {
 				return true
 			}
 			continue
 		}
 		if c == ' ' || c == '-' {
+			i++
 			continue
 		}
 		digits = 0
+		i++
 	}
 	return false
 }
 
 func hasPhoneDigitRun(s string) bool {
 	digits := 0
-	for i := 0; i < len(s); i++ {
+	n := len(s)
+	for i := 0; i < n; {
 		c := s[i]
 		if c >= '0' && c <= '9' {
-			digits++
+			start := i
+			for i < n && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			runLen := i - start
+			if runLen > 15 {
+				digits = 0
+				continue
+			}
+			digits += runLen
 			if digits >= 10 {
 				return true
 			}
@@ -651,10 +659,10 @@ func hasPhoneDigitRun(s string) bool {
 		}
 		switch c {
 		case '+', '(', ')', '.', '-', ' ', '\t', '\n', '\r', '\f':
-			continue
 		default:
 			digits = 0
 		}
+		i++
 	}
 	return false
 }
