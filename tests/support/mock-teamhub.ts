@@ -29,6 +29,7 @@ export interface MockRoom {
   member_preview?: MockActorRef[];
   name: string;
   read_through_room_seq: number;
+  supports_membership_review?: boolean;
   tenant_id: string;
   unread_mention_count: number;
   unread_message_count: number;
@@ -148,12 +149,14 @@ export interface MockDocumentTreeNode {
 
 export interface RecordedRequest {
   body: unknown;
+  headers?: Readonly<Record<string, string>>;
   method: string;
   path: string;
   query: Record<string, string>;
 }
 
 export interface RouteOverrideResult {
+  abort?: boolean;
   body?: string;
   contentType?: string;
   headers?: Record<string, string>;
@@ -163,6 +166,7 @@ export interface RouteOverrideResult {
 
 export type RouteOverrideHandler = (
   request: RecordedRequest,
+  dispatch: () => RouteOverrideResult,
 ) => Promise<RouteOverrideResult | undefined> | RouteOverrideResult | undefined;
 
 interface RouteOverride {
@@ -172,6 +176,7 @@ interface RouteOverride {
 }
 
 export interface MockTeamHubOptions {
+  accountId?: string;
   authenticated?: boolean;
   readyzStatus?: number;
 }
@@ -232,7 +237,31 @@ function parseRequestBody(raw?: string): unknown {
   }
 }
 
+function getRequestHeader(
+  headers: Readonly<Record<string, string>> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+function normalizeAudience(
+  entries: ReadonlyArray<{ actor_id?: unknown; joined_at?: unknown }>,
+): Array<{ actor_id: string; joined_at: string }> {
+  return entries
+    .map((entry) => ({
+      actor_id: typeof entry.actor_id === "string" ? entry.actor_id : "",
+      joined_at: typeof entry.joined_at === "string" ? entry.joined_at : "",
+    }))
+    .sort((left, right) => left.actor_id.localeCompare(right.actor_id));
+}
+
 export class MockTeamHub {
+  accountId: string;
   authenticated: boolean;
   readyzStatus: number;
   readonly requests: RecordedRequest[] = [];
@@ -264,10 +293,12 @@ export class MockTeamHub {
     version: 0,
   };
 
+  readonly #messageIdempotency = new Map<string, MockMessage>();
   readonly #overrides: RouteOverride[] = [];
   #counter = 100;
 
   constructor(options: MockTeamHubOptions = {}) {
+    this.accountId = options.accountId ?? "account-owner";
     this.authenticated = options.authenticated ?? true;
     this.readyzStatus = options.readyzStatus ?? 200;
 
@@ -295,6 +326,7 @@ export class MockTeamHub {
       member_preview: [this.owner, this.researcher],
       name: "Release HQ",
       read_through_room_seq: 2,
+      supports_membership_review: true,
       tenant_id: MOCK_TENANT_ID,
       unread_mention_count: 0,
       unread_message_count: 0,
@@ -311,6 +343,7 @@ export class MockTeamHub {
       member_preview: [this.owner, this.researcher],
       name: "Design Critique",
       read_through_room_seq: 1,
+      supports_membership_review: true,
       tenant_id: MOCK_TENANT_ID,
       unread_mention_count: 0,
       unread_message_count: 0,
@@ -329,6 +362,7 @@ export class MockTeamHub {
       member_preview: [this.owner, this.anotherMe],
       name: "Chat",
       read_through_room_seq: 1,
+      supports_membership_review: true,
       tenant_id: MOCK_TENANT_ID,
       unread_mention_count: 0,
       unread_message_count: 0,
@@ -347,6 +381,7 @@ export class MockTeamHub {
       member_preview: [this.owner, this.researcher],
       name: "Research Analyst",
       read_through_room_seq: 0,
+      supports_membership_review: true,
       tenant_id: MOCK_TENANT_ID,
       unread_mention_count: 0,
       unread_message_count: 0,
@@ -546,6 +581,7 @@ export class MockTeamHub {
     const method = route.request.method.toUpperCase();
     const recorded: RecordedRequest = {
       body: parseRequestBody(route.request.postData),
+      headers: route.request.headers,
       method,
       path: pathname,
       query: Object.fromEntries(parsedUrl.searchParams.entries()),
@@ -555,7 +591,9 @@ export class MockTeamHub {
     for (let index = this.#overrides.length - 1; index >= 0; index -= 1) {
       const entry = this.#overrides[index]!;
       if (entry.method !== method || !entry.pattern.test(pathname)) continue;
-      const overridden = await entry.handler(recorded);
+      const overridden = await entry.handler(recorded, () =>
+        this.#dispatch(recorded, parsedUrl),
+      );
       if (overridden !== undefined) {
         await fulfill(route, overridden);
         return;
@@ -571,12 +609,29 @@ export class MockTeamHub {
     return `${prefix}-${this.#counter}`;
   }
 
+  #roomActors(room: MockRoom): MockActorRef[] {
+    return room.kind === "direct" && room.direct_peer
+      ? [this.owner, room.direct_peer]
+      : (room.member_preview ?? [this.owner, this.researcher]);
+  }
+
+  #roomAudience(
+    room: MockRoom,
+  ): Array<{ actor_id: string; joined_at: string }> {
+    return normalizeAudience(
+      this.#roomActors(room).map((actor) => ({
+        actor_id: actor.id,
+        joined_at: CREATED_AT,
+      })),
+    );
+  }
+
   #identity() {
     return {
       account: {
         created_at: CREATED_AT,
         email: MOCK_OWNER_EMAIL,
-        id: "account-owner",
+        id: this.accountId,
       },
       actors: [this.owner],
     };
@@ -793,7 +848,7 @@ export class MockTeamHub {
         this.authenticated = true;
         return {
           json: {
-            account_id: "account-owner",
+            account_id: this.accountId,
             created_at: CREATED_AT,
             expires_at: "2026-12-31T00:00:00.000Z",
             id: "session-e2e",
@@ -835,7 +890,7 @@ export class MockTeamHub {
     if ((method === "GET" || method === "POST") && path === "/v0/session") {
       return {
         json: {
-          account_id: "account-owner",
+          account_id: this.accountId,
           created_at: CREATED_AT,
           expires_at: "2026-12-31T00:00:00.000Z",
           id: "session-e2e",
@@ -1045,6 +1100,7 @@ export class MockTeamHub {
         member_preview: [this.owner],
         name: input.name || "New Room",
         read_through_room_seq: 0,
+        supports_membership_review: true,
         tenant_id: MOCK_TENANT_ID,
         unread_mention_count: 0,
         unread_message_count: 0,
@@ -1101,10 +1157,7 @@ export class MockTeamHub {
       const roomId = decodeURIComponent(roomMembersMatch[1]!);
       const room = this.rooms.find((r) => r.id === roomId);
       if (!room) return errorJson(404, "ROOM_NOT_FOUND", "Room not found");
-      const actors =
-        room.kind === "direct" && room.direct_peer
-          ? [this.owner, room.direct_peer]
-          : (room.member_preview ?? [this.owner, this.researcher]);
+      const actors = this.#roomActors(room);
       return {
         json: {
           items: actors.map((actor, index) => ({
@@ -1139,10 +1192,39 @@ export class MockTeamHub {
         };
       }
       if (method === "POST") {
+        const idempotencyKey = getRequestHeader(
+          req.headers,
+          "idempotency-key",
+        )?.trim();
+        const replayKey = idempotencyKey
+          ? `${encodeURIComponent(this.accountId)}:${encodeURIComponent(roomId)}:${encodeURIComponent(idempotencyKey)}`
+          : undefined;
+        if (replayKey) {
+          const replayed = this.#messageIdempotency.get(replayKey);
+          if (replayed) {
+            return { json: replayed, status: 201 };
+          }
+        }
         const input = (body ?? {}) as {
+          expected_membership?: Array<{
+            actor_id?: unknown;
+            joined_at?: unknown;
+          }>;
           raw_message?: string;
           segments?: Array<{ content: string; type: "text" }>;
         };
+        if (
+          room.supports_membership_review !== false &&
+          Array.isArray(input.expected_membership) &&
+          JSON.stringify(normalizeAudience(input.expected_membership)) !==
+            JSON.stringify(this.#roomAudience(room))
+        ) {
+          return errorJson(
+            409,
+            "ROOM_MEMBERS_CHANGED",
+            "Room members changed.",
+          );
+        }
         const raw =
           input.raw_message ??
           (input.segments ?? []).map((s) => s.content).join("");
@@ -1169,6 +1251,9 @@ export class MockTeamHub {
           raw_message: created.raw_message,
           room_seq: room.latest_room_seq,
         };
+        if (replayKey) {
+          this.#messageIdempotency.set(replayKey, created);
+        }
         return { json: created, status: 201 };
       }
     }
@@ -2232,6 +2317,10 @@ export class MockTeamHub {
 }
 
 async function fulfill(route: WebRoute, result: RouteOverrideResult) {
+  if (result.abort) {
+    await route.abort();
+    return;
+  }
   const status = result.status ?? 200;
   if (result.json !== undefined) {
     const jsonSafe = JSON.parse(JSON.stringify(result.json)) as never;

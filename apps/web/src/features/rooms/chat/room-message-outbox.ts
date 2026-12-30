@@ -4,6 +4,7 @@ import {
   intentQuoteIds,
 } from "./retracted-quote-lingerx/quotes";
 import type { PendingRoomMessage } from "./pending-room-message";
+import { clearSyncDeliveryReceiptsForAccount } from "./room-message-delivery-receipts";
 import type {
   PersistedRoomMessageIntent,
   RoomMessageOutboxScope,
@@ -115,6 +116,7 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
       for (const [key, intent] of intents) {
         if (intent.scope.accountId === accountId) intents.delete(key);
       }
+      clearSyncDeliveryReceiptsForAccount(accountId);
     },
     async list(scope) {
       const cutoff = expiryCutoff();
@@ -221,6 +223,7 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
         accountIndex,
         IDBKeyRange.only(accountId),
       );
+      clearSyncDeliveryReceiptsForAccount(accountId);
       changes?.postMessage(null);
     },
     async list(scope) {

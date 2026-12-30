@@ -7,7 +7,81 @@ import {
   MOCK_DESIGN_ROOM_ID,
   MOCK_PRIMARY_ROOM_ID,
   MOCK_TENANT_ID,
+  type MockTeamHub,
+  type RecordedRequest,
 } from "./support/mock-teamhub.ts";
+
+interface RoomDeliveryDiagnostics {
+  readonly alertTexts: readonly string[];
+  readonly allMatchingArticleCount: number;
+  readonly persistedMatchingArticleCount: number;
+  readonly persistedRoomMessageCount: number;
+  readonly postCount: number;
+  readonly postIdempotencyKeys: readonly string[];
+  readonly recentRequests: readonly string[];
+}
+
+function headerValue(
+  headers: Readonly<Record<string, string>> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+async function collectRoomDeliveryDiagnostics(
+  browser: {
+    evaluate: <T extends Record<string, unknown>, Arg extends string>(
+      fn: (arg: Arg) => T,
+      arg: Arg,
+    ) => Promise<T>;
+  },
+  teamhub: MockTeamHub,
+  roomId: string,
+  messageText: string,
+): Promise<RoomDeliveryDiagnostics> {
+  const dom = await browser.evaluate((needle: string) => {
+    const articles = [...document.querySelectorAll("main article")];
+    const matching = articles.filter((node) =>
+      (node.textContent ?? "").includes(needle),
+    );
+    const persisted = matching.filter((node) =>
+      Boolean(node.getAttribute("data-message-id")),
+    );
+    const alerts = [...document.querySelectorAll('main [role="alert"]')].map(
+      (node) => (node.textContent ?? "").trim(),
+    );
+    return {
+      alertTexts: alerts,
+      allMatchingArticleCount: matching.length,
+      persistedMatchingArticleCount: persisted.length,
+    };
+  }, messageText);
+  const posts = teamhub.requestsTo(
+    "POST",
+    new RegExp(`^/v0/rooms/${roomId}/messages$`),
+  );
+  const persistedRoomMessageCount = (
+    teamhub.messagesByRoom.get(roomId) ?? []
+  ).filter((msg) => msg.raw_message.includes(messageText)).length;
+  return {
+    alertTexts: dom.alertTexts as string[],
+    allMatchingArticleCount: dom.allMatchingArticleCount as number,
+    persistedMatchingArticleCount: dom.persistedMatchingArticleCount as number,
+    persistedRoomMessageCount,
+    postCount: posts.length,
+    postIdempotencyKeys: posts.map(
+      (req) => headerValue(req.headers, "idempotency-key") ?? "<missing>",
+    ),
+    recentRequests: teamhub.requests
+      .slice(-10)
+      .map((req: RecordedRequest) => `${req.method} ${req.path}`),
+  };
+}
 
 describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
   test("navigates rooms, sends a message, and preserves it across reload", async ({
@@ -16,12 +90,17 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     browser,
     screen,
   }) => {
+    const messageText = "Ship verified build to staging";
+    const membersPath = new RegExp(
+      `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/members$`,
+    );
+
     await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
     await expect(
       screen.getByText(
         "Release checklist is ready for review before cutting the tag.",
       ),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 10_000 });
 
     // Switch to another group Room and back.
     await screen.getByRole("link", "Design Critique", { exact: false }).tap();
@@ -37,29 +116,321 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       new RegExp(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat$`),
     );
 
+    const membersBeforeSend = authenticatedTeamhub.requestsTo(
+      "GET",
+      membersPath,
+    ).length;
+
     const composer = browser.locator('[aria-label="Message Room"]');
     await composer.tap();
-    await composer.pressSequentially("Ship verified build to staging");
+    await composer.pressSequentially(messageText);
     await screen.getByRole("button", "Send message").tap();
 
-    const main = screen
-      .getByRole("main", "Room Release HQ")
-      .getByRole("article");
-    await expect(
-      main.getByText("Ship verified build to staging"),
-    ).toBeVisible();
+    const persistedArticle = browser
+      .locator("main article[data-message-id]")
+      .getByText(messageText);
+    await expect(persistedArticle).toBeVisible();
+    await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
 
-    // Reload proves the message is read back from TeamHub state.
-    await browser.reload();
-    await expect(
-      main.getByText("Ship verified build to staging"),
-    ).toBeVisible();
+    const membersAfterSend = authenticatedTeamhub.requestsTo(
+      "GET",
+      membersPath,
+    ).length;
     expect(
-      authenticatedTeamhub.requestsTo(
-        "POST",
-        new RegExp(`^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages$`),
-      ).length,
+      membersAfterSend,
+      `expected inline supports_membership_review without extra pre-send GET /members (before=${membersBeforeSend}, after=${membersAfterSend})`,
+    ).toBe(membersBeforeSend);
+
+    // Reload proves the authoritative persisted message is read back cleanly.
+    await browser.reload();
+    await expect(persistedArticle).toBeVisible();
+    await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+
+    const diag = await collectRoomDeliveryDiagnostics(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
+    const context = `confirmed persistence diagnostics: ${JSON.stringify(diag)}`;
+    expect(diag.postCount, context).toBe(1);
+    expect(diag.persistedRoomMessageCount, context).toBe(1);
+    expect(diag.persistedMatchingArticleCount, context).toBe(1);
+    expect(diag.allMatchingArticleCount, context).toBe(1);
+    expect(diag.alertTexts, context).toEqual([]);
+  });
+
+  test("reconciles an immediate reload in the 2B post-ack window with exactly-once delivery", async ({
+    app,
+    authenticatedTeamhub,
+    browser,
+    screen,
+  }) => {
+    const messageText = "Fast reload 2B receipt check";
+    await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
+    await expect(
+      screen.getByText(
+        "Release checklist is ready for review before cutting the tag.",
+      ),
+    ).toBeVisible({ timeout: 10_000 });
+
+    // Freeze post-201 IndexedDB outbox cleanup on this page so reload always
+    // lands inside Window 2B (HTTP 201 acknowledged in JS, stale IDB sending
+    // row still persisted on disk).
+    await browser.evaluate(() => {
+      const state = window as unknown as {
+        __linger2bHeldCleanup?: boolean;
+      };
+      state.__linger2bHeldCleanup = false;
+      const origPut = IDBObjectStore.prototype.put;
+      const origDelete = IDBObjectStore.prototype.delete;
+      const origGet = IDBObjectStore.prototype.get;
+      const holdTransaction = (store: IDBObjectStore, deadline: number) => {
+        const req = origGet.call(store, "__hold_2b_cleanup__");
+        req.onsuccess = () => {
+          if (Date.now() < deadline) {
+            holdTransaction(store, deadline);
+          }
+        };
+        return req;
+      };
+      IDBObjectStore.prototype.put = function (
+        value: unknown,
+        key?: IDBValidKey,
+      ) {
+        if (
+          this.name === "message-intents" &&
+          typeof value === "object" &&
+          value !== null &&
+          "confirmedMessageId" in value &&
+          Boolean(
+            (value as { confirmedMessageId?: unknown }).confirmedMessageId,
+          )
+        ) {
+          state.__linger2bHeldCleanup = true;
+          return holdTransaction(
+            this,
+            Date.now() + 10_000,
+          ) as IDBRequest<IDBValidKey>;
+        }
+        return key === undefined
+          ? origPut.call(this, value)
+          : origPut.call(this, value, key);
+      };
+      IDBObjectStore.prototype.delete = function (
+        query: IDBValidKey | IDBKeyRange,
+      ) {
+        if (this.name === "message-intents") {
+          state.__linger2bHeldCleanup = true;
+          return holdTransaction(
+            this,
+            Date.now() + 10_000,
+          ) as IDBRequest<undefined>;
+        }
+        return origDelete.call(this, query);
+      };
+    });
+
+    const composer = browser.locator('[aria-label="Message Room"]');
+    await composer.tap();
+    await composer.pressSequentially(messageText);
+    await screen.getByRole("button", "Send message").tap();
+
+    const persistedArticle = browser
+      .locator("main article[data-message-id]")
+      .getByText(messageText);
+    await expect(persistedArticle).toBeVisible();
+
+    const preReloadStorage = await browser.evaluate((needle: string) => {
+      const receiptKeys: string[] = [];
+      const rawPayloads: string[] = [];
+      for (let index = 0; index < window.sessionStorage.length; index += 1) {
+        const key = window.sessionStorage.key(index);
+        if (key && key.startsWith("linger.room-delivery-receipts.v1:")) {
+          receiptKeys.push(key);
+          rawPayloads.push(window.sessionStorage.getItem(key) ?? "");
+        }
+      }
+      const state = window as unknown as {
+        __linger2bHeldCleanup?: boolean;
+      };
+      return {
+        containsBodyPii: rawPayloads.some((raw) => raw.includes(needle)),
+        heldCleanup: Boolean(state.__linger2bHeldCleanup),
+        receiptKeyCount: receiptKeys.length,
+      };
+    }, messageText);
+    expect(
+      preReloadStorage.receiptKeyCount,
+      `expected synchronous sessionStorage receipt before 2B reload: ${JSON.stringify(preReloadStorage)}`,
     ).toBe(1);
+    expect(
+      preReloadStorage.containsBodyPii,
+      `sessionStorage receipt must never contain message body PII: ${JSON.stringify(preReloadStorage)}`,
+    ).toBe(false);
+    expect(
+      preReloadStorage.heldCleanup,
+      `expected IDB cleanup to be held in Window 2B: ${JSON.stringify(preReloadStorage)}`,
+    ).toBe(true);
+
+    // Reload immediately inside Window 2B (fresh page has normal IDB).
+    await browser.reload();
+    await expect(persistedArticle).toBeVisible();
+    await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+
+    const postReloadCleanup = await browser.evaluate(async () => {
+      const readOutboxCount = () =>
+        new Promise<number>((resolve, reject) => {
+          const open = indexedDB.open("linger-room-message-outbox-v1", 2);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const tx = db.transaction("message-intents", "readonly");
+            const req = tx.objectStore("message-intents").count();
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+              const count = req.result;
+              db.close();
+              resolve(count);
+            };
+          };
+        });
+      let outboxCount = await readOutboxCount();
+      for (let attempt = 0; attempt < 20 && outboxCount > 0; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        outboxCount = await readOutboxCount();
+      }
+      let remainingReceiptKeys = 0;
+      for (let index = 0; index < window.sessionStorage.length; index += 1) {
+        const key = window.sessionStorage.key(index);
+        if (key && key.startsWith("linger.room-delivery-receipts.v1:")) {
+          remainingReceiptKeys += 1;
+        }
+      }
+      return { outboxCount, remainingReceiptKeys };
+    });
+
+    const diag = await collectRoomDeliveryDiagnostics(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
+    const context = `2B reload diagnostics: ${JSON.stringify({ ...diag, ...postReloadCleanup })}`;
+    expect(diag.postCount, context).toBe(1);
+    expect(diag.persistedRoomMessageCount, context).toBe(1);
+    expect(diag.persistedMatchingArticleCount, context).toBe(1);
+    expect(diag.allMatchingArticleCount, context).toBe(1);
+    expect(diag.alertTexts, context).toEqual([]);
+    expect(postReloadCleanup.outboxCount, context).toBe(0);
+    expect(postReloadCleanup.remainingReceiptKeys, context).toBe(0);
+  });
+
+  test("recovers from an immediate reload interrupting an in-flight POST without losing the message or double-posting", async ({
+    app,
+    authenticatedTeamhub,
+    browser,
+    screen,
+  }) => {
+    const messageText = "Immediate reload idempotent recovery";
+    const messagesPath = new RegExp(
+      `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages$`,
+    );
+
+    let firstPostAttempts = 0;
+    let resolveFirstPost!: () => void;
+    const firstPostReached = new Promise<void>((resolve) => {
+      resolveFirstPost = resolve;
+    });
+    let releaseFirstPost!: () => void;
+    const firstPostReleased = new Promise<void>((resolve) => {
+      releaseFirstPost = resolve;
+    });
+
+    authenticatedTeamhub.override(
+      "POST",
+      messagesPath,
+      async (_req, dispatch) => {
+        firstPostAttempts += 1;
+        if (firstPostAttempts === 1) {
+          // Commit on the mock server while withholding HTTP 201 until the
+          // immediate reload aborts the in-flight response.
+          dispatch();
+          resolveFirstPost();
+          await firstPostReleased;
+          return { abort: true };
+        }
+        return undefined;
+      },
+    );
+
+    await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
+    await expect(
+      screen.getByText(
+        "Release checklist is ready for review before cutting the tag.",
+      ),
+    ).toBeVisible({ timeout: 10_000 });
+
+    const composer = browser.locator('[aria-label="Message Room"]');
+    await composer.tap();
+    await composer.pressSequentially(messageText);
+    await screen.getByRole("button", "Send message").tap();
+
+    // Never wait for HTTP 201: reload immediately as soon as the optimistic
+    // article appears and the POST is in flight.
+    await expect(
+      browser.locator("main article").getByText(messageText),
+    ).toBeVisible();
+    await firstPostReached;
+
+    const reloading = browser.reload();
+    releaseFirstPost();
+    await reloading;
+
+    // Cold load must restore the interrupted row for safe explicit recovery
+    // without blindly auto-resending on mount.
+    const retryButton = browser.locator(
+      'main article [role="alert"] button[aria-label="Retry"]',
+    );
+    await expect(retryButton).toBeVisible();
+
+    const beforeRetryDiag = await collectRoomDeliveryDiagnostics(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
+    expect(
+      beforeRetryDiag.postCount,
+      `cold load must not blindly auto-resend unknown row: ${JSON.stringify(beforeRetryDiag)}`,
+    ).toBe(1);
+
+    await retryButton.tap();
+
+    const persistedArticle = browser
+      .locator("main article[data-message-id]")
+      .getByText(messageText);
+    await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+    await expect(
+      browser.locator("main article").getByText(messageText),
+    ).toHaveCount(1);
+    await expect(persistedArticle).toBeVisible();
+
+    const afterRetryDiag = await collectRoomDeliveryDiagnostics(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
+    const retryContext = `immediate-reload recovery diagnostics: ${JSON.stringify(afterRetryDiag)}`;
+    expect(afterRetryDiag.postCount, retryContext).toBe(2);
+    expect(new Set(afterRetryDiag.postIdempotencyKeys).size, retryContext).toBe(
+      1,
+    );
+    expect(afterRetryDiag.persistedRoomMessageCount, retryContext).toBe(1);
+    expect(afterRetryDiag.persistedMatchingArticleCount, retryContext).toBe(1);
+    expect(afterRetryDiag.allMatchingArticleCount, retryContext).toBe(1);
+    expect(afterRetryDiag.alertTexts, retryContext).toEqual([]);
   });
 
   test("pins a message, jumps to it from Pinned messages, and unpins it", async ({

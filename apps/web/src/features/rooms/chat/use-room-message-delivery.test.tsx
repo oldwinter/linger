@@ -38,10 +38,17 @@ import {
   StaleRoomMessageIntent,
   type PersistedRoomMessageIntent,
 } from "./room-message-outbox";
+import {
+  clearAllSyncDeliveryReceipts,
+  readSyncDeliveryReceipts,
+  recordSyncDeliveryReceipt,
+  syncDeliveryReceiptStorageKey,
+} from "./room-message-delivery-receipts";
 import { useRoomMessageDelivery } from "./use-room-message-delivery";
 
 describe("Room Message delivery identity", () => {
   afterEach(() => {
+    clearAllSyncDeliveryReceipts();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -2581,6 +2588,368 @@ describe("Room Message delivery identity", () => {
     } finally {
       hiddenSpy.mockRestore();
       unsubscribe();
+    }
+  });
+
+  it("synchronously persists a PII-free 201 receipt before async IDB cleanup and removes it on completion", async () => {
+    const scope = testOutboxScope("room-2b-write");
+    const storage = createMemoryRoomMessageOutbox();
+    let releaseRemove!: () => void;
+    const removeGate = new Promise<void>((resolve) => {
+      releaseRemove = resolve;
+    });
+    const outbox = {
+      ...storage,
+      remove: vi.fn(async (s, id) => {
+        await removeGate;
+        await storage.remove(s, id);
+      }),
+    };
+    const createMessage = vi
+      .fn<RoomMessageSender["createMessage"]>()
+      .mockResolvedValue({
+        message: {
+          ...committedMessage(),
+          id: "msg-2b-sync-1",
+          raw_message: "Sensitive payroll message",
+          room_id: scope.roomId,
+        },
+        presentation: { attachments: [], mentions: [] },
+      });
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages", scope.roomId],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    let sendPromise!: Promise<unknown>;
+    act(() => {
+      sendPromise = result.current.sendMessage({
+        body: "Sensitive payroll message",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "idem-2b-sync-1",
+      });
+    });
+
+    await waitFor(() => expect(outbox.remove).toHaveBeenCalledOnce());
+    const rawReceipt = window.sessionStorage.getItem(
+      syncDeliveryReceiptStorageKey(scope),
+    );
+    expect(rawReceipt).not.toBeNull();
+    expect(rawReceipt).not.toContain("Sensitive payroll message");
+    expect(readSyncDeliveryReceipts(scope)).toMatchObject([
+      {
+        clientId: "idem-2b-sync-1",
+        idempotencyKey: "idem-2b-sync-1",
+        serverMessageId: "msg-2b-sync-1",
+      },
+    ]);
+
+    await act(async () => {
+      releaseRemove();
+      await sendPromise;
+    });
+    expect(readSyncDeliveryReceipts(scope)).toEqual([]);
+    expect(
+      window.sessionStorage.getItem(syncDeliveryReceiptStorageKey(scope)),
+    ).toBeNull();
+  });
+
+  it("reconciles stale sending/unknown IDB rows on cold load using the synchronous 201 receipt without visibilitychange or fuzzy body matching", async () => {
+    const scope = testOutboxScope("room-2b-cold");
+    const outbox = createMemoryRoomMessageOutbox();
+    const stale2b = {
+      ...persistedIntent(scope, "client-2b", "Duplicate body check"),
+      idempotencyKey: "idem-2b",
+      status: "sending" as const,
+    };
+    // Another row with IDENTICAL body text but no matching receipt must NOT be
+    // fuzzy-matched or blindly auto-resent.
+    const unrelatedSameBody = {
+      ...persistedIntent(scope, "client-other", "Duplicate body check"),
+      idempotencyKey: "idem-other",
+      status: "unknown" as const,
+    };
+    await outbox.put(stale2b);
+    await outbox.put(unrelatedSameBody);
+    recordSyncDeliveryReceipt(scope, {
+      clientId: "client-2b",
+      idempotencyKey: "idem-2b",
+      serverMessageId: "msg-2b-server",
+    });
+
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>();
+    const queryClient = new QueryClient();
+    const messagesQueryKey = ["messages", scope.roomId];
+    queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(
+      messagesQueryKey,
+      {
+        pageParams: [undefined],
+        pages: [
+          {
+            items: [
+              {
+                ...committedMessage(),
+                id: "msg-2b-server",
+                raw_message: "Duplicate body check",
+                room_id: scope.roomId,
+              },
+            ],
+            page: { has_more: false },
+            snapshot_room_seq: 1,
+          },
+        ],
+      },
+    );
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey,
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    // Reconciles immediately on cold load even though document.hidden stayed false.
+    await waitFor(async () => {
+      expect(await outbox.list(scope)).toHaveLength(1);
+      expect(result.current.outgoing.map((item) => item.clientId)).toEqual([
+        "client-other",
+      ]);
+    });
+    expect(result.current.outgoing[0]?.status).toBe("unknown");
+    expect(readSyncDeliveryReceipts(scope)).toEqual([]);
+    expect(createMessage).not.toHaveBeenCalled();
+    expect(queryClient.getQueryState(messagesQueryKey)?.isInvalidated).toBe(
+      false,
+    );
+  });
+
+  it("reconciles an already-mounted unknown row when authoritative messages update and a matching receipt exists", async () => {
+    const scope = testOutboxScope("room-query-reconcile");
+    const outbox = createMemoryRoomMessageOutbox();
+    await outbox.put({
+      ...persistedIntent(scope, "client-q1", "Authoritative update check"),
+      idempotencyKey: "idem-q1",
+      status: "unknown",
+    });
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>();
+    const queryClient = new QueryClient();
+    const messagesQueryKey = ["messages", scope.roomId];
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey,
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+
+    // A message cache update without a matching receipt never fuzzy-clears.
+    act(() => {
+      queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(
+        messagesQueryKey,
+        {
+          pageParams: [undefined],
+          pages: [
+            {
+              items: [
+                {
+                  ...committedMessage(),
+                  id: "msg-unrelated",
+                  raw_message: "Authoritative update check",
+                  room_id: scope.roomId,
+                },
+              ],
+              page: { has_more: false },
+              snapshot_room_seq: 1,
+            },
+          ],
+        },
+      );
+    });
+    await act(async () => {});
+    expect(result.current.outgoing).toHaveLength(1);
+
+    // Once the exact receipt is present and the authoritative query updates,
+    // reconciliation clears the row without posting again.
+    recordSyncDeliveryReceipt(scope, {
+      clientId: "client-q1",
+      idempotencyKey: "idem-q1",
+      serverMessageId: "msg-q1-server",
+    });
+    act(() => {
+      queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(
+        messagesQueryKey,
+        {
+          pageParams: [undefined],
+          pages: [
+            {
+              items: [
+                {
+                  ...committedMessage(),
+                  id: "msg-q1-server",
+                  raw_message: "Authoritative update check",
+                  room_id: scope.roomId,
+                },
+              ],
+              page: { has_more: false },
+              snapshot_room_seq: 2,
+            },
+          ],
+        },
+      );
+    });
+    await waitFor(() => expect(result.current.outgoing).toEqual([]));
+    expect(await outbox.list(scope)).toEqual([]);
+    expect(readSyncDeliveryReceipts(scope)).toEqual([]);
+    expect(createMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps legacy GET /members verification when supports_membership_review is false and uses inline POST when true", async () => {
+    const scope = testOutboxScope("room-membership");
+    const audience = [
+      { actor_id: "actor-alice", joined_at: "2026-12-20T00:00:00Z" },
+    ];
+    const createMessage = vi
+      .fn<TestRouteHandler>()
+      .mockImplementation(() => committedMessage());
+    const { queryClient, result, server } = renderLiveDelivery({
+      createMessage,
+    });
+    const members = vi.fn<TestRouteHandler>(() => ({
+      items: [
+        {
+          actor: {
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: scope.tenantId,
+          },
+          joined_at: "2026-12-20T00:00:00Z",
+          role: "owner",
+          room_id: "room-1",
+        },
+      ],
+      page: { has_more: false },
+    }));
+    server.on("GET", "/v0/rooms/{roomId}/members", members);
+
+    // supports_membership_review: false -> must still perform GET /members.
+    queryClient.setQueryData(roomQueryKey(scope.tenantId, "room-1"), {
+      id: "room-1",
+      supports_membership_review: false,
+    });
+    await act(async () => {
+      const outcome = await result.current.sendMessage({
+        body: "Legacy membership",
+        expectedMembership: audience,
+        files: [],
+        mentions: [],
+      });
+      expect(outcome.ok).toBe(true);
+    });
+    expect(members).toHaveBeenCalledTimes(1);
+    expect(messageBodies(createMessage)[0]).not.toHaveProperty(
+      "expected_membership",
+    );
+
+    // supports_membership_review: true -> skips GET /members and sends inline.
+    queryClient.setQueryData(roomQueryKey(scope.tenantId, "room-1"), {
+      id: "room-1",
+      supports_membership_review: true,
+    });
+    await act(async () => {
+      const outcome = await result.current.sendMessage({
+        body: "Inline membership",
+        expectedMembership: audience,
+        files: [],
+        mentions: [],
+      });
+      expect(outcome.ok).toBe(true);
+    });
+    expect(members).toHaveBeenCalledTimes(1);
+    expect(messageBodies(createMessage)[1]).toMatchObject({
+      expected_membership: audience,
+    });
+  });
+
+  it("handles a tab mounted hidden becoming visible without re-POSTing rows that have a sync receipt", async () => {
+    const scope = testOutboxScope("room-hidden-mount");
+    const outbox = createMemoryRoomMessageOutbox();
+    await outbox.put({
+      ...persistedIntent(scope, "client-vis", "Started hidden"),
+      idempotencyKey: "idem-vis",
+      status: "unknown",
+    });
+    let hidden = true;
+    const hiddenSpy = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => hidden);
+    const createMessage = vi
+      .fn<RoomMessageSender["createMessage"]>()
+      .mockResolvedValue({
+        message: committedMessage(),
+        presentation: { attachments: [], mentions: [] },
+      });
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    try {
+      const { result } = renderHook(
+        () =>
+          useRoomMessageDelivery({
+            composition: sender(createMessage),
+            messagesQueryKey: ["messages", scope.roomId],
+            outbox,
+            outboxScope: scope,
+            roomId: scope.roomId,
+          }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+      recordSyncDeliveryReceipt(scope, {
+        clientId: "client-vis",
+        idempotencyKey: "idem-vis",
+        serverMessageId: "msg-already-acked",
+      });
+      act(() => {
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() => expect(result.current.outgoing).toEqual([]));
+      expect(await outbox.list(scope)).toEqual([]);
+      expect(createMessage).not.toHaveBeenCalled();
+    } finally {
+      hiddenSpy.mockRestore();
     }
   });
 });
