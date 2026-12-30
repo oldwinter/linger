@@ -350,10 +350,7 @@ func (u *KitUpdater) checkArchiveDiskPreflightWithFallback(stagingDir string, ex
 		if isInsufficientDiskSpaceError(err) {
 			return newStagingOrDiskError(err, "staging_failed")
 		}
-		if u != nil && u.freeSpaceFn != nil {
-			return &kitUpdaterError{code: "staging_failed", message: "cannot inspect free disk space: " + sanitizeTransportErrorText(err), err: err}
-		}
-		return nil
+		return &kitUpdaterError{code: "staging_failed", message: "cannot inspect free disk space: " + sanitizeTransportErrorText(err), err: err}
 	}
 	headroom := u.effectiveDiskHeadroomBytes()
 	needBytes := RequiredDownloadDiskBytes(expectedBytes, existingValidPartBytes, headroom)

@@ -2771,9 +2771,6 @@ func (u *KitUpdater) downloadVerifiedArchive(
 			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 		}
 		if isLocalStagingError(dlErr) {
-			if rangeDiskErr != nil {
-				return rangeDiskErr
-			}
 			return dlErr
 		}
 		if isInsufficientDiskSpaceError(dlErr) {

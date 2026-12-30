@@ -2024,3 +2024,474 @@ func TestDownloadHardeningENOSPCRestartPreflightAndDelayedReadDiskErrors(t *test
 		}
 	})
 }
+
+func TestDownloadHardeningLowSpaceShortfallDoesNotMaskLaterStagingEIO(t *testing.T) {
+	withAirgapRestored(t)
+	_, _ = airgap.SetEnabled(false, "test-shortfall-does-not-mask-eio", false)
+
+	const (
+		url1 = "https://mirror1.releases.heylinger.com/kit.tgz"
+		url2 = "https://mirror2.releases.heylinger.com/kit.tgz"
+		url3 = "https://mirror3.releases.heylinger.com/kit.tgz"
+	)
+	urls := []string{url1, url2, url3}
+	archive := []byte("abcdefgh")
+	prefix := archive[:4]
+	tail := archive[4:]
+	expectedBytes := int64(len(archive))
+	expectedSHA := sha256HexBytes(archive)
+	headroom := uint64(1)
+	const lowFreeBytes uint64 = 5
+
+	type harness struct {
+		updater      *KitUpdater
+		partPath     string
+		totalGETs    *atomic.Int32
+		url3GETs     *atomic.Int32
+		spaceSamples *atomic.Int32
+	}
+
+	newHarness := func(
+		t *testing.T,
+		url2Handler func(req *http.Request) (*http.Response, error),
+		freeFn func(sample int32, dir string) (uint64, error),
+	) harness {
+		t.Helper()
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		stagingDir := filepath.Join(env.toolsRoot, kitStagingDirName)
+		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		partPath := filepath.Join(stagingDir, expectedSHA+".tgz.part")
+		if err := os.WriteFile(partPath, prefix, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var totalGETs, url3GETs, spaceSamples atomic.Int32
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				totalGETs.Add(1)
+				if gotRange := req.Header.Get("Range"); gotRange != "bytes=4-" {
+					return nil, fmt.Errorf("unexpected Range header %q on %s", gotRange, req.URL.String())
+				}
+				switch req.URL.String() {
+				case url1:
+					hdr := make(http.Header)
+					hdr.Set("Content-Length", strconv.Itoa(len(archive)))
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        hdr,
+						ContentLength: expectedBytes,
+						Body:          io.NopCloser(bytes.NewReader(archive)),
+						Request:       req,
+					}, nil
+				case url2:
+					return url2Handler(req)
+				case url3:
+					url3GETs.Add(1)
+					hdr := make(http.Header)
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     hdr,
+						Body:       io.NopCloser(strings.NewReader("mirror 3 unavailable")),
+						Request:    req,
+					}, nil
+				default:
+					return nil, fmt.Errorf("unexpected request URL %s", req.URL.String())
+				}
+			}),
+		}
+
+		u := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         client,
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+			DiskHeadroomBytes:  &headroom,
+			FreeSpace: func(dir string) (uint64, error) {
+				n := spaceSamples.Add(1)
+				return freeFn(n, dir)
+			},
+		})
+		t.Cleanup(u.Close)
+		return harness{
+			updater:      u,
+			partPath:     partPath,
+			totalGETs:    &totalGETs,
+			url3GETs:     &url3GETs,
+			spaceSamples: &spaceSamples,
+		}
+	}
+
+	resp200 := func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Length", strconv.Itoa(len(archive)))
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        hdr,
+			ContentLength: expectedBytes,
+			Body:          io.NopCloser(bytes.NewReader(archive)),
+			Request:       req,
+		}, nil
+	}
+	resp206 := func(req *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Range", "bytes 4-7/8")
+		hdr.Set("Content-Length", strconv.Itoa(len(tail)))
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			Header:        hdr,
+			ContentLength: int64(len(tail)),
+			Body:          io.NopCloser(bytes.NewReader(tail)),
+			Request:       req,
+		}, nil
+	}
+	resp503 := func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("mirror 2 unavailable")),
+			Request:    req,
+		}, nil
+	}
+
+	assertStagingEIO := func(t *testing.T, err error, h harness, wantGETs, wantSamples int32) {
+		t.Helper()
+		var ke *kitUpdaterError
+		if !errors.As(err, &ke) || ke.code != "staging_failed" || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("err = %v (code=%v), want staging_failed wrapping syscall.EIO", err, errorCodeFor(err, ""))
+		}
+		if got := h.totalGETs.Load(); got != wantGETs {
+			t.Fatalf("archive GET count = %d, want %d", got, wantGETs)
+		}
+		if got := h.spaceSamples.Load(); got != wantSamples {
+			t.Fatalf("free-space sample count = %d, want %d", got, wantSamples)
+		}
+		if got := h.url3GETs.Load(); got != 0 {
+			t.Fatalf("terminal local staging_failed on attempt 2 must not try URL 3, got %d URL 3 GETs", got)
+		}
+	}
+
+	t.Run("attempt2_initial_freespace_eio", func(t *testing.T) {
+		h := newHarness(t, resp206, func(sample int32, dir string) (uint64, error) {
+			if sample == 3 {
+				return 0, fmt.Errorf("initial preflight statfs: %w", &os.PathError{Op: "statfs", Path: dir, Err: syscall.EIO})
+			}
+			return lowFreeBytes, nil
+		})
+		err := h.updater.downloadVerifiedArchive(context.Background(), urls, expectedBytes, expectedSHA, h.partPath, 0, expectedBytes)
+		assertStagingEIO(t, err, h, 1, 3)
+	})
+
+	t.Run("attempt2_restart_freespace_eio_after_200", func(t *testing.T) {
+		h := newHarness(t, resp200, func(sample int32, dir string) (uint64, error) {
+			if sample == 4 {
+				return 0, fmt.Errorf("restart preflight statfs: %w", &os.PathError{Op: "statfs", Path: dir, Err: syscall.EIO})
+			}
+			return lowFreeBytes, nil
+		})
+		err := h.updater.downloadVerifiedArchive(context.Background(), urls, expectedBytes, expectedSHA, h.partPath, 0, expectedBytes)
+		assertStagingEIO(t, err, h, 2, 4)
+	})
+
+	t.Run("attempt2_prefix_read_eio_after_2_bytes", func(t *testing.T) {
+		h := newHarness(t, resp206, func(_ int32, _ string) (uint64, error) {
+			return lowFreeBytes, nil
+		})
+		var prefixAttempt atomic.Int32
+		h.updater.wrapPartPrefixReader = func(r io.Reader) io.Reader {
+			if prefixAttempt.Add(1) != 2 {
+				return r
+			}
+			var delivered int
+			return readerFunc(func(p []byte) (int, error) {
+				if delivered >= 2 {
+					return 0, fmt.Errorf("prefix read failed: %w", &os.PathError{Op: "read", Path: h.partPath, Err: syscall.EIO})
+				}
+				rem := 2 - delivered
+				if len(p) > rem {
+					p = p[:rem]
+				}
+				n, rErr := r.Read(p)
+				delivered += n
+				return n, rErr
+			})
+		}
+		err := h.updater.downloadVerifiedArchive(context.Background(), urls, expectedBytes, expectedSHA, h.partPath, 0, expectedBytes)
+		assertStagingEIO(t, err, h, 1, 3)
+	})
+
+	t.Run("attempt2_sync_eio_after_valid_206_tail", func(t *testing.T) {
+		h := newHarness(t, resp206, func(_ int32, _ string) (uint64, error) {
+			return lowFreeBytes, nil
+		})
+		h.updater.syncPartFileFn = func(*os.File) error {
+			return fmt.Errorf("part sync failed: %w", &os.PathError{Op: "sync", Path: h.partPath, Err: syscall.EIO})
+		}
+		err := h.updater.downloadVerifiedArchive(context.Background(), urls, expectedBytes, expectedSHA, h.partPath, 0, expectedBytes)
+		assertStagingEIO(t, err, h, 2, 3)
+	})
+
+	t.Run("control_200_then_503_mirrors_preserves_shortfall", func(t *testing.T) {
+		h := newHarness(t, resp503, func(_ int32, _ string) (uint64, error) {
+			return lowFreeBytes, nil
+		})
+		err := h.updater.downloadVerifiedArchive(context.Background(), urls, expectedBytes, expectedSHA, h.partPath, 0, expectedBytes)
+		var ke *kitUpdaterError
+		if !errors.As(err, &ke) || ke.code != "disk_insufficient" || ke.reason != diskInsufficientRangeFallbackReason {
+			t.Fatalf("err = %v (ke=%+v), want disk_insufficient (%s)", err, ke, diskInsufficientRangeFallbackReason)
+		}
+		if got := h.totalGETs.Load(); got != 3 {
+			t.Fatalf("archive GET count = %d, want 3", got)
+		}
+		if got := h.spaceSamples.Load(); got != 4 {
+			t.Fatalf("free-space sample count = %d, want 4", got)
+		}
+		if preserved, readErr := os.ReadFile(h.partPath); readErr != nil || !bytes.Equal(preserved, prefix) {
+			t.Fatalf("valid .part must remain intact after 200->503->503 shortfall, len=%d err=%v", len(preserved), readErr)
+		}
+	})
+
+	t.Run("control_200_then_206_mirror_succeeds", func(t *testing.T) {
+		h := newHarness(t, resp206, func(_ int32, _ string) (uint64, error) {
+			return lowFreeBytes, nil
+		})
+		if err := h.updater.downloadVerifiedArchive(context.Background(), urls, expectedBytes, expectedSHA, h.partPath, 0, expectedBytes); err != nil {
+			t.Fatalf("expected 200->206 failover to succeed, got %v", err)
+		}
+		if got := h.totalGETs.Load(); got != 2 {
+			t.Fatalf("archive GET count = %d, want 2", got)
+		}
+		if got := h.spaceSamples.Load(); got != 3 {
+			t.Fatalf("free-space sample count = %d, want 3", got)
+		}
+		if full, readErr := os.ReadFile(h.partPath); readErr != nil || !bytes.Equal(full, archive) {
+			t.Fatalf("completed .part payload mismatch: got=%q err=%v", string(full), readErr)
+		}
+	})
+}
+
+func TestDownloadHardeningDiskPreflightNativeProviderFailsClosedUniformly(t *testing.T) {
+	withAirgapRestored(t)
+	_, _ = airgap.SetEnabled(false, "test-native-freespace-preflight-fail-closed", false)
+
+	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	absentDir := filepath.Join(t.TempDir(), "absent-staging-dir")
+
+	if _, nativeErr := diskFreeBytesForDir(absentDir); nativeErr == nil || !errors.Is(nativeErr, os.ErrNotExist) {
+		t.Fatalf("diskFreeBytesForDir(%q) = %v, want os.ErrNotExist", absentDir, nativeErr)
+	}
+
+	defaultUpdater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:         env.handle,
+		BundledTool:        env.bundled,
+		ToolsRoot:          env.toolsRoot,
+		StateDirectory:     env.stateDir,
+		BaseDirectory:      env.baseDir,
+		UpdateChannel:      KitChannelNext,
+		PublicKeys:         env.signer.publicKeys(),
+		DisableNpmFallback: true,
+		DisableAutoCheck:   true,
+	})
+	defer defaultUpdater.Close()
+
+	explicitNativeUpdater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:         env.handle,
+		BundledTool:        env.bundled,
+		ToolsRoot:          env.toolsRoot,
+		StateDirectory:     env.stateDir,
+		BaseDirectory:      env.baseDir,
+		UpdateChannel:      KitChannelNext,
+		PublicKeys:         env.signer.publicKeys(),
+		DisableNpmFallback: true,
+		DisableAutoCheck:   true,
+		FreeSpace:          diskFreeBytesForDir,
+	})
+	defer explicitNativeUpdater.Close()
+
+	assertAbsentDirFailClosed := func(t *testing.T, label string, err error) (string, string) {
+		t.Helper()
+		var ke *kitUpdaterError
+		if !errors.As(err, &ke) || ke.code != "staging_failed" {
+			t.Fatalf("%s: err = %v, want *kitUpdaterError with code=staging_failed", label, err)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: errors.Is(err, os.ErrNotExist) = false for %v", label, err)
+		}
+		if runtime.GOOS != "windows" && !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("%s: errors.Is(err, syscall.ENOENT) = false for %v", label, err)
+		}
+		return ke.code, ke.message
+	}
+
+	// 1. Default native provider (freeSpaceFn == nil), nil receiver, and explicit diskFreeBytesForDir
+	// must fail closed identically on an absent directory for both preflight entrypoints.
+	defFallbackCode, defFallbackMsg := assertAbsentDirFailClosed(t, "default fallback preflight",
+		defaultUpdater.checkArchiveDiskPreflightWithFallback(absentDir, 8, 0, 4))
+	expFallbackCode, expFallbackMsg := assertAbsentDirFailClosed(t, "explicit native fallback preflight",
+		explicitNativeUpdater.checkArchiveDiskPreflightWithFallback(absentDir, 8, 0, 4))
+	nilFallbackCode, nilFallbackMsg := assertAbsentDirFailClosed(t, "nil updater fallback preflight",
+		(*KitUpdater)(nil).checkArchiveDiskPreflightWithFallback(absentDir, 8, 0, 4))
+	if defFallbackCode != expFallbackCode || defFallbackMsg != expFallbackMsg || nilFallbackCode != expFallbackCode || nilFallbackMsg != expFallbackMsg {
+		t.Fatalf("native vs explicit fallback preflight mismatch: default=(%s,%q) explicit=(%s,%q) nil=(%s,%q)",
+			defFallbackCode, defFallbackMsg, expFallbackCode, expFallbackMsg, nilFallbackCode, nilFallbackMsg)
+	}
+
+	defInitialCode, defInitialMsg := assertAbsentDirFailClosed(t, "default initial preflight",
+		defaultUpdater.checkArchiveDiskPreflight(absentDir, 8, 0))
+	expInitialCode, expInitialMsg := assertAbsentDirFailClosed(t, "explicit native initial preflight",
+		explicitNativeUpdater.checkArchiveDiskPreflight(absentDir, 8, 0))
+	if defInitialCode != expInitialCode || defInitialMsg != expInitialMsg {
+		t.Fatalf("native vs explicit initial preflight mismatch: default=(%s,%q) explicit=(%s,%q)",
+			defInitialCode, defInitialMsg, expInitialCode, expInitialMsg)
+	}
+
+	// 2. End-to-end downloadVerifiedArchive with default native provider (FreeSpace == nil) on an absent
+	// staging directory must abort during preflight with 0 HTTP requests instead of failing open.
+	archive := []byte("abcdefgh")
+	expectedSHA := sha256HexBytes(archive)
+	var httpHits atomic.Int32
+	e2eDefault := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:     env.handle,
+		BundledTool:    env.bundled,
+		ToolsRoot:      env.toolsRoot,
+		StateDirectory: env.stateDir,
+		BaseDirectory:  env.baseDir,
+		UpdateChannel:  KitChannelNext,
+		PublicKeys:     env.signer.publicKeys(),
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				httpHits.Add(1)
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        make(http.Header),
+					ContentLength: int64(len(archive)),
+					Body:          io.NopCloser(bytes.NewReader(archive)),
+					Request:       req,
+				}, nil
+			}),
+		},
+		DisableNpmFallback: true,
+		DisableAutoCheck:   true,
+	})
+	defer e2eDefault.Close()
+
+	absentPart := filepath.Join(absentDir, expectedSHA+".tgz.part")
+	e2eErr := e2eDefault.downloadVerifiedArchive(
+		context.Background(),
+		[]string{"https://releases.heylinger.com/kit.tgz"},
+		int64(len(archive)),
+		expectedSHA,
+		absentPart,
+		0,
+		int64(len(archive)),
+	)
+	e2eCode, e2eMsg := assertAbsentDirFailClosed(t, "e2e default native preflight", e2eErr)
+	if e2eCode != expInitialCode || e2eMsg != expInitialMsg {
+		t.Fatalf("e2e default native preflight (%s,%q) != explicit (%s,%q)", e2eCode, e2eMsg, expInitialCode, expInitialMsg)
+	}
+	if got := httpHits.Load(); got != 0 {
+		t.Fatalf("absent staging dir with default native FreeSpace made %d HTTP request(s), want 0", got)
+	}
+
+	// On POSIX non-root, verify the HTTP 200 restart preflight path with default native FreeSpace == nil:
+	// if native diskFreeBytesForDir fails on HTTP 200 restart preflight, it must fail closed with
+	// staging_failed before discarding the valid .part prefix.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		outerDir := filepath.Join(t.TempDir(), "outer")
+		restartStaging := filepath.Join(outerDir, "staging")
+		if err := os.MkdirAll(restartStaging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(outerDir, 0o700) })
+		restartPart := filepath.Join(restartStaging, expectedSHA+".tgz.part")
+		if err := os.WriteFile(restartPart, archive[:4], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restartDefault := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:     env.handle,
+			BundledTool:    env.bundled,
+			ToolsRoot:      env.toolsRoot,
+			StateDirectory: env.stateDir,
+			BaseDirectory:  env.baseDir,
+			UpdateChannel:  KitChannelNext,
+			PublicKeys:     env.signer.publicKeys(),
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if err := os.Chmod(outerDir, 0o000); err != nil {
+						return nil, err
+					}
+					hdr := make(http.Header)
+					hdr.Set("Content-Length", strconv.Itoa(len(archive)))
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        hdr,
+						ContentLength: int64(len(archive)),
+						Body:          io.NopCloser(bytes.NewReader(archive)),
+						Request:       req,
+					}, nil
+				}),
+			},
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+		})
+		restartErr := restartDefault.downloadVerifiedArchive(
+			context.Background(),
+			[]string{"https://releases.heylinger.com/kit.tgz"},
+			int64(len(archive)),
+			expectedSHA,
+			restartPart,
+			0,
+			int64(len(archive)),
+		)
+		restartDefault.Close()
+		if err := os.Chmod(outerDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var rke *kitUpdaterError
+		if !errors.As(restartErr, &rke) || rke.code != "staging_failed" || !errors.Is(restartErr, syscall.EACCES) || !strings.Contains(rke.message, "cannot inspect free disk space:") {
+			t.Fatalf("HTTP 200 restart with native FreeSpace failure = %v (ke=%+v), want staging_failed wrapping EACCES from free-space probe", restartErr, rke)
+		}
+		if preserved, readErr := os.ReadFile(restartPart); readErr != nil || !bytes.Equal(preserved, archive[:4]) {
+			t.Fatalf("valid .part prefix must remain intact when native HTTP 200 restart preflight fails closed, got=%q err=%v", string(preserved), readErr)
+		}
+	}
+
+	// 3. Uniform error classification across ENOSPC (disk_insufficient) vs EIO/EACCES (staging_failed).
+	for _, tc := range []struct {
+		name     string
+		probeErr error
+		wantCode string
+	}{
+		{name: "eio", probeErr: syscall.EIO, wantCode: "staging_failed"},
+		{name: "eacces", probeErr: syscall.EACCES, wantCode: "staging_failed"},
+		{name: "enospc", probeErr: syscall.ENOSPC, wantCode: "disk_insufficient"},
+	} {
+		probeUpdater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+			FreeSpace: func(dir string) (uint64, error) {
+				return 0, &os.PathError{Op: "statfs", Path: dir, Err: tc.probeErr}
+			},
+		})
+		err := probeUpdater.checkArchiveDiskPreflightWithFallback(env.toolsRoot, 8, 0, 4)
+		probeUpdater.Close()
+		var ke *kitUpdaterError
+		if !errors.As(err, &ke) || ke.code != tc.wantCode || !errors.Is(err, tc.probeErr) {
+			t.Fatalf("%s: got err=%v (ke=%+v), want code=%s wrapping %v", tc.name, err, ke, tc.wantCode, tc.probeErr)
+		}
+	}
+}
