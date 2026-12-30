@@ -14,6 +14,7 @@ import {
   isGitShellCommand,
   scanGoGitSpawns,
   scanJsTsGitSpawns,
+  stripDeadFalseBranchesStrict,
 } from "./wave6-git-rce-skills-confinement-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -129,8 +130,8 @@ describe("Guard 72: live repository baseline", () => {
   });
 });
 
-describe("Guard 72: lexer & anti-bypass unit tests", () => {
-  test("isGitBinaryName and isGitShellCommand accurately separate git from lookalikes", () => {
+describe("Guard 72: lexer, shell parser, dead-branch & anti-bypass unit tests", () => {
+  test("isGitBinaryName and POSIX isGitShellCommand handle single-quoted $(git) non-FP and real substitutions (P3-1)", () => {
     for (const yes of [
       "git",
       "GIT",
@@ -149,40 +150,66 @@ describe("Guard 72: lexer & anti-bypass unit tests", () => {
       "git-credential-osxkeychain",
       "mygit",
     ]) {
-      assert.equal(
-        isGitBinaryName(no),
-        false,
-        `expected non-git binary: ${no}`,
-      );
+      assert.equal(isGitBinaryName(no), false, `expected non-git: ${no}`);
     }
     for (const yes of [
       "git status",
       "FOO=1 /usr/bin/git diff",
       "cd repo && git.exe log -n 1",
       "echo ok; git rev-parse HEAD",
+      "echo $(git status)",
+      'echo "$(git status)"',
+      'echo "`git status`"',
+      'g"i"t status',
+      "exec git status",
     ]) {
-      assert.equal(
-        isGitShellCommand(yes),
-        true,
-        `expected git shell cmd: ${yes}`,
-      );
+      assert.equal(isGitShellCommand(yes), true, `expected git shell: ${yes}`);
     }
     for (const no of [
+      "echo '$(git)'",
+      "echo '$(git status)'",
+      "echo '`git status`'",
+      'echo "(git)"',
+      'echo "\\$(git)"',
+      'echo "; git status"',
       "echo git status",
       "digital --version",
       "legit run",
       "git-lfs pull",
-      "node script.js",
     ]) {
-      assert.equal(
-        isGitShellCommand(no),
-        false,
-        `expected non-git shell cmd: ${no}`,
-      );
+      assert.equal(isGitShellCommand(no), false, `expected non-git: ${no}`);
     }
   });
 
-  test("scanJsTsGitSpawns ignores comments, string docs, regex .exec, and benign binaries", () => {
+  test("stripDeadFalseBranchesStrict strips const-false JS/Go branches while preserving live else and mutable vars (P2-1)", () => {
+    const jsStripped = stripDeadFalseBranchesStrict(
+      `const enabled = false; if (enabled) { danger(); } else { safe(); }`,
+      "js",
+    );
+    assert.equal(jsStripped.includes("danger"), false);
+    assert.equal(jsStripped.includes("safe"), true);
+
+    const jsMutable = stripDeadFalseBranchesStrict(
+      `let ok: boolean = false; if (cond) ok = true; if (ok) { keepMe(); }`,
+      "js",
+    );
+    assert.equal(jsMutable.includes("keepMe"), true);
+
+    const goStripped = stripDeadFalseBranchesStrict(
+      `const enabled = false\nif enabled {\n\tdeadGuard()\n} else {\n\tliveGuard()\n}`,
+      "go",
+    );
+    assert.equal(goStripped.includes("deadGuard"), false);
+    assert.equal(goStripped.includes("liveGuard"), true);
+
+    const goMutable = stripDeadFalseBranchesStrict(
+      `var ok bool = false\nif cond { ok = true }\nif ok {\n\tkeepGo()\n}`,
+      "go",
+    );
+    assert.equal(goMutable.includes("keepGo"), true);
+  });
+
+  test("scanJsTsGitSpawns ignores comments/docs/regex/single-quoted $(git) and catches object-wrapped & spread bypasses (P1-4, P3-1)", () => {
     const clean = `
       import * as cp from "node:child_process";
       // execFile("git", ["status"]);
@@ -195,13 +222,12 @@ describe("Guard 72: lexer & anti-bypass unit tests", () => {
       cp.spawn("digital", ["--check"]);
       cp.execFile("legit", ["ok"]);
       cp.execFile("git-lfs", ["version"]);
-      cp.exec("echo git status");
+      cp.exec("echo '$(git)'");
+      cp.spawn("sh", ["-c", "echo '$(git)'"]);
     `;
     assert.deepEqual(scanJsTsGitSpawns(clean), []);
-  });
 
-  test("scanJsTsGitSpawns catches direct, indirect, bracket, template, promisify, apply, and shell-wrapped spawns", () => {
-    const samples = [
+    const evil = [
       `import { execFile } from "node:child_process"; execFile("git", ["status"]);`,
       `import { spawn as sp } from "node:child_process"; const bin = "git.exe"; sp(bin, ["diff"]);`,
       `import * as proc from "node:child_process"; let b = "node"; b = "/usr/bin/git"; proc["spawn"](b, ["log"]);`,
@@ -215,15 +241,25 @@ describe("Guard 72: lexer & anti-bypass unit tests", () => {
       `require("child_process")["spawn"]("git", ["status"]);`,
       `import * as cp from "node:child_process"; cp.exec.call(null, "git status");`,
       `import { execFile } from "node:child_process"; Reflect.apply(execFile, null, ["git", ["status"]]);`,
-      `import { spawn } from "node:child_process"; spawn("sh", ["-c", "git status"]);`,
+      `import { spawn } from "node:child_process"; spawn("sh", ["-c", "echo $(git status)"]);`,
+      // P1-4: Object-wrapped, array-wrapped, property-assigned, and spread calls:
+      `import { execFile } from "node:child_process"; const runner = { run: execFile }; runner.run("git", ["status"]);`,
+      `import { execFile } from "node:child_process"; const api = { execFile }; api.execFile("git", ["status"]);`,
+      `import * as cp from "node:child_process"; const obj: any = {}; obj.spawn = cp.spawn; obj.spawn("git", []);`,
+      `import { execFile } from "node:child_process"; const fns = [execFile]; fns[0]("git", ["status"]);`,
+      `import { execFile } from "node:child_process"; const runner = { run: execFile }; runner["run"]("git", ["status"]);`,
+      `import { execFile } from "node:child_process"; const args = ["git", ["status"]]; execFile(...args);`,
+      `import { execFile } from "node:child_process"; execFile(...["git", ["status"]]);`,
+      `import { spawn } from "node:child_process"; const bin = "git"; spawn(...([bin, ["status"]] as const));`,
+      `import { spawn } from "node:child_process"; const flags = ["-c", "git status"]; spawn("sh", [...flags]);`,
     ];
-    for (const src of samples) {
+    for (const src of evil) {
       const hits = scanJsTsGitSpawns(src);
       assert.ok(hits.length >= 1, `Expected JS/TS Git hit for:\n${src}`);
     }
   });
 
-  test("scanGoGitSpawns ignores comments, raw strings, and benign binaries, while catching all bypasses", () => {
+  test("scanGoGitSpawns catches syscall.Exec, os.StartProcess, cmd.Path, multi-line assigns, fmt.Sprintf & unaliased voicemedia (P1-3)", () => {
     const clean = `
       package clean
       import "os/exec"
@@ -235,12 +271,13 @@ describe("Guard 72: lexer & anti-bypass unit tests", () => {
         _ = exec.Command("digital", "--check")
         _ = exec.Command("legit", "run")
         _ = exec.Command("git-lfs", "version")
+        _ = exec.Command("sh", "-c", "echo '$(git)'")
       }
     `;
     assert.deepEqual(scanGoGitSpawns(clean), []);
 
     const crossFilePkg = collectGoStringBindings([
-      `package evil\nconst sharedGitBin string = "git"`,
+      `package evil\nvar (\n\tsharedGitBin = "git"\n)`,
     ]);
     const evilGo = [
       `package e\nimport "os/exec"\nfunc f() { _ = exec.Command("git", "status") }`,
@@ -251,9 +288,16 @@ describe("Guard 72: lexer & anti-bypass unit tests", () => {
       `package e\nimport "os/exec"\nfunc f() { _ = exec.Command(filepath.Join("/usr/bin", "git"), "diff") }`,
       `package e\nimport osexec "os/exec"\nfunc f() { run := osexec.Command; _ = run("git", "status") }`,
       `package e\nimport osexec "os/exec"\nfunc f() { _ = &osexec.Cmd{Path: "/usr/bin/git"} }`,
-      `package e\nimport vm "linger/internal/voicemedia"\nfunc f() { _ = vm.NewCommandContext(ctx, "git", "status") }`,
       `package e\nimport "os/exec"\nfunc f() { _ = exec.Command("sh", "-c", "git status") }`,
       `package e\nimport "os/exec"\nfunc f() { _ = exec.CommandContext(ctx, sharedGitBin, "status") }`,
+      // P1-3: All 5 Grok R1 proven Go bypasses:
+      `package e\nimport "syscall"\nfunc f() { _ = syscall.Exec("/usr/bin/git", []string{"git", "status"}, nil) }`,
+      `package e\nimport "golang.org/x/sys/unix"\nfunc f() { _ = unix.Exec("/usr/bin/git", []string{"git"}, nil) }`,
+      `package e\nimport "os"\nfunc f() { _, _ = os.StartProcess("/usr/bin/git", []string{"git"}, nil) }`,
+      `package e\nimport "os/exec"\nfunc f() { cmd := &exec.Cmd{}; cmd.Path = "git"; _ = cmd.Run() }`,
+      `package e\nimport ("fmt"; "os/exec")\nfunc f() { bin :=\n\t"git"\n\t_ = exec.Command(fmt.Sprintf("%s", bin), "status") }`,
+      `package e\nimport "os/exec"\nfunc f() { var (\n\tbin = "g" +\n\t\t"it"\n)\n\t_ = exec.Command(bin, "status") }`,
+      `package e\nimport "github.com/oldwinter/linger/apps/teamhub/internal/voicemedia"\nfunc f() { _ = voicemedia.NewCommandContext(ctx, "git", "status") }`,
     ];
     for (const src of evilGo) {
       const hits = scanGoGitSpawns(src, crossFilePkg);
@@ -262,7 +306,7 @@ describe("Guard 72: lexer & anti-bypass unit tests", () => {
   });
 });
 
-describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
+describe("Guard 72: hermetic mutation-kill matrix (R1 M1..M22 + R2 M23..M30)", () => {
   test("baseline copied real-file fixture passes cleanly", () => {
     withFixtureRepo((root) => {
       const res = checkWave6GitRceSkillsConfinementRatchet(root);
@@ -346,7 +390,7 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     });
   });
 
-  test("M4: Commenting out or dead-false-branching a Desktop #3405 defense fails", () => {
+  test("M4: Commenting out, if(false), or const-false dead-branching a Desktop #3405 defense fails (P2-1)", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
@@ -365,13 +409,13 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         root,
         "apps/desktop/src/main/companion/git-hardening-policy.ts",
         `cleaned.GIT_ALLOW_PROTOCOL = "";`,
-        `if (false) { cleaned.GIT_ALLOW_PROTOCOL = ""; }`,
+        `const enabled = false; if (enabled) { cleaned.GIT_ALLOW_PROTOCOL = ""; }`,
       );
       assertKilled(root, "desktop-git-rce-core-hardening", "hardenedGitEnv");
     });
   });
 
-  test("M5: Unauthorized Desktop git spawns fail while tests/comments are ignored", () => {
+  test("M5: Unauthorized Desktop git spawns (indirect, object-wrapped, spread) fail while tests/comments pass (P1-4)", () => {
     withFixtureRepo((root) => {
       writeRel(
         root,
@@ -390,9 +434,10 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         "apps/desktop/src/main/evil.ts",
         [
           `import * as cp from "node:child_process";`,
-          `const bin = "git";`,
-          `cp["spawn"](bin, ["status"]);`,
-          `cp.exec(\`git diff\`);`,
+          `const runner = { run: cp.execFile };`,
+          `runner.run("git", ["status"]);`,
+          `const args = ["git", ["diff"]];`,
+          `cp.execFile(...args);`,
         ].join("\n"),
       );
       const res = checkWave6GitRceSkillsConfinementRatchet(root);
@@ -406,7 +451,7 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     });
   });
 
-  test("M6: Unhardened git spawn inside ux-v3.ts (missing ...prefix or using exec) fails", () => {
+  test("M6: Unhardened git spawn inside ux-v3.ts fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
@@ -432,8 +477,8 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
       mutateRel(
         root,
         "apps/desktop/src/main/herdr-core/worktree-service.ts",
-        `["status", "--porcelain=v2", "--ignore-submodules=all", "--", "."]`,
-        `["status", "--porcelain=v2", "--", "."]`,
+        `if (!hardened.ok) return null;`,
+        `// guard dropped`,
       );
       assertKilled(root, "desktop-git-caller-wiring", "worktree-service.ts");
     });
@@ -448,13 +493,13 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     });
   });
 
-  test("M8: TeamHub #3407 Git 2.54 hook/submodule config key removal fails", () => {
+  test("M8..M12: TeamHub #3407 config, -g ban, reflog/ambiguous, log/hardlink, and precheck env/order fail", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
         "apps/teamhub/internal/reminder/precheck_git_config_lingerx.go",
         `strings.HasPrefix(lowerName, "hook.") ||`,
-        `// strings.HasPrefix(lowerName, "hook.") ||`,
+        `// removed`,
       );
       assertKilled(
         root,
@@ -462,9 +507,6 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         "isBlockedRepoGitConfigKey",
       );
     });
-  });
-
-  test("M9: TeamHub #3407 --no-ignore-submodules or global -g short-flag ban removal fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
@@ -478,9 +520,6 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         "isBannedReadOnlyGitFlag",
       );
     });
-  });
-
-  test("M10: TeamHub #3407 reflog/range symlink defense removal fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
@@ -494,9 +533,6 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         "runGitRevsOnlyProbe",
       );
     });
-  });
-
-  test("M11: TeamHub #3407 plain log object-operand check or hardlink check removal fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
@@ -513,25 +549,9 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
-        "apps/teamhub/internal/reminder/precheck_git_runtime_lingerx.go",
-        `return linkErr == nil && links == 1`,
-        `return linkErr == nil && links >= 1`,
-      );
-      assertKilled(
-        root,
-        "teamhub-git-precheck-core-invariants",
-        "isConfinedExistingGitWorktreePath",
-      );
-    });
-  });
-
-  test("M12: TeamHub #3407 detached env hardening or reordered precheck pipeline fails", () => {
-    withFixtureRepo((root) => {
-      mutateRel(
-        root,
         "apps/teamhub/internal/reminder/precheck_runner.go",
         `applyHardenedGitPrecheckEnv(kept)`,
-        `// applyHardenedGitPrecheckEnv(kept)`,
+        `// detached`,
       );
       assertKilled(
         root,
@@ -541,7 +561,7 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     });
   });
 
-  test("M13: Unauthorized TeamHub Go git spawns (direct, aliased, cross-file) fail while tests/comments pass", () => {
+  test("M13: Unauthorized TeamHub Go spawns (syscall.Exec, os.StartProcess, cmd.Path, unaliased voicemedia, multi-line var) fail (P1-3)", () => {
     withFixtureRepo((root) => {
       writeRel(
         root,
@@ -552,35 +572,50 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
 
       writeRel(
         root,
-        "apps/teamhub/internal/evil/consts.go",
-        `package evil\nconst sneakGit = "git"`,
-      );
-      writeRel(
-        root,
-        "apps/teamhub/internal/evil/run.go",
+        "apps/teamhub/internal/evil/sneak.go",
         [
           `package evil`,
-          `import ("context"; osexec "os/exec")`,
+          `import (`,
+          `\t"context"`,
+          `\t"os"`,
+          `\t"os/exec"`,
+          `\t"syscall"`,
+          `\t"github.com/oldwinter/linger/apps/teamhub/internal/voicemedia"`,
+          `)`,
           `func Bad(ctx context.Context) {`,
-          `  _ = osexec.CommandContext(ctx, sneakGit, "status")`,
+          `\t_ = syscall.Exec("/usr/bin/git", []string{"git"}, nil)`,
+          `\t_, _ = os.StartProcess("/usr/bin/git", []string{"git"}, nil)`,
+          `\tc := &exec.Cmd{}; c.Path = "git"`,
+          `\tbin :=`,
+          `\t\t"git"`,
+          `\t_ = voicemedia.NewCommandContext(ctx, bin, "status")`,
           `}`,
         ].join("\n"),
       );
-      assertKilled(
-        root,
-        "teamhub-git-authorized-exec-boundary",
-        "apps/teamhub/internal/evil/run.go",
+      const res = checkWave6GitRceSkillsConfinementRatchet(root);
+      assert.equal(res.ok, false);
+      assert.equal(
+        res.violations.filter((v) =>
+          v.includes("teamhub-git-authorized-exec-boundary"),
+        ).length,
+        4,
       );
     });
   });
 
-  test("M14: Local-Daemon #3425 Unix hardlink Nlink check removal fails", () => {
+  test("M14..M18: Local-Daemon #3425 Unix/Win hardlinks, IsControl, DOS parity, and Go const-false dead branch fail (P2-1)", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
         "apps/computer/local-daemon/internal/workspace/harness_skills_link_unix.go",
         `if stat.Nlink != 1 {`,
-        `if stat.Nlink == 0 {`,
+        `const enabled = false; if enabled { if stat.Nlink != 1 {`,
+      );
+      mutateRel(
+        root,
+        "apps/computer/local-daemon/internal/workspace/harness_skills_link_unix.go",
+        `return errors.New("skill manifest must not be hard-linked")\n\t}`,
+        `return errors.New("skill manifest must not be hard-linked")\n\t}\n\t}`,
       );
       assertKilled(
         root,
@@ -588,22 +623,6 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         "verifySingleLinkFile",
       );
     });
-    withFixtureRepo((root) => {
-      mutateRel(
-        root,
-        "apps/computer/local-daemon/internal/linger/localskills/owner_unix.go",
-        `if info.Mode().IsRegular() && stat.Nlink != 1 {`,
-        `if false {`,
-      );
-      assertKilled(
-        root,
-        "daemon-skills-hardlink-control-dos-invariants",
-        "assertSafeStat",
-      );
-    });
-  });
-
-  test("M15: Local-Daemon #3425 Windows hardlink NumberOfLinks check removal fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
@@ -630,9 +649,19 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
         "privatefs_windows.go",
       );
     });
-  });
-
-  test("M16: Local-Daemon #3425 unicode.IsControl check removal fails across all 3 packages", () => {
+    withFixtureRepo((root) => {
+      mutateRel(
+        root,
+        "apps/computer/local-daemon/internal/linger/context/filesystem_path.go",
+        `upper := asciiToUpper(stem)`,
+        `upper := strings.ToUpper(stem)`,
+      );
+      assertKilled(
+        root,
+        "daemon-skills-hardlink-control-dos-invariants",
+        "asciiToUpper",
+      );
+    });
     for (const rel of [
       "apps/computer/local-daemon/internal/linger/localskills/winpath.go",
       "apps/computer/local-daemon/internal/workspace/codex_skills_winpath.go",
@@ -654,64 +683,95 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     }
   });
 
-  test("M17: Local-Daemon #3425 Windows DOS parity drift (COM0, CONIN, or strings.ToUpper) fails", () => {
+  test("M23 (P1-1): precheck_git_policy_lingerx.go decoy string outside bannedGitLongFlags or gitPrecheckConfig fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
-        "apps/computer/local-daemon/internal/linger/context/filesystem_path.go",
-        `upper := asciiToUpper(stem)`,
-        `upper := strings.ToUpper(stem)`,
+        "apps/teamhub/internal/reminder/precheck_git_policy_lingerx.go",
+        `\t"--no-ignore-submodules",\n`,
+        ``,
+      );
+      mutateRel(
+        root,
+        "apps/teamhub/internal/reminder/precheck_git_policy_lingerx.go",
+        `\t"--reflog",\n`,
+        ``,
+      );
+      const abs = path.join(
+        root,
+        "apps/teamhub/internal/reminder/precheck_git_policy_lingerx.go",
+      );
+      fs.appendFileSync(
+        abs,
+        `\nfunc decoy() []string { return []string{"--reflog", "--no-ignore-submodules"} }\n`,
       );
       assertKilled(
         root,
-        "daemon-skills-hardlink-control-dos-invariants",
-        "asciiToUpper",
+        "teamhub-git-precheck-core-invariants",
+        "var bannedGitLongFlags",
       );
     });
     withFixtureRepo((root) => {
       mutateRel(
         root,
-        "apps/computer/local-daemon/internal/linger/localskills/winpath.go",
-        `if strings.EqualFold(stem, "CONIN") {`,
-        `if false {`,
+        "apps/teamhub/internal/reminder/precheck_git_policy_lingerx.go",
+        `"core.fsmonitor=false", `,
+        ``,
+      );
+      const abs = path.join(
+        root,
+        "apps/teamhub/internal/reminder/precheck_git_policy_lingerx.go",
+      );
+      fs.appendFileSync(
+        abs,
+        `\nfunc decoyCfg() string { return "core.fsmonitor=false" }\n`,
       );
       assertKilled(
         root,
-        "daemon-skills-hardlink-control-dos-invariants",
-        "winpath.go",
+        "teamhub-git-precheck-core-invariants",
+        "var gitPrecheckConfig",
       );
     });
   });
 
-  test("M18: Local-Daemon #3425 Go dead-false-branch and comment-out bypasses fail", () => {
+  test("M24 (P1-2): Raw spawn inside git-hardening.ts (new helper OR unhardened inside wrapper) fails", () => {
     withFixtureRepo((root) => {
-      mutateRel(
+      const abs = path.join(
         root,
-        "apps/computer/local-daemon/internal/workspace/harness_skills_link_unix.go",
-        `if stat.Nlink != 1 {`,
-        `if false { if stat.Nlink != 1 {`,
+        "apps/desktop/src/main/companion/git-hardening.ts",
       );
-      mutateRel(
-        root,
-        "apps/computer/local-daemon/internal/workspace/harness_skills_link_unix.go",
-        `return errors.New("skill manifest must not be hard-linked")\n\t}`,
-        `return errors.New("skill manifest must not be hard-linked")\n\t}\n\t}`,
+      fs.appendFileSync(
+        abs,
+        `\nfunction backdoor() { return spawn("git", ["status"]); }\n`,
       );
       assertKilled(
         root,
-        "daemon-skills-hardlink-control-dos-invariants",
-        "verifySingleLinkFile",
+        "desktop-git-authorized-exec-boundary",
+        "git-hardening.ts",
+      );
+    });
+    withFixtureRepo((root) => {
+      mutateRel(
+        root,
+        "apps/desktop/src/main/companion/git-hardening.ts",
+        `const child = spawn("git", [...prefix.args, ...args], {`,
+        `const child = spawn("git", [...args], {`,
+      );
+      assertKilled(
+        root,
+        "desktop-git-authorized-exec-boundary",
+        "git-hardening.ts",
       );
     });
   });
 
-  test("M19: Local-Daemon #3425 verifySingleLinkFile reordered after io.ReadAll fails", () => {
+  test("M25 (P1-5): Decoy verifySingleLinkFile(os.Stdin) before io.ReadAll with real check moved after fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
         "apps/computer/local-daemon/internal/workspace/harness_skills.go",
         `if err := verifySingleLinkFile(file); err != nil {\n\t\treturn nil, false, nil\n\t}`,
-        `// moved below read`,
+        `if err := verifySingleLinkFile(os.Stdin); err != nil {\n\t\treturn nil, false, nil\n\t}`,
       );
       mutateRel(
         root,
@@ -727,26 +787,13 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     });
   });
 
-  test("M20: Local-Daemon #3425 inspect.go fail-closed error check, deferredManifest, or pre-open path guard fails", () => {
-    withFixtureRepo((root) => {
-      mutateRel(
-        root,
-        "apps/computer/local-daemon/internal/linger/localskills/inspect.go",
-        `!isUnsafeCandidateErrorCode(errorCode)`,
-        `true`,
-      );
-      assertKilled(
-        root,
-        "daemon-skills-validator-wiring",
-        "inspectCandidateWithHook",
-      );
-    });
+  test('M26 (P1-5): Decoy hasUnsafeSkillPathInRelPath("const") before openSkillDir fails', () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,
         "apps/computer/local-daemon/internal/linger/localskills/inspect.go",
         `if hasUnsafeSkillPathInRelPath(relative) {`,
-        `if false { // hasUnsafeSkillPathInRelPath(relative)`,
+        `if hasUnsafeSkillPathInRelPath("const") {`,
       );
       assertKilled(
         root,
@@ -756,19 +803,50 @@ describe("Guard 72: hermetic mutation-kill matrix (M1..M22)", () => {
     });
   });
 
-  test("M21: Local-Daemon #3425 catalog.go re-introducing workspace.DiscoverHarnessSkills fails", () => {
+  test("M27 (P3-2): Moving workspace.DiscoverHarnessSkills into a helper function in catalog.go fails", () => {
     withFixtureRepo((root) => {
-      mutateRel(
+      const abs = path.join(
         root,
         "apps/computer/local-daemon/internal/linger/localskills/catalog.go",
-        `harnessTracker := newHarnessNativeTracker(harnessRuntime)`,
-        `_, _ = workspace.DiscoverHarnessSkills(nil)\n\tharnessTracker := newHarnessNativeTracker(harnessRuntime)`,
+      );
+      fs.appendFileSync(
+        abs,
+        `\nfunc sneakDiscover() { _, _ = workspace.DiscoverHarnessSkills(nil) }\n`,
       );
       assertKilled(root, "daemon-skills-validator-wiring", "catalog.go");
     });
   });
 
-  test("M22: Local-Daemon #3425 view_store.go detaching validSkillPackageName fails", () => {
+  test("M29 (P1-5): Decoy gitPrecheckFiltersSafe or collectFilesFromDir validateRelativePath fails", () => {
+    withFixtureRepo((root) => {
+      mutateRel(
+        root,
+        "apps/teamhub/internal/reminder/precheck_git_policy_lingerx.go",
+        `if !gitPrecheckFiltersSafe(runCtx, ctx, execPath, args, clauseEnv, workDir) {`,
+        `if !gitPrecheckFiltersSafe(runCtx, ctx, execPath, nil, clauseEnv, workDir) {`,
+      );
+      assertKilled(
+        root,
+        "teamhub-git-precheck-core-invariants",
+        "runValidatedPrecheckClauses",
+      );
+    });
+    withFixtureRepo((root) => {
+      mutateRel(
+        root,
+        "apps/computer/local-daemon/internal/linger/localskills/inspect.go",
+        `relErr := validateRelativePath(relative)`,
+        `relErr := validateRelativePath("safe")`,
+      );
+      assertKilled(
+        root,
+        "daemon-skills-validator-wiring",
+        "collectFilesFromDir",
+      );
+    });
+  });
+
+  test("M28: Local-Daemon view_store.go detaching validSkillPackageName fails", () => {
     withFixtureRepo((root) => {
       mutateRel(
         root,

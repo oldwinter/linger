@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Guard 72: Wave 6 Git RCE & Skills Hardlink/Control-Char/DOS Confinement Ratchet.
-//   - Surface A (#3405, #3426): Desktop Git RCE confinement, authorized Git exec
-//     boundary across apps/desktop/src/**, and caller wiring.
+//   - Surface A (#3405, #3426): Desktop Git RCE confinement, per-hit verified
+//     authorized Git exec boundary across apps/desktop/src/** (including
+//     git-hardening.ts and ux-v3.ts), and non-decoy caller wiring.
 //   - Surface B (#3407): TeamHub Git precheck symlink/reflog-range/Git 2.54 hook
-//     hardening & authorized Go Git exec boundary across apps/teamhub/**.
+//     hardening scoped to authoritative slices/functions & full-tree Go Git exec
+//     boundary across apps/teamhub/**.
 //   - Surface C (#3425): Local-Daemon Skills hardlink (Unix Nlink + Windows
-//     NumberOfLinks), control-char paths, Windows DOS parity, and caller wiring.
+//     NumberOfLinks), control-char paths, Windows DOS parity, non-decoy ordering,
+//     and file-wide catalog.go DiscoverHarnessSkills ban.
 // Pure Node.js built-ins only; English-only ASCII source.
 
 import fs from "node:fs";
@@ -17,15 +20,23 @@ import {
   escapeRegex,
 } from "./wave4-static-analysis-helpers.mjs";
 import {
+  checkHarnessSkillsReadOrder,
+  checkInspectOrderInvariants,
+  checkTeamHubPrecheckClausesOrder,
   collectGoStringBindings,
-  extractJsTsCallableBody,
+  extractGoTopLevelVarBody,
+  findAllCalls,
   findGoFn,
-  hasLiveFileMatch,
   hasLiveGoCalls,
   hasLiveGoMatch,
   loadGoFileChecked,
   scanGoGitSpawns,
+} from "./wave6-git-rce-skills-confinement-go-helpers.mjs";
+import {
+  extractJsTsCallableBody,
+  hasGuardedReturnBefore,
   scanJsTsGitSpawns,
+  stripDeadFalseBranchesStrict,
 } from "./wave6-git-rce-skills-confinement-helpers.mjs";
 import {
   analyzeJsTsSource,
@@ -36,11 +47,14 @@ import {
 
 export {
   collectGoStringBindings,
+  scanGoGitSpawns,
+} from "./wave6-git-rce-skills-confinement-go-helpers.mjs";
+export {
   extractJsTsCallableBody,
   isGitBinaryName,
   isGitShellCommand,
-  scanGoGitSpawns,
   scanJsTsGitSpawns,
+  stripDeadFalseBranchesStrict,
 } from "./wave6-git-rce-skills-confinement-helpers.mjs";
 
 export const GUARD_ID = "wave6-git-rce-skills-confinement-ratchet";
@@ -78,12 +92,6 @@ const EXCL_GO_DIRS = new Set(
 
 const words = (s) => (typeof s === "string" ? s.split(" ") : s);
 const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []);
-const idxCall = (fn, name) =>
-  fn?.liveCodeBody.search(new RegExp(`\\b${escapeRegex(name)}\\s*\\(`)) ?? -1;
-const callBefore = (fn, a, b) => {
-  const [ia, ib] = [idxCall(fn, a), idxCall(fn, b)];
-  return ia >= 0 && ib >= 0 && ia < ib;
-};
 const hasTsLit = (fn, l) =>
   hasLiveRawMatch(fn, new RegExp(`["'\`]${escapeRegex(l)}["'\`]`));
 const hasGoLit = (fn, l) =>
@@ -96,7 +104,9 @@ function loadTs(repoRoot, rel, fail) {
     return null;
   }
   const raw = fs.readFileSync(abs, "utf8");
-  return { relPath: rel, raw, ...analyzeJsTsSource(raw, { jsx: false }) };
+  const base = analyzeJsTsSource(raw, { jsx: false });
+  const liveStripped = stripDeadFalseBranchesStrict(base.stripped, "js");
+  return { relPath: rel, raw, ...base, liveStripped };
 }
 
 function makeChecker(file, getFn, hasCallsFn, hasLitFn, hasRawFn, tag, fail) {
@@ -118,10 +128,6 @@ function makeChecker(file, getFn, hasCallsFn, hasLitFn, hasRawFn, tag, fail) {
     for (const r of asList(s.code))
       pushIf(!r.test(fn.liveCodeBody), `code:${r}`);
     for (const r of asList(s.raw)) pushIf(!hasRawFn(fn, r), `raw:${r}`);
-    for (const p of s.ord ? words(s.ord) : []) {
-      const [a, b] = p.split("<");
-      pushIf(!callBefore(fn, a, b), `order:${p}`);
-    }
     for (const r of asList(s.ban))
       pushIf(r.test(fn.liveCodeBody), `banned:${r}`);
     if (bad.length)
@@ -165,13 +171,13 @@ const runGoFile = runChecked(loadGoFileChecked, goCk);
 const DESKTOP_PROBE_KEYS = words(
   "filter hook diff merge includeif core\\\\.attributesfile include\\\\.path alias\\\\.remote- protocol\\\\..*\\\\.allow remote\\\\..*\\\\.(promisor|vcs) submodule\\\\..*\\\\.ignore",
 );
+const PROBE_STATIC_KEYS = words(
+  "core.fsmonitor=false core.sshCommand=false core.askPass= core.editor=false core.gitProxy= credential.helper=",
+);
 const mkPairs = (spec, fmt) =>
   words(spec).map((kv) => {
-    const [k, v] = [
-      kv.slice(0, kv.indexOf("=")),
-      kv.slice(kv.indexOf("=") + 1),
-    ];
-    return fmt(escapeRegex(k), escapeRegex(v));
+    const i = kv.indexOf("=");
+    return fmt(escapeRegex(kv.slice(0, i)), escapeRegex(kv.slice(i + 1)));
   });
 const DESKTOP_STATIC_RES = mkPairs(
   "core.fsmonitor=false core.sshCommand=false core.askPass= core.editor=false core.gitProxy= credential.helper= protocol.allow=never protocol.file.allow=never protocol.ext.allow=never protocol.ssh.allow=never protocol.http.allow=never protocol.https.allow=never submodule.recurse=false status.submoduleSummary=false diff.external= diff.ignoreSubmodules=all gpg.program=false gpg.openpgp.program=false gpg.ssh.program=false gc.auto=0 maintenance.auto=false init.templateDir=",
@@ -214,7 +220,7 @@ function checkDesktopGitCoreHardening(repoRoot, err) {
     hardenedGitEnv: { raw: DESKTOP_ENV_RES },
   });
   if (pol) {
-    const pm = pol.stripped.match(
+    const pm = pol.liveStripped.match(
       /\bexport\s+const\s+DANGEROUS_CONFIG_PROBE_REGEX\s*=\s*(["'`][^"'`]+["'`])/,
     );
     const lit =
@@ -225,14 +231,25 @@ function checkDesktopGitCoreHardening(repoRoot, err) {
         "DANGEROUS_CONFIG_PROBE_REGEX missing RCE vectors (#3405/#3426).",
       );
     }
-    const sm = pol.stripped.match(
+    const ps = pol.liveStripped.match(
+      /\bexport\s+const\s+PROBE_STATIC_CONFIG_OVERRIDES\s*=\s*(["'`][^"'`]+["'`])/,
+    );
+    const psl =
+      ps && pol.masked[ps.index] === pol.stripped[ps.index] ? ps[1] : "";
+    if (!psl || PROBE_STATIC_KEYS.some((k) => !psl.includes(k))) {
+      fail(
+        REL.gitPolicy,
+        "PROBE_STATIC_CONFIG_OVERRIDES missing static probe defenses (#3405).",
+      );
+    }
+    const sm = pol.liveStripped.match(
       /\bexport\s+const\s+REPO_LOCAL_CONFIG_SCOPES\s*=\s*new\s+Set\s*\(\s*\[([\s\S]*?)\]\s*\)/,
     );
     const scopes =
       sm && pol.masked[sm.index] === pol.stripped[sm.index] ? sm[1] : "";
     if (
       words("local worktree submodule").some(
-        (s) => !new RegExp(`["']${s}["']`).test(scopes),
+        (sc) => !new RegExp(`["']${sc}["']`).test(scopes),
       )
     ) {
       fail(
@@ -242,7 +259,13 @@ function checkDesktopGitCoreHardening(repoRoot, err) {
     }
   }
 
-  runTsFile(repoRoot, REL.gitHardening, "#3405/#3426", fail, {
+  const gh = runTsFile(repoRoot, REL.gitHardening, "#3405/#3426", fail, {
+    buildConfigProbeArgs: {
+      c: "gitDevNullPath",
+      l: "--no-pager --literal-pathspecs --includes --show-scope",
+      s: "PROBE_STATIC_CONFIG_OVERRIDES",
+      raw: /`core\.hooksPath=\$\{gitDevNullPath\(/,
+    },
     parseScopedDangerousGitConfigInternal: {
       c: "collectDangerousDriverOverrides",
       l: "includeif. core.attributesfile include.path",
@@ -274,7 +297,69 @@ function checkDesktopGitCoreHardening(repoRoot, err) {
     },
     runHardenedGitBounded: { c: "resolveHardenedGitPrefixArgs hardenedGitEnv" },
   });
+  if (
+    gh &&
+    /\bexport\s+(?:async\s+)?function\s+execGitConfigProbe\b/.test(gh.masked)
+  ) {
+    fail(REL.gitHardening, "execGitConfigProbe() must not be exported.");
+  }
   return s.ok;
+}
+
+function buildHardeningAllowedSpawns(ghRaw) {
+  const probe = extractJsTsCallableBody(ghRaw, "execGitConfigProbe");
+  const stderr = extractJsTsCallableBody(ghRaw, "runHardenedGitWithStderr");
+  const bounded = extractJsTsCallableBody(ghRaw, "runHardenedGitBounded");
+  const hasPrefixGuard = (fn, sinkName) => {
+    if (!fn) return false;
+    const sinks = findAllCalls(fn.liveRawBody, fn.liveCodeBody, sinkName);
+    if (!sinks.length) return false;
+    const pm =
+      /\bconst\s+([A-Za-z_$]\w*)\s*=\s*await\s+resolveHardenedGitPrefixArgs\s*\(/.exec(
+        fn.liveCodeBody,
+      );
+    if (!pm || pm.index >= sinks[0].index) return false;
+    const pv = escapeRegex(pm[1]);
+    return (
+      hasGuardedReturnBefore(
+        fn.liveCodeBody,
+        new RegExp(`\\bif\\s*\\(\\s*!\\s*${pv}\\.ok\\s*\\)`, "g"),
+        sinks[0].index,
+      ) >= 0
+    );
+  };
+  const rules = [];
+  if (probe) {
+    rules.push({
+      start: probe.bodyStart,
+      end: probe.bodyEnd,
+      ok: (h) =>
+        h.kind === "execFile" &&
+        /\bbuildConfigProbeArgs\s*\(/.test(h.arg1Raw) &&
+        /\benv\s*(?:,|\}|:\s*env\b)/.test(h.args[2] ?? ""),
+    });
+  }
+  if (stderr && hasPrefixGuard(stderr, "execFileAsync")) {
+    rules.push({
+      start: stderr.bodyStart,
+      end: stderr.bodyEnd,
+      ok: (h) =>
+        h.kind === "execFile" &&
+        /\.\.\.\s*prefix\.args\b/.test(h.arg1Raw) &&
+        /\benv\s*:\s*hardenedGitEnv\s*\(/.test(h.args[2] ?? ""),
+    });
+  }
+  if (bounded && hasPrefixGuard(bounded, "spawn")) {
+    rules.push({
+      start: bounded.bodyStart,
+      end: bounded.bodyEnd,
+      ok: (h) =>
+        h.kind === "spawn" &&
+        /\.\.\.\s*prefix\.args\b/.test(h.arg1Raw) &&
+        /\benv\s*:\s*hardenedGitEnv\s*\(/.test(h.args[2] ?? ""),
+    });
+  }
+  return rules;
 }
 
 function checkDesktopGitExecBoundaryAndCallers(repoRoot, err, metrics) {
@@ -325,13 +410,24 @@ function checkDesktopGitExecBoundaryAndCallers(repoRoot, err, metrics) {
 
   let authSpawns = 0;
   for (const f of files) {
-    const hits = scanJsTsGitSpawns(fs.readFileSync(f.absPath, "utf8"), {
-      jsx: f.relPath.endsWith(".tsx"),
-    });
+    const raw = fs.readFileSync(f.absPath, "utf8");
+    const hits = scanJsTsGitSpawns(raw, { jsx: f.relPath.endsWith(".tsx") });
     if (!hits.length) continue;
     const { relPath } = f;
     if (relPath === REL.gitHardening) {
-      authSpawns += hits.length;
+      const rules = buildHardeningAllowedSpawns(raw);
+      for (const h of hits) {
+        const matched = rules.some(
+          (r) => h.matchIndex >= r.start && h.matchIndex <= r.end && r.ok(h),
+        );
+        if (matched) authSpawns += 1;
+        else
+          err(
+            R_EXEC,
+            `${relPath}:${h.line}`,
+            `Unhardened Git spawn (${h.callee}) in git-hardening.ts (#3405/#3426).`,
+          );
+      }
       continue;
     }
     if (relPath === REL.uxV3) {
@@ -339,7 +435,8 @@ function checkDesktopGitExecBoundaryAndCallers(repoRoot, err, metrics) {
         if (
           h.kind === "execFile" &&
           uxRanges.some(([a, b]) => h.matchIndex >= a && h.matchIndex <= b) &&
-          /\.\.\.\s*(?:prefix|safePrefix)\b/.test(h.arg1Raw)
+          /\.\.\.\s*(?:prefix|safePrefix)\b/.test(h.arg1Raw) &&
+          /\benv\b/.test(h.args[2] ?? "")
         )
           authSpawns += 1;
         else
@@ -351,12 +448,13 @@ function checkDesktopGitExecBoundaryAndCallers(repoRoot, err, metrics) {
       }
       continue;
     }
-    for (const h of hits)
+    for (const h of hits) {
       err(
         R_EXEC,
         `${relPath}:${h.line}`,
         `Unauthorized Git spawn via ${h.callee}(${h.arg0Raw}). Route through git-hardening.ts (#3405/#3426).`,
       );
+    }
   }
   metrics.desktopAuthorizedGitSpawns = authSpawns;
 
@@ -369,21 +467,52 @@ function checkDesktopGitExecBoundaryAndCallers(repoRoot, err, metrics) {
       l: "--no-ext-diff --no-textconv --ignore-submodules=all",
     },
   });
-  runTsFile(repoRoot, REL.worktreeService, "#3405/#3426", failW, {
+  const wt = runTsFile(repoRoot, REL.worktreeService, "#3405/#3426", failW, {
     "#runGit": { c: "runHardenedGitWithStderr" },
-    defaultDetectPr: {
-      ord: "buildHardenedGitSubprocessEnv<execFileAsync",
-      code: /\.\.\.\s*hardened\.env\b/,
-    },
     removeWorktree: { l: "--ignore-submodules=all" },
   });
+  if (wt) {
+    const fn = extractJsTsCallableBody(wt.raw, "defaultDetectPr");
+    const sinks = fn
+      ? findAllCalls(fn.liveRawBody, fn.liveCodeBody, "execFileAsync")
+      : [];
+    const hm = fn
+      ? /\bconst\s+([A-Za-z_$]\w*)\s*=\s*await\s+buildHardenedGitSubprocessEnv\s*\(\s*dirReal\b/.exec(
+          fn.liveCodeBody,
+        )
+      : null;
+    const hv = hm ? escapeRegex(hm[1]) : "";
+    const guardIdx =
+      fn && hm && sinks.length
+        ? hasGuardedReturnBefore(
+            fn.liveCodeBody,
+            new RegExp(`\\bif\\s*\\(\\s*!\\s*${hv}\\.ok\\s*\\)`, "g"),
+            sinks[0].index,
+          )
+        : -1;
+    const allSpread =
+      Boolean(hv) &&
+      sinks.length > 0 &&
+      sinks.every((call) =>
+        new RegExp(`\\.\\.\\.\\s*${hv}\\.env\\b`).test(call.args[2] ?? ""),
+      );
+    if (!hm || guardIdx < 0 || !allSpread) {
+      failW(
+        REL.worktreeService,
+        "defaultDetectPr() must guard buildHardenedGitSubprocessEnv(dirReal) before every execFileAsync() and spread its env (#3405).",
+      );
+    }
+  }
   return wireOk;
 }
 
 // --- Surface B (#3407): TeamHub Git Precheck Symlink/Reflog/Git 2.54 Hooks ---
 
-const TH_POLICY_TOKENS = words(
-  "--no-ignore-submodules --ignore-submodules --recurse-submodules --reflog --walk-reflogs --default --alternate-refs --ext-diff --textconv --filters core.fsmonitor=false core.hooksPath= core.sshCommand=false submodule.recurse=false diff.ignoreSubmodules=all diff.external=",
+const TH_BANNED_FLAGS = words(
+  "--no-ignore-submodules --ignore-submodules --recurse-submodules --reflog --walk-reflogs --default --alternate-refs --ext-diff --textconv --filters",
+);
+const TH_CONFIG_ENTRIES = words(
+  "core.fsmonitor=false core.sshCommand=false submodule.recurse=false diff.ignoreSubmodules=all diff.external= credential.helper=",
 );
 const TH_ENV_RES = [
   /"GIT_NO_LAZY_FETCH"\]\s*=\s*"1"/,
@@ -410,25 +539,47 @@ function checkTeamHubGitPrecheck(repoRoot, err, metrics) {
     },
   });
   const pol = runGoFile(repoRoot, TH_FILES.pol, "#3407", failC, {
+    isBannedReadOnlyGitFlag: { code: /\brange\s+bannedGitLongFlags\b/ },
+    hardenGitPrecheckBaseArgs: { code: /\brange\s+gitPrecheckConfig\b/ },
     hardenGitPrecheckArgsWithOptions: {
+      code: /\brange\s+gitPrecheckConfig\b/,
       l: "--no-ext-diff --no-textconv --ignore-submodules=all --no-notes",
     },
-    applyHardenedGitPrecheckEnv: { raw: TH_ENV_RES },
-    runValidatedPrecheckClauses: {
-      ord: "gitPrecheckFiltersSafe<buildDirectPrecheckCommand verifyConfinedGitRuntimePolicy<buildDirectPrecheckCommand hardenGitPrecheckArgsWithOptions<buildDirectPrecheckCommand",
+    applyHardenedGitPrecheckEnv: {
+      code: /\brange\s+gitPrecheckConfig\b/,
+      raw: TH_ENV_RES,
     },
   });
   if (pol) {
-    for (const tok of TH_POLICY_TOKENS) {
-      if (
-        !hasLiveFileMatch(
-          pol.stripped,
-          pol.masked,
-          new RegExp(`"${escapeRegex(tok)}"`),
-        )
-      ) {
-        failC(TH_FILES.pol, `Missing hardened flag/config "${tok}" (#3407).`);
-      }
+    const bannedVar = extractGoTopLevelVarBody(
+      pol.liveStripped,
+      pol.liveMasked,
+      "bannedGitLongFlags",
+    );
+    if (
+      !bannedVar ||
+      TH_BANNED_FLAGS.some((flag) => !hasGoLit(bannedVar, flag))
+    ) {
+      failC(
+        TH_FILES.pol,
+        "var bannedGitLongFlags missing required banned Git flags (#3407).",
+      );
+    }
+    const cfgVar = extractGoTopLevelVarBody(
+      pol.liveStripped,
+      pol.liveMasked,
+      "gitPrecheckConfig",
+    );
+    if (
+      !cfgVar ||
+      TH_CONFIG_ENTRIES.some((entry) => !hasGoLit(cfgVar, entry)) ||
+      !hasLiveGoMatch(cfgVar, /"core\.hooksPath="\s*\+\s*os\.DevNull\b/) ||
+      !hasLiveGoMatch(cfgVar, /"core\.attributesFile="\s*\+\s*os\.DevNull\b/)
+    ) {
+      failC(
+        TH_FILES.pol,
+        "var gitPrecheckConfig missing required hardened Git config overrides (#3407).",
+      );
     }
     const banFn = findGoFn(pol.fns, "isBannedReadOnlyGitFlag");
     const gRe = /\bhasBundledShortFlag\s*\(\s*arg\s*,\s*'g'\s*,/g;
@@ -449,6 +600,7 @@ function checkTeamHubGitPrecheck(repoRoot, err, metrics) {
         "isBannedReadOnlyGitFlag() missing global -g ban (#3407).",
       );
     }
+    checkTeamHubPrecheckClausesOrder(pol, TH_FILES.pol, failC);
   }
   runGoFile(repoRoot, TH_FILES.ctrl, "#3407", failC, {
     hasGitUnsafeOutsideSymlinkRevSyntax: { l: "@{ ^{ ^! ^@ ^-" },
@@ -511,13 +663,15 @@ function checkTeamHubGitPrecheck(repoRoot, err, metrics) {
       raw: fs.readFileSync(file.absPath, "utf8"),
     }));
     const pkgBindings = collectGoStringBindings(entries.map((e) => e.raw));
-    for (const { file, raw } of entries)
-      for (const h of scanGoGitSpawns(raw, pkgBindings))
+    for (const { file, raw } of entries) {
+      for (const h of scanGoGitSpawns(raw, pkgBindings)) {
         err(
           "teamhub-git-authorized-exec-boundary",
           `${file.relPath}:${h.line}`,
           `Unauthorized Git exec via ${h.callee}(${h.binRaw}). Route through reminder precheck (#3407).`,
         );
+      }
+    }
   }
   return coreOk;
 }
@@ -640,16 +794,17 @@ function checkLocalDaemonSkillsConfinement(repoRoot, err, metrics) {
   });
   if (ctxFp) checkDosParity(ctxFp, true, failC);
 
-  gW("workspace/harness_skills.go", {
+  const hsFile = gW("workspace/harness_skills.go", {
     readConfinedSkillManifestChecked: {
       c: "openSkillRoot os.SameFile verifySingleLinkFile",
-      ord: "verifySingleLinkFile<io.ReadAll",
     },
     DiscoverHarnessSkills: {
       c: "safeSkillDiscoveryComponent isWithinAnyCanonicalRoot readConfinedSkillManifestChecked ParseHarnessSkillManifest",
     },
   });
-  gW("linger/localskills/inspect.go", {
+  if (hsFile) checkHarnessSkillsReadOrder(hsFile, failW);
+
+  const insFile = gW("linger/localskills/inspect.go", {
     isUnsafeCandidateErrorCode: {
       l: "LOCAL_SKILL_PERMISSIONS_UNSAFE LOCAL_SKILL_OWNER_UNSAFE LOCAL_SKILL_SYMLINK_UNSUPPORTED LOCAL_SKILL_UNSAFE_PATH LOCAL_SKILL_PATH_UNSAFE LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED",
     },
@@ -664,19 +819,23 @@ function checkLocalDaemonSkillsConfinement(repoRoot, err, metrics) {
       c: "validateRelativePath isSecurityTreeError",
       l: "SKILL.md",
       s: "deferredManifest",
-      ord: "validateRelativePath<collectFilesFromDir collectFilesFromDir<collectSingleFileEntry",
     },
-    openOwnedAndPrivateSkillDir: {
-      ord: "hasUnsafeSkillPathInRelPath<openSkillDir",
-    },
+    openOwnedAndPrivateSkillDir: { c: "hasUnsafeSkillPathInRelPath" },
     validateRelativePath: { c: "isUnsafeSkillPathSegment" },
   });
-  gW("linger/localskills/catalog.go", {
+  if (insFile) checkInspectOrderInvariants(insFile, failW);
+
+  const catFile = gW("linger/localskills/catalog.go", {
     scan: {
       c: "newHarnessNativeTracker inspectCandidateWithHook harnessTracker.applyReady",
-      ban: /\bworkspace\.DiscoverHarnessSkills\s*\(/,
     },
   });
+  if (catFile && /\bDiscoverHarnessSkills\b/.test(catFile.liveMasked)) {
+    failW(
+      catFile.relPath,
+      "catalog.go must not reference DiscoverHarnessSkills anywhere (file-wide ban #3425).",
+    );
+  }
   gW("linger/localskills/harness_native.go", {
     inspectCrossRootHarnessEntry: {
       c: "hasUnsafeSkillPathInRelPath openOwnedAndPrivateSkillDir inspectSkillDirWithHook isUnsafeCandidateErrorCode",
