@@ -723,7 +723,7 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 				!host.AddedAt.IsZero() && s.profileAddedAt.Equal(host.AddedAt) &&
 				(s.client != nil || s.connectCancel != nil || s.workspaceScope != ""))
 		if stillLiveHost {
-			s.markConnGenRevokedLocked(s.connGen)
+			s.revokeActiveVerifiedLifetimeLocked(s.connGen)
 			cleanup = s.detachDisconnectLocked()
 			needDisconnect = true
 		}

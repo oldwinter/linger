@@ -203,10 +203,16 @@ type AppStore struct {
 	closed                          bool
 	closedWhileVerifiedHost         *config.HostProfile
 	closedWhileVerifiedConnGen      uint64
+	closedWhileVerifiedGen          uint64
 	closedWhileVerifiedKey          config.CredentialBinding
 	secretFlushActive               bool
-	revokedConnGens                 map[uint64]struct{}
-	connProofKey                    map[uint64]config.CredentialBinding
+	nextVerifiedLifetimeGen         uint64
+	verifiedLifetimeGen             uint64
+	revokedVerifiedGens             map[uint64]struct{}
+	verifiedProofKey                map[uint64]config.CredentialBinding
+	verifiedProofHost               map[uint64]config.HostProfile
+	verifiedHostOpGen               map[uint64]uint64
+	lastVerifiedGenByConn           map[uint64]uint64
 	drainDepth                      int
 	deferHostIODepth                int
 	pendingPostDrainTeardowns       []workspaceTeardown
@@ -1701,32 +1707,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		TLSFingerprint:        profile.TLSFingerprint,
 		AllowPlainHTTP:        profile.AllowPlainHTTP,
 		OnTokenChanged: func(newToken string) {
-			s.mu.Lock()
-			active, ok := s.cfg.ActiveHost()
-			eligible := ok && active.ID == hostID && active.AddedAt.Equal(profile.AddedAt) && myGen == s.connGen && s.identityHostID == hostID
-			if !eligible {
-				s.mu.Unlock()
-				return
-			}
-			op := pendingSecretOp{
-				hostID:    hostID,
-				addedAt:   profile.AddedAt,
-				connGen:   myGen,
-				hostOpGen: s.cfg.HostOpGen(hostID),
-				secret:    newToken,
-				noisePriv: append([]byte(nil), noisePriv...),
-			}
-			if s.phase != PhaseExpired && !s.isConnGenRevokedLocked(myGen) && s.outboxSessionLocked().Verified {
-				hCopy := active
-				op.verifiedHost = &hCopy
-				op.prevWorkspaceKey = s.workspaceKey
-			}
-			s.pendingPostDrainSecrets = append(s.pendingPostDrainSecrets, op)
-			deferNow := s.deferHostIOActiveLocked()
-			s.mu.Unlock()
-			if !deferNow {
-				s.drainPendingSecretOps()
-			}
+			s.handleTokenChanged(hostID, profile.AddedAt, myGen, newToken, noisePriv)
 		},
 		OnRouteChanged: func(via, ep string) {
 			s.handleRouteChanged(myGen, via, ep)
@@ -2114,6 +2095,7 @@ func (s *AppStore) detachDisconnectLocked() disconnectCleanup {
 	s.stream = nil
 	s.sseStreamGen++
 	s.client = nil
+	s.verifiedLifetimeGen = 0
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected

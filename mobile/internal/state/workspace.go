@@ -368,6 +368,9 @@ func (s *AppStore) bindWorkspaceSessionUnderLock(
 		needPrefsFlush = true
 	}
 	boundSession := s.outboxSessionLocked()
+	if me != nil && boundSession.Verified {
+		s.beginVerifiedLifetimeLocked(gen, h, s.workspaceKey, changed)
+	}
 	open := s.cacheStore == nil
 	epoch := s.workspaceGen
 	s.mu.Unlock()
@@ -685,9 +688,174 @@ func (s *AppStore) refreshCacheStatsForCache(ctx context.Context, cs *cache.Stor
 	s.mu.Unlock()
 }
 
+func (s *AppStore) beginVerifiedLifetimeLocked(connGen uint64, h config.HostProfile, key config.CredentialBinding, scopeChanged bool) uint64 {
+	if !scopeChanged &&
+		s.verifiedLifetimeGen != 0 &&
+		!s.isVerifiedGenRevokedLocked(s.verifiedLifetimeGen) &&
+		s.lastVerifiedGenByConn[connGen] == s.verifiedLifetimeGen {
+		vGen := s.verifiedLifetimeGen
+		if s.verifiedProofHost != nil {
+			s.verifiedProofHost[vGen] = h
+		}
+		if s.verifiedHostOpGen != nil && s.cfg != nil {
+			s.verifiedHostOpGen[vGen] = s.cfg.HostOpGen(h.ID)
+		}
+		if key != (config.CredentialBinding{}) && s.verifiedProofKey != nil && s.verifiedProofKey[vGen] == (config.CredentialBinding{}) {
+			s.verifiedProofKey[vGen] = key
+		}
+		return vGen
+	}
+	s.nextVerifiedLifetimeGen++
+	vGen := s.nextVerifiedLifetimeGen
+	s.verifiedLifetimeGen = vGen
+	if s.lastVerifiedGenByConn == nil {
+		s.lastVerifiedGenByConn = map[uint64]uint64{}
+	}
+	s.lastVerifiedGenByConn[connGen] = vGen
+	if s.verifiedProofKey == nil {
+		s.verifiedProofKey = map[uint64]config.CredentialBinding{}
+	}
+	s.verifiedProofKey[vGen] = key
+	if s.verifiedProofHost == nil {
+		s.verifiedProofHost = map[uint64]config.HostProfile{}
+	}
+	s.verifiedProofHost[vGen] = h
+	if s.verifiedHostOpGen == nil {
+		s.verifiedHostOpGen = map[uint64]uint64{}
+	}
+	if s.cfg != nil {
+		s.verifiedHostOpGen[vGen] = s.cfg.HostOpGen(h.ID)
+	}
+	s.pruneVerifiedLifetimeMapsLocked()
+	return vGen
+}
+
+func (s *AppStore) markVerifiedGenRevokedLocked(vGen uint64) {
+	if vGen == 0 {
+		return
+	}
+	if s.revokedVerifiedGens == nil {
+		s.revokedVerifiedGens = map[uint64]struct{}{}
+	}
+	s.revokedVerifiedGens[vGen] = struct{}{}
+	s.pruneVerifiedLifetimeMapsLocked()
+}
+
+func (s *AppStore) revokeActiveVerifiedLifetimeLocked(connGen uint64) {
+	if connGen != 0 {
+		if vGen := s.lastVerifiedGenByConn[connGen]; vGen != 0 {
+			s.markVerifiedGenRevokedLocked(vGen)
+			delete(s.lastVerifiedGenByConn, connGen)
+		}
+	}
+	if s.connGen == connGen && s.verifiedLifetimeGen != 0 {
+		s.markVerifiedGenRevokedLocked(s.verifiedLifetimeGen)
+		s.verifiedLifetimeGen = 0
+	}
+}
+
+func (s *AppStore) isVerifiedGenRevokedLocked(vGen uint64) bool {
+	if vGen == 0 {
+		return false
+	}
+	_, ok := s.revokedVerifiedGens[vGen]
+	return ok
+}
+
+func (s *AppStore) setVerifiedProofKeyLocked(vGen uint64, key config.CredentialBinding) {
+	if vGen == 0 || key == (config.CredentialBinding{}) {
+		return
+	}
+	if s.verifiedProofKey == nil {
+		s.verifiedProofKey = map[uint64]config.CredentialBinding{}
+	}
+	s.verifiedProofKey[vGen] = key
+	s.pruneVerifiedLifetimeMapsLocked()
+}
+
+func (s *AppStore) verifiedProofKeyForOpLocked(op pendingSecretOp) config.CredentialBinding {
+	if op.verifiedGen != 0 {
+		if cur, ok := s.verifiedProofKey[op.verifiedGen]; ok && cur != (config.CredentialBinding{}) {
+			return cur
+		}
+	}
+	return op.prevWorkspaceKey
+}
+
+func (s *AppStore) pruneVerifiedLifetimeMapsLocked() {
+	if len(s.revokedVerifiedGens) > 64 {
+		for g := range s.revokedVerifiedGens {
+			if g+64 < s.nextVerifiedLifetimeGen {
+				delete(s.revokedVerifiedGens, g)
+			}
+		}
+	}
+	if len(s.verifiedProofKey) > 64 {
+		for g := range s.verifiedProofKey {
+			if g != s.verifiedLifetimeGen && g+64 < s.nextVerifiedLifetimeGen {
+				delete(s.verifiedProofKey, g)
+				delete(s.verifiedProofHost, g)
+				delete(s.verifiedHostOpGen, g)
+			}
+		}
+	}
+	if len(s.lastVerifiedGenByConn) > 64 {
+		for c := range s.lastVerifiedGenByConn {
+			if c != s.connGen && c+64 < s.connGen {
+				delete(s.lastVerifiedGenByConn, c)
+			}
+		}
+	}
+}
+
+func (s *AppStore) handleTokenChanged(hostID string, addedAt time.Time, myGen uint64, newToken string, noisePriv []byte) {
+	s.mu.Lock()
+	active, ok := s.cfg.ActiveHost()
+	eligible := ok && active.ID == hostID && active.AddedAt.Equal(addedAt) && myGen == s.connGen && s.identityHostID == hostID
+	if !eligible {
+		s.mu.Unlock()
+		return
+	}
+	hostOpGen := s.cfg.HostOpGen(hostID)
+	op := pendingSecretOp{
+		hostID:    hostID,
+		addedAt:   addedAt,
+		connGen:   myGen,
+		hostOpGen: hostOpGen,
+		secret:    newToken,
+		noisePriv: append([]byte(nil), noisePriv...),
+	}
+	if s.phase != PhaseExpired && s.outboxSessionLocked().Verified && s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedLocked(s.verifiedLifetimeGen) {
+		hCopy := active
+		op.verifiedGen = s.verifiedLifetimeGen
+		op.verifiedHost = &hCopy
+		op.prevWorkspaceKey = s.workspaceKey
+	} else if s.phase != PhaseExpired {
+		// Benign SetOnline(false) paused live verification while a request on
+		// this connection was already in flight; preserve the active verified
+		// lifetime chain as long as it was not revoked or replaced.
+		if vGen := s.lastVerifiedGenByConn[myGen]; vGen != 0 && !s.isVerifiedGenRevokedLocked(vGen) {
+			if vOpGen, ok := s.verifiedHostOpGen[vGen]; ok && vOpGen == hostOpGen {
+				if vHost, ok := s.verifiedProofHost[vGen]; ok && vHost.ID == hostID && vHost.AddedAt.Equal(addedAt) {
+					hCopy := vHost
+					op.verifiedGen = vGen
+					op.verifiedHost = &hCopy
+					op.prevWorkspaceKey = s.verifiedProofKey[vGen]
+				}
+			}
+		}
+	}
+	s.pendingPostDrainSecrets = append(s.pendingPostDrainSecrets, op)
+	deferNow := s.deferHostIOActiveLocked()
+	s.mu.Unlock()
+	if !deferNow {
+		s.drainPendingSecretOps()
+	}
+}
+
 func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
 	prevGen := s.workspaceGen
-	s.markConnGenRevokedLocked(s.connGen)
+	s.revokeActiveVerifiedLifetimeLocked(s.connGen)
 	s.phase = PhaseExpired
 	s.observedAccountID = ""
 	td := s.clearWorkspaceDeferredLocked()
@@ -701,6 +869,7 @@ func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
 // messageDrainMu) so pending SQLite scrubs flush before closing oldCache and
 // host preference bridges never re-enter under locks.
 func (s *AppStore) clearWorkspaceDeferredLocked() workspaceTeardown {
+	s.revokeActiveVerifiedLifetimeLocked(s.connGen)
 	invokeCancelFuncs(s.resetRoomOrgSyncLocked())
 	td := s.takeWorkspaceCacheTeardownLocked()
 	hostID := s.identityHostID

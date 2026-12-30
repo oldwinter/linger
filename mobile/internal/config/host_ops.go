@@ -224,9 +224,11 @@ func (s *Store) removeHostPrefsPhase(id string, opGen uint64) error {
 		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
 			if snap.removedRoomOrgs == nil {
 				snap.removedRoomOrgs = map[string]RoomSidebarOrganization{}
+				snap.removedRoomOrgRevs = map[string]uint64{}
 			}
 			snap.removedRoomOrgs[key] = CloneRoomSidebarOrganization(org)
 			delete(s.roomOrgs, key)
+			snap.removedRoomOrgRevs[key] = s.bumpRoomOrgScopeRevLocked(key)
 			s.roomOrgsDirty = true
 			s.roomOrgsRev++
 		}

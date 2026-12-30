@@ -491,6 +491,7 @@ type Store struct {
 	inFlightPrefsOps       int
 	app                    AppPreferences
 	roomOrgs               map[string]RoomSidebarOrganization
+	roomOrgScopeRev        map[string]uint64
 }
 
 // NewStore creates a Store backed by prefs and secrets and loads existing data.
@@ -509,6 +510,7 @@ func NewStore(prefs PreferencesBackend, secrets SecretsBackend) *Store {
 		legacyWorkspaceProofs:  map[string][]byte{},
 		app:                    AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
 		roomOrgs:               map[string]RoomSidebarOrganization{},
+		roomOrgScopeRev:        map[string]uint64{},
 	}
 	s.Load()
 	return s

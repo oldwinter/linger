@@ -40,6 +40,7 @@ type pendingSecretOp struct {
 	hostID           string
 	addedAt          time.Time
 	connGen          uint64
+	verifiedGen      uint64
 	hostOpGen        uint64
 	secret           string
 	noisePriv        []byte
@@ -420,50 +421,11 @@ func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, s
 	return true
 }
 
-func (s *AppStore) markConnGenRevokedLocked(gen uint64) {
-	if gen == 0 {
-		return
-	}
-	if s.revokedConnGens == nil {
-		s.revokedConnGens = map[uint64]struct{}{}
-	}
-	s.revokedConnGens[gen] = struct{}{}
-	if len(s.revokedConnGens) > 64 {
-		for g := range s.revokedConnGens {
-			if g+64 < s.connGen {
-				delete(s.revokedConnGens, g)
-			}
-		}
-	}
-}
-
-func (s *AppStore) isConnGenRevokedLocked(gen uint64) bool {
-	if gen == 0 {
+func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey config.CredentialBinding) (needPrefsFlush bool) {
+	if s.cfg == nil {
 		return false
 	}
-	_, ok := s.revokedConnGens[gen]
-	return ok
-}
-
-func (s *AppStore) setConnProofKeyLocked(gen uint64, key config.CredentialBinding) {
-	if gen == 0 || key == (config.CredentialBinding{}) {
-		return
-	}
-	if s.connProofKey == nil {
-		s.connProofKey = map[uint64]config.CredentialBinding{}
-	}
-	s.connProofKey[gen] = key
-	if len(s.connProofKey) > 64 {
-		for g := range s.connProofKey {
-			if g+64 < s.connGen {
-				delete(s.connProofKey, g)
-			}
-		}
-	}
-}
-
-func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey config.CredentialBinding) (needPrefsFlush bool) {
-	if s.cfg == nil || s.isConnGenRevokedLocked(op.connGen) {
+	if op.verifiedGen != 0 && s.isVerifiedGenRevokedLocked(op.verifiedGen) {
 		return false
 	}
 	if s.cfg.HostOpGen(op.hostID) != op.hostOpGen {
@@ -478,43 +440,57 @@ func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey con
 			s.workspaceKey = nextKey
 			if s.outboxSessionLocked().Verified {
 				s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
-				s.setConnProofKeyLocked(op.connGen, nextKey)
+				if op.verifiedGen != 0 {
+					s.setVerifiedProofKeyLocked(op.verifiedGen, nextKey)
+				}
+				if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedLocked(s.verifiedLifetimeGen) {
+					s.setVerifiedProofKeyLocked(s.verifiedLifetimeGen, nextKey)
+				}
 				return true
 			}
 			// Benign SetOnline(false) paused the workspace without revoking
-			// auth or changing accounts: advance the previously verified proof.
-			if op.verifiedHost != nil {
-				prevKey := op.prevWorkspaceKey
-				if advanced, ok := s.connProofKey[op.connGen]; ok && advanced != (config.CredentialBinding{}) {
-					prevKey = advanced
-				}
+			// auth or changing accounts: advance the verified lifetime proof.
+			if op.verifiedGen != 0 && op.verifiedHost != nil {
+				prevKey := s.verifiedProofKeyForOpLocked(op)
 				if s.cfg.RememberWorkspaceIfPreviousMatches(*op.verifiedHost, prevKey, nextKey) {
-					s.setConnProofKeyLocked(op.connGen, nextKey)
+					s.setVerifiedProofKeyLocked(op.verifiedGen, nextKey)
 					return true
 				}
 			}
 			return false
 		}
 	}
-	var target *config.HostProfile
-	prevKey := op.prevWorkspaceKey
-	if op.verifiedHost != nil {
+	var (
+		target  *config.HostProfile
+		vGen    uint64
+		prevKey = op.prevWorkspaceKey
+	)
+	if op.verifiedGen != 0 && op.verifiedHost != nil {
 		target = op.verifiedHost
+		vGen = op.verifiedGen
+		prevKey = s.verifiedProofKeyForOpLocked(op)
 	} else if s.closed && s.closedWhileVerifiedHost != nil &&
 		s.closedWhileVerifiedConnGen == op.connGen &&
 		s.closedWhileVerifiedHost.ID == op.hostID &&
 		(op.addedAt.IsZero() || s.closedWhileVerifiedHost.AddedAt.Equal(op.addedAt)) {
-		target = s.closedWhileVerifiedHost
-		prevKey = s.closedWhileVerifiedKey
+		if s.closedWhileVerifiedGen == 0 || !s.isVerifiedGenRevokedLocked(s.closedWhileVerifiedGen) {
+			target = s.closedWhileVerifiedHost
+			vGen = s.closedWhileVerifiedGen
+			prevKey = s.closedWhileVerifiedKey
+			if vGen != 0 {
+				if cur, ok := s.verifiedProofKey[vGen]; ok && cur != (config.CredentialBinding{}) {
+					prevKey = cur
+				}
+			}
+		}
 	}
 	if target == nil {
 		return false
 	}
-	if advanced, ok := s.connProofKey[op.connGen]; ok && advanced != (config.CredentialBinding{}) {
-		prevKey = advanced
-	}
 	if s.cfg.RememberWorkspaceIfPreviousMatches(*target, prevKey, nextKey) {
-		s.setConnProofKeyLocked(op.connGen, nextKey)
+		if vGen != 0 {
+			s.setVerifiedProofKeyLocked(vGen, nextKey)
+		}
 		if s.closed && s.closedWhileVerifiedConnGen == op.connGen {
 			s.closedWhileVerifiedKey = nextKey
 		}
@@ -542,6 +518,15 @@ func (s *AppStore) popPendingSecretOpOrClearActive() (pendingSecretOp, bool) {
 func (s *AppStore) executePendingSecretOp(op pendingSecretOp) {
 	if s.cfg == nil {
 		return
+	}
+	if op.verifiedGen != 0 {
+		s.mu.RLock()
+		supersededExpired := s.isVerifiedGenRevokedLocked(op.verifiedGen) &&
+			s.nextVerifiedLifetimeGen > op.verifiedGen
+		s.mu.RUnlock()
+		if supersededExpired {
+			return
+		}
 	}
 	if s.cfg.SaveSecretIfAddedAt(op.hostID, op.addedAt, op.secret) != nil {
 		return
@@ -732,7 +717,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 		runNow       bool
 	)
 	s.mu.Lock()
-	s.markConnGenRevokedLocked(gen)
+	s.revokeActiveVerifiedLifetimeLocked(gen)
 	if s.connGen != gen {
 		// Even after teardown (Close/Disconnect) or a connGen bump, purge the
 		// persisted workspace proof if s.cfg still holds the exact revoked

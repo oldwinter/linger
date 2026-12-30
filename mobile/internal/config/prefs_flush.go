@@ -133,20 +133,21 @@ type hostMutationSnapshot struct {
 }
 
 type removeHostRollbackSnapshot struct {
-	hostID            string
-	opGen             uint64
-	hadHost           bool
-	removedHost       HostProfile
-	removedIdx        int
-	hadProof          bool
-	removedProof      []byte
-	hadMigrated       bool
-	removedMigrated   bool
-	prevHostsDirty    bool
-	myHostsRev        uint64
-	removedRoomOrgs   map[string]RoomSidebarOrganization
-	prevRoomOrgsDirty bool
-	myRoomOrgsRev     uint64
+	hostID             string
+	opGen              uint64
+	hadHost            bool
+	removedHost        HostProfile
+	removedIdx         int
+	hadProof           bool
+	removedProof       []byte
+	hadMigrated        bool
+	removedMigrated    bool
+	prevHostsDirty     bool
+	myHostsRev         uint64
+	removedRoomOrgs    map[string]RoomSidebarOrganization
+	removedRoomOrgRevs map[string]uint64
+	prevRoomOrgsDirty  bool
+	myRoomOrgsRev      uint64
 }
 
 type flushPrefsResult struct {
@@ -261,8 +262,12 @@ func (s *Store) flushRemoveHostRollbackUnderIOMu(snap removeHostRollbackSnapshot
 				}
 				restoredAny := false
 				for key, org := range snap.removedRoomOrgs {
+					if s.roomOrgScopeRev[key] != snap.removedRoomOrgRevs[key] {
+						continue
+					}
 					if _, exists := s.roomOrgs[key]; !exists {
 						s.roomOrgs[key] = CloneRoomSidebarOrganization(org)
+						s.bumpRoomOrgScopeRevLocked(key)
 						restoredAny = true
 					}
 				}
@@ -623,6 +628,14 @@ func (s *Store) RoomSidebarOrganization(scopeKey string) (RoomSidebarOrganizatio
 	return CloneRoomSidebarOrganization(org), true
 }
 
+func (s *Store) bumpRoomOrgScopeRevLocked(scopeKey string) uint64 {
+	if s.roomOrgScopeRev == nil {
+		s.roomOrgScopeRev = map[string]uint64{}
+	}
+	s.roomOrgScopeRev[scopeKey]++
+	return s.roomOrgScopeRev[scopeKey]
+}
+
 // SetRoomSidebarOrganizationInMemory updates the Room sidebar organization in
 // RAM without prefs I/O so callers can flush strictly after releasing locks.
 func (s *Store) SetRoomSidebarOrganizationInMemory(scopeKey string, org RoomSidebarOrganization) error {
@@ -640,6 +653,7 @@ func (s *Store) SetRoomSidebarOrganizationInMemory(scopeKey string, org RoomSide
 	} else {
 		s.roomOrgs[key] = norm
 	}
+	s.bumpRoomOrgScopeRevLocked(key)
 	s.roomOrgsDirty = true
 	s.roomOrgsRev++
 	s.mu.Unlock()
@@ -662,6 +676,7 @@ func (s *Store) DeleteRoomSidebarOrganization(scopeKey string) error {
 		return nil
 	}
 	s.mu.Lock()
+	s.bumpRoomOrgScopeRevLocked(key)
 	if _, ok := s.roomOrgs[key]; !ok {
 		s.mu.Unlock()
 		return nil

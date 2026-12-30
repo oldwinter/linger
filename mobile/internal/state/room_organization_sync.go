@@ -515,6 +515,7 @@ func (s *AppStore) Close() {
 			hCopy := active
 			s.closedWhileVerifiedHost = &hCopy
 			s.closedWhileVerifiedConnGen = s.connGen
+			s.closedWhileVerifiedGen = s.verifiedLifetimeGen
 			s.closedWhileVerifiedKey = s.workspaceKey
 		}
 	}
