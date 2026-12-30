@@ -1,5 +1,12 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
 
+import {
+  clearComposerSafeSlotCompression,
+  computeComposerViewportBudget,
+  observeComposerViewportBudget,
+  recordComposerSafeSlotCompression,
+} from "../composer-viewport-budget";
+
 const minimumHeight = 18;
 const maximumHeight = 160;
 const heightTransition = "height 160ms ease-out";
@@ -79,6 +86,7 @@ export function useVoiceModeTextareaLayout({
     let initialized = false;
     let lastText: string | undefined;
     let lastWidth = -1;
+    let lastMaxHeight = -1;
     let observedWidth = -1;
     let followLatest =
       textarea.scrollHeight - textarea.clientHeight - textarea.scrollTop <= 4;
@@ -107,6 +115,7 @@ export function useVoiceModeTextareaLayout({
         textarea.scrollHeight - textarea.clientHeight - textarea.scrollTop <= 4;
     };
     const measure = (value: string, animate: boolean) => {
+      const budget = computeComposerViewportBudget(textarea);
       const style = view.getComputedStyle(textarea);
       const pixels = (property: string) =>
         Number.parseFloat(style.getPropertyValue(property)) || 0;
@@ -117,7 +126,24 @@ export function useVoiceModeTextareaLayout({
       const width =
         textarea.clientWidth ||
         textarea.getBoundingClientRect().width - borderWidth;
-      if (width <= 0 || (animate && value === lastText && width === lastWidth))
+      const cssMaxHeight = Number.parseFloat(style.maxHeight);
+      const availableCap =
+        budget !== null
+          ? budget.availableHeight
+          : Number.isFinite(cssMaxHeight) && cssMaxHeight > 0
+            ? cssMaxHeight
+            : maximumHeight;
+      const effectiveMaxHeight = Math.max(
+        minimumHeight,
+        Math.min(maximumHeight, availableCap),
+      );
+      if (
+        width <= 0 ||
+        (animate &&
+          value === lastText &&
+          width === lastWidth &&
+          effectiveMaxHeight === lastMaxHeight)
+      )
         return;
       for (const property of mirroredProperties)
         mirror.style.setProperty(property, style.getPropertyValue(property));
@@ -125,9 +151,25 @@ export function useVoiceModeTextareaLayout({
       mirror.value = value || " ";
       const contentHeight = mirror.scrollHeight + borderHeight;
       const height = Math.min(
-        maximumHeight,
+        effectiveMaxHeight,
         Math.max(minimumHeight, contentHeight),
       );
+      if (budget !== null) {
+        const effectiveMaxWithoutSafeSlot = Math.max(
+          minimumHeight,
+          Math.min(maximumHeight, budget.availableHeightWithoutSafeSlot),
+        );
+        const heightWithoutSafeSlot = Math.min(
+          effectiveMaxWithoutSafeSlot,
+          Math.max(minimumHeight, contentHeight),
+        );
+        recordComposerSafeSlotCompression(
+          textarea,
+          heightWithoutSafeSlot - height,
+        );
+      } else {
+        clearComposerSafeSlotCompression(textarea);
+      }
       const contentBoxExtras =
         style.boxSizing === "border-box"
           ? 0
@@ -137,7 +179,7 @@ export function useVoiceModeTextareaLayout({
       // Never reset the live editor to auto/zero to measure its content.
       textarea.style.height = `${Math.max(0, height - contentBoxExtras)}px`;
       textarea.style.overflowY =
-        contentHeight > maximumHeight ? "auto" : "hidden";
+        contentHeight > effectiveMaxHeight ? "auto" : "hidden";
       if (!value) {
         followLatest = true;
         retainedScrollTop = 0;
@@ -146,6 +188,7 @@ export function useVoiceModeTextareaLayout({
       else textarea.scrollTop = retainedScrollTop;
       lastText = value;
       lastWidth = width;
+      lastMaxHeight = effectiveMaxHeight;
       if (frame !== undefined) view.cancelAnimationFrame(frame);
       frame = view.requestAnimationFrame(() => {
         initialized = true;
@@ -171,21 +214,27 @@ export function useVoiceModeTextareaLayout({
             observedWidth = entry.contentRect.width;
             resize();
           });
+    const disconnectBudget = observeComposerViewportBudget(textarea, resize);
+    const visualViewport = view.visualViewport;
     textarea.addEventListener("scroll", scroll, { passive: true });
     textarea.addEventListener("transitionend", transitionEnd);
     motion?.addEventListener("change", resize);
+    view.addEventListener("resize", resize);
+    visualViewport?.addEventListener("resize", resize);
     if (observer) observer.observe(textarea);
-    else view.addEventListener("resize", resize);
     measureRef.current = measure;
     measure(latestText.current, false);
     return () => {
       if (measureRef.current === measure) measureRef.current = undefined;
       if (frame !== undefined) view.cancelAnimationFrame(frame);
+      disconnectBudget();
       observer?.disconnect();
       view.removeEventListener("resize", resize);
+      visualViewport?.removeEventListener("resize", resize);
       textarea.removeEventListener("scroll", scroll);
       textarea.removeEventListener("transitionend", transitionEnd);
       motion?.removeEventListener("change", resize);
+      clearComposerSafeSlotCompression(textarea);
       mirror.remove();
       Object.assign(textarea.style, previousStyle);
     };

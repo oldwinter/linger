@@ -1,11 +1,19 @@
 import { QueryClient } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticated-state";
 import { defineGlobalProperty } from "@/test/global-properties";
 
+import { publishRoomComposerAvailableHeight } from "../composer-viewport-budget";
 import { useRoomTimelineScroll } from "../use-room-timeline-scroll";
 import {
   clearChatUxPreferences,
@@ -18,7 +26,9 @@ import {
   writeStreamingScrollMode,
 } from "./chat-ux-preferences";
 import { ChatUxSettingsRow } from "./chat-ux-settings-row";
+import { ComposerResizeHandle } from "./composer-resize-handle";
 import { StreamingScrollToggle } from "./streaming-scroll-toggle";
+import { useComposerResizeViewport } from "./use-composer-resize";
 
 describe("chat-ux-preferences and streaming scroll mode", () => {
   afterEach(() => {
@@ -461,5 +471,108 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
     );
     expect(timeline.scrollTop).toBe(1076);
     expect(committedRow.getBoundingClientRect().top).toBe(24);
+  });
+
+  it("R6 F3: keeps 1000px viewport custom height 500px up to 550px max and synchronizes drag, keyboard, and ARIA bounds across viewport/budget changes", () => {
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn(() => ({
+        addEventListener: vi.fn(),
+        matches: false,
+        removeEventListener: vi.fn(),
+      })),
+    });
+    publishRoomComposerAvailableHeight(876);
+    writeComposerCustomHeight(500);
+
+    function ResizeHarness() {
+      const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+      const viewport = useComposerResizeViewport(true);
+      return (
+        <div>
+          <ComposerResizeHandle textareaRef={textareaRef} viewport={viewport} />
+          <textarea
+            aria-label="Draft"
+            data-testid="resize-ta"
+            ref={textareaRef}
+            style={{ height: `${viewport.customHeight ?? 72}px` }}
+          />
+          <output data-testid="effective-custom">
+            {String(viewport.customHeight)}
+          </output>
+        </div>
+      );
+    }
+
+    try {
+      render(<ResizeHarness />);
+      const handle = screen.getByTestId("composer-resize-handle");
+      // 1000px viewport: max = round(1000 * 0.55) = 550, stored custom = 500 (NOT clamped to 400!).
+      expect(handle).toHaveAttribute("aria-valuemax", "550");
+      expect(handle).toHaveAttribute("aria-valuemin", "72");
+      expect(handle).toHaveAttribute("aria-valuenow", "500");
+      expect(screen.getByTestId("effective-custom")).toHaveTextContent("500");
+
+      // Keyboard ArrowUp steps cleanly past 500 toward 550 and clamps at 550.
+      fireEvent.keyDown(handle, { key: "ArrowUp" });
+      expect(handle).toHaveAttribute("aria-valuenow", "524");
+      fireEvent.keyDown(handle, { key: "ArrowUp" });
+      expect(handle).toHaveAttribute("aria-valuenow", "548");
+      fireEvent.keyDown(handle, { key: "ArrowUp" });
+      expect(handle).toHaveAttribute("aria-valuenow", "550");
+      expect(readComposerCustomHeight()).toBe(550);
+
+      // Dragging up beyond 550 clamps at 550; dragging down commits the dragged height.
+      const ta = screen.getByTestId("resize-ta");
+      vi.spyOn(ta, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 720, 550),
+      );
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 400,
+        pointerId: 1,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, {
+        clientY: 300,
+        pointerId: 1,
+        pointerType: "mouse",
+      });
+      expect(handle).toHaveAttribute("aria-valuenow", "550");
+      fireEvent.pointerMove(handle, {
+        clientY: 450,
+        pointerId: 1,
+        pointerType: "mouse",
+      });
+      expect(handle).toHaveAttribute("aria-valuenow", "500");
+      fireEvent.pointerUp(handle, {
+        clientY: 450,
+        pointerId: 1,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBe(500);
+      expect(handle).toHaveAttribute("aria-valuenow", "500");
+
+      // When short-window budget drops to 135px, ARIA max, valuenow, drag, and ArrowUp all stay synchronized!
+      act(() => {
+        publishRoomComposerAvailableHeight(135);
+      });
+      expect(handle).toHaveAttribute("aria-valuemax", "135");
+      expect(handle).toHaveAttribute("aria-valuenow", "135");
+      expect(screen.getByTestId("effective-custom")).toHaveTextContent("135");
+      fireEvent.keyDown(handle, { key: "ArrowUp" });
+      expect(handle).toHaveAttribute("aria-valuenow", "135");
+      expect(readComposerCustomHeight()).toBe(135);
+    } finally {
+      publishRoomComposerAvailableHeight(null);
+    }
   });
 });

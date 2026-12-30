@@ -12,6 +12,7 @@ import {
   canExpandCompactArrivalEntry,
   computeCollapsedVisibleCount,
   computeFloatingArrivalLayout,
+  restoreArrivalFocus,
   shouldUseCompactArrivalEntry,
   type FloatingArrivalLayout,
 } from "./another-me-arrived-layout";
@@ -1508,6 +1509,255 @@ describe("AnotherMeArrivedBanner", () => {
     });
     openBtn.dispatchEvent(escEvent);
     expect(escEvent.defaultPrevented).toBe(true);
+    view.unmount();
+  });
+
+  it("R6 F5: rejects candidates inside zero-axis overflow:auto or overflow:scroll ancestors even when child has a non-zero rect", () => {
+    const { getByTestId, unmount } = render(
+      <div className="app-shell">
+        <div
+          data-testid="auto-collapsed-ancestor"
+          style={{ height: "0px", overflowY: "auto" }}
+        >
+          <button data-testid="auto-child" type="button">
+            Hidden in auto
+          </button>
+        </div>
+        <div
+          data-testid="scroll-collapsed-ancestor"
+          style={{ overflowX: "scroll" }}
+        >
+          <button data-testid="scroll-child" type="button">
+            Hidden in scroll
+          </button>
+        </div>
+        <main>
+          <button data-testid="visible-fallback" type="button">
+            Visible action
+          </button>
+        </main>
+      </div>,
+    );
+
+    const autoAncestor = getByTestId("auto-collapsed-ancestor");
+    const autoChild = getByTestId("auto-child");
+    const scrollAncestor = getByTestId("scroll-collapsed-ancestor");
+    const scrollChild = getByTestId("scroll-child");
+    const visibleFallback = getByTestId("visible-fallback");
+
+    // Both children report non-zero rects, while their auto/scroll ancestors have zero height or zero width.
+    mockRect(autoAncestor, domRect(0, 0, 240, 0));
+    mockRect(autoChild, domRect(0, 0, 120, 32));
+    mockRect(scrollAncestor, domRect(0, 0, 0, 48));
+    mockRect(scrollChild, domRect(0, 0, 120, 32));
+    mockRect(visibleFallback, domRect(0, 60, 120, 32));
+
+    expect(
+      restoreArrivalFocus({
+        aside: null,
+        container: document.body,
+        fallback: autoChild,
+        neighborId: null,
+        preferAction: "open",
+      }),
+    ).toBe(true);
+    expect(document.activeElement).toBe(visibleFallback);
+
+    visibleFallback.blur();
+    expect(
+      restoreArrivalFocus({
+        aside: null,
+        container: document.body,
+        fallback: scrollChild,
+        neighborId: null,
+        preferAction: "open",
+      }),
+    ).toBe(true);
+    expect(document.activeElement).toBe(visibleFallback);
+    unmount();
+  });
+
+  it("R6 F6: does not steal focus back after user intentionally blurs to blank space / document.body before clear, reflow, or unmount", async () => {
+    const view = render(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="f6-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="f6-header" />
+            <div className="room-composer-dock" data-testid="f6-composer">
+              <textarea aria-label="Room draft" data-testid="f6-textarea" />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    mockRect(screen.getByTestId("f6-surface"), domRect(0, 0, 1280, 800));
+    mockRect(screen.getByTestId("f6-header"), domRect(0, 0, 1280, 56));
+    mockRect(screen.getByTestId("f6-composer"), domRect(0, 700, 1280, 100));
+    fireEvent(window, new Event("resize"));
+
+    const textarea = screen.getByTestId("f6-textarea");
+    textarea.focus();
+
+    const openBtn = screen.getAllByRole("button", { name: "Open" })[0]!;
+    fireEvent.focus(openBtn, { relatedTarget: textarea });
+    openBtn.focus();
+    expect(document.activeElement).toBe(openBtn);
+
+    // User intentionally clicks blank space / blurs to document.body while the button is still mounted.
+    fireEvent.blur(openBtn, { relatedTarget: null });
+    openBtn.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    // 1. Reflowing into safe-slot MUST NOT steal focus away from document.body.
+    mockRect(screen.getByTestId("f6-surface"), domRect(0, 0, 420, 300));
+    mockRect(screen.getByTestId("f6-header"), domRect(0, 0, 420, 56));
+    mockRect(screen.getByTestId("f6-composer"), domRect(0, 74, 420, 226));
+    fireEvent(window, new Event("resize"));
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("another-me-arrived-banner")).toHaveAttribute(
+        "data-safe-slot",
+        "top",
+      );
+    });
+    expect(document.activeElement).toBe(document.body);
+
+    // 2. Clearing arrivals MUST NOT steal focus back to textarea.
+    view.rerender(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="f6-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="f6-header" />
+            <div className="room-composer-dock" data-testid="f6-composer">
+              <textarea aria-label="Room draft" data-testid="f6-textarea" />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+    expect(document.activeElement).toBe(document.body);
+
+    // 3. Re-mount, focus banner, intentionally blur to body, then unmount -> MUST NOT steal focus!
+    view.rerender(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="f6-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="f6-header" />
+            <div className="room-composer-dock" data-testid="f6-composer">
+              <textarea aria-label="Room draft" data-testid="f6-textarea" />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+    const reOpen = await screen.findByRole("button", { name: "Open" });
+    fireEvent.focus(reOpen, { relatedTarget: textarea });
+    reOpen.focus();
+    fireEvent.blur(reOpen, { relatedTarget: null });
+    reOpen.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    view.unmount();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("R6 F7: hands focus from unmounted 2nd card Open button to surviving 1st card Open button when same-list available height shrinks 300 -> 195 (visible 2 -> 1)", async () => {
+    const view = render(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="f7-surface"
+      >
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="f7-header" />
+            <div className="room-composer-dock" data-testid="f7-composer">
+              <textarea aria-label="Room draft" data-testid="f7-textarea" />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[thirdArrival, secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    const surface = screen.getByTestId("f7-surface");
+    const header = screen.getByTestId("f7-header");
+    const composer = screen.getByTestId("f7-composer");
+
+    // Start at available height ~300px (header 56 + gap 12 = 68 top; composer top 378 - 10 = 368 bottom -> maxHeight = 300):
+    // 2 cards fit in collapsed view (+ "1 more" toggle).
+    mockRect(surface, domRect(0, 0, 1280, 500));
+    mockRect(header, domRect(0, 0, 1280, 56));
+    mockRect(composer, domRect(0, 378, 1280, 122));
+    fireEvent(window, new Event("resize"));
+
+    await vi.waitFor(() => {
+      expect(screen.getAllByTestId("another-me-arrived-card")).toHaveLength(2);
+    });
+
+    // Focus the 2nd visible card's Open button!
+    const cardsBefore = screen.getAllByTestId("another-me-arrived-card");
+    const card1Open = within(cardsBefore[0]!).getByRole("button", {
+      name: "Open",
+    });
+    const card2Open = within(cardsBefore[1]!).getByRole("button", {
+      name: "Open",
+    });
+    fireEvent.focus(card2Open, {
+      relatedTarget: screen.getByTestId("f7-textarea"),
+    });
+    card2Open.focus();
+    expect(document.activeElement).toBe(card2Open);
+
+    // Shrink available height from 300px -> 195px (composer top 273 - 10 = 263; 263 - 68 = 195px):
+    // stays in the SAME floating card list, shrinking visible cards 2 -> 1 and unmounting card2Open!
+    mockRect(surface, domRect(0, 0, 1280, 395));
+    mockRect(composer, domRect(0, 273, 1280, 122));
+    fireEvent(window, new Event("resize"));
+
+    await vi.waitFor(() => {
+      expect(screen.getAllByTestId("another-me-arrived-card")).toHaveLength(1);
+    });
+    expect(document.activeElement).toBe(card1Open);
+    expect(document.activeElement).not.toBe(document.body);
     view.unmount();
   });
 });

@@ -22,7 +22,15 @@ import {
 import {
   clampComposerCustomHeight,
   computeMaxComposerHeight,
+  MIN_COMPOSER_RESIZE_HEIGHT,
 } from "./chat-ux-lingerx/chat-ux-preferences";
+import {
+  clearComposerSafeSlotCompression,
+  computeComposerViewportBudget,
+  observeComposerViewportBudget,
+  publishRoomComposerAvailableHeight,
+  recordComposerSafeSlotCompression,
+} from "./composer-viewport-budget";
 import type { MessageComposerHandle } from "./message-composer";
 import { translate } from "@/i18n/language";
 import { chatMessages } from "./chat.messages";
@@ -348,51 +356,120 @@ function useComposerTextareaLayout(
     const textarea = textareaRef.current;
     if (voiceModeActive || !textarea) return;
     const win = textarea.ownerDocument.defaultView;
-    const readMaxHeight = () => {
+    const isRoomComposer = Boolean(
+      textarea.closest(".app-room-surface") &&
+      !textarea.closest(".room-document-comment-composer"),
+    );
+    const readInterface = () =>
+      textarea
+        .closest<HTMLElement>(".app-shell")
+        ?.getAttribute("data-interface") ??
+      textarea.ownerDocument
+        .querySelector<HTMLElement>(".app-shell")
+        ?.getAttribute("data-interface") ??
+      "";
+    const readCssMaxHeight = () => {
       const parsed = Number.parseFloat(getComputedStyle(textarea).maxHeight);
       return Number.isFinite(parsed) ? parsed : maximumComposerHeight;
     };
+    const initialBudget = computeComposerViewportBudget(textarea);
     let observedWidth: number | undefined;
-    let observedMaxHeight = readMaxHeight();
+    let observedInterface = readInterface();
+    let observedCssMax = readCssMaxHeight();
+    let observedAvailable = initialBudget?.availableHeight ?? null;
+    let observedAvailableWithoutSafeSlot =
+      initialBudget?.availableHeightWithoutSafeSlot ?? null;
+    let observedRawAvailable = initialBudget?.rawAvailableHeight ?? null;
 
-    const syncOnGeometryChange = () => {
-      observedMaxHeight = readMaxHeight();
-      resizeComposer(textarea, customHeightRef.current);
+    const applyResize = () => {
+      resizeComposer(
+        textarea,
+        customHeightRef.current,
+        highlightContentRef.current,
+      );
       syncComposerHighlightScroll(textarea, highlightContentRef.current);
+      const latestBudget = computeComposerViewportBudget(textarea);
+      observedWidth = textarea.clientWidth;
+      observedInterface = readInterface();
+      observedCssMax = readCssMaxHeight();
+      observedAvailable = latestBudget?.availableHeight ?? null;
+      observedAvailableWithoutSafeSlot =
+        latestBudget?.availableHeightWithoutSafeSlot ?? null;
+      observedRawAvailable = latestBudget?.rawAvailableHeight ?? null;
+    };
+
+    const syncIfGeometryChanged = () => {
+      const nextWidth = textarea.clientWidth;
+      const nextInterface = readInterface();
+      const nextCssMax = readCssMaxHeight();
+      const nextBudget = computeComposerViewportBudget(textarea);
+      if (
+        nextWidth === observedWidth &&
+        nextInterface === observedInterface &&
+        nextCssMax === observedCssMax &&
+        (nextBudget?.availableHeight ?? null) === observedAvailable &&
+        (nextBudget?.availableHeightWithoutSafeSlot ?? null) ===
+          observedAvailableWithoutSafeSlot &&
+        (nextBudget?.rawAvailableHeight ?? null) === observedRawAvailable
+      ) {
+        return;
+      }
+      applyResize();
     };
 
     const observer =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(([entry]) => {
             if (!entry) return;
-            const nextMaxHeight = readMaxHeight();
+            const nextCssMax = readCssMaxHeight();
+            const nextInterface = readInterface();
+            const nextBudget = computeComposerViewportBudget(textarea);
             if (
               entry.contentRect.width === observedWidth &&
-              nextMaxHeight === observedMaxHeight
+              nextCssMax === observedCssMax &&
+              nextInterface === observedInterface &&
+              (nextBudget?.availableHeight ?? null) === observedAvailable &&
+              (nextBudget?.availableHeightWithoutSafeSlot ?? null) ===
+                observedAvailableWithoutSafeSlot &&
+              (nextBudget?.rawAvailableHeight ?? null) === observedRawAvailable
             ) {
               return;
             }
             observedWidth = entry.contentRect.width;
-            observedMaxHeight = nextMaxHeight;
-            resizeComposer(textarea, customHeightRef.current);
-            syncComposerHighlightScroll(textarea, highlightContentRef.current);
+            applyResize();
           })
         : null;
     observer?.observe(textarea);
 
-    win?.addEventListener("resize", syncOnGeometryChange);
+    const disconnectBudget = observeComposerViewportBudget(
+      textarea,
+      syncIfGeometryChanged,
+    );
+
+    win?.addEventListener("resize", applyResize);
     const visualViewport = win?.visualViewport;
-    visualViewport?.addEventListener("resize", syncOnGeometryChange);
+    visualViewport?.addEventListener("resize", applyResize);
 
     return () => {
+      disconnectBudget();
       observer?.disconnect();
-      win?.removeEventListener("resize", syncOnGeometryChange);
-      visualViewport?.removeEventListener("resize", syncOnGeometryChange);
+      win?.removeEventListener("resize", applyResize);
+      visualViewport?.removeEventListener("resize", applyResize);
+      clearComposerSafeSlotCompression(textarea);
+      if (isRoomComposer) {
+        publishRoomComposerAvailableHeight(null);
+      }
     };
   }, [highlightContentRef, textareaRef, voiceModeActive]);
 
   useLayoutEffect(() => {
-    if (!voiceModeActive) resizeComposer(textareaRef.current, customHeight);
+    if (!voiceModeActive) {
+      resizeComposer(
+        textareaRef.current,
+        customHeight,
+        highlightContentRef.current,
+      );
+    }
     syncComposerHighlightScroll(
       textareaRef.current,
       highlightContentRef.current,
@@ -419,33 +496,111 @@ function useComposerTextareaLayout(
   ]);
 }
 
+function setCompactEditorPadding(
+  textarea: HTMLTextAreaElement,
+  highlightContent: HTMLDivElement | null,
+  tight: boolean,
+) {
+  const padding = tight ? "2px" : "";
+  textarea.style.paddingTop = padding;
+  textarea.style.paddingBottom = padding;
+  if (highlightContent) {
+    highlightContent.style.paddingTop = padding;
+    highlightContent.style.paddingBottom = padding;
+  }
+}
+
 function resizeComposer(
   textarea: HTMLTextAreaElement | null,
   customHeight: number | null = null,
+  highlightContent: HTMLDivElement | null = null,
 ) {
   if (!textarea) {
     return;
   }
 
   const box = textarea.closest<HTMLElement>(".message-composer-box");
+  const isRoomComposer = Boolean(
+    textarea.closest(".app-room-surface") &&
+    !textarea.closest(".room-document-comment-composer"),
+  );
+  const budget = computeComposerViewportBudget(textarea);
+
+  if (isRoomComposer) {
+    publishRoomComposerAvailableHeight(budget?.availableHeight ?? null);
+  }
+
+  const previewStrip = box?.querySelector<HTMLElement>('[role="region"]');
+  if (previewStrip) {
+    if (budget !== null) {
+      const previewCompression = Math.max(
+        0,
+        previewStrip.scrollHeight - previewStrip.clientHeight,
+      );
+      const rawWithoutPreviewCap =
+        budget.rawAvailableHeight - previewCompression;
+      if (rawWithoutPreviewCap < 20) {
+        const naturalPreviewHeight = Math.max(
+          previewStrip.scrollHeight,
+          previewStrip.getBoundingClientRect().height,
+        );
+        if (naturalPreviewHeight > 24) {
+          const nextPreviewMax = Math.max(
+            24,
+            Math.floor(naturalPreviewHeight - (20 - rawWithoutPreviewCap)),
+          );
+          previewStrip.style.maxHeight = `${nextPreviewMax}px`;
+          previewStrip.style.overflowY = "auto";
+        }
+      } else if (previewStrip.style.maxHeight) {
+        previewStrip.style.maxHeight = "";
+        previewStrip.style.overflowY = "";
+      }
+    } else if (previewStrip.style.maxHeight) {
+      previewStrip.style.maxHeight = "";
+      previewStrip.style.overflowY = "";
+    }
+  }
+
+  // Always clear prior inline caps/padding first so CSS values and mode switches
+  // (e.g. same-viewport Simple <-> Expert toggle) re-measure without stale clamps.
+  textarea.style.maxHeight = "";
+  textarea.style.minHeight = "";
+  setCompactEditorPadding(textarea, highlightContent, false);
 
   if (customHeight !== null) {
-    // Clear any prior inline maxHeight first so computed CSS max-height
-    // (including viewport-safe caps on short windows) stays authoritative.
-    textarea.style.maxHeight = "";
     const style = getComputedStyle(textarea);
-    const cssMaxHeight = Number.parseFloat(style.maxHeight);
+    const cssMinHeight = Number.parseFloat(style.minHeight) || 0;
     const viewportMaxHeight = computeMaxComposerHeight();
+    // Separate automatic 400px cap from user-dragged custom height cap:
+    // custom heights can grow up to `computeMaxComposerHeight()` (e.g. 550px on
+    // a 1000px window) and are bounded only by real available surface space.
     const maxHeight =
-      Number.isFinite(cssMaxHeight) && cssMaxHeight > 0
-        ? Math.min(viewportMaxHeight, cssMaxHeight)
+      budget !== null
+        ? Math.min(viewportMaxHeight, budget.availableHeight)
         : viewportMaxHeight;
-    const clampedHeight = Math.min(
-      clampComposerCustomHeight(customHeight),
-      maxHeight,
+    const maxHeightWithoutSafeSlot =
+      budget !== null
+        ? Math.min(viewportMaxHeight, budget.availableHeightWithoutSafeSlot)
+        : viewportMaxHeight;
+    const effectiveMinHeight = Math.min(MIN_COMPOSER_RESIZE_HEIGHT, maxHeight);
+    const clampedHeight = Math.max(
+      effectiveMinHeight,
+      Math.min(clampComposerCustomHeight(customHeight), maxHeight),
+    );
+    const clampedWithoutSafeSlot = Math.max(
+      Math.min(MIN_COMPOSER_RESIZE_HEIGHT, maxHeightWithoutSafeSlot),
+      Math.min(
+        clampComposerCustomHeight(customHeight),
+        maxHeightWithoutSafeSlot,
+      ),
+    );
+    recordComposerSafeSlotCompression(
+      textarea,
+      clampedWithoutSafeSlot - clampedHeight,
     );
     const singleLineHeight = Math.max(
-      Number.parseFloat(style.minHeight) || 0,
+      cssMinHeight,
       (Number.parseFloat(style.lineHeight) || 20) +
         (Number.parseFloat(style.paddingTop) || 0) +
         (Number.parseFloat(style.paddingBottom) || 0),
@@ -459,6 +614,10 @@ function resizeComposer(
         box.removeAttribute("data-multiline");
       }
     }
+    if (budget !== null && maxHeight < cssMinHeight) {
+      textarea.style.minHeight = `${maxHeight}px`;
+      setCompactEditorPadding(textarea, highlightContent, true);
+    }
     textarea.style.maxHeight = `${maxHeight}px`;
     textarea.style.height = `${clampedHeight}px`;
     textarea.style.overflowY =
@@ -470,16 +629,51 @@ function resizeComposer(
   // editor once multiline, which would otherwise alternate near the wrap edge.
   box?.removeAttribute("data-multiline");
 
-  textarea.style.maxHeight = "";
   textarea.style.overflowY = "hidden";
+  const baseStyle = getComputedStyle(textarea);
+  const cssMinHeight = Number.parseFloat(baseStyle.minHeight) || 0;
+  const cssMaxHeight = Number.parseFloat(baseStyle.maxHeight);
+  const autoCssMax =
+    Number.isFinite(cssMaxHeight) && cssMaxHeight > 0
+      ? cssMaxHeight
+      : maximumComposerHeight;
+  const maximumHeight =
+    budget !== null ? Math.min(autoCssMax, budget.availableHeight) : autoCssMax;
+  const maximumHeightWithoutSafeSlot =
+    budget !== null
+      ? Math.min(autoCssMax, budget.availableHeightWithoutSafeSlot)
+      : autoCssMax;
+
+  if (budget !== null && maximumHeight < autoCssMax) {
+    textarea.style.maxHeight = `${maximumHeight}px`;
+  }
+  if (budget !== null && maximumHeight < cssMinHeight) {
+    textarea.style.minHeight = `${maximumHeight}px`;
+    setCompactEditorPadding(textarea, highlightContent, true);
+  }
+
   // The empty editor keeps its CSS one-line height. Reading scrollHeight here
   // would synchronously lay out the newly mounted Room just to rediscover it.
   if (!textarea.value) {
     textarea.style.height = "";
+    const baselineSingle = cssMinHeight || 40;
+    recordComposerSafeSlotCompression(
+      textarea,
+      Math.min(baselineSingle, maximumHeightWithoutSafeSlot) -
+        Math.min(baselineSingle, maximumHeight),
+    );
     return;
   }
   // The height it shows now, so a change can ease from it once measured.
   const previousHeight = textarea.style.height;
+  const dock = textarea.closest<HTMLElement>(".room-composer-dock");
+  const prevDockMinHeight = dock?.style.minHeight ?? "";
+  if (dock && previousHeight) {
+    const dockHeight = dock.getBoundingClientRect().height;
+    if (dockHeight > 0) {
+      dock.style.minHeight = `${dockHeight}px`;
+    }
+  }
   textarea.style.height = "auto";
   const style = getComputedStyle(textarea);
   const singleLineHeight = Math.max(
@@ -488,14 +682,25 @@ function resizeComposer(
       (Number.parseFloat(style.paddingTop) || 0) +
       (Number.parseFloat(style.paddingBottom) || 0),
   );
-  const maximumHeight =
-    Number.parseFloat(style.maxHeight) || maximumComposerHeight;
   const contentHeight = textarea.scrollHeight;
+  if (dock && previousHeight) {
+    dock.style.minHeight = prevDockMinHeight;
+  }
   if (box && contentHeight > singleLineHeight + 1) {
     box.dataset.multiline = "true";
   }
 
-  const nextHeight = `${Math.min(contentHeight, maximumHeight)}px`;
+  const resolvedHeight = Math.min(contentHeight, maximumHeight);
+  const resolvedWithoutSafeSlot = Math.min(
+    contentHeight,
+    maximumHeightWithoutSafeSlot,
+  );
+  recordComposerSafeSlotCompression(
+    textarea,
+    resolvedWithoutSafeSlot - resolvedHeight,
+  );
+
+  const nextHeight = `${resolvedHeight}px`;
   if (previousHeight && previousHeight !== nextHeight) {
     // Restore the old height and commit it, so the CSS transition runs.
     textarea.style.height = previousHeight;

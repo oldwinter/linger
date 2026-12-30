@@ -32,7 +32,12 @@ function isExplicitZeroSize(value: string | undefined): boolean {
 function isClippingOverflow(value: string | undefined): boolean {
   if (!value) return false;
   const normalized = value.trim();
-  return normalized === "hidden" || normalized === "clip";
+  return (
+    normalized === "hidden" ||
+    normalized === "clip" ||
+    normalized === "auto" ||
+    normalized === "scroll"
+  );
 }
 
 function isRenderedVisible(el: HTMLElement): boolean {
@@ -77,13 +82,11 @@ function isRenderedVisible(el: HTMLElement): boolean {
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return false;
       }
-    } else {
-      const clipsX =
-        isClippingOverflow(style.overflowX) ||
-        isClippingOverflow(style.overflow);
-      const clipsY =
-        isClippingOverflow(style.overflowY) ||
-        isClippingOverflow(style.overflow);
+    } else if (style.display !== "contents") {
+      const overflowX = style.overflowX?.trim() || style.overflow?.trim();
+      const overflowY = style.overflowY?.trim() || style.overflow?.trim();
+      const clipsX = isClippingOverflow(overflowX);
+      const clipsY = isClippingOverflow(overflowY);
       if (
         clipsX &&
         (isExplicitZeroSize(style.width) || isExplicitZeroSize(style.maxWidth))
@@ -97,9 +100,16 @@ function isRenderedVisible(el: HTMLElement): boolean {
       ) {
         return false;
       }
-      if (hasDocumentLayout && (clipsX || clipsY)) {
+      if (clipsX || clipsY) {
         const rect = current.getBoundingClientRect();
-        if ((clipsX && rect.width <= 0) || (clipsY && rect.height <= 0)) {
+        const collapsedByFullLayout =
+          hasDocumentLayout &&
+          ((clipsX && rect.width <= 0) || (clipsY && rect.height <= 0));
+        const collapsedBySingleAxisRect =
+          !hasDocumentLayout &&
+          ((clipsY && rect.width > 0 && rect.height <= 0) ||
+            (clipsX && rect.height > 0 && rect.width <= 0));
+        if (collapsedByFullLayout || collapsedBySingleAxisRect) {
           return false;
         }
       }

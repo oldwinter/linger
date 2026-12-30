@@ -1,5 +1,6 @@
 import type { AnotherMeArrival } from "./another-me-arrived";
 import { restoreArrivalFocus } from "./another-me-arrived-focus";
+import { getComposerSafeSlotCompression } from "./chat/composer-viewport-budget";
 
 export { restoreArrivalFocus };
 
@@ -325,12 +326,12 @@ export function computeFloatingArrivalLayout(
     ? MIN_SINGLE_CARD_HEIGHT_TOUCH_PX
     : MIN_SINGLE_CARD_HEIGHT_DESKTOP_PX;
 
-  // F2 + P1-1: When vertical space between top chrome and bottom obstacles
+  // F1 + F2: When vertical space between top chrome and bottom obstacles
   // cannot fit even the compact floating pill without overlapping one of them,
-  // dock in an in-flow flex safe slot. While already docked, add back ONLY the
-  // rendered height of the safe slot itself (which consumes flex height from
-  // `.app-page-card`) so exit hysteresis compares against true floating room
-  // and never oscillates with uniform composer height constraints.
+  // dock in an in-flow flex safe slot. While already docked, add back the
+  // rendered height of the safe slot itself MINUS any vertical compression that
+  // the safe slot imposed on the Room composer textarea, so exit hysteresis
+  // compares against the true uncompressed floating room and never oscillates.
   const activeSafeSlotEl = options?.wasInFlowSafeSlot
     ? container.querySelector<HTMLElement>(".another-me-arrived-safe-slot")
     : null;
@@ -339,8 +340,11 @@ export function computeFloatingArrivalLayout(
     activeSafeSlotRect && isRectVisible(activeSafeSlotRect)
       ? Math.min(64, Math.ceil(activeSafeSlotRect.height))
       : 0;
+  const composerCompressionPx = options?.wasInFlowSafeSlot
+    ? getComposerSafeSlotCompression(container)
+    : 0;
   const effectiveAvailableHeight = options?.wasInFlowSafeSlot
-    ? rawAvailableHeight + activeSafeSlotHeight
+    ? rawAvailableHeight + activeSafeSlotHeight - composerCompressionPx
     : rawAvailableHeight;
 
   const flowThreshold = options?.wasInFlowSafeSlot

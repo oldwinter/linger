@@ -52,12 +52,14 @@ interface PendingFocusRestore {
 }
 
 function BottomArrivalContent({
+  compact,
   dismissesAll,
   item,
   onDismiss,
   onOpen,
   totalCount,
 }: {
+  readonly compact: boolean;
   readonly dismissesAll: boolean;
   readonly item: AnotherMeArrival;
   readonly onDismiss: (
@@ -104,7 +106,9 @@ function BottomArrivalContent({
             </span>
           ) : null}
         </p>
-        <p className="line-clamp-3 text-sm wrap-anywhere text-muted-foreground">
+        <p
+          className={`${compact ? "line-clamp-2" : "line-clamp-3"} text-sm wrap-anywhere text-muted-foreground`}
+        >
           {item.text}
         </p>
       </div>
@@ -203,7 +207,7 @@ function CompactArrivalEntry({
 
   return (
     <div
-      className="another-me-arrived-card pointer-events-auto flex h-9 max-w-full shrink-0 items-center gap-2 rounded-full border border-border/90 bg-popover px-2.5 text-foreground shadow-md"
+      className="another-me-arrived-card town-dropdown-enter pointer-events-auto flex h-9 max-w-full shrink-0 items-center gap-2 rounded-full border border-border/90 bg-popover px-2.5 text-foreground shadow-md"
       data-compact-entry="true"
       data-desktop-no-drag=""
       data-dismiss-scope={dismissesAll ? "all" : "single"}
@@ -258,11 +262,13 @@ function CompactArrivalEntry({
 }
 
 function FloatingArrivalCard({
+  compact,
   item,
   onDismiss,
   onOpen,
   onScheduleFocusRestore,
 }: {
+  readonly compact: boolean;
   readonly item: AnotherMeArrival;
   readonly onDismiss: (messageId: string) => void;
   readonly onOpen: (arrival: AnotherMeArrival) => void;
@@ -291,7 +297,7 @@ function FloatingArrivalCard({
 
   return (
     <div
-      className="another-me-arrived-card pointer-events-auto flex w-full shrink-0 items-start gap-2.5 rounded-xl border border-border/90 bg-popover p-3 text-foreground shadow-md"
+      className={`another-me-arrived-card town-dropdown-enter pointer-events-auto flex w-full shrink-0 items-start gap-2.5 rounded-xl border border-border/90 bg-popover ${compact ? "px-3 py-2.5" : "p-3"} text-foreground shadow-md`}
       data-desktop-no-drag=""
       data-message-id={item.messageId}
       data-testid="another-me-arrived-card"
@@ -394,6 +400,39 @@ export function AnotherMeArrivedBanner({
   );
   const [topSlotEl, setTopSlotEl] = useState<HTMLElement | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [shortBottomViewport, setShortBottomViewport] = useState(false);
+
+  useLayoutEffect(() => {
+    if (position !== "bottom" || items.length === 0) {
+      setShortBottomViewport(false);
+      return undefined;
+    }
+    const win =
+      asideRef.current?.ownerDocument?.defaultView ??
+      (typeof window !== "undefined" ? window : null);
+    if (!win) return undefined;
+    const query =
+      typeof win.matchMedia === "function"
+        ? win.matchMedia("(max-height: 360px)")
+        : null;
+    const syncShortViewport = () => {
+      const matched =
+        query && typeof query.matches === "boolean" && query.matches;
+      const smallInnerHeight = win.innerHeight > 0 && win.innerHeight <= 360;
+      setShortBottomViewport(matched || smallInnerHeight);
+    };
+    syncShortViewport();
+    if (query && typeof query.addEventListener === "function") {
+      query.addEventListener("change", syncShortViewport);
+      return () => {
+        query.removeEventListener("change", syncShortViewport);
+      };
+    }
+    win.addEventListener("resize", syncShortViewport);
+    return () => {
+      win.removeEventListener("resize", syncShortViewport);
+    };
+  }, [items.length, position]);
 
   useLayoutEffect(() => {
     activeMessageIdsRef.current = items.map((entry) => entry.messageId);
@@ -607,6 +646,7 @@ export function AnotherMeArrivedBanner({
       preferAction: focusedActionRef.current,
     });
   }, [
+    collapsedVisibleCount,
     expanded,
     flowSafeSlot,
     hasListToggle,
@@ -677,10 +717,17 @@ export function AnotherMeArrivedBanner({
   const handleBlurCapture = (event: FocusEvent<HTMLElement>) => {
     const nextTarget = event.relatedTarget;
     if (
-      nextTarget instanceof HTMLElement &&
+      nextTarget instanceof Node &&
       asideRef.current &&
-      !asideRef.current.contains(nextTarget)
+      asideRef.current.contains(nextTarget)
     ) {
+      return;
+    }
+    // Clear internal focus tracking when the blurred control is still mounted
+    // (e.g. user intentionally clicked blank space, blurred to document.body,
+    // or moved focus outside). Removal-induced detachment skips connected blur
+    // and keeps `hadFocusInsideRef` true so commit/unmount rescue runs cleanly.
+    if (event.target instanceof Node && event.target.isConnected) {
       hadFocusInsideRef.current = false;
     }
   };
@@ -757,7 +804,7 @@ export function AnotherMeArrivedBanner({
         {liveRegion}
         <aside
           aria-label={t(m.anotherMeArrived)}
-          className="flex min-w-0 shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 py-2"
+          className={`flex min-w-0 shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 ${shortBottomViewport ? "py-1.5" : "py-2"}`}
           data-dismiss-scope={dismissesAll ? "all" : "single"}
           data-notification-position="bottom"
           data-testid="another-me-arrived-banner"
@@ -766,6 +813,7 @@ export function AnotherMeArrivedBanner({
           ref={asideRef}
         >
           <BottomArrivalContent
+            compact={shortBottomViewport}
             dismissesAll={dismissesAll}
             item={latest}
             onDismiss={(restoreFocus, preferAction) => {
@@ -830,7 +878,7 @@ export function AnotherMeArrivedBanner({
     );
   }
 
-  const floatingStyle: CSSProperties | undefined = floatingLayout
+  const floatingStyle: CSSProperties = floatingLayout
     ? {
         left: "auto",
         maxHeight: `${floatingLayout.maxHeight}px`,
@@ -838,6 +886,21 @@ export function AnotherMeArrivedBanner({
         top: `${floatingLayout.top}px`,
         width: showCompactEntry ? undefined : `${floatingLayout.width}px`,
         maxWidth: showCompactEntry ? `${floatingLayout.width}px` : undefined,
+      }
+    : {
+        left: "auto",
+        maxHeight: "calc(100% - var(--app-header-height, 56px) - 24px)",
+        maxWidth: "calc(100% - 2rem)",
+        right: "calc(env(safe-area-inset-right, 0px) + 16px)",
+        top: "calc(env(safe-area-inset-top, 0px) + var(--app-header-height, 56px) + 8px)",
+        width: "min(20.5rem, calc(100% - 2rem))",
+      };
+
+  const scrollableListStyle: CSSProperties | undefined = isScrollable
+    ? {
+        marginInline: "-10px",
+        marginTop: "-4px",
+        width: "calc(100% + 20px)",
       }
     : undefined;
 
@@ -874,17 +937,21 @@ export function AnotherMeArrivedBanner({
         ) : (
           <>
             <div
-              className={`another-me-arrived-list pointer-events-auto flex min-h-0 flex-col gap-2 ${
+              className={`another-me-arrived-list pointer-events-auto flex min-h-0 flex-col ${
+                floatingLayout?.compact ? "gap-1.5" : "gap-2"
+              } ${
                 isScrollable
-                  ? "workspace-scrollbar -mx-2.5 -mt-1 w-[calc(100%+1.25rem)] overflow-y-auto overscroll-contain px-2.5 pt-1 pb-2.5"
+                  ? "workspace-scrollbar overflow-y-auto overscroll-contain px-2.5 pt-1 pb-2.5"
                   : "w-full overflow-visible"
               }`}
               data-scrollable={isScrollable ? "true" : undefined}
               data-testid="another-me-arrived-list"
               ref={setListElement}
+              style={scrollableListStyle}
             >
               {visibleItems.map((item) => (
                 <FloatingArrivalCard
+                  compact={Boolean(floatingLayout?.compact)}
                   key={item.messageId}
                   item={item}
                   onDismiss={onDismiss}
