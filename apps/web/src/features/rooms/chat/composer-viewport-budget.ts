@@ -1,3 +1,20 @@
+import { isMainRoomComposerTextarea } from "./composer-live-metrics";
+
+export {
+  AUTO_COMPOSER_MAX_HEIGHT_PX,
+  clearRoomComposerMetrics,
+  computeEffectiveComposerMaxHeight,
+  getComposerActiveDragHeight,
+  getRoomComposerAvailableHeightSnapshot,
+  getRoomComposerEditorHeightSnapshot,
+  isMainRoomComposerTextarea,
+  publishRoomComposerAvailableHeight,
+  publishRoomComposerEditorHeight,
+  setComposerActiveDragHeight,
+  subscribeRoomComposerAvailableHeight,
+  subscribeRoomComposerEditorHeight,
+} from "./composer-live-metrics";
+
 const FALLBACK_MIN_LINE_HEIGHT_PX = 20;
 const COMPACT_VERTICAL_PADDING_PX = 4;
 const COMPACT_DOCK_PADDING_TOP_PX = 2;
@@ -40,20 +57,25 @@ interface UncompressedComposerRecord {
   readonly withoutSafeSlotDockVarHeight: number;
 }
 
+interface NaturalPreviewRecord {
+  readonly childCount: number;
+  readonly height: number;
+}
+
 const uncompressedVarHeightByTextarea = new WeakMap<
   HTMLTextAreaElement,
   UncompressedComposerRecord
 >();
 const appliedDockPaddingSavedByDock = new WeakMap<HTMLElement, number>();
 const appliedPreviewMarginSavedByStrip = new WeakMap<HTMLElement, number>();
-
-let latestRoomComposerAvailableHeight: number | null = null;
-const budgetListeners = new Set<() => void>();
-
-let latestRoomComposerEditorHeight: number | null = null;
-const editorHeightListeners = new Set<() => void>();
-
-let latestRoomComposerDesiredCustomHeight: number | null = null;
+const naturalPreviewHeightByStrip = new WeakMap<
+  HTMLElement,
+  NaturalPreviewRecord
+>();
+const constrainedPreviewItemsByStrip = new WeakMap<
+  HTMLElement,
+  Set<HTMLElement>
+>();
 
 function parsePx(value: string | null | undefined): number {
   if (!value) return 0;
@@ -87,78 +109,6 @@ export function computeMinSingleLineEditorHeight(
     parsePx(style?.paddingTop) + parsePx(style?.paddingBottom);
   const padV = Math.min(naturalPadV, COMPACT_VERTICAL_PADDING_PX);
   return Math.max(18, Math.ceil(lineHeight + padV + borderV));
-}
-
-export function publishRoomComposerAvailableHeight(
-  nextHeight: number | null,
-): void {
-  const normalized =
-    nextHeight !== null && Number.isFinite(nextHeight) && nextHeight > 0
-      ? Math.floor(nextHeight)
-      : null;
-  if (latestRoomComposerAvailableHeight === normalized) return;
-  latestRoomComposerAvailableHeight = normalized;
-  for (const listener of budgetListeners) {
-    listener();
-  }
-}
-
-export function getRoomComposerAvailableHeightSnapshot(): number | null {
-  return latestRoomComposerAvailableHeight;
-}
-
-export function subscribeRoomComposerAvailableHeight(
-  listener: () => void,
-): () => void {
-  budgetListeners.add(listener);
-  return () => {
-    budgetListeners.delete(listener);
-  };
-}
-
-export function publishRoomComposerEditorHeight(
-  nextHeight: number | null,
-): void {
-  const normalized =
-    nextHeight !== null && Number.isFinite(nextHeight) && nextHeight > 0
-      ? Math.round(nextHeight)
-      : null;
-  if (latestRoomComposerEditorHeight === normalized) return;
-  latestRoomComposerEditorHeight = normalized;
-  for (const listener of editorHeightListeners) {
-    listener();
-  }
-}
-
-export function getRoomComposerEditorHeightSnapshot(): number | null {
-  return latestRoomComposerEditorHeight;
-}
-
-export function subscribeRoomComposerEditorHeight(
-  listener: () => void,
-): () => void {
-  editorHeightListeners.add(listener);
-  return () => {
-    editorHeightListeners.delete(listener);
-  };
-}
-
-/**
- * Stores the user's raw desired custom height (unclamped by safe-slot
- * compression) so `useComposerTextarea` can compare true desired height with
- * vs without a safe slot without measurement-feedback oscillation.
- */
-export function publishRoomComposerDesiredCustomHeight(
-  nextHeight: number | null,
-): void {
-  latestRoomComposerDesiredCustomHeight =
-    nextHeight !== null && Number.isFinite(nextHeight) && nextHeight > 0
-      ? Math.round(nextHeight)
-      : null;
-}
-
-export function getRoomComposerDesiredCustomHeight(): number | null {
-  return latestRoomComposerDesiredCustomHeight;
 }
 
 /**
@@ -219,6 +169,7 @@ export function getComposerSafeSlotCompression(container: HTMLElement): number {
   for (const textarea of container.querySelectorAll<HTMLTextAreaElement>(
     ".app-room-surface .room-composer-dock textarea",
   )) {
+    if (!isMainRoomComposerTextarea(textarea)) continue;
     const record = uncompressedVarHeightByTextarea.get(textarea);
     if (!record) continue;
     const liveVarHeight = measureLiveDockVarHeight(textarea, win);
@@ -267,9 +218,26 @@ export function setCompactDockPadding(
   }
 }
 
+function restorePreviewStripChildren(previewStrip: HTMLElement): void {
+  const tracked = constrainedPreviewItemsByStrip.get(previewStrip);
+  if (tracked) {
+    for (const item of tracked) {
+      item.style.height = "";
+      for (const img of item.querySelectorAll<HTMLImageElement>("img")) {
+        img.style.minWidth = "";
+      }
+    }
+    tracked.clear();
+    constrainedPreviewItemsByStrip.delete(previewStrip);
+  }
+  naturalPreviewHeightByStrip.delete(previewStrip);
+}
+
 /**
- * Applies or clears compact preview constraints while recording the exact
- * margin saved so `computeComposerViewportBudget` remains invariant.
+ * Applies or clears compact preview constraints while synchronizing child item
+ * heights and recording the exact natural height and margin saved so
+ * `computeComposerViewportBudget` remains invariant and controls stay 100%
+ * visible without vertical clipping.
  */
 export function applyPreviewStripAllocation(
   previewStrip: HTMLElement | null,
@@ -282,6 +250,7 @@ export function applyPreviewStripAllocation(
       previewStrip.style.maxHeight = "";
       previewStrip.style.overflowY = "";
     }
+    restorePreviewStripChildren(previewStrip);
     if (appliedPreviewMarginSavedByStrip.has(previewStrip)) {
       previewStrip.style.marginBottom = "";
       appliedPreviewMarginSavedByStrip.delete(previewStrip);
@@ -307,11 +276,47 @@ export function applyPreviewStripAllocation(
   }
 
   if (allocation.previewMaxHeight !== null) {
-    previewStrip.style.maxHeight = `${allocation.previewMaxHeight}px`;
+    const targetHeight = allocation.previewMaxHeight;
+    const childCount = previewStrip.childElementCount;
+    const existingNatural = naturalPreviewHeightByStrip.get(previewStrip);
+    if (!existingNatural || existingNatural.childCount !== childCount) {
+      const rectHeight = previewStrip.getBoundingClientRect().height;
+      const scrollDelta = Math.max(
+        0,
+        previewStrip.scrollHeight - previewStrip.clientHeight,
+      );
+      const measuredNatural = Math.ceil(rectHeight + scrollDelta);
+      if (measuredNatural > targetHeight) {
+        naturalPreviewHeightByStrip.set(previewStrip, {
+          childCount,
+          height: measuredNatural,
+        });
+      }
+    }
+
+    previewStrip.style.maxHeight = `${targetHeight}px`;
     previewStrip.style.overflowY = "auto";
-  } else if (previewStrip.style.maxHeight) {
-    previewStrip.style.maxHeight = "";
-    previewStrip.style.overflowY = "";
+
+    let tracked = constrainedPreviewItemsByStrip.get(previewStrip);
+    if (!tracked) {
+      tracked = new Set<HTMLElement>();
+      constrainedPreviewItemsByStrip.set(previewStrip, tracked);
+    }
+    const minImgWidth = `${Math.max(24, targetHeight - 2)}px`;
+    for (const child of Array.from(previewStrip.children)) {
+      if (!(child instanceof HTMLElement)) continue;
+      child.style.height = `${targetHeight}px`;
+      for (const img of child.querySelectorAll<HTMLImageElement>("img")) {
+        img.style.minWidth = minImgWidth;
+      }
+      tracked.add(child);
+    }
+  } else {
+    if (previewStrip.style.maxHeight) {
+      previewStrip.style.maxHeight = "";
+      previewStrip.style.overflowY = "";
+    }
+    restorePreviewStripChildren(previewStrip);
   }
 }
 
@@ -556,7 +561,7 @@ function allocateComposerDockBudget({
 export function computeComposerViewportBudget(
   textarea: HTMLTextAreaElement,
 ): ComposerViewportBudget | null {
-  if (textarea.closest(".room-document-comment-composer")) return null;
+  if (!isMainRoomComposerTextarea(textarea)) return null;
   const roomSurface = textarea.closest<HTMLElement>(".app-room-surface");
   const dock = textarea.closest<HTMLElement>(".room-composer-dock");
   if (!roomSurface || !dock) return null;
@@ -706,7 +711,14 @@ export function computeComposerViewportBudget(
       0,
       previewStrip.scrollHeight - previewStrip.clientHeight,
     );
-    naturalPreviewHeight = Math.ceil(pRect.height + previewScrollDelta);
+    const measuredNaturalPreview = Math.ceil(pRect.height + previewScrollDelta);
+    const cachedNatural = naturalPreviewHeightByStrip.get(previewStrip);
+    naturalPreviewHeight =
+      previewStrip.style.maxHeight &&
+      cachedNatural &&
+      cachedNatural.childCount === previewStrip.childElementCount
+        ? Math.max(cachedNatural.height, measuredNaturalPreview)
+        : measuredNaturalPreview;
     const savedMargin = appliedPreviewMarginSavedByStrip.get(previewStrip) ?? 0;
     naturalPreviewMargin = Math.ceil(
       currentMarginTop + currentMarginBottom + savedMargin,
@@ -808,9 +820,10 @@ export function observeComposerViewportBudget(
   const appShell =
     textarea.closest<HTMLElement>(".app-shell") ??
     doc.querySelector<HTMLElement>(".app-shell");
-  const roomSurface = textarea.closest(".room-document-comment-composer")
-    ? null
-    : textarea.closest<HTMLElement>(".app-room-surface");
+  const isMainRoom = isMainRoomComposerTextarea(textarea);
+  const roomSurface = isMainRoom
+    ? textarea.closest<HTMLElement>(".app-room-surface")
+    : null;
   const dock = roomSurface
     ? textarea.closest<HTMLElement>(".room-composer-dock")
     : null;

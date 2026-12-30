@@ -1,25 +1,31 @@
-import { act, fireEvent, render } from "@testing-library/react";
-import { useLayoutEffect, useRef } from "react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { type ReactNode, useLayoutEffect, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { computeFloatingArrivalLayout } from "../another-me-arrived-layout";
 import {
+  clearChatUxPreferences,
+  writeComposerCustomHeight,
+} from "./chat-ux-lingerx/chat-ux-preferences";
+import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
+import {
   getComposerSafeSlotCompression,
-  publishRoomComposerAvailableHeight,
-  publishRoomComposerDesiredCustomHeight,
-  publishRoomComposerEditorHeight,
+  getRoomComposerAvailableHeightSnapshot,
+  getRoomComposerEditorHeightSnapshot,
 } from "./composer-viewport-budget";
 import { useComposerTextarea } from "./use-composer-textarea";
 
 function TestComposerHost({
   body,
   customHeight = null,
+  previewSlot = null,
   voiceModeEntered = false,
 }: {
   readonly body: string;
   readonly customHeight?: number | null;
+  readonly previewSlot?: ReactNode;
   readonly voiceModeEntered?: boolean;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -90,7 +96,8 @@ function TestComposerHost({
   });
 
   return (
-    <div className="message-composer-box">
+    <div className="message-composer-box" data-testid="composer-box">
+      {previewSlot}
       <div className="message-composer-editor">
         <div
           className="message-composer-highlight-content"
@@ -122,9 +129,9 @@ function rect(top: number, height: number, width = 420): DOMRect {
 
 describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
   afterEach(() => {
-    publishRoomComposerAvailableHeight(null);
-    publishRoomComposerDesiredCustomHeight(null);
-    publishRoomComposerEditorHeight(null);
+    cleanup();
+    clearChatUxPreferences();
+    localStorage.clear();
     vi.restoreAllMocks();
   });
 
@@ -491,13 +498,27 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     expect(layout?.flowSafeSlot).toBe("top");
   });
 
-  it("R8 P1-A: preserves raw desired custom height (500px) when safe slot clamps prop (275px) so compression stays 33px with zero oscillation", () => {
+  it("R8 P1-A & R9 Item 2: preserves raw desired custom height (500px) when safe slot clamps prop (275px) and isolates main Room from Thread panel mount/unmount", () => {
     defineGlobalProperty(window, "innerHeight", {
       configurable: true,
       value: 560,
     });
-    publishRoomComposerDesiredCustomHeight(500);
-    const { getByTestId } = render(
+    writeComposerCustomHeight(500);
+    function ThreadSidebarComposer() {
+      const resize = useComposerResizeViewport(false);
+      return (
+        <aside className="panel-sidebar" data-open="true">
+          <div className="room-composer-dock" data-testid="thread-dock">
+            <TestComposerHost
+              body="Thread draft"
+              customHeight={resize.customHeight}
+            />
+          </div>
+        </aside>
+      );
+    }
+
+    const renderScene = (showThread: boolean) => (
       <div className="app-work-surface" data-testid="work-surface">
         <div className="app-page-card">
           <main className="app-room-surface" data-testid="room-surface">
@@ -512,12 +533,17 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
             </div>
           </main>
         </div>
+        {showThread ? <ThreadSidebarComposer /> : null}
         <aside
           className="another-me-arrived-safe-slot"
           data-safe-slot="bottom"
           data-testid="another-me-arrived-banner"
         />
-      </div>,
+      </div>
+    );
+
+    const { getAllByTestId, getByTestId, rerender } = render(
+      renderScene(false),
     );
 
     const workSurface = getByTestId("work-surface");
@@ -525,7 +551,7 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     const roomSurface = getByTestId("room-surface");
     const header = getByTestId("room-header");
     const dock = getByTestId("composer-dock");
-    const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
+    const textarea = getAllByTestId("composer-ta")[0] as HTMLTextAreaElement;
 
     Object.defineProperty(textarea, "scrollHeight", {
       configurable: true,
@@ -556,6 +582,20 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     expect(textarea.style.height).toBe("275px");
     expect(textarea.style.maxHeight).toBe("275px");
     expect(getComposerSafeSlotCompression(workSurface)).toBe(33);
+    expect(getRoomComposerAvailableHeightSnapshot(textarea)).toBe(275);
+    expect(getRoomComposerEditorHeightSnapshot(textarea)).toBe(275);
+
+    // Mount and unmount a disabled Thread composer inside .panel-sidebar:
+    // main Room's desired custom height, compression deficit, and live metrics MUST stay intact!
+    rerender(renderScene(true));
+    expect(getRoomComposerAvailableHeightSnapshot(textarea)).toBe(275);
+    expect(getRoomComposerEditorHeightSnapshot(textarea)).toBe(275);
+    rerender(renderScene(false));
+    fireEvent(window, new Event("resize"));
+    expect(textarea.style.height).toBe("275px");
+    expect(getComposerSafeSlotCompression(workSurface)).toBe(33);
+    expect(getRoomComposerAvailableHeightSnapshot(textarea)).toBe(275);
+    expect(getRoomComposerEditorHeightSnapshot(textarea)).toBe(275);
 
     // Raw gap between header (44 + 12 = 56) and dock top (515 - 471 = 44, - 10 = 34):
     // raw = -22; effective = -22 + 45 - 33 = -10 < 52 -> stays locked in bottom safe slot!
@@ -568,6 +608,116 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     } finally {
       document.documentElement.removeAttribute("data-desktop-shell");
     }
+  });
+
+  it("R9 Item 3: synchronizes preview child item height and thumbnail minWidth when compacting below 40px and restores on expand", () => {
+    let surfaceHeight = 294;
+    const { getByTestId } = render(
+      <div className="app-work-surface" data-testid="work-surface">
+        <div className="contents" data-arrival-top-slot="">
+          <aside
+            className="another-me-arrived-safe-slot"
+            data-safe-slot="top"
+            data-testid="another-me-arrived-banner"
+          />
+        </div>
+        <div className="app-page-card">
+          <main className="app-room-surface" data-testid="room-surface">
+            <header className="room-header" data-testid="room-header" />
+            <div className="room-chat-column">
+              <div className="room-timeline" data-testid="room-timeline" />
+              <div className="room-composer-dock" data-testid="composer-dock">
+                <TestComposerHost
+                  body={"Line ".repeat(30)}
+                  previewSlot={
+                    <div
+                      aria-label="Pending attachments"
+                      data-testid="preview-region"
+                      role="region"
+                      style={{ marginBottom: "8px" }}
+                    >
+                      <div data-testid="preview-item">
+                        <button type="button">
+                          <img
+                            alt=""
+                            data-testid="preview-img"
+                            src="blob:test"
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  }
+                />
+              </div>
+            </div>
+          </main>
+        </div>
+      </div>,
+    );
+
+    const workSurface = getByTestId("work-surface");
+    const safeSlot = getByTestId("another-me-arrived-banner");
+    const roomSurface = getByTestId("room-surface");
+    const header = getByTestId("room-header");
+    const dock = getByTestId("composer-dock");
+    const previewRegion = getByTestId("preview-region");
+    const previewItem = getByTestId("preview-item");
+    const previewImg = getByTestId("preview-img");
+    const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 140,
+    });
+    vi.spyOn(workSurface, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, surfaceHeight, 420),
+    );
+    vi.spyOn(safeSlot, "getBoundingClientRect").mockReturnValue(
+      rect(0, 45, 420),
+    );
+    vi.spyOn(roomSurface, "getBoundingClientRect").mockImplementation(() =>
+      rect(45, surfaceHeight - 45, 420),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+      rect(45, 56, 420),
+    );
+    vi.spyOn(previewRegion, "getBoundingClientRect").mockImplementation(() => {
+      const h = Number.parseFloat(previewRegion.style.maxHeight) || 40;
+      return rect(0, h, 360);
+    });
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 20;
+      const pH = Number.parseFloat(previewRegion.style.maxHeight) || 40;
+      const pMb = previewRegion.style.marginBottom
+        ? Number.parseFloat(previewRegion.style.marginBottom)
+        : 8;
+      // 86px non-preview dock chrome (actions + Simple footer + padding)
+      const total = 86 + pH + pMb + taH;
+      return rect(surfaceHeight - total, total, 420);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 20;
+      return rect(0, taH, 360);
+    });
+
+    // At 294px: 294 - 45 (slot) - 56 (header) - 50 (timeline) - 86 (chrome) = 57px.
+    // With 2px compact margin + 20px single-line floor -> preview shrinks to 35px and syncs child item!
+    fireEvent(window, new Event("resize"));
+    expect(previewRegion.style.maxHeight).toBe("35px");
+    expect(previewItem.style.height).toBe("35px");
+    expect(previewImg.style.minWidth).toBe("33px");
+
+    // Re-measuring at the same 294px stays stably at 35px (cached natural height prevents oscillation).
+    fireEvent(window, new Event("resize"));
+    expect(previewRegion.style.maxHeight).toBe("35px");
+    expect(previewItem.style.height).toBe("35px");
+
+    // Expanding by +6px restores natural 40px height cleanly with no inline child overrides.
+    surfaceHeight = 300;
+    fireEvent(window, new Event("resize"));
+    expect(previewRegion.style.maxHeight).toBe("");
+    expect(previewItem.style.height).toBe("");
+    expect(previewImg.style.minWidth).toBe("");
   });
 
   it("R8 P1-C: deducts .app-work-surface 40px top padding and intermediate vertical borders without double-counting safe slot", () => {
@@ -685,20 +835,27 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
         }
         return base;
       });
-    // Provide measurable width & mirror scrollHeight for voice mode.
-    const originalCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation(
-      (tag: string, opts?: ElementCreationOptions) => {
-        const el = originalCreateElement(tag, opts);
-        if (tag === "textarea") {
-          Object.defineProperty(el, "scrollHeight", {
-            configurable: true,
-            get: () => 144,
-          });
-        }
-        return el;
-      },
+    // Override scrollHeight ONLY for the voice-mode mirror textarea (avoiding
+    // any global document.createElement mock that conflicts with Electron's
+    // WebviewTag overload) and restore the prototype descriptor in finally.
+    const ownTextareaScrollHeight = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "scrollHeight",
     );
+    const inheritedScrollHeight =
+      ownTextareaScrollHeight ??
+      Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) {
+        if (this.dataset.voiceModeMeasure === "true") {
+          return 144;
+        }
+        return inheritedScrollHeight?.get
+          ? (inheritedScrollHeight.get.call(this) as number)
+          : 0;
+      },
+    });
 
     try {
       defineGlobalProperty(window, "innerHeight", {
@@ -786,11 +943,20 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
       expect(textarea.style.height).toBe("164px");
       expect(textarea.style.overflowY).toBe("auto");
     } finally {
+      if (ownTextareaScrollHeight) {
+        Object.defineProperty(
+          HTMLTextAreaElement.prototype,
+          "scrollHeight",
+          ownTextareaScrollHeight,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLTextAreaElement.prototype, "scrollHeight");
+      }
       getComputedStyleSpy.mockRestore();
     }
   });
 
-  it("R8 P3: restores dock.style.minHeight in try/finally even if measurement throws", () => {
+  it("R8 P3 & R9 Item 1: restores dock minHeight and textarea height/overflow/maxHeight/multiline before rethrowing on measurement failure", () => {
     const { getByTestId } = render(
       <div className="app-work-surface">
         <div className="app-page-card">
@@ -802,7 +968,7 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
                 data-testid="composer-dock"
                 style={{ minHeight: "12px" }}
               >
-                <TestComposerHost body="Initial draft" />
+                <TestComposerHost body="Initial multiline draft" />
               </div>
             </div>
           </main>
@@ -810,9 +976,13 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
       </div>,
     );
     const dock = getByTestId("composer-dock");
+    const box = getByTestId("composer-box");
     const textarea = getByTestId("composer-ta") as HTMLTextAreaElement;
-    textarea.style.height = "60px";
-    vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(rect(0, 140, 420));
+    textarea.style.height = "400px";
+    textarea.style.overflowY = "auto";
+    textarea.style.maxHeight = "400px";
+    box.dataset.multiline = "true";
+    vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(rect(0, 480, 720));
     Object.defineProperty(textarea, "scrollHeight", {
       configurable: true,
       get() {
@@ -835,5 +1005,9 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
       "simulated layout probe failure",
     );
     expect(dock.style.minHeight).toBe("12px");
+    expect(textarea.style.height).toBe("400px");
+    expect(textarea.style.overflowY).toBe("auto");
+    expect(textarea.style.maxHeight).toBe("400px");
+    expect(box.dataset.multiline).toBe("true");
   });
 });

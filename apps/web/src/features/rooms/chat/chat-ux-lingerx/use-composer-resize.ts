@@ -1,14 +1,14 @@
 import {
+  type RefObject,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useState,
   useSyncExternalStore,
 } from "react";
 
 import {
+  computeEffectiveComposerMaxHeight,
   getRoomComposerAvailableHeightSnapshot,
-  publishRoomComposerDesiredCustomHeight,
   subscribeRoomComposerAvailableHeight,
 } from "../composer-viewport-budget";
 import {
@@ -51,11 +51,24 @@ function clampToBounds(
  */
 export function useComposerResizeViewport(
   enabled: boolean,
+  textareaRef?: RefObject<HTMLTextAreaElement | null>,
 ): ComposerResizeViewportState {
   const storedHeight = useComposerCustomHeight();
+  const subscribeAvailable = useCallback(
+    (listener: () => void) =>
+      enabled ? subscribeRoomComposerAvailableHeight(listener) : () => {},
+    [enabled],
+  );
+  const getAvailableSnapshot = useCallback(
+    () =>
+      enabled
+        ? getRoomComposerAvailableHeightSnapshot(textareaRef?.current ?? null)
+        : null,
+    [enabled, textareaRef],
+  );
   const roomAvailableHeight = useSyncExternalStore(
-    subscribeRoomComposerAvailableHeight,
-    getRoomComposerAvailableHeightSnapshot,
+    subscribeAvailable,
+    getAvailableSnapshot,
     () => null,
   );
   const [touchOrNarrow, setTouchOrNarrow] = useState(isCoarseOrNarrowViewport);
@@ -103,18 +116,10 @@ export function useComposerResizeViewport(
     }
   }
 
-  const rawDesiredHeight = !canResize ? null : (dragHeight ?? storedHeight);
-  useLayoutEffect(() => {
-    publishRoomComposerDesiredCustomHeight(rawDesiredHeight);
-    return () => {
-      publishRoomComposerDesiredCustomHeight(null);
-    };
-  }, [rawDesiredHeight]);
-
-  const effectiveMaxHeight =
-    roomAvailableHeight !== null
-      ? Math.min(viewportMaxHeight, roomAvailableHeight)
-      : viewportMaxHeight;
+  const effectiveMaxHeight = computeEffectiveComposerMaxHeight(
+    viewportMaxHeight,
+    roomAvailableHeight,
+  );
   const effectiveMinHeight = Math.min(
     MIN_COMPOSER_RESIZE_HEIGHT,
     effectiveMaxHeight,

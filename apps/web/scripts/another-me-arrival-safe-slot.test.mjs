@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 import { chromium, expect } from "@playwright/test";
 import { createServer as createViteServer } from "vite";
@@ -50,6 +51,57 @@ const SYNTH_PNG_BUFFER = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
 );
+
+function makeSyntheticPng(width, height, r, g, b) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, "ascii");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * stride] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const idx = y * stride + 1 + x * 3;
+      raw[idx] = r;
+      raw[idx + 1] = g;
+      raw[idx + 2] = b;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlib.deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// Synthetic 4:3 (48x36) PNG to verify aspect-ratio preservation under compact preview.
+const SYNTH_RECT_PNG_BUFFER = makeSyntheticPng(48, 36, 232, 102, 120);
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -275,6 +327,12 @@ function createIsolatedBackend() {
     resetBaseline,
     resetPosts: () => {
       messagePosts.length = 0;
+    },
+    resetPrimaryMessages: () => {
+      hub.messagesByRoom.set(MOCK_PRIMARY_ROOM_ID, [
+        ...historySeed,
+        ...basePrimaryMsgs,
+      ]);
     },
     resetUploads: () => {
       attachmentUploads.length = 0;
@@ -2140,6 +2198,789 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
           bounds.closeRight <= 420 - 44,
         `R8 P3: 420px safe-area card/close exceeded [44, 376] (${JSON.stringify(bounds)})`,
       );
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 10. R9 Item 2: Opening/closing Thread panel (disabled composer in .panel-sidebar),
+  //     coexisting with Thread, repeated open/close, Web 1280x830 -> 800x560 resize,
+  //     Room switch, and top-right -> bottom -> top-right MUST maintain 0 flips over
+  //     >= 120 frames with preserved custom height 500 and focus!
+  const openThreadPanelViaUi = async (page) => {
+    const replyInThreadLabel = zhCN.chat.replyInThread;
+    const moreActionsLabel = zhCN.chat.moreMessageActions;
+    const hoverTarget = await page.evaluate(() => {
+      const tl = document.querySelector(".room-timeline");
+      const rows = Array.from(document.querySelectorAll("[data-message-id]"));
+      if (!tl || rows.length === 0) return null;
+      tl.scrollTop = tl.scrollHeight;
+      const tr = tl.getBoundingClientRect();
+      let best = null;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const rr = rows[i].getBoundingClientRect();
+        const left = Math.max(tr.left + 8, rr.left + 8);
+        const right = Math.min(tr.right - 8, rr.right - 8);
+        const top = Math.max(tr.top + 4, rr.top + 4);
+        const bottom = Math.min(tr.bottom - 10, rr.bottom - 4);
+        const overlapH = bottom - top;
+        if (right > left && overlapH > (best?.overlapH ?? 0)) {
+          best = {
+            id: rows[i].getAttribute("data-message-id"),
+            overlapH,
+            x: Math.round((left + right) / 2),
+            y: Math.round((top + bottom) / 2),
+          };
+        }
+      }
+      return best;
+    });
+    assert.ok(hoverTarget, "Message row must have visible area in timeline");
+    await page.mouse.move(hoverTarget.x, hoverTarget.y);
+    await page.waitForTimeout(200);
+    const targetRow = page
+      .locator(`[data-message-id="${hoverTarget.id}"]`)
+      .first();
+    let replyBtn = targetRow
+      .locator(
+        `button[aria-label*="${replyInThreadLabel}"], button[aria-label*="Thread"], button[aria-label*="thread"]`,
+      )
+      .first();
+    if ((await replyBtn.count()) === 0 || !(await replyBtn.isVisible())) {
+      const moreBtn = targetRow
+        .locator(
+          `button[aria-label*="${moreActionsLabel}"], button[aria-label*="More"], button[aria-haspopup="menu"]`,
+        )
+        .first();
+      await moreBtn.click();
+      await page.waitForTimeout(150);
+      replyBtn = page
+        .locator(
+          `[role="menuitem"]:has-text("${replyInThreadLabel}"), [role="menuitem"]:has-text("Reply in thread")`,
+        )
+        .first();
+    }
+    await replyBtn.click();
+    await expect(page.locator(".panel-sidebar textarea").first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await page.waitForTimeout(250);
+  };
+
+  const closeThreadPanelViaUi = async (page) => {
+    const closeLabel = zhCN.common.close;
+    const hideSidebarLabel = zhCN.chat.hideSidebar;
+    const closeTab = page
+      .locator(
+        `.panel-sidebar button[aria-label*="${closeLabel}"], .panel-sidebar button[aria-label*="Close"]`,
+      )
+      .first();
+    if ((await closeTab.count()) > 0 && (await closeTab.isVisible())) {
+      await closeTab.click();
+      await page.waitForTimeout(250);
+    }
+    const hideSidebar = page
+      .locator(
+        `.panel-sidebar[data-open="true"] button[aria-label*="${hideSidebarLabel}"], .panel-sidebar[data-open="true"] button[aria-label*="Hide sidebar"]`,
+      )
+      .first();
+    if ((await hideSidebar.count()) > 0 && (await hideSidebar.isVisible())) {
+      await hideSidebar.click();
+      await page.waitForTimeout(250);
+    }
+  };
+
+  const assertZeroFlipsFor120Frames = async (page, label) => {
+    await startStepRecorder(page);
+    await page.evaluate(() => window.__waitForRecordedFrames(120));
+    const stab = await page.evaluate(() => window.__stopArrivalStepRecorder());
+    assert.ok(
+      stab.frameCount >= 120,
+      `${label}: expected >= 120 frames, got ${stab.frameCount}`,
+    );
+    assert.equal(
+      stab.slotFlipFlop,
+      false,
+      `${label}: safe-slot flip-flopped (${JSON.stringify(stab)})`,
+    );
+    assert.equal(
+      stab.tailSlotFlips,
+      0,
+      `${label}: tail safe-slot flipped (${JSON.stringify(stab)})`,
+    );
+    assert.equal(
+      stab.maxHeightFlips,
+      0,
+      `${label}: maxHeight flipped (${JSON.stringify(stab)})`,
+    );
+  };
+
+  // 10a. 800x560 Desktop inset: Thread coexisting, Thread close, repeated toggle, and bottom<->top-right
+  {
+    backend.resetBaseline();
+    backend.resetPrimaryMessages();
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      customHeight: 500,
+      desktopChrome: "inset",
+      interfaceMode: "simple",
+      notificationPosition: "top-right",
+      viewport: { height: 560, width: 800 },
+    });
+    try {
+      await expect(
+        page.locator('.room-composer-dock button[aria-haspopup="menu"]'),
+      ).toBeVisible({ timeout: 10_000 });
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill(ULTRA_LONG_TWELVE_LINE_DRAFT);
+      const fileInput = page
+        .locator('.room-composer-dock input[type="file"]')
+        .first();
+      await fileInput.setInputFiles({
+        buffer: SYNTH_RECT_PNG_BUFFER,
+        mimeType: "image/png",
+        name: "synthetic-r9-thread.png",
+      });
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toBeVisible({ timeout: 10_000 });
+      await page.waitForTimeout(250);
+
+      // Open Thread panel and verify coexistence with 3 arrivals (120 frames, 0 flips)
+      await openThreadPanelViaUi(page);
+      await ta.focus();
+      backend.pushBurst("r9-thread-coexist");
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.waitForTimeout(350);
+      await assertZeroFlipsFor120Frames(page, "R9-Item2/800x560-coexist");
+
+      // Close Thread panel -> verify 0 flips over 120 frames, focus & stored 500 preserved!
+      await closeThreadPanelViaUi(page);
+      await ta.focus();
+      await page.waitForTimeout(350);
+      await assertZeroFlipsFor120Frames(page, "R9-Item2/800x560-after-close");
+      assert.equal(
+        await page.evaluate(() =>
+          window.localStorage.getItem("lingerx.chat-ux.composer-height.v1"),
+        ),
+        "500",
+        "Stored custom height 500 must survive Thread open/close",
+      );
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.tagName ?? null),
+        "TEXTAREA",
+        "Main Room textarea must retain focus across arrivals",
+      );
+
+      // Repeat open/close Thread once more -> still 0 flips over 120 frames
+      await openThreadPanelViaUi(page);
+      await closeThreadPanelViaUi(page);
+      await page.waitForTimeout(350);
+      await assertZeroFlipsFor120Frames(page, "R9-Item2/800x560-repeat-close");
+
+      // Switch top-right -> bottom -> top-right -> 120 frames each leg, 0 flips!
+      for (const nextPos of ["bottom", "top-right"]) {
+        await page.evaluate((pos) => {
+          const key = "lingerx:arrival-notification-position:v1:account-owner";
+          window.localStorage.setItem(key, pos);
+          window.dispatchEvent(
+            new StorageEvent("storage", { key, newValue: pos }),
+          );
+        }, nextPos);
+        await expect(
+          page.getByTestId("another-me-arrived-banner"),
+        ).toHaveAttribute("data-notification-position", nextPos, {
+          timeout: 5_000,
+        });
+        await page.waitForTimeout(350);
+        await assertZeroFlipsFor120Frames(
+          page,
+          `R9-Item2/800x560-switch-${nextPos}`,
+        );
+      }
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 10b. Web 1280x830 open/close Thread -> resize to 800x560 -> 3 arrivals -> 120 frames, 0 flips
+  {
+    backend.resetBaseline();
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      customHeight: 500,
+      desktopChrome: false,
+      interfaceMode: "simple",
+      notificationPosition: "top-right",
+      viewport: { height: 830, width: 1280 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill(ULTRA_LONG_TWELVE_LINE_DRAFT);
+      const fileInput = page
+        .locator('.room-composer-dock input[type="file"]')
+        .first();
+      await fileInput.setInputFiles({
+        buffer: SYNTH_RECT_PNG_BUFFER,
+        mimeType: "image/png",
+        name: "synthetic-r9-web-resize.png",
+      });
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toBeVisible({ timeout: 10_000 });
+      await openThreadPanelViaUi(page);
+      await closeThreadPanelViaUi(page);
+      await page.setViewportSize({ height: 560, width: 800 });
+      await page.waitForTimeout(350);
+      await ta.focus();
+
+      backend.pushBurst("r9-web-resize-after-thread");
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.waitForTimeout(350);
+      await assertZeroFlipsFor120Frames(
+        page,
+        "R9-Item2/web-1280x830-to-800x560",
+      );
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 10c. Room switch (primary -> secondary -> primary) at 800x560 Desktop inset -> 120 frames, 0 flips
+  {
+    backend.resetBaseline();
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      customHeight: 500,
+      desktopChrome: "inset",
+      interfaceMode: "simple",
+      notificationPosition: "top-right",
+      viewport: { height: 560, width: 800 },
+    });
+    try {
+      const secondaryLink = page
+        .locator('a[href*="/rooms/"]')
+        .filter({ hasText: "Design Critique" })
+        .first();
+      if (
+        (await secondaryLink.count()) > 0 &&
+        (await secondaryLink.isVisible())
+      ) {
+        await secondaryLink.click();
+        await page.waitForTimeout(300);
+        const primaryLink = page
+          .locator(`a[href*="/rooms/${MOCK_PRIMARY_ROOM_ID}/chat"]`)
+          .first();
+        await primaryLink.click();
+        await expect(
+          page.getByText(
+            "Release checklist is ready for review before cutting the tag.",
+          ),
+        ).toBeVisible({ timeout: 15_000 });
+      }
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill(ULTRA_LONG_TWELVE_LINE_DRAFT);
+      const fileInput = page
+        .locator('.room-composer-dock input[type="file"]')
+        .first();
+      await fileInput.setInputFiles({
+        buffer: SYNTH_RECT_PNG_BUFFER,
+        mimeType: "image/png",
+        name: "synthetic-r9-room-switch.png",
+      });
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toBeVisible({ timeout: 10_000 });
+      await page.waitForTimeout(250);
+
+      backend.pushBurst("r9-after-room-switch");
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.waitForTimeout(350);
+      await assertZeroFlipsFor120Frames(page, "R9-Item2/room-switch-800x560");
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 11. R9 Item 3: 420x300..305 Real Simple Web Top Slot + full {expert, simple} x
+  //     {web-top, desktop-bottom, user-bottom} matrix with full ancestor+viewport
+  //     visible intersection (visFrac === 1.0) AND real non-skipped clicks on
+  //     Preview, Annotate, Remove, Jump-to-Latest (<= 1px), and Send (1 POST)!
+  const probeFullIntersection = (page, selector) =>
+    page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      let left = Math.max(0, r.left);
+      let top = Math.max(0, r.top);
+      let right = Math.min(window.innerWidth, r.right);
+      let bottom = Math.min(window.innerHeight, r.bottom);
+      let cur = el.parentElement;
+      while (cur) {
+        const st = getComputedStyle(cur);
+        if (/(hidden|clip|auto|scroll)/.test(st.overflowX)) {
+          const pr = cur.getBoundingClientRect();
+          left = Math.max(left, pr.left);
+          right = Math.min(right, pr.right);
+        }
+        if (/(hidden|clip|auto|scroll)/.test(st.overflowY)) {
+          const pr = cur.getBoundingClientRect();
+          top = Math.max(top, pr.top);
+          bottom = Math.min(bottom, pr.bottom);
+        }
+        cur = cur.parentElement;
+      }
+      const visW = Math.max(0, right - left);
+      const visH = Math.max(0, bottom - top);
+      const rawArea = Math.max(0, r.width) * Math.max(0, r.height);
+      const visFrac = rawArea > 0 ? (visW * visH) / rawArea : 0;
+      const cx = left + visW / 2;
+      const cy = top + visH / 2;
+      const hit =
+        visW > 0 && visH > 0 ? document.elementFromPoint(cx, cy) : null;
+      return {
+        cx: Math.round(cx),
+        cy: Math.round(cy),
+        height: Math.round(r.height * 10) / 10,
+        hitsSelf: Boolean(hit && (hit === el || el.contains(hit))),
+        visFrac: Number(visFrac.toFixed(4)),
+        width: Math.round(r.width * 10) / 10,
+      };
+    }, selector);
+
+  // 11a. 420x300, 302, 304, 305 Real Simple Web Top Slot + real clicks at 420x300
+  for (const h of [300, 302, 304, 305]) {
+    backend.resetBaseline();
+    backend.resetPosts();
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      desktopChrome: false,
+      interfaceMode: "simple",
+      notificationPosition: "top-right",
+      viewport: { height: h, width: 420 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill(LONG_WRAPPED_FIVE_LINE_DRAFT);
+      const fileInput = page
+        .locator('.room-composer-dock input[type="file"]')
+        .first();
+      await fileInput.setInputFiles({
+        buffer: SYNTH_RECT_PNG_BUFFER,
+        mimeType: "image/png",
+        name: `synthetic-r9-420x${h}.png`,
+      });
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toBeVisible({ timeout: 10_000 });
+      await page.evaluate(() => {
+        const tl = document.querySelector(".room-timeline");
+        if (tl) {
+          tl.scrollTop = 0;
+          tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      });
+      await expect(page.locator("button[data-agent-working]")).toBeVisible({
+        timeout: 5_000,
+      });
+
+      backend.pushBurst(`r9-i3-420x${h}`);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.waitForTimeout(350);
+
+      // Hover pending image group so Remove button becomes pointer-active
+      await page
+        .locator('.message-composer-box [role="region"] > div')
+        .first()
+        .hover();
+      await page.waitForTimeout(150);
+
+      const previewPrefix = zhCN.composer.previewFile.replace(" {name}", "");
+      const removePrefix = zhCN.composer.removeFile.replace(" {name}", "");
+      const preview = await probeFullIntersection(
+        page,
+        `.message-composer-box [role="region"] button[aria-label*="${previewPrefix}"], .message-composer-box [role="region"] button[aria-label*="Preview"]`,
+      );
+      const annotate = await probeFullIntersection(
+        page,
+        '[data-testid="composer-pending-image-annotate"]',
+      );
+      const remove = await probeFullIntersection(
+        page,
+        `.message-composer-box [role="region"] button[aria-label*="${removePrefix}"], .message-composer-box [role="region"] button[aria-label*="Remove"]`,
+      );
+      const img = await probeFullIntersection(
+        page,
+        '.message-composer-box [role="region"] img',
+      );
+      const send = await probeFullIntersection(page, ".message-composer-send");
+      const tools = await probeFullIntersection(
+        page,
+        '.room-composer-dock button[aria-haspopup="menu"]',
+      );
+      const jump = await probeFullIntersection(
+        page,
+        "button[data-agent-working]",
+      );
+
+      for (const [name, p] of [
+        ["preview", preview],
+        ["annotate", annotate],
+        ["remove", remove],
+        ["send", send],
+        ["tools", tools],
+        ["jump", jump],
+      ]) {
+        assert.ok(p, `R9-Item3/420x${h}: missing ${name}`);
+        assert.equal(
+          p.visFrac,
+          1,
+          `R9-Item3/420x${h}: ${name} clipped (${JSON.stringify(p)})`,
+        );
+        assert.equal(
+          p.hitsSelf,
+          true,
+          `R9-Item3/420x${h}: ${name} center occluded (${JSON.stringify(p)})`,
+        );
+      }
+      // Verify 4:3 aspect ratio preserved cleanly on compacted thumbnail
+      assert.ok(img && img.height > 0);
+      const ratio = img.width / img.height;
+      assert.ok(
+        Math.abs(ratio - 4 / 3) < 0.08,
+        `R9-Item3/420x${h}: image aspect ratio distorted (${img.width}x${img.height}, ratio=${ratio})`,
+      );
+
+      // At 420x300, exercise ALL real interactive clicks with observable outcomes (zero skips!)
+      if (h === 300) {
+        // 1. Click Preview -> native <dialog> lightbox opens -> Escape closes
+        await page.mouse.click(preview.cx, preview.cy);
+        await expect(page.getByRole("dialog").first()).toBeVisible({
+          timeout: 5_000,
+        });
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("dialog")).toHaveCount(0, {
+          timeout: 5_000,
+        });
+        await page.waitForTimeout(150);
+
+        // 2. Click Annotate -> media annotation studio opens -> Close exits
+        await page
+          .locator('.message-composer-box [role="region"] > div')
+          .first()
+          .hover();
+        await page.waitForTimeout(100);
+        await page.mouse.click(annotate.cx, annotate.cy);
+        await expect(page.getByTestId("media-annotation-stage")).toBeVisible({
+          timeout: 5_000,
+        });
+        await page.getByTestId("media-annotation-close").click();
+        await expect(page.getByTestId("media-annotation-stage")).toHaveCount(
+          0,
+          { timeout: 5_000 },
+        );
+        await page.waitForTimeout(150);
+
+        // 3. Hover -> Click Remove -> attachment strip disappears!
+        await page
+          .locator('.message-composer-box [role="region"] > div')
+          .first()
+          .hover();
+        await page.waitForTimeout(100);
+        await page.mouse.click(remove.cx, remove.cy);
+        await expect(
+          page.locator('.message-composer-box [role="region"] img'),
+        ).toHaveCount(0, { timeout: 5_000 });
+
+        // 4. Re-attach PNG, click Jump-to-Latest -> distance to bottom <= 1px
+        await fileInput.setInputFiles({
+          buffer: SYNTH_RECT_PNG_BUFFER,
+          mimeType: "image/png",
+          name: "synthetic-r9-reattach.png",
+        });
+        await expect(
+          page.locator('.message-composer-box [role="region"] img'),
+        ).toBeVisible({ timeout: 10_000 });
+        await page.waitForTimeout(200);
+        const jumpFresh = await probeFullIntersection(
+          page,
+          "button[data-agent-working]",
+        );
+        assert.equal(jumpFresh?.visFrac, 1);
+        await page.mouse.click(jumpFresh.cx, jumpFresh.cy);
+        await expect(page.locator("button[data-agent-working]")).toBeHidden({
+          timeout: 5_000,
+        });
+        await expect
+          .poll(
+            async () =>
+              page.evaluate(() => {
+                const tl = document.querySelector(".room-timeline");
+                return tl
+                  ? Math.abs(tl.scrollHeight - tl.clientHeight - tl.scrollTop)
+                  : 9999;
+              }),
+            { timeout: 5_000 },
+          )
+          .toBeLessThanOrEqual(1);
+
+        // 5. Natural pointer click on Send -> exactly 1 mock POST
+        const sendFresh = await probeFullIntersection(
+          page,
+          ".message-composer-send",
+        );
+        assert.equal(sendFresh?.visFrac, 1);
+        await page.mouse.click(sendFresh.cx, sendFresh.cy);
+        await expect
+          .poll(() => backend.getPosts().length, { timeout: 5_000 })
+          .toBe(1);
+      }
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 11b. Remaining {expert, simple} x {web-top, desktop-bottom, user-bottom} combos at 420x300
+  for (const combo of [
+    {
+      desktopChrome: false,
+      mode: "expert",
+      name: "expert-web-top",
+      pos: "top-right",
+    },
+    {
+      desktopChrome: "inset",
+      mode: "expert",
+      name: "expert-desktop-bottom",
+      pos: "top-right",
+    },
+    {
+      desktopChrome: false,
+      mode: "expert",
+      name: "expert-user-bottom",
+      pos: "bottom",
+    },
+    {
+      desktopChrome: "inset",
+      mode: "simple",
+      name: "simple-desktop-bottom",
+      pos: "top-right",
+    },
+    {
+      desktopChrome: false,
+      mode: "simple",
+      name: "simple-user-bottom",
+      pos: "bottom",
+    },
+  ]) {
+    backend.resetBaseline();
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      desktopChrome: combo.desktopChrome,
+      interfaceMode: combo.mode,
+      notificationPosition: combo.pos,
+      viewport: { height: 300, width: 420 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill(LONG_WRAPPED_FIVE_LINE_DRAFT);
+      const fileInput = page
+        .locator('.room-composer-dock input[type="file"]')
+        .first();
+      await fileInput.setInputFiles({
+        buffer: SYNTH_RECT_PNG_BUFFER,
+        mimeType: "image/png",
+        name: `synthetic-${combo.name}.png`,
+      });
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toBeVisible({ timeout: 10_000 });
+      await page.evaluate(() => {
+        const tl = document.querySelector(".room-timeline");
+        if (tl) {
+          tl.scrollTop = 0;
+          tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      });
+      await expect(page.locator("button[data-agent-working]")).toBeVisible({
+        timeout: 5_000,
+      });
+
+      backend.pushBurst(`r9-matrix-${combo.name}`);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.waitForTimeout(350);
+
+      await page
+        .locator('.message-composer-box [role="region"] > div')
+        .first()
+        .hover();
+      await page.waitForTimeout(150);
+
+      const previewPrefix = zhCN.composer.previewFile.replace(" {name}", "");
+      const removePrefix = zhCN.composer.removeFile.replace(" {name}", "");
+      const preview = await probeFullIntersection(
+        page,
+        `.message-composer-box [role="region"] button[aria-label*="${previewPrefix}"], .message-composer-box [role="region"] button[aria-label*="Preview"]`,
+      );
+      const annotate = await probeFullIntersection(
+        page,
+        '[data-testid="composer-pending-image-annotate"]',
+      );
+      const remove = await probeFullIntersection(
+        page,
+        `.message-composer-box [role="region"] button[aria-label*="${removePrefix}"], .message-composer-box [role="region"] button[aria-label*="Remove"]`,
+      );
+      const send = await probeFullIntersection(page, ".message-composer-send");
+      const attachOrTools = await probeFullIntersection(
+        page,
+        combo.mode === "expert"
+          ? ".composer-attach-button"
+          : '.room-composer-dock button[aria-haspopup="menu"]',
+      );
+      const jump = await probeFullIntersection(
+        page,
+        "button[data-agent-working]",
+      );
+
+      for (const [name, p] of [
+        ["preview", preview],
+        ["annotate", annotate],
+        ["remove", remove],
+        ["send", send],
+        ["attachOrTools", attachOrTools],
+        ["jump", jump],
+      ]) {
+        assert.ok(p, `R9-Matrix/${combo.name}: missing ${name}`);
+        assert.equal(
+          p.visFrac,
+          1,
+          `R9-Matrix/${combo.name}: ${name} clipped (${JSON.stringify(p)})`,
+        );
+        assert.equal(
+          p.hitsSelf,
+          true,
+          `R9-Matrix/${combo.name}: ${name} occluded (${JSON.stringify(p)})`,
+        );
+      }
+      await page.mouse.click(jump.cx, jump.cy);
+      await expect(page.locator("button[data-agent-working]")).toBeHidden({
+        timeout: 5_000,
+      });
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(() => {
+              const tl = document.querySelector(".room-timeline");
+              return tl
+                ? Math.abs(tl.scrollHeight - tl.clientHeight - tl.scrollTop)
+                : 9999;
+            }),
+          { timeout: 5_000 },
+        )
+        .toBeLessThanOrEqual(1);
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 12. R9 Item 4: Auto long draft ARIA & ArrowUp non-shrinking across 520, 620,
+  //     680, 1000, plus empty draft 40px, custom height, and double-click recovery!
+  {
+    backend.resetBaseline();
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      desktopChrome: false,
+      interfaceMode: "expert",
+      notificationPosition: "top-right",
+      viewport: { height: 800, width: 1280 },
+    });
+    try {
+      const handle = page.getByTestId("composer-resize-handle");
+      await expect(handle).toBeVisible({ timeout: 10_000 });
+
+      // Empty draft (40px): ARIA range includes 40 (40/40/440), ArrowDown no-op, ArrowUp -> 72, dblclick -> 40!
+      await expect(handle).toHaveAttribute("aria-valuemin", "40");
+      await expect(handle).toHaveAttribute("aria-valuenow", "40");
+      await expect(handle).toHaveAttribute("aria-valuemax", "440");
+      await handle.focus();
+      await page.keyboard.press("ArrowDown");
+      await expect(handle).toHaveAttribute("aria-valuenow", "40");
+      await page.keyboard.press("ArrowUp");
+      await expect(handle).toHaveAttribute("aria-valuenow", "72");
+      await handle.dblclick();
+      await expect(handle).toHaveAttribute("aria-valuemin", "40");
+      await expect(handle).toHaveAttribute("aria-valuenow", "40");
+
+      // Long auto draft across 520, 620, 680, 1000: ARIA matches real height & ArrowUp NEVER shrinks!
+      const veryLong = Array.from(
+        { length: 28 },
+        (_, i) => `Line ${i + 1}: auto long draft resize ARIA check`,
+      ).join("\n");
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill(veryLong);
+      await page.waitForTimeout(300);
+
+      for (const vh of [520, 620, 680, 1000]) {
+        await page.setViewportSize({ height: vh, width: 1280 });
+        await page.waitForTimeout(300);
+        const before = await page.evaluate(() => {
+          const t = document.querySelector(".room-composer-dock textarea");
+          const h = document.querySelector(
+            '[data-testid="composer-resize-handle"]',
+          );
+          return {
+            max: Number(h?.getAttribute("aria-valuemax")),
+            min: Number(h?.getAttribute("aria-valuemin")),
+            now: Number(h?.getAttribute("aria-valuenow")),
+            taH: t ? Math.round(t.getBoundingClientRect().height) : 0,
+          };
+        });
+        assert.equal(
+          before.now,
+          before.taH,
+          `R9-Item4/1280x${vh}: aria-valuenow (${before.now}) must match real taHeight (${before.taH})`,
+        );
+        assert.ok(
+          before.min <= before.now && before.now <= before.max,
+          `R9-Item4/1280x${vh}: ARIA bounds violated (${JSON.stringify(before)})`,
+        );
+
+        await handle.focus();
+        await page.keyboard.press("ArrowUp");
+        await page.waitForTimeout(150);
+        const afterUp = await page.evaluate(() => {
+          const t = document.querySelector(".room-composer-dock textarea");
+          return t ? Math.round(t.getBoundingClientRect().height) : 0;
+        });
+        assert.ok(
+          afterUp >= before.taH,
+          `R9-Item4/1280x${vh}: ArrowUp shrank editor (${before.taH} -> ${afterUp})`,
+        );
+        await handle.dblclick();
+        await page.waitForTimeout(150);
+      }
+
       assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
       assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
     } finally {

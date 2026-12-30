@@ -14,6 +14,7 @@ import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticate
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
+  clearRoomComposerMetrics,
   publishRoomComposerAvailableHeight,
   publishRoomComposerEditorHeight,
 } from "../composer-viewport-budget";
@@ -493,12 +494,11 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
         removeEventListener: vi.fn(),
       })),
     });
-    publishRoomComposerAvailableHeight(876);
     writeComposerCustomHeight(500);
 
     function ResizeHarness() {
       const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-      const viewport = useComposerResizeViewport(true);
+      const viewport = useComposerResizeViewport(true, textareaRef);
       return (
         <div>
           <ComposerResizeHandle textareaRef={textareaRef} viewport={viewport} />
@@ -515,8 +515,12 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
       );
     }
 
+    render(<ResizeHarness />);
+    const ta = screen.getByTestId<HTMLTextAreaElement>("resize-ta");
     try {
-      render(<ResizeHarness />);
+      act(() => {
+        publishRoomComposerAvailableHeight(ta, 876);
+      });
       const handle = screen.getByTestId("composer-resize-handle");
       // 1000px viewport: max = round(1000 * 0.55) = 550, stored custom = 500 (NOT clamped to 400!).
       expect(handle).toHaveAttribute("aria-valuemax", "550");
@@ -534,7 +538,6 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
       expect(readComposerCustomHeight()).toBe(550);
 
       // Dragging up beyond 550 clamps at 550; dragging down commits the dragged height.
-      const ta = screen.getByTestId("resize-ta");
       vi.spyOn(ta, "getBoundingClientRect").mockReturnValue(
         new DOMRect(0, 0, 720, 550),
       );
@@ -566,7 +569,7 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
 
       // When short-window budget drops to 135px, ARIA max, valuenow, drag, and ArrowUp all stay synchronized!
       act(() => {
-        publishRoomComposerAvailableHeight(135);
+        publishRoomComposerAvailableHeight(ta, 135);
       });
       expect(handle).toHaveAttribute("aria-valuemax", "135");
       expect(handle).toHaveAttribute("aria-valuenow", "135");
@@ -575,19 +578,14 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
       expect(handle).toHaveAttribute("aria-valuenow", "135");
       expect(readComposerCustomHeight()).toBe(135);
     } finally {
-      publishRoomComposerAvailableHeight(null);
-      publishRoomComposerEditorHeight(null);
+      clearRoomComposerMetrics(ta);
     }
   });
 
-  it("R8 P2-A: reports real rendered auto height (400px) on 1280x1000 in aria-valuenow and aligns keyboard/mouse range", () => {
+  it("R8 P2-A & R9 Item 4: includes real auto height across 520/620/680/1000 and empty 40px, never shrinks on ArrowUp, and supports drag + custom reset", () => {
     defineGlobalProperty(window, "innerWidth", {
       configurable: true,
       value: 1280,
-    });
-    defineGlobalProperty(window, "innerHeight", {
-      configurable: true,
-      value: 1000,
     });
     defineGlobalProperty(window, "matchMedia", {
       configurable: true,
@@ -597,13 +595,14 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
         removeEventListener: vi.fn(),
       })),
     });
-    publishRoomComposerAvailableHeight(876);
-    publishRoomComposerEditorHeight(400);
-    writeComposerCustomHeight(null);
 
-    function AutoHeightResizeHarness() {
+    function AutoHeightResizeHarness({
+      autoRenderedHeight,
+    }: {
+      autoRenderedHeight: number;
+    }) {
       const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-      const viewport = useComposerResizeViewport(true);
+      const viewport = useComposerResizeViewport(true, textareaRef);
       return (
         <div>
           <ComposerResizeHandle textareaRef={textareaRef} viewport={viewport} />
@@ -611,35 +610,180 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
             aria-label="Draft"
             data-testid="auto-resize-ta"
             ref={textareaRef}
-            style={{ height: `${viewport.customHeight ?? 400}px` }}
+            style={{
+              height: `${viewport.customHeight ?? autoRenderedHeight}px`,
+            }}
           />
         </div>
       );
     }
 
-    try {
-      render(<AutoHeightResizeHarness />);
+    const scenarios: ReadonlyArray<{
+      readonly avail: number;
+      readonly expectedMax: number;
+      readonly rendered: number;
+      readonly viewportH: number;
+    }> = [
+      { avail: 306, expectedMax: 306, rendered: 306, viewportH: 520 },
+      { avail: 406, expectedMax: 400, rendered: 400, viewportH: 620 },
+      { avail: 466, expectedMax: 400, rendered: 400, viewportH: 680 },
+      { avail: 786, expectedMax: 550, rendered: 400, viewportH: 1000 },
+    ];
+
+    for (const s of scenarios) {
+      cleanup();
+      writeComposerCustomHeight(null);
+      defineGlobalProperty(window, "innerHeight", {
+        configurable: true,
+        value: s.viewportH,
+      });
+
+      render(<AutoHeightResizeHarness autoRenderedHeight={s.rendered} />);
+      const ta = screen.getByTestId<HTMLTextAreaElement>("auto-resize-ta");
       const handle = screen.getByTestId("composer-resize-handle");
-      // Auto long draft rendered at 400px on 1280x1000 -> ARIA reports 72/400/550 (NOT 72/72/550!).
-      expect(handle).toHaveAttribute("aria-valuemin", "72");
-      expect(handle).toHaveAttribute("aria-valuenow", "400");
-      expect(handle).toHaveAttribute("aria-valuemax", "550");
+      vi.spyOn(ta, "getBoundingClientRect").mockImplementation(() => {
+        const currentH = Number.parseFloat(ta.style.height) || s.rendered;
+        return new DOMRect(0, 0, 720, currentH);
+      });
+      try {
+        act(() => {
+          publishRoomComposerAvailableHeight(ta, s.avail);
+          publishRoomComposerEditorHeight(ta, s.rendered);
+        });
+        expect(handle).toHaveAttribute("aria-valuemin", "72");
+        expect(handle).toHaveAttribute("aria-valuenow", String(s.rendered));
+        expect(handle).toHaveAttribute("aria-valuemax", String(s.expectedMax));
 
-      // Keyboard ArrowUp steps from real 400px -> 424px; ArrowDown steps 424 -> 400px.
-      fireEvent.keyDown(handle, { key: "ArrowUp" });
-      expect(handle).toHaveAttribute("aria-valuenow", "424");
-      expect(readComposerCustomHeight()).toBe(424);
-      fireEvent.keyDown(handle, { key: "ArrowDown" });
-      expect(handle).toHaveAttribute("aria-valuenow", "400");
-      expect(readComposerCustomHeight()).toBe(400);
+        // Pressing ArrowUp NEVER shrinks the editor!
+        fireEvent.keyDown(handle, { key: "ArrowUp" });
+        const afterUp = Number(handle.getAttribute("aria-valuenow"));
+        expect(afterUp).toBeGreaterThanOrEqual(s.rendered);
+        if (s.rendered < s.expectedMax) {
+          expect(afterUp).toBe(Math.min(s.expectedMax, s.rendered + 24));
+        } else {
+          expect(afterUp).toBe(s.rendered);
+          expect(readComposerCustomHeight()).toBeNull();
+        }
 
-      // Double-click resets back to automatic mode, returning aria-valuenow to live 400px.
-      fireEvent.doubleClick(handle);
+        // Upward pointer drag from an auto-grown editor above custom max also NEVER shrinks it!
+        if (s.rendered === s.expectedMax) {
+          fireEvent.pointerDown(handle, {
+            button: 0,
+            clientY: 300,
+            pointerId: 6,
+            pointerType: "mouse",
+          });
+          fireEvent.pointerMove(handle, {
+            clientY: 260,
+            pointerId: 6,
+            pointerType: "mouse",
+          });
+          fireEvent.pointerUp(handle, {
+            clientY: 260,
+            pointerId: 6,
+            pointerType: "mouse",
+          });
+          expect(readComposerCustomHeight()).toBeNull();
+          expect(handle).toHaveAttribute("aria-valuenow", String(s.rendered));
+        }
+
+        // Pressing ArrowDown steps down smoothly (entering custom mode <= custom max).
+        fireEvent.keyDown(handle, { key: "ArrowDown" });
+        const afterDown = Number(handle.getAttribute("aria-valuenow"));
+        expect(afterDown).toBeLessThan(afterUp);
+
+        // Pointer drag starts from actual value and commits cleanly.
+        const dragStart = afterDown;
+        fireEvent.pointerDown(handle, {
+          button: 0,
+          clientY: 300,
+          pointerId: 7,
+          pointerType: "mouse",
+        });
+        fireEvent.pointerMove(handle, {
+          clientY: 340,
+          pointerId: 7,
+          pointerType: "mouse",
+        });
+        fireEvent.pointerUp(handle, {
+          clientY: 340,
+          pointerId: 7,
+          pointerType: "mouse",
+        });
+        expect(readComposerCustomHeight()).toBe(dragStart - 40);
+
+        // Double-click resets back to automatic mode and restores real rendered height.
+        fireEvent.doubleClick(handle);
+        expect(readComposerCustomHeight()).toBeNull();
+        expect(handle).toHaveAttribute("aria-valuenow", String(s.rendered));
+      } finally {
+        clearRoomComposerMetrics(ta);
+      }
+    }
+
+    // Empty draft (40px) at 1280x800: ARIA range includes 40 (40/40/440),
+    // ArrowDown does not jump up to 72, ArrowUp grows 40 -> 72, drag starts at 40,
+    // and double-click restores empty auto 40px.
+    cleanup();
+    writeComposerCustomHeight(null);
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 800,
+    });
+    render(<AutoHeightResizeHarness autoRenderedHeight={40} />);
+    const emptyTa = screen.getByTestId<HTMLTextAreaElement>("auto-resize-ta");
+    const emptyHandle = screen.getByTestId("composer-resize-handle");
+    vi.spyOn(emptyTa, "getBoundingClientRect").mockImplementation(() => {
+      const currentH = Number.parseFloat(emptyTa.style.height) || 40;
+      return new DOMRect(0, 0, 720, currentH);
+    });
+    try {
+      act(() => {
+        publishRoomComposerAvailableHeight(emptyTa, 586);
+        publishRoomComposerEditorHeight(emptyTa, 40);
+      });
+      expect(emptyHandle).toHaveAttribute("aria-valuemin", "40");
+      expect(emptyHandle).toHaveAttribute("aria-valuenow", "40");
+      expect(emptyHandle).toHaveAttribute("aria-valuemax", "440");
+
+      // ArrowDown on empty 40px stays in auto mode instead of jumping UP to 72px.
+      fireEvent.keyDown(emptyHandle, { key: "ArrowDown" });
       expect(readComposerCustomHeight()).toBeNull();
-      expect(handle).toHaveAttribute("aria-valuenow", "400");
+      expect(emptyHandle).toHaveAttribute("aria-valuenow", "40");
+
+      // Dragging up 50px from actual 40px lands at 90px (not 72 + 50 = 122px!).
+      fireEvent.pointerDown(emptyHandle, {
+        button: 0,
+        clientY: 400,
+        pointerId: 9,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(emptyHandle, {
+        clientY: 350,
+        pointerId: 9,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerUp(emptyHandle, {
+        clientY: 350,
+        pointerId: 9,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBe(90);
+      expect(emptyHandle).toHaveAttribute("aria-valuemin", "72");
+      expect(emptyHandle).toHaveAttribute("aria-valuenow", "90");
+
+      // Double-click restores automatic empty 40px.
+      fireEvent.doubleClick(emptyHandle);
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(emptyHandle).toHaveAttribute("aria-valuemin", "40");
+      expect(emptyHandle).toHaveAttribute("aria-valuenow", "40");
+
+      // ArrowUp from empty 40px enters custom mode cleanly at 72px.
+      fireEvent.keyDown(emptyHandle, { key: "ArrowUp" });
+      expect(readComposerCustomHeight()).toBe(72);
+      expect(emptyHandle).toHaveAttribute("aria-valuenow", "72");
     } finally {
-      publishRoomComposerAvailableHeight(null);
-      publishRoomComposerEditorHeight(null);
+      clearRoomComposerMetrics(emptyTa);
     }
   });
 });
