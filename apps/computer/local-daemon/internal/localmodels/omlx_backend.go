@@ -394,7 +394,7 @@ func (c OMLXConfig) Validate() error {
 		}
 		return fmt.Errorf("omlx %w", err)
 	}
-	return nil
+	return validateManagedEndpointCoherence(c)
 }
 
 // EffectiveHost returns the validated loopback host, defaulting to 127.0.0.1.
@@ -807,16 +807,18 @@ func (p *omlxInflightAsyncPoll) matchesRequest(req omlxModelPollRequest) bool {
 	}
 }
 
-// omlxInflightHealthProbe represents the single shared health probe goroutine
-// allowed in flight per OMLXBackend so repeated readiness waits or cancelled
-// loads against a non-cooperative RoundTripper never accumulate blocked probes.
+// omlxInflightHealthProbe represents one bounded in-flight health/activity
+// probe tracked per processGeneration under a backend-wide cap so repeated
+// readiness waits, drain checks, or cancelled loads against a non-cooperative
+// RoundTripper never accumulate blocked probes.
 type omlxInflightHealthProbe struct {
-	gen       uint64
-	done      chan struct{}
-	healthy   bool
-	cancel    context.CancelFunc
-	waiters   int
-	cancelled bool
+	gen        uint64
+	done       chan struct{}
+	healthy    bool
+	assessment OMLXHealthAssessment
+	cancel     context.CancelFunc
+	waiters    int
+	cancelled  bool
 }
 
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
@@ -876,11 +878,12 @@ type OMLXBackend struct {
 	// the process they are waiting on is still the current deliberate one.
 	processGeneration uint64
 	// externalStopGen is the generation recorded by the last external
-	// Stop(); recoveryStopGen is the generation transition owned by the
-	// recovery path's private stop. They let spawn checks tell an
-	// external deliberate stop apart from recovery's own internal stop.
+	// Stop(); recoveryStopGen and tuningStopGen are the generation transitions
+	// owned by the private recovery and tuning stops. They let lifecycle checks
+	// tell an external deliberate stop apart from internal stop markers.
 	externalStopGen uint64
 	recoveryStopGen uint64
+	tuningStopGen   uint64
 	// inflightCancels tracks generation-scoped cancellable contexts of in-flight
 	// managed HTTP lifecycle requests so Stop(), stopForRecovery(), and
 	// unexpected process exits cancel them immediately.
@@ -1607,6 +1610,10 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 // the spawn is aborted if any deliberate Stop intent or other spawn changed
 // the process generation since expectGeneration was captured.
 func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]string, expectGeneration uint64, requireGeneration bool) error {
+	return b.startInternalWithConfig(ctx, baseEnv, expectGeneration, requireGeneration, nil)
+}
+
+func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[string]string, expectGeneration uint64, requireGeneration bool, cfgOverride *OMLXConfig) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
@@ -1619,7 +1626,11 @@ func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]stri
 		b.mu.Unlock()
 		return nil
 	}
-	cmd, err := b.cfg.BuildServeCommand(context.Background(), baseEnv)
+	launchCfg := b.cfg
+	if cfgOverride != nil {
+		launchCfg = *cfgOverride
+	}
+	cmd, err := launchCfg.BuildServeCommand(context.Background(), baseEnv)
 	if err != nil {
 		b.mu.Unlock()
 		return err
@@ -3683,88 +3694,6 @@ func (b *OMLXBackend) pollManagedReadyTimedOut(expectGen uint64) error {
 	b.unexpectedExit = true
 	b.consecutiveUnhealthy = 3
 	return errors.New("omlx did not become healthy after restart")
-}
-
-// acquireHealthProbe returns the single in-flight health probe for gen or
-// launches one if none is currently running for gen. This caps blocked health
-// probes at 1 per processGeneration across serial readiness waits and
-// cancelled loads even when a custom RoundTripper ignores req.Context()
-// cancellation, without deadlocking a newly spawned generation behind a dead
-// generation's probe. usable is true only when the probe has not been
-// cancelled.
-func (b *OMLXBackend) acquireHealthProbe(ctx context.Context, gen uint64, deadline time.Time) (*omlxInflightHealthProbe, bool, func(completed bool)) {
-	b.mu.Lock()
-	if existing := b.inflightHealthProbes[gen]; existing != nil {
-		usable := !existing.cancelled
-		if usable {
-			existing.waiters++
-		}
-		b.mu.Unlock()
-		var once sync.Once
-		return existing, usable, func(completed bool) {
-			if !usable {
-				return
-			}
-			once.Do(func() {
-				var cancelFn context.CancelFunc
-				b.mu.Lock()
-				existing.waiters--
-				if existing.waiters == 0 && !completed && b.inflightHealthProbes[gen] == existing {
-					existing.cancelled = true
-					cancelFn = existing.cancel
-				}
-				b.mu.Unlock()
-				if cancelFn != nil {
-					cancelFn()
-				}
-			})
-		}
-	}
-	parentCtx := b.ensureGenCtxLocked()
-	if trace := httptrace.ContextClientTrace(ctx); trace != nil {
-		parentCtx = httptrace.WithClientTrace(parentCtx, trace)
-	}
-	pCtx, pCancel := context.WithDeadline(parentCtx, deadline)
-	p := &omlxInflightHealthProbe{
-		gen:     gen,
-		done:    make(chan struct{}),
-		cancel:  pCancel,
-		waiters: 1,
-	}
-	if b.inflightHealthProbes == nil {
-		b.inflightHealthProbes = make(map[uint64]*omlxInflightHealthProbe)
-	}
-	b.inflightHealthProbes[gen] = p
-	b.mu.Unlock()
-
-	go func() {
-		healthy := b.Healthy(pCtx)
-		pCancel()
-		b.mu.Lock()
-		p.healthy = healthy
-		if b.inflightHealthProbes[gen] == p {
-			delete(b.inflightHealthProbes, gen)
-		}
-		close(p.done)
-		b.mu.Unlock()
-	}()
-
-	var once sync.Once
-	return p, true, func(completed bool) {
-		once.Do(func() {
-			var cancelFn context.CancelFunc
-			b.mu.Lock()
-			p.waiters--
-			if p.waiters == 0 && !completed && b.inflightHealthProbes[gen] == p {
-				p.cancelled = true
-				cancelFn = p.cancel
-			}
-			b.mu.Unlock()
-			if cancelFn != nil {
-				cancelFn()
-			}
-		})
-	}
 }
 
 // probeHealthyBounded runs a single health check via the generation's
@@ -6950,9 +6879,6 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 					loadedDecisionModel = servedID
 				}
 			}
-			if hasLoadedFlag && entry.Loaded {
-				usedPoolBytes += entry.effectiveMemoryBytes(true)
-			}
 			if hasLoadedFlag && b.apiKey != "" && (role == "embedding" || role == "reranker") && !entry.Pinned {
 				size := entry.effectiveMemoryBytes(entry.Loaded)
 				if size > 0 && size <= omlxMaxPinnedAuxModelBytes {
@@ -6992,8 +6918,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 
 		memBytes := entry.effectiveMemoryBytes(state == "loaded")
-		if state == "loaded" {
-			usedPoolBytes += memBytes
+		if !hasLoadedFlag && state == "loaded" {
+			usedPoolBytes = saturatingAddOMLXBytes(usedPoolBytes, memBytes)
 		}
 		nativeContextTokens := entry.effectiveContextTokens()
 		unclampedNative := nativeContextTokens
@@ -7151,7 +7077,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	// state so LLM prefill never evicts them into cold reloads.
 	b.pinAuxiliaryModelsForSnapshot(ctx, snapGen, snapExited, baseURL, pinCandidates, pinnedByID)
 
-	if statusPoolUsedBytes > usedPoolBytes {
+	if hasLoadedFlag {
+		usedPoolBytes = confirmedResidentBytes
+	} else if statusPoolUsedBytes > usedPoolBytes {
 		usedPoolBytes = statusPoolUsedBytes
 	}
 

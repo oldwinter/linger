@@ -3,10 +3,13 @@ package localmodels
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -588,4 +591,754 @@ func TestOMLXTuningNeverTouchesExternalAttachedServer(t *testing.T) {
 	if got := attached.CurrentRestartTuning().MemoryGuardGB; got != 15 {
 		t.Fatalf("unmanaged attached oMLX config must stay untouched (15), got %d", got)
 	}
+}
+
+func TestOMLXTuningDrainGenerationRecoveryDoesNotKillNewChild(t *testing.T) {
+	t.Parallel()
+
+	t.Run("recovered_generation_during_drain_is_never_stopped", func(t *testing.T) {
+		t.Parallel()
+		backend := startFakeManagedOMLXBackend(t)
+		env := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER": "1",
+			"PATH":                    os.Getenv("PATH"),
+		})
+
+		drainEntered := make(chan struct{})
+		releaseDrain := make(chan struct{})
+		var drainOnce sync.Once
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseDrain) }) })
+		nextGuard := 12
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- backend.ApplyRuntimeRestartTuning(context.Background(), env, OMLXRestartTuningPatch{
+				MemoryGuardGB: &nextGuard,
+			}, OMLXRestartTuningOptions{
+				DrainTimeout: 3 * time.Second,
+				PollInterval: 10 * time.Millisecond,
+				ActiveRequests: func(context.Context) (int, error) {
+					drainOnce.Do(func() { close(drainEntered) })
+					<-releaseDrain
+					return 0, nil
+				},
+			})
+		}()
+
+		<-drainEntered
+		backend.mu.Lock()
+		origCmd := backend.cmd
+		origExited := backend.exited
+		backend.mu.Unlock()
+		if origCmd == nil || origCmd.Process == nil {
+			t.Fatal("expected running initial fake child")
+		}
+		if err := origCmd.Process.Kill(); err != nil {
+			t.Fatalf("kill initial child: %v", err)
+		}
+		<-origExited
+
+		if err := backend.EnsureManagedProcessReady(context.Background()); err != nil {
+			t.Fatalf("EnsureManagedProcessReady: %v", err)
+		}
+		recoveredGen, recoveredExited := backend.ProcessGenerationAndExited()
+		releaseOnce.Do(func() { close(releaseDrain) })
+
+		err := <-errCh
+		if !errors.Is(err, errOMLXGenerationChanged) {
+			t.Fatalf("expected errOMLXGenerationChanged when child recovered during drain, got %v", err)
+		}
+		if isClosedChan(recoveredExited) {
+			t.Fatalf("recovered generation %d was killed by stale tuning drain", recoveredGen)
+		}
+		curGen, _ := backend.ProcessGenerationAndExited()
+		if curGen != recoveredGen || !backend.Running() {
+			t.Fatalf("expected recovered generation %d still running, got curGen=%d running=%v", recoveredGen, curGen, backend.Running())
+		}
+	})
+
+	t.Run("starting_previously_down_backend_during_drain_is_never_stopped", func(t *testing.T) {
+		t.Parallel()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:            exe,
+			BasePath:              t.TempDir(),
+			ModelDir:              t.TempDir(),
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			NoHFCache:             true,
+			MaxConcurrentRequests: 2,
+			MemoryGuardGB:         15,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+		env := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER": "1",
+			"PATH":                    os.Getenv("PATH"),
+		})
+		drainEntered := make(chan struct{})
+		releaseDrain := make(chan struct{})
+		var drainOnce sync.Once
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseDrain) }) })
+		nextGuard := 12
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- backend.ApplyRuntimeRestartTuning(context.Background(), env, OMLXRestartTuningPatch{
+				MemoryGuardGB: &nextGuard,
+			}, OMLXRestartTuningOptions{
+				DrainTimeout: 3 * time.Second,
+				PollInterval: 10 * time.Millisecond,
+				ActiveRequests: func(context.Context) (int, error) {
+					drainOnce.Do(func() { close(drainEntered) })
+					<-releaseDrain
+					return 0, nil
+				},
+			})
+		}()
+
+		<-drainEntered
+		if err := backend.Start(context.Background(), env); err != nil {
+			t.Fatalf("backend.Start during drain: %v", err)
+		}
+		startedGen, startedExited := backend.ProcessGenerationAndExited()
+		releaseOnce.Do(func() { close(releaseDrain) })
+
+		applyErr := <-errCh
+		if !errors.Is(applyErr, errOMLXGenerationChanged) {
+			t.Fatalf("expected errOMLXGenerationChanged when down backend started during drain, got %v", applyErr)
+		}
+		if isClosedChan(startedExited) {
+			t.Fatalf("newly started generation %d was killed by stale tuning drain", startedGen)
+		}
+		curGen, _ := backend.ProcessGenerationAndExited()
+		if curGen != startedGen || !backend.Running() {
+			t.Fatalf("expected started generation %d still running, got curGen=%d running=%v", startedGen, curGen, backend.Running())
+		}
+	})
+}
+
+func delayBackendExitForStopTimeoutTest(b *OMLXBackend, delay time.Duration) {
+	b.mu.Lock()
+	orig := b.exited
+	if orig == nil {
+		b.mu.Unlock()
+		return
+	}
+	delayed := make(chan struct{})
+	b.exited = delayed
+	b.mu.Unlock()
+	go func() {
+		<-orig
+		time.Sleep(delay)
+		close(delayed)
+	}()
+}
+
+func TestOMLXTuningBoundedStopTimeoutNoRaceAndPreservesTimeoutAttribution(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direct_bounded_stop_timeout_is_race_free", func(t *testing.T) {
+		t.Parallel()
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "600",
+			"GORACE":                           "atexit_sleep_ms=0",
+		})
+		if runtime.GOOS == "windows" {
+			delayBackendExitForStopTimeoutTest(b, 180*time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, stopErr, timedOut := b.runTuningStopBounded(ctx, b.currentGeneration(), 0, nil)
+		if !timedOut || !errors.Is(stopErr, context.DeadlineExceeded) {
+			t.Fatalf("expected (timedOut=true, context.DeadlineExceeded) from timed-out stop, got (timedOut=%v, err=%v)", timedOut, stopErr)
+		}
+		waitFor(t, "detached stopForTuning clears private deliberateStop", func() bool {
+			b.mu.Lock()
+			done := !b.running && !b.deliberateStop
+			b.mu.Unlock()
+			return done
+		})
+	})
+
+	t.Run("primary_and_rollback_stop_timeouts_never_misreport_deliberate_stop", func(t *testing.T) {
+		t.Parallel()
+		env := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER":          "1",
+			"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "600",
+			"PATH":                             os.Getenv("PATH"),
+		})
+
+		bPrimary := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "600",
+			"GORACE":                           "atexit_sleep_ms=0",
+		})
+		if runtime.GOOS == "windows" {
+			delayBackendExitForStopTimeoutTest(bPrimary, 180*time.Millisecond)
+		}
+		primaryCtx, primaryCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer primaryCancel()
+		nextGuard := 12
+		primaryErr := bPrimary.ApplyRuntimeRestartTuning(primaryCtx, env, OMLXRestartTuningPatch{
+			MemoryGuardGB: &nextGuard,
+		}, OMLXRestartTuningOptions{
+			ActiveRequests: func(context.Context) (int, error) { return 0, nil },
+		})
+		if errors.Is(primaryErr, errOMLXDeliberateStop) || !errors.Is(primaryErr, context.DeadlineExceeded) {
+			t.Fatalf("primary stop timeout misreported as %v, want context.DeadlineExceeded without errOMLXDeliberateStop", primaryErr)
+		}
+		waitFor(t, "primary detached stop finishes and clears deliberateStop", func() bool {
+			bPrimary.mu.Lock()
+			done := !bPrimary.running && !bPrimary.deliberateStop
+			bPrimary.mu.Unlock()
+			return done
+		})
+
+		bRollback := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"GORACE": "atexit_sleep_ms=0",
+		})
+		rbErr := bRollback.ApplyRuntimeRestartTuning(context.Background(), env, OMLXRestartTuningPatch{
+			MemoryGuardGB: &nextGuard,
+		}, OMLXRestartTuningOptions{
+			RollbackTimeout: 50 * time.Millisecond,
+			ActiveRequests:  func(context.Context) (int, error) { return 0, nil },
+			HealthFn: func(hCtx context.Context) bool {
+				// Wait until the freshly spawned primary child is serving HTTP,
+				// guaranteeing its SIGINT trap is already installed on Unix.
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					probeCtx, probeCancel := context.WithTimeout(hCtx, 250*time.Millisecond)
+					ok := bRollback.Healthy(probeCtx)
+					probeCancel()
+					if ok {
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+				if runtime.GOOS == "windows" {
+					delayBackendExitForStopTimeoutTest(bRollback, 180*time.Millisecond)
+				}
+				return false
+			},
+		})
+		if errors.Is(rbErr, errOMLXDeliberateStop) || !errors.Is(rbErr, context.DeadlineExceeded) {
+			t.Fatalf("rollback stop timeout misreported as %v, want context.DeadlineExceeded without errOMLXDeliberateStop", rbErr)
+		}
+		waitFor(t, "rollback detached stop finishes and clears deliberateStop", func() bool {
+			bRollback.mu.Lock()
+			done := !bRollback.running && !bRollback.deliberateStop
+			bRollback.mu.Unlock()
+			return done
+		})
+	})
+}
+
+func TestOMLXTuningRollbackAndApplyBoundedDrainOnNonCooperativeTransport(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rollback_tx_hung_drain_releases_fence_and_tuning_mu_at_deadline", func(t *testing.T) {
+		t.Parallel()
+		releaseTransport := make(chan struct{})
+		var closeOnce sync.Once
+		t.Cleanup(func() { closeOnce.Do(func() { close(releaseTransport) }) })
+
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:            exe,
+			BasePath:              t.TempDir(),
+			ModelDir:              t.TempDir(),
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			NoHFCache:             true,
+			HTTPClient:            &http.Client{Transport: blockingRoundTripper{release: releaseTransport}},
+			MaxConcurrentRequests: 2,
+			MemoryGuardGB:         15,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() {
+			closeOnce.Do(func() { close(releaseTransport) })
+			_ = backend.Close(context.Background())
+		})
+
+		env := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER": "1",
+			"PATH":                    os.Getenv("PATH"),
+		})
+		nextGuard := 12
+		res, err := backend.ApplyRuntimeRestartTuningWithToken(context.Background(), env, OMLXRestartTuningPatch{
+			MemoryGuardGB: &nextGuard,
+		}, OMLXRestartTuningOptions{
+			ActiveRequests: func(context.Context) (int, error) { return 0, nil },
+			HealthFn:       func(context.Context) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("ApplyRuntimeRestartTuningWithToken: %v", err)
+		}
+		var tx OMLXTuningTx
+		tx.Record(res)
+
+		var fenceHeld atomic.Bool
+		backend.setRestartFenceHook(func(string) (func(), error) {
+			fenceHeld.Store(true)
+			return func() { fenceHeld.Store(false) }, nil
+		})
+
+		type rbOut struct {
+			rolled bool
+			err    error
+		}
+		doneCh := make(chan rbOut, 1)
+		go func() {
+			rolled, rbErr := backend.RollbackTuningTx(context.Background(), env, &tx, OMLXRestartTuningOptions{
+				RollbackTimeout: 40 * time.Millisecond,
+			})
+			doneCh <- rbOut{rolled: rolled, err: rbErr}
+		}()
+
+		select {
+		case out := <-doneCh:
+			if !errors.Is(out.err, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded from hung RollbackTuningTx drain, got (%v, %v)", out.rolled, out.err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("RollbackTuningTx still blocked past 500ms (fenceHeld=%v)", fenceHeld.Load())
+		}
+		if fenceHeld.Load() {
+			t.Fatal("crash-restart fence remained held after RollbackTuningTx deadline")
+		}
+		if !backend.tuningMu.TryLock() {
+			t.Fatal("tuningMu remained locked after RollbackTuningTx deadline")
+		}
+		backend.tuningMu.Unlock()
+	})
+
+	t.Run("direct_apply_hung_drain_and_unknown_activity_are_bounded_and_conservative", func(t *testing.T) {
+		t.Parallel()
+		releaseTransport := make(chan struct{})
+		var closeOnce sync.Once
+		t.Cleanup(func() { closeOnce.Do(func() { close(releaseTransport) }) })
+
+		backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"GORACE": "atexit_sleep_ms=0"})
+		var blockMode atomic.Int32 // 1 = block forever, 2 = 500 on /admin/api/activity
+		blockMode.Store(1)
+		baseTransport := backend.telemetry.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		backend.telemetry.client = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch blockMode.Load() {
+				case 1:
+					<-releaseTransport
+					return nil, errors.New("released")
+				case 2:
+					if r.URL.Path == "/admin/api/activity" {
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusInternalServerError,
+							Body:       http.NoBody,
+						}, nil
+					}
+					return baseTransport.RoundTrip(r)
+				default:
+					return baseTransport.RoundTrip(r)
+				}
+			}),
+		}
+
+		var fenceHeld atomic.Bool
+		backend.setRestartFenceHook(func(string) (func(), error) {
+			fenceHeld.Store(true)
+			return func() { fenceHeld.Store(false) }, nil
+		})
+
+		env := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER": "1",
+			"PATH":                    os.Getenv("PATH"),
+		})
+		nextGuard := 12
+		callerCtx, callerCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer callerCancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- backend.ApplyRuntimeRestartTuning(callerCtx, env, OMLXRestartTuningPatch{
+				MemoryGuardGB: &nextGuard,
+			}, OMLXRestartTuningOptions{
+				DrainTimeout: 20 * time.Millisecond,
+				PollInterval: 5 * time.Millisecond,
+			})
+		}()
+
+		select {
+		case applyErr := <-errCh:
+			if !errors.Is(applyErr, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded on hung drain, got %v", applyErr)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("ApplyRuntimeRestartTuning stayed locked past 500ms (fenceHeld=%v)", fenceHeld.Load())
+		}
+		if fenceHeld.Load() {
+			t.Fatal("fence remained held after direct drain timeout")
+		}
+		if !backend.tuningMu.TryLock() {
+			t.Fatal("tuningMu remained held after direct drain timeout")
+		}
+		backend.tuningMu.Unlock()
+
+		// Release hung probe and switch /admin/api/activity to HTTP 500: unknown
+		// activity on a live child must be treated conservatively (never treated as idle 0).
+		blockMode.Store(2)
+		closeOnce.Do(func() { close(releaseTransport) })
+		genBefore, _ := backend.ProcessGenerationAndExited()
+		unknownErr := backend.ApplyRuntimeRestartTuning(context.Background(), env, OMLXRestartTuningPatch{
+			MemoryGuardGB: &nextGuard,
+		}, OMLXRestartTuningOptions{
+			DrainTimeout: 60 * time.Millisecond,
+			PollInterval: 10 * time.Millisecond,
+		})
+		if !errors.Is(unknownErr, context.DeadlineExceeded) {
+			t.Fatalf("unknown activity (HTTP 500) must time out conservatively rather than stopping live child, got %v", unknownErr)
+		}
+		genAfter, _ := backend.ProcessGenerationAndExited()
+		if genAfter != genBefore || !backend.Running() {
+			t.Fatalf("live child was stopped despite unknown activity count (gen %d -> %d, running=%v)", genBefore, genAfter, backend.Running())
+		}
+	})
+}
+
+func TestOMLXTuningListenerCoherenceRejectsWrongEndpointAndOccupiedBind(t *testing.T) {
+	t.Parallel()
+
+	t.Run("incoherent_dual_stack_managed_endpoint_never_accepts_other_listener_readiness", func(t *testing.T) {
+		t.Parallel()
+		port := freeLoopbackPort(t)
+		v6Ln, v6Err := net.Listen("tcp", fmt.Sprintf("[::1]:%d", port))
+		if v6Err == nil {
+			v6Srv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				}),
+			}
+			go func() { _ = v6Srv.Serve(v6Ln) }()
+			t.Cleanup(func() { _ = v6Srv.Close() })
+		}
+
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		cfg := OMLXConfig{
+			BinaryPath:            exe,
+			BasePath:              t.TempDir(),
+			ModelDir:              t.TempDir(),
+			Host:                  "127.0.0.1",
+			Port:                  port,
+			BaseURL:               fmt.Sprintf("http://[::1]:%d", port),
+			MaxConcurrentRequests: 2,
+			MemoryGuardGB:         15,
+		}
+		if preflightErr := checkManagedAddressAvailable(context.Background(), cfg); preflightErr == nil {
+			t.Fatal("expected checkManagedAddressAvailable to reject incoherent Host=127.0.0.1 vs BaseURL=http://[::1]")
+		}
+		backend, newErr := NewOMLXBackend(cfg)
+		if newErr == nil {
+			t.Cleanup(func() { _ = backend.Close(context.Background()) })
+			nextGuard := 12
+			applyErr := backend.ApplyRuntimeRestartTuning(context.Background(), withFakeGoRace(map[string]string{
+				"LINGER_FAKE_OMLX_SERVER":          "1",
+				"LINGER_FAKE_OMLX_HEALTH_DELAY_MS": "5000",
+				"PATH":                             os.Getenv("PATH"),
+			}), OMLXRestartTuningPatch{
+				MemoryGuardGB: &nextGuard,
+			}, OMLXRestartTuningOptions{
+				HealthTimeout:   150 * time.Millisecond,
+				RollbackTimeout: 300 * time.Millisecond,
+			})
+			if applyErr == nil {
+				t.Fatal("ApplyRuntimeRestartTuning falsely succeeded from [::1] listener while 127.0.0.1 child was still 503")
+			}
+		}
+	})
+
+	t.Run("occupied_configured_bind_with_different_baseurl_port_rejected_and_attached_kept_separate", func(t *testing.T) {
+		t.Parallel()
+		occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen occupied port: %v", err)
+		}
+		defer func() { _ = occupiedLn.Close() }()
+		occupiedPort := occupiedLn.Addr().(*net.TCPAddr).Port
+		otherPort := freeLoopbackPort(t)
+
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		incoherentOccupied := OMLXConfig{
+			BinaryPath: exe,
+			Host:       "127.0.0.1",
+			Port:       occupiedPort,
+			BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", otherPort),
+		}
+		preflightErr := checkManagedAddressAvailable(context.Background(), incoherentOccupied)
+		if !errors.Is(preflightErr, errOMLXPortOccupied) {
+			t.Fatalf("expected errOMLXPortOccupied for occupied configured bind with different BaseURL port, got %v", preflightErr)
+		}
+
+		incoherentFree := OMLXConfig{
+			BinaryPath: exe,
+			Host:       "127.0.0.1",
+			Port:       freeLoopbackPort(t),
+			BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", otherPort),
+		}
+		if freeErr := checkManagedAddressAvailable(context.Background(), incoherentFree); !errors.Is(freeErr, errOMLXIncoherentManagedEndpoint) {
+			t.Fatalf("expected errOMLXIncoherentManagedEndpoint for free configured bind with mismatched BaseURL port, got %v", freeErr)
+		}
+
+		// Explicit attached-mode endpoint (empty BinaryPath) remains completely separate and valid.
+		attachedBackend, attachedErr := NewOMLXBackend(OMLXConfig{
+			BaseURL: fmt.Sprintf("http://127.0.0.1:%d", occupiedPort),
+		})
+		if attachedErr != nil {
+			t.Fatalf("expected explicit attached-mode endpoint to remain valid, got %v", attachedErr)
+		}
+		_ = attachedBackend.Close(context.Background())
+	})
+}
+
+func TestOMLXTuningConfigIsolationDoesNotLeakAbortedCandidateIntoReplacement(t *testing.T) {
+	t.Parallel()
+	backend := startFakeManagedOMLXBackend(t)
+	env := withFakeGoRace(map[string]string{
+		"LINGER_FAKE_OMLX_SERVER": "1",
+		"PATH":                    os.Getenv("PATH"),
+	})
+
+	healthEntered := make(chan struct{})
+	releaseHealth := make(chan struct{})
+	var healthOnce sync.Once
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseHealth) }) })
+	var replacementGen uint64
+	nextGuard := 12
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- backend.ApplyRuntimeRestartTuning(context.Background(), env, OMLXRestartTuningPatch{
+			MemoryGuardGB: &nextGuard,
+		}, OMLXRestartTuningOptions{
+			ActiveRequests: func(context.Context) (int, error) { return 0, nil },
+			HealthFn: func(context.Context) bool {
+				healthOnce.Do(func() { close(healthEntered) })
+				<-releaseHealth
+				return false
+			},
+		})
+	}()
+
+	<-healthEntered
+	backend.SetMaxContextTokens(9999)
+	if err := backend.Stop(context.Background()); err != nil {
+		t.Fatalf("backend.Stop: %v", err)
+	}
+	if err := backend.Start(context.Background(), env); err != nil {
+		t.Fatalf("backend.Start: %v", err)
+	}
+	replacementGen, _ = backend.ProcessGenerationAndExited()
+	releaseOnce.Do(func() { close(releaseHealth) })
+
+	if applyErr := <-errCh; applyErr == nil {
+		t.Fatal("expected aborted tuning restart to return error")
+	}
+
+	backend.mu.Lock()
+	curGen := backend.processGeneration
+	running := backend.running
+	var cmdArgs []string
+	if backend.cmd != nil {
+		cmdArgs = slices.Clone(backend.cmd.Args)
+	}
+	backend.mu.Unlock()
+
+	if !running || curGen != replacementGen {
+		t.Fatalf("expected replacement generation %d running, got curGen=%d running=%v", replacementGen, curGen, running)
+	}
+	guardIdx := slices.Index(cmdArgs, "--memory-guard-gb")
+	if guardIdx < 0 || guardIdx+1 >= len(cmdArgs) || cmdArgs[guardIdx+1] != "15" {
+		t.Fatalf("aborted candidate guard leaked into replacement child CLI args: %v", cmdArgs)
+	}
+	cur := backend.CurrentRestartTuning()
+	if cur.MemoryGuardGB != 15 || cur.MaxContextTokens != 9999 {
+		t.Fatalf("expected CurrentRestartTuning guard=15 maxCtx=9999, got %+v", cur)
+	}
+}
+
+func TestOMLXTuningGenerationHealthProbeBudgetCapsHungTransports(t *testing.T) {
+	t.Parallel()
+	releaseTransport := make(chan struct{})
+	var closeOnce sync.Once
+	t.Cleanup(func() { closeOnce.Do(func() { close(releaseTransport) }) })
+
+	var blockedCalls atomic.Int32
+	var maxBlocked atomic.Int32
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath: "/usr/local/bin/omlx-fake",
+		BaseURL:    "http://127.0.0.1:18091",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				cur := blockedCalls.Add(1)
+				for {
+					prev := maxBlocked.Load()
+					if cur <= prev || maxBlocked.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer blockedCalls.Add(-1)
+				<-releaseTransport
+				return nil, errors.New("released")
+			}),
+		},
+		ReadyTimeout: 25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() {
+		closeOnce.Do(func() { close(releaseTransport) })
+		_ = backend.Close(context.Background())
+	})
+	backend.mu.Lock()
+	backend.readyPollInterval = 5 * time.Millisecond
+	backend.mu.Unlock()
+
+	for step := 0; step < 4; step++ {
+		backend.mu.Lock()
+		backend.running = true
+		backend.deliberateStop = false
+		backend.exited = make(chan struct{})
+		backend.advanceGenerationLocked()
+		gen := backend.processGeneration
+		backend.mu.Unlock()
+
+		for w := 0; w < 2; w++ {
+			if waitErr := backend.pollManagedReadyForGen(context.Background(), gen); waitErr == nil {
+				t.Fatalf("gen %d wait %d unexpectedly succeeded on blocked transport", gen, w)
+			}
+		}
+	}
+
+	backend.mu.Lock()
+	pendingEntries := len(backend.inflightHealthProbes)
+	backend.mu.Unlock()
+
+	if pendingEntries > 2 || maxBlocked.Load() > 2 {
+		t.Fatalf("hung health probes accumulated across generations: pendingEntries=%d maxBlocked=%d (want <= 2)", pendingEntries, maxBlocked.Load())
+	}
+
+	closeOnce.Do(func() { close(releaseTransport) })
+	waitFor(t, "hung health probes drained after transport release", func() bool {
+		backend.mu.Lock()
+		rem := len(backend.inflightHealthProbes)
+		backend.mu.Unlock()
+		return rem == 0 && blockedCalls.Load() == 0
+	})
+}
+
+func TestOMLXTuningRollbackBoundsNonCooperativeStartAndOneShotHealthHooks(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, blockSecondStart bool) {
+		t.Helper()
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:            "/usr/local/bin/omlx-fake",
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			MaxConcurrentRequests: 2,
+			MemoryGuardGB:         15,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		releaseHook := make(chan struct{})
+		var closeOnce sync.Once
+		t.Cleanup(func() {
+			closeOnce.Do(func() { close(releaseHook) })
+			_ = backend.Close(context.Background())
+		})
+
+		var fenceHeld atomic.Bool
+		backend.setRestartFenceHook(func(string) (func(), error) {
+			fenceHeld.Store(true)
+			return func() { fenceHeld.Store(false) }, nil
+		})
+
+		var startCalls atomic.Int32
+		nextGuard := 12
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- backend.ApplyRuntimeRestartTuning(context.Background(), nil, OMLXRestartTuningPatch{
+				MemoryGuardGB: &nextGuard,
+			}, OMLXRestartTuningOptions{
+				RollbackTimeout: 30 * time.Millisecond,
+				ActiveRequests:  func(context.Context) (int, error) { return 0, nil },
+				StopFn:          func(context.Context) error { return nil },
+				StartFn: func(_ context.Context, _ OMLXConfig, _ map[string]string) error {
+					if startCalls.Add(1) == 1 {
+						return errors.New("primary start failed")
+					}
+					if blockSecondStart {
+						<-releaseHook
+					}
+					return nil
+				},
+				HealthFn: func(context.Context) bool {
+					if !blockSecondStart {
+						<-releaseHook
+					}
+					return true
+				},
+			})
+		}()
+
+		select {
+		case applyErr := <-errCh:
+			if !errors.Is(applyErr, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded from non-cooperative rollback hook, got %v", applyErr)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("ApplyRuntimeRestartTuning remained blocked past 500ms (blockSecondStart=%v, fenceHeld=%v)", blockSecondStart, fenceHeld.Load())
+		}
+		if fenceHeld.Load() {
+			t.Fatal("fence remained held after rollback hook timeout")
+		}
+		if !backend.tuningMu.TryLock() {
+			t.Fatal("tuningMu remained held after rollback hook timeout")
+		}
+		backend.tuningMu.Unlock()
+	}
+
+	t.Run("non_cooperative_rollback_start_hook_bounded", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, true)
+	})
+	t.Run("non_cooperative_rollback_oneshot_health_hook_bounded", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, false)
+	})
 }

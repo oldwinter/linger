@@ -27,7 +27,9 @@ type OMLXRestartTuningPatch struct {
 
 // OMLXRestartTuningOptions allows injecting drain/lifecycle hooks in tests
 // while defaulting to live oMLX activity polling and Stop/Start/Healthy.
-// Injected HealthFn callbacks must honor ctx.Done() when HealthTimeout > 0.
+// Injected ActiveRequests, StopFn, StartFn, and HealthFn callbacks should
+// honor ctx.Done(); all hook invocations are bounded by the active phase or
+// rollback context so non-cooperative callbacks cannot stall tuning locks.
 type OMLXRestartTuningOptions struct {
 	DrainTimeout       time.Duration
 	PollInterval       time.Duration
@@ -571,14 +573,18 @@ func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
 		b.mu.Unlock()
 		return OMLXTuningApplyResult{}, errOMLXCannotRestartExternal
 	}
-	if b.deliberateStop {
+	if b.hasExternalStopSinceLocked(b.externalStopGen) {
 		b.mu.Unlock()
 		return OMLXTuningApplyResult{}, errOMLXDeliberateStop
 	}
+	entryGen := b.processGeneration
+	entryGenChangedCh := b.genChangedCh
 	entryExternalStopGen := b.externalStopGen
 	b.mu.Unlock()
 
-	if err := b.waitForActiveRequestsDrain(ctx, drainTimeout, pollInterval, opts.ActiveRequests, entryExternalStopGen); err != nil {
+	if err := b.waitForActiveRequestsDrain(
+		ctx, drainTimeout, pollInterval, opts.ActiveRequests, entryGen, entryGenChangedCh, entryExternalStopGen,
+	); err != nil {
 		return OMLXTuningApplyResult{}, err
 	}
 
@@ -596,11 +602,15 @@ func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
 		b.mu.Unlock()
 		return OMLXTuningApplyResult{}, errOMLXCannotRestartExternal
 	}
-	if b.deliberateStop || (b.externalStopGen != 0 && b.externalStopGen != entryExternalStopGen) {
+	if b.hasExternalStopSinceLocked(entryExternalStopGen) {
 		b.mu.Unlock()
 		return OMLXTuningApplyResult{}, errOMLXDeliberateStop
 	}
-	preStopGen := b.processGeneration
+	if b.processGeneration != entryGen || isClosedChan(entryGenChangedCh) {
+		b.mu.Unlock()
+		return OMLXTuningApplyResult{}, errOMLXGenerationChanged
+	}
+	preStopGen := entryGen
 	prevOwned := captureRestartOwnedConfig(b.cfg)
 	prevGlobal := b.globalBaselineGuard
 	prevTuning := b.currentRestartTuningLocked()

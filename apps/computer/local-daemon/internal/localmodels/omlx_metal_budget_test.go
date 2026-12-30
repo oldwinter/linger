@@ -338,3 +338,105 @@ func TestOMLXMetalWorkingSetAndResidentBytesFitsNow(t *testing.T) {
 		}
 	})
 }
+
+func TestOMLXMetalResidentCollisionFitsNow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("colliding_wire_ids_never_drop_loaded_resident_bytes_or_pool_usage", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		modelsDoc := []map[string]any{
+			{
+				"id":             "org/model",
+				"model_type":     "llm",
+				"loaded":         false,
+				"context_length": 32768,
+				"estimated_size": uint64(4) << 30,
+			},
+			{
+				"id":             "org--model",
+				"model_type":     "llm",
+				"loaded":         true,
+				"context_length": 32768,
+				"actual_size":    uint64(8) << 30,
+				"estimated_size": uint64(8) << 30,
+			},
+			{
+				"id":             "custom/Standby-14B",
+				"model_type":     "llm",
+				"loaded":         false,
+				"context_length": 32768,
+				"estimated_size": uint64(10) << 30,
+			},
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/v1/models/status":
+				mu.Lock()
+				rows := append([]map[string]any(nil), modelsDoc...)
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": rows})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL: srv.URL,
+			DetectUnifiedMemory: func() (uint64, uint64) {
+				return 24 << 30, 20 << 30
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+		assertEightGiBResident := func(label string) {
+			t.Helper()
+			snap, _, snapErr := backend.Snapshot(context.Background(), time.Now().UTC())
+			if snapErr != nil {
+				t.Fatalf("%s Snapshot: %v", label, snapErr)
+			}
+			standby := modelState(snap, normalizeOMLXWireModelID("custom/Standby-14B"))
+			if standby == nil || standby.FitsNow == nil || *standby.FitsNow {
+				t.Fatalf("%s: standby 10 GiB + 8 GiB resident (18 GiB > 15.5 GiB) must report FitsNow=false, got %+v", label, standby)
+			}
+			if len(snap.Pools) != 1 || snap.Pools[0].UsedBytes != uint64(8)<<30 {
+				t.Fatalf("%s: expected pool UsedBytes=8GiB, got %+v", label, snap.Pools)
+			}
+		}
+
+		assertEightGiBResident("idle_before_loaded")
+
+		mu.Lock()
+		modelsDoc[0], modelsDoc[1] = modelsDoc[1], modelsDoc[0]
+		mu.Unlock()
+		assertEightGiBResident("loaded_before_idle")
+	})
+
+	t.Run("distinct_colliding_loaded_models_sum_while_exact_duplicate_observations_take_max", func(t *testing.T) {
+		t.Parallel()
+		entriesDistinct := []omlxCatalogEntry{
+			{ID: "org/model", ModelType: "llm", Loaded: true, ActualSize: uint64(6) << 30},
+			{ID: "org--model", ModelType: "llm", Loaded: true, ActualSize: uint64(8) << 30},
+		}
+		if got, want := computeOMLXConfirmedResidentBytes(entriesDistinct, 0, true), uint64(14)<<30; got != want {
+			t.Fatalf("distinct loaded served IDs resident = %d, want %d", got, want)
+		}
+
+		entriesDup := []omlxCatalogEntry{
+			{ID: "org/model", ModelType: "llm", Loaded: false, EstimatedSize: uint64(6) << 30},
+			{ID: "org/model", ModelType: "llm", Loaded: true, ActualSize: uint64(6) << 30},
+			{ID: "org/model", ModelType: "llm", Loaded: true, ActualSize: uint64(8) << 30},
+		}
+		if got, want := computeOMLXConfirmedResidentBytes(entriesDup, 0, true), uint64(8)<<30; got != want {
+			t.Fatalf("duplicate observations of exact servedID resident = %d, want %d", got, want)
+		}
+	})
+}

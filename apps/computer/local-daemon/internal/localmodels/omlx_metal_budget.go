@@ -80,8 +80,10 @@ func computeOMLXSafeBudgetBytes(totalBytes, metalWorkingSetBytes uint64) uint64 
 }
 
 // computeOMLXConfirmedResidentBytes sums the resident bytes of all confirmed
-// loaded chat and auxiliary models in an oMLX status catalog and takes the
-// maximum against statusPoolUsedBytes (live engine pool / KV cache usage).
+// loaded chat and auxiliary models in an oMLX status catalog by exact served
+// model identity (combining duplicate observations of the same served ID
+// conservatively via max, independent of lossy wire-ID normalization) and takes
+// the maximum against statusPoolUsedBytes (live engine pool / KV cache usage).
 // Legacy /v1/models listings without load-state flags (hasLoadedFlag == false)
 // return 0 because they enumerate standby and loaded models indistinguishably.
 func computeOMLXConfirmedResidentBytes(
@@ -92,31 +94,20 @@ func computeOMLXConfirmedResidentBytes(
 	if !hasLoadedFlag {
 		return 0
 	}
-	var sum uint64
-	seenChatWireIDs := make(map[string]struct{}, len(entries))
+	loadedByServedID := make(map[string]uint64, len(entries))
 	for _, entry := range entries {
 		servedID := strings.TrimSpace(entry.ID)
-		if servedID == "" {
+		if servedID == "" || !entry.Loaded {
 			continue
 		}
-		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, servedID)
-		if role != "llm" && role != "vlm" {
-			if entry.Loaded {
-				sum = saturatingAddOMLXBytes(sum, entry.effectiveMemoryBytes(true))
-			}
-			continue
+		memBytes := entry.effectiveMemoryBytes(true)
+		if prev, exists := loadedByServedID[servedID]; !exists || memBytes > prev {
+			loadedByServedID[servedID] = memBytes
 		}
-		wireID := normalizeOMLXWireModelID(servedID)
-		if wireID == "" {
-			continue
-		}
-		if _, dup := seenChatWireIDs[wireID]; dup {
-			continue
-		}
-		seenChatWireIDs[wireID] = struct{}{}
-		if entry.Loaded {
-			sum = saturatingAddOMLXBytes(sum, entry.effectiveMemoryBytes(true))
-		}
+	}
+	var sum uint64
+	for _, memBytes := range loadedByServedID {
+		sum = saturatingAddOMLXBytes(sum, memBytes)
 	}
 	if statusPoolUsedBytes > sum {
 		return statusPoolUsedBytes
