@@ -17,6 +17,12 @@ WITH authorized AS (
       ON room.id = capture.room_id
      AND room.tenant_id = capture.tenant_id
      AND room.deleted_at IS NULL
+     AND room.deletion_started_at IS NULL
+    JOIN public.rooms access_room
+      ON access_room.id = COALESCE(room.parent_room_id, room.id)
+     AND access_room.tenant_id = room.tenant_id
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
     WHERE capture.id = $1::text
       AND capture.tenant_id = $2::text
       AND (
@@ -25,12 +31,12 @@ WITH authorized AS (
               SELECT 1
               FROM public.room_members membership
               WHERE membership.tenant_id = capture.tenant_id
-                AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+                AND membership.room_id = access_room.id
                 AND membership.actor_id = $3::text
                 AND NOT EXISTS (
                     SELECT 1
                     FROM public.room_member_states departed
-                    WHERE departed.room_id = capture.room_id
+                    WHERE departed.room_id = membership.room_id
                       AND departed.actor_id = membership.actor_id
                       AND departed.participation_epoch_id = membership.membership_epoch_id
                       AND departed.left_at IS NOT NULL

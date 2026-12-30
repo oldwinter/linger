@@ -437,6 +437,39 @@ ORDER BY source_date DESC, id DESC
 LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: ListOwnerFinalizedMeetingsInRange :many
+WITH member_rooms AS MATERIALIZED (
+    SELECT room.id, room.parent_room_id
+    FROM public.room_members membership
+    JOIN public.rooms room
+      ON room.id = membership.room_id
+     AND room.tenant_id = membership.tenant_id
+    WHERE membership.actor_id = sqlc.arg(owner_actor_id)::text
+      AND membership.tenant_id = sqlc.arg(tenant_id)::text
+      AND room.deleted_at IS NULL
+      AND room.deletion_started_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.room_member_states departed
+          WHERE departed.room_id = membership.room_id
+            AND departed.actor_id = membership.actor_id
+            AND departed.participation_epoch_id = membership.membership_epoch_id
+            AND departed.left_at IS NOT NULL
+      )
+),
+accessible_rooms AS (
+    SELECT mr.id AS room_id
+    FROM member_rooms mr
+    WHERE mr.parent_room_id IS NULL
+    UNION ALL
+    SELECT thread.id AS room_id
+    FROM member_rooms mr
+    JOIN public.rooms thread
+      ON thread.parent_room_id = mr.id
+     AND thread.parent_room_id IS NOT NULL
+     AND thread.tenant_id = sqlc.arg(tenant_id)::text
+     AND thread.deleted_at IS NULL
+     AND thread.deletion_started_at IS NULL
+)
 SELECT
     capture.id,
     capture.room_id,
@@ -448,17 +481,11 @@ SELECT
         END,
         ''
     )::text AS title
-FROM public.capture_sessions capture
-JOIN public.rooms room
-  ON room.id = capture.room_id
- AND room.tenant_id = capture.tenant_id
- AND room.deleted_at IS NULL
-JOIN public.room_members membership
-  ON membership.tenant_id = capture.tenant_id
- AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
- AND membership.actor_id = sqlc.arg(owner_actor_id)::text
-WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
-  AND capture.status = 'finalized'
+FROM accessible_rooms accessible
+JOIN public.capture_sessions capture
+  ON capture.room_id = accessible.room_id
+ AND capture.tenant_id = sqlc.arg(tenant_id)::text
+WHERE capture.status = 'finalized'
   AND capture.hidden_at IS NULL
   AND NOT EXISTS (
       SELECT 1
@@ -482,21 +509,20 @@ WITH member_rooms AS MATERIALIZED (
     WHERE membership.tenant_id = sqlc.arg(tenant_id)::text
       AND membership.actor_id = sqlc.arg(owner_actor_id)::text
       AND room.deleted_at IS NULL
+      AND room.deletion_started_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.room_member_states departed
+          WHERE departed.room_id = membership.room_id
+            AND departed.actor_id = membership.actor_id
+            AND departed.participation_epoch_id = membership.membership_epoch_id
+            AND departed.left_at IS NOT NULL
+      )
 ),
 accessible_capture_rooms AS (
     SELECT mr.id AS room_id
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
-    UNION ALL
-    SELECT mr.id AS room_id
-    FROM member_rooms mr
-    WHERE mr.parent_room_id IS NOT NULL
-      AND NOT EXISTS (
-          SELECT 1
-          FROM public.rooms parent
-          WHERE parent.id = mr.parent_room_id
-            AND parent.deleted_at IS NULL
-      )
     UNION ALL
     SELECT thread.id AS room_id
     FROM member_rooms mr
@@ -505,6 +531,7 @@ accessible_capture_rooms AS (
      AND thread.parent_room_id IS NOT NULL
      AND thread.tenant_id = sqlc.arg(tenant_id)::text
      AND thread.deleted_at IS NULL
+     AND thread.deletion_started_at IS NULL
 )
 SELECT activity_date::date AS activity_date, count(*)::bigint AS event_count
 FROM (
