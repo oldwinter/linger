@@ -103,19 +103,13 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		msg := "Failed to encode upstream request."
-		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", msg)
-		} else {
-			writeSSEErrorEvent(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", msg)
-		}
-		s.recordRequestMetric(started, "chat", model.ID, boundary, http.StatusInternalServerError, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+	upCtx, resp, offload, headerTimedOut, handled, err := s.forwardChatOrMeshOffload(
+		upCtx, r.Context(), cancelUpstream, cw, protoOpenAIChat, sseHeadersSent,
+		prepared, payload, stream, started, "chat", boundary, int64(len(rawBody)),
+	)
+	if handled {
 		return
 	}
-
-	resp, headerTimedOut, err := forwardUpstreamChatRequestWithTimeout(upCtx, cancelUpstream, s.httpClient, model, encoded, s.upstreamIdleTimeout)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
@@ -141,6 +135,9 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if offload != nil {
+		defer offload.Close()
+	}
 	omlxAbort := newOMLXStreamAbort(upCtx, s.httpClient, model, resp)
 	defer omlxAbort.Disarm()
 
@@ -245,6 +242,9 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 		sseHeadersSent = true
+		if offload != nil {
+			_ = cw.Flush()
+		}
 	}
 
 	var (
@@ -505,16 +505,24 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		if idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(streamErr)) {
 			state = "failed"
 			status = http.StatusGatewayTimeout
-			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_timeout", "Local model stream timed out waiting for data.")
 		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		} else {
 			state = "failed"
 			status = http.StatusBadGateway
+		}
+		if offload != nil {
+			s.finishOffloadedStreamError(r.Context(), offload, cw, started, "chat", model.ID, boundary, status, firstTokenAt, promptTok, compTok, int64(len(rawBody)))
+			return
+		}
+		if status == http.StatusGatewayTimeout {
+			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_timeout", "Local model stream timed out waiting for data.")
+		} else if !clientCancelled {
 			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_stream_error", streamErr.Error())
 		}
 	} else {
+		offload.RecordSuccess(s.now())
 		if err := flushBufferedTools(true); err != nil {
 			streamErr = err
 		}
