@@ -54,15 +54,15 @@ func resolveReference(path, stateDir string) (directoryReference, bool) {
 		slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
 		return directoryReference{}, false
 	}
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil || filepath.Dir(real) == real || pathWithinRoot(stateDir, real) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || filepath.Dir(resolved) == resolved || pathWithinRoot(stateDir, resolved) {
 		return directoryReference{}, false
 	}
-	info, err := os.Lstat(real)
+	info, err := os.Lstat(resolved)
 	if err != nil || !info.IsDir() {
 		return directoryReference{}, false
 	}
-	return directoryReference{Path: real, ID: referenceID(real, info)}, true
+	return directoryReference{Path: resolved, ID: referenceID(resolved, info)}, true
 }
 
 type reuseScan struct {
@@ -128,17 +128,17 @@ func (l *Library) scanReferences(ctx context.Context, refs []directoryReference)
 func (s *reuseScan) scanRoot(ctx context.Context, ref directoryReference) bool {
 	// Pin the chosen directory, including across daemon restarts. Never follow
 	// a replacement directory or a symlink substituted since registration.
-	real, err := filepath.EvalSymlinks(ref.Path)
-	if err != nil || real != ref.Path {
+	resolved, err := filepath.EvalSymlinks(ref.Path)
+	if err != nil || resolved != ref.Path {
 		return false
 	}
-	root, err := os.OpenRoot(real)
+	root, err := os.OpenRoot(resolved)
 	if err != nil {
 		return false
 	}
 	defer root.Close()
 	info, err := root.Stat(".")
-	if err != nil || referenceID(real, info) != ref.ID {
+	if err != nil || referenceID(resolved, info) != ref.ID {
 		return false
 	}
 	return s.walk(ctx, root, ref, ".", 0)

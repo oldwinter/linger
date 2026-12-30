@@ -59,6 +59,7 @@ func reuseTestRequest(t *testing.T, h http.Handler, req reuseRequest, status int
 	return reply.Data
 }
 
+// TestReuseDirectoryIdentityAndRetention checks physical identity, managed precedence and non-destructive removal.
 func TestReuseDirectoryIdentityAndRetention(t *testing.T) {
 	lib := New(Options{StateDirectory: t.TempDir()})
 	defer lib.Close()
@@ -120,6 +121,7 @@ func TestReuseDirectoryIdentityAndRetention(t *testing.T) {
 	}
 }
 
+// TestReuseDirectoryConfinement rejects escaped paths and replaced roots.
 func TestReuseDirectoryConfinement(t *testing.T) {
 	lib := New(Options{StateDirectory: t.TempDir()})
 	defer lib.Close()
@@ -156,6 +158,7 @@ func TestReuseDirectoryConfinement(t *testing.T) {
 	}
 }
 
+// TestReuseDirectoryHuggingFaceAndMLX accepts confined cache links and groups model shards.
 func TestReuseDirectoryHuggingFaceAndMLX(t *testing.T) {
 	root := t.TempDir()
 	lib := New(Options{StateDirectory: t.TempDir()})

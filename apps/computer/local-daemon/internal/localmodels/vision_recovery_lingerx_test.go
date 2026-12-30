@@ -13,6 +13,7 @@ import (
 	"time"
 )
 
+// TestVisionRecoveryManagedLoad exercises release and consent against a local managed backend.
 func TestVisionRecoveryManagedLoad(t *testing.T) {
 	for _, scenario := range []string{"confirm", "cancel", "unload-failed", "arbiter", "projector", "unsupported", "stale", "unrelated"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -47,10 +48,10 @@ func TestVisionRecoveryManagedLoad(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "/unload"):
 					unloads.Add(1)
 					if scenario == "unload-failed" {
-						w.WriteHeader(500)
+						w.WriteHeader(http.StatusInternalServerError)
 						return
 					}
-					w.WriteHeader(202)
+					w.WriteHeader(http.StatusAccepted)
 				case strings.HasSuffix(r.URL.Path, "/load"):
 					loads.Add(1)
 					if r.ContentLength != 0 {
@@ -64,7 +65,7 @@ func TestVisionRecoveryManagedLoad(t *testing.T) {
 						_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
 						return
 					}
-					w.WriteHeader(503)
+					w.WriteHeader(http.StatusServiceUnavailable)
 					code := "metal_oom"
 					if scenario == "projector" {
 						code = "mmproj_load_failed"
@@ -75,7 +76,7 @@ func TestVisionRecoveryManagedLoad(t *testing.T) {
 					_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message":"private-target oom"}}`, code)
 				case strings.Contains(r.URL.Path, "/completions") || strings.Contains(r.URL.Path, "/responses"):
 					cloud.Add(1)
-					w.WriteHeader(500)
+					w.WriteHeader(http.StatusInternalServerError)
 				default:
 					_, _ = fmt.Fprint(w, "{}")
 				}
