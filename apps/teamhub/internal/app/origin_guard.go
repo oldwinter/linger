@@ -29,13 +29,35 @@ func extractSingleOrigin(h http.Header) (origin string, present bool, multiple b
 	}
 }
 
+// hasCrossSiteFetchMetadata reports whether Fetch Metadata headers indicate a
+// cross-site browser request or an ambiguous/malformed Sec-Fetch-Site header
+// (duplicate header lines, comma-joined lists, or non-standard tokens).
+// Absent Sec-Fetch-Site headers return false so non-browser clients continue
+// working.
+func hasCrossSiteFetchMetadata(h http.Header) bool {
+	vals := h.Values("Sec-Fetch-Site")
+	if len(vals) == 0 {
+		return false
+	}
+	if len(vals) > 1 {
+		return true
+	}
+	v := strings.TrimSpace(vals[0])
+	if strings.EqualFold(v, "same-origin") ||
+		strings.EqualFold(v, "same-site") ||
+		strings.EqualFold(v, "none") {
+		return false
+	}
+	return true
+}
+
 func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	rawOrigin, present, multiple := extractSingleOrigin(r.Header)
 	if !present {
-		return true
+		return !hasCrossSiteFetchMetadata(r.Header)
 	}
 	if multiple {
 		return false
@@ -123,7 +145,7 @@ func forwardedProtoTrustedHop(r *http.Request) string {
 // (:80 for http, :443 for https) so explicit default ports compare equal.
 func canonicalOriginHost(scheme, host string) (string, bool) {
 	trimmed := strings.TrimSpace(host)
-	if trimmed == "" {
+	if trimmed == "" || strings.HasSuffix(trimmed, ":") {
 		return "", false
 	}
 	schemeLower := strings.ToLower(scheme)
@@ -137,6 +159,13 @@ func canonicalOriginHost(scheme, host string) (string, bool) {
 		return "", false
 	}
 	port := parsed.Port()
+	if port != "" {
+		strictPort, ok := config.ParseStrictPort(port)
+		if !ok {
+			return "", false
+		}
+		port = strictPort
+	}
 	if (schemeLower == "http" && port == "80") || (schemeLower == "https" && port == "443") {
 		port = ""
 	}

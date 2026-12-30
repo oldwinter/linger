@@ -229,6 +229,9 @@ func (a *App) acceptEnterpriseMemberInvitation(c *gin.Context) {
 	if !a.requireEnterpriseServiceReady(c) {
 		return
 	}
+	if !a.requireJSONContentType(c) {
+		return
+	}
 	var req acceptEnterpriseInvitationRequest
 	if err := decodeJSON(c, &req); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "request body must contain invite_token and optional display_name/password")

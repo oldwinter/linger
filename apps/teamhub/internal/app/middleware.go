@@ -76,6 +76,8 @@ var traceparentPattern = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-[
 // request logs and the login failure count both use it.
 const clientAddressKey = "client_address"
 
+const maxXForwardedForBytes = 8192
+
 // clientAddress returns the connecting peer and the client the request came
 // from. X-Forwarded-For counts only when the peer is a trusted proxy, and the
 // client is the nearest untrusted address in the chain.
@@ -84,37 +86,51 @@ func clientAddress(r *http.Request, trusted []netip.Prefix) (peer, client string
 	if err != nil {
 		peer = r.RemoteAddr
 	}
-	peerIP, _ := netip.ParseAddr(peer)
+	peerIP, parseErr := netip.ParseAddr(strings.Trim(strings.TrimSpace(peer), "[]"))
+	if parseErr == nil {
+		peerIP = peerIP.Unmap()
+		peer = peerIP.String()
+	}
 	client = peer
 	isTrusted := func(ip netip.Addr) bool {
+		unmapped := ip.Unmap()
 		for _, prefix := range trusted {
-			if prefix.Contains(ip) {
+			if prefix.Contains(ip) || prefix.Contains(unmapped) {
 				return true
 			}
 		}
 		return false
 	}
-	forwarded := r.Header.Get("X-Forwarded-For")
-	if peerIP.IsValid() && isTrusted(peerIP) && len(forwarded) <= 8192 && forwarded != "" {
-		chain := strings.Split(forwarded, ",")
-		valid := true
-		for _, value := range chain {
-			if _, err := netip.ParseAddr(strings.TrimSpace(value)); err != nil {
-				valid = false
-				break
-			}
+	forwardedLines := r.Header.Values("X-Forwarded-For")
+	if !peerIP.IsValid() || !isTrusted(peerIP) || len(forwardedLines) == 0 {
+		return peer, client
+	}
+	totalLen := 0
+	for i, line := range forwardedLines {
+		if i > 0 {
+			totalLen += 2
 		}
-		if valid {
-			for i := len(chain) - 1; i >= 0; i-- {
-				ip, _ := netip.ParseAddr(strings.TrimSpace(chain[i]))
-				client = ip.String()
-				if !isTrusted(ip) {
-					break
-				}
+		totalLen += len(line)
+		if totalLen > maxXForwardedForBytes {
+			return peer, peer
+		}
+	}
+	resolved := peer
+	for lineIdx := len(forwardedLines) - 1; lineIdx >= 0; lineIdx-- {
+		chain := strings.Split(forwardedLines[lineIdx], ",")
+		for hopIdx := len(chain) - 1; hopIdx >= 0; hopIdx-- {
+			hopIP, hopErr := netip.ParseAddr(strings.TrimSpace(chain[hopIdx]))
+			if hopErr != nil || hopIP.Zone() != "" {
+				return peer, peer
+			}
+			hopIP = hopIP.Unmap()
+			resolved = hopIP.String()
+			if !isTrusted(hopIP) {
+				return peer, resolved
 			}
 		}
 	}
-	return peer, client
+	return peer, resolved
 }
 
 func requestOriginFields(r *http.Request, peer, client string) []any {

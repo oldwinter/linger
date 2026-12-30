@@ -490,3 +490,115 @@ func TestDocumentPreviewRejectsNonCanonicalIPv4IPv4MappedIPv6AndFragments(t *tes
 		})
 	}
 }
+
+func TestParseStrictPortAndLeadingZeroOriginPortsRejected(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"1", "1", true},
+		{"80", "80", true},
+		{"443", "443", true},
+		{"3000", "3000", true},
+		{"8443", "8443", true},
+		{"65535", "65535", true},
+		{"", "", false},
+		{"0", "", false},
+		{"00", "", false},
+		{"080", "", false},
+		{"0443", "", false},
+		{"03000", "", false},
+		{"+3000", "", false},
+		{"-3000", "", false},
+		{" 80", "", false},
+		{"80 ", "", false},
+		{"65536", "", false},
+		{"999999", "", false},
+		{"\uff18\uff10", "", false},
+		{"\u0663\u0660\u0660\u0660", "", false},
+	} {
+		got, ok := ParseStrictPort(tc.raw)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("ParseStrictPort(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// Leading-zero loopback alias must never report as a distinct preview origin.
+	leadingZeroSamePort := Config{
+		PublicWebURL:                "http://localhost:3000",
+		DocumentPreviewPublicOrigin: "http://localhost:03000",
+	}
+	if leadingZeroSamePort.HasDistinctDocumentPreviewOrigin() {
+		t.Fatal("HasDistinctDocumentPreviewOrigin(localhost:3000 vs localhost:03000) = true, want false")
+	}
+
+	badPortOrigins := []string{
+		"http://[::1]:03000",
+		"http://[::1]:080",
+		"https://preview.other-domain.net:0443",
+		"http://198.51.100.10:+3000",
+		"http://198.51.100.10:0",
+		"http://localhost:03000",
+	}
+	for _, origin := range badPortOrigins {
+		t.Run("reject_"+origin, func(t *testing.T) {
+			if got, err := ParseOrigin(origin); err == nil {
+				t.Fatalf("ParseOrigin(%q) = %q, want error", origin, got)
+			}
+			for _, web := range []string{"http://localhost:3000", "https://app.example.com"} {
+				cfg := Config{
+					PublicWebURL:                web,
+					CORSAllowedOrigins:          []string{web},
+					DocumentPreviewPublicOrigin: origin,
+				}
+				if cfg.DocumentPreviewOriginIsIsolated() {
+					t.Fatalf("DocumentPreviewOriginIsIsolated(web=%q, preview=%q) = true, want false", web, origin)
+				}
+				if cfg.HasDistinctDocumentPreviewOrigin() {
+					t.Fatalf("HasDistinctDocumentPreviewOrigin(web=%q, preview=%q) = true, want false", web, origin)
+				}
+			}
+
+			clearTeamHubEnvironment(t)
+			t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+			t.Setenv("WEB_PUBLIC_ORIGIN", "http://localhost:3000")
+			t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", origin)
+			if cfg, err := Load(); err == nil {
+				t.Fatalf("Load() unexpectedly accepted TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN=%q -> %q", origin, cfg.DocumentPreviewPublicOrigin)
+			}
+		})
+	}
+
+	// Benign canonical ports continue passing Load() and isolation checks.
+	for _, tc := range []struct {
+		web      string
+		preview  string
+		wantPrev string
+		isolated bool
+	}{
+		{"http://localhost:3000", "http://[::1]:41234", "http://[::1]:41234", true},
+		{"https://app.example.com:443", "https://preview.other-domain.net:443", "https://preview.other-domain.net", true},
+		{"http://app.example.com:80", "http://preview.other-domain.net:80", "http://preview.other-domain.net", true},
+		{"https://app.example.com", "https://preview.other-domain.net:8443", "https://preview.other-domain.net:8443", true},
+	} {
+		t.Run("benign_port_"+tc.preview, func(t *testing.T) {
+			clearTeamHubEnvironment(t)
+			t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+			t.Setenv("WEB_PUBLIC_ORIGIN", tc.web)
+			t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", tc.preview)
+			t.Setenv("LIVEKIT_API_KEY", "lk_prod_test_key")
+			t.Setenv("LIVEKIT_API_SECRET", "lk_prod_test_secret_1234567890")
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(web=%q, preview=%q) error = %v", tc.web, tc.preview, err)
+			}
+			if cfg.DocumentPreviewPublicOrigin != tc.wantPrev {
+				t.Fatalf("DocumentPreviewPublicOrigin = %q, want %q", cfg.DocumentPreviewPublicOrigin, tc.wantPrev)
+			}
+			if cfg.DocumentPreviewOriginIsIsolated() != tc.isolated {
+				t.Fatalf("DocumentPreviewOriginIsIsolated() = %v, want %v", cfg.DocumentPreviewOriginIsIsolated(), tc.isolated)
+			}
+		})
+	}
+}

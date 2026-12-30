@@ -204,7 +204,13 @@ func requestHostMatchesOrigin(r *http.Request, origin string) bool {
 		defaultPort = "443"
 	}
 	effectiveOriginPort := parsedOrigin.Port()
-	if effectiveOriginPort == "" {
+	if effectiveOriginPort != "" {
+		strictOriginPort, portOK := config.ParseStrictPort(effectiveOriginPort)
+		if !portOK {
+			return false
+		}
+		effectiveOriginPort = strictOriginPort
+	} else {
 		effectiveOriginPort = defaultPort
 	}
 	effectiveReqPort := defaultPort
@@ -219,8 +225,8 @@ func splitRequestHostPort(rawHost string) (host, port string, hasPort, ok bool) 
 		return "", "", false, false
 	}
 	if h, p, err := net.SplitHostPort(rawHost); err == nil {
-		portNum, portErr := strconv.Atoi(p)
-		if portErr != nil || portNum < 1 || portNum > 65535 {
+		strictPort, portOK := config.ParseStrictPort(p)
+		if !portOK {
 			return "", "", false, false
 		}
 		if strings.HasPrefix(rawHost, "[") {
@@ -232,7 +238,7 @@ func splitRequestHostPort(rawHost string) (host, port string, hasPort, ok bool) 
 				return "", "", false, false
 			}
 		}
-		return h, p, true, true
+		return h, strictPort, true, true
 	}
 	if strings.HasPrefix(rawHost, "[") || strings.HasSuffix(rawHost, "]") {
 		if !strings.HasPrefix(rawHost, "[") || !strings.HasSuffix(rawHost, "]") {
@@ -313,6 +319,7 @@ func writeDocumentPreviewHeadersWithConfig(c *gin.Context, content immutableObje
 	// enforce COOP, Referrer-Policy, nosniff, Permissions-Policy, and a
 	// defense-in-depth Content-Security-Policy (including frame-ancestors) even
 	// when serving from a dedicated isolated preview origin.
+	c.Writer.Header().Del("Access-Control-Allow-Credentials")
 	c.Header("Access-Control-Allow-Origin", "null")
 	c.Header("Cross-Origin-Opener-Policy", "same-origin")
 	c.Header("Cross-Origin-Resource-Policy", "cross-origin")
