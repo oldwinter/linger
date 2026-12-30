@@ -226,6 +226,18 @@ it("allows Personal Vocabulary & Languages routes and rejects PUT, mutations on 
   }
 });
 
+function extractLocalComputerSchemaProperties(domainYaml: string): string[] {
+  const normalizedYaml = domainYaml.replace(/\r\n?/gu, "\n");
+  const schemaMatch = normalizedYaml.match(
+    /^ {4}LocalComputer:\n([\s\S]*?)^ {4}LocalComputerPage:/mu,
+  );
+  expect(schemaMatch).not.toBeNull();
+  const propertiesSection = schemaMatch![1]!;
+  return [...propertiesSection.matchAll(/^ {8}([a-z][a-z0-9_]*):/gmu)].map(
+    (m) => m[1]!,
+  );
+}
+
 it("allows strictly read-only GET /v0/tenants/:tenantId/local-computers and proves schema carries zero secret fields", () => {
   expect(isAllowedV0Route("GET", "/v0/tenants/ten_1/local-computers")).toBe(
     true,
@@ -265,14 +277,15 @@ it("allows strictly read-only GET /v0/tenants/:tenantId/local-computers and prov
     path.join(repoRoot, "contracts/openapi/components/domain.yaml"),
     "utf8",
   );
-  const schemaMatch = domainYaml.match(
-    /^ {4}LocalComputer:\n([\s\S]*?)^ {4}LocalComputerPage:/m,
+  const topLevelProps = extractLocalComputerSchemaProperties(domainYaml);
+  const lfDomainYaml = domainYaml.replace(/\r\n?/gu, "\n");
+  const crlfDomainYaml = lfDomainYaml.replace(/\n/gu, "\r\n");
+  expect(extractLocalComputerSchemaProperties(lfDomainYaml)).toEqual(
+    topLevelProps,
   );
-  expect(schemaMatch).not.toBeNull();
-  const propertiesSection = schemaMatch![1]!;
-  const topLevelProps = [
-    ...propertiesSection.matchAll(/^ {8}([a-z][a-z0-9_]*):/gm),
-  ].map((m) => m[1]!);
+  expect(extractLocalComputerSchemaProperties(crlfDomainYaml)).toEqual(
+    topLevelProps,
+  );
   expect(topLevelProps).toEqual([
     "platform",
     "computer_id",

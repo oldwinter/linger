@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -130,7 +131,7 @@ func TestBoundedConcurrentCaptureAndClear(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		wg.Go(func() {
 			for j := 0; j < 380; j++ {
-				l.record(Event{ID: time.Now().String(), owner: "a", Received: 1})
+				l.record(Event{ID: fmt.Sprintf("ev-%d-%d", i, j), owner: "a", Received: 1})
 				if j%100 == 0 {
 					l.Snapshot("a")
 				}
