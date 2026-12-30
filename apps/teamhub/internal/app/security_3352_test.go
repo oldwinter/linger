@@ -645,3 +645,159 @@ func TestDocumentPreviewStripsAllowCredentialsOnMainAndIsolatedListeners(t *test
 		t.Fatalf("isolated preview leaked Access-Control-Allow-Credentials=%q", got)
 	}
 }
+
+func TestIPv4MappedTrustedProxyCIDRMatching(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		trusted    []string
+		remoteAddr string
+		xffLines   []string
+		wantPeer   string
+		wantClient string
+	}{
+		{
+			name:       "mapped_cidr_matches_mapped_peer",
+			trusted:    []string{"::ffff:127.0.0.1/128"},
+			remoteAddr: "[::ffff:127.0.0.1]:8080",
+			xffLines:   []string{"192.0.2.12"},
+			wantPeer:   "127.0.0.1",
+			wantClient: "192.0.2.12",
+		},
+		{
+			name:       "ipv4_cidr_matches_mapped_peer",
+			trusted:    []string{"127.0.0.0/8"},
+			remoteAddr: "[::ffff:127.0.0.1]:8080",
+			xffLines:   []string{"192.0.2.12"},
+			wantPeer:   "127.0.0.1",
+			wantClient: "192.0.2.12",
+		},
+		{
+			name:       "mapped_cidr_strips_mapped_hop_in_single_header",
+			trusted:    []string{"::ffff:127.0.0.1/128"},
+			remoteAddr: "[::ffff:127.0.0.1]:8080",
+			xffLines:   []string{"192.0.2.12, ::ffff:127.0.0.1"},
+			wantPeer:   "127.0.0.1",
+			wantClient: "192.0.2.12",
+		},
+		{
+			name:       "mapped_cidr_strips_mapped_hop_in_dual_headers",
+			trusted:    []string{"::ffff:127.0.0.1/128"},
+			remoteAddr: "[::ffff:127.0.0.1]:8080",
+			xffLines:   []string{"192.0.2.12", "::ffff:127.0.0.1"},
+			wantPeer:   "127.0.0.1",
+			wantClient: "192.0.2.12",
+		},
+		{
+			name:       "mapped_cidr_matches_plain_ipv4_peer_and_hop",
+			trusted:    []string{"::ffff:127.0.0.1/128"},
+			remoteAddr: "127.0.0.1:8080",
+			xffLines:   []string{"192.0.2.12, 127.0.0.1"},
+			wantPeer:   "127.0.0.1",
+			wantClient: "192.0.2.12",
+		},
+		{
+			name:       "mapped_untrusted_client_hop_normalizes_on_return",
+			trusted:    []string{"::ffff:127.0.0.1/128"},
+			remoteAddr: "[::ffff:127.0.0.1]:8080",
+			xffLines:   []string{"::ffff:192.0.2.12, ::ffff:127.0.0.1"},
+			wantPeer:   "127.0.0.1",
+			wantClient: "192.0.2.12",
+		},
+		{
+			name:       "broad_ipv6_default_route_does_not_trust_plain_ipv4_peer",
+			trusted:    []string{"::/0"},
+			remoteAddr: "192.0.2.50:8080",
+			xffLines:   []string{"198.51.100.7"},
+			wantPeer:   "192.0.2.50",
+			wantClient: "192.0.2.50",
+		},
+	} {
+		t.Run("clientAddress_"+tc.name, func(t *testing.T) {
+			prefixes := make([]netip.Prefix, 0, len(tc.trusted))
+			for _, cidr := range tc.trusted {
+				prefixes = append(prefixes, netip.MustParsePrefix(cidr))
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v0/auth/login", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Header["X-Forwarded-For"] = tc.xffLines
+			gotPeer, gotClient := clientAddress(req, prefixes)
+			if gotPeer != tc.wantPeer || gotClient != tc.wantClient {
+				t.Fatalf("clientAddress() = (peer=%q, client=%q), want (%q, %q)", gotPeer, gotClient, tc.wantPeer, tc.wantClient)
+			}
+		})
+	}
+
+	// Verify X-Forwarded-Proto trust check honors ::ffff:127.0.0.1/128 and 127.0.0.0/8.
+	for _, tc := range []struct {
+		name       string
+		trusted    []string
+		remoteAddr string
+		want       bool
+	}{
+		{"mapped_cidr_mapped_peer", []string{"::ffff:127.0.0.1/128"}, "[::ffff:127.0.0.1]:8080", true},
+		{"ipv4_cidr_mapped_peer", []string{"127.0.0.0/8"}, "[::ffff:127.0.0.1]:8080", true},
+		{"mapped_cidr_ipv4_peer", []string{"::ffff:127.0.0.1/128"}, "127.0.0.1:8080", true},
+		{"mapped_cidr_rejects_other_mapped_peer", []string{"::ffff:127.0.0.1/128"}, "[::ffff:198.51.100.2]:8080", false},
+		{"broad_ipv6_rejects_plain_ipv4_peer", []string{"::/0"}, "192.0.2.50:8080", false},
+	} {
+		t.Run("forwardedProto_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+			req.Host = "internal.example.net"
+			req.RemoteAddr = tc.remoteAddr
+			req.Header.Set("X-Forwarded-Proto", "https")
+			if got := isTrustedProxyRequest(req, tc.trusted); got != tc.want {
+				t.Fatalf("isTrustedProxyRequest(%q, %v) = %v, want %v", tc.remoteAddr, tc.trusted, got, tc.want)
+			}
+			if got := originMatchesRequestAuthority(req, "https://internal.example.net", tc.trusted); got != tc.want {
+				t.Fatalf("originMatchesRequestAuthority(%q, %v) = %v, want %v", tc.remoteAddr, tc.trusted, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalOriginHostRejectsPortWhitespaceAndLeadingZeros(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		scheme string
+		host   string
+	}{
+		{"trailing_space_port", "http", "localhost:80 "},
+		{"space_before_port", "http", "localhost: 80"},
+		{"leading_space_host", "http", " localhost:80"},
+		{"trailing_space_https_port", "https", "preview.other-domain.net:443 "},
+		{"leading_zero_port", "http", "localhost:080"},
+		{"trailing_tab_port", "http", "localhost:80\t"},
+		{"unicode_nbsp_port", "http", "localhost:80\u00a0"},
+		{"control_char_port", "http", "localhost:80\r"},
+		{"ipv6_trailing_space_port", "http", "[::1]:80 "},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if got, ok := canonicalOriginHost(tc.scheme, tc.host); ok || got != "" {
+				t.Fatalf("canonicalOriginHost(%q, %q) = (%q, %v), want (\"\", false)", tc.scheme, tc.host, got, ok)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		scheme string
+		host   string
+		want   string
+	}{
+		{"http_default_port", "http", "localhost:80", "localhost"},
+		{"https_default_port", "https", "app.example.com:443", "app.example.com"},
+		{"http_non_default_port", "http", "localhost:3000", "localhost:3000"},
+		{"ipv6_http_default_port", "http", "[::1]:80", "[::1]"},
+	} {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			got, ok := canonicalOriginHost(tc.scheme, tc.host)
+			if !ok || got != tc.want {
+				t.Fatalf("canonicalOriginHost(%q, %q) = (%q, %v), want (%q, true)", tc.scheme, tc.host, got, ok, tc.want)
+			}
+		})
+	}
+}

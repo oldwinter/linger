@@ -78,6 +78,34 @@ const clientAddressKey = "client_address"
 
 const maxXForwardedForBytes = 8192
 
+// addrMatchesTrustedPrefix reports whether ip falls within prefix, matching
+// IPv4-mapped IPv6 addresses against both IPv6 and IPv4 trusted proxy CIDRs
+// and IPv4 addresses against IPv4-mapped IPv6 CIDRs.
+func addrMatchesTrustedPrefix(ip netip.Addr, prefix netip.Prefix) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	if prefix.Contains(ip) {
+		return true
+	}
+	if ip.Is4In6() {
+		return prefix.Contains(ip.Unmap())
+	}
+	if ip.Is4() && prefix.Bits() >= 96 && prefix.Addr().Is4In6() {
+		return prefix.Contains(netip.AddrFrom16(ip.As16()))
+	}
+	return false
+}
+
+func isTrustedProxyAddr(ip netip.Addr, trusted []netip.Prefix) bool {
+	for _, prefix := range trusted {
+		if addrMatchesTrustedPrefix(ip, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // clientAddress returns the connecting peer and the client the request came
 // from. X-Forwarded-For counts only when the peer is a trusted proxy, and the
 // client is the nearest untrusted address in the chain.
@@ -88,21 +116,11 @@ func clientAddress(r *http.Request, trusted []netip.Prefix) (peer, client string
 	}
 	peerIP, parseErr := netip.ParseAddr(strings.Trim(strings.TrimSpace(peer), "[]"))
 	if parseErr == nil {
-		peerIP = peerIP.Unmap()
-		peer = peerIP.String()
+		peer = peerIP.Unmap().String()
 	}
 	client = peer
-	isTrusted := func(ip netip.Addr) bool {
-		unmapped := ip.Unmap()
-		for _, prefix := range trusted {
-			if prefix.Contains(ip) || prefix.Contains(unmapped) {
-				return true
-			}
-		}
-		return false
-	}
 	forwardedLines := r.Header.Values("X-Forwarded-For")
-	if !peerIP.IsValid() || !isTrusted(peerIP) || len(forwardedLines) == 0 {
+	if !peerIP.IsValid() || !isTrustedProxyAddr(peerIP, trusted) || len(forwardedLines) == 0 {
 		return peer, client
 	}
 	totalLen := 0
@@ -123,9 +141,8 @@ func clientAddress(r *http.Request, trusted []netip.Prefix) (peer, client string
 			if hopErr != nil || hopIP.Zone() != "" {
 				return peer, peer
 			}
-			hopIP = hopIP.Unmap()
-			resolved = hopIP.String()
-			if !isTrusted(hopIP) {
+			resolved = hopIP.Unmap().String()
+			if !isTrustedProxyAddr(hopIP, trusted) {
 				return peer, resolved
 			}
 		}
