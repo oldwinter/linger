@@ -61,25 +61,29 @@ type Runtime struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu                   sync.RWMutex
-	closed               bool
-	inflight             sync.WaitGroup
-	systemDark           bool
-	osLocale             string
-	httpClient           *http.Client
-	terminalPollInterval time.Duration
-	demo                 *demoState
-	work                 *workActionState
-	createAttempts       map[string]*pendingHelperCreateAttempt
-	handoffAttempts      map[string]*pendingGoalHandoffAttempt
-	activeVoice          *activeVoiceLease
-	nextVoiceLeaseID     uint64
-	demoEdgeFenceGen     atomic.Uint64
-	demoEdgeEmitMu       sync.Mutex
-	demoEdgeStreamMu     sync.Mutex
-	demoEdgeStream       *demoEdgeStreamHandle
-	nextDemoEdgeStreamID uint64
-	stopOnce             sync.Once
+	mu                        sync.RWMutex
+	closed                    bool
+	inflight                  sync.WaitGroup
+	systemDark                bool
+	osLocale                  string
+	httpClient                *http.Client
+	terminalPollInterval      time.Duration
+	demo                      *demoState
+	demoSessionGen            uint64
+	work                      *workActionState
+	createAttempts            map[string]*pendingHelperCreateAttempt
+	handoffAttempts           map[string]*pendingGoalHandoffAttempt
+	activeVoice               *activeVoiceLease
+	nextVoiceLeaseID          uint64
+	demoEdgeFenceGen          atomic.Uint64
+	demoEdgeStreamMu          sync.Mutex
+	demoEdgeStreamClosed      bool
+	demoEdgeStream            *demoEdgeStreamHandle
+	demoEdgePump              *demoEdgeStreamPump
+	demoEdgeProducersInFlight int
+	demoEdgeProducerWG        sync.WaitGroup
+	nextDemoEdgeStreamID      uint64
+	stopOnce                  sync.Once
 }
 
 // Start boots the Linger shared Go core from JSON StartConfig and attaches host.
@@ -302,6 +306,7 @@ func (r *Runtime) Stop() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
+		r.demoSessionGen++
 		var prevLeaseCancel context.CancelFunc
 		if r.activeVoice != nil {
 			prevLeaseCancel = r.activeVoice.cancel
@@ -311,7 +316,7 @@ func (r *Runtime) Stop() error {
 		if prevLeaseCancel != nil {
 			prevLeaseCancel()
 		}
-		r.cancelDemoEdgeStream(true)
+		r.closeDemoEdgeStreams()
 
 		r.baseCancel()
 		r.inflight.Wait()
@@ -624,7 +629,11 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	defer cancel()
 
 	session := r.store.OutboxSession()
-	scoped := workspaceAction(req.Type) && !r.hasDemo()
+	r.mu.RLock()
+	demoAtStart := r.demo != nil
+	demoGenAtStart := r.demoSessionGen
+	r.mu.RUnlock()
+	scoped := workspaceAction(req.Type) && !demoAtStart
 	stamp := workspaceStamp{wire.Scope, wire.Generation}
 	if req.Type == "voice.refreshToken" && !r.hasDemo() {
 		data, code, err := r.dispatchVoiceRefreshToken(ctx, req.Payload, stamp)
@@ -680,6 +689,10 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 		ctx, release = session.Bind(ctx)
 		defer release()
 	}
+	ctx = withDemoSessionSnapshot(ctx, demoSessionSnapshot{
+		inDemo:     demoAtStart,
+		sessionGen: demoGenAtStart,
+	})
 	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
 	if scoped {
 		current := r.store.OutboxSession()
@@ -729,12 +742,29 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.demo == nil {
 			r.demo = newDemoState()
 		}
+		r.demoSessionGen++
 		var prevLeaseCancel context.CancelFunc
 		if r.activeVoice != nil {
 			prevLeaseCancel = r.activeVoice.cancel
 			r.activeVoice = nil
 		}
+		var prevDemoStreamCancel context.CancelFunc
+		r.demoEdgeStreamMu.Lock()
+		r.demoEdgeFenceGen.Add(1)
+		if handle := r.demoEdgeStream; handle != nil {
+			handle.superseded = true
+			prevDemoStreamCancel = handle.cancel
+			r.demoEdgeStream = nil
+		}
+		if r.demoEdgePump != nil {
+			r.demoEdgePump.queue = nil
+			r.demoEdgePump.cond.Broadcast()
+		}
+		r.demoEdgeStreamMu.Unlock()
 		r.mu.Unlock()
+		if prevDemoStreamCancel != nil {
+			prevDemoStreamCancel()
+		}
 		if prevLeaseCancel != nil {
 			prevLeaseCancel()
 		}
@@ -1076,7 +1106,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"connected": true}, "", nil
 
 	case "host.disconnect":
-		r.cancelDemoEdgeStream(true)
+		r.disableDemoIfActive()
 		r.store.Disconnect()
 		r.mu.Lock()
 		r.httpClient = nil
@@ -2419,25 +2449,28 @@ func (r *Runtime) demoRef() *demoState {
 	return d
 }
 
-// disableDemoIfActive atomically clears demo mode and supersedes any active demo
-// edge stream under demoEdgeEmitMu -> r.mu / demoEdgeStreamMu so no demo events
-// can emit after transitioning to a real workspace.
+// disableDemoIfActive atomically clears demo mode, bumps demoSessionGen, and
+// supersedes/purges any active demo edge stream under r.mu -> demoEdgeStreamMu
+// (leaf lock, never held across host callbacks).
 func (r *Runtime) disableDemoIfActive() {
-	r.demoEdgeFenceGen.Add(1)
-	r.demoEdgeEmitMu.Lock()
 	r.mu.Lock()
 	r.demo = nil
+	r.demoSessionGen++
 	r.createAttempts, r.handoffAttempts = nil, nil
-	r.mu.Unlock()
 	var cancelFn context.CancelFunc
 	r.demoEdgeStreamMu.Lock()
+	r.demoEdgeFenceGen.Add(1)
 	if handle := r.demoEdgeStream; handle != nil {
 		handle.superseded = true
 		cancelFn = handle.cancel
 		r.demoEdgeStream = nil
 	}
+	if r.demoEdgePump != nil {
+		r.demoEdgePump.queue = nil
+		r.demoEdgePump.cond.Broadcast()
+	}
 	r.demoEdgeStreamMu.Unlock()
-	r.demoEdgeEmitMu.Unlock()
+	r.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}

@@ -74,7 +74,7 @@ public final class EdgeOfflineStreamController {
         state = beginTx.state
         activeLease = workspace
 
-        if let prevId = beginTx.streamIdToCancel, !prevId.isEmpty {
+        if let prevId = Self.normalizedStreamID(beginTx.streamIdToCancel) {
             let cancelLease = prevLease ?? workspace
             if cancelLease.isCurrent {
                 _ = await bridge.dispatch(
@@ -102,7 +102,7 @@ public final class EdgeOfflineStreamController {
         let decodedStart: EdgeStreamStartDTO? = resp.ok ? (try? resp.data?.decode(EdgeStreamStartDTO.self)) : nil
 
         guard requestSeq == mySeq, workspace.isCurrent, capturedEpoch == epochProvider() else {
-            if let orphanId = decodedStart?.streamId, !orphanId.isEmpty, workspace.isCurrent {
+            if let orphanId = Self.normalizedStreamID(decodedStart?.streamId), workspace.isCurrent {
                 _ = await bridge.dispatch(
                     type: "edge.cancelOfflineEmergencyStream",
                     payload: .object(["stream_id": .string(orphanId)]),
@@ -129,7 +129,7 @@ public final class EdgeOfflineStreamController {
         let startDto = decodedStart ?? EdgeStreamStartDTO(accepted: false)
         let acceptTx = EdgeOfflineStreamGuard.acceptStart(current: state, start: startDto)
         state = acceptTx.state
-        if let orphanId = acceptTx.streamIdToCancel, !orphanId.isEmpty, workspace.isCurrent {
+        if let orphanId = Self.normalizedStreamID(acceptTx.streamIdToCancel), workspace.isCurrent {
             _ = await bridge.dispatch(
                 type: "edge.cancelOfflineEmergencyStream",
                 payload: .object(["stream_id": .string(orphanId)]),
@@ -144,7 +144,7 @@ public final class EdgeOfflineStreamController {
         state = stopTx.state
         // Never dispatch a wildcard cancel while STARTING; the requestSeq bump guarantees
         // any delayed start response cancels its exact orphan stream_id once returned.
-        if let id = stopTx.streamIdToCancel, !id.isEmpty {
+        if let id = Self.normalizedStreamID(stopTx.streamIdToCancel) {
             await dispatchCancel(streamId: id)
         }
     }
@@ -166,7 +166,7 @@ public final class EdgeOfflineStreamController {
             isDemoMode: isDemoMode()
         )
         state = resetTx.state
-        if let id = resetTx.streamIdToCancel, !id.isEmpty {
+        if let id = Self.normalizedStreamID(resetTx.streamIdToCancel) {
             await dispatchCancel(streamId: id)
         }
     }
@@ -184,7 +184,7 @@ public final class EdgeOfflineStreamController {
         )
         state = resetTx.state
         activeLease = workspace
-        if let id = resetTx.streamIdToCancel, !id.isEmpty, let cancelLease = prevLease, cancelLease.isCurrent {
+        if let id = Self.normalizedStreamID(resetTx.streamIdToCancel), let cancelLease = prevLease, cancelLease.isCurrent {
             let bridgeRef = bridge
             Task {
                 _ = await bridgeRef.dispatch(
@@ -208,9 +208,15 @@ public final class EdgeOfflineStreamController {
         )
     }
 
+    private static func normalizedStreamID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     private func dispatchCancel(streamId: String) async {
-        let cleanId = streamId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return }
+        guard let cleanId = Self.normalizedStreamID(streamId) else { return }
         let lease = activeLease ?? workspaceProvider()
         guard let lease, lease.isCurrent else { return }
         _ = await bridge.dispatch(

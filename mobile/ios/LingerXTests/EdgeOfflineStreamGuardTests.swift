@@ -538,8 +538,8 @@ final class EdgeOfflineStreamGuardTests: XCTestCase {
                 grounded: true,
                 citations: manyCitations,
                 handoffMarkdown: String(repeating: "H", count: 32 * 1024),
-                errorMessage: String(repeating: "E", count: 4096),
-                latencyMs: 200
+                latencyMs: 200,
+                errorMessage: String(repeating: "E", count: 4096)
             ),
             currentScope: "ws_cap",
             currentGeneration: 5,
@@ -588,5 +588,110 @@ final class EdgeOfflineStreamGuardTests: XCTestCase {
         XCTAssertEqual(EdgeOfflineStreamGuard.pendingBufferBytes(accepted.state), 0)
         XCTAssertEqual(accepted.state.citations.count, EdgeOfflineStreamGuard.maxCitations)
         XCTAssertLessThanOrEqual(accepted.state.handoffMarkdown.utf8.count, EdgeOfflineStreamGuard.maxHandoffBytes)
+    }
+
+    @MainActor
+    func testWhitespaceOnlyOrphanStreamIDNeverDispatchesCancel() async throws {
+        let stub = EdgeStreamStubBridge()
+        await stub.holdStart(forQuestion: "Prompt WS")
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_1", generation: 2))
+        let leaseBox = EdgeStreamLeaseBox(lease: lease, epoch: 1)
+
+        let controller = EdgeOfflineStreamController(
+            bridge: stub,
+            workspaceProvider: { leaseBox.lease },
+            epochProvider: { leaseBox.epoch },
+            isDemoMode: { false }
+        )
+
+        let task = Task { @MainActor in
+            await controller.startStream(question: "Prompt WS")
+        }
+        await stub.waitUntilStartHeld()
+        XCTAssertEqual(controller.state.status, .starting)
+
+        await controller.stopStream()
+        XCTAssertEqual(controller.state.status, .canceled)
+
+        await stub.releaseHeldStart(streamId: "   \t\n ", scope: "ws_1", generation: 2)
+        await task.value
+
+        let cancelCount = await stub.recordedCancelCount()
+        XCTAssertEqual(cancelCount, 0)
+    }
+
+    func testPreAckBufferEvictsGloballyOldestNonTerminalAcrossStreamsParity() {
+        var st = EdgeOfflineStreamGuard.beginStart(
+            current: EdgeOfflineStreamState(),
+            question: "Multi-stream pre-ack parity",
+            sourceHint: "memory",
+            workspaceScope: "ws_parity",
+            workspaceGeneration: 4,
+            workspaceEpoch: 1,
+            isDemoMode: false
+        ).state
+
+        let zDelta = String(repeating: "Z", count: 16 * 1024)
+        let aDelta = String(repeating: "A", count: 16 * 1024)
+        let mDelta = String(repeating: "M", count: 16 * 1024)
+
+        // Arrival order: "z" first, then "a", then 14 deltas for "m" pushing total past 256 KiB.
+        // Global FIFO eviction MUST evict "z" (globally oldest) first and preserve "a" regardless of key sort order.
+        st = EdgeOfflineStreamGuard.applyEvent(
+            current: st,
+            event: makeDelta(streamId: "z", seq: 1, delta: zDelta, scope: "ws_parity", gen: 4),
+            currentScope: "ws_parity",
+            currentGeneration: 4,
+            currentEpoch: 1,
+            isDemoMode: false
+        )
+        st = EdgeOfflineStreamGuard.applyEvent(
+            current: st,
+            event: makeDelta(streamId: "a", seq: 1, delta: aDelta, scope: "ws_parity", gen: 4),
+            currentScope: "ws_parity",
+            currentGeneration: 4,
+            currentEpoch: 1,
+            isDemoMode: false
+        )
+        for seq in UInt64(1)...UInt64(14) {
+            st = EdgeOfflineStreamGuard.applyEvent(
+                current: st,
+                event: makeDelta(streamId: "m", seq: seq, delta: mDelta, scope: "ws_parity", gen: 4),
+                currentScope: "ws_parity",
+                currentGeneration: 4,
+                currentEpoch: 1,
+                isDemoMode: false
+            )
+            XCTAssertLessThanOrEqual(
+                EdgeOfflineStreamGuard.pendingBufferBytes(st),
+                EdgeOfflineStreamGuard.maxPendingBytes
+            )
+            XCTAssertLessThanOrEqual(
+                EdgeOfflineStreamGuard.pendingBufferCount(st),
+                EdgeOfflineStreamGuard.maxPendingEvents
+            )
+        }
+
+        let acceptedZ = EdgeOfflineStreamGuard.acceptStart(
+            current: st,
+            start: EdgeStreamStartDTO(
+                streamId: "z",
+                accepted: true,
+                workspaceScope: "ws_parity",
+                workspaceGeneration: 4
+            )
+        )
+        XCTAssertEqual(acceptedZ.state.text, "")
+
+        let acceptedA = EdgeOfflineStreamGuard.acceptStart(
+            current: st,
+            start: EdgeStreamStartDTO(
+                streamId: "a",
+                accepted: true,
+                workspaceScope: "ws_parity",
+                workspaceGeneration: 4
+            )
+        )
+        XCTAssertEqual(acceptedA.state.text, aDelta)
     }
 }

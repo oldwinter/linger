@@ -32,7 +32,7 @@ public struct EdgeOfflineStreamState: Sendable, Equatable {
     public var latencyMs: Int64
     public var errorCode: String?
     public var errorMessage: String?
-    public var pendingEventsByStreamId: [String: [EdgeStreamEventDTO]]
+    public var pendingEvents: [EdgeStreamEventDTO]
 
     public var isStreaming: Bool {
         status == .starting || status == .streaming
@@ -72,7 +72,7 @@ public struct EdgeOfflineStreamState: Sendable, Equatable {
         latencyMs: Int64 = 0,
         errorCode: String? = nil,
         errorMessage: String? = nil,
-        pendingEventsByStreamId: [String: [EdgeStreamEventDTO]] = [:]
+        pendingEvents: [EdgeStreamEventDTO] = []
     ) {
         self.workspaceScope = workspaceScope
         self.workspaceGeneration = workspaceGeneration
@@ -95,7 +95,7 @@ public struct EdgeOfflineStreamState: Sendable, Equatable {
         self.latencyMs = latencyMs
         self.errorCode = errorCode
         self.errorMessage = errorMessage
-        self.pendingEventsByStreamId = pendingEventsByStreamId
+        self.pendingEvents = pendingEvents
     }
 }
 
@@ -123,13 +123,11 @@ public enum EdgeOfflineStreamGuard: Sendable {
     public static let maxMetaFieldBytes = 256
 
     public static func pendingBufferBytes(_ state: EdgeOfflineStreamState) -> Int {
-        state.pendingEventsByStreamId.values.reduce(0) { sum, list in
-            sum + list.reduce(0) { $0 + estimateEventUTF8Bytes($1) }
-        }
+        state.pendingEvents.reduce(0) { $0 + estimateEventUTF8Bytes($1) }
     }
 
     public static func pendingBufferCount(_ state: EdgeOfflineStreamState) -> Int {
-        state.pendingEventsByStreamId.values.reduce(0) { $0 + $1.count }
+        state.pendingEvents.count
     }
 
     public static func truncateUTF8Bytes(_ input: String, maxBytes: Int) -> String {
@@ -210,63 +208,35 @@ public enum EdgeOfflineStreamGuard: Sendable {
     }
 
     private static func enqueuePendingEvent(
-        pending: [String: [EdgeStreamEventDTO]],
-        streamId: String,
+        pending: [EdgeStreamEventDTO],
         event: EdgeStreamEventDTO
-    ) -> [String: [EdgeStreamEventDTO]] {
+    ) -> [EdgeStreamEventDTO] {
         let incomingBytes = estimateEventUTF8Bytes(event)
         guard incomingBytes <= maxPendingBytes else {
             return pending
         }
-        var buckets = pending
-        var totalCount = buckets.values.reduce(0) { $0 + $1.count }
-        var totalBytes = buckets.values.reduce(0) { sum, list in
-            sum + list.reduce(0) { $0 + estimateEventUTF8Bytes($1) }
-        }
+        var queue = pending
+        var totalBytes = queue.reduce(0) { $0 + estimateEventUTF8Bytes($1) }
         let incomingTerminal = isTerminalPhase(event.phase)
 
-        while totalCount >= maxPendingEvents || totalBytes + incomingBytes > maxPendingBytes {
-            var evicted = false
-            for key in buckets.keys.sorted() {
-                guard var list = buckets[key] else { continue }
-                if let idx = list.firstIndex(where: { !isTerminalPhase($0.phase) }) {
-                    let removed = list.remove(at: idx)
-                    totalCount -= 1
-                    totalBytes -= estimateEventUTF8Bytes(removed)
-                    if list.isEmpty {
-                        buckets.removeValue(forKey: key)
-                    } else {
-                        buckets[key] = list
-                    }
-                    evicted = true
-                    break
-                }
-            }
-            if !evicted {
-                guard incomingTerminal else {
+        while queue.count >= maxPendingEvents || totalBytes + incomingBytes > maxPendingBytes {
+            if let nonTermIdx = queue.firstIndex(where: { !isTerminalPhase($0.phase) }) {
+                let removed = queue.remove(at: nonTermIdx)
+                totalBytes -= estimateEventUTF8Bytes(removed)
+            } else {
+                guard incomingTerminal, !queue.isEmpty else {
                     return pending
                 }
-                guard let firstKey = buckets.keys.sorted().first, var list = buckets[firstKey], !list.isEmpty else {
-                    break
-                }
-                let removed = list.removeFirst()
-                totalCount -= 1
+                let removed = queue.removeFirst()
                 totalBytes -= estimateEventUTF8Bytes(removed)
-                if list.isEmpty {
-                    buckets.removeValue(forKey: firstKey)
-                } else {
-                    buckets[firstKey] = list
-                }
             }
         }
 
-        guard totalCount < maxPendingEvents && totalBytes + incomingBytes <= maxPendingBytes else {
+        guard queue.count < maxPendingEvents && totalBytes + incomingBytes <= maxPendingBytes else {
             return pending
         }
-        var list = buckets[streamId] ?? []
-        list.append(event)
-        buckets[streamId] = list
-        return buckets
+        queue.append(event)
+        return queue
     }
 
     public static func matchesWorkspace(
@@ -326,17 +296,19 @@ public enum EdgeOfflineStreamGuard: Sendable {
             failed.status = .failed
             failed.errorCode = "EDGE_UNAVAILABLE"
             failed.errorMessage = nil
-            failed.pendingEventsByStreamId = [:]
+            failed.pendingEvents = []
             return EdgeStreamTransition(state: failed)
         }
         if current.status != .starting || current.streamId != nil {
             return EdgeStreamTransition(state: current, streamIdToCancel: id)
         }
-        let queued = (current.pendingEventsByStreamId[id] ?? []).sorted { $0.seq < $1.seq }
+        let queued = current.pendingEvents
+            .filter { $0.streamId.trimmingCharacters(in: .whitespacesAndNewlines) == id }
+            .sorted { $0.seq < $1.seq }
         var next = current
         next.streamId = id
         next.status = .streaming
-        next.pendingEventsByStreamId = [:]
+        next.pendingEvents = []
         for ev in queued {
             next = applyEvent(
                 current: next,
@@ -364,7 +336,7 @@ public enum EdgeOfflineStreamGuard: Sendable {
         let cleanMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         next.errorCode = (cleanCode?.isEmpty == false) ? cleanCode : "EDGE_STREAM_FAILED"
         next.errorMessage = (cleanMessage?.isEmpty == false) ? cleanMessage : nil
-        next.pendingEventsByStreamId = [:]
+        next.pendingEvents = []
         return next
     }
 
@@ -377,7 +349,7 @@ public enum EdgeOfflineStreamGuard: Sendable {
         next.status = .canceled
         next.errorCode = nil
         next.errorMessage = nil
-        next.pendingEventsByStreamId = [:]
+        next.pendingEvents = []
         return EdgeStreamTransition(state: next, streamIdToCancel: activeId)
     }
 
@@ -426,9 +398,8 @@ public enum EdgeOfflineStreamGuard: Sendable {
         let evStreamId = clamped.streamId.trimmingCharacters(in: .whitespacesAndNewlines)
         if current.status == .starting && current.streamId == nil {
             var next = current
-            next.pendingEventsByStreamId = enqueuePendingEvent(
-                pending: current.pendingEventsByStreamId,
-                streamId: evStreamId,
+            next.pendingEvents = enqueuePendingEvent(
+                pending: current.pendingEvents,
                 event: clamped
             )
             return next
@@ -480,7 +451,7 @@ public enum EdgeOfflineStreamGuard: Sendable {
             next.latencyMs = clamped.latencyMs
             next.errorCode = nil
             next.errorMessage = nil
-            next.pendingEventsByStreamId = [:]
+            next.pendingEvents = []
             return next
 
         case "canceled":
@@ -489,7 +460,7 @@ public enum EdgeOfflineStreamGuard: Sendable {
             next.latencyMs = clamped.latencyMs
             next.errorCode = nil
             next.errorMessage = nil
-            next.pendingEventsByStreamId = [:]
+            next.pendingEvents = []
             return next
 
         case "failed":
@@ -500,7 +471,7 @@ public enum EdgeOfflineStreamGuard: Sendable {
             let cleanMessage = clamped.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             next.errorCode = cleanCode.isEmpty ? "EDGE_STREAM_FAILED" : cleanCode
             next.errorMessage = cleanMessage.isEmpty ? nil : cleanMessage
-            next.pendingEventsByStreamId = [:]
+            next.pendingEvents = []
             return next
 
         default:

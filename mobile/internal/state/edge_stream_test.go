@@ -584,16 +584,17 @@ func TestEdgeOfflineEmergencyStreamSupersessionSerializesCallbackDelivery(t *tes
 		allEvents      []state.EdgeStreamEvent
 	)
 	store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+		mu.Lock()
+		isAfterB := streamBActive && ev.StreamID != streamBID
+		if isAfterB {
+			postBStreamAEv = append(postBStreamAEv, ev)
+		}
+		allEvents = append(allEvents, ev)
+		mu.Unlock()
 		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Delta == "A_FIRST " {
 			enterOnce.Do(func() { close(enteredA) })
 			<-releaseA
 		}
-		mu.Lock()
-		allEvents = append(allEvents, ev)
-		if streamBActive && ev.StreamID != streamBID {
-			postBStreamAEv = append(postBStreamAEv, ev)
-		}
-		mu.Unlock()
 	})
 
 	resA, err := store.StartEdgeOfflineEmergencyStream(ctx, "Question A", "memory")
@@ -607,40 +608,18 @@ func TestEdgeOfflineEmergencyStreamSupersessionSerializesCallbackDelivery(t *tes
 	}
 
 	// Start Stream B concurrently while Stream A is paused inside its delivery callback.
-	startBDone := make(chan state.EdgeStreamStartResult, 1)
-	startBErr := make(chan error, 1)
-	go func() {
-		resB, bErr := store.StartEdgeOfflineEmergencyStream(ctx, "Question B", "memory")
-		if bErr != nil {
-			startBErr <- bErr
-			return
-		}
-		mu.Lock()
-		streamBID = resB.StreamID
-		streamBActive = true
-		mu.Unlock()
-		startBDone <- resB
-	}()
-
-	// Stream B must block on edgeEmitMu until Stream A's in-flight callback exits.
-	select {
-	case resB := <-startBDone:
-		t.Fatalf("Stream B activated before Stream A's in-flight callback completed: %+v", resB)
-	case bErr := <-startBErr:
-		t.Fatalf("Stream B returned unexpected error before release: %v", bErr)
-	case <-time.After(80 * time.Millisecond):
+	// Because the FIFO pump invokes callbacks with zero mutexes held, Start(B) returns
+	// promptly without blocking/deadlocking and purges all remaining queued Stream A events.
+	resB, err := store.StartEdgeOfflineEmergencyStream(ctx, "Question B", "memory")
+	if err != nil {
+		t.Fatalf("start B: %v", err)
 	}
+	mu.Lock()
+	streamBID = resB.StreamID
+	streamBActive = true
+	mu.Unlock()
 
 	close(releaseA)
-
-	var resB state.EdgeStreamStartResult
-	select {
-	case resB = <-startBDone:
-	case bErr := <-startBErr:
-		t.Fatalf("start B: %v", bErr)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for stream B start after releasing A")
-	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -659,10 +638,17 @@ func TestEdgeOfflineEmergencyStreamSupersessionSerializesCallbackDelivery(t *tes
 	if len(leaked) != 0 {
 		t.Fatalf("stream A delivered %d event(s) after stream B became active: %+v", len(leaked), leaked)
 	}
+	sawB := false
 	sawBCompleted := false
 	for _, ev := range gotAll {
-		if ev.StreamID == resA.StreamID && ev.Delta == "A_SECOND_STALE" {
-			t.Fatalf("superseded stream A delivered second delta: %+v", ev)
+		if ev.StreamID == resB.StreamID {
+			sawB = true
+		}
+		if sawB && ev.StreamID == resA.StreamID {
+			t.Fatalf("stream A event arrived after stream B event: %+v", ev)
+		}
+		if ev.StreamID == resA.StreamID && (ev.Delta == "A_SECOND_STALE" || ev.Done) {
+			t.Fatalf("superseded stream A delivered purged event: %+v", ev)
 		}
 		if ev.StreamID == resB.StreamID && ev.Phase == state.EdgeStreamPhaseCompleted {
 			sawBCompleted = true
@@ -671,4 +657,274 @@ func TestEdgeOfflineEmergencyStreamSupersessionSerializesCallbackDelivery(t *tes
 	if !sawBCompleted {
 		t.Fatalf("expected stream B to complete cleanly, got events=%+v", gotAll)
 	}
+}
+
+func TestEdgeOfflineEmergencyStreamReentrantCallbacksDeadlockFree(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reentrant_start_supersedes_A_to_B", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		fakeHub, err := testutil.NewFakeServer(true)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		fakeHub.SeedAllFixtures()
+		defer fakeHub.Close()
+
+		var (
+			reqMu  sync.Mutex
+			reqNum int
+		)
+		bridgeSrv := newLoopbackSSEBridgeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			reqMu.Lock()
+			reqNum++
+			cur := reqNum
+			reqMu.Unlock()
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			if cur == 1 {
+				for _, tok := range []string{"A_1 ", "A_2_PURGED"} {
+					chunk, _ := json.Marshal(map[string]any{
+						"model":   "qwen2.5-1.5b-instruct",
+						"choices": []map[string]any{{"delta": map[string]any{"content": tok}}},
+					})
+					fmt.Fprintf(w, "data: %s\n\n", chunk)
+					flusher.Flush()
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				flusher.Flush()
+				return
+			}
+			chunk, _ := json.Marshal(map[string]any{
+				"model":   "qwen2.5-1.5b-instruct",
+				"choices": []map[string]any{{"delta": map[string]any{"content": "B_OK"}}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			flusher.Flush()
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+		})
+
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		store := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer store.Close()
+		if err := store.ConfigurePreviewHost(ctx, fakeHub.URL, fakeHub.ValidToken, fakeHub.Fingerprint, false); err != nil {
+			t.Fatalf("ConfigurePreviewHost: %v", err)
+		}
+		seedOfflineCacheForEdgeStream(t, store, "ten_1")
+		configureStoreForLoopbackBridge(t, store, bridgeSrv.URL)
+
+		var (
+			mu          sync.Mutex
+			events      []state.EdgeStreamEvent
+			streamBID   string
+			reenterErr  error
+			reenterOnce sync.Once
+		)
+		reentered := make(chan struct{})
+		store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			if ev.Phase == state.EdgeStreamPhaseDelta && ev.Delta == "A_1 " {
+				reenterOnce.Do(func() {
+					resB, bErr := store.StartEdgeOfflineEmergencyStream(ctx, "Question B", "memory")
+					mu.Lock()
+					streamBID = resB.StreamID
+					reenterErr = bErr
+					mu.Unlock()
+					close(reentered)
+				})
+			}
+		})
+
+		resA, err := store.StartEdgeOfflineEmergencyStream(ctx, "Question A", "memory")
+		if err != nil {
+			t.Fatalf("start A: %v", err)
+		}
+		select {
+		case <-reentered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock or timeout during re-entrant StartEdgeOfflineEmergencyStream")
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := store.WaitEdgeStreams(waitCtx); err != nil {
+			t.Fatalf("WaitEdgeStreams: %v", err)
+		}
+
+		mu.Lock()
+		gotErr := reenterErr
+		gotBID := streamBID
+		gotEvents := append([]state.EdgeStreamEvent(nil), events...)
+		mu.Unlock()
+		if gotErr != nil || gotBID == "" {
+			t.Fatalf("re-entrant start B failed: id=%q err=%v", gotBID, gotErr)
+		}
+		if got := store.EdgeModel().ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes == 0, got %d", got)
+		}
+		sawB := false
+		sawBComplete := false
+		for _, ev := range gotEvents {
+			if ev.StreamID == gotBID {
+				sawB = true
+			}
+			if sawB && ev.StreamID == resA.StreamID {
+				t.Fatalf("stream A event leaked after stream B: %+v", ev)
+			}
+			if ev.StreamID == resA.StreamID && (ev.Delta == "A_2_PURGED" || ev.Done) {
+				t.Fatalf("purged stream A event delivered: %+v", ev)
+			}
+			if ev.StreamID == gotBID && ev.Phase == state.EdgeStreamPhaseCompleted {
+				sawBComplete = true
+			}
+		}
+		if !sawBComplete {
+			t.Fatalf("expected stream B completion, got %+v", gotEvents)
+		}
+	})
+
+	t.Run("reentrant_biometric_lock_cancels_cleanly", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		fakeHub, err := testutil.NewFakeServer(true)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		fakeHub.SeedAllFixtures()
+		defer fakeHub.Close()
+
+		bridgeSrv := newLoopbackSSEBridgeServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			chunk, _ := json.Marshal(map[string]any{
+				"model":   "qwen2.5-1.5b-instruct",
+				"choices": []map[string]any{{"delta": map[string]any{"content": "LOCK_ME"}}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			flusher.Flush()
+			<-r.Context().Done()
+		})
+
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		store := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer store.Close()
+		if err := store.ConfigurePreviewHost(ctx, fakeHub.URL, fakeHub.ValidToken, fakeHub.Fingerprint, false); err != nil {
+			t.Fatalf("ConfigurePreviewHost: %v", err)
+		}
+		seedOfflineCacheForEdgeStream(t, store, "ten_1")
+		configureStoreForLoopbackBridge(t, store, bridgeSrv.URL)
+
+		var (
+			mu       sync.Mutex
+			events   []state.EdgeStreamEvent
+			lockOnce sync.Once
+		)
+		locked := make(chan struct{})
+		store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			lockOnce.Do(func() {
+				store.SetBiometricLocked(true)
+				close(locked)
+			})
+		})
+
+		if _, err := store.StartEdgeOfflineEmergencyStream(ctx, "Lock during stream?", "memory"); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		select {
+		case <-locked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock or timeout during re-entrant SetBiometricLocked(true)")
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := store.WaitEdgeStreams(waitCtx); err != nil {
+			t.Fatalf("WaitEdgeStreams: %v", err)
+		}
+		if got := store.EdgeModel().ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes == 0 after biometric lock, got %d", got)
+		}
+		mu.Lock()
+		gotCount := len(events)
+		mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("expected exactly 1 event before biometric lock canceled stream, got %d", gotCount)
+		}
+	})
+
+	t.Run("reentrant_close_exits_without_deadlock", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		fakeHub, err := testutil.NewFakeServer(true)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		fakeHub.SeedAllFixtures()
+		defer fakeHub.Close()
+
+		bridgeSrv := newLoopbackSSEBridgeServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			for _, tok := range []string{"CLOSE_1", "CLOSE_2_DROPPED"} {
+				chunk, _ := json.Marshal(map[string]any{
+					"model":   "qwen2.5-1.5b-instruct",
+					"choices": []map[string]any{{"delta": map[string]any{"content": tok}}},
+				})
+				fmt.Fprintf(w, "data: %s\n\n", chunk)
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		})
+
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		store := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer store.Close()
+		if err := store.ConfigurePreviewHost(ctx, fakeHub.URL, fakeHub.ValidToken, fakeHub.Fingerprint, false); err != nil {
+			t.Fatalf("ConfigurePreviewHost: %v", err)
+		}
+		seedOfflineCacheForEdgeStream(t, store, "ten_1")
+		configureStoreForLoopbackBridge(t, store, bridgeSrv.URL)
+
+		var (
+			mu        sync.Mutex
+			events    []state.EdgeStreamEvent
+			closeOnce sync.Once
+		)
+		closedCh := make(chan struct{})
+		store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			closeOnce.Do(func() {
+				store.Close()
+				close(closedCh)
+			})
+		})
+
+		if _, err := store.StartEdgeOfflineEmergencyStream(ctx, "Close during stream?", "memory"); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock or timeout during re-entrant store.Close()")
+		}
+		if got := store.EdgeModel().ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes == 0 after Close, got %d", got)
+		}
+		// Second Close() after callback finishes drains pump exit cleanly.
+		store.Close()
+		mu.Lock()
+		gotEvents := append([]state.EdgeStreamEvent(nil), events...)
+		mu.Unlock()
+		if len(gotEvents) != 1 || gotEvents[0].Delta != "CLOSE_1" {
+			t.Fatalf("expected exactly 1 event before re-entrant Close(), got %+v", gotEvents)
+		}
+	})
 }

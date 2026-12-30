@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -15,6 +16,7 @@ import (
 
 const (
 	maxEdgeStreamQuestionBytes = 8192
+	maxDemoEdgePumpQueueEvents = 512
 	demoEdgeStreamChunkDelay   = 18 * time.Millisecond
 )
 
@@ -45,6 +47,41 @@ type demoEdgeStreamHandle struct {
 	seq          uint64
 }
 
+type queuedDemoEdgeEvent struct {
+	handle   *demoEdgeStreamHandle
+	fenceGen uint64
+	event    state.EdgeStreamEvent
+}
+
+type demoSessionContextKey struct{}
+
+type demoSessionSnapshot struct {
+	inDemo     bool
+	sessionGen uint64
+}
+
+func withDemoSessionSnapshot(ctx context.Context, snap demoSessionSnapshot) context.Context {
+	return context.WithValue(ctx, demoSessionContextKey{}, snap)
+}
+
+func demoSessionSnapshotFromContext(ctx context.Context) (demoSessionSnapshot, bool) {
+	if ctx == nil {
+		return demoSessionSnapshot{}, false
+	}
+	snap, ok := ctx.Value(demoSessionContextKey{}).(demoSessionSnapshot)
+	return snap, ok
+}
+
+// demoEdgeStreamPump delivers ordered demo edge.stream events asynchronously
+// with zero locks held across HostBridge.OnEvent.
+type demoEdgeStreamPump struct {
+	cond       *sync.Cond
+	queue      []queuedDemoEdgeEvent
+	started    bool
+	inCallback bool
+	done       chan struct{}
+}
+
 func (r *Runtime) dispatchEdgeStreamAction(
 	ctx context.Context,
 	actionType string,
@@ -55,7 +92,7 @@ func (r *Runtime) dispatchEdgeStreamAction(
 		data, code, err := r.handleEdgeStreamOfflineEmergency(ctx, payload)
 		return data, code, true, err
 	case "edge.cancelOfflineEmergencyStream":
-		data, code, err := r.handleEdgeCancelOfflineEmergencyStream(payload)
+		data, code, err := r.handleEdgeCancelOfflineEmergencyStream(ctx, payload)
 		return data, code, true, err
 	default:
 		return nil, "", false, nil
@@ -88,8 +125,24 @@ func (r *Runtime) handleEdgeStreamOfflineEmergency(
 		return nil, "INVALID_PAYLOAD", fmt.Errorf("corebridge: invalid source_hint %q", p.SourceHint)
 	}
 
-	if r.hasDemo() {
-		return r.startDemoEdgeStream(question, sourceHint)
+	if snap, ok := demoSessionSnapshotFromContext(ctx); ok {
+		if snap.inDemo {
+			return r.startDemoEdgeStream(question, sourceHint, snap.sessionGen)
+		}
+		r.mu.RLock()
+		demoSwitched := r.demo != nil || r.demoSessionGen != snap.sessionGen
+		r.mu.RUnlock()
+		if demoSwitched {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
+	} else {
+		r.mu.RLock()
+		inDemo := r.demo != nil
+		demoGen := r.demoSessionGen
+		r.mu.RUnlock()
+		if inDemo {
+			return r.startDemoEdgeStream(question, sourceHint, demoGen)
+		}
 	}
 
 	res, err := r.store.StartEdgeOfflineEmergencyStream(ctx, question, sourceHint)
@@ -114,6 +167,7 @@ func (r *Runtime) handleEdgeStreamOfflineEmergency(
 }
 
 func (r *Runtime) handleEdgeCancelOfflineEmergencyStream(
+	ctx context.Context,
 	payload json.RawMessage,
 ) (any, string, error) {
 	var p struct {
@@ -130,7 +184,16 @@ func (r *Runtime) handleEdgeCancelOfflineEmergencyStream(
 		return nil, "INVALID_INPUT", errors.New("corebridge: edge.cancelOfflineEmergencyStream requires non-empty stream_id")
 	}
 
-	if r.hasDemo() {
+	if snap, ok := demoSessionSnapshotFromContext(ctx); ok {
+		if snap.inDemo {
+			canceledID, canceled := r.cancelDemoEdgeStreamByID(streamID)
+			return EdgeStreamCancelDTO{
+				StreamID: canceledID,
+				Canceled: canceled,
+				Demo:     true,
+			}, "", nil
+		}
+	} else if r.hasDemo() {
 		canceledID, canceled := r.cancelDemoEdgeStreamByID(streamID)
 		return EdgeStreamCancelDTO{
 			StreamID: canceledID,
@@ -186,24 +249,35 @@ func isValidEdgeSourceHint(hint string) bool {
 	}
 }
 
-func (r *Runtime) startDemoEdgeStream(question, sourceHint string) (EdgeStreamStartDTO, string, error) {
-	if !r.beginOp() {
+func (r *Runtime) startDemoEdgeStream(
+	question string,
+	sourceHint string,
+	expectedSessionGen uint64,
+) (EdgeStreamStartDTO, string, error) {
+	// Lock ordering: r.mu -> r.demoEdgeStreamMu (leaf lock; never held across OnEvent).
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
 		return EdgeStreamStartDTO{}, "STOPPED", errors.New("corebridge: runtime is stopped")
 	}
-
-	// Lock ordering: demoEdgeEmitMu -> r.mu / demoEdgeStreamMu.
-	r.demoEdgeFenceGen.Add(1)
-	r.demoEdgeEmitMu.Lock()
-	if !r.hasDemo() {
-		r.demoEdgeEmitMu.Unlock()
-		r.inflight.Done()
+	if r.demo == nil || r.demoSessionGen != expectedSessionGen {
+		r.mu.RUnlock()
 		return EdgeStreamStartDTO{}, "WORKSPACE_CHANGED", context.Canceled
 	}
 	r.demoEdgeStreamMu.Lock()
+	if r.demoEdgeStreamClosed {
+		r.demoEdgeStreamMu.Unlock()
+		r.mu.RUnlock()
+		return EdgeStreamStartDTO{}, "STOPPED", errors.New("corebridge: runtime is stopped")
+	}
+	r.demoEdgeFenceGen.Add(1)
 	var prevCancel context.CancelFunc
 	if prev := r.demoEdgeStream; prev != nil {
 		prev.superseded = true
 		prevCancel = prev.cancel
+	}
+	if r.demoEdgePump != nil {
+		r.demoEdgePump.queue = nil
 	}
 	streamCtx, cancel := context.WithCancel(r.baseCtx)
 	r.nextDemoEdgeStreamID++
@@ -213,15 +287,18 @@ func (r *Runtime) startDemoEdgeStream(question, sourceHint string) (EdgeStreamSt
 		cancel: cancel,
 	}
 	r.demoEdgeStream = handle
+	r.ensureDemoEdgePumpLocked()
+	r.demoEdgeProducersInFlight++
+	r.demoEdgeProducerWG.Add(1)
 	r.demoEdgeStreamMu.Unlock()
-	r.demoEdgeEmitMu.Unlock()
+	r.mu.RUnlock()
 
 	if prevCancel != nil {
 		prevCancel()
 	}
 
 	go func() {
-		defer r.inflight.Done()
+		defer r.demoEdgeProducerWG.Done()
 		defer cancel()
 		r.runDemoEdgeStream(handle, streamCtx, question, sourceHint)
 	}()
@@ -255,11 +332,10 @@ func (r *Runtime) cancelDemoEdgeStreamByID(streamID string) (string, bool) {
 }
 
 func (r *Runtime) cancelDemoEdgeStream(supersede bool) {
+	r.demoEdgeStreamMu.Lock()
 	if supersede {
 		r.demoEdgeFenceGen.Add(1)
 	}
-	r.demoEdgeEmitMu.Lock()
-	r.demoEdgeStreamMu.Lock()
 	var cancelFn context.CancelFunc
 	if handle := r.demoEdgeStream; handle != nil {
 		if supersede {
@@ -270,10 +346,129 @@ func (r *Runtime) cancelDemoEdgeStream(supersede bool) {
 		cancelFn = handle.cancel
 		r.demoEdgeStream = nil
 	}
+	if supersede && r.demoEdgePump != nil {
+		r.demoEdgePump.queue = nil
+		r.demoEdgePump.cond.Broadcast()
+	}
 	r.demoEdgeStreamMu.Unlock()
-	r.demoEdgeEmitMu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
+	}
+}
+
+func (r *Runtime) closeDemoEdgeStreams() {
+	r.demoEdgeStreamMu.Lock()
+	r.demoEdgeStreamClosed = true
+	r.demoEdgeFenceGen.Add(1)
+	var cancelFn context.CancelFunc
+	if handle := r.demoEdgeStream; handle != nil {
+		handle.superseded = true
+		cancelFn = handle.cancel
+		r.demoEdgeStream = nil
+	}
+	var (
+		pumpDone   chan struct{}
+		inCallback bool
+	)
+	if r.demoEdgePump != nil {
+		r.demoEdgePump.queue = nil
+		r.demoEdgePump.cond.Broadcast()
+		if r.demoEdgePump.started {
+			pumpDone = r.demoEdgePump.done
+			inCallback = r.demoEdgePump.inCallback
+		}
+	}
+	r.demoEdgeStreamMu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	r.demoEdgeProducerWG.Wait()
+	if pumpDone != nil && !inCallback {
+		<-pumpDone
+	}
+}
+
+func (r *Runtime) waitDemoEdgeStreams(ctx context.Context) error {
+	r.demoEdgeStreamMu.Lock()
+	defer r.demoEdgeStreamMu.Unlock()
+	if ctx != nil && r.demoEdgePump != nil {
+		pump := r.demoEdgePump
+		stopWake := context.AfterFunc(ctx, func() {
+			r.demoEdgeStreamMu.Lock()
+			pump.cond.Broadcast()
+			r.demoEdgeStreamMu.Unlock()
+		})
+		defer stopWake()
+	}
+	for r.demoEdgeProducersInFlight > 0 ||
+		(!r.demoEdgeStreamClosed && r.demoEdgePump != nil && r.demoEdgePump.started && (len(r.demoEdgePump.queue) > 0 || r.demoEdgePump.inCallback)) {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if r.demoEdgePump == nil {
+			break
+		}
+		r.demoEdgePump.cond.Wait()
+	}
+	return nil
+}
+
+func (r *Runtime) ensureDemoEdgePumpLocked() {
+	if r.demoEdgePump == nil {
+		r.demoEdgePump = &demoEdgeStreamPump{
+			cond: sync.NewCond(&r.demoEdgeStreamMu),
+			done: make(chan struct{}),
+		}
+	}
+	if !r.demoEdgePump.started {
+		r.demoEdgePump.started = true
+		go r.runDemoEdgeStreamPump(r.demoEdgePump)
+	}
+}
+
+func (r *Runtime) runDemoEdgeStreamPump(pump *demoEdgeStreamPump) {
+	defer close(pump.done)
+	for {
+		r.demoEdgeStreamMu.Lock()
+		for !r.demoEdgeStreamClosed && len(pump.queue) == 0 {
+			pump.cond.Wait()
+		}
+		if r.demoEdgeStreamClosed {
+			pump.queue = nil
+			pump.cond.Broadcast()
+			r.demoEdgeStreamMu.Unlock()
+			return
+		}
+		item := pump.queue[0]
+		pump.queue[0] = queuedDemoEdgeEvent{}
+		pump.queue = pump.queue[1:]
+		if len(pump.queue) == 0 {
+			pump.queue = nil
+		}
+
+		valid := !r.demoEdgeStreamClosed &&
+			!item.handle.superseded &&
+			r.demoEdgeFenceGen.Load() == item.fenceGen
+		if valid && item.event.Phase == state.EdgeStreamPhaseDelta {
+			valid = !item.handle.userCanceled
+		}
+		if !valid {
+			if len(pump.queue) == 0 {
+				pump.cond.Broadcast()
+			}
+			r.demoEdgeStreamMu.Unlock()
+			continue
+		}
+		pump.inCallback = true
+		r.demoEdgeStreamMu.Unlock()
+
+		// Deliver via HostBridge.OnEvent with zero demo locks held.
+		r.emitEdgeStreamEvent(item.event)
+
+		r.demoEdgeStreamMu.Lock()
+		pump.inCallback = false
+		pump.cond.Broadcast()
+		r.demoEdgeStreamMu.Unlock()
 	}
 }
 
@@ -289,6 +484,12 @@ func (r *Runtime) runDemoEdgeStream(
 		handle.terminated = true
 		if r.demoEdgeStream == handle {
 			r.demoEdgeStream = nil
+		}
+		if r.demoEdgeProducersInFlight > 0 {
+			r.demoEdgeProducersInFlight--
+		}
+		if r.demoEdgePump != nil {
+			r.demoEdgePump.cond.Broadcast()
 		}
 		r.demoEdgeStreamMu.Unlock()
 	}()
@@ -375,11 +576,8 @@ func (r *Runtime) emitDemoTerminalCancel(handle *demoEdgeStreamHandle, accumulat
 }
 
 func (r *Runtime) emitDemoEdgeEvent(handle *demoEdgeStreamHandle, ev state.EdgeStreamEvent) bool {
-	r.demoEdgeEmitMu.Lock()
-	defer r.demoEdgeEmitMu.Unlock()
-
 	r.demoEdgeStreamMu.Lock()
-	if handle.superseded || handle.terminated || r.demoEdgeFenceGen.Load() != handle.fence {
+	if r.demoEdgeStreamClosed || handle.superseded || handle.terminated || r.demoEdgeFenceGen.Load() != handle.fence {
 		r.demoEdgeStreamMu.Unlock()
 		return false
 	}
@@ -401,8 +599,34 @@ func (r *Runtime) emitDemoEdgeEvent(handle *demoEdgeStreamHandle, ev state.EdgeS
 	}
 	handle.seq++
 	ev.Seq = handle.seq
+	r.ensureDemoEdgePumpLocked()
+	if len(r.demoEdgePump.queue) >= maxDemoEdgePumpQueueEvents {
+		dropIdx := -1
+		for i, q := range r.demoEdgePump.queue {
+			if q.event.Phase == state.EdgeStreamPhaseDelta {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx >= 0 {
+			copy(r.demoEdgePump.queue[dropIdx:], r.demoEdgePump.queue[dropIdx+1:])
+			r.demoEdgePump.queue[len(r.demoEdgePump.queue)-1] = queuedDemoEdgeEvent{}
+			r.demoEdgePump.queue = r.demoEdgePump.queue[:len(r.demoEdgePump.queue)-1]
+		} else if ev.Phase == state.EdgeStreamPhaseDelta {
+			r.demoEdgeStreamMu.Unlock()
+			return true
+		} else if len(r.demoEdgePump.queue) > 0 {
+			copy(r.demoEdgePump.queue[0:], r.demoEdgePump.queue[1:])
+			r.demoEdgePump.queue[len(r.demoEdgePump.queue)-1] = queuedDemoEdgeEvent{}
+			r.demoEdgePump.queue = r.demoEdgePump.queue[:len(r.demoEdgePump.queue)-1]
+		}
+	}
+	r.demoEdgePump.queue = append(r.demoEdgePump.queue, queuedDemoEdgeEvent{
+		handle:   handle,
+		fenceGen: handle.fence,
+		event:    ev,
+	})
+	r.demoEdgePump.cond.Signal()
 	r.demoEdgeStreamMu.Unlock()
-
-	r.emitEdgeStreamEvent(ev)
 	return true
 }

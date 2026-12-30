@@ -85,7 +85,7 @@ data class EdgeOfflineStreamState(
     val latencyMs: Long = 0L,
     val errorCode: String? = null,
     val errorMessage: String? = null,
-    internal val pendingEventsByStreamId: Map<String, List<EdgeStreamEventDto>> = emptyMap(),
+    internal val pendingEvents: List<EdgeStreamEventDto> = emptyList(),
 ) {
     val isStreaming: Boolean
         get() = status == EdgeOfflineStreamStatus.STARTING || status == EdgeOfflineStreamStatus.STREAMING
@@ -123,12 +123,10 @@ object EdgeOfflineStreamGuard {
     const val MAX_META_FIELD_BYTES = 256
 
     fun pendingBufferBytes(state: EdgeOfflineStreamState): Int =
-        state.pendingEventsByStreamId.values.sumOf { list ->
-            list.sumOf { estimateEventUtf8Bytes(it) }
-        }
+        state.pendingEvents.sumOf { estimateEventUtf8Bytes(it) }
 
     fun pendingBufferCount(state: EdgeOfflineStreamState): Int =
-        state.pendingEventsByStreamId.values.sumOf { it.size }
+        state.pendingEvents.size
 
     fun truncateUtf8Bytes(input: String, maxBytes: Int): String {
         if (maxBytes <= 0 || input.isEmpty()) return ""
@@ -204,61 +202,36 @@ object EdgeOfflineStreamGuard {
     }
 
     private fun enqueuePendingEvent(
-        pending: Map<String, List<EdgeStreamEventDto>>,
-        streamId: String,
+        pending: List<EdgeStreamEventDto>,
         event: EdgeStreamEventDto,
-    ): Map<String, List<EdgeStreamEventDto>> {
+    ): List<EdgeStreamEventDto> {
         val incomingBytes = estimateEventUtf8Bytes(event)
         if (incomingBytes > MAX_PENDING_BYTES) {
             return pending
         }
-        val buckets = LinkedHashMap<String, MutableList<EdgeStreamEventDto>>(pending.size + 1)
-        var totalCount = 0
-        var totalBytes = 0
-        for ((key, list) in pending) {
-            val copy = list.toMutableList()
-            buckets[key] = copy
-            totalCount += copy.size
-            for (item in copy) {
-                totalBytes += estimateEventUtf8Bytes(item)
-            }
-        }
+        val queue = pending.toMutableList()
+        var totalBytes = queue.sumOf { estimateEventUtf8Bytes(it) }
         val incomingTerminal = isTerminalPhase(event.phase)
 
-        while (totalCount >= MAX_PENDING_EVENTS || totalBytes + incomingBytes > MAX_PENDING_BYTES) {
-            var evicted = false
-            val iter = buckets.entries.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                val idx = entry.value.indexOfFirst { !isTerminalPhase(it.phase) }
-                if (idx >= 0) {
-                    val removed = entry.value.removeAt(idx)
-                    totalCount--
-                    totalBytes -= estimateEventUtf8Bytes(removed)
-                    if (entry.value.isEmpty()) iter.remove()
-                    evicted = true
-                    break
-                }
-            }
-            if (!evicted) {
-                if (!incomingTerminal) {
+        while (queue.size >= MAX_PENDING_EVENTS || totalBytes + incomingBytes > MAX_PENDING_BYTES) {
+            val nonTermIdx = queue.indexOfFirst { !isTerminalPhase(it.phase) }
+            if (nonTermIdx >= 0) {
+                val removed = queue.removeAt(nonTermIdx)
+                totalBytes -= estimateEventUtf8Bytes(removed)
+            } else {
+                if (!incomingTerminal || queue.isEmpty()) {
                     return pending
                 }
-                val firstEntry = buckets.entries.firstOrNull() ?: break
-                val removed = firstEntry.value.removeAt(0)
-                totalCount--
+                val removed = queue.removeAt(0)
                 totalBytes -= estimateEventUtf8Bytes(removed)
-                if (firstEntry.value.isEmpty()) {
-                    buckets.remove(firstEntry.key)
-                }
             }
         }
 
-        if (totalCount >= MAX_PENDING_EVENTS || totalBytes + incomingBytes > MAX_PENDING_BYTES) {
+        if (queue.size >= MAX_PENDING_EVENTS || totalBytes + incomingBytes > MAX_PENDING_BYTES) {
             return pending
         }
-        buckets.getOrPut(streamId) { mutableListOf() }.add(event)
-        return buckets.mapValues { (_, list) -> list.toList() }
+        queue.add(event)
+        return queue.toList()
     }
 
     fun matchesWorkspace(
@@ -316,7 +289,7 @@ object EdgeOfflineStreamGuard {
                     status = EdgeOfflineStreamStatus.FAILED,
                     errorCode = "EDGE_UNAVAILABLE",
                     errorMessage = null,
-                    pendingEventsByStreamId = emptyMap(),
+                    pendingEvents = emptyList(),
                 ),
             )
         }
@@ -324,11 +297,11 @@ object EdgeOfflineStreamGuard {
             // User already canceled or switched workspaces before start returned: cancel orphan stream.
             return EdgeStreamTransition(state = current, streamIdToCancel = id)
         }
-        val queued = current.pendingEventsByStreamId[id].orEmpty().sortedBy { it.seq }
+        val queued = current.pendingEvents.filter { it.streamId.trim() == id }.sortedBy { it.seq }
         var next = current.copy(
             streamId = id,
             status = EdgeOfflineStreamStatus.STREAMING,
-            pendingEventsByStreamId = emptyMap(),
+            pendingEvents = emptyList(),
         )
         for (ev in queued) {
             next = applyEvent(
@@ -354,7 +327,7 @@ object EdgeOfflineStreamGuard {
             status = EdgeOfflineStreamStatus.FAILED,
             errorCode = code?.trim()?.takeIf { it.isNotEmpty() } ?: "EDGE_STREAM_FAILED",
             errorMessage = message?.trim()?.takeIf { it.isNotEmpty() },
-            pendingEventsByStreamId = emptyMap(),
+            pendingEvents = emptyList(),
         )
     }
 
@@ -367,7 +340,7 @@ object EdgeOfflineStreamGuard {
             status = EdgeOfflineStreamStatus.CANCELED,
             errorCode = null,
             errorMessage = null,
-            pendingEventsByStreamId = emptyMap(),
+            pendingEvents = emptyList(),
         )
         return EdgeStreamTransition(state = next, streamIdToCancel = activeId)
     }
@@ -405,9 +378,8 @@ object EdgeOfflineStreamGuard {
         val evStreamId = clamped.streamId.trim()
         if (current.status == EdgeOfflineStreamStatus.STARTING && current.streamId == null) {
             return current.copy(
-                pendingEventsByStreamId = enqueuePendingEvent(
-                    pending = current.pendingEventsByStreamId,
-                    streamId = evStreamId,
+                pendingEvents = enqueuePendingEvent(
+                    pending = current.pendingEvents,
                     event = clamped,
                 ),
             )
@@ -459,7 +431,7 @@ object EdgeOfflineStreamGuard {
                 latencyMs = clamped.latencyMs,
                 errorCode = null,
                 errorMessage = null,
-                pendingEventsByStreamId = emptyMap(),
+                pendingEvents = emptyList(),
             )
 
             "canceled" -> current.copy(
@@ -473,7 +445,7 @@ object EdgeOfflineStreamGuard {
                 latencyMs = clamped.latencyMs,
                 errorCode = null,
                 errorMessage = null,
-                pendingEventsByStreamId = emptyMap(),
+                pendingEvents = emptyList(),
             )
 
             "failed" -> current.copy(
@@ -487,7 +459,7 @@ object EdgeOfflineStreamGuard {
                 latencyMs = clamped.latencyMs,
                 errorCode = clamped.errorCode.trim().takeIf { it.isNotEmpty() } ?: "EDGE_STREAM_FAILED",
                 errorMessage = clamped.errorMessage.trim().takeIf { it.isNotEmpty() },
-                pendingEventsByStreamId = emptyMap(),
+                pendingEvents = emptyList(),
             )
 
             else -> current

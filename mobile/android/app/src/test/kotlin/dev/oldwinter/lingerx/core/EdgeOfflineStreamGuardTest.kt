@@ -608,6 +608,72 @@ class EdgeOfflineStreamGuardTest {
     }
 
     @Test
+    fun preAckBufferEvictsGloballyOldestNonTerminalAcrossStreamsParity() {
+        var st = EdgeOfflineStreamGuard.beginStart(
+            current = EdgeOfflineStreamState(),
+            question = "Multi-stream pre-ack parity",
+            sourceHint = "memory",
+            workspaceScope = "ws_parity",
+            workspaceGeneration = 4uL,
+            isDemoMode = false,
+        ).state
+
+        val zDelta = "Z".repeat(16 * 1024)
+        val aDelta = "A".repeat(16 * 1024)
+        val mDelta = "M".repeat(16 * 1024)
+
+        // Arrival order: "z" first, then "a", then 14 deltas for "m" pushing total past 256 KiB.
+        // Global FIFO eviction MUST evict "z" (globally oldest) first and preserve "a" regardless of key sort order.
+        st = EdgeOfflineStreamGuard.applyEvent(
+            st,
+            deltaEvent("z", 1L, zDelta, scope = "ws_parity", gen = 4uL),
+            "ws_parity",
+            4uL,
+            false,
+        )
+        st = EdgeOfflineStreamGuard.applyEvent(
+            st,
+            deltaEvent("a", 1L, aDelta, scope = "ws_parity", gen = 4uL),
+            "ws_parity",
+            4uL,
+            false,
+        )
+        for (seq in 1L..14L) {
+            st = EdgeOfflineStreamGuard.applyEvent(
+                st,
+                deltaEvent("m", seq, mDelta, scope = "ws_parity", gen = 4uL),
+                "ws_parity",
+                4uL,
+                false,
+            )
+            assertTrue(EdgeOfflineStreamGuard.pendingBufferBytes(st) <= EdgeOfflineStreamGuard.MAX_PENDING_BYTES)
+            assertTrue(EdgeOfflineStreamGuard.pendingBufferCount(st) <= EdgeOfflineStreamGuard.MAX_PENDING_EVENTS)
+        }
+
+        val acceptedZ = EdgeOfflineStreamGuard.acceptStart(
+            st,
+            EdgeStreamStartDto(
+                streamId = "z",
+                accepted = true,
+                workspaceScope = "ws_parity",
+                workspaceGeneration = 4uL,
+            ),
+        )
+        assertEquals("", acceptedZ.state.text)
+
+        val acceptedA = EdgeOfflineStreamGuard.acceptStart(
+            st,
+            EdgeStreamStartDto(
+                streamId = "a",
+                accepted = true,
+                workspaceScope = "ws_parity",
+                workspaceGeneration = 4uL,
+            ),
+        )
+        assertEquals(aDelta, acceptedA.state.text)
+    }
+
+    @Test
     fun offlineAuthenticatedPartitionAllowsEdgeStreamActions() {
         val offlineState = LingerUiState(
             nativeCoreActive = true,

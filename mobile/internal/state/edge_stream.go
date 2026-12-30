@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -15,6 +16,7 @@ import (
 const (
 	maxEdgeStreamDeltaBytes   = 16 * 1024
 	maxEdgeStreamErrorRunes   = 240
+	maxEdgePumpQueueEvents    = 1024
 	edgeStreamIDPrefix        = "edge_stream_"
 	edgeStreamBuiltinModelTag = "builtin"
 )
@@ -98,17 +100,31 @@ type activeEdgeStream struct {
 	lastModel   string
 }
 
+type queuedEdgeEvent struct {
+	handle   *activeEdgeStream
+	fenceGen uint64
+	event    EdgeStreamEvent
+}
+
+// edgeStreamPump delivers ordered offline emergency events asynchronously with
+// zero mutexes held during consumer callbacks, preventing re-entrant deadlocks.
+type edgeStreamPump struct {
+	cond       *sync.Cond
+	queue      []queuedEdgeEvent
+	started    bool
+	inCallback bool
+	done       chan struct{}
+}
+
 // SetOnEdgeStreamEvent registers a callback notified for ordered offline
 // emergency stream deltas and terminal lifecycle events.
 func (s *AppStore) SetOnEdgeStreamEvent(fn func(EdgeStreamEvent)) {
 	if s == nil {
 		return
 	}
-	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	s.onEdgeStreamEvent = fn
 	s.edgeStreamMu.Unlock()
-	s.edgeEmitMu.Unlock()
 }
 
 // StreamEdgeOfflineEmergency runs synchronous streaming offline emergency
@@ -167,9 +183,7 @@ func (s *AppStore) StartEdgeOfflineEmergencyStream(
 	normHint := strings.ToLower(strings.TrimSpace(sourceHint))
 	closeCtx := s.closeContext()
 
-	// Lock ordering: s.mu -> s.edgeEmitMu -> s.edgeStreamMu.
-	// Holding edgeEmitMu across supersession guarantees any in-flight callback of the
-	// previous stream completes before the replacement stream becomes active.
+	// Lock ordering: s.mu -> s.edgeStreamMu (leaf lock; never held during callbacks).
 	s.mu.RLock()
 	currentSession := s.outboxSessionLocked()
 	session := sessionFor(ctx, currentSession)
@@ -179,22 +193,21 @@ func (s *AppStore) StartEdgeOfflineEmergencyStream(
 		return EdgeStreamStartResult{}, context.Canceled
 	}
 
-	// Bump fence before blocking on edgeEmitMu so a currently emitting stream cannot
-	// squeeze another delta in before this superseding start acquires edgeEmitMu.
-	s.edgeFenceGen.Add(1)
-	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	if s.edgeStreamClosed {
 		s.edgeStreamMu.Unlock()
-		s.edgeEmitMu.Unlock()
 		s.mu.RUnlock()
 		return EdgeStreamStartResult{}, ErrEdgeStreamUnavailable
 	}
 
+	s.edgeFenceGen.Add(1)
 	var prevCancel context.CancelFunc
 	if prev := s.activeEdgeStream; prev != nil {
 		prev.superseded = true
 		prevCancel = prev.cancel
+	}
+	if s.edgePump != nil {
+		s.edgePump.queue = nil
 	}
 
 	boundCtx, releaseSession := session.Bind(closeCtx)
@@ -210,9 +223,10 @@ func (s *AppStore) StartEdgeOfflineEmergencyStream(
 		cancel:         streamCancel,
 	}
 	s.activeEdgeStream = handle
+	s.ensureEdgePumpLocked()
+	s.edgeProducersInFlight++
 	s.edgeStreamWG.Add(1)
 	s.edgeStreamMu.Unlock()
-	s.edgeEmitMu.Unlock()
 	s.mu.RUnlock()
 
 	if prevCancel != nil {
@@ -263,65 +277,149 @@ func (s *AppStore) CancelEdgeOfflineEmergencyStream(streamID string) EdgeStreamC
 }
 
 // WaitEdgeStreams blocks until all in-flight offline emergency stream
-// goroutines finish cleanup or ctx expires.
+// producers finish cleanup and the ordered event pump drains, or ctx expires.
 func (s *AppStore) WaitEdgeStreams(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	done := make(chan struct{})
-	go func() {
-		s.edgeStreamWG.Wait()
-		close(done)
-	}()
-	if ctx == nil {
-		<-done
-		return nil
+	s.edgeStreamMu.Lock()
+	defer s.edgeStreamMu.Unlock()
+	var stopWake func() bool
+	if ctx != nil && s.edgePump != nil {
+		pump := s.edgePump
+		stopWake = context.AfterFunc(ctx, func() {
+			s.edgeStreamMu.Lock()
+			pump.cond.Broadcast()
+			s.edgeStreamMu.Unlock()
+		})
+		defer stopWake()
 	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for s.edgeProducersInFlight > 0 ||
+		(!s.edgeStreamClosed && s.edgePump != nil && s.edgePump.started && (len(s.edgePump.queue) > 0 || s.edgePump.inCallback)) {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.edgePump == nil {
+			break
+		}
+		s.edgePump.cond.Wait()
 	}
+	return nil
 }
 
-// cancelActiveEdgeStreamForReset supersedes and cancels any active edge stream
-// on workspace switch, disconnect, or biometric lock. Caller holds s.mu.
-// Lock ordering: s.mu -> s.edgeEmitMu -> s.edgeStreamMu.
+// cancelActiveEdgeStreamForReset supersedes, purges queued events, and cancels
+// any active edge stream on workspace switch, disconnect, or biometric lock.
+// Caller holds s.mu. Lock ordering: s.mu -> s.edgeStreamMu (leaf lock).
 func (s *AppStore) cancelActiveEdgeStreamForReset() {
-	s.edgeFenceGen.Add(1)
-	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
+	s.edgeFenceGen.Add(1)
 	var cancelFn context.CancelFunc
 	if handle := s.activeEdgeStream; handle != nil {
 		handle.superseded = true
 		cancelFn = handle.cancel
 		s.activeEdgeStream = nil
 	}
+	if s.edgePump != nil {
+		s.edgePump.queue = nil
+		s.edgePump.cond.Broadcast()
+	}
 	s.edgeStreamMu.Unlock()
-	s.edgeEmitMu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
 }
 
 func (s *AppStore) closeEdgeStreams() {
-	s.edgeFenceGen.Add(1)
-	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	s.edgeStreamClosed = true
+	s.edgeFenceGen.Add(1)
 	var cancelFn context.CancelFunc
 	if handle := s.activeEdgeStream; handle != nil {
 		handle.superseded = true
 		cancelFn = handle.cancel
 		s.activeEdgeStream = nil
 	}
+	var (
+		pumpDone   chan struct{}
+		inCallback bool
+	)
+	if s.edgePump != nil {
+		s.edgePump.queue = nil
+		s.edgePump.cond.Broadcast()
+		if s.edgePump.started {
+			pumpDone = s.edgePump.done
+			inCallback = s.edgePump.inCallback
+		}
+	}
 	s.edgeStreamMu.Unlock()
-	s.edgeEmitMu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
 	s.edgeStreamWG.Wait()
+	// Avoid self-deadlock when Close() is invoked synchronously from inside the consumer callback.
+	if pumpDone != nil && !inCallback {
+		<-pumpDone
+	}
+}
+
+func (s *AppStore) ensureEdgePumpLocked() {
+	if s.edgePump == nil {
+		s.edgePump = &edgeStreamPump{
+			cond: sync.NewCond(&s.edgeStreamMu),
+			done: make(chan struct{}),
+		}
+	}
+	if !s.edgePump.started {
+		s.edgePump.started = true
+		go s.runEdgeStreamPump(s.edgePump)
+	}
+}
+
+func (s *AppStore) runEdgeStreamPump(pump *edgeStreamPump) {
+	defer close(pump.done)
+	for {
+		s.edgeStreamMu.Lock()
+		for !s.edgeStreamClosed && len(pump.queue) == 0 {
+			pump.cond.Wait()
+		}
+		if s.edgeStreamClosed {
+			pump.queue = nil
+			pump.cond.Broadcast()
+			s.edgeStreamMu.Unlock()
+			return
+		}
+		item := pump.queue[0]
+		pump.queue[0] = queuedEdgeEvent{}
+		pump.queue = pump.queue[1:]
+		if len(pump.queue) == 0 {
+			pump.queue = nil
+		}
+
+		valid := !s.edgeStreamClosed &&
+			!item.handle.superseded &&
+			s.edgeFenceGen.Load() == item.fenceGen
+		if valid && item.event.Phase == EdgeStreamPhaseDelta {
+			valid = !item.handle.userCanceled
+		}
+		cb := s.onEdgeStreamEvent
+		if !valid || cb == nil {
+			if len(pump.queue) == 0 {
+				pump.cond.Broadcast()
+			}
+			s.edgeStreamMu.Unlock()
+			continue
+		}
+		pump.inCallback = true
+		s.edgeStreamMu.Unlock()
+
+		// Consumer callback runs with zero mutexes held.
+		cb(item.event)
+
+		s.edgeStreamMu.Lock()
+		pump.inCallback = false
+		pump.cond.Broadcast()
+		s.edgeStreamMu.Unlock()
+	}
 }
 
 func (s *AppStore) runEdgeOfflineEmergencyStream(
@@ -529,15 +627,18 @@ func (s *AppStore) clearEdgeStreamHandle(handle *activeEdgeStream) {
 	if s.activeEdgeStream == handle {
 		s.activeEdgeStream = nil
 	}
+	if s.edgeProducersInFlight > 0 {
+		s.edgeProducersInFlight--
+	}
+	if s.edgePump != nil {
+		s.edgePump.cond.Broadcast()
+	}
 	s.edgeStreamMu.Unlock()
 }
 
-// emitEdgeStreamEvent serializes event delivery under edgeEmitMu -> edgeStreamMu
-// so superseded streams can never emit after supersession and seq is strictly monotonic.
+// emitEdgeStreamEvent enqueues ordered stream events onto the FIFO pump under
+// leaf lock edgeStreamMu without ever holding a lock across consumer callbacks.
 func (s *AppStore) emitEdgeStreamEvent(handle *activeEdgeStream, ev EdgeStreamEvent) bool {
-	s.edgeEmitMu.Lock()
-	defer s.edgeEmitMu.Unlock()
-
 	s.edgeStreamMu.Lock()
 	if s.edgeStreamClosed || handle.superseded || handle.terminated || s.edgeFenceGen.Load() != handle.fence {
 		s.edgeStreamMu.Unlock()
@@ -563,12 +664,35 @@ func (s *AppStore) emitEdgeStreamEvent(handle *activeEdgeStream, ev EdgeStreamEv
 	}
 	handle.seq++
 	ev.Seq = handle.seq
-	cb := s.onEdgeStreamEvent
-	s.edgeStreamMu.Unlock()
-
-	if cb != nil {
-		cb(ev)
+	s.ensureEdgePumpLocked()
+	if len(s.edgePump.queue) >= maxEdgePumpQueueEvents {
+		dropIdx := -1
+		for i, q := range s.edgePump.queue {
+			if q.event.Phase == EdgeStreamPhaseDelta {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx >= 0 {
+			copy(s.edgePump.queue[dropIdx:], s.edgePump.queue[dropIdx+1:])
+			s.edgePump.queue[len(s.edgePump.queue)-1] = queuedEdgeEvent{}
+			s.edgePump.queue = s.edgePump.queue[:len(s.edgePump.queue)-1]
+		} else if ev.Phase == EdgeStreamPhaseDelta {
+			s.edgeStreamMu.Unlock()
+			return true
+		} else if len(s.edgePump.queue) > 0 {
+			copy(s.edgePump.queue[0:], s.edgePump.queue[1:])
+			s.edgePump.queue[len(s.edgePump.queue)-1] = queuedEdgeEvent{}
+			s.edgePump.queue = s.edgePump.queue[:len(s.edgePump.queue)-1]
+		}
 	}
+	s.edgePump.queue = append(s.edgePump.queue, queuedEdgeEvent{
+		handle:   handle,
+		fenceGen: handle.fence,
+		event:    ev,
+	})
+	s.edgePump.cond.Signal()
+	s.edgeStreamMu.Unlock()
 	return true
 }
 

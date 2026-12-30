@@ -657,15 +657,15 @@ func TestCoreBridgeDemoEdgeStreamSupersessionSerializesDelivery(t *testing.T) {
 	)
 
 	host := newBlockingEdgeStreamHost(func(ev EdgeStreamEventDTO) {
-		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Seq == 1 && ev.StreamID == "demo_edge_stream_1" {
-			enterOnce.Do(func() { close(enteredA) })
-			<-releaseA
-		}
 		mu.Lock()
 		if streamBActive && ev.StreamID != streamBID {
 			postBStreamAEv = append(postBStreamAEv, ev)
 		}
 		mu.Unlock()
+		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Seq == 1 && ev.StreamID == "demo_edge_stream_1" {
+			enterOnce.Do(func() { close(enteredA) })
+			<-releaseA
+		}
 	})
 
 	cfgJSON, _ := json.Marshal(StartConfig{V: SchemaVersion, DemoMode: true})
@@ -694,57 +694,29 @@ func TestCoreBridgeDemoEdgeStreamSupersessionSerializesDelivery(t *testing.T) {
 		"type":    "edge.streamOfflineEmergency",
 		"payload": map[string]any{"question": "Demo B"},
 	})
-	bDone := make(chan EdgeStreamStartDTO, 1)
-	bErr := make(chan error, 1)
-	go func() {
-		raw, dErr := rt.Dispatch(reqB)
-		if dErr != nil {
-			bErr <- dErr
-			return
-		}
-		var resp struct {
-			OK   bool               `json:"ok"`
-			Data EdgeStreamStartDTO `json:"data"`
-		}
-		if uErr := json.Unmarshal(raw, &resp); uErr != nil || !resp.OK {
-			bErr <- fmt.Errorf("unexpected B response: %s", string(raw))
-			return
-		}
-		mu.Lock()
-		streamBID = resp.Data.StreamID
-		streamBActive = true
-		mu.Unlock()
-		bDone <- resp.Data
-	}()
-
-	// Stream B start MUST wait on demoEdgeEmitMu until Stream A's in-flight delivery exits.
-	select {
-	case b := <-bDone:
-		t.Fatalf("demo stream B started while stream A callback was still in flight: %+v", b)
-	case err := <-bErr:
-		t.Fatalf("demo stream B failed before release: %v", err)
-	case <-time.After(80 * time.Millisecond):
+	rawB, err := rt.Dispatch(reqB)
+	if err != nil {
+		t.Fatalf("demo stream B failed: %v", err)
 	}
+	var respB struct {
+		OK   bool               `json:"ok"`
+		Data EdgeStreamStartDTO `json:"data"`
+	}
+	if uErr := json.Unmarshal(rawB, &respB); uErr != nil || !respB.OK {
+		t.Fatalf("unexpected B response: %s", string(rawB))
+	}
+	resB := respB.Data
+	mu.Lock()
+	streamBID = resB.StreamID
+	streamBActive = true
+	mu.Unlock()
 
 	close(releaseA)
 
-	var resB EdgeStreamStartDTO
-	select {
-	case resB = <-bDone:
-	case err := <-bErr:
-		t.Fatalf("demo stream B failed: %v", err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for demo stream B")
-	}
-
-	// Wait for demo stream B to finish cleanly.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		evs := host.snapshotEdgeEvents()
-		if len(evs) > 0 && evs[len(evs)-1].StreamID == resB.StreamID && evs[len(evs)-1].Done {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rt.waitDemoEdgeStreams(waitCtx); err != nil {
+		t.Fatalf("waitDemoEdgeStreams: %v", err)
 	}
 
 	mu.Lock()
@@ -752,6 +724,23 @@ func TestCoreBridgeDemoEdgeStreamSupersessionSerializesDelivery(t *testing.T) {
 	mu.Unlock()
 	if len(leaked) != 0 {
 		t.Fatalf("superseded demo stream A delivered %d event(s) after B activated: %+v", len(leaked), leaked)
+	}
+	evs := host.snapshotEdgeEvents()
+	sawB := false
+	sawBDone := false
+	for _, ev := range evs {
+		if ev.StreamID == resB.StreamID {
+			sawB = true
+			if ev.Phase == state.EdgeStreamPhaseCompleted && ev.Done {
+				sawBDone = true
+			}
+		}
+		if sawB && ev.StreamID == "demo_edge_stream_1" {
+			t.Fatalf("demo stream A event arrived after demo stream B event: %+v", ev)
+		}
+	}
+	if !sawBDone {
+		t.Fatalf("expected demo stream B to complete cleanly, got %+v", evs)
 	}
 }
 
@@ -775,15 +764,15 @@ func TestCoreBridgeDemoToRealTransitionCancelsDemoStream(t *testing.T) {
 	)
 
 	host := newBlockingEdgeStreamHost(func(ev EdgeStreamEventDTO) {
-		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Seq == 1 {
-			enterOnce.Do(func() { close(enteredA) })
-			<-releaseA
-		}
 		mu.Lock()
 		if transitionDone {
 			postTransition = append(postTransition, ev)
 		}
 		mu.Unlock()
+		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Seq == 1 {
+			enterOnce.Do(func() { close(enteredA) })
+			<-releaseA
+		}
 	})
 
 	cfgJSON, _ := json.Marshal(StartConfig{
@@ -822,34 +811,22 @@ func TestCoreBridgeDemoToRealTransitionCancelsDemoStream(t *testing.T) {
 			"allow_plain_http": true,
 		},
 	})
-	loginDone := make(chan error, 1)
-	go func() {
-		raw, dErr := rt.Dispatch(loginReq)
-		if dErr != nil {
-			loginDone <- fmt.Errorf("%w: %s", dErr, string(raw))
-			return
-		}
-		mu.Lock()
-		transitionDone = true
-		mu.Unlock()
-		loginDone <- nil
-	}()
+	raw, dErr := rt.Dispatch(loginReq)
+	if dErr != nil {
+		t.Fatalf("auth.loginDirect failed: %v (%s)", dErr, string(raw))
+	}
+	mu.Lock()
+	transitionDone = true
+	mu.Unlock()
 
-	// Release the in-flight first delta so disableDemoIfActive acquires demoEdgeEmitMu and supersedes.
-	time.Sleep(40 * time.Millisecond)
 	close(releaseA)
 
-	select {
-	case lErr := <-loginDone:
-		if lErr != nil {
-			t.Fatalf("auth.loginDirect failed: %v", lErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for auth.loginDirect")
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rt.waitDemoEdgeStreams(waitCtx); err != nil {
+		t.Fatalf("waitDemoEdgeStreams: %v", err)
 	}
-
-	// Wait longer than all remaining demo chunk delays; ZERO demo edge.stream events may arrive.
-	time.Sleep(6 * demoEdgeStreamChunkDelay)
+	time.Sleep(4 * demoEdgeStreamChunkDelay)
 
 	mu.Lock()
 	leaked := append([]EdgeStreamEventDTO(nil), postTransition...)
@@ -859,6 +836,225 @@ func TestCoreBridgeDemoToRealTransitionCancelsDemoStream(t *testing.T) {
 	}
 	if rt.hasDemo() {
 		t.Fatal("expected demo mode disabled after auth.loginDirect")
+	}
+}
+
+func TestCoreBridgeDemoReentrantDisableAndStopDeadlockFree(t *testing.T) {
+	t.Parallel()
+	var (
+		rtMu        sync.Mutex
+		rt          *Runtime
+		mu          sync.Mutex
+		disabled    bool
+		disableErr  error
+		postDisable []EdgeStreamEventDTO
+		once        sync.Once
+	)
+	disabledCh := make(chan struct{})
+
+	host := newBlockingEdgeStreamHost(func(ev EdgeStreamEventDTO) {
+		mu.Lock()
+		alreadyDisabled := disabled
+		if alreadyDisabled {
+			postDisable = append(postDisable, ev)
+		}
+		mu.Unlock()
+		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Seq == 1 {
+			once.Do(func() {
+				rtMu.Lock()
+				curRT := rt
+				rtMu.Unlock()
+				disableReq, _ := json.Marshal(map[string]any{
+					"v":       SchemaVersion,
+					"type":    "demo.disable",
+					"payload": map[string]any{},
+				})
+				raw, dErr := curRT.Dispatch(disableReq)
+				if dErr == nil {
+					var resp ActionResponse
+					if uErr := json.Unmarshal(raw, &resp); uErr != nil || !resp.OK {
+						dErr = fmt.Errorf("unexpected demo.disable response: %s", string(raw))
+					}
+				}
+				mu.Lock()
+				disableErr = dErr
+				disabled = true
+				mu.Unlock()
+				close(disabledCh)
+			})
+		}
+	})
+
+	cfgJSON, _ := json.Marshal(StartConfig{V: SchemaVersion, DemoMode: true})
+	started, err := Start(cfgJSON, host)
+	if err != nil {
+		t.Fatalf("Start demo: %v", err)
+	}
+	rtMu.Lock()
+	rt = started
+	rtMu.Unlock()
+
+	startReq, _ := json.Marshal(map[string]any{
+		"v":       SchemaVersion,
+		"type":    "edge.streamOfflineEmergency",
+		"payload": map[string]any{"question": "Reentrant disable"},
+	})
+	if _, err := started.Dispatch(startReq); err != nil {
+		t.Fatalf("Dispatch demo start: %v", err)
+	}
+	select {
+	case <-disabledCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock or timeout during synchronous demo.disable inside OnEvent")
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := started.waitDemoEdgeStreams(waitCtx); err != nil {
+		t.Fatalf("waitDemoEdgeStreams: %v", err)
+	}
+	time.Sleep(4 * demoEdgeStreamChunkDelay)
+
+	stopDone := make(chan struct{})
+	go func() {
+		_ = started.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock or timeout in Runtime.Stop() after re-entrant demo.disable")
+	}
+
+	mu.Lock()
+	gotErr := disableErr
+	leaked := append([]EdgeStreamEventDTO(nil), postDisable...)
+	mu.Unlock()
+	if gotErr != nil {
+		t.Fatalf("re-entrant demo.disable failed: %v", gotErr)
+	}
+	if len(leaked) != 0 {
+		t.Fatalf("demo stream emitted %d event(s) after re-entrant demo.disable: %+v", len(leaked), leaked)
+	}
+	if started.hasDemo() {
+		t.Fatal("expected demo mode disabled")
+	}
+}
+
+func TestCoreBridgeDemoHostDisconnectPreventsQueuedStreamB(t *testing.T) {
+	t.Parallel()
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	var enterOnce sync.Once
+
+	var (
+		mu             sync.Mutex
+		disconnectDone bool
+		postDisconnect []EdgeStreamEventDTO
+	)
+
+	host := newBlockingEdgeStreamHost(func(ev EdgeStreamEventDTO) {
+		mu.Lock()
+		if disconnectDone && strings.HasPrefix(ev.StreamID, "demo_edge_stream_") {
+			postDisconnect = append(postDisconnect, ev)
+		}
+		mu.Unlock()
+		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Seq == 1 && ev.StreamID == "demo_edge_stream_1" {
+			enterOnce.Do(func() { close(enteredA) })
+			<-releaseA
+		}
+	})
+
+	cfgJSON, _ := json.Marshal(StartConfig{
+		V:        SchemaVersion,
+		DataDir:  t.TempDir(),
+		DemoMode: true,
+	})
+	rt, err := Start(cfgJSON, host)
+	if err != nil {
+		t.Fatalf("Start demo: %v", err)
+	}
+	defer rt.Stop()
+
+	// Capture demoSessionGen before host.disconnect to test stale queued demo start deterministically.
+	rt.mu.RLock()
+	staleDemoGen := rt.demoSessionGen
+	rt.mu.RUnlock()
+
+	reqA, _ := json.Marshal(map[string]any{
+		"v":       SchemaVersion,
+		"type":    "edge.streamOfflineEmergency",
+		"payload": map[string]any{"question": "Demo A before disconnect"},
+	})
+	if _, err := rt.Dispatch(reqA); err != nil {
+		t.Fatalf("Dispatch demo A: %v", err)
+	}
+	select {
+	case <-enteredA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for demo stream A callback barrier")
+	}
+
+	discReq, _ := json.Marshal(map[string]any{
+		"v":       SchemaVersion,
+		"type":    "host.disconnect",
+		"payload": map[string]any{},
+	})
+	reqB, _ := json.Marshal(map[string]any{
+		"v":       SchemaVersion,
+		"type":    "edge.streamOfflineEmergency",
+		"payload": map[string]any{"question": "Demo B racing host.disconnect"},
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var discErr error
+	go func() {
+		defer wg.Done()
+		raw, err := rt.Dispatch(discReq)
+		if err != nil {
+			discErr = fmt.Errorf("host.disconnect failed: %w (%s)", err, string(raw))
+			return
+		}
+		mu.Lock()
+		disconnectDone = true
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = rt.Dispatch(reqB)
+	}()
+
+	wg.Wait()
+	if discErr != nil {
+		t.Fatal(discErr)
+	}
+	if rt.hasDemo() {
+		t.Fatal("expected host.disconnect to disable demo mode")
+	}
+
+	// A queued demo start carrying the pre-disconnect demoSessionGen MUST fail closed with WORKSPACE_CHANGED.
+	if _, code, err := rt.startDemoEdgeStream("Queued Demo B", "", staleDemoGen); err == nil || code != "WORKSPACE_CHANGED" {
+		t.Fatalf("expected stale startDemoEdgeStream to fail closed with WORKSPACE_CHANGED, got code=%q err=%v", code, err)
+	}
+
+	close(releaseA)
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rt.waitDemoEdgeStreams(waitCtx); err != nil {
+		t.Fatalf("waitDemoEdgeStreams: %v", err)
+	}
+	if err := rt.Store().WaitEdgeStreams(waitCtx); err != nil {
+		t.Fatalf("WaitEdgeStreams: %v", err)
+	}
+	time.Sleep(6 * demoEdgeStreamChunkDelay)
+
+	mu.Lock()
+	leaked := append([]EdgeStreamEventDTO(nil), postDisconnect...)
+	mu.Unlock()
+	if len(leaked) != 0 {
+		t.Fatalf("demo edge stream emitted %d event(s) after host.disconnect returned: %+v", len(leaked), leaked)
 	}
 }
 
