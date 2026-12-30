@@ -54,17 +54,20 @@ const (
 	BaselineReasonInvalidCatalog              = "invalid_catalog"
 	BaselineReasonRejectedByOwner             = "rejected_by_owner"
 
-	maxBaselineFileBytes      = 2 * 1024 * 1024
-	maxBaselineServers        = 256
-	maxBaselinePendingServers = 256
-	maxBaselineToolsPerServer = 512
-	maxCanonicalJSONDepth     = 32
-	maxBaselineJSONNumberExp  = 1000
-	maxBaselineJSONDigits     = 1024
-	maxBaselineToolNameBytes  = 256
-	maxBaselineSummaryRunes   = 180
-	maxBaselineControlBody    = 16 * 1024
-	baselineJSONRPCErrorCode  = -32001
+	maxBaselineFileBytes       = 2 * 1024 * 1024
+	maxBaselineServers         = 256
+	maxBaselinePendingServers  = 256
+	maxBaselineToolsPerServer  = 512
+	maxCanonicalJSONDepth      = 32
+	maxBaselineJSONNumberExp   = 1000
+	maxBaselineJSONDigits      = 1024
+	maxBaselineToolNameBytes   = 256
+	maxBaselineSummaryRunes    = 180
+	maxBaselineControlBody     = 16 * 1024
+	maxBaselineRPCJSONDepth    = 128
+	maxBaselineBatchItems      = 256
+	baselineJSONRPCErrorCode   = -32001
+	baselineInvalidRequestCode = -32600
 )
 
 // Sentinel errors surfaced by the MCP tools baseline gate.
@@ -260,8 +263,9 @@ type CanonicalTool struct {
 // ToolsListSnapshot holds a parsed, sorted, canonicalized tools/list catalog
 // and its deterministic overall SHA-256 digest.
 type ToolsListSnapshot struct {
-	Digest string          `json:"tools_list_digest"`
-	Tools  []CanonicalTool `json:"tools"`
+	Digest     string          `json:"tools_list_digest"`
+	Tools      []CanonicalTool `json:"tools"`
+	NextCursor string          `json:"next_cursor,omitempty"`
 }
 
 // ToolBaselineDiffEntry describes one added, modified, or removed MCP tool in

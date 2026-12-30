@@ -16,42 +16,97 @@ import (
 )
 
 // ParseToolsListResponse strictly decodes a JSON-RPC 2.0 tools/list response
-// (JSON or SSE), rejects duplicate JSON keys and duplicate tool names, and
-// returns a deterministic sorted ToolsListSnapshot with canonical SHA-256 digests.
+// (JSON or SSE), rejects duplicate JSON keys, trailing bytes, malformed frames,
+// multi-response smuggling, and duplicate tool names, and returns a
+// deterministic sorted ToolsListSnapshot with canonical SHA-256 digests.
 func ParseToolsListResponse(requestID json.RawMessage, contentType string, body []byte) (ToolsListSnapshot, error) {
 	if len(body) == 0 || len(body) > maxBodyBytes {
 		return ToolsListSnapshot{}, errors.New("tools/list response body is empty or exceeds limit")
 	}
-	frames := extractJSONRPCFrames(contentType, body)
-	for _, frame := range frames {
-		fields, ok := decodeSerdeStruct(frame)
-		if !ok {
-			continue
-		}
-		if len(bytes.TrimSpace(requestID)) > 0 && !sameRPCID(fields["id"], requestID) {
-			continue
-		}
-		if errField := fields["error"]; errField != nil && !isJSONNull(errField) {
-			return ToolsListSnapshot{}, errors.New("tools/list returned a JSON-RPC error")
-		}
-		if !fields.required("jsonrpc", isJSONStringIn("2.0")) {
-			return ToolsListSnapshot{}, errors.New("tools/list returned an invalid JSON-RPC envelope")
-		}
-		resultRaw, ok := fields["result"]
-		if !ok || isJSONNull(resultRaw) {
-			return ToolsListSnapshot{}, errors.New("tools/list response is missing result")
-		}
-		return ParseToolsListResult(resultRaw)
+	frames, err := extractJSONRPCFrames(contentType, body)
+	if err != nil {
+		return ToolsListSnapshot{}, err
 	}
-	return ToolsListSnapshot{}, errors.New("tools/list response frame not found")
+	if len(frames) == 0 {
+		return ToolsListSnapshot{}, errors.New("tools/list response frame not found")
+	}
+	trimmedReqID := bytes.TrimSpace(requestID)
+	var snapshot ToolsListSnapshot
+	responseCount := 0
+	for _, frame := range frames {
+		if err := validateStrictJSON(frame, maxBaselineRPCJSONDepth); err != nil {
+			return ToolsListSnapshot{}, fmt.Errorf("tools/list response frame contains invalid JSON: %w", err)
+		}
+		objects, err := unpackJSONRPCObjects(frame)
+		if err != nil {
+			return ToolsListSnapshot{}, fmt.Errorf("tools/list response frame is invalid: %w", err)
+		}
+		for _, obj := range objects {
+			fields, ok := decodeSerdeStruct(obj)
+			if !ok {
+				return ToolsListSnapshot{}, errors.New("tools/list response frame is not a valid JSON object")
+			}
+			if hasWrongCaseJSONKey(fields, "jsonrpc", "id", "method", "params", "result", "error", "tools") {
+				return ToolsListSnapshot{}, errors.New("tools/list response frame contains non-canonical JSON-RPC key casing")
+			}
+			if !fields.required("jsonrpc", isJSONStringIn("2.0")) {
+				return ToolsListSnapshot{}, errors.New("tools/list returned an invalid JSON-RPC envelope")
+			}
+			if isServerNotificationEnvelope(fields) {
+				if err := validateServerNotificationEnvelope(fields); err != nil {
+					return ToolsListSnapshot{}, err
+				}
+				continue
+			}
+			responseCount++
+			if responseCount > 1 {
+				return ToolsListSnapshot{}, errors.New("tools/list response contains multiple JSON-RPC response frames")
+			}
+			if _, hasMethod := fields["method"]; hasMethod {
+				return ToolsListSnapshot{}, errors.New("tools/list response contains unexpected method field")
+			}
+			if _, hasTools := fields["tools"]; hasTools {
+				return ToolsListSnapshot{}, errors.New("tools/list response contains unexpected top-level tools field")
+			}
+			rawID, hasID := fields["id"]
+			if !hasID || !isValidJSONRPCID(rawID, len(trimmedReqID) == 0) {
+				return ToolsListSnapshot{}, errors.New("tools/list response is missing a valid JSON-RPC id")
+			}
+			if len(trimmedReqID) > 0 && !sameRPCID(rawID, trimmedReqID) {
+				return ToolsListSnapshot{}, errors.New("tools/list response id does not match request")
+			}
+			if errField, present := fields["error"]; present && !isJSONNull(errField) {
+				return ToolsListSnapshot{}, errors.New("tools/list returned a JSON-RPC error")
+			}
+			resultRaw, ok := fields["result"]
+			if !ok || isJSONNull(resultRaw) {
+				return ToolsListSnapshot{}, errors.New("tools/list response is missing result")
+			}
+			parsed, err := ParseToolsListResult(resultRaw)
+			if err != nil {
+				return ToolsListSnapshot{}, err
+			}
+			snapshot = parsed
+		}
+	}
+	if responseCount != 1 {
+		return ToolsListSnapshot{}, errors.New("tools/list response frame not found")
+	}
+	return snapshot, nil
 }
 
 // ParseToolsListResult parses the "result" object of a tools/list JSON-RPC reply
 // into a deterministic ToolsListSnapshot.
 func ParseToolsListResult(resultRaw json.RawMessage) (ToolsListSnapshot, error) {
+	if err := validateStrictJSON(resultRaw, maxBaselineRPCJSONDepth); err != nil {
+		return ToolsListSnapshot{}, fmt.Errorf("tools/list result is invalid JSON: %w", err)
+	}
 	fields, ok := decodeSerdeStruct(resultRaw)
 	if !ok {
 		return ToolsListSnapshot{}, errors.New("tools/list result is not a valid JSON object")
+	}
+	if hasWrongCaseJSONKey(fields, "tools", "nextCursor") {
+		return ToolsListSnapshot{}, errors.New("tools/list result contains non-canonical key casing")
 	}
 	rawTools, ok := fields["tools"]
 	if !ok || isJSONNull(rawTools) {
@@ -63,6 +118,14 @@ func ParseToolsListResult(resultRaw json.RawMessage) (ToolsListSnapshot, error) 
 	}
 	if len(items) > maxBaselineToolsPerServer {
 		return ToolsListSnapshot{}, fmt.Errorf("tools/list exceeds maximum of %d tools", maxBaselineToolsPerServer)
+	}
+	var nextCursor string
+	if rawNext, present := fields["nextCursor"]; present && !isJSONNull(rawNext) {
+		parsedNext, ok := jsonString(rawNext)
+		if !ok || !utf8.ValidString(parsedNext) {
+			return ToolsListSnapshot{}, errors.New("tools/list nextCursor must be a string")
+		}
+		nextCursor = parsedNext
 	}
 	seenNames := make(map[string]struct{}, len(items))
 	tools := make([]CanonicalTool, 0, len(items))
@@ -77,36 +140,231 @@ func ParseToolsListResult(resultRaw json.RawMessage) (ToolsListSnapshot, error) 
 		seenNames[tool.Name] = struct{}{}
 		tools = append(tools, tool)
 	}
-	return computeToolsSnapshotFromCanonical(tools)
+	snap, err := computeToolsSnapshotFromCanonical(tools)
+	if err != nil {
+		return ToolsListSnapshot{}, err
+	}
+	snap.NextCursor = nextCursor
+	return snap, nil
 }
 
-func extractJSONRPCFrames(contentType string, body []byte) [][]byte {
-	if mediaType(contentType) != "text/event-stream" {
-		return [][]byte{body}
+func extractJSONRPCFrames(contentType string, body []byte) ([][]byte, error) {
+	if !utf8.Valid(body) {
+		return nil, errors.New("tools/list response body is not valid UTF-8")
 	}
+	media := mediaType(contentType)
+	switch media {
+	case "", "application/json":
+		return [][]byte{body}, nil
+	case "text/event-stream":
+	default:
+		return nil, fmt.Errorf("unsupported tools/list response content type %q", media)
+	}
+	// Per WHATWG EventSource, strip one leading UTF-8 BOM and normalize CRLF
+	// and bare CR line endings to LF before parsing event fields.
+	text := strings.TrimPrefix(string(body), "\xef\xbb\xbf")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+
 	var frames [][]byte
-	var current []string
+	var dataLines []string
 	flush := func() {
-		if len(current) == 0 {
+		if len(dataLines) == 0 {
 			return
 		}
-		joined := strings.TrimSpace(strings.Join(current, "\n"))
-		if joined != "" {
-			frames = append(frames, []byte(joined))
+		joined := strings.Join(dataLines, "\n")
+		dataLines = nil
+		if joined == "" {
+			return
 		}
-		current = nil
+		frames = append(frames, []byte(joined))
 	}
-	for _, rawLine := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {
+	for _, rawLine := range strings.Split(text, "\n") {
 		if rawLine == "" {
 			flush()
 			continue
 		}
-		if data, ok := strings.CutPrefix(rawLine, "data:"); ok {
-			current = append(current, strings.TrimSpace(data))
+		if strings.HasPrefix(rawLine, ":") {
+			continue
+		}
+		field, value, hasColon := strings.Cut(rawLine, ":")
+		if hasColon && strings.HasPrefix(value, " ") {
+			value = value[1:]
+		}
+		if field == "data" {
+			dataLines = append(dataLines, value)
 		}
 	}
+	// Flush any unterminated trailing event fail-closed so a smuggled second
+	// frame without a final blank line can never slip past verification.
 	flush()
-	return frames
+	return frames, nil
+}
+
+func unpackJSONRPCObjects(frame []byte) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(frame)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty JSON-RPC frame")
+	}
+	switch trimmed[0] {
+	case '{':
+		return []json.RawMessage{json.RawMessage(trimmed)}, nil
+	case '[':
+		items, ok := jsonArray(trimmed)
+		if !ok || len(items) == 0 || len(items) > maxBaselineBatchItems {
+			return nil, errors.New("invalid or empty JSON-RPC batch frame")
+		}
+		for _, item := range items {
+			if !isJSONObject(item) {
+				return nil, errors.New("JSON-RPC batch frame contains non-object element")
+			}
+		}
+		return items, nil
+	default:
+		return nil, errors.New("JSON-RPC frame must be an object or array")
+	}
+}
+
+func isServerNotificationEnvelope(fields serdeFields) bool {
+	_, hasMethod := fields["method"]
+	_, hasID := fields["id"]
+	_, hasResult := fields["result"]
+	_, hasError := fields["error"]
+	_, hasTools := fields["tools"]
+	return hasMethod && !hasID && !hasResult && !hasError && !hasTools
+}
+
+func validateServerNotificationEnvelope(fields serdeFields) error {
+	method, ok := jsonString(fields["method"])
+	if !ok || strings.TrimSpace(method) == "" {
+		return errors.New("tools/list SSE notification has invalid method")
+	}
+	if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
+		if !isJSONObject(rawParams) && jsonKind(rawParams) != '[' {
+			return errors.New("tools/list SSE notification params must be an object or array")
+		}
+	}
+	return nil
+}
+
+// validateStrictJSON validates UTF-8 encoding, JSON syntax, bounded nesting
+// depth, duplicate object keys at every depth, and rejects any trailing
+// non-whitespace bytes after the root JSON value.
+func validateStrictJSON(raw []byte, maxDepth int) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON payload")
+	}
+	if !utf8.Valid(trimmed) {
+		return errors.New("invalid UTF-8 in JSON payload")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := validateStrictJSONValue(dec, 0, maxDepth); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+func validateStrictJSONValue(dec *json.Decoder, depth, maxDepth int) error {
+	if depth > maxDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			seen := make(map[string]struct{})
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return errors.New("JSON object key must be a string")
+				}
+				if _, dup := seen[key]; dup {
+					return fmt.Errorf("duplicate JSON key %q", key)
+				}
+				seen[key] = struct{}{}
+				if err := validateStrictJSONValue(dec, depth+1, maxDepth); err != nil {
+					return err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil || end != json.Delim('}') {
+				return errors.New("unterminated JSON object")
+			}
+			return nil
+		case '[':
+			for dec.More() {
+				if err := validateStrictJSONValue(dec, depth+1, maxDepth); err != nil {
+					return err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil || end != json.Delim(']') {
+				return errors.New("unterminated JSON array")
+			}
+			return nil
+		default:
+			return errors.New("unexpected JSON delimiter")
+		}
+	case json.Number, string, bool, nil:
+		return nil
+	default:
+		return errors.New("unsupported JSON token")
+	}
+}
+
+func hasWrongCaseJSONKey(fields serdeFields, canonicalKeys ...string) bool {
+	for k := range fields {
+		for _, canonical := range canonicalKeys {
+			if k != canonical && strings.EqualFold(k, canonical) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isValidJSONRPCID(raw json.RawMessage, allowNull bool) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if string(trimmed) == "null" {
+		return allowNull
+	}
+	if trimmed[0] == '"' {
+		_, ok := jsonString(trimmed)
+		return ok
+	}
+	_, err := canonicalizeBaselineJSONNumber(json.Number(trimmed))
+	return err == nil
+}
+
+func canonicalRPCIDKey(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if !isValidJSONRPCID(trimmed, true) {
+		return "", false
+	}
+	if string(trimmed) == "null" {
+		return "null", true
+	}
+	canonical, err := canonicalizeStrictJSON(trimmed)
+	if err != nil {
+		return "", false
+	}
+	return string(canonical), true
 }
 
 func canonicalizeRawTool(raw json.RawMessage) (CanonicalTool, error) {
