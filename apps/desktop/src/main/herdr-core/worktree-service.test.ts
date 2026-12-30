@@ -311,10 +311,17 @@ describe("HerdrCoreWorktreeService", () => {
     expect(env.HOME).toBe("/tmp/home");
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
     expect(env.GIT_LITERAL_PATHSPECS).toBe("1");
+    expect(env.GIT_NO_LAZY_FETCH).toBe("1");
+    expect(env.GIT_ALLOW_PROTOCOL).toBe("");
     expect(env.GCM_INTERACTIVE).toBe("never");
     for (const key of Object.keys(env)) {
       if (key.toUpperCase().startsWith("GIT_")) {
-        expect(["GIT_TERMINAL_PROMPT", "GIT_LITERAL_PATHSPECS"]).toContain(key);
+        expect([
+          "GIT_TERMINAL_PROMPT",
+          "GIT_LITERAL_PATHSPECS",
+          "GIT_NO_LAZY_FETCH",
+          "GIT_ALLOW_PROTOCOL",
+        ]).toContain(key);
       }
     }
   });

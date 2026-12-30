@@ -4,50 +4,45 @@ import * as fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import {
+  CONFIG_AFFECTING_ENV_KEYS,
+  DANGEROUS_CONFIG_PROBE_REGEX,
+  GIT_CONFIG_PROBE_MAX_BUFFER,
+  GIT_CONFIG_PROBE_TIMEOUT_MS,
+  HARDENED_GIT_PREFIX_ARGS,
+  KNOWN_GIT_CONFIG_SCOPES,
+  MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES,
+  MAX_DYNAMIC_GIT_DRIVERS,
+  MAX_DYNAMIC_GIT_OVERRIDE_BYTES,
+  PROBE_STATIC_CONFIG_OVERRIDES,
+  REPO_LOCAL_CONFIG_SCOPES,
+  STRICT_UTF8_DECODER,
+  UNSAFE_DRIVER_SUBSECTION_RE,
+  gitDevNullPath,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
+  staticHardenedGitConfigPairs,
+  type DynamicGitConfigResult,
+  type GitConfigPair,
+} from "./git-hardening-policy.js";
+
+export {
+  GIT_CONFIG_PROBE_MAX_BUFFER,
+  GIT_CONFIG_PROBE_TIMEOUT_MS,
+  HARDENED_GIT_PREFIX_ARGS,
+  MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES,
+  MAX_DYNAMIC_GIT_DRIVERS,
+  MAX_DYNAMIC_GIT_OVERRIDE_BYTES,
+  gitDevNullPath,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
+  staticHardenedGitConfigPairs,
+  type DynamicGitConfigResult,
+  type GitConfigPair,
+};
+
 const execFileAsync = promisify(execFile);
-
-export const GIT_CONFIG_PROBE_TIMEOUT_MS = 3_000;
-export const GIT_CONFIG_PROBE_MAX_BUFFER = 256 * 1024;
-export const MAX_DYNAMIC_GIT_DRIVERS = 256;
-export const MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES = 1024;
-export const MAX_DYNAMIC_GIT_OVERRIDE_BYTES = 16 * 1024;
-
-const DANGEROUS_CONFIG_PROBE_REGEX =
-  "^(filter|hook|diff|merge|includeif)\\.|^(core\\.attributesfile|include\\.path)$";
-const PROBE_STATIC_CONFIG_OVERRIDES =
-  "core.fsmonitor=false core.pager=cat core.sshCommand=false core.askPass= core.editor=false core.gitProxy= credential.helper= sequence.editor=false".split(
-    " ",
-  );
-const REPO_LOCAL_CONFIG_SCOPES = new Set(["local", "worktree", "submodule"]);
-const CONFIG_AFFECTING_ENV_KEYS = new Set(
-  "PATH PATHEXT HOME USERPROFILE HOMEDRIVE HOMEPATH XDG_CONFIG_HOME APPDATA LOCALAPPDATA PROGRAMDATA".split(
-    " ",
-  ),
-);
 const MAX_GITDIR_FILE_BYTES = 4096;
-const KNOWN_GIT_CONFIG_SCOPES = new Set(
-  "system global local worktree command submodule".split(" "),
-);
-const UNSAFE_DRIVER_SUBSECTION_RE = /[=\0\r\n]/u;
-const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
-  fatal: true,
-  ignoreBOM: true,
-});
-
-export type GitConfigPair = readonly [key: string, value: string];
-
-export type DynamicGitConfigResult =
-  | {
-      readonly ok: true;
-      readonly args: readonly string[];
-      readonly pairs: readonly GitConfigPair[];
-      readonly gitUnavailable?: boolean;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: string;
-      readonly invalidGitDir?: boolean;
-    };
 
 export type HardenedGitPrefixResult =
   | {
@@ -82,87 +77,6 @@ export interface GitConfigProbeOptions {
   readonly exactEnv?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
   readonly probeSession?: GitHardeningSession;
-}
-
-export function gitDevNullPath(
-  platform: NodeJS.Platform = process.platform,
-): string {
-  return platform === "win32" ? "NUL" : "/dev/null";
-}
-
-export function staticHardenedGitConfigPairs(
-  platform: NodeJS.Platform = process.platform,
-): readonly GitConfigPair[] {
-  return [
-    ["core.quotepath", "false"],
-    ["core.fsmonitor", "false"],
-    ["core.hooksPath", gitDevNullPath(platform)],
-    ["core.pager", "cat"],
-    ["core.sshCommand", "false"],
-    ["core.askPass", ""],
-    ["core.editor", "false"],
-    ["core.gitProxy", ""],
-    ["credential.helper", ""],
-    ["sequence.editor", "false"],
-    ["protocol.allow", "never"],
-    ["protocol.file.allow", "never"],
-    ["protocol.git.allow", "never"],
-    ["protocol.ssh.allow", "never"],
-    ["protocol.http.allow", "never"],
-    ["protocol.https.allow", "never"],
-    ["protocol.ext.allow", "never"],
-    ["submodule.recurse", "false"],
-    ["status.relativePaths", "true"],
-    ["diff.external", ""],
-    ["diff.mnemonicPrefix", "false"],
-    ["diff.noprefix", "false"],
-    ["log.showSignature", "false"],
-    ["gpg.program", "false"],
-    ["gpg.openpgp.program", "false"],
-    ["gpg.x509.program", "false"],
-    ["gpg.ssh.program", "false"],
-    ["gc.auto", "0"],
-    ["maintenance.auto", "false"],
-    ["init.templateDir", ""],
-  ];
-}
-
-export function hardenedGitPrefixArgs(
-  platform: NodeJS.Platform = process.platform,
-): readonly string[] {
-  const args: string[] = ["--no-pager", "--literal-pathspecs"];
-  for (const [key, value] of staticHardenedGitConfigPairs(platform)) {
-    args.push("-c", `${key}=${value}`);
-  }
-  return args;
-}
-
-export const HARDENED_GIT_PREFIX_ARGS: readonly string[] =
-  hardenedGitPrefixArgs(process.platform);
-
-/** Strips inherited GIT_* and SSH_ASKPASS* vars and forces non-interactive defaults. */
-export function hardenedGitEnv(
-  env?: Readonly<Record<string, string | undefined>>,
-): NodeJS.ProcessEnv {
-  const source = env ?? process.env;
-  const cleaned: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(source)) {
-    const upper = key.toUpperCase();
-    if (
-      upper.startsWith("GIT_") ||
-      upper === "SSH_ASKPASS" ||
-      upper === "SSH_ASKPASS_REQUIRE"
-    ) {
-      continue;
-    }
-    cleaned[key] = value;
-  }
-  cleaned.GIT_TERMINAL_PROMPT = "0";
-  cleaned.GIT_LITERAL_PATHSPECS = "1";
-  cleaned.GCM_INTERACTIVE = "never";
-  cleaned.SSH_ASKPASS = "";
-  cleaned.SSH_ASKPASS_REQUIRE = "never";
-  return cleaned;
 }
 
 function decodeProbeEntries(
@@ -268,60 +182,78 @@ function collectDangerousDriverOverrides(
   entries: readonly string[],
   options?: { readonly neutralizeAttributesFile?: boolean },
 ): DynamicGitConfigResult {
-  const filterDrivers = new Set<string>();
-  const hookDrivers = new Set<string>();
-  const diffDrivers = new Set<string>();
-  const mergeDrivers = new Set<string>();
-
+  const sets = {
+    filter: new Set<string>(),
+    hook: new Set<string>(),
+    diff: new Set<string>(),
+    merge: new Set<string>(),
+    protocol: new Set<string>(),
+    promisor: new Set<string>(),
+    vcs: new Set<string>(),
+    subIgnore: new Set<string>(),
+    alias: new Set<string>(),
+  };
   const fail = (reason: string): DynamicGitConfigResult => ({
     ok: false,
     reason,
   });
-  for (const entry of entries) {
-    const firstDot = entry.indexOf(".");
-    const lastDot = entry.lastIndexOf(".");
-    if (firstDot <= 0 || lastDot <= firstDot) continue;
-
-    const section = entry.slice(0, firstDot).toLowerCase();
-    const subsection = entry.slice(firstDot + 1, lastDot);
-    const key = entry.slice(lastDot + 1).toLowerCase();
-
-    let targetSet: Set<string> | undefined;
-    if (section === "filter") targetSet = filterDrivers;
-    else if (section === "hook") targetSet = hookDrivers;
-    else if (section === "diff" && (key === "command" || key === "textconv")) {
-      targetSet = diffDrivers;
-    } else if (section === "merge" && key === "driver") {
-      targetSet = mergeDrivers;
-    } else {
-      continue;
-    }
-
-    if (UNSAFE_DRIVER_SUBSECTION_RE.test(subsection)) {
+  const addName = (
+    target: Set<string>,
+    name: string,
+    label: string,
+  ): DynamicGitConfigResult | undefined => {
+    if (UNSAFE_DRIVER_SUBSECTION_RE.test(name)) {
       return fail(
-        `Refusing to run Git on repository with un-neutralizable ${section} driver name.`,
+        `Refusing to run Git on repository with un-neutralizable ${label} driver name.`,
       );
     }
-    if (
-      Buffer.byteLength(subsection, "utf8") > MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES
-    ) {
+    if (Buffer.byteLength(name, "utf8") > MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES) {
       return fail(
-        `Refusing to run Git on repository with oversized ${section} driver name.`,
+        `Refusing to run Git on repository with oversized ${label} driver name.`,
       );
     }
-
-    targetSet.add(subsection);
-    if (
-      filterDrivers.size +
-        hookDrivers.size +
-        diffDrivers.size +
-        mergeDrivers.size >
-      MAX_DYNAMIC_GIT_DRIVERS
-    ) {
+    target.add(name);
+    let total = 0;
+    for (const s of Object.values(sets)) total += s.size;
+    if (total > MAX_DYNAMIC_GIT_DRIVERS) {
       return fail(
         `Refusing to run Git on repository exceeding ${MAX_DYNAMIC_GIT_DRIVERS} dynamic config drivers.`,
       );
     }
+    return undefined;
+  };
+
+  for (const entry of entries) {
+    const firstDot = entry.indexOf(".");
+    const lastDot = entry.lastIndexOf(".");
+    if (firstDot <= 0) continue;
+    const section = entry.slice(0, firstDot).toLowerCase();
+    if (lastDot === firstDot) {
+      const varName = entry.slice(firstDot + 1).toLowerCase();
+      if (section === "alias" && varName.startsWith("remote-")) {
+        const err = addName(sets.alias, varName, "alias");
+        if (err) return err;
+      }
+      continue;
+    }
+
+    const subsection = entry.slice(firstDot + 1, lastDot);
+    const key = entry.slice(lastDot + 1).toLowerCase();
+    let target: Set<string> | undefined;
+    if (section === "filter") target = sets.filter;
+    else if (section === "hook") target = sets.hook;
+    else if (section === "diff" && (key === "command" || key === "textconv")) {
+      target = sets.diff;
+    } else if (section === "merge" && key === "driver") target = sets.merge;
+    else if (section === "protocol" && key === "allow") target = sets.protocol;
+    else if (section === "remote" && key === "promisor") target = sets.promisor;
+    else if (section === "remote" && key === "vcs") target = sets.vcs;
+    else if (section === "submodule" && key === "ignore") {
+      target = sets.subIgnore;
+    }
+    if (!target) continue;
+    const err = addName(target, subsection, section);
+    if (err) return err;
   }
 
   const pairs: GitConfigPair[] = [];
@@ -341,7 +273,7 @@ function collectDangerousDriverOverrides(
     "Refusing to run Git: dynamic config override budget exceeded.",
   );
 
-  for (const n of filterDrivers) {
+  for (const n of sets.filter) {
     if (
       !pushAll([
         [`filter.${n}.clean`, ""],
@@ -353,7 +285,7 @@ function collectDangerousDriverOverrides(
       return budgetErr;
     }
   }
-  for (const n of hookDrivers) {
+  for (const n of sets.hook) {
     if (
       !pushAll([
         [`hook.${n}.command`, ""],
@@ -363,7 +295,7 @@ function collectDangerousDriverOverrides(
       return budgetErr;
     }
   }
-  for (const n of diffDrivers) {
+  for (const n of sets.diff) {
     if (
       !pushAll([
         [`diff.${n}.command`, ""],
@@ -374,8 +306,22 @@ function collectDangerousDriverOverrides(
       return budgetErr;
     }
   }
-  for (const n of mergeDrivers) {
-    if (!pushPair(`merge.${n}.driver`, "")) return budgetErr;
+  const singleOverrides: readonly [
+    Set<string>,
+    (n: string) => GitConfigPair,
+  ][] = [
+    [sets.merge, (n) => [`merge.${n}.driver`, ""]],
+    [sets.protocol, (n) => [`protocol.${n}.allow`, "never"]],
+    [sets.promisor, (n) => [`remote.${n}.promisor`, "false"]],
+    [sets.vcs, (n) => [`remote.${n}.vcs`, ""]],
+    [sets.subIgnore, (n) => [`submodule.${n}.ignore`, "all"]],
+    [sets.alias, (n) => [`alias.${n}`, ""]],
+  ];
+  for (const [set, toPair] of singleOverrides) {
+    for (const n of set) {
+      const [k, v] = toPair(n);
+      if (!pushPair(k, v)) return budgetErr;
+    }
   }
   if (
     options?.neutralizeAttributesFile &&

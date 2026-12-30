@@ -663,7 +663,14 @@ async function readGitHeaderSummary(
 ): Promise<GitHeaderSummary> {
   const statusRes = await runGit(
     rootReal,
-    ["status", "--porcelain=v2", "--branch", "--", "."],
+    [
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--ignore-submodules=all",
+      "--",
+      ".",
+    ],
     ctx,
   );
   if (!statusRes.ok) {
@@ -1489,32 +1496,18 @@ export async function inspectWorkspaceGit(
   }
 
   // Merge unstaged + staged numstat counts scoped strictly to ws.rootReal.
+  const safeDiffBase = [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+    "--relative",
+  ];
   const [wtStat, cachedStat, logRes] = await Promise.all([
+    runGit(ws.rootReal, [...safeDiffBase, "--numstat", "--", "."], gitCtx),
     runGit(
       ws.rootReal,
-      [
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-        "--numstat",
-        "--",
-        ".",
-      ],
-      gitCtx,
-    ),
-    runGit(
-      ws.rootReal,
-      [
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-        "--cached",
-        "--numstat",
-        "--",
-        ".",
-      ],
+      [...safeDiffBase, "--cached", "--numstat", "--", "."],
       gitCtx,
     ),
     runGit(
@@ -1606,13 +1599,10 @@ export async function inspectWorkspaceGit(
     }
   } else {
     const diffArgs = [
-      "diff",
+      ...safeDiffBase,
       "--no-color",
-      "--no-ext-diff",
-      "--no-textconv",
       "--src-prefix=a/",
       "--dst-prefix=b/",
-      "--relative",
     ];
     if (staged) diffArgs.push("--cached");
     diffArgs.push("--", diffRelPath || ".");
