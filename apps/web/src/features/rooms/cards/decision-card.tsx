@@ -56,6 +56,10 @@ import {
 import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 import { ConnectedAppIcon } from "./connected-app-identity";
 import { connectedAppDisplayName } from "./connected-app-names";
+import {
+  approvedNoOpMessages,
+  approvedNoOpReason,
+} from "./approved-no-op.messages";
 import { AgentChangeDecisionView } from "./decision-agent-change-view";
 import { CliActionDecisionView } from "./decision-cli-action-view";
 import {
@@ -1251,6 +1255,15 @@ function doneLine(
       ? t(cardsMessages.alwaysAllowed)
       : t(words.approved);
   const outcome = card.outcome?.trim();
+  if (card.status === "succeeded" && card.outcome_code === "approved_no_op") {
+    return {
+      icon: AlertCircleIcon,
+      text: t(approvedNoOpMessages.detail, {
+        reason: approvedNoOpReason(card.outcome_reason_code, t),
+      }),
+      tone: "warning",
+    };
+  }
   switch (state) {
     case "approved":
       return {

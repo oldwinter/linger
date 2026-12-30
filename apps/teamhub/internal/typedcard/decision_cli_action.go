@@ -567,6 +567,10 @@ func cliActionConfirmationNoticeText(decisionID string, view CliActionConfirmati
 	prefix := fmt.Sprintf("CLI action confirmation %s (%s): ", decisionID, view.ActionCode)
 	switch status {
 	case "succeeded":
+		if result.OutcomeCode == OutcomeCodeApprovedNoOp {
+			return prefix + "the sponsor approved it, but no changes were made (reason: " +
+				result.OutcomeReasonCode + ")."
+		}
 		text := prefix + "the sponsor approved it and TeamHub ran it."
 		if len(result.Data) > 0 && string(result.Data) != "null" {
 			sanitized := SanitizeJSONHostPaths(result.Data)

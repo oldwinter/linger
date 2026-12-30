@@ -222,6 +222,7 @@ func (a *App) runCliActionConfirmationDecision(
 	if result.Data != nil {
 		result.Data = SanitizeJSONHostPaths(result.Data)
 	}
+	result = typedcard.NormalizeApprovedNoOp(result)
 	a.auditCliActionDecision(ctx, decision, req, result.Status, "executed")
 	return result, nil
 }

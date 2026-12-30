@@ -24389,8 +24389,11 @@ type DecisionRequestedMessageCard struct {
 	// Outcome What the run returned or why it did not run, after it finished.
 	Outcome *string `json:"outcome,omitempty"`
 
-	// OutcomeCode Optional structured terminal reason code when status is expired (for example withdrawn_by_agent or stopped_by_user).
+	// OutcomeCode Optional structured terminal reason code when status is expired (for example withdrawn_by_agent, stopped_by_user, or approved_no_op).
 	OutcomeCode *string `json:"outcome_code,omitempty"`
+
+	// OutcomeReasonCode Optional structured reason for an outcome code. For approved_no_op, this is one of no_changes_needed, precondition_skipped, dry_run_only, or aborted_before_apply.
+	OutcomeReasonCode *string `json:"outcome_reason_code,omitempty"`
 
 	// PayloadDigest Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card.
 	PayloadDigest *string `json:"payload_digest,omitempty"`

@@ -21146,8 +21146,10 @@ export interface components {
       status: components["schemas"]["DecisionStatus"];
       /** @description What the run returned or why it did not run, after it finished. */
       outcome?: string;
-      /** @description Optional structured terminal reason code when status is expired (for example withdrawn_by_agent or stopped_by_user). */
+      /** @description Optional structured terminal reason code when status is expired (for example withdrawn_by_agent, stopped_by_user, or approved_no_op). */
       outcome_code?: string;
+      /** @description Optional structured reason for an outcome code. For approved_no_op, this is one of no_changes_needed, precondition_skipped, dry_run_only, or aborted_before_apply. */
+      outcome_reason_code?: string;
       /** @description When a pending card expires; absent for a card that waits until it is answered. For an approved runtime_permission, when the approval lapses. */
       expires_at?: components["schemas"]["Timestamp"];
       /** @description Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card. */
