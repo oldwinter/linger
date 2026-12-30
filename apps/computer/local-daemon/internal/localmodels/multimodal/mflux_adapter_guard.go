@@ -247,67 +247,6 @@ func buildTrackedMultimodalCLIEnv(hostEnv, extraEnv []string, resolvedBin string
 	)
 }
 
-func stopManagedProcess(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}, gracefulStopTimeout time.Duration) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cmd == nil {
-		return nil
-	}
-	if exited != nil {
-		select {
-		case <-exited:
-			return nil
-		default:
-		}
-	}
-	if ctx.Err() != nil {
-		_ = killSidecarGroup(cmd)
-		if exited != nil {
-			select {
-			case <-exited:
-				return nil
-			default:
-			}
-		}
-		return ctx.Err()
-	}
-
-	_ = signalSidecarGroupStop(cmd)
-	if exited == nil {
-		_ = killSidecarGroup(cmd)
-		return nil
-	}
-
-	grace := gracefulStopTimeout
-	if grace <= 0 {
-		grace = DefaultMFluxGracefulStopTimeout
-	}
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-
-	select {
-	case <-exited:
-		return nil
-	case <-timer.C:
-		_ = killSidecarGroup(cmd)
-		select {
-		case <-exited:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	case <-ctx.Done():
-		_ = killSidecarGroup(cmd)
-		select {
-		case <-exited:
-			return nil
-		default:
-			return ctx.Err()
-		}
-	}
-}
-
 func waitErrSucceededAfterPipeDelay(waitErr error, cmd *exec.Cmd, runCtxErr error) bool {
 	return errors.Is(waitErr, exec.ErrWaitDelay) &&
 		runCtxErr == nil &&

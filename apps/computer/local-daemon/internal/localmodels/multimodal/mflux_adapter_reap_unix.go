@@ -17,8 +17,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
-const maxZombieReapGrace = 200 * time.Millisecond
-
 type managedCommandTracker struct {
 	mu                   sync.Mutex
 	pgid                 int
@@ -51,6 +49,7 @@ type managedCommandTracker struct {
 	signalKillFn         func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
 	signalCmdFn          func(cmd *exec.Cmd, sig syscall.Signal) error
 	releaseCmdFn         func(cmd *exec.Cmd)
+	onPipeReapFn         func(rep procPipeReapReport)
 }
 
 var managedLaunchTrackers sync.Map // *exec.Cmd -> *managedCommandTracker
@@ -445,6 +444,7 @@ func lookupManagedTrackerOverrides(cmd *exec.Cmd) managedTrackerHookOverrides {
 		unconfirmedHold: tracker.unconfirmedHold,
 		signalCmd:       tracker.signalCmdFn,
 		releaseCmd:      tracker.releaseCmdFn,
+		onPipeReap:      tracker.onPipeReapFn,
 	}
 }
 

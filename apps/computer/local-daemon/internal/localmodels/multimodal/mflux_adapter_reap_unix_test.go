@@ -144,6 +144,7 @@ func TestMultimodalPGIDKillBeforeReapAndPostReapLatchInvariant(t *testing.T) {
 		var preWaitCalls atomic.Int32
 		var postWaitPhase atomic.Bool
 		var postWaitCalls atomic.Int32
+		var postWaitVerifiedSignalCalls atomic.Int32
 
 		if startErr := startManagedCommand(cmd, outputBuf, func(_ *exec.Cmd, tr *managedCommandTracker) {
 			tr.forceRawPGIDForTest = true
@@ -152,6 +153,12 @@ func TestMultimodalPGIDKillBeforeReapAndPostReapLatchInvariant(t *testing.T) {
 					postWaitCalls.Add(1)
 				} else {
 					preWaitCalls.Add(1)
+				}
+				return nil
+			}
+			tr.signalCmdFn = func(_ *exec.Cmd, _ syscall.Signal) error {
+				if postWaitPhase.Load() {
+					postWaitVerifiedSignalCalls.Add(1)
 				}
 				return nil
 			}
@@ -168,6 +175,9 @@ func TestMultimodalPGIDKillBeforeReapAndPostReapLatchInvariant(t *testing.T) {
 		_ = killSidecarGroup(cmd)
 		if got := postWaitCalls.Load(); got != 0 {
 			t.Fatalf("expected 0 post-wait raw group signal callbacks, got %d (preWait=%d)", got, preWaitCalls.Load())
+		}
+		if got := postWaitVerifiedSignalCalls.Load(); got != 1 {
+			t.Fatalf("expected killSidecarGroup to route exclusively through recorded signalCmdFn seam (1 call), got %d", got)
 		}
 	})
 
@@ -563,9 +573,10 @@ func TestMultimodalPidfdVerifiedSignalNoNumericFallback(t *testing.T) {
 			t.Fatalf("openErr=%v with live holder: got=%v sendCalls=%d, want (signalOutcomeUnconfirmed, 0)", openErr, got, sendCalls)
 		}
 
-		// If post-error verification shows the holder already exited/recycled,
-		// report signalOutcomeGone rather than false-positive unconfirmed.
-		gotGone := signalPidfdVerifiedWith(
+		// If post-error verification cannot re-confirm the live pipe descriptor,
+		// report signalOutcomeInconclusive (sending zero signals) rather than
+		// signalOutcomeGone so callers verify exit independently via /proc stat.
+		gotInconclusive := signalPidfdVerifiedWith(
 			4321,
 			syscall.SIGKILL,
 			func() bool { return false },
@@ -573,8 +584,8 @@ func TestMultimodalPidfdVerifiedSignalNoNumericFallback(t *testing.T) {
 			func(_ int, _ syscall.Signal) error { return nil },
 			func(_ int) error { return nil },
 		)
-		if gotGone != signalOutcomeGone {
-			t.Fatalf("openErr=%v with vanished holder: got=%v, want signalOutcomeGone", openErr, gotGone)
+		if gotInconclusive != signalOutcomeInconclusive {
+			t.Fatalf("openErr=%v with failed recheck: got=%v, want signalOutcomeInconclusive", openErr, gotInconclusive)
 		}
 	}
 
@@ -609,8 +620,8 @@ func TestMultimodalPidfdVerifiedSignalNoNumericFallback(t *testing.T) {
 			}
 			return nil
 		},
-	); got != signalOutcomeGone || sentSigs != 0 || closedFDs != 1 {
-		t.Fatalf("post-open verify fail: got=%v sent=%d closed=%d, want (Gone, 0, 1)", got, sentSigs, closedFDs)
+	); got != signalOutcomeInconclusive || sentSigs != 0 || closedFDs != 1 {
+		t.Fatalf("post-open verify fail: got=%v sent=%d closed=%d, want (Inconclusive, 0, 1)", got, sentSigs, closedFDs)
 	}
 
 	// Successful pidfd_open + verify + probe + send returns signalOutcomeSent,

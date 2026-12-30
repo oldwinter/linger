@@ -26,6 +26,7 @@ const (
 	signalOutcomeGone verifiedSignalOutcome = iota
 	signalOutcomeSent
 	signalOutcomeUnconfirmed
+	signalOutcomeInconclusive
 )
 
 type procPipeReapOps struct {
@@ -85,17 +86,18 @@ func signalPidfdVerifiedWith(
 			return signalOutcomeGone
 		}
 		// Never fall back to raw numeric syscall.Kill(pid, sig) on ENOSYS,
-		// EOPNOTSUPP, EPERM, or any other pidfd_open error (P1-3). If the
-		// candidate still verifies as a live pipe holder, fail closed as unconfirmed.
+		// EOPNOTSUPP, EPERM, or any other pidfd_open error (P1-3). Distinguish
+		// failed user-space re-verification (inconclusive) from confirmed ESRCH
+		// exit so an already-observed writer is never forgotten without exit proof.
 		if verify != nil && !verify() {
-			return signalOutcomeGone
+			return signalOutcomeInconclusive
 		}
 		return signalOutcomeUnconfirmed
 	}
 	defer func() { _ = closePidfd(pidfd) }()
 
 	if verify != nil && !verify() {
-		return signalOutcomeGone
+		return signalOutcomeInconclusive
 	}
 	for {
 		probeErr := sendPidfd(pidfd, 0)
@@ -249,6 +251,9 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 	}
 
 	pidHoldsWritePipe := func(pid int) bool {
+		if !nowFn().Before(deadline) {
+			return false
+		}
 		pidDir := filepath.Join(ops.procRoot, strconv.Itoa(pid))
 		entries, err := os.ReadDir(filepath.Join(pidDir, "fd"))
 		if err != nil {
@@ -315,20 +320,31 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 		return raw.state, raw.startTime, true
 	}
 
-	isConfirmedExitedOrReplaced := func(pid int, savedStartTime uint64) bool {
+	readProcStatOutcome := func(pid int, savedStartTime uint64) (exitedOrReplaced bool, state string, readable bool) {
 		if pid <= 1 {
-			return true
+			return true, "", false
 		}
 		statPath := filepath.Join(ops.procRoot, strconv.Itoa(pid), "stat")
 		statBytes, err := os.ReadFile(statPath)
 		if err != nil {
-			return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+				return true, "", false
+			}
+			return false, "", false
 		}
 		stState, _, curStart, parsedOK := parseProcStatInfo(string(statBytes))
 		if !parsedOK {
-			return false
+			return false, "", false
 		}
-		return stState == "X" || stState == "x" || curStart != savedStartTime
+		if stState == "X" || stState == "x" || curStart != savedStartTime {
+			return true, stState, true
+		}
+		return false, stState, true
+	}
+
+	isConfirmedExitedOrReplaced := func(pid int, savedStartTime uint64) bool {
+		exited, _, _ := readProcStatOutcome(pid, savedStartTime)
+		return exited
 	}
 
 	signalFn := ops.signalKill
@@ -342,7 +358,6 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 	}
 
 	pending := make(map[int]uint64)
-	zombieSince := make(map[int]time.Time)
 	signaledSeen := make(map[int]bool)
 	var signaledOrder []int
 
@@ -384,6 +399,15 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 				}
 				continue
 			}
+			// Record verified writer identity immediately on discovery so an
+			// inconclusive recheck (such as vanished fdinfo) never drops the token
+			// unless independent stat inspection proves exit or PID replacement.
+			delete(pending, pid)
+			unconfirmed[pid] = startTime
+			if !nowFn().Before(deadline) {
+				out.timedOut = true
+				return out
+			}
 			switch signalFn(pid, startTime, func() bool { return pidHoldsWritePipe(pid) }) {
 			case signalOutcomeSent:
 				out.killableFound++
@@ -393,13 +417,17 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 					signaledSeen[pid] = true
 					signaledOrder = append(signaledOrder, pid)
 				}
-			case signalOutcomeUnconfirmed:
-				unconfirmed[pid] = startTime
-			case signalOutcomeGone:
-				if savedTok, exists := unconfirmed[pid]; exists && savedTok == startTime {
-					if isConfirmedExitedOrReplaced(pid, savedTok) {
-						delete(unconfirmed, pid)
-					}
+				if !nowFn().Before(deadline) {
+					out.timedOut = true
+					return out
+				}
+			case signalOutcomeUnconfirmed, signalOutcomeInconclusive, signalOutcomeGone:
+				if !nowFn().Before(deadline) {
+					out.timedOut = true
+					return out
+				}
+				if isConfirmedExitedOrReplaced(pid, startTime) {
+					delete(unconfirmed, pid)
 				}
 			}
 		}
@@ -421,11 +449,7 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 	snapshotUnresolved := func() map[int]uint64 {
 		merged := make(map[int]uint64, len(unconfirmed)+len(pending))
 		maps.Copy(merged, unconfirmed)
-		for pid, tok := range pending {
-			if !isConfirmedExitedOrReplaced(pid, tok) {
-				merged[pid] = tok
-			}
-		}
+		maps.Copy(merged, pending)
 		return merged
 	}
 
@@ -435,7 +459,7 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 			status:       managedReapTimedOut,
 			signaledPIDs: signaledOrder,
 			liveHolders:  len(merged),
-			unconfirmed:  len(unconfirmed),
+			unconfirmed:  len(merged),
 			reason:       reason,
 			ops:          ops.cloneWithUnconfirmed(merged),
 		}
@@ -465,38 +489,23 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 			return timeoutReport("proc pipe scan deadline expired while verifying unconfirmed holders")
 		}
 
-		checkNow := nowFn()
 		for pid, tok := range pending {
 			if !nowFn().Before(deadline) {
 				return timeoutReport("proc pipe scan deadline expired while checking pending holders")
 			}
-			raw := readCandidateRaw(pid)
-			if !raw.exists {
+			exited, stState, readable := readProcStatOutcome(pid, tok)
+			if exited {
 				delete(pending, pid)
-				delete(zombieSince, pid)
 				continue
 			}
-			if raw.readable && (raw.uid != ops.ownUID || raw.startTime != tok || raw.state == "X") {
-				delete(pending, pid)
-				delete(zombieSince, pid)
+			if !readable || stState == "Z" || stState == "z" {
 				continue
 			}
-			if !raw.readable {
-				continue
-			}
-			if raw.state == "Z" {
-				firstZ, seen := zombieSince[pid]
-				if !seen {
-					zombieSince[pid] = checkNow
-				} else if checkNow.Sub(firstZ) >= maxZombieReapGrace {
-					delete(pending, pid)
-					delete(zombieSince, pid)
-				}
-				continue
+			if !nowFn().Before(deadline) {
+				return timeoutReport("proc pipe scan deadline expired before rechecking pending holder")
 			}
 			if signalFn(pid, tok, func() bool { return pidHoldsWritePipe(pid) }) == signalOutcomeUnconfirmed {
 				delete(pending, pid)
-				delete(zombieSince, pid)
 				unconfirmed[pid] = tok
 			}
 		}

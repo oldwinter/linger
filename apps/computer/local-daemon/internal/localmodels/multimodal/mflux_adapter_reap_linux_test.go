@@ -222,15 +222,23 @@ func runLinuxLiveReapChildWorker() {
 	os.Exit(0)
 }
 
-func readLinuxReapReceipt(t *testing.T, path string) linuxReapChildReceipt {
-	t.Helper()
+func loadLinuxReapReceipt(path string) (linuxReapChildReceipt, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read child readiness receipt %s: %v", path, err)
+		return linuxReapChildReceipt{}, fmt.Errorf("read child readiness receipt %s: %w", path, err)
 	}
 	var out linuxReapChildReceipt
 	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("unmarshal child readiness receipt %q: %v", string(raw), err)
+		return linuxReapChildReceipt{}, fmt.Errorf("unmarshal child readiness receipt %q: %w", string(raw), err)
+	}
+	return out, nil
+}
+
+func readLinuxReapReceipt(t *testing.T, path string) linuxReapChildReceipt {
+	t.Helper()
+	out, err := loadLinuxReapReceipt(path)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return out
 }
@@ -297,16 +305,16 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 					evMu.Unlock()
 					return nil
 				}
-				killErr := syscall.Kill(-pgid, sig)
-				if errors.Is(killErr, syscall.ESRCH) {
-					killErr = nil
-				}
+				rawKillErr := syscall.Kill(-pgid, sig)
 				evMu.Lock()
 				signaledPGID = pgid
-				deliveryErr = killErr
+				deliveryErr = rawKillErr
 				events = append(events, fmt.Sprintf("pgid_sig_%d", sig))
 				evMu.Unlock()
-				return killErr
+				if errors.Is(rawKillErr, syscall.ESRCH) {
+					return nil
+				}
+				return rawKillErr
 			}
 			tr.processWaitFn = func(c *exec.Cmd) error {
 				evMu.Lock()
@@ -481,8 +489,14 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 		var wantLeasePipe pipeInodeID
 		var wantRootStart uint64
 		var leasesBeforeReap int
+		var leasesAtPipeReap int
+		var pipeReapObserved bool
+		var pipeReapStatus managedReapStatus
+		var pipeSignaledPIDs []int
+		var childReapedBeforeLineage bool
 		var leasesAtRelease int
 		var childReapedBeforeRelease bool
+		obsErrCh := make(chan error, 2)
 
 		// Leave tr.signalKillFn == nil so the 100% unmodified production
 		// signalPlatformVerifiedPID + post-pidfd inspectCandidate path executes!
@@ -501,14 +515,39 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 				obsMu.Unlock()
 				return wErr
 			}
+			tr.onPipeReapFn = func(rep procPipeReapReport) {
+				rec, recErr := loadLinuxReapReceipt(receiptPath)
+				if recErr != nil {
+					select {
+					case obsErrCh <- fmt.Errorf("onPipeReap load receipt: %w", recErr):
+					default:
+					}
+					return
+				}
+				reapedNow := !processAlive(rec.PID)
+				obsMu.Lock()
+				pipeReapObserved = true
+				pipeReapStatus = rep.status
+				pipeSignaledPIDs = slices.Clone(rep.signaledPIDs)
+				leasesAtPipeReap = arbiter.Status().ActiveLeases
+				childReapedBeforeLineage = reapedNow
+				obsMu.Unlock()
+			}
 			tr.releaseCmdFn = func(c *exec.Cmd) {
-				rec := readLinuxReapReceipt(t, receiptPath)
+				defer process.Release(c)
+				rec, recErr := loadLinuxReapReceipt(receiptPath)
+				if recErr != nil {
+					select {
+					case obsErrCh <- fmt.Errorf("releaseCmd load receipt: %w", recErr):
+					default:
+					}
+					return
+				}
 				reapedNow := !processAlive(rec.PID)
 				obsMu.Lock()
 				leasesAtRelease = arbiter.Status().ActiveLeases
 				childReapedBeforeRelease = reapedNow
 				obsMu.Unlock()
-				process.Release(c)
 			}
 		}
 
@@ -518,6 +557,11 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 		})
 		if genErr != nil {
 			t.Fatalf("MFluxAdapter.Generate: %v", genErr)
+		}
+		select {
+		case obsErr := <-obsErrCh:
+			t.Fatal(obsErr)
+		default:
 		}
 		if len(res.ImageBytes) != len(tinyPNG) {
 			t.Fatalf("unexpected generated image size %d, want %d", len(res.ImageBytes), len(tinyPNG))
@@ -531,6 +575,11 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 		gotLeasePipe := wantLeasePipe
 		gotRootStart := wantRootStart
 		gotLeasesBefore := leasesBeforeReap
+		gotLeasesAtPipe := leasesAtPipeReap
+		gotPipeObserved := pipeReapObserved
+		gotPipeStatus := pipeReapStatus
+		gotPipeSignaled := slices.Clone(pipeSignaledPIDs)
+		gotReapedBeforeLin := childReapedBeforeLineage
 		gotLeasesAtRel := leasesAtRelease
 		gotReapedBeforeRel := childReapedBeforeRelease
 		obsMu.Unlock()
@@ -538,15 +587,19 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 		if !gotLeasePipe.valid || gotRootStart == 0 {
 			t.Fatalf("expected valid leasePipeID and positive rootStartTime on Linux, got pipe=%+v rootStart=%d", gotLeasePipe, gotRootStart)
 		}
-		if gotLeasesBefore != 1 || gotLeasesAtRel != 1 {
-			t.Fatalf("expected MemoryArbiter lease (1) to stay held across /proc FD 3 pidfd reap and releaseCmd, got before=%d atRelease=%d",
-				gotLeasesBefore, gotLeasesAtRel)
+		if gotLeasesBefore != 1 || gotLeasesAtPipe != 1 || gotLeasesAtRel != 1 {
+			t.Fatalf("expected MemoryArbiter lease (1) to stay held across /proc FD 3 pidfd reap and releaseCmd, got before=%d atPipe=%d atRelease=%d",
+				gotLeasesBefore, gotLeasesAtPipe, gotLeasesAtRel)
 		}
 		if !gotReapedBeforeRel {
 			t.Fatal("expected detached setsid FD 3 child to be reaped BEFORE MemoryArbiter lease release")
 		}
 
 		receipt := readLinuxReapReceipt(t, receiptPath)
+		if !gotPipeObserved || gotPipeStatus != managedReapClean || !slices.Contains(gotPipeSignaled, receipt.PID) || !gotReapedBeforeLin {
+			t.Fatalf("expected production pidfd /proc sweep to signal and collect child %d BEFORE ReapLaunchLineage: observed=%v status=%v signaled=%v reapedBeforeLineage=%v",
+				receipt.PID, gotPipeObserved, gotPipeStatus, gotPipeSignaled, gotReapedBeforeLin)
+		}
 		if receipt.PID <= 1 || receipt.SID != receipt.PID || receipt.PGID != receipt.PID || receipt.PGID == gotRootPID {
 			t.Fatalf("expected detached setsid leader distinct from rootPID=%d, got %+v", gotRootPID, receipt)
 		}

@@ -739,7 +739,12 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("%w: create temporary working directory: %w", ErrMFluxSidecarFailed, err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	cleanupTmpOnReturn := true
+	defer func() {
+		if cleanupTmpOnReturn {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 
 	refImagePath := ""
 	if len(req.ReferenceImageBytes) > 0 {
@@ -766,20 +771,7 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 		return nil, "", nil, fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, startErr)
 	}
 
-	exited := make(chan struct{})
-	waitErrCh := make(chan error, 1)
-	var cleanupSup *unconfirmedCommandCleanup
-
-	a.mu.Lock()
-	closedDuringStart := a.closed
-	a.cmd = cmd
-	a.exited = exited
-	a.activeModel = preset.ID
-	a.mu.Unlock()
-
-	go func() {
-		waitErr := waitManagedCommand(cmd)
-		_, cleanupSup = reapManagedCommandTreeSupervised(cmd)
+	waiter := startManagedCommandWaiter(cmd, tmpDir, func() {
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
@@ -789,32 +781,36 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 			}
 		}
 		a.mu.Unlock()
-		waitErrCh <- waitErr
-		close(exited)
-	}()
+	})
+
+	a.mu.Lock()
+	closedDuringStart := a.closed
+	a.cmd = cmd
+	a.exited = waiter.exited
+	a.activeModel = preset.ID
+	a.mu.Unlock()
 
 	if closedDuringStart {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
-		<-exited
+		cleanupSup, detached := waiter.stopAndAwaitBounded(a.gracefulStopTimeout)
+		cleanupTmpOnReturn = !detached
 		return nil, "", cleanupSup, errors.New("mflux adapter closed during startup")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
 
+	var cleanupSup *unconfirmedCommandCleanup
 	select {
-	case waitErr := <-waitErrCh:
-		<-exited
+	case <-waiter.exited:
+		var waitErr error
+		cleanupSup, waitErr = waiter.waitResult()
 		if waitErr != nil && !waitErrSucceededAfterPipeDelay(waitErr, cmd, reqCtx.Err()) {
 			return nil, "", cleanupSup, fmt.Errorf("%w: mflux CLI failed: %s", ErrMFluxSidecarFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
 	case <-reqCtx.Done():
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
-		<-exited
+		var detached bool
+		cleanupSup, detached = waiter.stopAndAwaitBounded(a.gracefulStopTimeout)
+		cleanupTmpOnReturn = !detached
 		cause := reqCtx.Err()
 		if ctx.Err() != nil {
 			cause = ctx.Err()
@@ -1459,11 +1455,7 @@ func signalSidecarGroupStop(cmd *exec.Cmd) error {
 		return nil
 	}
 	signalManagedCommandGroup(cmd, syscall.SIGTERM)
-	err := process.Signal(cmd, syscall.SIGTERM)
-	if errors.Is(err, os.ErrProcessDone) {
-		return nil
-	}
-	return err
+	return signalManagedProcessCmd(cmd, syscall.SIGTERM)
 }
 
 func killSidecarGroup(cmd *exec.Cmd) error {
@@ -1471,9 +1463,5 @@ func killSidecarGroup(cmd *exec.Cmd) error {
 		return nil
 	}
 	signalManagedCommandGroup(cmd, syscall.SIGKILL)
-	err := process.Signal(cmd, syscall.SIGKILL)
-	if errors.Is(err, os.ErrProcessDone) {
-		return nil
-	}
-	return err
+	return signalManagedProcessCmd(cmd, syscall.SIGKILL)
 }

@@ -32,7 +32,7 @@ func signalPlatformVerifiedPID(pid int, _ syscall.Signal, verify func() bool) ve
 		return signalOutcomeGone
 	}
 	if verify != nil && !verify() {
-		return signalOutcomeGone
+		return signalOutcomeInconclusive
 	}
 	return signalOutcomeUnconfirmed
 }
