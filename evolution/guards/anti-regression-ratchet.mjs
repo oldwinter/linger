@@ -103,6 +103,7 @@ import {
   checkCredentialVaultFillNotRevealAndKeychainBoundary,
   checkProtectedRoutinesEventUpgradeAndHerdrNullBoundary,
 } from "./wave5-vault-and-protected-routines-ratchet.mjs";
+import { checkWave6GitRceSkillsConfinementRatchet } from "./wave6-git-rce-skills-confinement-ratchet.mjs";
 import { checkWave6Post1846DshHubClitoolsRatchet } from "./wave6-post1846-dsh-hub-clitools-ratchet.mjs";
 import { checkWave6WebVoiceLogoutGlossaryRatchet } from "./wave6-web-voice-logout-glossary-ratchet.mjs";
 
@@ -1068,6 +1069,7 @@ export function runAllAntiRegressionRatchets(
     checkRound49ModelQueueConcurrencyRatchet(repoRoot, baseline),
     checkWave6Post1846DshHubClitoolsRatchet(repoRoot),
     checkWave6WebVoiceLogoutGlossaryRatchet(repoRoot, baseline),
+    checkWave6GitRceSkillsConfinementRatchet(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations ?? []);
   const ratchetDownCandidates = checks.flatMap(
