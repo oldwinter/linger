@@ -1,10 +1,9 @@
-import {
+import fs, {
   constants as fsConstants,
-  lstatSync,
-  realpathSync,
+  type BigIntStats,
   type Stats,
 } from "node:fs";
-import * as fsp from "node:fs/promises";
+import fsp, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -34,18 +33,30 @@ export interface ConfinedFileReadData {
   readonly bytes: Buffer;
 }
 
+export interface RegularFileLinkStat {
+  isFile(): boolean;
+  readonly nlink: number | bigint;
+}
+
+export interface RegularFileIdentityBigIntStat {
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+  readonly nlink: bigint;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
 /**
  * Reports whether `stat` describes a regular file with multiple hardlinks.
  * Directories naturally have `nlink >= 2` on POSIX and must never be rejected.
  */
-export function isHardlinkedRegularFile(
-  stat: Pick<Stats, "isFile" | "nlink">,
-): boolean {
-  return stat.isFile() && stat.nlink > 1;
+export function isHardlinkedRegularFile(stat: RegularFileLinkStat): boolean {
+  if (!stat.isFile()) return false;
+  return typeof stat.nlink === "bigint" ? stat.nlink > 1n : stat.nlink > 1;
 }
 
 export function validateOpenedRegularFileStat(
-  stat: Pick<Stats, "isFile" | "nlink">,
+  stat: RegularFileLinkStat,
   hardlinkMessage = "Hardlinked files cannot be inspected.",
 ): WorkspaceInspectError | null {
   if (!stat.isFile()) {
@@ -65,6 +76,119 @@ export function validateOpenedRegularFileStat(
     };
   }
   return null;
+}
+
+/**
+ * Verifies a pre-open BigInt `lstat` describes an ordinary non-symlink,
+ * non-hardlinked regular file with a valid positive 64-bit inode and
+ * non-negative device identifier.
+ */
+export function isValidPreOpenRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+): boolean {
+  return (
+    !preOpenStat.isSymbolicLink() &&
+    preOpenStat.isFile() &&
+    preOpenStat.nlink >= 0n &&
+    preOpenStat.nlink <= 1n &&
+    preOpenStat.dev >= 0n &&
+    preOpenStat.ino > 0n
+  );
+}
+
+/**
+ * Verifies that an opened file descriptor's 64-bit BigInt `fstat` matches the
+ * pre-open BigInt `lstat` without precision loss and never fails open on zero
+ * or negative inode/device values.
+ */
+export function isValidOpenedRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+  openedStat: Pick<
+    RegularFileIdentityBigIntStat,
+    "isFile" | "nlink" | "dev" | "ino"
+  >,
+): boolean {
+  if (!isValidPreOpenRegularFileIdentity(preOpenStat)) {
+    return false;
+  }
+  if (
+    !openedStat.isFile() ||
+    openedStat.nlink < 0n ||
+    openedStat.nlink > 1n ||
+    openedStat.dev < 0n ||
+    openedStat.ino <= 0n
+  ) {
+    return false;
+  }
+  return (
+    openedStat.ino === preOpenStat.ino && openedStat.dev === preOpenStat.dev
+  );
+}
+
+export function validatePreOpenRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+  hardlinkMessage = "Hardlinked files cannot be inspected.",
+): WorkspaceInspectError | null {
+  if (preOpenStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Unexpected symlink swap while opening workspace file.",
+    };
+  }
+  const baseErr = validateOpenedRegularFileStat(preOpenStat, hardlinkMessage);
+  if (baseErr) return baseErr;
+  if (!isValidPreOpenRegularFileIdentity(preOpenStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Unable to verify regular file identity.",
+    };
+  }
+  return null;
+}
+
+export function validateOpenedRegularFileIdentity(
+  preOpenStat: RegularFileIdentityBigIntStat,
+  openedStat: Pick<
+    RegularFileIdentityBigIntStat,
+    "isFile" | "nlink" | "dev" | "ino"
+  >,
+  hardlinkMessage = "Hardlinked files cannot be inspected.",
+): WorkspaceInspectError | null {
+  if (isHardlinkedRegularFile(openedStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: hardlinkMessage,
+    };
+  }
+  if (!isValidOpenedRegularFileIdentity(preOpenStat, openedStat)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Hardlinked or modified files cannot be inspected.",
+    };
+  }
+  return null;
+}
+
+export function validateBigIntFileSize(
+  size: bigint,
+): { readonly ok: true; readonly sizeBytes: number } | WorkspaceInspectError {
+  if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "READ_FAILED",
+      message: "Unable to read workspace file.",
+    };
+  }
+  return { ok: true, sizeBytes: Number(size) };
 }
 
 const DISALLOWED_EXACT_UNIX_ROOTS: ReadonlySet<string> = new Set([
@@ -217,7 +341,7 @@ export function hasWindowsAdsPath(
 
 export function tryNativeRealpathSync(targetPath: string): string {
   try {
-    return realpathSync.native(targetPath);
+    return fs.realpathSync.native(targetPath);
   } catch {
     return path.resolve(targetPath);
   }
@@ -444,7 +568,7 @@ export function resolveConfinedTarget(
   let canonicalRoot: string;
   try {
     canonicalRoot = normalizePlatformPath(
-      realpathSync.native(rootReal),
+      fs.realpathSync.native(rootReal),
       process.platform,
     );
   } catch (error) {
@@ -467,8 +591,8 @@ export function resolveConfinedTarget(
   let rawRealPath: string;
   let targetStat: Stats;
   try {
-    rawRealPath = realpathSync.native(absPath);
-    targetStat = lstatSync(rawRealPath);
+    rawRealPath = fs.realpathSync.native(absPath);
+    targetStat = fs.lstatSync(rawRealPath);
   } catch (error) {
     return mapRealpathError(error);
   }
@@ -553,9 +677,9 @@ export async function readConfinedRegularFileAsync(
   realPath: string,
   maxBytes: number,
 ): Promise<ConfinedFileReadData | WorkspaceInspectError> {
-  let linfo: Stats;
+  let linfo: BigIntStats;
   try {
-    linfo = await fsp.lstat(realPath);
+    linfo = await fsp.lstat(realPath, { bigint: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -573,15 +697,7 @@ export async function readConfinedRegularFileAsync(
       message: "Unable to read workspace file.",
     };
   }
-  if (linfo.isSymbolicLink()) {
-    return {
-      ok: false,
-      status: 403,
-      code: "FORBIDDEN_PATH",
-      message: "Unexpected symlink swap while opening workspace file.",
-    };
-  }
-  const preStatErr = validateOpenedRegularFileStat(
+  const preStatErr = validatePreOpenRegularFileIdentity(
     linfo,
     "Hardlinked files cannot be read.",
   );
@@ -592,23 +708,20 @@ export async function readConfinedRegularFileAsync(
     (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
     (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
 
-  let handle: fsp.FileHandle | undefined;
+  let handle: FileHandle | undefined;
   try {
     handle = await fsp.open(realPath, openFlags);
-    const st = await handle.stat();
-    if (
-      !st.isFile() ||
-      isHardlinkedRegularFile(st) ||
-      (linfo.ino !== 0 && (st.ino !== linfo.ino || st.dev !== linfo.dev))
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "FORBIDDEN_PATH",
-        message: "Hardlinked or modified files cannot be read.",
-      };
-    }
-    const toRead = Math.min(st.size, maxBytes);
+    const st = await handle.stat({ bigint: true });
+    const postErr = validateOpenedRegularFileIdentity(
+      linfo,
+      st,
+      "Hardlinked files cannot be read.",
+    );
+    if (postErr) return postErr;
+    const sizeCheck = validateBigIntFileSize(st.size);
+    if (!sizeCheck.ok) return sizeCheck;
+    const maxBytesBig = BigInt(Math.max(0, Math.floor(maxBytes)));
+    const toRead = Number(st.size < maxBytesBig ? st.size : maxBytesBig);
     const buf = Buffer.alloc(toRead);
     let bytesRead = 0;
     while (bytesRead < toRead) {
@@ -623,7 +736,7 @@ export async function readConfinedRegularFileAsync(
     }
     return {
       ok: true,
-      sizeBytes: st.size,
+      sizeBytes: sizeCheck.sizeBytes,
       bytes: buf.subarray(0, bytesRead),
     };
   } catch (error) {

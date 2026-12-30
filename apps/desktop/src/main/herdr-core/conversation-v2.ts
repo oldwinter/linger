@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import fsp from "node:fs/promises";
 import type {
   IncomingMessage,
   OutgoingHttpHeaders,
@@ -8,7 +8,10 @@ import type {
 import { homedir } from "node:os";
 import path from "node:path";
 
-import { isHardlinkedRegularFile } from "../companion/workspace-path-guard.js";
+import {
+  isValidOpenedRegularFileIdentity,
+  isValidPreOpenRegularFileIdentity,
+} from "../companion/workspace-path-guard.js";
 import type { DaemonControlRequester } from "../local-vaults.js";
 import { isSseStreamClosed, MAX_ACTIVE_SSE_STREAMS } from "./events-sse.js";
 
@@ -19,6 +22,7 @@ export const VALID_TOOL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 
 const DEFAULT_STREAM_INTERVAL_MS = 350;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES_BIG = BigInt(MAX_IMAGE_BYTES);
 
 export interface ConversationPageV2 {
   readonly supported: boolean;
@@ -128,12 +132,8 @@ export async function readLocalImageStoreFile(
     };
   }
   try {
-    const linfo = await lstat(fullPath);
-    if (
-      !linfo.isFile() ||
-      linfo.isSymbolicLink() ||
-      isHardlinkedRegularFile(linfo)
-    ) {
+    const linfo = await fsp.lstat(fullPath, { bigint: true });
+    if (!isValidPreOpenRegularFileIdentity(linfo)) {
       return {
         ok: false,
         status: 404,
@@ -141,7 +141,7 @@ export async function readLocalImageStoreFile(
         message: "Image not found.",
       };
     }
-    if (linfo.size > MAX_IMAGE_BYTES) {
+    if (linfo.size > MAX_IMAGE_BYTES_BIG) {
       return {
         ok: false,
         status: 413,
@@ -155,15 +155,12 @@ export async function readLocalImageStoreFile(
         ? fsConstants.O_NOFOLLOW
         : 0) |
       (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-    const handle = await open(fullPath, flags);
+    const handle = await fsp.open(fullPath, flags);
     try {
-      const finfo = await handle.stat();
+      const finfo = await handle.stat({ bigint: true });
       if (
-        !finfo.isFile() ||
-        isHardlinkedRegularFile(finfo) ||
-        finfo.ino !== linfo.ino ||
-        finfo.dev !== linfo.dev ||
-        finfo.size > MAX_IMAGE_BYTES
+        !isValidOpenedRegularFileIdentity(linfo, finfo) ||
+        finfo.size > MAX_IMAGE_BYTES_BIG
       ) {
         return {
           ok: false,
