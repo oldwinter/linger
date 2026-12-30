@@ -246,8 +246,12 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if request.Method == http.MethodPost && mediaType(request.Header.Get("Content-Type")) != "application/json" {
+	if request.Method == http.MethodPost && (hasAmbiguousContentType(request.Header) || mediaType(request.Header.Get("Content-Type")) != "application/json") {
 		writer.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	if request.Method == http.MethodDelete && (request.ContentLength > 0 || len(request.TransferEncoding) > 0 || hasUnexpectedContentEncoding(request.Header)) {
+		writer.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	select {
@@ -272,6 +276,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 		return
 	}
+	if request.Method == http.MethodDelete && len(body) > 0 {
+		writer.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	rpc := parseRPCRequest(body)
 	var observed *catalogWriter
 	if request.Method == http.MethodPost && rpc.startsCatalog() {
@@ -282,11 +290,17 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 				observed.body.Bytes(), !observed.body.overflow && !observed.interrupted)
 		}()
 	}
-	if p.operation.BeforeToolCall != nil && request.Method == http.MethodPost && rpc.Method == "tools/call" {
-		if err := p.operation.BeforeToolCall(); err != nil {
-			writer.WriteHeader(http.StatusServiceUnavailable)
-			return
+	if p.baseline != nil && request.Method == http.MethodPost && hasUnexpectedContentEncoding(request.Header) {
+		p.baseline.writeRequestBlockedRPC(writer, parsedBaselineRPC{invalid: true})
+		return
+	}
+	blockBaseline, interceptBaselineList, baselineRPC := p.baseline.shouldInterceptRequest(request.Method, body)
+	if blockBaseline {
+		if baselineRPC.hasList && !baselineRPC.invalid {
+			p.catalog.finish(ErrToolsBaselineBlocked)
 		}
+		p.baseline.writeRequestBlockedRPC(writer, baselineRPC)
+		return
 	}
 	// tools/read_spill is a LingerX runtime local-control RPC dispatched by the
 	// agent tool layer. It intentionally stays out of upstream tools/list and
@@ -311,28 +325,15 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 				return
 			}
 		}
-	}
-	if p.baseline != nil && request.Method == http.MethodPost && hasUnexpectedContentEncoding(request.Header) {
-		p.baseline.writeRequestBlockedRPC(writer, parsedBaselineRPC{invalid: true})
+		p.writeSpillChunk(writer, rpc)
 		return
 	}
-	blockBaseline, interceptBaselineList, baselineRPC := p.baseline.shouldInterceptRequest(request.Method, body)
-	if blockBaseline {
-		if baselineRPC.hasList && !baselineRPC.invalid {
-			p.catalog.finish(ErrToolsBaselineBlocked)
-		}
-		p.baseline.writeRequestBlockedRPC(writer, baselineRPC)
-		return
-	}
-	if p.operation.BeforeToolCall != nil && request.Method == http.MethodPost && baselineRPC.hasCall && rpc.Method != "tools/call" {
+	hasToolsCall := request.Method == http.MethodPost && requestHasToolsCall(body, rpc, baselineRPC)
+	if p.operation.BeforeToolCall != nil && hasToolsCall {
 		if err := p.operation.BeforeToolCall(); err != nil {
 			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-	}
-	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
-		p.writeSpillChunk(writer, rpc)
-		return
 	}
 	deadline := time.Now().Add(reconnectGrace)
 	if p.descriptor.ExpiresAt.Before(deadline) {
@@ -356,7 +357,11 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		upstream, err := http.NewRequestWithContext(upstreamCtx, request.Method, p.upstream.String(), bytes.NewReader(body))
+		var upstreamBody io.Reader
+		if request.Method == http.MethodPost {
+			upstreamBody = bytes.NewReader(body)
+		}
+		upstream, err := http.NewRequestWithContext(upstreamCtx, request.Method, p.upstream.String(), upstreamBody)
 		if err != nil {
 			writer.WriteHeader(http.StatusBadGateway)
 			return
@@ -392,12 +397,21 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 	defer response.Body.Close()
+	if hasAmbiguousContentType(response.Header) {
+		if interceptBaselineList {
+			p.catalog.finish(ErrToolsBaselineBlocked)
+			p.baseline.writeBlockedRPC(writer, baselineRPC.id)
+			return
+		}
+		writer.WriteHeader(http.StatusBadGateway)
+		return
+	}
 	responseMedia := mediaType(response.Header.Get("Content-Type"))
 	if interceptBaselineList {
 		p.baseline.handleToolsListResponse(writer, baselineRPC, response, responseMedia, observed, p.catalog)
 		return
 	}
-	if p.guard != nil && request.Method == http.MethodPost && rpc.Method == "tools/call" &&
+	if p.guard != nil && hasToolsCall &&
 		response.StatusCode == http.StatusOK && responseMedia == "application/json" &&
 		response.ContentLength <= proxyToolOutputBufferCapBytes {
 		rawResp, readErr := io.ReadAll(io.LimitReader(response.Body, proxyToolOutputBufferCapBytes+1))
@@ -479,6 +493,26 @@ func (p *proxy) writeSpillChunk(writer http.ResponseWriter, request rpcRequest) 
 	}
 	writer.Header().Set("Content-Type", "application/json")
 	_, _ = writer.Write(encoded)
+}
+
+func requestHasToolsCall(body []byte, rpc rpcRequest, baselineRPC parsedBaselineRPC) bool {
+	if rpc.Method == "tools/call" || baselineRPC.hasCall {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var batch []rpcRequest
+	if json.Unmarshal(trimmed, &batch) != nil {
+		return false
+	}
+	for _, item := range batch {
+		if item.Method == "tools/call" {
+			return true
+		}
+	}
+	return false
 }
 
 func writeRPCError(writer http.ResponseWriter, id json.RawMessage, message string) {

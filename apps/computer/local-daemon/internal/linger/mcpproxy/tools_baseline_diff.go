@@ -95,7 +95,7 @@ func classifyToolChanges(before, after CanonicalTool) []string {
 	if !bytes.Equal(before.Annotations, after.Annotations) {
 		kinds = append(kinds, ChangeKindAnnotationsChanged)
 	}
-	if !bytes.Equal(before.Meta, after.Meta) {
+	if !bytes.Equal(before.Meta, after.Meta) || !bytes.Equal(before.ExtraFields, after.ExtraFields) {
 		kinds = append(kinds, ChangeKindMetaChanged)
 	}
 	if !equalBoolPtr(before.Hints.ReadOnlyHint, after.Hints.ReadOnlyHint) {

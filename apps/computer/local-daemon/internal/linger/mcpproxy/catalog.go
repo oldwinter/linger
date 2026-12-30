@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 )
 
@@ -99,14 +98,9 @@ func (p *proxy) observeCatalog(request rpcRequest, status int, contentType strin
 	if !complete {
 		return // An oversized or interrupted reply cannot prove the catalog.
 	}
-	frames := [][]byte{body}
-	if contentType == "text/event-stream" {
-		frames = nil
-		for _, line := range strings.Split(string(body), "\n") {
-			if data, ok := strings.CutPrefix(line, "data:"); ok {
-				frames = append(frames, []byte(strings.TrimSpace(data)))
-			}
-		}
+	frames, err := extractJSONRPCFrames(contentType, body)
+	if err != nil {
+		return
 	}
 	for _, frame := range frames {
 		response, ok := decodeSerdeStruct(frame)
