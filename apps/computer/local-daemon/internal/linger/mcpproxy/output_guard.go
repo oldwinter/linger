@@ -15,60 +15,94 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
+const (
+	maxSpillLabelLen  = 36
+	maxSpillPrefixLen = 24
+)
+
 // OperationSpillDir computes a deterministic private spill directory under a
 // Context View workspace's playground folder for masked tool outputs.
 func OperationSpillDir(contextWorkspaceDir, subdir, key string) string {
 	ctxDir := strings.TrimSpace(contextWorkspaceDir)
-	if ctxDir == "" || !filepath.IsAbs(ctxDir) {
+	if ctxDir == "" || !filepath.IsAbs(ctxDir) || hasRawTraversalOrNul(ctxDir) {
+		return ""
+	}
+	cleanSubdir := strings.TrimSpace(subdir)
+	if !isSafeSinglePathSegment(cleanSubdir) {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(key))
-	return filepath.Join(ctxDir, "playground", subdir, hex.EncodeToString(sum[:6]))
+	return filepath.Join(filepath.Clean(ctxDir), "playground", cleanSubdir, hex.EncodeToString(sum[:6]))
+}
+
+func sanitizeSpillSegment(raw string, maxLen int) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if b.Len() >= maxLen {
+			break
+		}
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteByte(byte(r))
+			prevUnderscore = r == '_'
+		} else if b.Len() > 0 && !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	return strings.Trim(b.String(), "_")
 }
 
 // WriteSpillFile writes bounded raw tool output to a private spill directory
-// and returns the saved file path (or empty string on failure).
+// confined via os.Root and returns the saved file path (or empty string on failure).
 func WriteSpillFile(dir, prefix, label string, seq int, content string, maxBytes int) string {
-	if strings.TrimSpace(dir) == "" {
+	leafRoot, err := openSpillDirRoot(dir, true)
+	if err != nil {
 		return ""
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return ""
+	defer leafRoot.Close()
+
+	safePrefix := sanitizeSpillSegment(prefix, maxSpillPrefixLen)
+	if safePrefix == "" {
+		safePrefix = "spill"
 	}
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return ""
-	}
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(label)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-			if b.Len() >= 36 {
-				break
-			}
-		} else if b.Len() > 0 {
-			b.WriteByte('_')
-		}
-	}
-	safeLabel := b.String()
+	safeLabel := sanitizeSpillSegment(label, maxSpillLabelLen)
 	if safeLabel == "" {
-		safeLabel = prefix
+		safeLabel = safePrefix
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%s-%03d-%s.txt", prefix, seq, safeLabel))
+	filename := fmt.Sprintf("%s-%03d-%s.txt", safePrefix, seq, safeLabel)
+	if !validSpillID(filename) {
+		return ""
+	}
 	capped := content
 	if maxBytes > 0 && len(capped) > maxBytes {
 		capped = proxyTruncateHead(capped, maxBytes)
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := leafRoot.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return ""
 	}
-	_, writeErr := file.Write([]byte(capped))
+	ident, _, preIdentErr := captureSpillFileIdentity(file)
+	var (
+		writeErr     error
+		postIdent    spillFileIdentity
+		postIdentErr error
+	)
+	if preIdentErr == nil {
+		_, writeErr = file.Write([]byte(capped))
+		if writeErr == nil {
+			postIdent, _, postIdentErr = captureSpillFileIdentity(file)
+		}
+	}
 	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(path)
+	if preIdentErr != nil || writeErr != nil || postIdentErr != nil || closeErr != nil || postIdent != ident {
+		_ = leafRoot.Remove(filename)
 		return ""
 	}
-	return path
+	cleanPath := filepath.Join(filepath.Clean(strings.TrimSpace(dir)), filename)
+	spillOwners.Delete(cleanPath)
+	recordPendingSpillIdentity(cleanPath, ident)
+	return cleanPath
 }
 
 // FormatMaskedOutputNotice produces a deterministic masking notice appended to
@@ -106,10 +140,21 @@ func FormatMaskedOutputNoticeWithCursor(keptBytes, headBytes, originalBytes int,
 // SpillFileBytes returns the actual persisted size, which may be lower than
 // the source size when the 4 MiB spill ceiling protects disk usage.
 func SpillFileBytes(path string, fallback int) int {
-	if path == "" {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || hasRawTraversalOrNul(trimmed) {
 		return fallback
 	}
-	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() >= 0 {
+	cleanPath := filepath.Clean(trimmed)
+	base := filepath.Base(cleanPath)
+	if !isSafeSinglePathSegment(base) {
+		return fallback
+	}
+	dirRoot, err := openSpillDirRoot(filepath.Dir(cleanPath), false)
+	if err != nil {
+		return fallback
+	}
+	defer dirRoot.Close()
+	if info, err := dirRoot.Lstat(base); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() && info.Size() >= 0 {
 		return int(info.Size())
 	}
 	return fallback
@@ -176,7 +221,7 @@ func (g *proxyOutputGuard) close() {
 	g.spillCreated = false
 	g.mu.Unlock()
 	if created && dir != "" {
-		_ = os.RemoveAll(dir)
+		_ = removeSpillDirConfined(dir)
 	}
 	for _, path := range owned {
 		UnregisterSpillOwner(path)
