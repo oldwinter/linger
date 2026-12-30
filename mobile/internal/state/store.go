@@ -183,6 +183,8 @@ type AppStore struct {
 	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
 	cacheWriteMu                    sync.RWMutex
 	outboxMu                        sync.RWMutex
+	outboxUnresolvedAccounting      map[int64]pendingOutboxAccounting
+	pairingMu                       sync.Mutex
 	retractedEmitMu                 sync.Mutex
 	retractedEmitQueue              []pendingRetractedEmit
 	retractedEmitActive             bool
@@ -194,6 +196,12 @@ type AppStore struct {
 	workspaceScope                  string
 	profileAddedAt                  time.Time
 	workspaceGen                    uint64
+	lastExpiredFromGen              uint64
+	drainDepth                      int
+	pendingPostDrainTeardowns       []workspaceTeardown
+	pendingPostDrainPrefsFlush      bool
+	pendingPostDrainNotify          bool
+	closingWorkspaceScopes          map[string][]chan struct{}
 	workspaceKey                    config.CredentialBinding
 	workspaceCtx                    context.Context
 	workspaceCancel                 context.CancelFunc
@@ -331,6 +339,7 @@ type AppStore struct {
 	retractedTotal        int
 	inferredRetractedSeq  map[string]map[string]int64
 	pendingCacheScrubs    map[string]map[string]bool
+	inFlightPhase2Scrubs  map[string]map[string]int
 	nextInFlightSendID    uint64
 	inFlightSends         map[uint64]*inFlightSend
 	onMessageRetracted    func(RetractedMessageEvent)
@@ -1534,16 +1543,17 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	sessCtx, sessCancel := context.WithCancel(context.Background())
+	pairingComplete := s.cfg.PairingComplete(hostID)
 	s.mu.Lock()
 	current, exists := s.cfg.Host(hostID)
-	if !exists || !current.AddedAt.Equal(profile.AddedAt) || !s.selectionCurrentLocked(ctx) || !s.cfg.PairingComplete(hostID) {
+	if !exists || !current.AddedAt.Equal(profile.AddedAt) || !s.selectionCurrentLocked(ctx) || !pairingComplete {
 		s.mu.Unlock()
 		connCancel()
 		sessCancel()
 		return context.Canceled
 	}
 	profile = current
-	if err := s.cfg.SetActiveHost(hostID); err != nil {
+	if err := s.cfg.SetActiveHostInMemory(hostID); err != nil {
 		s.mu.Unlock()
 		connCancel()
 		sessCancel()
@@ -1554,6 +1564,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.observedAccountID = ""
 	s.observedIdentitySeq = 0
 	myGen := s.connGen
+	prevTD := s.takeWorkspaceCacheTeardownLocked()
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.BindCredentials(token, noisePriv)
@@ -1569,8 +1580,6 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.stream = nil
 	prevClient := s.client
 	s.client = nil
-	prevCache := s.cacheStore
-	s.cacheStore = nil
 	s.pendingRoutines = nil
 	s.streamSeen = false
 	s.refreshRunning = false
@@ -1584,6 +1593,12 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.lastWelcomeInstallSeq = 0
 	s.mu.Unlock()
 
+	if err := s.cfg.FlushPrefs(); err != nil {
+		connCancel()
+		sessCancel()
+		_ = s.finishWorkspaceTeardown(prevTD)
+		return err
+	}
 	invokeCancelFuncs(orgCancels)
 	if prevConnectCancel != nil {
 		prevConnectCancel()
@@ -1597,9 +1612,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if prevClient != nil {
 		_ = prevClient.Close()
 	}
-	if prevCache != nil {
-		_ = prevCache.Close()
-	}
+	_ = s.finishWorkspaceTeardown(prevTD)
 
 	s.notify()
 
@@ -1634,13 +1647,33 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		TLSFingerprint:        profile.TLSFingerprint,
 		AllowPlainHTTP:        profile.AllowPlainHTTP,
 		OnTokenChanged: func(newToken string) {
+			s.mu.RLock()
+			active, ok := s.cfg.ActiveHost()
+			eligible := ok && active.ID == hostID && active.AddedAt.Equal(profile.AddedAt) && myGen == s.connGen && s.identityHostID == hostID
+			s.mu.RUnlock()
+			if !eligible {
+				return
+			}
+			if s.cfg.SaveSecret(hostID, newToken) != nil {
+				return
+			}
+			needFlush := false
 			s.mu.Lock()
-			defer s.mu.Unlock()
-			if active, ok := s.cfg.ActiveHost(); ok && active.ID == hostID && active.AddedAt.Equal(profile.AddedAt) && myGen == s.connGen && s.identityHostID == hostID && s.cfg.SaveSecret(hostID, newToken) == nil {
+			active, ok = s.cfg.ActiveHost()
+			if ok && active.ID == hostID && active.AddedAt.Equal(profile.AddedAt) && myGen == s.connGen && s.identityHostID == hostID {
 				s.workspaceKey = config.BindCredentials(newToken, noisePriv)
 				if s.outboxSessionLocked().Verified {
-					_ = s.cfg.RememberWorkspace(active, s.workspaceKey)
+					s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+					if s.drainDepth > 0 {
+						s.pendingPostDrainPrefsFlush = true
+					} else {
+						needFlush = true
+					}
 				}
+			}
+			s.mu.Unlock()
+			if needFlush {
+				_ = s.cfg.FlushPrefs()
 			}
 		},
 		OnRouteChanged: func(via, ep string) {
@@ -1695,15 +1728,15 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			sessCancel()
 			s.mu.Lock()
 			if s.connGen == myGen {
-				var clearProofs []deferredWorkspaceProofClear
+				var td workspaceTeardown
 				s.connSessionCtx = nil
 				s.connSessionCancel = nil
 				s.relayPendingCode = ""
 				if relayPendingErrorPhase(probeErr) == PhaseExpired {
 					s.invalidateRefreshLocked()
-					clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
-					if s.identityHostID != hostID {
-						clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, profile.AddedAt, config.CredentialBinding{}))
+					_, td = s.expireWorkspaceDeferredLocked()
+					if s.identityHostID != hostID && s.forgetWorkspaceProofInMemoryLocked(hostID, profile.AddedAt, config.CredentialBinding{}) {
+						td.needsPrefsFlush = true
 					}
 					s.sseState = realtime.StateExpired
 				} else {
@@ -1711,9 +1744,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				}
 				s.transientError = api.PresentError(probeErr)
 				s.mu.Unlock()
-				for _, cp := range clearProofs {
-					cp.run()
-				}
+				_ = s.finishWorkspaceTeardown(td)
 				s.notify()
 			} else {
 				s.mu.Unlock()
@@ -1774,7 +1805,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			connCancel()
 			return context.Canceled
 		}
-		_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+		s.cfg.RecordHostConnectionInMemory(profile.ID, profile.LastRTTMs)
 		s.phase = PhaseConnected
 		s.offlineViewingCache = false
 		if !s.rttPinned {
@@ -1784,6 +1815,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		s.transientError = ""
 		s.beginBackgroundDrainLocked()
 		s.mu.Unlock()
+		s.flushConfigPrefsOrDefer()
 		s.notify()
 
 		refreshDone := make(chan struct{})
@@ -1805,12 +1837,12 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				if identityDenied(err) {
 					var (
 						streamCancel context.CancelFunc
-						clearProof   deferredWorkspaceProofClear
+						td           workspaceTeardown
 					)
 					s.mu.Lock()
 					if s.connGen == myGen {
 						s.invalidateRefreshLocked()
-						clearProof = s.expireWorkspaceDeferredLocked()
+						_, td = s.expireWorkspaceDeferredLocked()
 						s.sseState = realtime.StateExpired
 						if relaytransport.IsPhoneRevokedError(err) {
 							s.transientError = api.PresentError(err)
@@ -1822,7 +1854,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 						s.stream = nil
 					}
 					s.mu.Unlock()
-					clearProof.run()
+					_ = s.finishWorkspaceTeardown(td)
 					if streamCancel != nil {
 						streamCancel()
 					}
@@ -1877,11 +1909,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		if identityDenied(err) {
 			connCancel()
-			var clearProof deferredWorkspaceProofClear
+			var td workspaceTeardown
 			s.mu.Lock()
 			if s.connGen == myGen {
 				s.invalidateRefreshLocked()
-				clearProof = s.expireWorkspaceDeferredLocked()
+				_, td = s.expireWorkspaceDeferredLocked()
 				s.sseState = realtime.StateExpired
 				if relaytransport.IsPhoneRevokedError(err) {
 					s.transientError = api.PresentError(err)
@@ -1890,7 +1922,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				}
 			}
 			s.mu.Unlock()
-			clearProof.run()
+			_ = s.finishWorkspaceTeardown(td)
 			s.notify()
 			return err
 		}
@@ -1916,7 +1948,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		connCancel()
 		return context.Canceled
 	}
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+	s.cfg.RecordHostConnectionInMemory(profile.ID, profile.LastRTTMs)
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
 	if !s.rttPinned {
@@ -1926,6 +1958,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.transientError = ""
 	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
+	s.flushConfigPrefsOrDefer()
 	s.notify()
 
 	// Start single /v0/events SSE engine after PhaseConnected is recorded so an
@@ -1980,11 +2013,15 @@ func (s *AppStore) markInitialRefreshRetry(gen uint64, profile config.HostProfil
 // profile edits. A late refresh must not record success for a replacement key.
 func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, profile config.HostProfile, client *api.Client) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if ctx.Err() != nil || s.identityHostID != profile.ID || !s.currentConnectionLocked(gen, profile, client) {
+		s.mu.Unlock()
 		return false
 	}
-	_ = s.cfg.RecordHostConnection(profile.ID, int(client.LastRTT().Milliseconds()))
+	updated := s.cfg.RecordHostConnectionInMemory(profile.ID, int(client.LastRTT().Milliseconds()))
+	s.mu.Unlock()
+	if updated {
+		s.flushConfigPrefsOrDefer()
+	}
 	return true
 }
 
@@ -2009,8 +2046,7 @@ func (s *AppStore) disconnectLocked() {
 	s.stream = nil
 	client := s.client
 	s.client = nil
-	cs := s.cacheStore
-	s.cacheStore = nil
+	prevTD := s.takeWorkspaceCacheTeardownLocked()
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected
@@ -2039,112 +2075,9 @@ func (s *AppStore) disconnectLocked() {
 	if client != nil {
 		_ = client.Close()
 	}
-	if cs != nil {
-		_ = cs.Close()
-	}
+	_ = s.finishWorkspaceTeardown(prevTD)
 	s.notifyHTTPClientReady(nil)
 	s.notify()
-}
-
-// RotateActiveToken calls POST /companion/v1/token/rotate and persists the new secret.
-func (s *AppStore) RotateActiveToken(ctx context.Context) error {
-	if s.isWorkspaceContextStale(ctx) {
-		return context.Canceled
-	}
-	session, ah, ok := s.sessionWithHostFor(ctx)
-	client := session.Client
-	if client == nil || !ok || ah.Mode != config.HostModeCompanion || session.Scope == "" || session.Generation == 0 || !session.Verified {
-		return errors.New(i18n.T("state.err.token_rotation_companion"))
-	}
-	ctx, release := session.Bind(ctx)
-	defer release()
-	resp, err := client.RotateCompanionToken(ctx)
-	if err != nil {
-		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
-			return context.Canceled
-		}
-		return err
-	}
-	s.mu.Lock()
-	active, activeOK := s.cfg.ActiveHost()
-	if !s.sameWorkspaceSessionLocked(session) || !activeOK || active.ID != ah.ID || !active.AddedAt.Equal(ah.AddedAt) || ctx.Err() != nil {
-		s.mu.Unlock()
-		return context.Canceled
-	}
-	err = s.cfg.SaveSecret(ah.ID, resp.Token)
-	if err == nil {
-		noise, _ := s.cfg.LoadNoisePrivateKey(ah.ID)
-		s.workspaceKey = config.BindCredentials(resp.Token, noise)
-		err = s.cfg.RememberWorkspace(active, s.workspaceKey)
-	}
-	if err != nil {
-		s.transientError = api.PresentError(err)
-		s.mu.Unlock()
-		s.notify()
-		return err
-	}
-	s.transientError = ""
-	s.statusMessage = i18n.T("state.toast.token_rotated")
-	s.mu.Unlock()
-	s.notify()
-	return nil
-}
-
-// UnpairHost revokes the remote Companion device (best-effort) and deletes the saved profile.
-func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
-	ctx = s.beginSelection(ctx)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	host, ok := s.cfg.Host(hostID)
-	if !ok {
-		return nil
-	}
-	unpairCtx, unpairCancel := context.WithTimeout(ctx, 3*time.Second)
-	defer unpairCancel()
-	s.mu.RLock()
-	activeHost, hasActive := s.cfg.ActiveHost()
-	client := s.outboxSessionLocked().Client
-	valid := s.selectionCurrentLocked(ctx)
-	s.mu.RUnlock()
-	if !valid {
-		return context.Canceled
-	}
-	if hasActive && activeHost.ID == hostID {
-		if client != nil {
-			if host.Mode == config.HostModeCompanion {
-				_, _ = client.UnpairCompanion(unpairCtx)
-			} else if host.Mode == config.HostModeRelay {
-				_ = client.DeletePhonePushGrant(unpairCtx)
-			} else {
-				_ = client.Logout(unpairCtx)
-			}
-		}
-	} else {
-		s.bestEffortRemoteUnpairInactive(unpairCtx, host)
-	}
-	s.mu.Lock()
-	if !s.selectionCurrentLocked(ctx) {
-		s.mu.Unlock()
-		return context.Canceled
-	}
-	active, ok := s.cfg.ActiveHost()
-	err := s.cfg.RemoveHost(hostID)
-	if err == nil {
-		delete(s.hostProbes, hostID)
-	}
-	if ok && active.ID == hostID {
-		s.disconnectLocked()
-	} else {
-		s.mu.Unlock()
-	}
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	s.ClearTransientError()
-	s.SetStatusMessage(i18n.Tf("state.toast.removed_host", map[string]any{"name": host.Name}))
-	return nil
 }
 
 // DiagnosticsText builds a sanitized, shareable diagnostics summary (zero secrets).
@@ -2223,6 +2156,9 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
 		OnState: func(st realtime.StreamState, err error) {
+			if ctx.Err() != nil {
+				return
+			}
 			s.applyRealtimeState(ctx, gen, st, err)
 			if st == realtime.StateConnected && s.OutboxSession().Verified {
 				s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{})
@@ -2283,12 +2219,15 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 				return
 			}
 			s.invalidateRefreshLocked()
-			clearProof := s.expireWorkspaceDeferredLocked()
+			_, td := s.expireWorkspaceDeferredLocked()
 			s.sseState = realtime.StateExpired
 			s.transientError = i18n.Tf("state.toast.session_expired_err", map[string]any{"err": message})
+			runNow := s.deferOrFinishTeardownsLocked([]workspaceTeardown{td}, true)
 			s.mu.Unlock()
-			clearProof.run()
-			s.notify()
+			if runNow {
+				_ = s.finishWorkspaceTeardown(td)
+				s.notify()
+			}
 		},
 	}, realtime.StreamOptions{})
 
@@ -2343,7 +2282,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.pauseWorkspaceLocked()
 	}
 	needHydrate := false
-	var clearProof deferredWorkspaceProofClear
+	var td workspaceTeardown
 	switch st {
 	case realtime.StateConnected:
 		// Some older hosts omit stream.resync. Catch up once per reconnect here.
@@ -2359,7 +2298,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		}
 	case realtime.StateExpired:
 		s.invalidateRefreshLocked()
-		clearProof = s.expireWorkspaceDeferredLocked()
+		_, td = s.expireWorkspaceDeferredLocked()
 		s.transientError = i18n.T("state.toast.session_expired")
 	}
 	changed := s.sseState != prevSSE ||
@@ -2369,14 +2308,20 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 	if st == realtime.StateConnected && needHydrate {
 		s.beginBackgroundDrainLocked()
 	}
+	runNow := true
+	if td.hasWork() {
+		runNow = s.deferOrFinishTeardownsLocked([]workspaceTeardown{td}, changed)
+	}
 	s.mu.Unlock()
-	clearProof.run()
 	if st == realtime.StateConnected && needHydrate {
 		s.scheduleCoalescedRefresh(ctx, gen)
 		s.endBackgroundDrain()
 	}
-	if changed {
-		s.notify()
+	if runNow {
+		_ = s.finishWorkspaceTeardown(td)
+		if changed {
+			s.notify()
+		}
 	}
 	return changed
 }

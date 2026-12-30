@@ -638,19 +638,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 }
 
 func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxSession) (int, error) {
-	drainLocked := true
-	unlockDrain := func() {
-		if drainLocked {
-			drainLocked = false
-			s.messageDrainMu.Unlock()
-		}
-	}
-	relockDrain := func() {
-		if !drainLocked {
-			s.messageDrainMu.Lock()
-			drainLocked = true
-		}
-	}
+	unlockDrain, relockDrain := s.enterOutboxDrainLocked()
 	defer unlockDrain()
 
 	if session.Client == nil || session.Cache == nil || !session.Online {
@@ -679,11 +667,11 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		msgs     []api.Message
 	}
 	var (
-		firstTargetErr        error
-		pendingNotify         bool
-		pendingDeferredClears []deferredWorkspaceProofClear
-		pendingMsgEmbeds      []pendingMsgEmbed
-		pendingScrubEmbeds    []pendingScrubEmbed
+		firstTargetErr     error
+		pendingNotify      bool
+		pendingTeardowns   []workspaceTeardown
+		pendingMsgEmbeds   []pendingMsgEmbed
+		pendingScrubEmbeds []pendingScrubEmbed
 	)
 	onAck := func(item cache.OutboxItem) {
 		s.clearPausedTargetOutboxItem(item.ID)
@@ -755,12 +743,12 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 		if pl.DirectPeerID != "" {
 			room, err := session.Client.OpenDirectRoom(dCtx, session.TenantID, pl.DirectPeerID)
-			accepted, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, err)
+			accepted, needsNotify, _, teardown := s.acceptReplayResultNoNotify(session, err)
 			if needsNotify {
 				pendingNotify = true
 			}
-			if deferredClear.hasWork() {
-				pendingDeferredClears = append(pendingDeferredClears, deferredClear)
+			if teardown.hasWork() {
+				pendingTeardowns = append(pendingTeardowns, teardown)
 			}
 			if !accepted || s.OutboxSession() != session {
 				return cache.ErrStopOutboxDrain
@@ -789,7 +777,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 			alreadyCommitted, pfErr := s.preflightOutboxQuotes(
 				dCtx, callerCtx, session, &item, roomID, &pl,
 				&sendID, &sendCtx, &sendEntry, cleanupSend,
-				unlockDrain, relockDrain, onAck, &pendingNotify, &pendingDeferredClears,
+				unlockDrain, relockDrain, onAck, &pendingNotify, &pendingTeardowns,
 			)
 			if pfErr != nil {
 				return pfErr
@@ -800,7 +788,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 
 		if strings.TrimSpace(pl.TargetComputerID) != "" {
-			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr, &pendingNotify, &pendingDeferredClears); skipErr != nil {
+			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr, &pendingNotify, &pendingTeardowns); skipErr != nil {
 				return skipErr
 			}
 			if roomID != "" {
@@ -825,12 +813,12 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		if errors.As(sendErr, &preflightErr) {
 			return sendErr
 		}
-		accepted, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, sendErr)
+		accepted, needsNotify, _, teardown := s.acceptReplayResultNoNotify(session, sendErr)
 		if needsNotify {
 			pendingNotify = true
 		}
-		if deferredClear.hasWork() {
-			pendingDeferredClears = append(pendingDeferredClears, deferredClear)
+		if teardown.hasWork() {
+			pendingTeardowns = append(pendingTeardowns, teardown)
 		}
 		if !accepted {
 			return cache.ErrStopOutboxDrain
@@ -875,12 +863,12 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	if sent > 0 || err != nil {
 		s.RefreshCacheStats(ctx, session)
 	}
-	// Release messageDrainMu strictly BEFORE running host preference clears,
-	// host callbacks (s.notify / onRetracted), and Step-2/3 external embeddings
-	// so host bridges and callbacks can safely re-enter without deadlocking.
+	// Release messageDrainMu strictly BEFORE running workspace teardowns,
+	// host preference flushes, host callbacks (s.notify / onRetracted), and
+	// Step-2/3 external embeddings so bridges and callbacks never deadlock.
 	unlockDrain()
-	for _, dc := range pendingDeferredClears {
-		dc.run()
+	for _, td := range pendingTeardowns {
+		_ = s.finishWorkspaceTeardown(td)
 	}
 	if sent > 0 || err != nil || pendingNotify {
 		s.notify()
@@ -926,16 +914,21 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 		}
 	}
 	s.transientError = ""
+	needPrefsFlush := false
 	if primary, authErr := s.authorizedRoomOrgScopeKeyLocked(); authErr == nil && primary != "" {
 		curOrg := s.loadRoomOrganizationLocked()
 		nextOrg := ApplyRoomPinChange(curOrg, roomID, pinned)
 		if !config.RoomSidebarOrganizationsEqual(curOrg, nextOrg) {
-			if err := s.cfg.SetRoomSidebarOrganization(primary, nextOrg); err == nil {
+			if err := s.cfg.SetRoomSidebarOrganizationInMemory(primary, nextOrg); err == nil {
 				s.noteLocalRoomOrgMutationLocked()
+				needPrefsFlush = true
 			}
 		}
 	}
 	s.mu.Unlock()
+	if needPrefsFlush {
+		s.flushConfigPrefsOrDefer()
+	}
 	s.notify()
 	return nil
 }

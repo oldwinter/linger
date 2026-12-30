@@ -474,7 +474,14 @@ type Store struct {
 	hosts                  []HostProfile
 	workspaceProofs        map[string][]byte
 	workspaceProofMigrated map[string]bool
-	hostsWriteSeq          uint64
+	hostsRev               uint64
+	hostsDirty             bool
+	appDirty               bool
+	roomOrgsDirty          bool
+	pendingLegacySets      []legacyProofSet
+	pendingPrefDeletes     []string
+	pendingCondDeletes     []conditionalLegacyDelete
+	prefsFlushing          bool
 	app                    AppPreferences
 	roomOrgs               map[string]RoomSidebarOrganization
 }
@@ -519,21 +526,61 @@ func cloneWorkspaceProofMigrated(in map[string]bool) map[string]bool {
 	return out
 }
 
-func (s *Store) persistHostsLocked(hosts []HostProfile, proofs map[string][]byte, migrated map[string]bool) error {
-	if err := s.prefs.Set(prefsHostsKey, buildStoredHostRecords(hosts, proofs, migrated)); err != nil {
-		return err
-	}
-	s.hostsWriteSeq++
-	return nil
-}
-
-// Load reloads hosts and preferences from the underlying backend.
+// Load reloads hosts and preferences from the underlying backend without
+// holding s.mu across prefs.Get calls. If a lock-free prefs flush or dirty
+// in-memory mutation is active (or occurs concurrently while reading disk),
+// Load discards the stale disk snapshot so authoritative RAM state is preserved.
 func (s *Store) Load() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	if s.prefsFlushing || s.hasPendingPrefsLocked() {
+		s.mu.RUnlock()
+		return
+	}
+	startRev := s.hostsRev
+	s.mu.RUnlock()
 
 	var stored []storedHostProfile
-	if s.prefs.Get(prefsHostsKey, &stored) {
+	hasHosts := s.prefs.Get(prefsHostsKey, &stored)
+	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
+	found := s.prefs.Get(prefsAppKey, &saved)
+	app := saved.AppPreferences
+	// Older releases persisted an automatic fallback indistinguishably
+	// from an explicit selection. Require one deliberate choice on upgrade.
+	if app.ActiveHostID != saved.SelectedHostID || (app.ActiveHostID != "" && !s.PairingComplete(app.ActiveHostID)) {
+		app.ActiveHostID = ""
+	}
+	if found {
+		app.Theme = NormalizeThemePreference(string(app.Theme))
+		app.Language = NormalizeLanguagePreference(string(app.Language))
+		if app.EdgeAI != (EdgeAIPreferences{}) {
+			app.EdgeAI = NormalizeEdgeAIPreferences(app.EdgeAI)
+		}
+		app.Updates = NormalizeUpdatePreferences(app.Updates)
+		if !app.WorldRadio.IsZero() {
+			app.WorldRadio = NormalizeWorldRadioPreferences(app.WorldRadio)
+		}
+	}
+	orgs := map[string]RoomSidebarOrganization{}
+	var rawOrgs map[string]json.RawMessage
+	if s.prefs.Get(prefsRoomOrgsKey, &rawOrgs) && len(rawOrgs) > 0 {
+		for rawKey, rawVal := range rawOrgs {
+			key := strings.TrimSpace(rawKey)
+			if key == "" {
+				continue
+			}
+			norm := ParseRoomSidebarOrganizationJSON(rawVal)
+			if !IsDefaultRoomSidebarOrganization(norm) {
+				orgs[key] = norm
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefsFlushing || s.hasPendingPrefsLocked() || s.hostsRev != startRev {
+		return
+	}
+	if hasHosts {
 		hosts := make([]HostProfile, len(stored))
 		proofs := make(map[string][]byte, len(stored))
 		migrated := make(map[string]bool, len(stored))
@@ -556,44 +603,9 @@ func (s *Store) Load() {
 		s.workspaceProofs = map[string][]byte{}
 		s.workspaceProofMigrated = map[string]bool{}
 	}
-	s.hostsWriteSeq++
-
-	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
-	found := s.prefs.Get(prefsAppKey, &saved)
-	app := saved.AppPreferences
-	// Older releases persisted an automatic fallback indistinguishably
-	// from an explicit selection. Require one deliberate choice on upgrade.
-	if app.ActiveHostID != saved.SelectedHostID || (app.ActiveHostID != "" && !s.PairingComplete(app.ActiveHostID)) {
-		app.ActiveHostID = ""
-	}
-	if found {
-		app.Theme = NormalizeThemePreference(string(app.Theme))
-		app.Language = NormalizeLanguagePreference(string(app.Language))
-		if app.EdgeAI != (EdgeAIPreferences{}) {
-			app.EdgeAI = NormalizeEdgeAIPreferences(app.EdgeAI)
-		}
-		app.Updates = NormalizeUpdatePreferences(app.Updates)
-		if !app.WorldRadio.IsZero() {
-			app.WorldRadio = NormalizeWorldRadioPreferences(app.WorldRadio)
-		}
-	}
 	s.app = app.Clone()
-
-	orgs := map[string]RoomSidebarOrganization{}
-	var rawOrgs map[string]json.RawMessage
-	if s.prefs.Get(prefsRoomOrgsKey, &rawOrgs) && len(rawOrgs) > 0 {
-		for rawKey, rawVal := range rawOrgs {
-			key := strings.TrimSpace(rawKey)
-			if key == "" {
-				continue
-			}
-			norm := ParseRoomSidebarOrganizationJSON(rawVal)
-			if !IsDefaultRoomSidebarOrganization(norm) {
-				orgs[key] = norm
-			}
-		}
-	}
 	s.roomOrgs = orgs
+	s.hostsRev++
 }
 
 func normalizeLoadedHostRelayMaps(h *HostProfile) {
@@ -715,7 +727,7 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	snap := s.captureHostRollbackLocked()
 	hosts := slices.Clone(s.hosts)
 	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
@@ -740,30 +752,33 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 		}
 		hosts = append(hosts, cloneHostProfile(profile))
 	}
-	if err := s.persistHostsLocked(hosts, nextProofs, nextMigrated); err != nil {
-		return err
-	}
 	s.hosts = hosts
 	s.workspaceProofs = nextProofs
 	s.workspaceProofMigrated = nextMigrated
-	return nil
+	s.hostsDirty = true
+	s.hostsRev++
+	snap.myRev = s.hostsRev
+	s.mu.Unlock()
+	return s.flushHostRollback(snap)
 }
 
 // UpdateHostRTT atomically updates LastRTTMs on an existing host profile without
 // overwriting concurrent metadata edits or resurrecting a removed host.
 func (s *Store) UpdateHostRTT(id string, rttMs int) (bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			candidate := cloneHostProfile(s.hosts[i])
 			candidate.LastRTTMs = rttMs
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -773,48 +788,20 @@ func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
 	name = strings.TrimSpace(name)
 	tailscaleURL = strings.TrimRight(strings.TrimSpace(tailscaleURL), "/")
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			candidate := cloneHostProfile(s.hosts[i])
 			candidate.Name = name
 			candidate.TailscaleURL = tailscaleURL
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
-	return false, nil
-}
-
-// UpdateActiveHostIdentity records a verified account and tenant together. An
-// authoritative empty tenant clears the previous offline selection. The
-// boolean reports whether this host is still active, even on a no-op.
-func (s *Store) UpdateActiveHostIdentity(id, accountID, tenantID string) (current bool, err error) {
-	accountID = strings.TrimSpace(accountID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if id == "" || id != s.app.ActiveHostID {
-		return false, nil
-	}
-	for i := range s.hosts {
-		if s.hosts[i].ID != id {
-			continue
-		}
-		if accountID == "" {
-			accountID = s.hosts[i].AccountID
-		}
-		if s.hosts[i].AccountID == accountID && s.hosts[i].TenantID == tenantID {
-			return true, nil
-		}
-		candidate := cloneHostProfile(s.hosts[i])
-		candidate.AccountID, candidate.TenantID = accountID, tenantID
-		if err := s.commitHostMutationLocked(i, candidate); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -822,15 +809,17 @@ func (s *Store) UpdateActiveHostIdentity(id, accountID, tenantID string) (curren
 // finish after a later identity refresh or a profile edit.
 func (s *Store) RecordHostConnection(id string, rttMs int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			candidate := cloneHostProfile(s.hosts[i])
 			candidate.LastConnectedAt = time.Now().UTC()
 			candidate.LastRTTMs = rttMs
-			return s.commitHostMutationLocked(i, candidate)
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			return s.flushHostRollback(snap)
 		}
 	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -852,31 +841,28 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 			return false, err
 		}
 		publicKey, relayHostID = relaytransport.EncodeKey(key), relaytransport.HostIDOf(key)
+		if err := s.ensureNoisePrivateKey(id); err != nil {
+			return false, err
+		}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
-		h := s.hosts[i]
+		h := cloneHostProfile(s.hosts[i])
 		if h.ID != id {
 			continue
 		}
 		if update.RelayURL != nil {
 			h.setManualRelayURL(*update.RelayURL)
 		}
+		snap := s.captureHostRollbackLocked()
 		nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 		nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
 		if update.HostPublicKey != nil {
-			if publicKey != "" {
-				if err := s.ensureNoisePrivateKey(id); err != nil {
-					return false, err
-				}
-			}
 			if h.HostPublicKey != publicKey {
 				// A different computer cannot inherit the old pairing proof.
 				// Leave the original workspace and its pending messages intact.
-				if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
-					return false, err
-				}
+				s.appendPendingPrefDeleteLocked(workspaceProofKey(id))
+				snap.addedDeletes = append(snap.addedDeletes, workspaceProofKey(id))
 				delete(nextProofs, id)
 				nextMigrated[id] = true
 				h.AddedAt = time.Now().UTC()
@@ -887,16 +873,19 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		if update.PreferredRoute != nil {
 			h.PreferredRoute = NormalizeRoutePreference(*update.PreferredRoute)
 		}
-		hosts := slices.Clone(s.hosts)
-		hosts[i] = h
-		if err := s.persistHostsLocked(hosts, nextProofs, nextMigrated); err != nil {
-			return false, err
-		}
-		s.hosts = hosts
+		s.hosts[i] = h
 		s.workspaceProofs = nextProofs
 		s.workspaceProofMigrated = nextMigrated
+		s.hostsDirty = true
+		s.hostsRev++
+		snap.myRev = s.hostsRev
+		s.mu.Unlock()
+		if err := s.flushHostRollback(snap); err != nil {
+			return false, err
+		}
 		return true, nil
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -964,26 +953,24 @@ type HostRelayWelcomeUpdate struct {
 	WorkspaceKey          CredentialBinding
 }
 
-func (s *Store) commitHostMutationLocked(idx int, candidate HostProfile) error {
-	return s.commitHostAndProofMutationLocked(idx, candidate, s.workspaceProofs, s.workspaceProofMigrated)
+func (s *Store) stageHostMutationLocked(idx int, candidate HostProfile) hostMutationSnapshot {
+	return s.stageHostAndProofMutationLocked(idx, candidate, s.workspaceProofs, s.workspaceProofMigrated)
 }
 
-func (s *Store) commitHostAndProofMutationLocked(
+func (s *Store) stageHostAndProofMutationLocked(
 	idx int,
 	candidate HostProfile,
 	nextProofs map[string][]byte,
 	nextMigrated map[string]bool,
-) error {
-	staged := make([]HostProfile, len(s.hosts))
-	copy(staged, s.hosts)
-	staged[idx] = candidate
-	if err := s.persistHostsLocked(staged, nextProofs, nextMigrated); err != nil {
-		return err
-	}
+) hostMutationSnapshot {
+	snap := s.captureHostRollbackLocked()
 	s.hosts[idx] = candidate
 	s.workspaceProofs = nextProofs
 	s.workspaceProofMigrated = nextMigrated
-	return nil
+	s.hostsDirty = true
+	s.hostsRev++
+	snap.myRev = s.hostsRev
+	return snap
 }
 
 func mergeHostRelaySPKIPins(h *HostProfile, normalized map[string][]string) {
@@ -1048,7 +1035,6 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			prevPhoneID := s.hosts[i].PhoneID
@@ -1082,12 +1068,15 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 					delete(nextProofs, id)
 				}
 			}
-			if err := s.commitHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated); err != nil {
+			snap := s.stageHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -1095,7 +1084,6 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 // URLs, PhoneID, and RelayHostID received from a Noise_XK welcome payload.
 func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []string, phoneID, relayHostID string) (bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			prevPhoneID := s.hosts[i].PhoneID
@@ -1116,12 +1104,15 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 				delete(nextProofs, id)
 				nextMigrated[id] = true
 			}
-			if err := s.commitHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated); err != nil {
+			snap := s.stageHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -1135,20 +1126,23 @@ func (s *Store) UpdateHostVPNNoiseURLs(id string, vpnNoiseURLs []string) (bool, 
 	}
 	normalized := normalizeURLSlice(vpnNoiseURLs)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			if slices.Equal(s.hosts[i].VPNNoiseURLs, normalized) {
+				s.mu.Unlock()
 				return false, nil
 			}
 			candidate := cloneHostProfile(s.hosts[i])
 			candidate.VPNNoiseURLs = normalized
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -1166,17 +1160,19 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 		return false, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			candidate := cloneHostProfile(s.hosts[i])
 			mergeHostRelaySPKIPins(&candidate, normalized)
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -1195,17 +1191,19 @@ func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]
 		return false, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			candidate := cloneHostProfile(s.hosts[i])
 			mergeHostRelayStaticPublicKeys(&candidate, normalized)
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -1217,7 +1215,6 @@ func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, w
 		return false, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			candidate := cloneHostProfile(s.hosts[i])
@@ -1230,12 +1227,15 @@ func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, w
 			if normalizedURL != "" {
 				candidate.PushServiceURL = normalizedURL
 			}
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			snap := s.stageHostMutationLocked(i, candidate)
+			s.mu.Unlock()
+			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -1258,53 +1258,51 @@ func normalizeURLSlice(in []string) []string {
 
 // RemoveHost removes a host profile, clears active host if it matched, and deletes its secret.
 func (s *Store) RemoveHost(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	filtered := make([]HostProfile, 0, len(s.hosts))
-	for _, h := range s.hosts {
-		if h.ID != id {
-			filtered = append(filtered, h)
-		}
-	}
-	// Delete any legacy workspace proof BEFORE deselecting or removing the host
-	// record so a storage failure leaves the host intact for clean retry rather
-	// than stranding an orphaned legacy proof on disk.
+	// Delete any legacy workspace proof strictly outside s.mu BEFORE deselecting
+	// or removing the host record so a storage failure leaves the host intact
+	// for clean retry rather than stranding an orphaned legacy proof on disk.
 	if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
 		return err
 	}
 	// Persist deselection before removing the host list entry. A crash between
 	// writes can leave a saved, disconnected host, but must never select a
 	// different account.
-	if s.app.ActiveHostID == id {
-		if err := s.setActiveHostLocked(""); err != nil {
+	s.mu.RLock()
+	wasActive := s.app.ActiveHostID == id
+	s.mu.RUnlock()
+	if wasActive {
+		if err := s.SetActiveHost(""); err != nil {
 			return err
+		}
+	}
+	s.mu.Lock()
+	snap := s.captureHostRollbackLocked()
+	filtered := make([]HostProfile, 0, len(s.hosts))
+	for _, h := range s.hosts {
+		if h.ID != id {
+			filtered = append(filtered, h)
 		}
 	}
 	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 	delete(nextProofs, id)
 	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
 	delete(nextMigrated, id)
-	if err := s.persistHostsLocked(filtered, nextProofs, nextMigrated); err != nil {
-		return err
-	}
 	s.hosts = filtered
 	s.workspaceProofs = nextProofs
 	s.workspaceProofMigrated = nextMigrated
+	s.hostsDirty = true
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
-	orgChanged := false
 	for key := range s.roomOrgs {
 		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
 			delete(s.roomOrgs, key)
-			orgChanged = true
+			s.roomOrgsDirty = true
 		}
 	}
-	if orgChanged {
-		if len(s.roomOrgs) == 0 {
-			_ = s.prefs.Delete(prefsRoomOrgsKey)
-		} else {
-			_ = s.prefs.Set(prefsRoomOrgsKey, s.roomOrgs)
-		}
+	s.hostsRev++
+	snap.myRev = s.hostsRev
+	s.mu.Unlock()
+	if err := s.flushHostRollback(snap); err != nil {
+		return err
 	}
 	_ = s.secrets.Delete(secretKeyForHost(id))
 	_ = s.secrets.Delete(noiseKeyForHost(id))
@@ -1317,38 +1315,6 @@ type storedPreferences struct {
 	SelectedHostID string `json:"selected_host_id,omitempty"`
 }
 
-func (s *Store) persistPreferences(p AppPreferences) error {
-	return s.prefs.Set(prefsAppKey, storedPreferences{AppPreferences: p, SelectedHostID: p.ActiveHostID})
-}
-
-// SetActiveHost sets the active host ID and persists preferences.
-func (s *Store) SetActiveHost(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if id != "" {
-		found := false
-		for _, h := range s.hosts {
-			if h.ID == id {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("config: host %q not found", id)
-		}
-	}
-	return s.setActiveHostLocked(id)
-}
-func (s *Store) setActiveHostLocked(id string) error {
-	next := s.app
-	next.ActiveHostID = id
-	if err := s.persistPreferences(next); err != nil {
-		return err
-	}
-	s.app = next
-	return nil
-}
-
 // Preferences returns a copy of current app preferences.
 func (s *Store) Preferences() AppPreferences {
 	s.mu.RLock()
@@ -1356,7 +1322,7 @@ func (s *Store) Preferences() AppPreferences {
 	return s.app.Clone()
 }
 
-// SetPreferences validates and persists app preferences.
+// SetPreferences validates and persists app preferences outside s.mu.
 func (s *Store) SetPreferences(p AppPreferences) error {
 	p.Theme = NormalizeThemePreference(string(p.Theme))
 	p.Language = NormalizeLanguagePreference(string(p.Language))
@@ -1369,14 +1335,26 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 	}
 	cloned := p.Clone()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	// Only explicit host selection may change the active host. Settings
 	// round trips can arrive after an unpair or a different selection.
+	prevApp := s.app.Clone()
+	prevDirty := s.appDirty
 	cloned.ActiveHostID = s.app.ActiveHostID
-	if err := s.persistPreferences(cloned); err != nil {
+	s.app = cloned
+	s.appDirty = true
+	s.hostsRev++
+	myRev := s.hostsRev
+	s.mu.Unlock()
+	if err := s.FlushPrefs(); err != nil {
+		s.mu.Lock()
+		if s.hostsRev == myRev {
+			s.app = prevApp
+			s.appDirty = prevDirty
+			s.hostsRev++
+		}
+		s.mu.Unlock()
 		return err
 	}
-	s.app = cloned
 	return nil
 }
 
@@ -1392,79 +1370,32 @@ func (s *Store) WorldRadioPreferences() WorldRadioPreferences {
 // preferences without clobbering concurrent mutations to other AppPreferences fields.
 func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) error) (WorldRadioPreferences, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	current := NormalizeWorldRadioPreferences(s.app.WorldRadio)
 	if mutate != nil {
 		if err := mutate(&current); err != nil {
+			s.mu.Unlock()
 			return WorldRadioPreferences{}, err
 		}
 	}
 	normalized := NormalizeWorldRadioPreferences(current)
 	prev := s.app.WorldRadio
+	prevDirty := s.appDirty
 	s.app.WorldRadio = normalized.Clone()
-	if err := s.persistPreferences(s.app); err != nil {
-		s.app.WorldRadio = prev
+	s.appDirty = true
+	s.hostsRev++
+	myRev := s.hostsRev
+	s.mu.Unlock()
+	if err := s.FlushPrefs(); err != nil {
+		s.mu.Lock()
+		if s.hostsRev == myRev {
+			s.app.WorldRadio = prev
+			s.appDirty = prevDirty
+			s.hostsRev++
+		}
+		s.mu.Unlock()
 		return WorldRadioPreferences{}, err
 	}
 	return normalized.Clone(), nil
-}
-
-// RoomSidebarOrganization returns the persisted Room sidebar organization for
-// scopeKey along with whether a non-default entry exists.
-func (s *Store) RoomSidebarOrganization(scopeKey string) (RoomSidebarOrganization, bool) {
-	key := strings.TrimSpace(scopeKey)
-	if key == "" {
-		return DefaultRoomSidebarOrganization(), false
-	}
-	s.mu.RLock()
-	org, ok := s.roomOrgs[key]
-	s.mu.RUnlock()
-	if !ok {
-		return DefaultRoomSidebarOrganization(), false
-	}
-	return CloneRoomSidebarOrganization(org), true
-}
-
-// SetRoomSidebarOrganization normalizes and persists the Room sidebar
-// organization for scopeKey. Saving a default organization removes the scope entry.
-func (s *Store) SetRoomSidebarOrganization(scopeKey string, org RoomSidebarOrganization) error {
-	key := strings.TrimSpace(scopeKey)
-	if key == "" {
-		return errors.New("config: room organization scope key is required")
-	}
-	norm := NormalizeRoomSidebarOrganization(org)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.roomOrgs == nil {
-		s.roomOrgs = map[string]RoomSidebarOrganization{}
-	}
-	if IsDefaultRoomSidebarOrganization(norm) {
-		delete(s.roomOrgs, key)
-	} else {
-		s.roomOrgs[key] = norm
-	}
-	if len(s.roomOrgs) == 0 {
-		return s.prefs.Delete(prefsRoomOrgsKey)
-	}
-	return s.prefs.Set(prefsRoomOrgsKey, s.roomOrgs)
-}
-
-// DeleteRoomSidebarOrganization deletes the saved Room organization for scopeKey.
-func (s *Store) DeleteRoomSidebarOrganization(scopeKey string) error {
-	key := strings.TrimSpace(scopeKey)
-	if key == "" {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.roomOrgs[key]; !ok {
-		return nil
-	}
-	delete(s.roomOrgs, key)
-	if len(s.roomOrgs) == 0 {
-		return s.prefs.Delete(prefsRoomOrgsKey)
-	}
-	return s.prefs.Set(prefsRoomOrgsKey, s.roomOrgs)
 }
 
 // SaveSecret stores the auth secret (Companion Bearer token or Direct session cookie) for hostID.

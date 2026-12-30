@@ -12,7 +12,7 @@ type pendingRetractedEmit struct {
 	tenantID               string
 	cache                  *cache.Store
 	gen                    uint64
-	connGen                uint64
+	expiredWorkspaceGen    uint64
 	allowExpired           bool
 	roomID                 string
 	unhydratedDraftCleared bool
@@ -100,11 +100,12 @@ func (s *AppStore) deliverRetractedEmitItem(item pendingRetractedEmit) {
 	s.mu.RLock()
 	emitSame := s.sameWorkspaceCacheLocked(item.scope, item.tenantID, item.cache, item.gen)
 	emitExpired := !emitSame && item.allowExpired &&
+		item.expiredWorkspaceGen != 0 &&
 		!s.biometricLocked &&
 		(s.closeCtx == nil || s.closeCtx.Err() == nil) &&
 		s.phase == PhaseExpired &&
 		s.workspaceScope == "" &&
-		s.connGen == item.connGen
+		s.workspaceGen == item.expiredWorkspaceGen
 	cb := s.onMessageRetracted
 	ev := cloneRetractedMessageEvent(item.ev)
 	if emitSame {
@@ -125,6 +126,18 @@ func (s *AppStore) deliverRetractedEmitItem(item pendingRetractedEmit) {
 	}
 }
 
+func (s *AppStore) popRetractedEmitOrClearActive() (pendingRetractedEmit, bool) {
+	s.retractedEmitMu.Lock()
+	item, ok := s.popNextRetractedEmitLocked()
+	if !ok {
+		s.retractedEmitActive = false
+		s.retractedEmitMu.Unlock()
+		return pendingRetractedEmit{}, false
+	}
+	s.retractedEmitMu.Unlock()
+	return item, true
+}
+
 func (s *AppStore) deliverRetractedEmitItemSafe(item pendingRetractedEmit) {
 	defer func() {
 		_ = recover()
@@ -135,7 +148,8 @@ func (s *AppStore) deliverRetractedEmitItemSafe(item pendingRetractedEmit) {
 // drainRetractedEmitQueueSafe drains queued RetractedMessageEvents while
 // isolating any callback panic so an already-unwinding panic (for example,
 // from SetNotifier before normal draining starts) is never replaced or
-// accompanied by stranded queued events.
+// accompanied by stranded queued events. Clears retractedEmitActive atomically
+// inside the same lock acquisition as the empty-queue check.
 func (s *AppStore) drainRetractedEmitQueueSafe() {
 	s.retractedEmitMu.Lock()
 	if s.retractedEmitActive || len(s.retractedEmitQueue) == 0 {
@@ -145,20 +159,11 @@ func (s *AppStore) drainRetractedEmitQueueSafe() {
 	s.retractedEmitActive = true
 	s.retractedEmitMu.Unlock()
 
-	defer func() {
-		s.retractedEmitMu.Lock()
-		s.retractedEmitActive = false
-		s.retractedEmitMu.Unlock()
-	}()
-
 	for {
-		s.retractedEmitMu.Lock()
-		item, ok := s.popNextRetractedEmitLocked()
+		item, ok := s.popRetractedEmitOrClearActive()
 		if !ok {
-			s.retractedEmitMu.Unlock()
 			return
 		}
-		s.retractedEmitMu.Unlock()
 		s.deliverRetractedEmitItemSafe(item)
 	}
 }
@@ -168,7 +173,7 @@ func (s *AppStore) drainRetractedEmitQueueSafe() {
 // cross-goroutine re-entry from HostBridge.OnEvent never deadlocks. If a
 // callback panics while subsequent events are queued, remaining queued events
 // are drained safely (isolating secondary panics) before the original panic
-// unwinds, and retractedEmitActive is always reset to false.
+// unwinds, and retractedEmitActive is always reset to false atomically.
 func (s *AppStore) drainRetractedEmitQueue() {
 	s.retractedEmitMu.Lock()
 	if s.retractedEmitActive || len(s.retractedEmitQueue) == 0 {
@@ -189,35 +194,28 @@ func (s *AppStore) drainRetractedEmitQueue() {
 	}()
 	// Inner defer runs first on panic unwind: drains any remaining queued items
 	// with secondary-panic isolation while keeping retractedEmitActive=true,
-	// then lets the original panic keep unwinding to the caller's recover().
+	// then clears retractedEmitActive atomically when empty and lets the
+	// original panic keep unwinding to the caller's recover().
 	defer func() {
 		if !active {
 			return
 		}
 		for {
-			s.retractedEmitMu.Lock()
-			item, ok := s.popNextRetractedEmitLocked()
+			item, ok := s.popRetractedEmitOrClearActive()
 			if !ok {
-				s.retractedEmitActive = false
 				active = false
-				s.retractedEmitMu.Unlock()
 				return
 			}
-			s.retractedEmitMu.Unlock()
 			s.deliverRetractedEmitItemSafe(item)
 		}
 	}()
 
 	for {
-		s.retractedEmitMu.Lock()
-		item, ok := s.popNextRetractedEmitLocked()
+		item, ok := s.popRetractedEmitOrClearActive()
 		if !ok {
-			s.retractedEmitActive = false
 			active = false
-			s.retractedEmitMu.Unlock()
 			return
 		}
-		s.retractedEmitMu.Unlock()
 		s.deliverRetractedEmitItem(item)
 	}
 }

@@ -54,83 +54,6 @@ func (s *AppStore) forgetWorkspaceProofForRelayError(hostID string, err error) {
 	}
 }
 
-func (s *AppStore) handleRelayRevoked(hostID string, gen uint64, err error) {
-	s.handleRelayRevokedForPairing(hostID, gen, "", time.Time{}, err)
-}
-
-func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expectedHostPubKey string, expectedAddedAt time.Time, err error) {
-	if !relaytransport.IsPhoneRevokedError(err) {
-		return
-	}
-	var (
-		streamCancel context.CancelFunc
-		shouldNotify bool
-		clearProofs  []deferredWorkspaceProofClear
-	)
-	s.mu.Lock()
-	if s.connGen != gen {
-		// Even after teardown (Close/Disconnect) or a connGen bump, purge the
-		// persisted workspace proof if s.cfg still holds the exact revoked
-		// pairing identity (hostID, HostPublicKey, AddedAt). Never touch a
-		// brand-new re-pairing whose HostPublicKey or AddedAt differs.
-		if s.cfg != nil && hostID != "" && expectedHostPubKey != "" && !expectedAddedAt.IsZero() {
-			if saved, ok := s.cfg.Host(hostID); ok &&
-				saved.HostPublicKey == expectedHostPubKey &&
-				saved.AddedAt.Equal(expectedAddedAt) {
-				clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, expectedAddedAt, config.CredentialBinding{}))
-				activeHost, hasActive := s.cfg.ActiveHost()
-				sameActivePairing := hasActive &&
-					activeHost.ID == hostID &&
-					activeHost.HostPublicKey == expectedHostPubKey &&
-					activeHost.AddedAt.Equal(expectedAddedAt) &&
-					s.profileAddedAt.Equal(expectedAddedAt) &&
-					(s.identityHostID == "" || s.identityHostID == hostID)
-				if sameActivePairing && (s.identityHostID == hostID || s.client != nil || s.connectCancel != nil || s.workspaceScope != "") {
-					s.invalidateRefreshLocked()
-					clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
-					s.relayPendingCode = ""
-					s.sseState = realtime.StateExpired
-					s.transientError = api.PresentError(err)
-					streamCancel = s.streamCancel
-					s.streamCancel = nil
-					s.stream = nil
-					shouldNotify = true
-				}
-			}
-		}
-		s.mu.Unlock()
-		for _, cp := range clearProofs {
-			cp.run()
-		}
-		if streamCancel != nil {
-			streamCancel()
-		}
-		if shouldNotify {
-			s.notify()
-		}
-		return
-	}
-	s.invalidateRefreshLocked()
-	clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
-	if hostID != "" && s.identityHostID != hostID {
-		clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, expectedAddedAt, config.CredentialBinding{}))
-	}
-	s.relayPendingCode = ""
-	s.sseState = realtime.StateExpired
-	s.transientError = api.PresentError(err)
-	streamCancel = s.streamCancel
-	s.streamCancel = nil
-	s.stream = nil
-	s.mu.Unlock()
-	for _, cp := range clearProofs {
-		cp.run()
-	}
-	if streamCancel != nil {
-		streamCancel()
-	}
-	s.notify()
-}
-
 // PairWithRelayURI parses a TeamHub Noise_XK pairing URI (`linger://pair?d=...`
 // or `lingerx://pair?d=...`), generates an X25519 phone key pair stored strictly
 // in OS keychain/SecretsBackend, completes the Noise_XK pairing handshake, and
@@ -202,6 +125,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.observedIdentitySeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
+	prevTD := s.takeWorkspaceCacheTeardownLocked()
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.BindCredentials("", phoneKey.Private)
 	s.identityHostID = ""
@@ -218,8 +142,6 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.client = nil
 	s.lastCommittedRouteSeq = 0
 	s.lastWelcomeInstallSeq = 0
-	prevCache := s.cacheStore
-	s.cacheStore = nil
 	s.pendingRoutines = nil
 	s.streamSeen = false
 	s.refreshRunning = false
@@ -243,9 +165,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	if prevClient != nil {
 		_ = prevClient.Close()
 	}
-	if prevCache != nil {
-		_ = prevCache.Close()
-	}
+	_ = s.finishWorkspaceTeardown(prevTD)
 	s.notify()
 
 	var clientPtr atomic.Pointer[api.Client]
@@ -357,19 +277,27 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		}
 	}
 
-	s.mu.Lock()
-	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
+	s.pairingMu.Lock()
+	s.mu.RLock()
+	stillCurrent := s.connGen == myGen && s.selectionCurrentLocked(connCtx)
+	s.mu.RUnlock()
+	if !stillCurrent {
 		err = context.Canceled
 	} else if err = s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); err == nil {
-		if err = s.cfg.SetActiveHost(profile.ID); err == nil {
-			if tr := client.RelayTransport(); tr != nil {
-				if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
-					s.lastWelcomeInstallSeq = liveSeq
-				}
+		err = s.cfg.SetActiveHost(profile.ID)
+	}
+	if err == nil {
+		s.mu.Lock()
+		if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
+			err = context.Canceled
+		} else if tr := client.RelayTransport(); tr != nil {
+			if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
+				s.lastWelcomeInstallSeq = liveSeq
 			}
 		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
+	s.pairingMu.Unlock()
 	if err != nil {
 		_ = client.Close()
 		connCancel()
@@ -420,16 +348,16 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 	failPending := func(err error) {
 		var (
 			streamCancel context.CancelFunc
-			clearProofs  []deferredWorkspaceProofClear
+			td           workspaceTeardown
 		)
 		s.mu.Lock()
 		if s.connGen == myGen {
 			s.relayPendingCode = ""
 			if relayPendingErrorPhase(err) == PhaseExpired {
 				s.invalidateRefreshLocked()
-				clearProofs = append(clearProofs, s.expireWorkspaceDeferredLocked())
-				if hostID != "" && s.identityHostID != hostID {
-					clearProofs = append(clearProofs, s.prepareWorkspaceProofClearLocked(hostID, time.Time{}, config.CredentialBinding{}))
+				_, td = s.expireWorkspaceDeferredLocked()
+				if hostID != "" && s.identityHostID != hostID && s.forgetWorkspaceProofInMemoryLocked(hostID, time.Time{}, config.CredentialBinding{}) {
+					td.needsPrefsFlush = true
 				}
 				s.sseState = realtime.StateExpired
 				streamCancel = s.streamCancel
@@ -446,9 +374,7 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 			s.statusMessage = ""
 		}
 		s.mu.Unlock()
-		for _, cp := range clearProofs {
-			cp.run()
-		}
+		_ = s.finishWorkspaceTeardown(td)
 		if streamCancel != nil {
 			streamCancel()
 		}
@@ -576,7 +502,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 		s.mu.Unlock()
 		return
 	}
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+	s.cfg.RecordHostConnectionInMemory(profile.ID, profile.LastRTTMs)
 	s.identityHostID = profile.ID
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
@@ -589,6 +515,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
+	s.flushConfigPrefsOrDefer()
 	s.notify()
 
 	// Hydrate workspace asynchronously after the atomic Connected transition so
@@ -651,7 +578,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 		s.mu.Unlock()
 		return context.Canceled
 	}
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+	s.cfg.RecordHostConnectionInMemory(profile.ID, profile.LastRTTMs)
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
 	s.relayPendingCode = ""
@@ -663,6 +590,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
+	s.flushConfigPrefsOrDefer()
 	s.startRealtime(client, myGen)
 	s.bgWG.Go(func() {
 		defer s.endBackgroundDrain()
@@ -685,9 +613,9 @@ func (s *AppStore) handleRelayRefreshDenial(gen uint64, client *api.Client, err 
 		s.mu.Unlock()
 		return
 	}
-	streamCancel, clearProof := s.setRelayRefreshFailureLocked(err)
+	streamCancel, td := s.setRelayRefreshFailureLocked(err)
 	s.mu.Unlock()
-	clearProof.run()
+	_ = s.finishWorkspaceTeardown(td)
 	if streamCancel != nil {
 		streamCancel()
 	}
@@ -696,15 +624,15 @@ func (s *AppStore) handleRelayRefreshDenial(gen uint64, client *api.Client, err 
 
 // setRelayRefreshFailureLocked handles an authoritative access denial.
 // Transient failures use markInitialRefreshRetry with the original pairing.
-func (s *AppStore) setRelayRefreshFailureLocked(err error) (context.CancelFunc, deferredWorkspaceProofClear) {
+func (s *AppStore) setRelayRefreshFailureLocked(err error) (context.CancelFunc, workspaceTeardown) {
 	s.invalidateRefreshLocked()
-	clearProof := s.expireWorkspaceDeferredLocked()
+	_, td := s.expireWorkspaceDeferredLocked()
 	s.sseState = realtime.StateExpired
 	streamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
 	s.transientError = api.PresentError(err)
-	return streamCancel, clearProof
+	return streamCancel, td
 }
 
 func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
@@ -898,7 +826,7 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 		strings.TrimSpace(w.PhoneID) != prof.PhoneID &&
 		s.outboxSessionLocked().Verified &&
 		s.workspaceKey != (config.CredentialBinding{})
-	_, err := s.cfg.ApplyHostRelayWelcomeUpdate(hostID, config.HostRelayWelcomeUpdate{
+	welcomeUpdate := config.HostRelayWelcomeUpdate{
 		LANNoiseURLs:          w.LAN,
 		RelayURLs:             w.RelayURLs(),
 		VPNNoiseURLs:          w.VPN,
@@ -907,7 +835,10 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 		RelayStaticPublicKeys: mergedKeys,
 		RebindWorkspaceProof:  rebindProof,
 		WorkspaceKey:          s.workspaceKey,
-	})
+	}
+	s.mu.Unlock()
+	_, err := s.cfg.ApplyHostRelayWelcomeUpdate(hostID, welcomeUpdate)
+	s.mu.Lock()
 	if err != nil {
 		if isSupersededByLiveLocked() {
 			s.mu.Unlock()
@@ -920,7 +851,7 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 		s.notify()
 		return err
 	}
-	if installSeq > s.lastWelcomeInstallSeq {
+	if s.connGen == connGen && installSeq > s.lastWelcomeInstallSeq {
 		s.lastWelcomeInstallSeq = installSeq
 	}
 	s.mu.Unlock()
@@ -941,21 +872,22 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	}
 	// Route configuration belongs to the connection, even when /me is
 	// pending. Do not give the caller a workspace session for this operation.
-	s.mu.Lock()
+	s.pairingMu.Lock()
 	before, exists := s.cfg.Host(hostID)
 	if !exists {
-		s.mu.Unlock()
+		s.pairingMu.Unlock()
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	ok, err := s.cfg.UpdateHostRelayConfig(hostID, update)
 	if err != nil || !ok {
-		s.mu.Unlock()
+		s.pairingMu.Unlock()
 		if err == nil {
 			return errors.New(i18n.T("state.err.host_not_found"))
 		}
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.mu.Lock()
 	s.transientError = ""
 	s.statusMessage = i18n.T("state.toast.host_updated")
 	h, active := s.cfg.ActiveHost()
@@ -964,6 +896,7 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	pending := s.identityHostID == "" && (s.client != nil || s.connectCancel != nil)
 	if !active || h.ID != hostID || !s.profileAddedAt.Equal(before.AddedAt) || (!pending && s.identityHostID != hostID) {
 		s.mu.Unlock()
+		s.pairingMu.Unlock()
 		s.notify()
 		return nil
 	}
@@ -976,6 +909,7 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		// probe install a client for a withdrawn route.
 		s.selection++
 		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
+		s.pairingMu.Unlock()
 		return nil
 	}
 	prefSeqBefore := s.preferredRouteSaveSeqByHost[hostID]
@@ -988,6 +922,7 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	}
 	afterWithdrawHook := s.testAfterRelayWithdraw
 	s.mu.Unlock()
+	s.pairingMu.Unlock()
 	if client != nil {
 		withdrew := update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs())
 		if withdrew {
@@ -1082,16 +1017,17 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		ah          config.HostProfile
 		shouldProbe bool
 	)
-	s.mu.Lock()
+	s.pairingMu.Lock()
 	if _, ok := s.cfg.Host(hostID); !ok {
-		s.mu.Unlock()
+		s.pairingMu.Unlock()
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	if _, err := s.cfg.UpdateHostRoutePreference(hostID, pref); err != nil {
-		s.mu.Unlock()
+		s.pairingMu.Unlock()
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.mu.Lock()
 	s.bumpPreferredRouteSaveSeqLocked(hostID)
 	session = sessionFor(ctx, s.outboxSessionLocked())
 	hasActive := false
@@ -1103,7 +1039,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		}
 	}
 	if hasActive && ah.ID == hostID && s.client != nil && s.phase != PhaseExpired {
-		// Persist + publish PreferredRoute atomically under s.mu -> c.mu -> tr.mu
+		// Persist + publish PreferredRoute atomically under pairingMu -> s.mu -> c.mu -> tr.mu
 		// so concurrent saves can never invert; network probes run strictly outside locks.
 		s.client.SetPreferredRoute(ah.EffectivePreferredRoute())
 		s.syncPreferredRouteLocked(s.client)
@@ -1117,6 +1053,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		s.transientError = ""
 	}
 	s.mu.Unlock()
+	s.pairingMu.Unlock()
 
 	if !shouldProbe {
 		s.notify()

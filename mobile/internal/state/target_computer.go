@@ -415,7 +415,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	pl *messageOutboxPayload,
 	firstTargetErr *error,
 	pendingNotify *bool,
-	pendingDeferredClears *[]deferredWorkspaceProofClear,
+	pendingTeardowns *[]workspaceTeardown,
 ) error {
 	targetID := strings.TrimSpace(pl.TargetComputerID)
 	if targetID == "" {
@@ -606,12 +606,12 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	// offline/revoked target computer never triggers silent fallback or blind replay.
 	if session.Client != nil && strings.TrimSpace(session.TenantID) != "" {
 		liveComputers, listErr := session.Client.ListLocalComputers(dCtx, session.TenantID)
-		accepted, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, listErr)
+		accepted, needsNotify, _, teardown := s.acceptReplayResultNoNotify(session, listErr)
 		if needsNotify && pendingNotify != nil {
 			*pendingNotify = true
 		}
-		if deferredClear.hasWork() && pendingDeferredClears != nil {
-			*pendingDeferredClears = append(*pendingDeferredClears, deferredClear)
+		if teardown.hasWork() && pendingTeardowns != nil {
+			*pendingTeardowns = append(*pendingTeardowns, teardown)
 		}
 		if !accepted || s.OutboxSession() != session {
 			return cache.ErrStopOutboxDrain

@@ -36,19 +36,19 @@ func identityDenied(err error) bool {
 func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
 	var (
 		streamCancel context.CancelFunc
-		clearProof   deferredWorkspaceProofClear
+		td           workspaceTeardown
 	)
 	s.mu.Lock()
 	if s.client == client && s.connGen == gen && seq >= s.appliedRefreshSeq {
 		s.appliedRefreshSeq = seq
-		clearProof = s.expireWorkspaceDeferredLocked()
+		_, td = s.expireWorkspaceDeferredLocked()
 		s.sseState = realtime.StateExpired
 		streamCancel = s.streamCancel
 		s.streamCancel = nil
 		s.stream = nil
 	}
 	s.mu.Unlock()
-	clearProof.run()
+	_ = s.finishWorkspaceTeardown(td)
 	if streamCancel != nil {
 		streamCancel()
 	}
@@ -187,6 +187,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		return s.supersededTransientErrorOutcome(ctx, connGen, client, myRefreshSeq, pinnedSession, err)
 	}
 
+	// Check legacy proof resumability outside s.mu so no prefs.Get runs under s.mu.
+	s.mu.RLock()
+	hPre, okPre := s.cfg.ActiveHost()
+	keyPre := s.workspaceKey
+	s.mu.RUnlock()
+	canResumePre := okPre && s.cfg.CanResumeWorkspace(hPre, keyPre)
+
 	// Revoke a previous binding as soon as the authenticated account
 	// changes, including when the following tenant request fails or stalls.
 	s.mu.Lock()
@@ -204,7 +211,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		return sess, supErr
 	}
 	accountChanged := false
-	var clearProof deferredWorkspaceProofClear
+	var td workspaceTeardown
 	if myRefreshSeq < s.observedIdentitySeq {
 		if s.observedAccountID != accountID {
 			// A newer refresh already observed a different account (even if unchanged
@@ -214,7 +221,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 	} else {
 		h, ok := s.cfg.ActiveHost()
-		hasBinding := s.workspaceScope != "" || s.identity != nil || s.cacheStore != nil || (ok && s.cfg.CanResumeWorkspace(h, s.workspaceKey))
+		hasBinding := s.workspaceScope != "" || s.identity != nil || s.cacheStore != nil || (ok && (s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) || canResumePre))
 		lastAccount := s.observedAccountID
 		if lastAccount == "" && ok && h.ID == s.identityHostID {
 			lastAccount = strings.TrimSpace(h.AccountID)
@@ -227,7 +234,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 		accountChanged = identityChanged && hasBinding
 		if accountChanged {
-			clearProof = s.clearWorkspaceDeferredLocked()
+			td = s.clearWorkspaceDeferredLocked()
 			if recheck != nil {
 				s.rechecking = recheck
 			}
@@ -236,7 +243,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.observedAccountID = accountID
 	}
 	s.mu.Unlock()
-	clearProof.run()
+	_ = s.finishWorkspaceTeardown(td)
 	if accountChanged {
 		s.notify()
 	}
@@ -252,11 +259,30 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			s.mu.Unlock()
 			return OutboxSession{}, context.Canceled
 		}
-		if !errors.Is(tenantErr, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(tenantErr) && s.workspaceScope != "" {
-			_, _ = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
+		clearTenant := !errors.Is(tenantErr, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(tenantErr) && s.workspaceScope != ""
+		hostID := s.identityHostID
+		addedAt := s.profileAddedAt
+		key := s.workspaceKey
+		// Capture old verified tenant proof BEFORE clearing TenantID so the
+		// matched old proof is revoked atomically in RAM alongside identity
+		// update (zero prefs I/O under s.mu or config.Store.mu).
+		var (
+			oldProof    []byte
+			shouldClear bool
+		)
+		if clearTenant && hostID != "" {
+			oldProof, shouldClear = s.cfg.WorkspaceProofFor(hostID, addedAt, key)
 		}
 		s.appliedRefreshSeq = myRefreshSeq
-		clearProof := s.expireWorkspaceDeferredLocked()
+		_, td := s.expireWorkspaceDeferredLocked()
+		if clearTenant && hostID != "" {
+			if shouldClear {
+				s.cfg.UpdateActiveHostIdentityAndClearProofInMemory(hostID, me.Account.ID, "", oldProof)
+			} else {
+				s.cfg.UpdateActiveHostIdentityInMemory(hostID, me.Account.ID, "")
+			}
+			td.needsPrefsFlush = true
+		}
 		if relaytransport.IsPhoneRevokedError(tenantErr) {
 			s.sseState = realtime.StateExpired
 		}
@@ -264,7 +290,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.streamCancel = nil
 		s.stream = nil
 		s.mu.Unlock()
-		clearProof.run()
+		_ = s.finishWorkspaceTeardown(td)
 		if streamCancel != nil {
 			streamCancel()
 		}
@@ -296,9 +322,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			h, ok := s.cfg.ActiveHost()
 			if ok && h.DeviceID != "" && st.HostID != "" && h.Mode == config.HostModeCompanion && st.HostID != h.ID && s.connGen == connGen && s.client == client && myRefreshSeq >= s.appliedRefreshSeq {
 				s.appliedRefreshSeq = myRefreshSeq
-				clearProof := s.expireWorkspaceDeferredLocked()
+				_, td := s.expireWorkspaceDeferredLocked()
 				s.mu.Unlock()
-				clearProof.run()
+				_ = s.finishWorkspaceTeardown(td)
 				s.notify()
 				return OutboxSession{}, api.ErrUnauthorized
 			}

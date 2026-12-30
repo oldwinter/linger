@@ -310,7 +310,7 @@ func (s *AppStore) preflightOutboxQuotes(
 	relockDrain func(),
 	onAck func(cache.OutboxItem),
 	pendingNotify *bool,
-	pendingDeferredClears *[]deferredWorkspaceProofClear,
+	pendingTeardowns *[]workspaceTeardown,
 ) (alreadyCommitted bool, err error) {
 	checkedOK := make(map[string]bool)
 	maxRounds := max(8, len(pl.InlineQuotes)+len(pl.ContextMessageIDs)+4)
@@ -348,13 +348,13 @@ func (s *AppStore) preflightOutboxQuotes(
 		}
 
 		var (
-			confirmedWithdrawn []string
-			firstCheckErr      error
-			replayTeardownErr  error
-			stopDrain          bool
-			interrupted        bool
+			pendingEffects    []retractionPostLockEffects
+			firstCheckErr     error
+			replayTeardownErr error
+			stopDrain         bool
+			interrupted       bool
 		)
-		for _, targetID := range pendingTargets {
+		for idx, targetID := range pendingTargets {
 			checked, checkErr := session.Client.GetMessage(*sendCtx, roomID, targetID)
 			if *sendEntry != nil && (*sendEntry).retracted.Load() {
 				interrupted = true
@@ -369,59 +369,115 @@ func (s *AppStore) preflightOutboxQuotes(
 				stopDrain = true
 				break
 			}
+			withdrawn := false
 			if checkErr != nil {
 				if isMessageUnavailableError(checkErr) {
-					confirmedWithdrawn = append(confirmedWithdrawn, targetID)
-					continue
+					withdrawn = true
+				} else {
+					firstCheckErr = classifyOutboxSendError(checkErr)
+					break
 				}
-				firstCheckErr = classifyOutboxSendError(checkErr)
-				break
+			} else if checked.IsRetracted() {
+				withdrawn = true
 			}
-			if checked.IsRetracted() {
-				confirmedWithdrawn = append(confirmedWithdrawn, targetID)
+			if withdrawn {
+				// Persist Phase 1 + Phase 2 immediately before issuing the next
+				// target's GET so a concurrent SSE expiry during GET B never
+				// drops A's RAM or SQLite cleanup.
+				cleanupSend()
+				eff := s.applyRetractionsPhase1And2Only(s.closeContext(), session, roomID, []string{targetID}, true, 0, false)
+				pendingEffects = append(pendingEffects, eff)
+				if s.OutboxSession() != session {
+					stopDrain = true
+					break
+				}
+				s.outboxMu.RLock()
+				_, stillExists, _ := session.Cache.GetOutboxItem(s.closeContext(), item.ID)
+				s.outboxMu.RUnlock()
+				if !stillExists {
+					break
+				}
+				if remaining := pendingTargets[idx+1:]; len(remaining) > 0 {
+					id, nextCtx, entry, alreadyRetracted := s.registerInFlightSend(dCtx, roomID, remaining)
+					if alreadyRetracted {
+						interrupted = true
+						break
+					}
+					*sendID = id
+					*sendCtx = nextCtx
+					*sendEntry = entry
+				}
 				continue
 			}
 			checkedOK[targetID] = true
 		}
-		if len(confirmedWithdrawn) > 0 {
+		if len(pendingEffects) > 0 {
 			cleanupSend()
-			effects := s.applyRetractionsPhase1And2Only(s.closeContext(), session, roomID, confirmedWithdrawn, true, 0, false)
-			var deferredClear deferredWorkspaceProofClear
+			var (
+				teardown   workspaceTeardown
+				expiredGen uint64
+			)
 			if replayTeardownErr != nil {
-				effects.scrubbedSurviving = nil
-				if effects.hasEmit {
-					effects.emitItem.allowExpired = true
-					effects.emitItem.connGen = session.connGen
-				}
 				var needsNotify bool
-				_, needsNotify, deferredClear = s.acceptReplayResultNoNotify(session, replayTeardownErr)
+				_, needsNotify, expiredGen, teardown = s.acceptReplayResultNoNotify(session, replayTeardownErr)
 				if needsNotify && pendingNotify != nil {
 					*pendingNotify = true
+				}
+			} else if stopDrain {
+				s.mu.RLock()
+				if s.phase == PhaseExpired && s.workspaceScope == "" && s.lastExpiredFromGen == session.Generation {
+					expiredGen = s.workspaceGen
+				}
+				s.mu.RUnlock()
+			}
+			if stopDrain {
+				for i := range pendingEffects {
+					pendingEffects[i].scrubbedSurviving = nil
+					if expiredGen != 0 && pendingEffects[i].hasEmit {
+						pendingEffects[i].emitItem.allowExpired = true
+						pendingEffects[i].emitItem.expiredWorkspaceGen = expiredGen
+					}
 				}
 			}
 			var accountedErr error
 			if firstCheckErr != nil && !stopDrain {
+				accCtx := s.closeContext()
 				if errors.Is(firstCheckErr, cache.ErrPermanentOutboxFailure) {
-					if ackErr := s.ackOutboxItem(dCtx, session.Cache, *item, onAck); ackErr != nil {
+					if ackErr := s.ackOutboxItem(accCtx, session.Cache, *item, onAck); ackErr != nil {
+						s.recordUnresolvedOutboxAccounting(session.Cache, item.ID, true, firstCheckErr)
 						accountedErr = wrapOutboxPreflightReadError(ackErr)
 					} else {
 						accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: true}
 					}
-				} else if exhausted, _, accErr := s.recordOutboxTransientFailure(dCtx, session.Cache, *item, firstCheckErr, onAck); accErr != nil {
+				} else if exhausted, _, accErr := s.recordOutboxTransientFailure(accCtx, session.Cache, *item, firstCheckErr, onAck); accErr != nil {
+					s.recordUnresolvedOutboxAccounting(session.Cache, item.ID, false, firstCheckErr)
 					accountedErr = wrapOutboxPreflightReadError(accErr)
 				} else {
 					accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: exhausted}
 				}
 			}
 			unlockDrain()
-			deferredClear.run()
-			s.runRetractionPostLockEffects(effects)
-			relockDrain()
-			if stopDrain || dCtx.Err() != nil || s.OutboxSession() != session {
-				return false, cache.ErrStopOutboxDrain
+			if teardown.hasWork() {
+				preCloseErr := s.finishWorkspaceTeardownSync(teardown)
+				for i := range pendingEffects {
+					if preCloseErr == nil {
+						pendingEffects[i].ev.CacheScrubError = ""
+						pendingEffects[i].emitItem.ev.CacheScrubError = ""
+					} else if pendingEffects[i].ev.CacheScrubError == "" {
+						pendingEffects[i].ev.CacheScrubError = preCloseErr.Error()
+						pendingEffects[i].emitItem.ev.CacheScrubError = preCloseErr.Error()
+					}
+				}
 			}
+			for _, eff := range pendingEffects {
+				s.runRetractionPostLockEffects(eff)
+			}
+			relockDrain()
 			if accountedErr != nil {
 				return false, accountedErr
+			}
+			if stopDrain || dCtx.Err() != nil || s.OutboxSession() != session {
+				return false, cache.ErrStopOutboxDrain
 			}
 			if firstCheckErr != nil {
 				return false, firstCheckErr
@@ -429,12 +485,12 @@ func (s *AppStore) preflightOutboxQuotes(
 			continue
 		}
 		if replayTeardownErr != nil {
-			_, needsNotify, deferredClear := s.acceptReplayResultNoNotify(session, replayTeardownErr)
+			_, needsNotify, _, teardown := s.acceptReplayResultNoNotify(session, replayTeardownErr)
 			if needsNotify && pendingNotify != nil {
 				*pendingNotify = true
 			}
-			if pendingDeferredClears != nil && deferredClear.hasWork() {
-				*pendingDeferredClears = append(*pendingDeferredClears, deferredClear)
+			if pendingTeardowns != nil && teardown.hasWork() {
+				*pendingTeardowns = append(*pendingTeardowns, teardown)
 			}
 			return false, cache.ErrStopOutboxDrain
 		}
@@ -469,62 +525,6 @@ func (s *AppStore) preflightOutboxQuotes(
 			return false, nil
 		}
 	}
-}
-
-func (s *AppStore) recordCommittedOutboxItem(session OutboxSession, itemID int64) bool {
-	if itemID <= 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation) {
-		return false
-	}
-	if s.committedOutboxItems == nil {
-		s.committedOutboxItems = map[int64]struct{}{}
-	}
-	if _, exists := s.committedOutboxItems[itemID]; exists {
-		return true
-	}
-	s.committedOutboxItems[itemID] = struct{}{}
-	s.committedOutboxOrder = append(s.committedOutboxOrder, itemID)
-	for len(s.committedOutboxItems) > maxCommittedOutboxItems && len(s.committedOutboxOrder) > 0 {
-		oldest := s.committedOutboxOrder[0]
-		s.committedOutboxOrder = s.committedOutboxOrder[1:]
-		delete(s.committedOutboxItems, oldest)
-	}
-	if len(s.committedOutboxOrder) > maxCommittedOutboxItems*2 {
-		compacted := make([]int64, 0, len(s.committedOutboxItems))
-		for _, id := range s.committedOutboxOrder {
-			if _, ok := s.committedOutboxItems[id]; ok {
-				compacted = append(compacted, id)
-			}
-		}
-		s.committedOutboxOrder = compacted
-	}
-	return true
-}
-
-func (s *AppStore) hasCommittedOutboxItem(itemID int64) bool {
-	if itemID <= 0 {
-		return false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.committedOutboxItems[itemID]
-	return ok
-}
-
-func (s *AppStore) clearCommittedOutboxItem(itemID int64) {
-	if itemID <= 0 {
-		return
-	}
-	s.mu.Lock()
-	delete(s.committedOutboxItems, itemID)
-	if len(s.committedOutboxItems) == 0 {
-		s.committedOutboxOrder = nil
-	}
-	s.mu.Unlock()
 }
 
 func normalizeCreateMessageRequest(req api.CreateMessageRequest) api.CreateMessageRequest {

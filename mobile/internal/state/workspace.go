@@ -23,6 +23,7 @@ func (s *AppStore) advanceWorkspaceLocked() {
 	}
 	s.presentation = nil
 	s.workspaceGen++
+	s.lastExpiredFromGen = 0
 	s.workspaceCtx, s.workspaceCancel = context.WithCancel(context.Background())
 	s.cancelActiveEdgeStreamForReset()
 	if s.pushMgr != nil {
@@ -100,6 +101,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.retractedTotal = 0
 	s.inferredRetractedSeq = map[string]map[string]int64{}
 	s.pendingCacheScrubs = map[string]map[string]bool{}
+	s.inFlightPhase2Scrubs = map[string]map[string]int{}
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}
@@ -182,6 +184,9 @@ func (s *AppStore) openWorkspace(ctx context.Context, scope, tenant string) (*ca
 	if scope == "" {
 		return nil, errors.New("state: workspace owner unavailable")
 	}
+	if err := s.waitClosingWorkspaceScope(ctx, scope); err != nil {
+		return nil, err
+	}
 	path := ":memory:"
 	if s.dataDir != "" {
 		path = filepath.Join(s.dataDir, "cache", "workspaces-v1", scope+".sqlite")
@@ -189,6 +194,9 @@ func (s *AppStore) openWorkspace(ctx context.Context, scope, tenant string) (*ca
 	var cs *cache.Store
 	var err error
 	cs, err = cache.OpenWorkspace(ctx, path, tenant, s.cacheOpener, func(op context.Context) bool {
+		if authorized, ok := op.Value(preCloseScrubAuthKey{}).(*cache.Store); ok && authorized != nil && authorized == cs {
+			return true
+		}
 		v := s.SessionFor(op)
 		return v.Scope == scope && (cs == nil || v.Cache == cs)
 	})
@@ -216,6 +224,16 @@ func (s *AppStore) bindWorkspaceSession(
 ) (OutboxSession, bool, error) {
 	s.workspaceMu.Lock()
 	defer s.workspaceMu.Unlock()
+	var canResumeOffline bool
+	if me == nil {
+		s.mu.RLock()
+		hPre, okPre := s.cfg.ActiveHost()
+		keyPre := s.workspaceKey
+		s.mu.RUnlock()
+		if okPre {
+			canResumeOffline = s.cfg.CanResumeWorkspace(hPre, keyPre)
+		}
+	}
 	s.mu.Lock()
 	h, ok := s.cfg.ActiveHost()
 	if err := ctx.Err(); err != nil {
@@ -232,8 +250,9 @@ func (s *AppStore) bindWorkspaceSession(
 		return sess, true, supErr
 	}
 	account := h.AccountID
+	needPrefsFlush := false
 	if me == nil {
-		if !s.selectionCurrentLocked(ctx) || s.phase == PhaseExpired || s.workspaceScope != "" || !s.cfg.CanResumeWorkspace(h, s.workspaceKey) {
+		if !s.selectionCurrentLocked(ctx) || s.phase == PhaseExpired || s.workspaceScope != "" || (!s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) && !canResumeOffline) {
 			s.mu.Unlock()
 			return OutboxSession{}, false, context.Canceled
 		}
@@ -248,15 +267,15 @@ func (s *AppStore) bindWorkspaceSession(
 			s.mu.Unlock()
 			return OutboxSession{}, false, context.Canceled
 		}
-		current, err := s.cfg.UpdateActiveHostIdentity(h.ID, account, tenant)
-		if err != nil || !current {
-			clearProof := s.expireWorkspaceDeferredLocked()
+		current, idChanged := s.cfg.UpdateActiveHostIdentityInMemory(h.ID, account, tenant)
+		if !current {
+			_, td := s.expireWorkspaceDeferredLocked()
 			s.mu.Unlock()
-			clearProof.run()
-			if err != nil {
-				return OutboxSession{}, false, err
-			}
+			_ = s.finishWorkspaceTeardown(td)
 			return OutboxSession{}, false, context.Canceled
+		}
+		if idChanged {
+			needPrefsFlush = true
 		}
 		h.AccountID, h.TenantID = account, tenant
 		s.appliedRefreshSeq = seq
@@ -264,11 +283,15 @@ func (s *AppStore) bindWorkspaceSession(
 	scope := config.WorkspaceScope(h, account, tenant)
 	if scope == "" {
 		s.mu.Unlock()
+		if needPrefsFlush {
+			s.flushConfigPrefsOrDefer()
+		}
 		return OutboxSession{}, false, context.Canceled
 	}
 	changed := s.workspaceScope != scope
-	old := s.cacheStore
+	var prevTD workspaceTeardown
 	if changed {
+		prevTD = s.takeWorkspaceCacheTeardownLocked()
 		if s.workspaceScope != "" {
 			cancels := s.resetRoomOrgSyncLocked()
 			invokeCancelFuncs(cancels)
@@ -281,7 +304,6 @@ func (s *AppStore) bindWorkspaceSession(
 		if first {
 			s.roomBodies.current = current
 		}
-		s.cacheStore = nil
 		s.workspaceScope = scope
 		s.profileAddedAt = h.AddedAt
 		s.routineSession = &routineSession{tenant: tenant}
@@ -315,15 +337,19 @@ func (s *AppStore) bindWorkspaceSession(
 			s.notify()
 		})
 	}
-	if me != nil && !s.cfg.CanResumeWorkspace(h, s.workspaceKey) {
-		_ = s.cfg.RememberWorkspace(h, s.workspaceKey)
+	if me != nil && !s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) {
+		s.cfg.RememberWorkspaceInMemory(h, s.workspaceKey)
+		needPrefsFlush = true
 	}
 	boundSession := s.outboxSessionLocked()
 	open := s.cacheStore == nil
 	epoch := s.workspaceGen
 	s.mu.Unlock()
-	if changed && old != nil {
-		_ = old.Close()
+	if changed && prevTD.oldCache != nil {
+		_ = s.finishWorkspaceTeardown(prevTD)
+	}
+	if needPrefsFlush {
+		s.flushConfigPrefsOrDefer()
 	}
 	if !open {
 		return boundSession, false, nil
@@ -614,90 +640,57 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	}
 }
 
-type deferredWorkspaceProofClear struct {
-	cfg           *config.Store
-	hostID        string
-	expectedProof []byte
-}
-
-func (d deferredWorkspaceProofClear) hasWork() bool {
-	return d.cfg != nil && d.hostID != ""
-}
-
-func (d deferredWorkspaceProofClear) run() {
-	if !d.hasWork() {
-		return
-	}
-	_ = d.cfg.ForgetWorkspaceProofIfMatches(d.hostID, d.expectedProof)
-}
-
-func (s *AppStore) prepareWorkspaceProofClearLocked(hostID string, expectedAddedAt time.Time, key config.CredentialBinding) deferredWorkspaceProofClear {
-	if s.cfg == nil || hostID == "" {
-		return deferredWorkspaceProofClear{}
-	}
-	proof, shouldClear := s.cfg.WorkspaceProofFor(hostID, expectedAddedAt, key)
-	if !shouldClear {
-		return deferredWorkspaceProofClear{}
-	}
-	return deferredWorkspaceProofClear{
-		cfg:           s.cfg,
-		hostID:        hostID,
-		expectedProof: proof,
-	}
-}
-
-func (s *AppStore) expireWorkspaceDeferredLocked() deferredWorkspaceProofClear {
+func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
+	prevGen := s.workspaceGen
 	s.phase = PhaseExpired
 	s.observedAccountID = ""
-	return s.clearWorkspaceDeferredLocked()
+	td := s.clearWorkspaceDeferredLocked()
+	s.lastExpiredFromGen = prevGen
+	return s.workspaceGen, td
 }
 
 // A change of account invalidates the old owner's data and offline proof,
 // even when the connection is still authorized for the new account. Callers
-// must run the returned deferred clear strictly after releasing s.mu (and
-// messageDrainMu) so host preference bridges never re-enter under locks.
-func (s *AppStore) clearWorkspaceDeferredLocked() deferredWorkspaceProofClear {
+// must run the returned workspaceTeardown strictly after releasing s.mu (and
+// messageDrainMu) so pending SQLite scrubs flush before closing oldCache and
+// host preference bridges never re-enter under locks.
+func (s *AppStore) clearWorkspaceDeferredLocked() workspaceTeardown {
 	invokeCancelFuncs(s.resetRoomOrgSyncLocked())
-	old := s.cacheStore
-	s.cacheStore = nil
+	td := s.takeWorkspaceCacheTeardownLocked()
 	hostID := s.identityHostID
 	addedAt := s.profileAddedAt
 	key := s.workspaceKey
 	s.resetWorkspaceLocked()
-	if old != nil {
-		s.bgWG.Go(func() {
-			_ = old.Close()
-		})
-	}
-	return s.prepareWorkspaceProofClearLocked(hostID, addedAt, key)
+	td.needsPrefsFlush = s.forgetWorkspaceProofInMemoryLocked(hostID, addedAt, key)
+	return td
 }
 
 // A stale response, including a permanent error, must not consume a
 // pending item. An authentication or phone revocation failure revokes replay
 // for the whole batch and clears workspace proof immediately after unlocking.
 func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
-	accepted, needsNotify, clearProof := s.acceptReplayResultNoNotify(session, err)
-	clearProof.run()
+	accepted, needsNotify, _, td := s.acceptReplayResultNoNotify(session, err)
+	_ = s.finishWorkspaceTeardown(td)
 	if needsNotify {
 		s.notify()
 	}
 	return accepted
 }
 
-func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) (accepted bool, needsNotify bool, clearProof deferredWorkspaceProofClear) {
+func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) (accepted bool, needsNotify bool, expiredGen uint64, td workspaceTeardown) {
 	s.mu.Lock()
 	if s.workspaceGen != session.Generation || s.connGen != session.connGen {
 		s.mu.Unlock()
-		return false, false, deferredWorkspaceProofClear{}
+		return false, false, 0, workspaceTeardown{}
 	}
 	if !errors.Is(err, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(err) {
 		s.mu.Unlock()
-		return true, false, deferredWorkspaceProofClear{}
+		return true, false, 0, workspaceTeardown{}
 	}
 	s.invalidateRefreshLocked()
-	clearProof = s.expireWorkspaceDeferredLocked()
+	expiredGen, td = s.expireWorkspaceDeferredLocked()
+	s.sseState = realtime.StateExpired
 	if relaytransport.IsPhoneRevokedError(err) {
-		s.sseState = realtime.StateExpired
 		s.transientError = api.PresentError(err)
 	}
 	streamCancel := s.streamCancel
@@ -707,7 +700,7 @@ func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) 
 	if streamCancel != nil {
 		streamCancel()
 	}
-	return false, true, clearProof
+	return false, true, expiredGen, td
 }
 
 func (s *AppStore) invalidateRefreshLocked() {

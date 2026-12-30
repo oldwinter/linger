@@ -279,6 +279,7 @@ func (s *AppStore) runRoomOrgPutWorker(
 		}
 
 		// Reconcile server-normalized state only when no newer local edit superseded this PUT.
+		needPrefsFlush := false
 		if rev == s.orgRevision && rev >= s.orgLastAppliedPutRev {
 			s.orgLastAppliedPutRev = rev
 			s.orgPendingPush = false
@@ -286,8 +287,9 @@ func (s *AppStore) runRoomOrgPutWorker(
 			curLocal := s.loadRoomOrganizationLocked()
 			if !config.RoomSidebarOrganizationsEqual(curLocal, reconciled) {
 				if primary, authErr := s.authorizedRoomOrgScopeKeyLocked(); authErr == nil && primary != "" {
-					if saveErr := s.cfg.SetRoomSidebarOrganization(primary, reconciled); saveErr == nil {
+					if saveErr := s.cfg.SetRoomSidebarOrganizationInMemory(primary, reconciled); saveErr == nil {
 						shouldNotify = true
+						needPrefsFlush = true
 					}
 				}
 			}
@@ -296,6 +298,9 @@ func (s *AppStore) runRoomOrgPutWorker(
 		if s.orgPutRerun && s.online && !s.orgCloudDisabled && s.orgPutTimer == nil {
 			s.orgPutRerun = false
 			s.mu.Unlock()
+			if needPrefsFlush {
+				s.flushConfigPrefsOrDefer()
+			}
 			if shouldNotify {
 				s.notify()
 			}
@@ -304,6 +309,9 @@ func (s *AppStore) runRoomOrgPutWorker(
 
 		s.finishRoomOrgPutLocked(syncGen)
 		s.mu.Unlock()
+		if needPrefsFlush {
+			s.flushConfigPrefsOrDefer()
+		}
 		if shouldNotify {
 			s.notify()
 		}
@@ -427,12 +435,17 @@ func (s *AppStore) runRoomOrgGetWorker(
 	if strings.TrimSpace(res.UpdatedAt) != "" {
 		remoteOrg := fromAPISidebarOrganization(res.Organization)
 		curLocal := s.loadRoomOrganizationLocked()
+		needPrefsFlush := false
 		if primary, authErr := s.authorizedRoomOrgScopeKeyLocked(); authErr == nil && primary != "" && !config.RoomSidebarOrganizationsEqual(curLocal, remoteOrg) {
-			if saveErr := s.cfg.SetRoomSidebarOrganization(primary, remoteOrg); saveErr == nil {
+			if saveErr := s.cfg.SetRoomSidebarOrganizationInMemory(primary, remoteOrg); saveErr == nil {
 				shouldNotify = true
+				needPrefsFlush = true
 			}
 		}
 		s.mu.Unlock()
+		if needPrefsFlush {
+			s.flushConfigPrefsOrDefer()
+		}
 		if shouldNotify {
 			s.notify()
 		}

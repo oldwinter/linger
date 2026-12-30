@@ -315,11 +315,16 @@ func (s *AppStore) AutoConnectHost(ctx context.Context, id string) error {
 }
 
 func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostProfile, secret string, paired bool) error {
-	s.mu.Lock()
-	if !s.selectionCurrentLocked(ctx) {
-		s.mu.Unlock()
+	s.pairingMu.Lock()
+	s.mu.RLock()
+	current := s.selectionCurrentLocked(ctx)
+	s.mu.RUnlock()
+	if !current {
+		s.pairingMu.Unlock()
 		return context.Canceled
 	}
+	// Run SavePairing strictly outside s.mu (and config.Store.mu) so host
+	// preference bridges can re-enter Snapshot/ReplaySession without deadlock.
 	err := s.cfg.SavePairing(profile, func() error {
 		if profile.HasRelayConfig() {
 			if _, err := s.cfg.LoadNoisePrivateKey(profile.ID); err != nil {
@@ -336,12 +341,14 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	})
 	// Retire the old session before publishing a new pairing for its ID.
 	// SavePairing can replace the profile even if the credential write fails.
+	s.mu.Lock()
 	if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
 		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
 		s.disconnectLocked() // consumes s.mu
 	} else {
 		s.mu.Unlock()
 	}
+	s.pairingMu.Unlock()
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
@@ -520,4 +527,128 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// RotateActiveToken calls POST /companion/v1/token/rotate and persists the new secret.
+func (s *AppStore) RotateActiveToken(ctx context.Context) error {
+	if s.isWorkspaceContextStale(ctx) {
+		return context.Canceled
+	}
+	session, ah, ok := s.sessionWithHostFor(ctx)
+	client := session.Client
+	if client == nil || !ok || ah.Mode != config.HostModeCompanion || session.Scope == "" || session.Generation == 0 || !session.Verified {
+		return errors.New(i18n.T("state.err.token_rotation_companion"))
+	}
+	ctx, release := session.Bind(ctx)
+	defer release()
+	resp, err := client.RotateCompanionToken(ctx)
+	if err != nil {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
+		return err
+	}
+	s.mu.RLock()
+	active, activeOK := s.cfg.ActiveHost()
+	eligible := s.sameWorkspaceSessionLocked(session) && activeOK && active.ID == ah.ID && active.AddedAt.Equal(ah.AddedAt) && ctx.Err() == nil
+	s.mu.RUnlock()
+	if !eligible {
+		return context.Canceled
+	}
+	err = s.cfg.SaveSecret(ah.ID, resp.Token)
+	var noise []byte
+	if err == nil {
+		noise, _ = s.cfg.LoadNoisePrivateKey(ah.ID)
+	}
+	s.mu.Lock()
+	active, activeOK = s.cfg.ActiveHost()
+	if !s.sameWorkspaceSessionLocked(session) || !activeOK || active.ID != ah.ID || !active.AddedAt.Equal(ah.AddedAt) || ctx.Err() != nil {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if err == nil {
+		s.workspaceKey = config.BindCredentials(resp.Token, noise)
+		s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+	} else {
+		s.transientError = api.PresentError(err)
+		s.mu.Unlock()
+		s.notify()
+		return err
+	}
+	s.mu.Unlock()
+	if flushErr := s.cfg.FlushPrefs(); flushErr != nil {
+		s.mu.Lock()
+		s.transientError = api.PresentError(flushErr)
+		s.mu.Unlock()
+		s.notify()
+		return flushErr
+	}
+	s.mu.Lock()
+	s.transientError = ""
+	s.statusMessage = i18n.T("state.toast.token_rotated")
+	s.mu.Unlock()
+	s.notify()
+	return nil
+}
+
+// UnpairHost revokes the remote Companion device (best-effort) and deletes the saved profile.
+func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
+	ctx = s.beginSelection(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	host, ok := s.cfg.Host(hostID)
+	if !ok {
+		return nil
+	}
+	unpairCtx, unpairCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer unpairCancel()
+	s.mu.RLock()
+	activeHost, hasActive := s.cfg.ActiveHost()
+	client := s.outboxSessionLocked().Client
+	valid := s.selectionCurrentLocked(ctx)
+	s.mu.RUnlock()
+	if !valid {
+		return context.Canceled
+	}
+	if hasActive && activeHost.ID == hostID {
+		if client != nil {
+			if host.Mode == config.HostModeCompanion {
+				_, _ = client.UnpairCompanion(unpairCtx)
+			} else if host.Mode == config.HostModeRelay {
+				_ = client.DeletePhonePushGrant(unpairCtx)
+			} else {
+				_ = client.Logout(unpairCtx)
+			}
+		}
+	} else {
+		s.bestEffortRemoteUnpairInactive(unpairCtx, host)
+	}
+	s.pairingMu.Lock()
+	s.mu.RLock()
+	valid = s.selectionCurrentLocked(ctx)
+	s.mu.RUnlock()
+	if !valid {
+		s.pairingMu.Unlock()
+		return context.Canceled
+	}
+	active, ok := s.cfg.ActiveHost()
+	err := s.cfg.RemoveHost(hostID)
+	s.mu.Lock()
+	if err == nil {
+		delete(s.hostProbes, hostID)
+	}
+	if ok && active.ID == hostID {
+		s.disconnectLocked()
+	} else {
+		s.mu.Unlock()
+	}
+	s.pairingMu.Unlock()
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return err
+	}
+	s.ClearTransientError()
+	s.SetStatusMessage(i18n.Tf("state.toast.removed_host", map[string]any{"name": host.Name}))
+	return nil
 }

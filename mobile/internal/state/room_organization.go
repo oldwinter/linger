@@ -855,13 +855,16 @@ func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganiza
 		s.mu.Unlock()
 		return err
 	}
-	saveErr := s.cfg.SetRoomSidebarOrganization(primary, next)
+	saveErr := s.cfg.SetRoomSidebarOrganizationInMemory(primary, next)
 	if saveErr == nil {
 		s.noteLocalRoomOrgMutationLocked()
 	}
 	s.mu.Unlock()
 	if saveErr != nil {
 		return saveErr
+	}
+	if flushErr := s.cfg.FlushPrefs(); flushErr != nil {
+		return flushErr
 	}
 	s.notify()
 	return nil

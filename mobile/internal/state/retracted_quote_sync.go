@@ -299,7 +299,53 @@ func (s *AppStore) recordPendingCacheScrubLocked(roomID string, ids []string) {
 	}
 }
 
+func (s *AppStore) addInFlightPhase2ScrubLocked(roomID string, ids []string) {
+	if s.inFlightPhase2Scrubs == nil {
+		s.inFlightPhase2Scrubs = map[string]map[string]int{}
+	}
+	if s.inFlightPhase2Scrubs[roomID] == nil {
+		s.inFlightPhase2Scrubs[roomID] = map[string]int{}
+	}
+	for _, id := range ids {
+		s.inFlightPhase2Scrubs[roomID][id]++
+	}
+}
+
+func (s *AppStore) releaseInFlightPhase2ScrubLocked(roomID string, ids []string) {
+	cur := s.inFlightPhase2Scrubs[roomID]
+	if cur == nil {
+		return
+	}
+	for _, id := range ids {
+		if cur[id] <= 1 {
+			delete(cur, id)
+		} else {
+			cur[id]--
+		}
+	}
+	if len(cur) == 0 {
+		delete(s.inFlightPhase2Scrubs, roomID)
+	}
+}
+
+func (s *AppStore) clearPendingCacheScrubLocked(roomID string, ids []string) {
+	cur := s.pendingCacheScrubs[roomID]
+	if cur == nil {
+		return
+	}
+	for _, id := range ids {
+		delete(cur, id)
+	}
+	if len(cur) == 0 {
+		delete(s.pendingCacheScrubs, roomID)
+	}
+}
+
 func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, session OutboxSession, cs *cache.Store) ([]api.Message, context.Context, bool, error) {
+	return s.flushPendingCacheScrubsSkippingRoomUnderCacheMu(ctx, session, cs, "")
+}
+
+func (s *AppStore) flushPendingCacheScrubsSkippingRoomUnderCacheMu(ctx context.Context, session OutboxSession, cs *cache.Store, skipRoomID string) ([]api.Message, context.Context, bool, error) {
 	if cs == nil {
 		return nil, nil, false, nil
 	}
@@ -324,6 +370,9 @@ func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, sess
 	}
 	jobs := make([]scrubJob, 0, len(s.pendingCacheScrubs))
 	for rid, idSet := range s.pendingCacheScrubs {
+		if skipRoomID != "" && rid == skipRoomID {
+			continue
+		}
 		ids := make([]string, 0, len(idSet))
 		for id := range idSet {
 			ids = append(ids, id)
@@ -581,6 +630,12 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 	if cs == nil {
 		cs = s.cacheStore
 	}
+	if cs != nil {
+		// Track in-flight Phase 2 scrubs separately from failed pendingCacheScrubs
+		// so SSE expiry between Phase 1 and Phase 2 flushes SQLite cleanup before
+		// closing old cache without causing online rejects to stall on cacheWriteMu.
+		s.addInFlightPhase2ScrubLocked(rid, ids)
+	}
 	tenantID := session.TenantID
 	if tenantID == "" {
 		tenantID = s.tenantID
@@ -620,7 +675,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 		s.cacheWriteMu.Lock()
 		if scrubCtx, ok := s.storeScrubContext(scope, tenantID, cs, gen); ok {
 			phase2ScrubCtx = scrubCtx
-			flushedSurviving, _, _, _ := s.flushPendingCacheScrubsUnderCacheMu(scrubCtx, session, cs)
+			flushedSurviving, _, _, _ := s.flushPendingCacheScrubsSkippingRoomUnderCacheMu(scrubCtx, session, cs, rid)
 			s.mu.RLock()
 			liveWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(rid), withdrawn)
 			liveIDs := sortedIDsFromSet(liveWithdrawn)
@@ -644,15 +699,23 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 			}
 			nextDraft = liveDraft
 			nextMeta = liveMeta
-			if scrubErr != nil {
-				s.mu.Lock()
-				if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+			s.mu.Lock()
+			if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+				s.releaseInFlightPhase2ScrubLocked(rid, ids)
+				if scrubErr != nil {
 					s.recordPendingCacheScrubLocked(rid, ids)
+				} else {
+					s.clearPendingCacheScrubLocked(rid, liveIDs)
 				}
-				s.mu.Unlock()
 			}
+			s.mu.Unlock()
 		} else {
 			phase2Aborted = true
+			s.mu.Lock()
+			if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+				s.releaseInFlightPhase2ScrubLocked(rid, ids)
+			}
+			s.mu.Unlock()
 		}
 		s.cacheWriteMu.Unlock()
 
@@ -764,52 +827,6 @@ func (s *AppStore) workspaceMatches(scope string, gen uint64) bool {
 	return s.workspaceScope == scope && s.workspaceGen == gen
 }
 
-func (s *AppStore) collectOutboxInlineQuoteTargetIDs(pl messageOutboxPayload) []string {
-	seen := make(map[string]bool)
-	var ids []string
-	for _, q := range pl.InlineQuotes {
-		id := strings.TrimSpace(q.MessageID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	if _, _, hasBlock := extractLeadingBlockquote(normalizeQuoteNewlines(pl.RawMessage)); hasBlock {
-		for _, cid := range pl.ContextMessageIDs {
-			cid = strings.TrimSpace(cid)
-			if cid == "" || seen[cid] {
-				continue
-			}
-			seen[cid] = true
-			ids = append(ids, cid)
-		}
-	}
-	return ids
-}
-
-func collectAllPayloadRefIDs(contextIDs []string, quotes []InlineQuote) []string {
-	seen := make(map[string]bool)
-	var ids []string
-	for _, cid := range contextIDs {
-		cid = strings.TrimSpace(cid)
-		if cid == "" || seen[cid] {
-			continue
-		}
-		seen[cid] = true
-		ids = append(ids, cid)
-	}
-	for _, q := range quotes {
-		id := strings.TrimSpace(q.MessageID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	return ids
-}
-
 func (s *AppStore) collectReferencedQuoteIDs(ctx context.Context, session OutboxSession, roomID string) []string {
 	rid := strings.TrimSpace(roomID)
 	if rid == "" {
@@ -840,6 +857,12 @@ func (s *AppStore) collectReferencedQuoteIDs(ctx context.Context, session Outbox
 	cs := session.Cache
 	if cs == nil {
 		cs = s.cacheStore
+	}
+	if cs != nil {
+		// Track in-flight Phase 2 scrubs separately from failed pendingCacheScrubs
+		// so SSE expiry between Phase 1 and Phase 2 flushes SQLite cleanup before
+		// closing old cache without causing online rejects to stall on cacheWriteMu.
+		s.addInFlightPhase2ScrubLocked(rid, ids)
 	}
 	tenantID := session.TenantID
 	if tenantID == "" {
