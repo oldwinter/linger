@@ -208,6 +208,24 @@ func TestMultimodalR8_FindingA_FirstPidfdRecheckFailureRetainsWriterAndLease(t *
 	}
 }
 
+func newR8SignalBarrier(t *testing.T) (barrier, sigEntered chan struct{}, closeBarrier func(), attach func(*managedCommandTracker)) {
+	t.Helper()
+	barrier = make(chan struct{})
+	sigEntered = make(chan struct{})
+	var closeOnce, sigOnce sync.Once
+	closeBarrier = func() { closeOnce.Do(func() { close(barrier) }) }
+	t.Cleanup(closeBarrier)
+	attach = func(tr *managedCommandTracker) {
+		tr.rawGroupSignalFn = func(int, syscall.Signal) error { return nil }
+		tr.signalCmdFn = func(c *exec.Cmd, sig syscall.Signal) error {
+			sigOnce.Do(func() { close(sigEntered) })
+			<-barrier
+			return process.Signal(c, sig)
+		}
+	}
+	return barrier, sigEntered, closeBarrier, attach
+}
+
 func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers(t *testing.T) {
 	t.Run("ShortDeadlineClose_MFluxAndWan_ReturnPromptlyWhileRetainingLease", func(t *testing.T) {
 		dir := t.TempDir()
@@ -223,10 +241,10 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		}
 		t.Cleanup(func() { _ = os.Remove(holdFile) })
 
-		// 1. MFluxAdapter Close(30ms) with 220ms signalCmd barrier.
+		// 1. MFluxAdapter Close(30ms) with deterministic record-only raw group + signalCmd barrier.
 		mfluxWrapper := writeHardeningHelperWrapper(t, dir, "mock-mflux-r8b1")
 		mfluxReady := filepath.Join(dir, "mflux-ready.pid")
-		mfluxBarrier := make(chan struct{})
+		_, mfluxSigEntered, closeMFluxBarrier, attachMFlux := newR8SignalBarrier(t)
 		mfluxAdapter, err := NewMFluxAdapter(MFluxConfig{
 			BinaryPath: mfluxWrapper,
 			Env: withFakeGoRaceSlice([]string{
@@ -241,12 +259,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		if err != nil {
 			t.Fatalf("NewMFluxAdapter: %v", err)
 		}
-		mfluxAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
-			tr.signalCmdFn = func(c *exec.Cmd, sig syscall.Signal) error {
-				<-mfluxBarrier
-				return process.Signal(c, sig)
-			}
-		}
+		mfluxAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) { attachMFlux(tr) }
 
 		mfluxDone := make(chan error, 1)
 		go func() {
@@ -257,10 +270,8 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 			mfluxDone <- gErr
 		}()
 		_ = waitForHardeningPIDFile(t, mfluxReady, 3*time.Second)
+		waitForCondition(t, "MFluxAdapter.Running() == true", time.Second, mfluxAdapter.Running)
 
-		time.AfterFunc(220*time.Millisecond, func() {
-			close(mfluxBarrier)
-		})
 		shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		defer shortCancel()
 		start := time.Now()
@@ -272,9 +283,11 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		if elapsed >= 100*time.Millisecond {
 			t.Fatalf("MFlux Close(30ms) blocked on signal barrier for %v, want < 100ms", elapsed)
 		}
+		<-mfluxSigEntered
 		if st := arbiter.Status(); st.ActiveLeases != 1 {
 			t.Fatalf("MFlux must retain active lease while barrier is stalled, got %+v", st)
 		}
+		closeMFluxBarrier()
 		if finalErr := mfluxAdapter.Close(context.Background()); finalErr != nil {
 			t.Fatalf("MFlux final Close after barrier unblocked: %v", finalErr)
 		}
@@ -285,10 +298,10 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 			t.Fatalf("expected 0 active leases after MFlux final Close, got %+v", st)
 		}
 
-		// 2. WanVideoAdapter Close(30ms) with 220ms signalCmd barrier.
+		// 2. WanVideoAdapter Close(30ms) with deterministic record-only raw group + signalCmd barrier.
 		wanWrapper := writeHardeningHelperWrapper(t, dir, "mock-wan-r8b1")
 		wanReady := filepath.Join(dir, "wan-ready.pid")
-		wanBarrier := make(chan struct{})
+		_, wanSigEntered, closeWanBarrier, attachWan := newR8SignalBarrier(t)
 		wanAdapter, err := NewWanVideoAdapter(WanVideoConfig{
 			BinaryPath: wanWrapper,
 			ModelDir:   filepath.Join(dir, "Wan2.1-T2V-1.3B-MLX"),
@@ -305,12 +318,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		if err != nil {
 			t.Fatalf("NewWanVideoAdapter: %v", err)
 		}
-		wanAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
-			tr.signalCmdFn = func(c *exec.Cmd, sig syscall.Signal) error {
-				<-wanBarrier
-				return process.Signal(c, sig)
-			}
-		}
+		wanAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) { attachWan(tr) }
 
 		wanDone := make(chan error, 1)
 		go func() {
@@ -321,10 +329,8 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 			wanDone <- gErr
 		}()
 		_ = waitForHardeningPIDFile(t, wanReady, 3*time.Second)
+		waitForCondition(t, "WanVideoAdapter.Running() == true", time.Second, wanAdapter.Running)
 
-		time.AfterFunc(220*time.Millisecond, func() {
-			close(wanBarrier)
-		})
 		wanShortCtx, wanShortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		defer wanShortCancel()
 		wanStart := time.Now()
@@ -336,9 +342,11 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		if wanElapsed >= 100*time.Millisecond {
 			t.Fatalf("Wan Close(30ms) blocked on signal barrier for %v, want < 100ms", wanElapsed)
 		}
+		<-wanSigEntered
 		if st := arbiter.Status(); st.ActiveLeases != 1 || !st.ExclusiveActive {
 			t.Fatalf("Wan must retain ExclusiveLease while barrier is stalled, got %+v", st)
 		}
+		closeWanBarrier()
 		if finalErr := wanAdapter.Close(context.Background()); finalErr != nil {
 			t.Fatalf("Wan final Close after barrier unblocked: %v", finalErr)
 		}
@@ -370,7 +378,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		// MFluxAdapter Close(canceledCtx)
 		mfluxWrapper := writeHardeningHelperWrapper(t, dir, "mock-mflux-r8b2")
 		mfluxReady := filepath.Join(dir, "mflux-ready-c.pid")
-		mfluxBarrier := make(chan struct{})
+		_, mfluxSigEntered, closeMFluxBarrier, attachMFlux := newR8SignalBarrier(t)
 		mfluxAdapter, err := NewMFluxAdapter(MFluxConfig{
 			BinaryPath: mfluxWrapper,
 			Env: withFakeGoRaceSlice([]string{
@@ -385,12 +393,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		if err != nil {
 			t.Fatalf("NewMFluxAdapter: %v", err)
 		}
-		mfluxAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
-			tr.signalCmdFn = func(c *exec.Cmd, sig syscall.Signal) error {
-				<-mfluxBarrier
-				return process.Signal(c, sig)
-			}
-		}
+		mfluxAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) { attachMFlux(tr) }
 
 		mfluxDone := make(chan struct{})
 		go func() {
@@ -401,17 +404,19 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 			})
 		}()
 		_ = waitForHardeningPIDFile(t, mfluxReady, 3*time.Second)
+		waitForCondition(t, "MFluxAdapter.Running() == true", time.Second, mfluxAdapter.Running)
 
-		time.AfterFunc(180*time.Millisecond, func() { close(mfluxBarrier) })
 		start := time.Now()
 		cErr := mfluxAdapter.Close(canceledCtx)
 		elapsed := time.Since(start)
 		if !errors.Is(cErr, context.Canceled) || elapsed >= 60*time.Millisecond {
 			t.Fatalf("MFlux Close(canceledCtx) = (%v, %v), want (context.Canceled, <60ms)", cErr, elapsed)
 		}
+		<-mfluxSigEntered
 		if st := arbiter.Status(); st.ActiveLeases != 1 {
 			t.Fatalf("MFlux must retain lease during stalled signal barrier, got %+v", st)
 		}
+		closeMFluxBarrier()
 		if err := mfluxAdapter.Close(context.Background()); err != nil {
 			t.Fatalf("MFlux final Close: %v", err)
 		}
@@ -420,7 +425,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		// WanVideoAdapter Close(canceledCtx)
 		wanWrapper := writeHardeningHelperWrapper(t, dir, "mock-wan-r8b2")
 		wanReady := filepath.Join(dir, "wan-ready-c.pid")
-		wanBarrier := make(chan struct{})
+		_, wanSigEntered, closeWanBarrier, attachWan := newR8SignalBarrier(t)
 		wanAdapter, err := NewWanVideoAdapter(WanVideoConfig{
 			BinaryPath: wanWrapper,
 			ModelDir:   filepath.Join(dir, "Wan2.1-T2V-1.3B-MLX"),
@@ -437,12 +442,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		if err != nil {
 			t.Fatalf("NewWanVideoAdapter: %v", err)
 		}
-		wanAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
-			tr.signalCmdFn = func(c *exec.Cmd, sig syscall.Signal) error {
-				<-wanBarrier
-				return process.Signal(c, sig)
-			}
-		}
+		wanAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) { attachWan(tr) }
 
 		wanDone := make(chan struct{})
 		go func() {
@@ -453,17 +453,19 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 			})
 		}()
 		_ = waitForHardeningPIDFile(t, wanReady, 3*time.Second)
+		waitForCondition(t, "WanVideoAdapter.Running() == true", time.Second, wanAdapter.Running)
 
-		time.AfterFunc(180*time.Millisecond, func() { close(wanBarrier) })
 		wanStart := time.Now()
 		wanCErr := wanAdapter.Close(canceledCtx)
 		wanElapsed := time.Since(wanStart)
 		if !errors.Is(wanCErr, context.Canceled) || wanElapsed >= 60*time.Millisecond {
 			t.Fatalf("Wan Close(canceledCtx) = (%v, %v), want (context.Canceled, <60ms)", wanCErr, wanElapsed)
 		}
+		<-wanSigEntered
 		if st := arbiter.Status(); st.ActiveLeases != 1 || !st.ExclusiveActive {
 			t.Fatalf("Wan must retain ExclusiveLease during stalled signal barrier, got %+v", st)
 		}
+		closeWanBarrier()
 		if err := wanAdapter.Close(context.Background()); err != nil {
 			t.Fatalf("Wan final Close: %v", err)
 		}
@@ -486,7 +488,7 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 
 		wrapper := writeHardeningHelperWrapper(t, dir, "mock-mflux-r8b3")
 		readyFile := filepath.Join(dir, "mflux-reqcancel.pid")
-		barrier := make(chan struct{})
+		barrier, sigEntered, closeBarrier, attach := newR8SignalBarrier(t)
 		adapter, err := NewMFluxAdapter(MFluxConfig{
 			BinaryPath:          wrapper,
 			GracefulStopTimeout: 20 * time.Millisecond,
@@ -505,11 +507,8 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 		adapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
 			tr.reapBudget = 20 * time.Millisecond
 			tr.hasReapBudget = true
-			tr.unconfirmedHold = 450 * time.Millisecond
-			tr.signalCmdFn = func(c *exec.Cmd, sig syscall.Signal) error {
-				<-barrier
-				return process.Signal(c, sig)
-			}
+			tr.unconfirmedHold = 2 * time.Second
+			attach(tr)
 			tr.processWaitFn = func(c *exec.Cmd) error {
 				wErr := process.Wait(c)
 				<-barrier
@@ -527,27 +526,27 @@ func TestMultimodalR8_FindingB_ActiveCloseAndRequestCancelBoundedAgainstBarriers
 			genErrCh <- gErr
 		}()
 		_ = waitForHardeningPIDFile(t, readyFile, 3*time.Second)
+		waitForCondition(t, "MFluxAdapter.Running() == true", time.Second, adapter.Running)
 
 		cancelStart := time.Now()
 		reqCancel()
-		time.AfterFunc(260*time.Millisecond, func() {
-			close(barrier)
-		})
 
 		gErr := <-genErrCh
 		cancelElapsed := time.Since(cancelStart)
 		if gErr == nil || !errors.Is(gErr, context.Canceled) {
 			t.Fatalf("expected canceled Generate error wrapping context.Canceled, got %v", gErr)
 		}
-		// stopWaitBudget = 20ms + 2*20ms = 60ms; Generate must return well before the 260ms barrier!
+		// stopWaitBudget = 20ms + 2*20ms = 60ms; Generate must return well before quarantine hold!
 		if cancelElapsed >= 190*time.Millisecond {
-			t.Fatalf("request cancellation blocked for full 260ms barrier (%v), want bounded detach", cancelElapsed)
+			t.Fatalf("request cancellation blocked on barrier (%v), want bounded detach < 190ms", cancelElapsed)
 		}
+		<-sigEntered
 		if st := arbiter.Status(); st.ActiveLeases != 1 {
 			t.Fatalf("detached supervisor must retain active lease while wait/signal barrier remains blocked: %+v", st)
 		}
 
-		// Once barrier unblocks at 260ms, single waiter finishes clean and Close() returns nil!
+		// Once barrier unblocks, single waiter finishes clean and Close() returns nil!
+		closeBarrier()
 		if closeErr := adapter.Close(context.Background()); closeErr != nil {
 			t.Fatalf("expected clean Close once delayed wait/signal barrier completed within quarantine hold, got %v", closeErr)
 		}

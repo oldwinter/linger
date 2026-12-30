@@ -569,3 +569,11 @@ func reapManagedCommandTree(cmd *exec.Cmd) managedReapResult {
 	}
 	return res
 }
+
+func killSidecarGroup(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return nil
+	}
+	signalManagedCommandGroup(cmd, syscall.SIGKILL)
+	return signalManagedProcessCmd(cmd, syscall.SIGKILL)
+}

@@ -117,8 +117,11 @@ func signalPidfdVerifiedWith(
 		if errors.Is(sendErr, syscall.EINTR) {
 			continue
 		}
-		if sendErr == nil || errors.Is(sendErr, syscall.ESRCH) {
+		if sendErr == nil {
 			return signalOutcomeSent
+		}
+		if errors.Is(sendErr, syscall.ESRCH) {
+			return signalOutcomeGone
 		}
 		return signalOutcomeUnconfirmed
 	}

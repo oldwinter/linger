@@ -638,16 +638,19 @@ type managedCommandWaiter struct {
 	cleanupSup  *unconfirmedCommandCleanup
 }
 
-func startManagedCommandWaiter(cmd *exec.Cmd, tmpDir string, onReaped func()) *managedCommandWaiter {
-	w := &managedCommandWaiter{
+func newManagedCommandWaiter(cmd *exec.Cmd, tmpDir string) *managedCommandWaiter {
+	return &managedCommandWaiter{
 		cmd:          cmd,
 		tmpDir:       tmpDir,
 		initialHooks: fillManagedReapHooks(cmd, managedReapHooks{}),
 		exited:       make(chan struct{}),
 	}
+}
+
+func (w *managedCommandWaiter) start(onReaped func()) {
 	go func() {
-		waitErr := waitManagedCommand(cmd)
-		_, sup := reapManagedCommandTreeSupervised(cmd)
+		waitErr := waitManagedCommand(w.cmd)
+		_, sup := reapManagedCommandTreeSupervised(w.cmd)
 		if onReaped != nil {
 			onReaped()
 		}
@@ -666,11 +669,10 @@ func startManagedCommandWaiter(cmd *exec.Cmd, tmpDir string, onReaped func()) *m
 		if expired && sup != nil {
 			sup.finalize()
 		}
-		if detached && tmpDir != "" {
-			_ = os.RemoveAll(tmpDir)
+		if detached && w.tmpDir != "" {
+			_ = os.RemoveAll(w.tmpDir)
 		}
 	}()
-	return w
 }
 
 func (w *managedCommandWaiter) waitResult() (*unconfirmedCommandCleanup, error) {

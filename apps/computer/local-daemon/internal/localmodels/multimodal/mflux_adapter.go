@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -313,17 +312,18 @@ type MFluxStatus struct {
 // 24 GiB MemoryArbiter coordination (or relays to an attached loopback HTTP
 // server when BaseURL is configured).
 type MFluxAdapter struct {
-	cfg                 MFluxConfig
-	attachedBaseURL     string
-	idleTTL             time.Duration
-	requestTimeout      time.Duration
-	gracefulStopTimeout time.Duration
-	arbiter             *MemoryArbiter
-	client              *http.Client
-	lookPath            func(string) (string, error)
-	extraPathDirs       []string
-	now                 func() time.Time
-	testPrepareTracker  func(*exec.Cmd, *managedCommandTracker)
+	cfg                  MFluxConfig
+	attachedBaseURL      string
+	idleTTL              time.Duration
+	requestTimeout       time.Duration
+	gracefulStopTimeout  time.Duration
+	arbiter              *MemoryArbiter
+	client               *http.Client
+	lookPath             func(string) (string, error)
+	extraPathDirs        []string
+	now                  func() time.Time
+	testPrepareTracker   func(*exec.Cmd, *managedCommandTracker)
+	testAfterWaiterStart func(<-chan struct{})
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
@@ -335,6 +335,7 @@ type MFluxAdapter struct {
 	closed      bool
 	cmd         *exec.Cmd
 	exited      chan struct{}
+	cmdDetached bool
 	activeModel string
 	inFlight    int
 }
@@ -491,6 +492,10 @@ func (a *MFluxAdapter) beginInFlight(modelID string, setActiveModel bool) (func(
 	if a.closed {
 		a.mu.Unlock()
 		return nil, errors.New("mflux adapter is closed")
+	}
+	if !setActiveModel && a.cmd != nil && a.cmdDetached {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: previous generation worker is still exiting", ErrMFluxSidecarFailed)
 	}
 	a.inFlight++
 	if setActiveModel {
@@ -725,8 +730,8 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
-	if a.isClosed() {
-		return nil, "", nil, errors.New("mflux adapter is closed")
+	if err := checkOneShotLaunchAllowed(&a.mu, &a.closed, &a.cmd, "mflux adapter is closed", ErrMFluxSidecarFailed); err != nil {
+		return nil, "", nil, err
 	}
 
 	localModelPath := a.resolveLocalModelPath(preset)
@@ -771,27 +776,28 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 		return nil, "", nil, fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, startErr)
 	}
 
-	waiter := startManagedCommandWaiter(cmd, tmpDir, func() {
+	waiter := newManagedCommandWaiter(cmd, tmpDir)
+	a.mu.Lock()
+	closedDuringStart := a.closed
+	a.cmd, a.exited, a.cmdDetached, a.activeModel = cmd, waiter.exited, false, preset.ID
+	a.mu.Unlock()
+	waiter.start(func() {
 		a.mu.Lock()
 		if a.cmd == cmd {
-			a.cmd = nil
-			a.exited = nil
-			if a.inFlight <= 1 {
+			a.cmd, a.exited, a.cmdDetached = nil, nil, false
+			if a.attachedBaseURL == "" || a.inFlight == 0 {
 				a.activeModel = ""
 			}
 		}
 		a.mu.Unlock()
 	})
-
-	a.mu.Lock()
-	closedDuringStart := a.closed
-	a.cmd = cmd
-	a.exited = waiter.exited
-	a.activeModel = preset.ID
-	a.mu.Unlock()
+	if a.testAfterWaiterStart != nil {
+		a.testAfterWaiterStart(waiter.exited)
+	}
 
 	if closedDuringStart {
 		cleanupSup, detached := waiter.stopAndAwaitBounded(a.gracefulStopTimeout)
+		markManagedSlotDetached(&a.mu, &a.cmd, &a.cmdDetached, cmd, detached)
 		cleanupTmpOnReturn = !detached
 		return nil, "", cleanupSup, errors.New("mflux adapter closed during startup")
 	}
@@ -810,6 +816,7 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 	case <-reqCtx.Done():
 		var detached bool
 		cleanupSup, detached = waiter.stopAndAwaitBounded(a.gracefulStopTimeout)
+		markManagedSlotDetached(&a.mu, &a.cmd, &a.cmdDetached, cmd, detached)
 		cleanupTmpOnReturn = !detached
 		cause := reqCtx.Err()
 		if ctx.Err() != nil {
@@ -1448,20 +1455,4 @@ func imageExtensionForMime(mime string) string {
 	default:
 		return "png"
 	}
-}
-
-func signalSidecarGroupStop(cmd *exec.Cmd) error {
-	if cmd == nil {
-		return nil
-	}
-	signalManagedCommandGroup(cmd, syscall.SIGTERM)
-	return signalManagedProcessCmd(cmd, syscall.SIGTERM)
-}
-
-func killSidecarGroup(cmd *exec.Cmd) error {
-	if cmd == nil {
-		return nil
-	}
-	signalManagedCommandGroup(cmd, syscall.SIGKILL)
-	return signalManagedProcessCmd(cmd, syscall.SIGKILL)
 }

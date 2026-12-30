@@ -1,6 +1,7 @@
 package multimodal
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -387,4 +388,41 @@ func classifyLineageSurvivorStatus(survivors []process.ReapSurvivor) managedReap
 		}
 	}
 	return managedReapTimedOut
+}
+
+func checkOneShotLaunchAllowed(
+	mu *sync.Mutex,
+	closed *bool,
+	cmd **exec.Cmd,
+	closedMsg string,
+	busySentinel error,
+) error {
+	mu.Lock()
+	isClosed := *closed
+	isBusy := *cmd != nil
+	mu.Unlock()
+	if isClosed {
+		return errors.New(closedMsg)
+	}
+	if isBusy {
+		return fmt.Errorf("%w: previous generation worker is still exiting", busySentinel)
+	}
+	return nil
+}
+
+func markManagedSlotDetached(
+	mu *sync.Mutex,
+	slot **exec.Cmd,
+	detachedFlag *bool,
+	cmd *exec.Cmd,
+	detached bool,
+) {
+	if !detached {
+		return
+	}
+	mu.Lock()
+	if *slot == cmd {
+		*detachedFlag = true
+	}
+	mu.Unlock()
 }

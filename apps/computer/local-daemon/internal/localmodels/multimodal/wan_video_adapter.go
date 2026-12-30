@@ -325,16 +325,17 @@ type WanVideoStatus struct {
 // configured) and reaps the worker process group immediately on exit so 100%
 // of Metal memory returns to macOS before releasing the lease.
 type WanVideoAdapter struct {
-	cfg                 WanVideoConfig
-	attachedBaseURL     string
-	requestTimeout      time.Duration
-	gracefulStopTimeout time.Duration
-	arbiter             *MemoryArbiter
-	client              *http.Client
-	lookPath            func(string) (string, error)
-	extraPathDirs       []string
-	now                 func() time.Time
-	testPrepareTracker  func(*exec.Cmd, *managedCommandTracker)
+	cfg                  WanVideoConfig
+	attachedBaseURL      string
+	requestTimeout       time.Duration
+	gracefulStopTimeout  time.Duration
+	arbiter              *MemoryArbiter
+	client               *http.Client
+	lookPath             func(string) (string, error)
+	extraPathDirs        []string
+	now                  func() time.Time
+	testPrepareTracker   func(*exec.Cmd, *managedCommandTracker)
+	testAfterWaiterStart func(<-chan struct{})
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
@@ -346,6 +347,7 @@ type WanVideoAdapter struct {
 	closed      bool
 	cmd         *exec.Cmd
 	exited      chan struct{}
+	cmdDetached bool
 	activeModel string
 	inFlight    int
 }
@@ -460,6 +462,10 @@ func (a *WanVideoAdapter) beginInFlight(modelID string, setActiveModel bool) (fu
 	if a.closed {
 		a.mu.Unlock()
 		return nil, errors.New("wan video adapter is closed")
+	}
+	if !setActiveModel && a.cmd != nil && a.cmdDetached {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: previous generation worker is still exiting", ErrWanWorkerFailed)
 	}
 	a.inFlight++
 	if setActiveModel {
@@ -705,8 +711,8 @@ func (a *WanVideoAdapter) runOneShotWorkerSupervised(
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
-	if a.isClosed() {
-		return nil, "", nil, errors.New("wan video adapter is closed")
+	if err := checkOneShotLaunchAllowed(&a.mu, &a.closed, &a.cmd, "wan video adapter is closed", ErrWanWorkerFailed); err != nil {
+		return nil, "", nil, err
 	}
 
 	bin, err := a.ResolveBinary()
@@ -751,27 +757,28 @@ func (a *WanVideoAdapter) runOneShotWorkerSupervised(
 		return nil, "", nil, fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, startErr)
 	}
 
-	waiter := startManagedCommandWaiter(cmd, tmpDir, func() {
+	waiter := newManagedCommandWaiter(cmd, tmpDir)
+	a.mu.Lock()
+	closedDuringStart := a.closed
+	a.cmd, a.exited, a.cmdDetached, a.activeModel = cmd, waiter.exited, false, preset.ID
+	a.mu.Unlock()
+	waiter.start(func() {
 		a.mu.Lock()
 		if a.cmd == cmd {
-			a.cmd = nil
-			a.exited = nil
-			if a.inFlight <= 1 {
+			a.cmd, a.exited, a.cmdDetached = nil, nil, false
+			if a.attachedBaseURL == "" || a.inFlight == 0 {
 				a.activeModel = ""
 			}
 		}
 		a.mu.Unlock()
 	})
-
-	a.mu.Lock()
-	closedDuringStart := a.closed
-	a.cmd = cmd
-	a.exited = waiter.exited
-	a.activeModel = preset.ID
-	a.mu.Unlock()
+	if a.testAfterWaiterStart != nil {
+		a.testAfterWaiterStart(waiter.exited)
+	}
 
 	if closedDuringStart {
 		cleanupSup, detached := waiter.stopAndAwaitBounded(a.gracefulStopTimeout)
+		markManagedSlotDetached(&a.mu, &a.cmd, &a.cmdDetached, cmd, detached)
 		cleanupTmpOnReturn = !detached
 		return nil, "", cleanupSup, errors.New("wan video adapter closed during startup")
 	}
@@ -792,6 +799,7 @@ func (a *WanVideoAdapter) runOneShotWorkerSupervised(
 	case <-reqCtx.Done():
 		var detached bool
 		cleanupSup, detached = waiter.stopAndAwaitBounded(a.gracefulStopTimeout)
+		markManagedSlotDetached(&a.mu, &a.cmd, &a.cmdDetached, cmd, detached)
 		cleanupTmpOnReturn = !detached
 		cause := reqCtx.Err()
 		if ctx.Err() != nil {
