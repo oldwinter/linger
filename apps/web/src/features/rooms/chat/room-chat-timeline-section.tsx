@@ -39,7 +39,7 @@ import {
   type MessageSkillReference,
 } from "./message-markdown";
 import { MessageTimeline } from "./message-timeline";
-import { resolveLocalModelMetricsTarget } from "./local-model-message-metrics";
+import { createLocalModelMetricsResolver } from "./local-model-message-metrics";
 import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
@@ -686,6 +686,15 @@ export function RoomChatTimelineSection({
     [actions.actorDisplayNames, onSaveHelperSnippet, room.name],
   );
   const onSaveToHelper = onSaveHelperSnippet ? handleSaveToHelper : undefined;
+  const resolveLocalModelMetricsTarget = useMemo(
+    () =>
+      createLocalModelMetricsResolver({
+        agents: agentDirectory.data?.items,
+        computers: localComputers,
+        currentActorId,
+      }),
+    [agentDirectory.data?.items, localComputers, currentActorId],
+  );
   const voiceCallSummaries = useRoomVoiceCallSummaries(tenantId, room.id);
 
   return (
@@ -707,15 +716,7 @@ export function RoomChatTimelineSection({
         <RoomTimelineViewport
           agentComputerByActorId={agentComputerByActorId}
           authorizationComputer={authorizationComputer}
-          resolveLocalModelMetricsTarget={(message, context) =>
-            resolveLocalModelMetricsTarget({
-              agents: agentDirectory.data?.items,
-              computers: localComputers,
-              currentActorId,
-              message,
-              ...context,
-            })
-          }
+          resolveLocalModelMetricsTarget={resolveLocalModelMetricsTarget}
           roomCreatedAt={room.created_at}
           roomId={room.id}
           roomWorking={conversation.streamingRunStatuses.some(isRunWorking)}

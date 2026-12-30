@@ -2547,35 +2547,16 @@ function Library({
         <>
           {showModelEngineering ? (
             <>
-              <div className="space-y-3">
-                <HardwareAccelCard
-                  computerId={computerId}
-                  offline={offline}
-                  readOnly={readOnly}
-                  tenantId={tenantId}
-                  view={view}
-                />
-                <ModelAngleTabs
-                  activeAngle={selectedAngle}
-                  counts={angleCounts}
-                  onSelectAngle={(nextAngle) => {
-                    setSelectedAngle(nextAngle);
-                    if (nextAngle !== "chat_vision") {
-                      setVisionOnly(false);
-                    }
-                  }}
-                />
-              </div>
-              {showChatList ? (
-                <LiveHardwareBudgetBar
-                  client={client}
-                  computerId={computerId}
-                  liveMultimodalStatus={multimodalStatus}
-                  offline={offline}
-                  tenantId={tenantId}
-                  view={view}
-                />
-              ) : null}
+              <ModelAngleTabs
+                activeAngle={selectedAngle}
+                counts={angleCounts}
+                onSelectAngle={(nextAngle) => {
+                  setSelectedAngle(nextAngle);
+                  if (nextAngle !== "chat_vision") {
+                    setVisionOnly(false);
+                  }
+                }}
+              />
               <EngineLogsPanel
                 client={client}
                 computerId={computerId}
@@ -2730,70 +2711,6 @@ function Library({
                 </AutoHeight>
               ) : null}
             </section>
-          ) : null}
-          {showModelEngineering && showAllOverview ? (
-            <>
-              <MultimodalBudgetSection
-                actionError={multimodalError}
-                hideSummaryBar
-                liveStatus={multimodalStatus}
-                offline={offline}
-                onManageAction={(request) => multimodalAction.mutate(request)}
-                pendingTargetKey={multimodalPendingKey}
-                readOnly={readOnly}
-                view={view}
-              />
-              {showCrossPlatformInAll ? (
-                <MultiAngleMultimodalPanel
-                  actionError={multimodalError}
-                  focus="all"
-                  hardwareAccel={hardwareAccelQuery.data}
-                  liveStatus={multimodalStatus}
-                  offline={offline}
-                  onManageAction={(request) => multimodalAction.mutate(request)}
-                  pendingTargetKey={multimodalPendingKey}
-                  readOnly={readOnly}
-                />
-              ) : null}
-              {voiceCounts.asrTotal !== null ||
-              voiceCounts.ttsTotal !== null ? (
-                <VoiceModelsOverviewCard
-                  asrInstalled={voiceCounts.asrInstalled}
-                  asrTotal={voiceCounts.asrTotal}
-                  onSelectAngle={(angle) => setSelectedAngle(angle)}
-                  tenantId={tenantId}
-                  ttsInstalled={voiceCounts.ttsInstalled}
-                  ttsTotal={voiceCounts.ttsTotal}
-                />
-              ) : null}
-              {computerId ? (
-                <VadStatusCard
-                  compact
-                  computerId={computerId}
-                  offline={offline}
-                  tenantId={tenantId}
-                />
-              ) : null}
-              {computerId ? (
-                <LocalAiTopologyPanel
-                  computerId={computerId}
-                  liveMultimodalStatus={multimodalStatus}
-                  offline={offline}
-                  status={status}
-                  tenantId={tenantId}
-                  view={view}
-                />
-              ) : null}
-              {!readOnly ? (
-                <div className="mt-6">
-                  <ComputeMeshSection
-                    computerId={computerId}
-                    online={!offline}
-                    teamHubApi={client.api}
-                  />
-                </div>
-              ) : null}
-            </>
           ) : null}
           {showModelEngineering && effectiveAngle === "asr" ? (
             <VoiceModelsUnifiedSection
@@ -3262,6 +3179,91 @@ function Library({
                   ) : null}
                 </section>
               )}
+            </>
+          ) : null}
+          {showModelEngineering ? (
+            <div className="space-y-3">
+              <HardwareAccelCard
+                computerId={computerId}
+                offline={offline}
+                readOnly={readOnly}
+                tenantId={tenantId}
+                view={view}
+              />
+              {showChatList ? (
+                <LiveHardwareBudgetBar
+                  client={client}
+                  computerId={computerId}
+                  liveMultimodalStatus={multimodalStatus}
+                  offline={offline}
+                  tenantId={tenantId}
+                  view={view}
+                />
+              ) : null}
+            </div>
+          ) : null}
+          {showModelEngineering && showAllOverview ? (
+            <>
+              <MultimodalBudgetSection
+                actionError={multimodalError}
+                hideSummaryBar
+                liveStatus={multimodalStatus}
+                offline={offline}
+                onManageAction={(request) => multimodalAction.mutate(request)}
+                pendingTargetKey={multimodalPendingKey}
+                readOnly={readOnly}
+                view={view}
+              />
+              {showCrossPlatformInAll ? (
+                <MultiAngleMultimodalPanel
+                  actionError={multimodalError}
+                  focus="all"
+                  hardwareAccel={hardwareAccelQuery.data}
+                  liveStatus={multimodalStatus}
+                  offline={offline}
+                  onManageAction={(request) => multimodalAction.mutate(request)}
+                  pendingTargetKey={multimodalPendingKey}
+                  readOnly={readOnly}
+                />
+              ) : null}
+              {voiceCounts.asrTotal !== null ||
+              voiceCounts.ttsTotal !== null ? (
+                <VoiceModelsOverviewCard
+                  asrInstalled={voiceCounts.asrInstalled}
+                  asrTotal={voiceCounts.asrTotal}
+                  onSelectAngle={(angle) => setSelectedAngle(angle)}
+                  tenantId={tenantId}
+                  ttsInstalled={voiceCounts.ttsInstalled}
+                  ttsTotal={voiceCounts.ttsTotal}
+                />
+              ) : null}
+              {computerId ? (
+                <VadStatusCard
+                  compact
+                  computerId={computerId}
+                  offline={offline}
+                  tenantId={tenantId}
+                />
+              ) : null}
+              {computerId ? (
+                <LocalAiTopologyPanel
+                  computerId={computerId}
+                  liveMultimodalStatus={multimodalStatus}
+                  offline={offline}
+                  status={status}
+                  tenantId={tenantId}
+                  view={view}
+                />
+              ) : null}
+              {!readOnly ? (
+                <div className="mt-6">
+                  <ComputeMeshSection
+                    computerId={computerId}
+                    online={!offline}
+                    teamHubApi={client.api}
+                  />
+                </div>
+              ) : null}
             </>
           ) : null}
         </>

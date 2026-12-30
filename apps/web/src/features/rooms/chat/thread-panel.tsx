@@ -47,7 +47,10 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
-import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
+import {
+  AgentAvatarStatusContext,
+  type AgentAvatarStatusContextValue,
+} from "../members/agent-avatar-status-context";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { RoomArchivedBanner } from "../room-archived-banner";
 import {
@@ -813,6 +816,33 @@ function ThreadPanelContent({
       }
     : undefined;
 
+  const avatarStatus = useMemo(() => {
+    function forRoom(roomId: string): AgentAvatarStatusContextValue {
+      return {
+        statuses: emptyAgentStatuses,
+        onOpenProfile,
+        onOpenActivityLog: (id) =>
+          navigation.openAgentActivity(
+            { id, display_name: rowContext.actorDisplayNames[id] ?? "Agent" },
+            roomId,
+          ),
+      };
+    }
+    return {
+      root: forRoom(parentRoomId),
+      replies: forRoom(threadRoomId ?? parentRoomId),
+    };
+  }, [
+    navigation,
+    onOpenProfile,
+    parentRoomId,
+    rowContext.actorDisplayNames,
+    threadRoomId,
+  ]);
+  const mentionAuthor = useCallback((actor: TeamHubActorRef) => {
+    composerRef.current?.insertMention(actor);
+  }, []);
+
   function renderMessage(
     message: TeamHubMessage,
     showAuthor: boolean,
@@ -820,18 +850,7 @@ function ThreadPanelContent({
   ) {
     return (
       <AgentAvatarStatusContext.Provider
-        value={{
-          statuses: emptyAgentStatuses,
-          onOpenProfile,
-          onOpenActivityLog: (actorId) =>
-            navigation.openAgentActivity(
-              {
-                id: actorId,
-                display_name: rowContext.actorDisplayNames[actorId] ?? "Agent",
-              },
-              message.room_id,
-            ),
-        }}
+        value={reply ? avatarStatus.replies : avatarStatus.root}
       >
         <MessageRow
           actorDisplayNames={rowContext.actorDisplayNames}
@@ -857,11 +876,7 @@ function ThreadPanelContent({
           isAuthorMember={rowContext.memberIds.has(message.author.id)}
           message={message}
           onCardDecision={decideCard}
-          onMentionAuthor={
-            participating
-              ? (actor) => composerRef.current?.insertMention(actor)
-              : undefined
-          }
+          onMentionAuthor={participating ? mentionAuthor : undefined}
           onOpenArtifact={navigation.previewArtifact}
           onOpenMessageFile={previewMessageFile}
           onOpenProfile={onOpenProfile}

@@ -1,9 +1,10 @@
-import { useQueries } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useQueries, type UseQueryResult } from "@tanstack/react-query";
+import { useCallback, useMemo } from "react";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type {
   TeamHubDocument,
+  TeamHubDocumentVersion,
   TeamHubMessage,
 } from "@/features/teamhub/teamhub-types";
 import { documentQueryKey } from "../room-queries";
@@ -21,6 +22,10 @@ export function documentCardVersionQueryKey(
     documentId,
     versionId,
   ] as const;
+}
+
+function combineMissingDocuments(results: UseQueryResult<TeamHubDocument>[]) {
+  return results.map(({ data, isPending }) => ({ data, isPending }));
 }
 
 export function useDocumentCardMetadata(
@@ -42,49 +47,43 @@ export function useDocumentCardMetadata(
   /** Referenced Documents whose metadata is still loading, not unavailable. */
   loadingIds: ReadonlySet<string>;
 } {
-  const safeDocuments = Array.isArray(documents)
-    ? documents.filter(
-        (document): document is (typeof documents)[number] =>
-          Boolean(document) && typeof document === "object",
-      )
-    : [];
-  const safeMessages = Array.isArray(messages)
-    ? messages.filter(
-        (message): message is (typeof messages)[number] =>
-          Boolean(message) && typeof message === "object",
-      )
-    : [];
-  const referencedIds = new Set(
-    safeMessages.flatMap((message) => {
-      const attachments = Array.isArray(message.attachments)
-        ? message.attachments.filter(
-            (attachment): attachment is NonNullable<typeof attachment> =>
-              Boolean(attachment) && typeof attachment === "object",
+  const safeDocuments = useMemo(
+    () =>
+      Array.isArray(documents)
+        ? documents.filter(
+            (document) => document && typeof document === "object",
           )
-        : [];
-      const segments = Array.isArray(message.segments)
-        ? message.segments.filter(
-            (segment): segment is NonNullable<typeof segment> =>
-              Boolean(segment) && typeof segment === "object",
-          )
-        : [];
-      return [
-        ...attachments
-          .map((attachment) => attachment.document_id)
-          .filter(
-            (id): id is string => typeof id === "string" && id.length > 0,
-          ),
-        ...segments.flatMap((segment) =>
-          segment.type === "document" || segment.type === "file"
-            ? [segment.document_id]
-            : [],
-        ),
-      ];
-    }),
+        : [],
+    [documents],
   );
-  const knownIds = new Set(safeDocuments.map((document) => document.id));
-  const missingIds = [...referencedIds].filter((id) => !knownIds.has(id));
+  const referencedIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!Array.isArray(messages)) return ids;
+    for (const message of messages) {
+      const attachments = message?.attachments;
+      if (Array.isArray(attachments)) {
+        for (const attachment of attachments) {
+          const id = attachment?.document_id;
+          if (typeof id === "string" && id) ids.add(id);
+        }
+      }
+      const segments = message?.segments;
+      if (Array.isArray(segments)) {
+        for (const segment of segments) {
+          if (segment?.type === "document" || segment?.type === "file") {
+            ids.add(segment.document_id);
+          }
+        }
+      }
+    }
+    return ids;
+  }, [messages]);
+  const missingIds = useMemo(() => {
+    const knownIds = new Set(safeDocuments.map((document) => document.id));
+    return [...referencedIds].filter((id) => !knownIds.has(id));
+  }, [referencedIds, safeDocuments]);
   const missingDocuments = useQueries({
+    combine: combineMissingDocuments,
     queries: missingIds.map((id) => ({
       enabled: !options.documentsPending,
       queryKey: documentQueryKey(tenantId, id),
@@ -102,16 +101,25 @@ export function useDocumentCardMetadata(
       retry: false,
     })),
   });
-  const availableDocuments = [
-    ...safeDocuments,
-    ...missingDocuments.flatMap((result) => (result.data ? [result.data] : [])),
-  ];
-  const versionDocuments = availableDocuments.filter(
-    (document) =>
-      referencedIds.has(document.id) &&
-      document.format !== "blocknote" &&
-      document.representation_format === "binary" &&
-      document.current_version,
+  const availableDocuments = useMemo(
+    () => [
+      ...safeDocuments,
+      ...missingDocuments.flatMap((result) =>
+        result.data ? [result.data] : [],
+      ),
+    ],
+    [safeDocuments, missingDocuments],
+  );
+  const versionDocuments = useMemo(
+    () =>
+      availableDocuments.filter(
+        (document) =>
+          referencedIds.has(document.id) &&
+          document.format !== "blocknote" &&
+          document.representation_format === "binary" &&
+          document.current_version,
+      ),
+    [availableDocuments, referencedIds],
   );
   const metadata = useQueries({
     queries: versionDocuments.map((document) => ({
@@ -141,15 +149,22 @@ export function useDocumentCardMetadata(
       staleTime: 60_000,
       retry: false,
     })),
-    combine: (results) => {
-      const metadata: Record<string, DocumentCardMetadata> = Object.fromEntries(
-        availableDocuments.map((document) => [document.id, document]),
-      );
-      versionDocuments.forEach((document, index) => {
-        metadata[document.id] = { ...document, version: results[index]?.data };
-      });
-      return metadata;
-    },
+    combine: useCallback(
+      (results: UseQueryResult<TeamHubDocumentVersion>[]) => {
+        const metadata: Record<string, DocumentCardMetadata> =
+          Object.fromEntries(
+            availableDocuments.map((document) => [document.id, document]),
+          );
+        versionDocuments.forEach((document, index) => {
+          metadata[document.id] = {
+            ...document,
+            version: results[index]?.data,
+          };
+        });
+        return metadata;
+      },
+      [availableDocuments, versionDocuments],
+    ),
   });
   // A query waiting on the Room's Document list is pending too.
   const loadingKey = missingIds

@@ -49,6 +49,17 @@ const INTERACTIVE_ENTER_SELECTOR = [
   'input[type="button"]',
 ].join(", ");
 
+function affectsOverlayVisibility(record: MutationRecord): boolean {
+  if (record.type === "attributes") return true;
+  for (const node of record.addedNodes) {
+    if (node.nodeType === Node.ELEMENT_NODE) return true;
+  }
+  for (const node of record.removedNodes) {
+    if (node.nodeType === Node.ELEMENT_NODE) return true;
+  }
+  return false;
+}
+
 function isVisibleOverlayElement(element: Element): boolean {
   if (element.closest('[hidden], [inert], [aria-hidden="true"]')) {
     return false;
@@ -282,10 +293,17 @@ export function ApprovalKeyboardHost({
     document.addEventListener("focusin", onFocusChange, true);
     document.addEventListener("focusout", onFocusChange, true);
 
+    // Overlays can be portaled anywhere under body. Text-only updates cannot open one.
+    let frame: number | undefined;
     let observer: MutationObserver | null = null;
     if (typeof MutationObserver !== "undefined" && document.body) {
-      observer = new MutationObserver(() => {
-        syncEligibility();
+      observer = new MutationObserver((records) => {
+        if (frame !== undefined || !records.some(affectsOverlayVisibility))
+          return;
+        frame = window.requestAnimationFrame(() => {
+          frame = undefined;
+          syncEligibility();
+        });
       });
       observer.observe(document.body, {
         attributeFilter: [
@@ -309,6 +327,7 @@ export function ApprovalKeyboardHost({
       document.removeEventListener("focusin", onFocusChange, true);
       document.removeEventListener("focusout", onFocusChange, true);
       observer?.disconnect();
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
     };
   }, [activeCard, composerState, computeShortcutsEligible, scopeKey]);
 

@@ -12,6 +12,10 @@ import { StrictMode, Suspense } from "react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  setInterfaceModeOverrideForTest,
+  type useInterfaceMode,
+} from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubEventSync } from "@/features/rooms/event-sync";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
@@ -322,6 +326,40 @@ afterEach(() => {
 });
 
 describe("LocalModelsPage", () => {
+  it("keeps Engineering categories and models ahead of hardware telemetry", async () => {
+    await renderPage(setup([labView()]));
+    await waitFor(() => expect(cards().length).toBeGreaterThan(0));
+    const tabs = document.querySelector("[data-model-angle-tabs]")!;
+    const firstModel = cards()[0]!;
+    for (const selector of [
+      "[data-hardware-accel-card]",
+      "[data-hardware-budget-bar]",
+    ]) {
+      const panel = document.querySelector(selector)!;
+      expect(panel).toBeVisible();
+      expect(
+        tabs.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        firstModel.compareDocumentPosition(panel) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+  });
+
+  it("keeps the Everyday model list free of hardware telemetry", async () => {
+    setInterfaceModeOverrideForTest(
+      () => ({ simple: true }) as ReturnType<typeof useInterfaceMode>,
+    );
+    await renderPage(setup([labView()]));
+    await waitFor(() => expect(cards().length).toBeGreaterThan(0));
+    expect(
+      document.querySelector(
+        "[data-hardware-budget-bar], [data-hardware-accel-card]",
+      ),
+    ).toBeNull();
+  });
+
   it("lists every model once with its status, as the Computer reported it", async () => {
     await renderPage(setup());
     await findModels();

@@ -68,13 +68,23 @@ export function useWorkingClock(runningIds: readonly string[]) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const ids = key.length === 0 ? [] : key.split("\0");
-    setSince((current) => retainWorkingSince(ids, current, Date.now()));
-    setNow(Date.now());
-  }, [key]);
-  useEffect(() => {
-    if (key.length === 0) return;
-    const timer = window.setInterval(() => setNow(Date.now()), TICK_MS);
-    return () => window.clearInterval(timer);
+    const timestamp = Date.now();
+    setSince((current) => retainWorkingSince(ids, current, timestamp));
+    setNow(timestamp);
+    if (!key || typeof document === "undefined") return;
+    const tick = () => setNow(Date.now());
+    let timer = document.hidden ? undefined : window.setInterval(tick, TICK_MS);
+    function syncVisibility() {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      tick();
+      timer = window.setInterval(tick, TICK_MS);
+    }
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      window.clearInterval(timer);
+    };
   }, [key]);
   return { now, since };
 }
