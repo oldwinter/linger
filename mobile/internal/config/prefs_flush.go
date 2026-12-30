@@ -123,13 +123,24 @@ func (s *Store) endInFlightPrefsOp() {
 }
 
 type hostMutationSnapshot struct {
-	hosts        []HostProfile
-	proofs       map[string][]byte
-	migrated     map[string]bool
-	legacyProofs map[string][]byte
-	prevDirty    bool
-	myRev        uint64
-	addedDeletes []string
+	hosts             []HostProfile
+	proofs            map[string][]byte
+	migrated          map[string]bool
+	legacyProofs      map[string][]byte
+	prevDirty         bool
+	myRev             uint64
+	addedDeletes      []string
+	hasRoomOrgs       bool
+	roomOrgs          map[string]RoomSidebarOrganization
+	prevRoomOrgsDirty bool
+	myRoomOrgsRev     uint64
+}
+
+type flushPrefsResult struct {
+	err               error
+	hostsPersisted    bool
+	prefsPersisted    bool
+	roomOrgsPersisted bool
 }
 
 // HostWriteToken flushes a staged in-memory host profile mutation to
@@ -166,10 +177,10 @@ func (s *Store) flushHostRollback(snap hostMutationSnapshot) error {
 }
 
 func (s *Store) flushHostRollbackUnderIOMu(snap hostMutationSnapshot) error {
-	err, hostsWriteFailed := s.flushPrefsUnderIOMu()
-	if err != nil && hostsWriteFailed {
+	res := s.flushPrefsDetailedUnderIOMu()
+	if res.err != nil && !res.hostsPersisted {
 		s.mu.Lock()
-		if s.hostsRev == snap.myRev && !snap.prevDirty {
+		if s.hostsDirty && s.hostsRev == snap.myRev && !snap.prevDirty {
 			s.hosts = snap.hosts
 			s.workspaceProofs = snap.proofs
 			s.workspaceProofMigrated = snap.migrated
@@ -178,11 +189,16 @@ func (s *Store) flushHostRollbackUnderIOMu(snap hostMutationSnapshot) error {
 			for _, k := range snap.addedDeletes {
 				s.removePendingPrefDeleteLocked(k)
 			}
+			if snap.hasRoomOrgs && !res.roomOrgsPersisted && s.roomOrgsRev == snap.myRoomOrgsRev {
+				s.roomOrgs = snap.roomOrgs
+				s.roomOrgsDirty = snap.prevRoomOrgsDirty
+				s.roomOrgsRev++
+			}
 			s.hostsRev++
 		}
 		s.mu.Unlock()
 	}
-	return err
+	return res.err
 }
 
 func (s *Store) flushAppRollback(prevApp AppPreferences, prevDirty bool, myPrefsRev uint64) error {
@@ -192,33 +208,37 @@ func (s *Store) flushAppRollback(prevApp AppPreferences, prevDirty bool, myPrefs
 }
 
 func (s *Store) flushAppRollbackUnderIOMu(prevApp AppPreferences, prevDirty bool, myPrefsRev uint64) error {
-	err, hostsWriteFailed := s.flushPrefsUnderIOMu()
-	if err != nil && !hostsWriteFailed {
+	res := s.flushPrefsDetailedUnderIOMu()
+	if res.err != nil && !res.prefsPersisted {
 		s.mu.Lock()
-		if s.prefsRev == myPrefsRev && !prevDirty {
+		if s.appDirty && s.prefsRev == myPrefsRev && !prevDirty {
 			s.app = prevApp
 			s.appDirty = false
 			s.prefsRev++
 		}
 		s.mu.Unlock()
 	}
-	return err
+	return res.err
 }
 
 // FlushPrefs drains all dirty in-memory config mutations to PreferencesBackend
 // serialized under prefsIOMu with zero RAM lock (s.mu) held across prefs I/O
 // and unlimited convergence to the latest revision. Dirty flags and pending
 // deletes are cleared only AFTER their corresponding prefs calls succeed, so
-// concurrent writers never overwrite newer state on disk and Close() strictly
-// fences any in-flight prefs write before returning.
+// concurrent writers never overwrite newer state on disk.
+//
+// Concurrency contract: FlushPrefs acquires prefsIOMu unconditionally so
+// callers such as AppStore.Close() strictly fence every in-flight
+// PreferencesBackend writer before returning. PreferencesBackend
+// implementations must not synchronously wait for AppStore.Close() or re-enter
+// FlushPrefs from inside a Set/Delete callback.
 func (s *Store) FlushPrefs() error {
 	s.prefsIOMu.Lock()
 	defer s.prefsIOMu.Unlock()
-	err, _ := s.flushPrefsUnderIOMu()
-	return err
+	return s.flushPrefsDetailedUnderIOMu().err
 }
 
-func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
+func (s *Store) flushPrefsDetailedUnderIOMu() (res flushPrefsResult) {
 	s.beginInFlightPrefsOp()
 	defer s.endInFlightPrefsOp()
 
@@ -226,7 +246,7 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 		s.mu.Lock()
 		if !s.hasPendingPrefsLocked() {
 			s.mu.Unlock()
-			return nil, false
+			return res
 		}
 		hostsRev := s.hostsRev
 		hostsDirty := s.hostsDirty
@@ -276,8 +296,10 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 		// or reopen never resurrects a revoked proof from stale hosts JSON.
 		if hostsDirty {
 			if err := s.prefs.Set(prefsHostsKey, hostsRecords); err != nil {
-				return err, true
+				res.err = err
+				return res
 			}
+			res.hostsPersisted = true
 			s.mu.Lock()
 			if s.hostsRev == hostsRev {
 				s.hostsDirty = false
@@ -286,8 +308,10 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 		}
 		if appDirty {
 			if err := s.prefs.Set(prefsAppKey, appVal); err != nil {
-				return err, false
+				res.err = err
+				return res
 			}
+			res.prefsPersisted = true
 			s.mu.Lock()
 			if s.prefsRev == prefsRev {
 				s.appDirty = false
@@ -302,8 +326,10 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 				orgErr = s.prefs.Set(prefsRoomOrgsKey, roomOrgsVal)
 			}
 			if orgErr != nil {
-				return orgErr, false
+				res.err = orgErr
+				return res
 			}
+			res.roomOrgsPersisted = true
 			s.mu.Lock()
 			if s.roomOrgsRev == roomOrgsRev {
 				s.roomOrgsDirty = false
@@ -312,7 +338,8 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 		}
 		for _, ls := range legacySets {
 			if err := s.prefs.Set(ls.key, ls.proof); err != nil {
-				return err, false
+				res.err = err
+				return res
 			}
 			s.mu.Lock()
 			if cur, ok := s.pendingLegacySets[ls.key]; ok && cur.seq == ls.seq {
@@ -322,7 +349,8 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 		}
 		for _, d := range deletes {
 			if err := s.prefs.Delete(d.key); err != nil {
-				return err, false
+				res.err = err
+				return res
 			}
 			s.mu.Lock()
 			if curSeq, ok := s.pendingPrefDeletes[d.key]; ok && curSeq == d.seq {
@@ -334,7 +362,8 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 			var saved []byte
 			if s.prefs.Get(cd.key, &saved) && hmac.Equal(saved, cd.expectedProof) {
 				if err := s.prefs.Delete(cd.key); err != nil {
-					return err, false
+					res.err = err
+					return res
 				}
 			}
 			s.mu.Lock()
@@ -348,7 +377,7 @@ func (s *Store) flushPrefsUnderIOMu() (err error, hostsWriteFailed bool) {
 		converged := !s.hasPendingPrefsLocked()
 		s.mu.Unlock()
 		if converged {
-			return nil, false
+			return res
 		}
 	}
 }

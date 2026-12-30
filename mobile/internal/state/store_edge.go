@@ -91,13 +91,7 @@ func (s *AppStore) ReindexCacheEmbeddings(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if st, sErr := cs.Stats(ctx); sErr == nil {
-		s.mu.Lock()
-		if s.cacheStore == cs {
-			s.cacheStats = st
-		}
-		s.mu.Unlock()
-	}
+	s.refreshCacheStatsForCache(ctx, cs)
 	s.notify()
 	return n, nil
 }
@@ -446,17 +440,14 @@ func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
 	if s.cacheStore != cs {
 		s.mu.Unlock()
 		return
 	}
 	s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
-	if stErr == nil {
-		s.cacheStats = st
-	}
 	s.mu.Unlock()
+	s.refreshCacheStatsForCache(ctx, cs)
 }
 
 func countEdgeHandoffs(items []cache.OutboxItem, tenant string) int {

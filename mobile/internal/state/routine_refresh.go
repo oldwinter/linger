@@ -131,11 +131,16 @@ func (s *AppStore) RoomRoutines(ctx context.Context, client *api.Client, room st
 	if session == nil {
 		return nil, false, context.Canceled
 	}
+	if !online {
+		session.mu.Lock()
+		items := slices.Clone(session.pages[room])
+		session.mu.Unlock()
+		return items, true, nil
+	}
+	leaveDefer := s.enterDeferHostIO()
+	defer leaveDefer()
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if !online {
-		return slices.Clone(session.pages[room]), true, nil
-	}
 	result := session.fetch(ctx, client, room)
 	session.apply(result)
 	if err := s.publishRoutines(ctx, client, session, cs); err != nil {
@@ -156,6 +161,8 @@ func (s *AppStore) refreshRoutines(ctx context.Context, client *api.Client, tena
 	if session == nil {
 		return context.Canceled
 	}
+	leaveDefer := s.enterDeferHostIO()
+	defer leaveDefer()
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	switched := session.tenant != tenant
@@ -282,29 +289,33 @@ func (s *AppStore) ApplyRoutineChange(ctx context.Context, client *api.Client, i
 	if session == nil {
 		return
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	found := false
-	for room, rows := range session.pages {
-		if updated == nil {
-			session.pages[room] = slices.DeleteFunc(rows, func(rt api.Routine) bool { return rt.ID == id })
-			continue
-		}
-		for i := range rows {
-			if rows[i].ID == id {
-				rows[i] = *updated
-				found = true
+	var publishErr error
+	func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		found := false
+		for room, rows := range session.pages {
+			if updated == nil {
+				session.pages[room] = slices.DeleteFunc(rows, func(rt api.Routine) bool { return rt.ID == id })
+				continue
+			}
+			for i := range rows {
+				if rows[i].ID == id {
+					rows[i] = *updated
+					found = true
+				}
 			}
 		}
-	}
-	if updated != nil && !found {
-		if session.pages == nil {
-			session.pages = cache.RoutinePages{}
+		if updated != nil && !found {
+			if session.pages == nil {
+				session.pages = cache.RoutinePages{}
+			}
+			session.pages[updated.RoomID] = append(session.pages[updated.RoomID], *updated)
 		}
-		session.pages[updated.RoomID] = append(session.pages[updated.RoomID], *updated)
-	}
-	if err := s.publishRoutines(ctx, client, session, cs); err != nil && !errors.Is(err, context.Canceled) {
-		s.SetTransientError(api.PresentError(err))
+		publishErr = s.publishRoutines(ctx, client, session, cs)
+	}()
+	if publishErr != nil && !errors.Is(publishErr, context.Canceled) {
+		s.SetTransientError(api.PresentError(publishErr))
 	}
 }
 

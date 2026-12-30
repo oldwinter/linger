@@ -180,6 +180,7 @@ type AppStore struct {
 	mu sync.RWMutex
 	// Strict acyclic lock hierarchy:
 	//   messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu -> edgeStreamMu
+	//   routineSession.mu -> cacheStatsMu -> s.mu (cacheStatsMu is never acquired under s.mu)
 	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
 	cacheWriteMu                    sync.RWMutex
 	cacheStatsMu                    sync.Mutex
@@ -200,7 +201,11 @@ type AppStore struct {
 	workspaceGen                    uint64
 	lastExpiredFromGen              uint64
 	closed                          bool
+	closedWhileVerifiedHost         *config.HostProfile
+	closedWhileVerifiedConnGen      uint64
+	closedWhileVerifiedKey          config.CredentialBinding
 	drainDepth                      int
+	deferHostIODepth                int
 	pendingPostDrainTeardowns       []workspaceTeardown
 	pendingPostDrainSecrets         []pendingSecretOp
 	pendingPostDrainPrefsFlush      bool
@@ -1294,8 +1299,9 @@ func (s *AppStore) SetOnline(online bool) {
 		}
 		s.bgWG.Go(func() {
 			defer s.endBackgroundDrain()
-			s.TryLANUpgrade(ctx)
 			if ready != nil {
+				leaveDefer := s.enterDeferHostIO()
+				s.TryLANUpgrade(ctx)
 				verifiedSession, err := s.refreshHost(ctx, nil, ready, true)
 				s.mu.Lock()
 				current := s.connGen == gen && s.rechecking == ready
@@ -1304,6 +1310,7 @@ func (s *AppStore) SetOnline(online bool) {
 				}
 				close(ready)
 				s.mu.Unlock()
+				leaveDefer()
 				if !current || err != nil {
 					return
 				}
@@ -1314,6 +1321,7 @@ func (s *AppStore) SetOnline(online bool) {
 				}
 				return
 			}
+			s.TryLANUpgrade(ctx)
 			if s.OutboxSession().Verified {
 				s.onRoomOrgOnlineRecovered()
 				s.drainOutboxes(ctx)
@@ -1687,19 +1695,18 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.mu.Unlock()
 				return
 			}
-			if s.drainDepth > 0 && !s.closed {
+			if s.deferHostIOActiveLocked() {
 				// Defer SecretsBackend.Set, workspaceKey rotation, and workspace
-				// proof persistence past messageDrainMu so host secret/prefs
-				// bridges can safely re-enter DrainMessageOutbox and Snapshot
-				// without deadlock, and so a subsequent 401 on the same drain
-				// still matches and revokes the previously persisted proof.
+				// proof persistence past messageDrainMu, routineSession.mu, and
+				// SetOnline's rechecking ready barrier so host secret/prefs
+				// bridges can safely re-enter DrainMessageOutbox, ClearCache,
+				// ReplaySession, and Snapshot without deadlock.
 				s.pendingPostDrainSecrets = append(s.pendingPostDrainSecrets, pendingSecretOp{
-					hostID:      hostID,
-					addedAt:     profile.AddedAt,
-					connGen:     myGen,
-					secret:      newToken,
-					noisePriv:   append([]byte(nil), noisePriv...),
-					updateProof: s.outboxSessionLocked().Verified,
+					hostID:    hostID,
+					addedAt:   profile.AddedAt,
+					connGen:   myGen,
+					secret:    newToken,
+					noisePriv: append([]byte(nil), noisePriv...),
 				})
 				s.mu.Unlock()
 				return
@@ -1710,16 +1717,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			}
 			needFlush := false
 			s.mu.Lock()
-			active, ok = s.cfg.ActiveHost()
-			if ok && active.ID == hostID && active.AddedAt.Equal(profile.AddedAt) && myGen == s.connGen && s.identityHostID == hostID {
-				s.workspaceKey = config.BindCredentials(newToken, noisePriv)
-				if s.outboxSessionLocked().Verified {
-					s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
-					if s.drainDepth > 0 && !s.closed {
-						s.pendingPostDrainPrefsFlush = true
-					} else {
-						needFlush = true
-					}
+			if s.applyRenewedSecretProofLocked(hostID, profile.AddedAt, myGen, config.BindCredentials(newToken, noisePriv)) {
+				if s.deferHostIOActiveLocked() {
+					s.pendingPostDrainPrefsFlush = true
+				} else {
+					needFlush = true
 				}
 			}
 			s.mu.Unlock()
@@ -2399,7 +2401,6 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		cachedHelpers, _ = cs.ListHelpers(ctx, tenantID)
 		recoveredDrafts, _ = cs.ListRecoveredDrafts(ctx, tenantID)
 	}
-	stats, _ := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
@@ -2429,9 +2430,9 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		s.helpers = cachedHelpers
 		s.attachRecoveredDraftsLocked()
 	}
-	s.cacheStats = stats
 	s.pendingHandoffs = countEdgeHandoffs(handoffs, tenantID)
 	s.pendingQuickAsks = countQuickAsks(quickAsks, tenantID)
 	s.mu.Unlock()
+	s.RefreshCacheStats(ctx, session)
 	s.notify()
 }

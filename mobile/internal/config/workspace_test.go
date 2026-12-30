@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -370,13 +371,22 @@ func TestV2R5F7StoreLoadDuringPrefsDeleteHookNeverResurrectsRevokedProof(t *test
 }
 
 type blockingSetPrefsBackend struct {
-	inner PreferencesBackend
-	mu    sync.Mutex
-	onSet func(key string, v any, callInner func() error) error
+	inner    PreferencesBackend
+	mu       sync.Mutex
+	onSet    func(key string, v any, callInner func() error) error
+	onDelete func(key string, callInner func() error) error
 }
 
 func (b *blockingSetPrefsBackend) Get(key string, v any) bool { return b.inner.Get(key, v) }
-func (b *blockingSetPrefsBackend) Delete(key string) error    { return b.inner.Delete(key) }
+func (b *blockingSetPrefsBackend) Delete(key string) error {
+	b.mu.Lock()
+	fn := b.onDelete
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(key, func() error { return b.inner.Delete(key) })
+	}
+	return b.inner.Delete(key)
+}
 func (b *blockingSetPrefsBackend) Set(key string, v any) error {
 	b.mu.Lock()
 	fn := b.onSet
@@ -901,5 +911,209 @@ func TestV2R7FLegacyRememberWorkspaceVsForgetWorkspaceProofNeverResurrectsOnDisk
 	reloaded := NewStore(prefs.inner, secrets)
 	if reloaded.CanResumeWorkspace(h, oldKey) {
 		t.Fatal("R7 F regression: reopened store resurrected revoked legacy proof on disk")
+	}
+}
+
+func TestV2R8_4RemoveHostIfOpGenRollbackRestoresRoomOrgs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("persisted_pinned_room_order_survives_failed_hosts_set", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		h := HostProfile{
+			ID:         "host_r8_4",
+			Mode:       HostModeDirect,
+			AccountID:  "acct_r8_4",
+			TenantID:   "ten_r8_4",
+			PrimaryURL: "https://r8-4.invalid",
+			AddedAt:    time.Unix(1700004000, 0).UTC(),
+		}
+		if err := s.UpsertHost(h); err != nil {
+			t.Fatalf("UpsertHost: %v", err)
+		}
+		scopeKey := RoomOrganizationScopeKey(h.ID, h.AccountID)
+		wantOrg := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+			PinnedOrder: []string{"room_alpha", "room_beta"},
+		})
+		if err := s.SetRoomSidebarOrganization(scopeKey, wantOrg); err != nil {
+			t.Fatalf("SetRoomSidebarOrganization: %v", err)
+		}
+
+		failErr := errors.New("simulated 1-shot hosts Set failure in RemoveHostIfOpGen")
+		var failOnce atomic.Bool
+		failOnce.Store(true)
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if key == prefsHostsKey && failOnce.CompareAndSwap(true, false) {
+				return failErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		opGen := s.BeginHostOp(h.ID)
+		if err := s.RemoveHostIfOpGen(h.ID, opGen); !errors.Is(err, failErr) {
+			t.Fatalf("RemoveHostIfOpGen err = %v, want %v", err, failErr)
+		}
+		if err := s.FlushPrefs(); err != nil {
+			t.Fatalf("FlushPrefs after failed RemoveHostIfOpGen: %v", err)
+		}
+
+		if _, ok := s.Host(h.ID); !ok {
+			t.Fatal("R8 #4 regression: live store lost host after failed RemoveHostIfOpGen")
+		}
+		liveOrg, ok := s.RoomSidebarOrganization(scopeKey)
+		if !ok || !slices.Equal(liveOrg.PinnedOrder, wantOrg.PinnedOrder) {
+			t.Fatalf("R8 #4 regression: live store lost roomOrgs after failed RemoveHostIfOpGen: ok=%v got=%+v want=%+v", ok, liveOrg, wantOrg)
+		}
+
+		reopened := NewStore(prefs.inner, secrets)
+		if _, ok := reopened.Host(h.ID); !ok {
+			t.Fatal("R8 #4 regression: reopened store lost host after failed RemoveHostIfOpGen")
+		}
+		diskOrg, ok := reopened.RoomSidebarOrganization(scopeKey)
+		if !ok || !slices.Equal(diskOrg.PinnedOrder, wantOrg.PinnedOrder) {
+			t.Fatalf("R8 #4 regression: reopened store lost roomOrgs after failed RemoveHostIfOpGen: ok=%v got=%+v want=%+v", ok, diskOrg, wantOrg)
+		}
+	})
+
+	t.Run("staged_dirty_room_order_survives_failed_hosts_set_and_flushes", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		h := HostProfile{
+			ID:         "host_r8_4_dirty",
+			Mode:       HostModeDirect,
+			AccountID:  "acct_r8_4_dirty",
+			TenantID:   "ten_r8_4_dirty",
+			PrimaryURL: "https://r8-4-dirty.invalid",
+			AddedAt:    time.Unix(1700004050, 0).UTC(),
+		}
+		if err := s.UpsertHost(h); err != nil {
+			t.Fatalf("UpsertHost: %v", err)
+		}
+		scopeKey := RoomOrganizationScopeKey(h.ID, h.AccountID)
+		wantOrg := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+			PinnedOrder: []string{"room_gamma", "room_delta"},
+		})
+		if err := s.SetRoomSidebarOrganizationInMemory(scopeKey, wantOrg); err != nil {
+			t.Fatalf("SetRoomSidebarOrganizationInMemory: %v", err)
+		}
+
+		failErr := errors.New("simulated 1-shot hosts Set failure")
+		var failOnce atomic.Bool
+		failOnce.Store(true)
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if key == prefsHostsKey && failOnce.CompareAndSwap(true, false) {
+				return failErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		opGen := s.BeginHostOp(h.ID)
+		if err := s.RemoveHostIfOpGen(h.ID, opGen); !errors.Is(err, failErr) {
+			t.Fatalf("RemoveHostIfOpGen err = %v, want %v", err, failErr)
+		}
+		if err := s.FlushPrefs(); err != nil {
+			t.Fatalf("FlushPrefs after rollback: %v", err)
+		}
+
+		reopened := NewStore(prefs.inner, secrets)
+		if _, ok := reopened.Host(h.ID); !ok {
+			t.Fatal("R8 #4 regression: reopened store lost host")
+		}
+		diskOrg, ok := reopened.RoomSidebarOrganization(scopeKey)
+		if !ok || !slices.Equal(diskOrg.PinnedOrder, wantOrg.PinnedOrder) {
+			t.Fatalf("R8 #4 regression: dirty roomOrgs not persisted after rollback + FlushPrefs: ok=%v got=%+v want=%+v", ok, diskOrg, wantOrg)
+		}
+	})
+}
+
+func TestV2R8_5LegacyDeleteFailureDoesNotRollBackPersistedActiveHostSelection(t *testing.T) {
+	t.Parallel()
+
+	prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+	secrets := NewMemorySecretsBackend()
+	s := NewStore(prefs, secrets)
+
+	host1 := HostProfile{
+		ID:         "host_r8_5_one",
+		Mode:       HostModeDirect,
+		AccountID:  "acct_r8_5",
+		TenantID:   "ten_r8_5",
+		PrimaryURL: "https://one.r8-5.invalid",
+		AddedAt:    time.Unix(1700004100, 0).UTC(),
+	}
+	host2 := HostProfile{
+		ID:         "host_r8_5_two",
+		Mode:       HostModeDirect,
+		AccountID:  "acct_r8_5",
+		TenantID:   "ten_r8_5",
+		PrimaryURL: "https://two.r8-5.invalid",
+		AddedAt:    time.Unix(1700004101, 0).UTC(),
+	}
+	if err := s.UpsertHost(host1); err != nil {
+		t.Fatalf("UpsertHost host1: %v", err)
+	}
+	if err := s.UpsertHost(host2); err != nil {
+		t.Fatalf("UpsertHost host2: %v", err)
+	}
+	if err := s.SetActiveHost(host1.ID); err != nil {
+		t.Fatalf("SetActiveHost host1: %v", err)
+	}
+
+	// Stage an embedded proof for host2 (dirtying hosts + queuing legacy delete for host2).
+	s.RememberWorkspaceInMemory(host2, BindCredentials("tok-r8-5-host2", nil))
+
+	var (
+		appSetSucceeded atomic.Bool
+		failDeleteOnce  atomic.Bool
+	)
+	failDeleteOnce.Store(true)
+	delErr := errors.New("simulated 1-shot legacy Delete failure after linger.preferences.v1 Set")
+	prefs.mu.Lock()
+	prefs.onSet = func(key string, v any, callInner func() error) error {
+		err := callInner()
+		if err == nil && key == prefsAppKey {
+			appSetSucceeded.Store(true)
+		}
+		return err
+	}
+	prefs.onDelete = func(key string, callInner func() error) error {
+		if key == workspaceProofKey(host2.ID) && appSetSucceeded.Load() && failDeleteOnce.CompareAndSwap(true, false) {
+			return delErr
+		}
+		return callInner()
+	}
+	prefs.mu.Unlock()
+
+	if err := s.SetActiveHost(host2.ID); !errors.Is(err, delErr) {
+		t.Fatalf("SetActiveHost(host2) err = %v, want %v", err, delErr)
+	}
+	if !appSetSucceeded.Load() {
+		t.Fatal("precondition: expected linger.preferences.v1 Set to succeed before legacy Delete failed")
+	}
+	if got := s.Preferences().ActiveHostID; got != host2.ID {
+		t.Fatalf("R8 #5 regression: live RAM rolled back ActiveHostID to %q after linger.preferences.v1 already persisted %q", got, host2.ID)
+	}
+
+	if err := s.FlushPrefs(); err != nil {
+		t.Fatalf("retry FlushPrefs: %v", err)
+	}
+	if got := s.Preferences().ActiveHostID; got != host2.ID {
+		t.Fatalf("R8 #5 regression: live RAM ActiveHostID = %q after FlushPrefs, want %q", got, host2.ID)
+	}
+	reopened := NewStore(prefs.inner, secrets)
+	if got := reopened.Preferences().ActiveHostID; got != host2.ID {
+		t.Fatalf("R8 #5 regression: reopened ActiveHostID = %q, want %q", got, host2.ID)
 	}
 }

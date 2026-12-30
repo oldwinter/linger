@@ -37,14 +37,11 @@ type workspaceTeardown struct {
 }
 
 type pendingSecretOp struct {
-	hostID            string
-	addedAt           time.Time
-	connGen           uint64
-	secret            string
-	noisePriv         []byte
-	updateProof       bool
-	closeVerifiedHost bool
-	closePrevKey      config.CredentialBinding
+	hostID    string
+	addedAt   time.Time
+	connGen   uint64
+	secret    string
+	noisePriv []byte
 }
 
 func (t workspaceTeardown) hasWork() bool {
@@ -360,7 +357,7 @@ func (s *AppStore) finishWorkspaceTeardown(td workspaceTeardown) error {
 		})
 	}
 	if td.needsPrefsFlush && s.cfg != nil {
-		_ = s.cfg.FlushPrefs()
+		s.flushConfigPrefsOrDefer()
 	}
 	return nil
 }
@@ -379,8 +376,31 @@ func (s *AppStore) finishWorkspaceTeardownSync(td workspaceTeardown) error {
 	return scrubErr
 }
 
+func (s *AppStore) deferHostIOActiveLocked() bool {
+	return (s.drainDepth > 0 || s.deferHostIODepth > 0) && !s.closed
+}
+
+func (s *AppStore) enterDeferHostIO() (leave func()) {
+	s.mu.Lock()
+	s.deferHostIODepth++
+	s.mu.Unlock()
+	done := false
+	return func() {
+		if done {
+			return
+		}
+		done = true
+		s.mu.Lock()
+		if s.deferHostIODepth > 0 {
+			s.deferHostIODepth--
+		}
+		s.mu.Unlock()
+		s.flushPostDrainEffects()
+	}
+}
+
 func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, shouldNotify bool) (runNow bool) {
-	if s.drainDepth > 0 && !s.closed {
+	if s.deferHostIOActiveLocked() {
 		for _, td := range teardowns {
 			if td.oldCache != nil {
 				s.pendingPostDrainTeardowns = append(s.pendingPostDrainTeardowns, td)
@@ -397,44 +417,48 @@ func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, s
 	return true
 }
 
-func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp, forClose bool) (needPrefsFlush bool) {
+func (s *AppStore) applyRenewedSecretProofLocked(hostID string, addedAt time.Time, connGen uint64, nextKey config.CredentialBinding) (needPrefsFlush bool) {
+	if s.cfg == nil {
+		return false
+	}
+	if !s.closed {
+		active, activeOK := s.cfg.ActiveHost()
+		if activeOK && active.ID == hostID &&
+			(addedAt.IsZero() || active.AddedAt.Equal(addedAt)) &&
+			s.connGen == connGen && s.identityHostID == hostID &&
+			s.phase != PhaseExpired {
+			s.workspaceKey = nextKey
+			if s.outboxSessionLocked().Verified {
+				s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+				return true
+			}
+		}
+		return false
+	}
+	ch := s.closedWhileVerifiedHost
+	if ch == nil || ch.ID != hostID ||
+		(!addedAt.IsZero() && !ch.AddedAt.Equal(addedAt)) ||
+		s.closedWhileVerifiedConnGen != connGen {
+		return false
+	}
+	if s.cfg.RememberWorkspaceIfPreviousMatches(ch.ID, ch.AddedAt, s.closedWhileVerifiedKey, nextKey) {
+		s.closedWhileVerifiedKey = nextKey
+		return true
+	}
+	return false
+}
+
+func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp) (needPrefsFlush bool) {
 	if s.cfg == nil || len(ops) == 0 {
 		return false
 	}
-	var closePrevKeys map[string]config.CredentialBinding
 	for _, op := range ops {
 		if s.cfg.SaveSecretIfAddedAt(op.hostID, op.addedAt, op.secret) != nil {
 			continue
 		}
-		if !op.updateProof {
-			continue
-		}
 		nextKey := config.BindCredentials(op.secret, op.noisePriv)
-		if forClose {
-			if !op.closeVerifiedHost {
-				continue
-			}
-			prevKey := op.closePrevKey
-			if updatedPrev, ok := closePrevKeys[op.hostID]; ok {
-				prevKey = updatedPrev
-			}
-			if s.cfg.RememberWorkspaceIfPreviousMatches(op.hostID, op.addedAt, prevKey, nextKey) {
-				if closePrevKeys == nil {
-					closePrevKeys = map[string]config.CredentialBinding{}
-				}
-				closePrevKeys[op.hostID] = nextKey
-				needPrefsFlush = true
-			}
-			continue
-		}
 		s.mu.Lock()
-		active, activeOK := s.cfg.ActiveHost()
-		if !s.closed && activeOK && active.ID == op.hostID &&
-			(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
-			s.connGen == op.connGen && s.identityHostID == op.hostID &&
-			s.phase != PhaseExpired && s.outboxSessionLocked().Verified {
-			s.workspaceKey = nextKey
-			s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+		if s.applyRenewedSecretProofLocked(op.hostID, op.addedAt, op.connGen, nextKey) {
 			needPrefsFlush = true
 		}
 		s.mu.Unlock()
@@ -444,7 +468,7 @@ func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp, forClose bool) (
 
 func (s *AppStore) flushPostDrainEffects() {
 	s.mu.Lock()
-	if s.drainDepth > 0 && !s.closed {
+	if s.deferHostIOActiveLocked() {
 		s.mu.Unlock()
 		return
 	}
@@ -469,7 +493,7 @@ func (s *AppStore) flushPostDrainEffects() {
 			needFlush = true
 		}
 	}
-	if len(secrets) > 0 && s.flushPendingSecretOps(secrets, false) {
+	if len(secrets) > 0 && s.flushPendingSecretOps(secrets) {
 		needFlush = true
 	}
 	if needFlush && s.cfg != nil {
@@ -494,14 +518,14 @@ func (s *AppStore) flushPostDrainEffectsForClose() {
 		_ = s.finishWorkspaceTeardownSync(td)
 	}
 	if len(secrets) > 0 {
-		s.flushPendingSecretOps(secrets, true)
+		s.flushPendingSecretOps(secrets)
 	}
 	s.waitAllClosingWorkspaceScopes()
 }
 
 func (s *AppStore) notifyOrDefer() {
 	s.mu.Lock()
-	if s.drainDepth > 0 && !s.closed {
+	if s.deferHostIOActiveLocked() {
 		s.pendingPostDrainNotify = true
 		s.mu.Unlock()
 		return
@@ -512,7 +536,7 @@ func (s *AppStore) notifyOrDefer() {
 
 func (s *AppStore) flushConfigPrefsOrDefer() {
 	s.mu.Lock()
-	if s.drainDepth > 0 && !s.closed {
+	if s.deferHostIOActiveLocked() {
 		s.pendingPostDrainPrefsFlush = true
 		s.mu.Unlock()
 		return
@@ -702,7 +726,7 @@ func (s *AppStore) applyRealtimeStateForStream(ctx context.Context, gen, streamG
 	runNow := true
 	if td.hasWork() {
 		runNow = s.deferOrFinishTeardownsLocked([]workspaceTeardown{td}, changed)
-	} else if changed && s.drainDepth > 0 && !s.closed {
+	} else if changed && s.deferHostIOActiveLocked() {
 		s.pendingPostDrainNotify = true
 		runNow = false
 	}

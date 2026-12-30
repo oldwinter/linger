@@ -53,7 +53,7 @@ func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
 	if streamCancel != nil {
 		streamCancel()
 	}
-	s.notify()
+	s.notifyOrDefer()
 }
 
 // supersededRefreshOutcomeLocked classifies an in-flight refresh superseded by
@@ -246,7 +246,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.mu.Unlock()
 	_ = s.finishWorkspaceTeardown(td)
 	if accountChanged {
-		s.notify()
+		s.notifyOrDefer()
 	}
 
 	tenants, tenantErr := client.ListTenants(ctx)
@@ -296,7 +296,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if streamCancel != nil {
 			streamCancel()
 		}
-		s.notify()
+		s.notifyOrDefer()
 		return OutboxSession{}, accessErr
 	}
 	tenantID := ""
@@ -327,7 +327,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 				_, td := s.expireWorkspaceDeferredLocked()
 				s.mu.Unlock()
 				_ = s.finishWorkspaceTeardown(td)
-				s.notify()
+				s.notifyOrDefer()
 				return OutboxSession{}, api.ErrUnauthorized
 			}
 			s.mu.Unlock()

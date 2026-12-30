@@ -798,7 +798,7 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 	}
 	if secErr != nil {
 		s.transientError = api.PresentError(secErr)
-		deferNotify := s.drainDepth > 0 && !s.closed
+		deferNotify := s.deferHostIOActiveLocked()
 		if deferNotify {
 			s.pendingPostDrainNotify = true
 		}
@@ -831,7 +831,7 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 			return nil
 		}
 		s.transientError = api.PresentError(stageErr)
-		deferNotify := s.drainDepth > 0 && !s.closed
+		deferNotify := s.deferHostIOActiveLocked()
 		if deferNotify {
 			s.pendingPostDrainNotify = true
 		}
@@ -842,9 +842,10 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 		}
 		return stageErr
 	}
-	if s.drainDepth > 0 && !s.closed {
-		// Defer prefs flush strictly past messageDrainMu while preserving
-		// serialized RAM merge order under welcomePersistMu.
+	if s.deferHostIOActiveLocked() {
+		// Defer prefs flush strictly past messageDrainMu, routineSession.mu,
+		// and SetOnline rechecking while preserving serialized RAM merge order
+		// under welcomePersistMu.
 		s.pendingPostDrainPrefsFlush = true
 		if s.connGen == connGen && installSeq > s.lastWelcomeInstallSeq {
 			s.lastWelcomeInstallSeq = installSeq
@@ -864,7 +865,7 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 			return nil
 		}
 		s.transientError = api.PresentError(err)
-		deferNotify := s.drainDepth > 0 && !s.closed
+		deferNotify := s.deferHostIOActiveLocked()
 		if deferNotify {
 			s.pendingPostDrainNotify = true
 		}

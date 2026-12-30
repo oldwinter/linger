@@ -574,17 +574,14 @@ func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
 	if s.cacheStore != cs {
 		s.mu.Unlock()
 		return
 	}
 	s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
-	if stErr == nil {
-		s.cacheStats = st
-	}
 	s.mu.Unlock()
+	s.refreshCacheStatsForCache(ctx, cs)
 }
 
 func countQuickAsks(items []cache.OutboxItem, tenantID string) int {

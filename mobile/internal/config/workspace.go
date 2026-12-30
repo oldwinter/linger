@@ -291,10 +291,10 @@ func (s *Store) flushForgetWorkspaceProofUnderIOMu(
 	hadEmbedded bool,
 	myRev uint64,
 ) error {
-	err, hostsWriteFailed := s.flushPrefsUnderIOMu()
-	if err != nil && hostsWriteFailed && hadEmbedded {
+	res := s.flushPrefsDetailedUnderIOMu()
+	if res.err != nil && !res.hostsPersisted && hadEmbedded {
 		s.mu.Lock()
-		if s.hostsRev == myRev && !prevDirty {
+		if s.hostsDirty && s.hostsRev == myRev && !prevDirty {
 			s.workspaceProofs[id] = prevProof
 			if prevMigrated {
 				s.workspaceProofMigrated[id] = true
@@ -312,7 +312,7 @@ func (s *Store) flushForgetWorkspaceProofUnderIOMu(
 		}
 		s.mu.Unlock()
 	}
-	return err
+	return res.err
 }
 
 // SavePairing brackets preference and secure-storage writes with a durable

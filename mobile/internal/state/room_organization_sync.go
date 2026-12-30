@@ -482,8 +482,20 @@ func (s *AppStore) closeContext() context.Context {
 // cancels pending sync timers and HTTP requests, steals and flushes any deferred
 // post-drain workspace teardowns, pending secret updates, and config preference
 // mutations, and waits for in-flight background goroutines to exit cleanly.
+//
+// Concurrency contract:
+//  1. Close intentionally waits for bgWG (bgWG.Wait()) and acquires prefsIOMu
+//     via cfg.FlushPrefs() to fence all in-flight background workers and
+//     PreferencesBackend writers before returning, guaranteeing no stale write
+//     can overwrite disk after shutdown.
+//  2. Consequently, PreferencesBackend and SecretsBackend implementations must
+//     NOT synchronously block waiting for AppStore.Close() to return from
+//     inside a prefs.Set call or a bgWG-owned background goroutine.
+//  3. Manual caller-goroutine DrainMessageOutbox still releases
+//     closingWorkspaceScopes strictly before invoking flushPendingSecretOps.
 func (s *AppStore) Close() {
 	s.mu.Lock()
+	wasClosed := s.closed
 	s.closed = true
 	cancel := s.closeCancel
 	s.pausedTargetOutbox = nil
@@ -495,17 +507,15 @@ func (s *AppStore) Close() {
 	s.pendingPostDrainNotify = false
 	stolenSecrets := s.pendingPostDrainSecrets
 	s.pendingPostDrainSecrets = nil
-	if len(stolenSecrets) > 0 && s.cfg != nil {
-		active, activeOK := s.cfg.ActiveHost()
-		verified := s.phase != PhaseExpired && s.outboxSessionLocked().Verified
-		for i := range stolenSecrets {
-			op := &stolenSecrets[i]
-			if verified && activeOK && active.ID == op.hostID &&
-				(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
-				s.connGen == op.connGen && s.identityHostID == op.hostID {
-				op.closeVerifiedHost = true
-				op.closePrevKey = s.workspaceKey
-			}
+	if !wasClosed && s.cfg != nil {
+		if active, activeOK := s.cfg.ActiveHost(); activeOK &&
+			s.phase != PhaseExpired && s.outboxSessionLocked().Verified &&
+			s.identityHostID == active.ID &&
+			(s.profileAddedAt.IsZero() || s.profileAddedAt.Equal(active.AddedAt)) {
+			hCopy := active
+			s.closedWhileVerifiedHost = &hCopy
+			s.closedWhileVerifiedConnGen = s.connGen
+			s.closedWhileVerifiedKey = s.workspaceKey
 		}
 	}
 	s.mu.Unlock()
@@ -523,7 +533,7 @@ func (s *AppStore) Close() {
 		_ = s.finishWorkspaceTeardownSync(td)
 	}
 	if len(stolenSecrets) > 0 {
-		s.flushPendingSecretOps(stolenSecrets, true)
+		s.flushPendingSecretOps(stolenSecrets)
 	}
 	s.waitAllClosingWorkspaceScopes()
 	s.orgSyncWG.Wait()

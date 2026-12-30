@@ -698,7 +698,6 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		s.pairingMu.Unlock()
 		return context.Canceled
 	}
-	active, ok := s.cfg.ActiveHost()
 	opGen := s.cfg.BeginHostOp(hostID)
 	s.pairingMu.Unlock()
 
@@ -717,7 +716,13 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		if err == nil {
 			delete(s.hostProbes, hostID)
 		}
-		if ok && active.ID == hostID {
+		liveActive, hasLiveActive := s.cfg.ActiveHost()
+		stillLiveHost := s.identityHostID == hostID ||
+			(hasLiveActive && liveActive.ID == hostID) ||
+			(s.identityHostID == "" && (!hasLiveActive || liveActive.ID == hostID) &&
+				!host.AddedAt.IsZero() && s.profileAddedAt.Equal(host.AddedAt) &&
+				(s.client != nil || s.connectCancel != nil || s.workspaceScope != ""))
+		if stillLiveHost {
 			cleanup = s.detachDisconnectLocked()
 			needDisconnect = true
 		}

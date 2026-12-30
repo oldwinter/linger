@@ -201,12 +201,25 @@ func (s *Store) removeHostPrefsPhase(id string, opGen uint64) error {
 	s.legacyWorkspaceProofs = nextLegacy
 	s.hostsDirty = true
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
+	var prevRoomOrgs map[string]RoomSidebarOrganization
+	prevRoomOrgsDirty := s.roomOrgsDirty
+	removedRoomOrgs := false
 	for key := range s.roomOrgs {
 		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
+			if !removedRoomOrgs {
+				prevRoomOrgs = cloneRoomOrgsMap(s.roomOrgs)
+				removedRoomOrgs = true
+			}
 			delete(s.roomOrgs, key)
 			s.roomOrgsDirty = true
 			s.roomOrgsRev++
 		}
+	}
+	if removedRoomOrgs {
+		snap.hasRoomOrgs = true
+		snap.roomOrgs = prevRoomOrgs
+		snap.prevRoomOrgsDirty = prevRoomOrgsDirty
+		snap.myRoomOrgsRev = s.roomOrgsRev
 	}
 	s.hostsRev++
 	snap.myRev = s.hostsRev

@@ -665,6 +665,26 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	}
 }
 
+// refreshCacheStatsForCache reads SQLite stats and updates s.cacheStats
+// strictly under cacheStatsMu -> s.mu so concurrent mutations and background
+// refreshes can never publish a stale queue count projection.
+func (s *AppStore) refreshCacheStatsForCache(ctx context.Context, cs *cache.Store) {
+	if cs == nil {
+		return
+	}
+	s.cacheStatsMu.Lock()
+	defer s.cacheStatsMu.Unlock()
+	stats, err := cs.Stats(ctx)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.cacheStore == cs {
+		s.cacheStats = stats
+	}
+	s.mu.Unlock()
+}
+
 func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
 	prevGen := s.workspaceGen
 	s.phase = PhaseExpired
