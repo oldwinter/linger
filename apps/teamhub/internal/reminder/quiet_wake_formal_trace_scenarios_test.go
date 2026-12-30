@@ -449,6 +449,46 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 		s.Quiescent()
 	})
 
+	// ---- New R3 Deleted-Room CloseIfIdle Two-Query Curated Scenarios ----
+
+	runScenario("curated_48_close_if_idle_deleted_room_open_future_zero_routine_lock", func(s *quietWakeTraceSession) {
+		// Soft-deleted room + open_future t1: trackingRoutineSource (tracking_items.go:143-145) excludes deleted rooms
+		// from CloseIfIdle L304 FOR UPDATE OF r, and due_at > now() gives RowsAffected=0 so stopTrackingTx is skipped.
+		// Live PG17 acquires ZERO routine_r1 lock (unlike non-deleted rooms where the uncorrelated InitPlan locks r1).
+		s.EnqueueWake("w1", "review")
+		s.ItemDueChange("t1", true)
+		s.RoomStateChange("deleted", false)
+		s.sawCloseIdleNoR1Lock = false
+		s.lastRoutineLockSQL = ""
+		s.RunTrackingApply("apply_close_idle", []string{"t1"}, true)
+		if !s.sawCloseIdleNoR1Lock {
+			s.t.Fatal("expected CloseIfIdle L304 FOR UPDATE OF r to observe zero routine_r1 lock on soft-deleted room")
+		}
+		if s.lastRoutineLockSQL != "" {
+			s.t.Fatalf("expected zero routine_r1 lock across CloseIfIdle on deleted room + open_future t1, got %q", s.lastRoutineLockSQL)
+		}
+		s.Quiescent()
+	})
+
+	runScenario("curated_49_close_if_idle_deleted_room_open_t1_locks_via_stop_tracking", func(s *quietWakeTraceSession) {
+		// Soft-deleted room + open t1: CloseIfIdle L304 FOR UPDATE OF r observes zero routine_r1 lock because
+		// trackingRoutineSource filters deleted_at IS NULL, so L300 closes t1 (RowsAffected=1, L311-314), and then
+		// stopTrackingTx (L349) -> DeleteTrackingItemRoutinesTx (service.go:1119) -> LockTrackingItemRoomRemindersForDelete
+		// (reminder.sql:227-233, no deleted_at filter) acquires routine_r1 FOR UPDATE and deletes r1 + pending routine wake.
+		s.EnqueueWake("w1", "routine_t1")
+		s.RoomStateChange("deleted", false)
+		s.sawCloseIdleNoR1Lock = false
+		s.lastRoutineLockSQL = ""
+		s.RunTrackingApply("apply_close_idle", []string{"t1"}, true)
+		if !s.sawCloseIdleNoR1Lock {
+			s.t.Fatal("expected CloseIfIdle L304 FOR UPDATE OF r to observe zero routine_r1 lock on soft-deleted room")
+		}
+		if s.lastRoutineLockSQL != "LockTrackingItemRoomRemindersForDelete" {
+			s.t.Fatalf("expected routine_r1 lock strictly on LockTrackingItemRoomRemindersForDelete, got %q", s.lastRoutineLockSQL)
+		}
+		s.Quiescent()
+	})
+
 	// ---- 20 Seeded Deterministic Randomized Real-Postgres 17 Scenarios ----
 	allKinds := []string{
 		"review", "event_urgent", "event_deferred", "event_computer", "event_webhook",
@@ -600,5 +640,54 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 			}
 			s.Quiescent()
 		})
+	}
+}
+
+// TestQuietWakeFormalTraceProvenanceSurvivesRoutineRunDelete verifies against live PostgreSQL 17 that
+// AFTER INSERT capture in public._formal_trace_wake_provenance preserves routine_t1 classification even
+// after DELETE FROM routine_runs fires ON DELETE SET NULL on proactive_pending_wakes.routine_run_id.
+func TestQuietWakeFormalTraceProvenanceSurvivesRoutineRunDelete(t *testing.T) {
+	mainPool, obsPool, tracer := openFormalTracePostgresPools(t)
+	env := newQuietWakeTraceEnv(t, mainPool, obsPool, tracer)
+	sess := newQuietWakeTraceSession(t, env)
+	sess.EnqueueWake("w1", "routine_t1")
+	tracer.Reset()
+
+	before := env.readLiveDBState()
+	if before.wakeStateW1 != "pending" || before.wakeKindW1 != "routine_t1" || before.wakeRunStateW1 != "running" {
+		t.Fatalf("unexpected pre-delete wake state: state=%s kind=%s run=%s", before.wakeStateW1, before.wakeKindW1, before.wakeRunStateW1)
+	}
+
+	_, wakeIDs, wakeRunIDs := env.snapshotWakeMeta()
+	w1ID, runID := wakeIDs["w1"], wakeRunIDs["w1"]
+	if w1ID == "" || runID == "" {
+		t.Fatalf("missing enqueued w1 (%q) or routine_run (%q)", w1ID, runID)
+	}
+
+	// Trigger real PostgreSQL FK ON DELETE SET NULL on proactive_pending_wakes.routine_run_id.
+	if _, err := obsPool.Exec(t.Context(), `DELETE FROM routine_runs WHERE id=$1 AND tenant_id=$2`, runID, env.tenantID); err != nil {
+		t.Fatalf("delete routine_runs row: %v", err)
+	}
+	var runIDIsNull bool
+	if err := obsPool.QueryRow(t.Context(), `SELECT routine_run_id IS NULL FROM proactive_pending_wakes WHERE id=$1`, w1ID).Scan(&runIDIsNull); err != nil {
+		t.Fatalf("verify ON DELETE SET NULL on proactive_pending_wakes: %v", err)
+	}
+	if !runIDIsNull {
+		t.Fatalf("expected proactive_pending_wakes.routine_run_id IS NULL after DELETE FROM routine_runs")
+	}
+
+	afterRunDelete := env.readLiveDBState()
+	if afterRunDelete.wakeStateW1 != "pending" || afterRunDelete.wakeKindW1 != "routine_t1" || afterRunDelete.wakeRunStateW1 != "deleted" {
+		t.Fatalf("ON DELETE SET NULL misclassified routine_t1 wake: state=%s kind=%s run=%s",
+			afterRunDelete.wakeStateW1, afterRunDelete.wakeKindW1, afterRunDelete.wakeRunStateW1)
+	}
+
+	if _, err := obsPool.Exec(t.Context(), `DELETE FROM proactive_pending_wakes WHERE id=$1`, w1ID); err != nil {
+		t.Fatalf("delete pending wake after run delete: %v", err)
+	}
+	afterWakeDelete := env.readLiveDBState()
+	if afterWakeDelete.wakeStateW1 != "deleted" || afterWakeDelete.wakeKindW1 != "routine_t1" {
+		t.Fatalf("deleted wake lost routine_t1 provenance after ON DELETE SET NULL: state=%s kind=%s",
+			afterWakeDelete.wakeStateW1, afterWakeDelete.wakeKindW1)
 	}
 }

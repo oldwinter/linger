@@ -36,14 +36,15 @@ type deliverStateSnap struct {
 }
 
 type trackingStateSnap struct {
-	phase          string
-	op             string
-	targets        []string
-	checkedItems   []string
-	expectedRevOK  bool
-	emittedStart   bool
-	emittedRoutine bool
-	emittedRoom    bool
+	phase                string
+	op                   string
+	targets              []string
+	checkedItems         []string
+	expectedRevOK        bool
+	emittedStart         bool
+	emittedRoutine       bool
+	emittedRoom          bool
+	routineLockSQLSource string
 }
 
 type quietWakeTraceSession struct {
@@ -51,16 +52,20 @@ type quietWakeTraceSession struct {
 	env   *quietWakeTraceEnv
 	steps []map[string]any
 
-	mu                 sync.Mutex
-	dPID               uint32
-	tPID               uint32
-	dPendingStart      *pendingDeliverStart
-	dState             deliverStateSnap
-	tState             trackingStateSnap
-	dBeforeEmit        chan struct{}
-	tBeforeEmit        chan struct{}
-	peerTLocksAtDClose []string
-	peerDLocksAtTClose []string
+	mu                   sync.Mutex
+	dPID                 uint32
+	tPID                 uint32
+	dObservedLocks       []string
+	tObservedLocks       []string
+	dPendingStart        *pendingDeliverStart
+	dState               deliverStateSnap
+	tState               trackingStateSnap
+	dBeforeEmit          chan struct{}
+	tBeforeEmit          chan struct{}
+	peerTLocksAtDClose   []string
+	peerDLocksAtTClose   []string
+	lastRoutineLockSQL   string
+	sawCloseIdleNoR1Lock bool
 }
 
 func newQuietWakeTraceSession(t *testing.T, env *quietWakeTraceEnv) *quietWakeTraceSession {
@@ -105,13 +110,51 @@ func nonNilSlice(in []string) []string {
 
 func openItemsFromLocks(dLocks []string) []string {
 	out := []string{}
-	if slices.Contains(dLocks, "item_t1") {
-		out = append(out, "t1")
-	}
-	if slices.Contains(dLocks, "item_t2") {
-		out = append(out, "t2")
+	for _, l := range dLocks {
+		switch l {
+		case "item_t1":
+			out = append(out, "t1")
+		case "item_t2":
+			out = append(out, "t2")
+		}
 	}
 	return out
+}
+
+// reconcileObservedLocksLocked builds the true chronological lock acquisition sequence across consecutive
+// SQL callbacks without any rank sorting or silent deduplication:
+//   - Fails closed if an inactive transaction (pid == 0) reports locks.
+//   - Fails closed if PostgreSQL reports duplicate lock names or a previously acquired lock vanishes mid-tx.
+//   - Appends newly acquired live pg_locks entries in exact callback arrival order.
+func (s *quietWakeTraceSession) reconcileObservedLocksLocked(actor string, pid uint32, prev []string, live []string) []string {
+	s.t.Helper()
+	if pid == 0 {
+		if len(live) != 0 {
+			s.t.Fatalf("fail-closed: inactive %s (pid=0) reported live pg_locks %v", actor, live)
+		}
+		return []string{}
+	}
+	liveSet := make(map[string]bool, len(live))
+	for _, l := range live {
+		if liveSet[l] {
+			s.t.Fatalf("fail-closed: duplicate live lock %q for %s (pid=%d): %v", l, actor, pid, live)
+		}
+		liveSet[l] = true
+	}
+	prevSet := make(map[string]bool, len(prev))
+	for _, l := range prev {
+		if !liveSet[l] {
+			s.t.Fatalf("fail-closed: %s (pid=%d) lock %q disappeared mid-tx (prev=%v live=%v)", actor, pid, l, prev, live)
+		}
+		prevSet[l] = true
+	}
+	next := slices.Clone(prev)
+	for _, l := range live {
+		if !prevSet[l] {
+			next = append(next, l)
+		}
+	}
+	return nonNilSlice(next)
 }
 
 func (s *quietWakeTraceSession) emit(action string, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) {
@@ -129,14 +172,21 @@ func (s *quietWakeTraceSession) emitLocked(
 ) {
 	s.t.Helper()
 	db := s.env.readLiveDBState()
-	dLocks, tLocks := s.env.observeLiveLocks(s.dPID, s.tPID)
-	if s.peerTLocksAtDClose != nil {
-		tLocks = s.peerTLocksAtDClose
-		s.peerTLocksAtDClose = nil
-	}
+	liveD, liveT := s.env.observeLiveLocks(s.dPID, s.tPID)
+	var dLocks, tLocks []string
 	if s.peerDLocksAtTClose != nil {
 		dLocks = s.peerDLocksAtTClose
 		s.peerDLocksAtTClose = nil
+	} else {
+		s.dObservedLocks = s.reconcileObservedLocksLocked("D", s.dPID, s.dObservedLocks, liveD)
+		dLocks = nonNilSlice(s.dObservedLocks)
+	}
+	if s.peerTLocksAtDClose != nil {
+		tLocks = s.peerTLocksAtDClose
+		s.peerTLocksAtDClose = nil
+	} else {
+		s.tObservedLocks = s.reconcileObservedLocksLocked("T", s.tPID, s.tObservedLocks, liveT)
+		tLocks = nonNilSlice(s.tObservedLocks)
 	}
 	dOpen := openItemsFromLocks(dLocks)
 
@@ -222,6 +272,7 @@ func (s *quietWakeTraceSession) writeJSONL(path string) {
 
 func (s *quietWakeTraceSession) resetDeliverStateLocked() {
 	s.dPID = 0
+	s.dObservedLocks = []string{}
 	s.dPendingStart = nil
 	s.dState = deliverStateSnap{
 		phase:             "idle",
@@ -234,6 +285,7 @@ func (s *quietWakeTraceSession) resetDeliverStateLocked() {
 
 func (s *quietWakeTraceSession) resetTrackingStateLocked() {
 	s.tPID = 0
+	s.tObservedLocks = []string{}
 	s.tState = trackingStateSnap{
 		phase:         "idle",
 		op:            "none",
@@ -392,6 +444,9 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 	if kind == "plan_legacy" {
 		if _, err := tx.Exec(ctx, `UPDATE proactive_pending_wakes SET plan_item_ids=NULL, body='Stale legacy plan' WHERE id=$1`, newWakeID); err != nil {
 			s.t.Fatalf("convert plan_legacy: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public._formal_trace_wake_provenance SET plan_item_ids=NULL WHERE id=$1`, newWakeID); err != nil {
+			s.t.Fatalf("sync plan_legacy provenance: %v", err)
 		}
 	}
 	// Preserve true insertion-order (created_at, id) without forcing w1 older than w2:
@@ -566,6 +621,11 @@ func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 					`UPDATE proactive_pending_wakes SET deliver_at=$2 WHERE room_id=$1 AND deliver_at IS NOT NULL`,
 					e.roomID, shifted); err != nil {
 					s.t.Fatalf("preserve deferred deliver_at: %v", err)
+				}
+				if _, err := e.obsPool.Exec(ctx,
+					`UPDATE public._formal_trace_wake_provenance SET deliver_at=$2 WHERE room_id=$1 AND deliver_at IS NOT NULL`,
+					e.roomID, shifted); err != nil {
+					s.t.Fatalf("sync deferred deliver_at provenance: %v", err)
 				}
 			}
 			e.setNow(nextNow)

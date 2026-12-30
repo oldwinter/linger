@@ -4,45 +4,16 @@ package reminder
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-func lockRank(l string) int {
-	switch l {
-	case "owner_adv":
-		return 1
-	case "item_t1":
-		return 2
-	case "item_t2":
-		return 3
-	case "exec_room":
-		return 4
-	case "routine_r1":
-		return 5
-	case "room_wake_adv":
-		return 6
-	default:
-		return 99
-	}
-}
-
-func sortLocksByRank(in []string) []string {
-	if len(in) == 0 {
-		return []string{}
-	}
-	out := slices.Clone(in)
-	slices.SortFunc(out, func(a, b string) int {
-		return lockRank(a) - lockRank(b)
-	})
-	return slices.Compact(out)
-}
-
 // observeLiveLocks queries PostgreSQL pg_locks + tuple xmax for exact live advisory and row locks
 // currently held by backend PIDs dPID (Deliver) and tPID (TrackingService).
+// Returns raw live lock observations with ZERO rank sorting and ZERO silent deduplication
+// (fails closed if PostgreSQL ever reports a duplicate lock name for the same transaction).
 func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []string) {
 	e.t.Helper()
 	if dPID == 0 && tPID == 0 {
@@ -51,6 +22,27 @@ func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []str
 	ctx := e.t.Context()
 	dLocks := []string{}
 	tLocks := []string{}
+	seenD := map[string]bool{}
+	seenT := map[string]bool{}
+	recordLock := func(pid uint32, name string) {
+		if name == "" {
+			return
+		}
+		if pid == dPID {
+			if seenD[name] {
+				e.t.Fatalf("fail-closed: duplicate live pg_locks entry %q for D pid=%d", name, dPID)
+			}
+			seenD[name] = true
+			dLocks = append(dLocks, name)
+		}
+		if pid == tPID {
+			if seenT[name] {
+				e.t.Fatalf("fail-closed: duplicate live pg_locks entry %q for T pid=%d", name, tPID)
+			}
+			seenT[name] = true
+			tLocks = append(tLocks, name)
+		}
+	}
 
 	rows, err := e.obsPool.Query(ctx, `
 		WITH keys AS (
@@ -84,22 +76,15 @@ func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []str
 			rows.Close()
 			e.t.Fatalf("observeLiveLocks advisory scan: %v", err)
 		}
-		if name == "" {
-			continue
-		}
-		if uint32(pid) == dPID {
-			dLocks = append(dLocks, name)
-		}
-		if uint32(pid) == tPID {
-			tLocks = append(tLocks, name)
-		}
+		recordLock(uint32(pid), name)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		e.t.Fatalf("observeLiveLocks advisory rows err: %v", err)
 	}
 
-	// Row-level locks: join active transactionid locks in pg_locks against live xmax on tracking_items and room_reminders.
+	// Row-level locks: join active transactionid locks in pg_locks against live xmax on tracking_items
+	// (ordered strictly by PostgreSQL SQL ORDER BY i.id ASC within a batch query) and room_reminders.
 	rowLocks, err := e.obsPool.Query(ctx, `
 		WITH xids AS (
 			SELECT pid, transactionid::text::bigint AS xid
@@ -108,15 +93,15 @@ func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []str
 			  AND locktype = 'transactionid'
 			  AND granted = true
 		)
-		SELECT x.pid, 'item_t1' AS lock_name
-		FROM memory_index.tracking_items i
-		JOIN xids x ON x.xid = i.xmax::text::bigint
-		WHERE i.id = $3 AND i.tenant_id = $6 AND (x.pid = $2 OR i.status = 'open')
-		UNION ALL
-		SELECT x.pid, 'item_t2' AS lock_name
-		FROM memory_index.tracking_items i
-		JOIN xids x ON x.xid = i.xmax::text::bigint
-		WHERE i.id = $4 AND i.tenant_id = $6 AND (x.pid = $2 OR i.status = 'open')
+		SELECT pid, lock_name FROM (
+			SELECT x.pid,
+			       CASE WHEN i.id = $3 THEN 'item_t1' ELSE 'item_t2' END AS lock_name,
+			       i.id AS sort_id
+			FROM memory_index.tracking_items i
+			JOIN xids x ON x.xid = i.xmax::text::bigint
+			WHERE i.id IN ($3, $4) AND i.tenant_id = $6 AND (x.pid = $2 OR i.status = 'open')
+			ORDER BY i.id ASC
+		) item_locks
 		UNION ALL
 		SELECT x.pid, 'routine_r1' AS lock_name
 		FROM room_reminders r
@@ -133,19 +118,14 @@ func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []str
 			rowLocks.Close()
 			e.t.Fatalf("observeLiveLocks row xmax scan: %v", err)
 		}
-		if uint32(pid) == dPID {
-			dLocks = append(dLocks, name)
-		}
-		if uint32(pid) == tPID {
-			tLocks = append(tLocks, name)
-		}
+		recordLock(uint32(pid), name)
 	}
 	rowLocks.Close()
 	if err := rowLocks.Err(); err != nil {
 		e.t.Fatalf("observeLiveLocks row xmax rows err: %v", err)
 	}
 
-	return sortLocksByRank(dLocks), sortLocksByRank(tLocks)
+	return dLocks, tLocks
 }
 
 type liveDBState struct {
@@ -331,10 +311,12 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		var localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, msgID pgtype.Text
 		var planItemIDs []string
 		err := e.obsPool.QueryRow(ctx, `
-			SELECT source, urgent, deliver_at, local_computer_id, webhook_endpoint_id,
-			       fired_routine_id, routine_run_id, tracking_item_id,
-			       coalesce(plan_item_ids, ARRAY[]::text[]), delivered_at, message_id
-			FROM proactive_pending_wakes WHERE id=$1`, wID).Scan(
+			SELECT w.source, w.urgent, w.deliver_at, w.local_computer_id, w.webhook_endpoint_id,
+			       w.fired_routine_id, COALESCE(w.routine_run_id, p.routine_run_id), w.tracking_item_id,
+			       coalesce(w.plan_item_ids, ARRAY[]::text[]), w.delivered_at, w.message_id
+			FROM proactive_pending_wakes w
+			JOIN public._formal_trace_wake_provenance p ON p.id = w.id
+			WHERE w.id=$1`, wID).Scan(
 			&source, &urgent, &deliverAt, &localCompID, &webhookID,
 			&firedRoutineID, &routineRunID, &trackingItemID, &planItemIDs, &deliveredAt, &msgID,
 		)

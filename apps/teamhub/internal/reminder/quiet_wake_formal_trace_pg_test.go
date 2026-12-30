@@ -365,8 +365,9 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 		t.Fatalf("formal_trace requires PostgreSQL 17+ (matching CI), got %s (server_version_num=%d)", serverVerStr, serverVerNum)
 	}
 
-	// Test-only append-only wake provenance table + BEFORE UPDATE/DELETE triggers on proactive_pending_wakes.
-	// Preserves immutable PostgreSQL OLD.* columns on delivery/deletion without any Go-side cache or production migration.
+	// Test-only append-only wake provenance table + AFTER INSERT / BEFORE UPDATE / BEFORE DELETE triggers
+	// on proactive_pending_wakes. Capturing initial columns on AFTER INSERT preserves immutable routine_run_id
+	// even if a subsequent DELETE FROM routine_runs fires ON DELETE SET NULL on proactive_pending_wakes.
 	if _, err := obsPool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS public._formal_trace_wake_provenance (
 			id text PRIMARY KEY,
@@ -384,6 +385,26 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 			delivered_at timestamptz,
 			message_id text
 		);
+		CREATE OR REPLACE FUNCTION public._formal_trace_capture_wake_insert() RETURNS trigger AS $$
+		BEGIN
+			INSERT INTO public._formal_trace_wake_provenance (
+				id, room_id, source, urgent, deliver_at, local_computer_id, webhook_endpoint_id,
+				fired_routine_id, routine_run_id, tracking_item_id, plan_item_ids, created_at,
+				delivered_at, message_id
+			) VALUES (
+				NEW.id, NEW.room_id, NEW.source, NEW.urgent, NEW.deliver_at, NEW.local_computer_id, NEW.webhook_endpoint_id,
+				NEW.fired_routine_id, NEW.routine_run_id, NEW.tracking_item_id, NEW.plan_item_ids, NEW.created_at,
+				NEW.delivered_at, NEW.message_id
+			)
+			ON CONFLICT (id) DO NOTHING;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		DROP TRIGGER IF EXISTS _formal_trace_wake_after_insert ON public.proactive_pending_wakes;
+		CREATE TRIGGER _formal_trace_wake_after_insert
+			AFTER INSERT ON public.proactive_pending_wakes
+			FOR EACH ROW
+			EXECUTE FUNCTION public._formal_trace_capture_wake_insert();
 		CREATE OR REPLACE FUNCTION public._formal_trace_capture_wake_update() RETURNS trigger AS $$
 		BEGIN
 			INSERT INTO public._formal_trace_wake_provenance (
@@ -396,8 +417,9 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 				NEW.delivered_at, NEW.message_id
 			)
 			ON CONFLICT (id) DO UPDATE SET
-				delivered_at = COALESCE(public._formal_trace_wake_provenance.delivered_at, EXCLUDED.delivered_at),
-				message_id   = COALESCE(public._formal_trace_wake_provenance.message_id, EXCLUDED.message_id);
+				delivered_at   = COALESCE(public._formal_trace_wake_provenance.delivered_at, EXCLUDED.delivered_at),
+				message_id     = COALESCE(public._formal_trace_wake_provenance.message_id, EXCLUDED.message_id),
+				routine_run_id = COALESCE(public._formal_trace_wake_provenance.routine_run_id, EXCLUDED.routine_run_id);
 			RETURN NEW;
 		END;
 		$$ LANGUAGE plpgsql;
@@ -419,8 +441,9 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 				OLD.delivered_at, OLD.message_id
 			)
 			ON CONFLICT (id) DO UPDATE SET
-				delivered_at = COALESCE(public._formal_trace_wake_provenance.delivered_at, EXCLUDED.delivered_at),
-				message_id   = COALESCE(public._formal_trace_wake_provenance.message_id, EXCLUDED.message_id);
+				delivered_at   = COALESCE(public._formal_trace_wake_provenance.delivered_at, EXCLUDED.delivered_at),
+				message_id     = COALESCE(public._formal_trace_wake_provenance.message_id, EXCLUDED.message_id),
+				routine_run_id = COALESCE(public._formal_trace_wake_provenance.routine_run_id, EXCLUDED.routine_run_id);
 			RETURN OLD;
 		END;
 		$$ LANGUAGE plpgsql;

@@ -170,7 +170,20 @@ PruneSelected(ti) ==
        /\ ( (ti = "t1" /\ routineState /= "deleted")
             \/ \E w \in PendingWakes : WakeTrackingItem(wakeKind[w]) = ti ) )
 
-(* Does T's operation acquire RoutineLock(r1) FOR UPDATE (tracking_items.go:143-145,297-428)? *)
+(*
+ * Does T's operation acquire RoutineLock(r1) FOR UPDATE (tracking_items.go:143-145,297-428,
+ * service.go:1114-1142, reminder.sql:227-233)?
+ * For CloseIfIdle on t1:
+ *   - When roomState /= "deleted", trackingRoutineSource (tracking_items.go:143-145) matches r1,
+ *     so PG17's uncorrelated InitPlan FOR UPDATE OF r (tracking_items.go:304-306) locks r1 even if
+ *     t1 is open_future or done_recent.
+ *   - When roomState = "deleted", trackingRoutineSource (room.deletion_started_at IS NULL AND
+ *     room.deleted_at IS NULL) excludes r1 so L304 acquires 0 routine locks: if t1 /= "open",
+ *     RowsAffected() = 0 so stopTrackingTx is skipped (0 routine locks); if t1 = "open", L300
+ *     closes t1 (RowsAffected() = 1, L311-314) and stopTrackingTx (L349) ->
+ *     DeleteTrackingItemRoutinesTx (service.go:1119) -> LockTrackingItemRoomRemindersForDelete
+ *     (reminder.sql:227-233, no deleted_at filter) locks r1 FOR UPDATE and deletes r1.
+ *)
 TrackingNeedsRoutineLock ==
   /\ routineState /= "deleted"
   /\ ( \/ (tOp = "apply_update_done" /\ tExpectedRevOK /\ "t1" \in tTargets /\ (\A ti \in tTargets : IsItemOpen(itemState[ti])))

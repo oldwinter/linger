@@ -146,12 +146,14 @@ func (s *quietWakeTraceSession) handleSQLStart(_ context.Context, actor string, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if actor == "D" && s.tPID != 0 {
-		_, tLocks := s.env.observeLiveLocks(0, s.tPID)
-		s.peerTLocksAtDClose = tLocks
+		_, liveT := s.env.observeLiveLocks(0, s.tPID)
+		s.tObservedLocks = s.reconcileObservedLocksLocked("T", s.tPID, s.tObservedLocks, liveT)
+		s.peerTLocksAtDClose = nonNilSlice(s.tObservedLocks)
 	}
 	if actor == "T" && s.dPID != 0 {
-		dLocks, _ := s.env.observeLiveLocks(s.dPID, 0)
-		s.peerDLocksAtTClose = dLocks
+		liveD, _ := s.env.observeLiveLocks(s.dPID, 0)
+		s.dObservedLocks = s.reconcileObservedLocksLocked("D", s.dPID, s.dObservedLocks, liveD)
+		s.peerDLocksAtTClose = nonNilSlice(s.dObservedLocks)
 	}
 }
 
@@ -188,6 +190,7 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 		if strings.EqualFold(trimmed, "commit") || strings.EqualFold(trimmed, "rollback") {
 			s.mu.Lock()
 			s.dPID = 0
+			s.dObservedLocks = []string{}
 			s.mu.Unlock()
 			return
 		}
@@ -257,6 +260,7 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 		if strings.EqualFold(trimmed, "commit") || strings.EqualFold(trimmed, "rollback") {
 			s.mu.Lock()
 			s.tPID = 0
+			s.tObservedLocks = []string{}
 			s.mu.Unlock()
 			return
 		}
@@ -313,8 +317,16 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 				_, tLocks := s.env.observeLiveLocks(s.dPID, s.tPID)
 				if slices.Contains(tLocks, "routine_r1") {
 					s.tState.emittedRoutine = true
+					if strings.Contains(sql, "LockTrackingItemRoomRemindersForDelete") {
+						s.tState.routineLockSQLSource = "LockTrackingItemRoomRemindersForDelete"
+					} else {
+						s.tState.routineLockSQLSource = "FOR UPDATE OF r"
+					}
+					s.lastRoutineLockSQL = s.tState.routineLockSQLSource
 					s.tState.phase = "routine_locked"
 					s.emitLocked("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil)
+				} else if strings.Contains(sql, "FOR UPDATE OF r") {
+					s.sawCloseIdleNoR1Lock = true
 				}
 			}
 		case strings.Contains(sql, "LockRoomPendingWakes"):
