@@ -1,3 +1,4 @@
+import { InformationCircleIcon, LockIcon } from "@hugeicons/core-free-icons";
 import {
   cleanup,
   fireEvent,
@@ -7,8 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { Icon } from "@/components/ui/icon";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
-import privacyPausedBadgeZhCN from "@/i18n/locales/lingerx/privacy-paused-badge-lingerx.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type {
@@ -416,25 +417,22 @@ describe("PrivacyAirlockSettingsPanel", () => {
   );
 
   it.each(["en", "zh-CN"] as const)(
-    "shows neutral paused hot-model badge instead of L1 rules active or ready when policy mode is off (%s)",
+    "covers paused vs active (standard/strict/permissive) hot-model badges, missing classifierStatus, and toggle callbacks (%s)",
     async (lang) => {
       if (lang === "zh-CN") {
         await setLanguage("zh-CN");
       }
       const expectedPausedBadge =
         lang === "zh-CN"
-          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx.hotLlmPausedBadge
+          ? "\u4fdd\u62a4\u5df2\u6682\u505c"
           : "Protection paused";
       const expectedColdBadge =
         lang === "zh-CN"
-          ? zhCN.privacyRouter.hotLlmColdBadge
+          ? "\u65e0\u5e38\u9a7b\u70ed\u6a21\u578b \u00b7 \u4ec5 L1 \u89c4\u5219\u751f\u6548"
           : "No hot model loaded · L1 rules active";
       const expectedReadyBadge =
         lang === "zh-CN"
-          ? zhCN.privacyRouter.hotLlmReadyBadge.replace(
-              "{model}",
-              "qwen3-8b-mlx",
-            )
+          ? "\u70ed\u6a21\u578b\u5c31\u7eea \u00b7 qwen3-8b-mlx"
           : "Hot model ready · qwen3-8b-mlx";
 
       const coldStatus: PrivacyClassifierStatus = {
@@ -442,12 +440,13 @@ describe("PrivacyAirlockSettingsPanel", () => {
         hot_llm_available: false,
       };
       const readyStatus = sampleClassifierStatus();
+      const onLocalClassifierChange = vi.fn();
 
       const { rerender } = render(
         <PrivacyAirlockSettingsPanel
           classifierStatus={coldStatus}
           glossary={[]}
-          onLocalClassifierChange={vi.fn()}
+          onLocalClassifierChange={onLocalClassifierChange}
           onPolicyModeChange={vi.fn()}
           onPurgeSession={vi.fn()}
           onUpdateGlossary={vi.fn()}
@@ -457,22 +456,26 @@ describe("PrivacyAirlockSettingsPanel", () => {
         />,
       );
 
+      const getHotRow = () =>
+        document.querySelector("[data-privacy-hot-llm-toggle]") as HTMLElement;
       const getHotBadge = () =>
-        document.querySelector(
-          "[data-privacy-hot-llm-toggle] .town-badge",
-        ) as HTMLElement;
+        getHotRow().querySelector<HTMLElement>(".town-badge");
+      const getToggleButton = () => within(getHotRow()).getByRole("button");
 
       expect(getHotBadge()).toHaveTextContent(expectedPausedBadge);
       expect(getHotBadge()).toHaveClass("town-badge-neutral");
       expect(getHotBadge()).not.toHaveClass("town-badge-success");
       expect(screen.queryByText(expectedColdBadge)).toBeNull();
+      expect(getToggleButton()).toBeDisabled();
+      fireEvent.click(getToggleButton());
+      expect(onLocalClassifierChange).not.toHaveBeenCalled();
 
-      // Even when a hot local model is loaded in memory, paused mode stays neutral.
+      // Even with a loaded hot local model, paused mode stays neutral and suppresses ready badge.
       rerender(
         <PrivacyAirlockSettingsPanel
           classifierStatus={readyStatus}
           glossary={[]}
-          onLocalClassifierChange={vi.fn()}
+          onLocalClassifierChange={onLocalClassifierChange}
           onPolicyModeChange={vi.fn()}
           onPurgeSession={vi.fn()}
           onUpdateGlossary={vi.fn()}
@@ -487,57 +490,133 @@ describe("PrivacyAirlockSettingsPanel", () => {
       expect(getHotBadge()).not.toHaveClass("town-badge-success");
       expect(screen.queryByText(expectedReadyBadge)).toBeNull();
 
-      // Restoring active protection restores cold L1 and ready hot-model badges.
+      // Missing classifierStatus renders no status pill in paused mode and keeps toggle disabled.
       rerender(
         <PrivacyAirlockSettingsPanel
-          classifierStatus={coldStatus}
+          classifierStatus={undefined}
           glossary={[]}
-          onLocalClassifierChange={vi.fn()}
+          onLocalClassifierChange={onLocalClassifierChange}
           onPolicyModeChange={vi.fn()}
           onPurgeSession={vi.fn()}
           onUpdateGlossary={vi.fn()}
           pendingDecisions={[]}
-          policy={{ ...samplePolicy(), mode: "standard" }}
+          policy={{ ...samplePolicy(), mode: "off" }}
           sessionAudit={sampleAudit()}
         />,
       );
 
-      expect(getHotBadge()).toHaveTextContent(expectedColdBadge);
-      expect(getHotBadge()).toHaveClass("town-badge-neutral");
+      expect(getHotBadge()).toBeNull();
+      expect(getToggleButton()).toBeDisabled();
+      fireEvent.click(getToggleButton());
+      expect(onLocalClassifierChange).not.toHaveBeenCalled();
 
-      rerender(
-        <PrivacyAirlockSettingsPanel
-          classifierStatus={readyStatus}
-          glossary={[]}
-          onLocalClassifierChange={vi.fn()}
-          onPolicyModeChange={vi.fn()}
-          onPurgeSession={vi.fn()}
-          onUpdateGlossary={vi.fn()}
-          pendingDecisions={[]}
-          policy={{ ...samplePolicy(), mode: "standard" }}
-          sessionAudit={sampleAudit()}
-        />,
-      );
+      // Active protection modes (standard, strict, permissive) restore cold/ready badges,
+      // omit the pill when classifierStatus is absent, and fire toggle callbacks.
+      for (const activeMode of ["standard", "strict", "permissive"] as const) {
+        onLocalClassifierChange.mockClear();
 
-      expect(getHotBadge()).toHaveTextContent(expectedReadyBadge);
-      expect(getHotBadge()).toHaveClass("town-badge-success");
+        rerender(
+          <PrivacyAirlockSettingsPanel
+            classifierStatus={coldStatus}
+            glossary={[]}
+            onLocalClassifierChange={onLocalClassifierChange}
+            onPolicyModeChange={vi.fn()}
+            onPurgeSession={vi.fn()}
+            onUpdateGlossary={vi.fn()}
+            pendingDecisions={[]}
+            policy={{
+              ...samplePolicy(),
+              mode: activeMode,
+              local_classifier_enabled: true,
+              classifier_engine: "hot_llm",
+            }}
+            sessionAudit={sampleAudit()}
+          />,
+        );
+
+        expect(getHotBadge()).toHaveTextContent(expectedColdBadge);
+        expect(getHotBadge()).toHaveClass("town-badge-neutral");
+        expect(screen.queryByText(expectedPausedBadge)).toBeNull();
+        expect(getToggleButton()).toBeEnabled();
+        fireEvent.click(getToggleButton());
+        expect(onLocalClassifierChange).toHaveBeenLastCalledWith(false);
+
+        rerender(
+          <PrivacyAirlockSettingsPanel
+            classifierStatus={readyStatus}
+            glossary={[]}
+            onLocalClassifierChange={onLocalClassifierChange}
+            onPolicyModeChange={vi.fn()}
+            onPurgeSession={vi.fn()}
+            onUpdateGlossary={vi.fn()}
+            pendingDecisions={[]}
+            policy={{
+              ...samplePolicy(),
+              mode: activeMode,
+              local_classifier_enabled: false,
+              classifier_engine: "l1_only",
+            }}
+            sessionAudit={sampleAudit()}
+          />,
+        );
+
+        expect(getHotBadge()).toHaveTextContent(expectedReadyBadge);
+        expect(getHotBadge()).toHaveClass("town-badge-success");
+        fireEvent.click(getToggleButton());
+        expect(onLocalClassifierChange).toHaveBeenLastCalledWith(true);
+
+        rerender(
+          <PrivacyAirlockSettingsPanel
+            classifierStatus={undefined}
+            glossary={[]}
+            onLocalClassifierChange={onLocalClassifierChange}
+            onPolicyModeChange={vi.fn()}
+            onPurgeSession={vi.fn()}
+            onUpdateGlossary={vi.fn()}
+            pendingDecisions={[]}
+            policy={{
+              ...samplePolicy(),
+              mode: activeMode,
+              local_classifier_enabled: false,
+              classifier_engine: "l1_only",
+            }}
+            sessionAudit={sampleAudit()}
+          />,
+        );
+
+        expect(getHotBadge()).toBeNull();
+        expect(getToggleButton()).toBeEnabled();
+      }
     },
   );
 
   it.each(["en", "zh-CN"] as const)(
-    "replaces green lock volatile notice with neutral paused notice when policy mode is off (%s)",
+    "distinguishes info vs lock icon and truthful volatile copy across paused and active modes without untrue clear-on-close claims (%s)",
     async (lang) => {
       if (lang === "zh-CN") {
         await setLanguage("zh-CN");
       }
+      const renderIconSvgMarkup = (
+        icon: typeof InformationCircleIcon | typeof LockIcon,
+      ) => {
+        const view = render(<Icon icon={icon} size={14} />);
+        const markup = view.container.querySelector("svg")?.innerHTML ?? "";
+        view.unmount();
+        return markup;
+      };
+      const infoIconMarkup = renderIconSvgMarkup(InformationCircleIcon);
+      const lockIconMarkup = renderIconSvgMarkup(LockIcon);
+      expect(infoIconMarkup).not.toBe("");
+      expect(lockIconMarkup).not.toBe("");
+      expect(infoIconMarkup).not.toBe(lockIconMarkup);
+
       const expectedPausedNotice =
         lang === "zh-CN"
-          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx
-              .shieldVolatileNoticePaused
-          : "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay strictly in volatile local RAM and are never logged or written to disk.";
+          ? "\u4fdd\u62a4\u5df2\u6682\u505c\uff0c\u65b0\u8bf7\u6c42\u5c06\u6309\u539f\u6587\u76f4\u53d1\u4e91\u7aef\u3002\u6b64\u524d\u5df2\u6682\u5b58\u7684\u672c\u8f6e\u5bf9\u7167\u8bb0\u5f55\u4ec5\u7559\u5728\u6613\u5931\u672c\u673a\u5185\u5b58\u4e2d\uff0c\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
+          : "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay in volatile local RAM only and are never logged or written to disk.";
       const expectedActiveNotice =
         lang === "zh-CN"
-          ? zhCN.privacyRouter.shieldVolatileNotice
+          ? "\u654f\u611f\u539f\u6587\u4ec5\u6682\u5b58\u5728\u672c\u673a\u5185\u5b58\u4e2d\uff0c\u5173\u95ed\u5373\u6e05\u9664\uff0c\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
           : "Raw secrets stay strictly in volatile local RAM and are never logged or written to disk.";
 
       const { rerender } = render(
@@ -556,10 +635,30 @@ describe("PrivacyAirlockSettingsPanel", () => {
         '[data-privacy-volatile-notice="paused"]',
       ) as HTMLElement;
       expect(pausedNotice).not.toBeNull();
-      expect(pausedNotice).toHaveTextContent(expectedPausedNotice);
+      const pausedText = pausedNotice.textContent ?? "";
+      expect(pausedText).toBe(expectedPausedNotice);
       expect(screen.queryByText(expectedActiveNotice)).toBeNull();
-      const pausedIcon = pausedNotice.querySelector("svg");
+      if (lang === "zh-CN") {
+        expect(pausedText).toContain("\u4fdd\u62a4\u5df2\u6682\u505c");
+        expect(pausedText).toContain("\u539f\u6587");
+        expect(pausedText).toContain("\u672c\u673a\u5185\u5b58");
+        expect(pausedText).toContain(
+          "\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7",
+        );
+        // Never promise clearing on window close or mode switch.
+        expect(pausedText).not.toContain("\u5173\u95ed\u5373\u6e05\u9664");
+        expect(pausedText).not.toContain("\u5173\u7a97");
+        expect(pausedText).not.toContain("\u81ea\u52a8\u6e05\u9664");
+      } else {
+        expect(pausedText).not.toMatch(
+          /clear(?:ed)? on close|auto(?:matically)? clear|cleared when/i,
+        );
+      }
+
+      const pausedIcon = pausedNotice.querySelector("svg") as SVGElement;
       expect(pausedIcon).not.toBeNull();
+      expect(pausedIcon.innerHTML).toBe(infoIconMarkup);
+      expect(pausedIcon.innerHTML).not.toBe(lockIconMarkup);
       expect(pausedIcon).toHaveClass("text-muted-foreground");
       expect(pausedIcon).not.toHaveClass("text-app-success");
 
@@ -582,9 +681,12 @@ describe("PrivacyAirlockSettingsPanel", () => {
         expect(activeNotice).not.toBeNull();
         expect(activeNotice).toHaveTextContent(expectedActiveNotice);
         expect(screen.queryByText(expectedPausedNotice)).toBeNull();
-        const activeIcon = activeNotice.querySelector("svg");
+        const activeIcon = activeNotice.querySelector("svg") as SVGElement;
         expect(activeIcon).not.toBeNull();
+        expect(activeIcon.innerHTML).toBe(lockIconMarkup);
+        expect(activeIcon.innerHTML).not.toBe(infoIconMarkup);
         expect(activeIcon).toHaveClass("text-app-success");
+        expect(activeIcon).not.toHaveClass("text-muted-foreground");
       }
     },
   );

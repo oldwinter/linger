@@ -204,6 +204,6 @@ export const privacyPausedBadgeStrings = defineMessages(
     hotLlmPausedBadge: "Protection paused",
     shieldPaused: "Paused",
     shieldVolatileNoticePaused:
-      "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay strictly in volatile local RAM and are never logged or written to disk.",
+      "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay in volatile local RAM only and are never logged or written to disk.",
   },
 );

@@ -725,20 +725,19 @@ describe("PrivacyRouterPage", () => {
 
       const expectedPausedHotBadge =
         lang === "zh-CN"
-          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx.hotLlmPausedBadge
+          ? "\u4fdd\u62a4\u5df2\u6682\u505c"
           : "Protection paused";
       const unexpectedColdBadge =
         lang === "zh-CN"
-          ? zhCN.privacyRouter.hotLlmColdBadge
+          ? "\u65e0\u5e38\u9a7b\u70ed\u6a21\u578b \u00b7 \u4ec5 L1 \u89c4\u5219\u751f\u6548"
           : "No hot model loaded · L1 rules active";
       const expectedPausedNotice =
         lang === "zh-CN"
-          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx
-              .shieldVolatileNoticePaused
-          : "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay strictly in volatile local RAM and are never logged or written to disk.";
+          ? "\u4fdd\u62a4\u5df2\u6682\u505c\uff0c\u65b0\u8bf7\u6c42\u5c06\u6309\u539f\u6587\u76f4\u53d1\u4e91\u7aef\u3002\u6b64\u524d\u5df2\u6682\u5b58\u7684\u672c\u8f6e\u5bf9\u7167\u8bb0\u5f55\u4ec5\u7559\u5728\u6613\u5931\u672c\u673a\u5185\u5b58\u4e2d\uff0c\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
+          : "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay in volatile local RAM only and are never logged or written to disk.";
       const unexpectedActiveNotice =
         lang === "zh-CN"
-          ? zhCN.privacyRouter.shieldVolatileNotice
+          ? "\u654f\u611f\u539f\u6587\u4ec5\u6682\u5b58\u5728\u672c\u673a\u5185\u5b58\u4e2d\uff0c\u5173\u95ed\u5373\u6e05\u9664\uff0c\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
           : "Raw secrets stay strictly in volatile local RAM and are never logged or written to disk.";
 
       await waitFor(() => {
@@ -759,8 +758,15 @@ describe("PrivacyRouterPage", () => {
         '[data-privacy-volatile-notice="paused"]',
       ) as HTMLElement;
       expect(volatileNotice).not.toBeNull();
-      expect(volatileNotice).toHaveTextContent(expectedPausedNotice);
+      const noticeText = volatileNotice.textContent ?? "";
+      expect(noticeText).toBe(expectedPausedNotice);
+      if (lang === "zh-CN") {
+        expect(noticeText).not.toContain("\u5173\u95ed\u5373\u6e05\u9664");
+      }
       expect(screen.queryByText(unexpectedActiveNotice)).toBeNull();
+      expect(volatileNotice.querySelector("svg")).toHaveClass(
+        "text-muted-foreground",
+      );
       expect(volatileNotice.querySelector("svg")).not.toHaveClass(
         "text-app-success",
       );

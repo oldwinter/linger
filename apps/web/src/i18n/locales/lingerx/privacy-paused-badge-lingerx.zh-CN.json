@@ -2,6 +2,6 @@
   "privacyPausedBadgeLingerx": {
     "hotLlmPausedBadge": "保护已暂停",
     "shieldPaused": "已暂停",
-    "shieldVolatileNoticePaused": "保护已暂停，新请求将按原文直发云端。仅已暂存的本轮映射留在易失本机内存中，关闭即清除，绝不写入硬盘或日志。"
+    "shieldVolatileNoticePaused": "保护已暂停，新请求将按原文直发云端。此前已暂存的本轮对照记录仅留在易失本机内存中，绝不写入硬盘或日志。"
   }
 }
