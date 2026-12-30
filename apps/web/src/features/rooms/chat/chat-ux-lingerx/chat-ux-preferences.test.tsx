@@ -786,4 +786,310 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
       clearRoomComposerMetrics(emptyTa);
     }
   });
+
+  it("R10 Item 3: pins initial auto height range across round-trip drag, reverse out-of-bounds, and Escape without persisting bogus 72 or 341", () => {
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn(() => ({
+        addEventListener: vi.fn(),
+        matches: false,
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    function DragAutoHarness({
+      autoRenderedHeight,
+    }: {
+      readonly autoRenderedHeight: number;
+    }) {
+      const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+      const viewport = useComposerResizeViewport(true, textareaRef);
+      return (
+        <div>
+          <ComposerResizeHandle textareaRef={textareaRef} viewport={viewport} />
+          <textarea
+            aria-label="Draft"
+            data-testid="r10-drag-ta"
+            ref={textareaRef}
+            style={{
+              height: `${viewport.customHeight ?? autoRenderedHeight}px`,
+            }}
+          />
+        </div>
+      );
+    }
+
+    // 1) 1280x800 empty auto draft (40px): up 3px -> back to start, reverse out-of-bounds,
+    //    Escape cancel, and real drag higher (120px) + remount custom persistence.
+    writeComposerCustomHeight(null);
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 800,
+    });
+    render(<DragAutoHarness autoRenderedHeight={40} />);
+    const taEmpty = screen.getByTestId<HTMLTextAreaElement>("r10-drag-ta");
+    const handleEmpty = screen.getByTestId("composer-resize-handle");
+    vi.spyOn(taEmpty, "getBoundingClientRect").mockImplementation(() => {
+      const h = Number.parseFloat(taEmpty.style.height) || 40;
+      return new DOMRect(0, 0, 720, h);
+    });
+    try {
+      act(() => {
+        publishRoomComposerAvailableHeight(taEmpty, 586);
+        publishRoomComposerEditorHeight(taEmpty, 40);
+      });
+      // Up 3px then back to start: aria-valuemin stays pinned at 40, restores auto 40, never persists 72!
+      fireEvent.pointerDown(handleEmpty, {
+        button: 0,
+        clientY: 700,
+        pointerId: 11,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleEmpty, {
+        clientY: 697,
+        pointerId: 11,
+        pointerType: "mouse",
+      });
+      expect(handleEmpty).toHaveAttribute("aria-valuemin", "40");
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "72");
+      fireEvent.pointerMove(handleEmpty, {
+        clientY: 700,
+        pointerId: 11,
+        pointerType: "mouse",
+      });
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "40");
+      fireEvent.pointerUp(handleEmpty, {
+        clientY: 700,
+        pointerId: 11,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handleEmpty).toHaveAttribute("aria-valuemin", "40");
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "40");
+
+      // Up 3px -> reverse out-of-bounds down 20px -> release: still auto 40, nothing persisted!
+      fireEvent.pointerDown(handleEmpty, {
+        button: 0,
+        clientY: 700,
+        pointerId: 12,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleEmpty, {
+        clientY: 697,
+        pointerId: 12,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleEmpty, {
+        clientY: 720,
+        pointerId: 12,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerUp(handleEmpty, {
+        clientY: 720,
+        pointerId: 12,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "40");
+
+      // Up 20px -> Escape -> restores auto 40 without persisting!
+      fireEvent.pointerDown(handleEmpty, {
+        button: 0,
+        clientY: 700,
+        pointerId: 13,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleEmpty, {
+        clientY: 680,
+        pointerId: 13,
+        pointerType: "mouse",
+      });
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "72");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "40");
+
+      // Genuine drag up 80px (40 + 80 = 120px) commits 120px cleanly!
+      fireEvent.pointerDown(handleEmpty, {
+        button: 0,
+        clientY: 700,
+        pointerId: 14,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleEmpty, {
+        clientY: 620,
+        pointerId: 14,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerUp(handleEmpty, {
+        clientY: 620,
+        pointerId: 14,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBe(120);
+      expect(handleEmpty).toHaveAttribute("aria-valuemin", "72");
+      expect(handleEmpty).toHaveAttribute("aria-valuenow", "120");
+    } finally {
+      clearRoomComposerMetrics(taEmpty);
+    }
+
+    // 2) 1280x620 long auto draft (400px, max=341): down 59 -> 60 -> back to start,
+    //    reverse out-of-bounds up +20px, Escape cancel, and real drag down to 300px!
+    cleanup();
+    writeComposerCustomHeight(null);
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 620,
+    });
+    render(<DragAutoHarness autoRenderedHeight={400} />);
+    const taLong = screen.getByTestId<HTMLTextAreaElement>("r10-drag-ta");
+    const handleLong = screen.getByTestId("composer-resize-handle");
+    vi.spyOn(taLong, "getBoundingClientRect").mockImplementation(() => {
+      const h = Number.parseFloat(taLong.style.height) || 400;
+      return new DOMRect(0, 0, 720, h);
+    });
+    try {
+      act(() => {
+        publishRoomComposerAvailableHeight(taLong, 406);
+        publishRoomComposerEditorHeight(taLong, 400);
+      });
+      fireEvent.pointerDown(handleLong, {
+        button: 0,
+        clientY: 200,
+        pointerId: 21,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleLong, {
+        clientY: 259,
+        pointerId: 21,
+        pointerType: "mouse",
+      });
+      expect(handleLong).toHaveAttribute("aria-valuenow", "400");
+      expect(handleLong).toHaveAttribute("aria-valuemax", "400");
+      fireEvent.pointerMove(handleLong, {
+        clientY: 260,
+        pointerId: 21,
+        pointerType: "mouse",
+      });
+      expect(handleLong).toHaveAttribute("aria-valuenow", "340");
+      expect(handleLong).toHaveAttribute("aria-valuemax", "400");
+      fireEvent.pointerMove(handleLong, {
+        clientY: 200,
+        pointerId: 21,
+        pointerType: "mouse",
+      });
+      expect(handleLong).toHaveAttribute("aria-valuenow", "400");
+      fireEvent.pointerUp(handleLong, {
+        clientY: 200,
+        pointerId: 21,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handleLong).toHaveAttribute("aria-valuemax", "400");
+      expect(handleLong).toHaveAttribute("aria-valuenow", "400");
+
+      // Down 60 -> reverse out-of-bounds up 20 -> release: still auto 400, no bogus 341!
+      fireEvent.pointerDown(handleLong, {
+        button: 0,
+        clientY: 200,
+        pointerId: 22,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleLong, {
+        clientY: 260,
+        pointerId: 22,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleLong, {
+        clientY: 180,
+        pointerId: 22,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerUp(handleLong, {
+        clientY: 180,
+        pointerId: 22,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handleLong).toHaveAttribute("aria-valuenow", "400");
+
+      // Down 60 -> Escape -> restores auto 400 without persisting!
+      fireEvent.pointerDown(handleLong, {
+        button: 0,
+        clientY: 200,
+        pointerId: 23,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleLong, {
+        clientY: 260,
+        pointerId: 23,
+        pointerType: "mouse",
+      });
+      expect(handleLong).toHaveAttribute("aria-valuenow", "340");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(readComposerCustomHeight()).toBeNull();
+      expect(handleLong).toHaveAttribute("aria-valuenow", "400");
+
+      // Genuine drag down 100px (400 - 100 = 300px) commits 300px and survives remount!
+      fireEvent.pointerDown(handleLong, {
+        button: 0,
+        clientY: 200,
+        pointerId: 24,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleLong, {
+        clientY: 300,
+        pointerId: 24,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerUp(handleLong, {
+        clientY: 300,
+        pointerId: 24,
+        pointerType: "mouse",
+      });
+      expect(readComposerCustomHeight()).toBe(300);
+      expect(handleLong).toHaveAttribute("aria-valuemax", "341");
+      expect(handleLong).toHaveAttribute("aria-valuenow", "300");
+    } finally {
+      clearRoomComposerMetrics(taLong);
+    }
+
+    // Restart/remount preserves persisted custom 300px and Escape restores 300px cleanly.
+    cleanup();
+    render(<DragAutoHarness autoRenderedHeight={400} />);
+    const taRemount = screen.getByTestId<HTMLTextAreaElement>("r10-drag-ta");
+    const handleRemount = screen.getByTestId("composer-resize-handle");
+    vi.spyOn(taRemount, "getBoundingClientRect").mockImplementation(() => {
+      const h = Number.parseFloat(taRemount.style.height) || 300;
+      return new DOMRect(0, 0, 720, h);
+    });
+    try {
+      act(() => {
+        publishRoomComposerAvailableHeight(taRemount, 406);
+        publishRoomComposerEditorHeight(taRemount, 300);
+      });
+      expect(handleRemount).toHaveAttribute("aria-valuenow", "300");
+      fireEvent.pointerDown(handleRemount, {
+        button: 0,
+        clientY: 200,
+        pointerId: 25,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handleRemount, {
+        clientY: 250,
+        pointerId: 25,
+        pointerType: "mouse",
+      });
+      expect(handleRemount).toHaveAttribute("aria-valuenow", "250");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(readComposerCustomHeight()).toBe(300);
+      expect(handleRemount).toHaveAttribute("aria-valuenow", "300");
+    } finally {
+      clearRoomComposerMetrics(taRemount);
+    }
+  });
 });

@@ -35,6 +35,7 @@ import {
   getComposerActiveDragHeight,
   isMainRoomComposerTextarea,
   observeComposerViewportBudget,
+  previewStripNeedsAllocationSync,
   publishRoomComposerAvailableHeight,
   publishRoomComposerEditorHeight,
   recordComposerUncompressedDockVarHeight,
@@ -324,6 +325,9 @@ export function useComposerTextarea({
     text: visibleBody,
     textareaRef,
   });
+  const attachmentLayoutKey = selectedFiles
+    .map((item) => `${item.clientId}:${item.status}`)
+    .join("|");
   useComposerTextareaLayout(
     body,
     bodyRef,
@@ -333,6 +337,7 @@ export function useComposerTextarea({
     highlightContentRef,
     voiceModeEntered,
     customHeight,
+    attachmentLayoutKey,
   );
 }
 
@@ -355,6 +360,7 @@ function useComposerTextareaLayout(
   highlightContentRef: RefObject<HTMLDivElement | null>,
   voiceModeActive = false,
   customHeight: number | null = null,
+  attachmentLayoutKey = "",
 ) {
   const customHeightRef = useRef(customHeight);
   useLayoutEffect(() => {
@@ -410,6 +416,10 @@ function useComposerTextareaLayout(
       const nextInterface = readInterface();
       const nextCssMax = readCssMaxHeight();
       const nextBudget = computeComposerViewportBudget(textarea);
+      const previewStrip =
+        textarea
+          .closest<HTMLElement>(".message-composer-box")
+          ?.querySelector<HTMLElement>('[role="region"]') ?? null;
       if (
         nextWidth === observedWidth &&
         nextInterface === observedInterface &&
@@ -417,7 +427,11 @@ function useComposerTextareaLayout(
         (nextBudget?.availableHeight ?? null) === observedAvailable &&
         (nextBudget?.availableHeightWithoutSafeSlot ?? null) ===
           observedAvailableWithoutSafeSlot &&
-        (nextBudget?.rawAvailableHeight ?? null) === observedRawAvailable
+        (nextBudget?.rawAvailableHeight ?? null) === observedRawAvailable &&
+        !previewStripNeedsAllocationSync(
+          previewStrip,
+          nextBudget ? nextBudget.allocation : null,
+        )
       ) {
         return;
       }
@@ -431,6 +445,10 @@ function useComposerTextareaLayout(
             const nextCssMax = readCssMaxHeight();
             const nextInterface = readInterface();
             const nextBudget = computeComposerViewportBudget(textarea);
+            const previewStrip =
+              textarea
+                .closest<HTMLElement>(".message-composer-box")
+                ?.querySelector<HTMLElement>('[role="region"]') ?? null;
             if (
               entry.contentRect.width === observedWidth &&
               nextCssMax === observedCssMax &&
@@ -438,7 +456,12 @@ function useComposerTextareaLayout(
               (nextBudget?.availableHeight ?? null) === observedAvailable &&
               (nextBudget?.availableHeightWithoutSafeSlot ?? null) ===
                 observedAvailableWithoutSafeSlot &&
-              (nextBudget?.rawAvailableHeight ?? null) === observedRawAvailable
+              (nextBudget?.rawAvailableHeight ?? null) ===
+                observedRawAvailable &&
+              !previewStripNeedsAllocationSync(
+                previewStrip,
+                nextBudget ? nextBudget.allocation : null,
+              )
             ) {
               return;
             }
@@ -501,6 +524,7 @@ function useComposerTextareaLayout(
       pendingCaretRef.current = null;
     }
   }, [
+    attachmentLayoutKey,
     body,
     bodyRef,
     customHeight,

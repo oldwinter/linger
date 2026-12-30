@@ -1,4 +1,8 @@
 import { isMainRoomComposerTextarea } from "./composer-live-metrics";
+import {
+  getAppliedPreviewMarginSaved,
+  measureNaturalPreviewStripHeight,
+} from "./composer-preview-allocation";
 
 export {
   AUTO_COMPOSER_MAX_HEIGHT_PX,
@@ -14,6 +18,11 @@ export {
   subscribeRoomComposerAvailableHeight,
   subscribeRoomComposerEditorHeight,
 } from "./composer-live-metrics";
+export {
+  applyPreviewStripAllocation,
+  getTrackedConstrainedPreviewItemCount,
+  previewStripNeedsAllocationSync,
+} from "./composer-preview-allocation";
 
 const FALLBACK_MIN_LINE_HEIGHT_PX = 20;
 const COMPACT_VERTICAL_PADDING_PX = 4;
@@ -57,25 +66,11 @@ interface UncompressedComposerRecord {
   readonly withoutSafeSlotDockVarHeight: number;
 }
 
-interface NaturalPreviewRecord {
-  readonly childCount: number;
-  readonly height: number;
-}
-
 const uncompressedVarHeightByTextarea = new WeakMap<
   HTMLTextAreaElement,
   UncompressedComposerRecord
 >();
 const appliedDockPaddingSavedByDock = new WeakMap<HTMLElement, number>();
-const appliedPreviewMarginSavedByStrip = new WeakMap<HTMLElement, number>();
-const naturalPreviewHeightByStrip = new WeakMap<
-  HTMLElement,
-  NaturalPreviewRecord
->();
-const constrainedPreviewItemsByStrip = new WeakMap<
-  HTMLElement,
-  Set<HTMLElement>
->();
 
 function parsePx(value: string | null | undefined): number {
   if (!value) return 0;
@@ -215,108 +210,6 @@ export function setCompactDockPadding(
     appliedDockPaddingSavedByDock.set(dock, saved);
     dock.style.paddingTop = `${nextTop}px`;
     dock.style.paddingBottom = `${nextBottom}px`;
-  }
-}
-
-function restorePreviewStripChildren(previewStrip: HTMLElement): void {
-  const tracked = constrainedPreviewItemsByStrip.get(previewStrip);
-  if (tracked) {
-    for (const item of tracked) {
-      item.style.height = "";
-      for (const img of item.querySelectorAll<HTMLImageElement>("img")) {
-        img.style.minWidth = "";
-      }
-    }
-    tracked.clear();
-    constrainedPreviewItemsByStrip.delete(previewStrip);
-  }
-  naturalPreviewHeightByStrip.delete(previewStrip);
-}
-
-/**
- * Applies or clears compact preview constraints while synchronizing child item
- * heights and recording the exact natural height and margin saved so
- * `computeComposerViewportBudget` remains invariant and controls stay 100%
- * visible without vertical clipping.
- */
-export function applyPreviewStripAllocation(
-  previewStrip: HTMLElement | null,
-  allocation: ComposerDockAllocation | null,
-): void {
-  if (!previewStrip) return;
-  const win = previewStrip.ownerDocument.defaultView;
-  if (!allocation) {
-    if (previewStrip.style.maxHeight) {
-      previewStrip.style.maxHeight = "";
-      previewStrip.style.overflowY = "";
-    }
-    restorePreviewStripChildren(previewStrip);
-    if (appliedPreviewMarginSavedByStrip.has(previewStrip)) {
-      previewStrip.style.marginBottom = "";
-      appliedPreviewMarginSavedByStrip.delete(previewStrip);
-    }
-    return;
-  }
-
-  if (allocation.previewMarginBottom !== null) {
-    if (!appliedPreviewMarginSavedByStrip.has(previewStrip)) {
-      const naturalMargin = Math.max(
-        0,
-        parsePx(win?.getComputedStyle(previewStrip).marginBottom),
-      );
-      const saved = Math.max(0, naturalMargin - allocation.previewMarginBottom);
-      if (saved > 0) {
-        appliedPreviewMarginSavedByStrip.set(previewStrip, saved);
-        previewStrip.style.marginBottom = `${allocation.previewMarginBottom}px`;
-      }
-    }
-  } else if (appliedPreviewMarginSavedByStrip.has(previewStrip)) {
-    previewStrip.style.marginBottom = "";
-    appliedPreviewMarginSavedByStrip.delete(previewStrip);
-  }
-
-  if (allocation.previewMaxHeight !== null) {
-    const targetHeight = allocation.previewMaxHeight;
-    const childCount = previewStrip.childElementCount;
-    const existingNatural = naturalPreviewHeightByStrip.get(previewStrip);
-    if (!existingNatural || existingNatural.childCount !== childCount) {
-      const rectHeight = previewStrip.getBoundingClientRect().height;
-      const scrollDelta = Math.max(
-        0,
-        previewStrip.scrollHeight - previewStrip.clientHeight,
-      );
-      const measuredNatural = Math.ceil(rectHeight + scrollDelta);
-      if (measuredNatural > targetHeight) {
-        naturalPreviewHeightByStrip.set(previewStrip, {
-          childCount,
-          height: measuredNatural,
-        });
-      }
-    }
-
-    previewStrip.style.maxHeight = `${targetHeight}px`;
-    previewStrip.style.overflowY = "auto";
-
-    let tracked = constrainedPreviewItemsByStrip.get(previewStrip);
-    if (!tracked) {
-      tracked = new Set<HTMLElement>();
-      constrainedPreviewItemsByStrip.set(previewStrip, tracked);
-    }
-    const minImgWidth = `${Math.max(24, targetHeight - 2)}px`;
-    for (const child of Array.from(previewStrip.children)) {
-      if (!(child instanceof HTMLElement)) continue;
-      child.style.height = `${targetHeight}px`;
-      for (const img of child.querySelectorAll<HTMLImageElement>("img")) {
-        img.style.minWidth = minImgWidth;
-      }
-      tracked.add(child);
-    }
-  } else {
-    if (previewStrip.style.maxHeight) {
-      previewStrip.style.maxHeight = "";
-      previewStrip.style.overflowY = "";
-    }
-    restorePreviewStripChildren(previewStrip);
   }
 }
 
@@ -711,15 +604,12 @@ export function computeComposerViewportBudget(
       0,
       previewStrip.scrollHeight - previewStrip.clientHeight,
     );
-    const measuredNaturalPreview = Math.ceil(pRect.height + previewScrollDelta);
-    const cachedNatural = naturalPreviewHeightByStrip.get(previewStrip);
-    naturalPreviewHeight =
-      previewStrip.style.maxHeight &&
-      cachedNatural &&
-      cachedNatural.childCount === previewStrip.childElementCount
-        ? Math.max(cachedNatural.height, measuredNaturalPreview)
-        : measuredNaturalPreview;
-    const savedMargin = appliedPreviewMarginSavedByStrip.get(previewStrip) ?? 0;
+    naturalPreviewHeight = measureNaturalPreviewStripHeight(
+      previewStrip,
+      pRect.height,
+      previewScrollDelta,
+    );
+    const savedMargin = getAppliedPreviewMarginSaved(previewStrip);
     naturalPreviewMargin = Math.ceil(
       currentMarginTop + currentMarginBottom + savedMargin,
     );
@@ -903,6 +793,13 @@ export function observeComposerViewportBudget(
               record.target.closest(".message-composer-editor")
             ) {
               continue;
+            }
+            if (
+              record.target instanceof Element &&
+              dock.contains(record.target)
+            ) {
+              relevant = true;
+              break;
             }
             for (const added of record.addedNodes) {
               if (nodeAffectsComposerBudget(added, dock, textarea)) {

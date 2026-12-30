@@ -59,13 +59,15 @@ export function useComposerResizeViewport(
       enabled ? subscribeRoomComposerAvailableHeight(listener) : () => {},
     [enabled],
   );
-  const getAvailableSnapshot = useCallback(
-    () =>
-      enabled
-        ? getRoomComposerAvailableHeightSnapshot(textareaRef?.current ?? null)
-        : null,
-    [enabled, textareaRef],
-  );
+  const getAvailableSnapshot = useCallback(() => {
+    if (!enabled) return null;
+    if (textareaRef !== undefined) {
+      return textareaRef.current
+        ? getRoomComposerAvailableHeightSnapshot(textareaRef.current)
+        : null;
+    }
+    return getRoomComposerAvailableHeightSnapshot();
+  }, [enabled, textareaRef]);
   const roomAvailableHeight = useSyncExternalStore(
     subscribeAvailable,
     getAvailableSnapshot,

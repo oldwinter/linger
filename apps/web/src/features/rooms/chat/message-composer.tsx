@@ -899,7 +899,7 @@ function useMessageComposer(
       ),
     [draft.highlightContentRef, draft.textareaRef],
   );
-  const resize = useComposerResizeViewport(resizeEnabled);
+  const resize = useComposerResizeViewport(resizeEnabled, draft.textareaRef);
   useComposerTextarea({
     blockQuote,
     submitDraft: sending.send,

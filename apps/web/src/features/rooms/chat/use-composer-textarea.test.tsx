@@ -1,4 +1,11 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { type ReactNode, useLayoutEffect, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -14,7 +21,9 @@ import {
   getComposerSafeSlotCompression,
   getRoomComposerAvailableHeightSnapshot,
   getRoomComposerEditorHeightSnapshot,
+  getTrackedConstrainedPreviewItemCount,
 } from "./composer-viewport-budget";
+import { MessageComposer } from "./message-composer";
 import { useComposerTextarea } from "./use-composer-textarea";
 
 function TestComposerHost({
@@ -1009,5 +1018,310 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     expect(textarea.style.overflowY).toBe("auto");
     expect(textarea.style.maxHeight).toBe("400px");
     expect(box.dataset.multiline).toBe("true");
+  });
+
+  it("R10 Item 1: syncs 2 -> 1 -> 2 dynamic preview replacement & uploading -> ready transitions at identical budget and prunes removed nodes across 5 rounds", async () => {
+    let surfaceHeight = 294;
+    const { getByTestId } = render(
+      <div className="app-work-surface" data-testid="work-surface">
+        <div className="contents" data-arrival-top-slot="">
+          <aside
+            className="another-me-arrived-safe-slot"
+            data-safe-slot="top"
+            data-testid="another-me-arrived-banner"
+          />
+        </div>
+        <div className="app-page-card">
+          <main className="app-room-surface" data-testid="room-surface">
+            <header className="room-header" data-testid="room-header" />
+            <div className="room-chat-column">
+              <div className="room-timeline" data-testid="room-timeline" />
+              <div className="room-composer-dock" data-testid="composer-dock">
+                <TestComposerHost
+                  body={"Line ".repeat(30)}
+                  previewSlot={
+                    <div
+                      aria-label="Pending attachments"
+                      data-testid="preview-region"
+                      role="region"
+                      style={{ marginBottom: "8px" }}
+                    />
+                  }
+                />
+              </div>
+            </div>
+          </main>
+        </div>
+      </div>,
+    );
+
+    const workSurface = getByTestId("work-surface");
+    const safeSlot = getByTestId("another-me-arrived-banner");
+    const roomSurface = getByTestId("room-surface");
+    const header = getByTestId("room-header");
+    const dock = getByTestId("composer-dock");
+    const previewRegion = getByTestId("preview-region");
+    const textarea = screen.getByTestId<HTMLTextAreaElement>("composer-ta");
+
+    const makePreviewItem = (id: string, ready: boolean) => {
+      const item = document.createElement("div");
+      item.dataset.testid = id;
+      if (ready) {
+        const btn = document.createElement("button");
+        const img = document.createElement("img");
+        img.src = `blob:${id}`;
+        btn.appendChild(img);
+        item.appendChild(btn);
+      } else {
+        const span = document.createElement("span");
+        span.textContent = "uploading";
+        item.appendChild(span);
+      }
+      vi.spyOn(item, "getBoundingClientRect").mockImplementation(() => {
+        const explicitH = Number.parseFloat(item.style.height);
+        if (explicitH > 0) return rect(0, explicitH, 110);
+        return rect(0, item.querySelector("img") ? 40 : 28, 110);
+      });
+      return item;
+    };
+
+    const firstItem = makePreviewItem("item-0", true);
+    let secondItem = makePreviewItem("item-1", true);
+    previewRegion.appendChild(firstItem);
+    previewRegion.appendChild(secondItem);
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 140,
+    });
+    vi.spyOn(workSurface, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, surfaceHeight, 420),
+    );
+    vi.spyOn(safeSlot, "getBoundingClientRect").mockReturnValue(
+      rect(0, 45, 420),
+    );
+    vi.spyOn(roomSurface, "getBoundingClientRect").mockImplementation(() =>
+      rect(45, surfaceHeight - 45, 420),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+      rect(45, 56, 420),
+    );
+    vi.spyOn(previewRegion, "getBoundingClientRect").mockImplementation(() => {
+      const h = Number.parseFloat(previewRegion.style.maxHeight) || 40;
+      return rect(0, h, 360);
+    });
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 20;
+      const pH = Number.parseFloat(previewRegion.style.maxHeight) || 40;
+      const pMb = previewRegion.style.marginBottom
+        ? Number.parseFloat(previewRegion.style.marginBottom)
+        : 8;
+      const total = 86 + pH + pMb + taH;
+      return rect(surfaceHeight - total, total, 420);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 20;
+      return rect(0, taH, 360);
+    });
+
+    fireEvent(window, new Event("resize"));
+    expect(previewRegion.style.maxHeight).toBe("35px");
+    expect(firstItem.style.height).toBe("35px");
+    expect(secondItem.style.height).toBe("35px");
+    expect(getTrackedConstrainedPreviewItemCount(previewRegion)).toBe(2);
+
+    // Run 5 rounds of 2 -> 1 -> 2 replacement (including uploading -> ready in-place
+    // DOM transition on the reused node) WITHOUT typing or resizing the viewport!
+    const removedNodes: HTMLElement[] = [];
+    for (let round = 1; round <= 5; round += 1) {
+      const removed = secondItem;
+      removedNodes.push(removed);
+      await act(async () => {
+        removed.remove();
+      });
+      await waitFor(() => {
+        expect(getTrackedConstrainedPreviewItemCount(previewRegion)).toBe(1);
+      });
+      // Detached node must have its inline overrides cleared cleanly.
+      expect(removed.style.height).toBe("");
+      expect(removed.querySelector("img")?.style.minWidth).toBe("");
+
+      // Mount replacement as uploading (28px, no img), then transition in-place to ready (40px, img).
+      const replacement = makePreviewItem(`item-r${round}`, false);
+      await act(async () => {
+        previewRegion.appendChild(replacement);
+      });
+      await act(async () => {
+        replacement.innerHTML = "";
+        const btn = document.createElement("button");
+        const img = document.createElement("img");
+        img.src = `blob:ready-r${round}`;
+        btn.appendChild(img);
+        replacement.appendChild(btn);
+      });
+      await waitFor(() => {
+        expect(replacement.style.height).toBe("35px");
+        expect(replacement.querySelector("img")?.style.minWidth).toBe("33px");
+      });
+      expect(getTrackedConstrainedPreviewItemCount(previewRegion)).toBe(2);
+      secondItem = replacement;
+    }
+
+    // After 5 rounds, ONLY the 2 currently live items are tracked and all 5 removed nodes remain clean.
+    expect(getTrackedConstrainedPreviewItemCount(previewRegion)).toBe(2);
+    for (const removed of removedNodes) {
+      expect(removed.style.height).toBe("");
+      expect(removed.querySelector("img")?.style.minWidth).toBe("");
+    }
+
+    // Expanding back to non-compact restores live nodes cleanly and empties the tracked set.
+    surfaceHeight = 300;
+    fireEvent(window, new Event("resize"));
+    expect(previewRegion.style.maxHeight).toBe("");
+    expect(firstItem.style.height).toBe("");
+    expect(secondItem.style.height).toBe("");
+    expect(secondItem.querySelector("img")?.style.minWidth).toBe("");
+    expect(getTrackedConstrainedPreviewItemCount(previewRegion)).toBe(0);
+  });
+
+  it("R10 Item 2: binds production MessageComposer resize viewport per textareaRef so dual main instances (180/330) update independently and stay isolated from Thread", async () => {
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 1000,
+    });
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn(() => ({
+        addEventListener: vi.fn(),
+        matches: false,
+        removeEventListener: vi.fn(),
+      })),
+    });
+    writeComposerCustomHeight(500);
+
+    let budgetA = 180;
+    let budgetB = 330;
+
+    const renderDual = (threadState: "none" | "disabled" | "enabled") => (
+      <div data-testid="dual-root">
+        <div className="app-work-surface" data-testid="work-a">
+          <div className="app-page-card">
+            <div className="app-room-surface" data-testid="room-a">
+              <header className="room-header" data-testid="header-a" />
+              <div className="room-chat-column">
+                <div className="room-composer-dock" data-testid="dock-a">
+                  <MessageComposer initialValue="Draft A" onSend={vi.fn()} />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="app-work-surface" data-testid="work-b">
+          <div className="app-page-card">
+            <div className="app-room-surface" data-testid="room-b">
+              <header className="room-header" data-testid="header-b" />
+              <div className="room-chat-column">
+                <div className="room-composer-dock" data-testid="dock-b">
+                  <MessageComposer initialValue="Draft B" onSend={vi.fn()} />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        {threadState !== "none" ? (
+          <aside className="panel-sidebar" data-open="true">
+            <div className="room-composer-dock" data-testid="thread-dock">
+              <MessageComposer
+                ariaLabel="Reply in thread"
+                disabled={threadState === "disabled"}
+                initialValue="Thread reply"
+                onSend={vi.fn()}
+              />
+            </div>
+          </aside>
+        ) : null}
+      </div>
+    );
+
+    const { getByTestId, rerender } = render(renderDual("none"));
+    const handles = await screen.findAllByTestId("composer-resize-handle");
+    expect(handles).toHaveLength(2);
+
+    const setupRoomGeometry = (suffix: "a" | "b", getBudget: () => number) => {
+      const work = getByTestId(`work-${suffix}`);
+      const room = getByTestId(`room-${suffix}`);
+      const header = getByTestId(`header-${suffix}`);
+      const dock = getByTestId(`dock-${suffix}`);
+      const ta = dock.querySelector<HTMLTextAreaElement>("textarea")!;
+      // surface = budget + 44 (header) + 100 (dock chrome)
+      vi.spyOn(work, "getBoundingClientRect").mockImplementation(() =>
+        rect(0, getBudget() + 144, 900),
+      );
+      vi.spyOn(room, "getBoundingClientRect").mockImplementation(() =>
+        rect(0, getBudget() + 144, 900),
+      );
+      vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+        rect(0, 44, 900),
+      );
+      vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+        const taH = Number.parseFloat(ta.style.height) || getBudget();
+        return rect(44, taH + 100, 900);
+      });
+      vi.spyOn(ta, "getBoundingClientRect").mockImplementation(() => {
+        const taH = Number.parseFloat(ta.style.height) || getBudget();
+        return rect(0, taH, 720);
+      });
+      return ta;
+    };
+
+    const taA = setupRoomGeometry("a", () => budgetA);
+    const taB = setupRoomGeometry("b", () => budgetB);
+    fireEvent(window, new Event("resize"));
+
+    await waitFor(() => {
+      expect(handles[0]).toHaveAttribute("aria-valuemax", "180");
+      expect(handles[1]).toHaveAttribute("aria-valuemax", "330");
+    });
+    expect(taA.style.maxHeight).toBe("180px");
+    expect(taB.style.maxHeight).toBe("330px");
+
+    // Independently update instance A (180 -> 220): instance B MUST remain 330!
+    budgetA = 220;
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      expect(handles[0]).toHaveAttribute("aria-valuemax", "220");
+    });
+    expect(handles[1]).toHaveAttribute("aria-valuemax", "330");
+    expect(taA.style.maxHeight).toBe("220px");
+    expect(taB.style.maxHeight).toBe("330px");
+
+    // Independently update instance B (330 -> 260): instance A MUST remain 220!
+    budgetB = 260;
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      expect(handles[1]).toHaveAttribute("aria-valuemax", "260");
+    });
+    expect(handles[0]).toHaveAttribute("aria-valuemax", "220");
+
+    // Mount Thread composer (disabled -> enabled -> unmounted): Thread mounts 0 resize handles
+    // and never disturbs either main Room instance's independent budget!
+    rerender(renderDual("disabled"));
+    expect(screen.getAllByTestId("composer-resize-handle")).toHaveLength(2);
+    expect(handles[0]).toHaveAttribute("aria-valuemax", "220");
+    expect(handles[1]).toHaveAttribute("aria-valuemax", "260");
+
+    rerender(renderDual("enabled"));
+    expect(screen.getAllByTestId("composer-resize-handle")).toHaveLength(2);
+    expect(handles[0]).toHaveAttribute("aria-valuemax", "220");
+    expect(handles[1]).toHaveAttribute("aria-valuemax", "260");
+
+    rerender(renderDual("none"));
+    fireEvent(window, new Event("resize"));
+    expect(handles[0]).toHaveAttribute("aria-valuemax", "220");
+    expect(handles[1]).toHaveAttribute("aria-valuemax", "260");
   });
 });
