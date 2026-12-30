@@ -208,10 +208,22 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(block, true, 0, false)...)
 			}
 		}
-		for _, subExpr := range extractPowerShellSubexpressions(seg.rawText) {
+		subExprs := extractPowerShellSubexpressions(seg.rawText)
+		var seenSub map[string]struct{}
+		if len(subExprs) > 8 {
+			seenSub = make(map[string]struct{}, min(len(subExprs), 64))
+		}
+		for _, subExpr := range subExprs {
 			peeledSub := peelOuterPowerShellSubexprWrappers(subExpr)
+			if seenSub != nil {
+				if _, dup := seenSub[peeledSub]; dup {
+					continue
+				}
+				seenSub[peeledSub] = struct{}{}
+			}
 			if depth >= maxWindowsCommandInspectDepth && strings.Contains(peeledSub, "$(") {
 				out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell subexpression nesting exceeded inspection depth"))
+				continue
 			}
 			if subCands, handled := resolveStructuredWindowsShellStringWithFallback(peeledSub, winShellDialectPowerShell, depth+1, false); handled {
 				out = append(out, subCands...)
@@ -282,6 +294,10 @@ func resolveStructuredWindowsShellStringWithFallback(raw string, dialect windows
 		raw = peelOuterPowerShellSubexprWrappers(normalizePowerShellCommandText(raw))
 		if strings.TrimSpace(raw) == "" {
 			return nil, false
+		}
+		remDepth := maxWindowsCommandInspectDepth - depth
+		if strings.Count(raw, "$(") > remDepth && powerShellNonPeelableSubexprDepth(raw) > remDepth {
+			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("PowerShell subexpression nesting exceeded inspection depth")}, true
 		}
 	}
 	var rule2AltCands []*permission.Desktop
@@ -772,16 +788,18 @@ func extractWindowsCommandArgCandidatesPlainWithFallback(raw string, isIndirect 
 	}
 	// Extract any unquoted Windows executable/shortcut paths containing spaces
 	// (e.g. `Start-Process C:\Program Files\1Password\1Password.exe`).
-	for _, match := range windowsEmbeddedPathPattern.FindAllString(raw, -1) {
-		out = append(out, windowsDesktopCandidatesFromResolvedPath(match, true)...)
-		if strings.Contains(match, "~") {
-			if longPath := strings.TrimSpace(windowsResolveLongPath(match)); longPath != "" && !strings.EqualFold(longPath, match) {
-				out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, true)...)
+	if strings.ContainsRune(raw, '.') && strings.ContainsAny(raw, `\/`) {
+		for _, match := range windowsEmbeddedPathPattern.FindAllString(raw, -1) {
+			out = append(out, windowsDesktopCandidatesFromResolvedPath(match, true)...)
+			if strings.Contains(match, "~") {
+				if longPath := strings.TrimSpace(windowsResolveLongPath(match)); longPath != "" && !strings.EqualFold(longPath, match) {
+					out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, true)...)
+				}
 			}
 		}
 	}
 
-	if isIndirect && windowsForfilesHexEscapePattern.MatchString(raw) {
+	if isIndirect && strings.ContainsRune(raw, '0') && strings.ContainsAny(raw, "xX") && windowsForfilesHexEscapePattern.MatchString(raw) {
 		decoded := decodeWindowsForfilesHexEscapes(raw)
 		if decoded != raw {
 			out = append(out, extractWindowsCommandArgCandidatesWithFallback(decoded, true, depth+1, allowTailFallback)...)

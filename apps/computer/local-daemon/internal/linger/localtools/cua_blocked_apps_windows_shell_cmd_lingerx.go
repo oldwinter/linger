@@ -108,7 +108,9 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 	var psMarks []uint8
 	if dialect == winShellDialectPowerShell {
 		raw = normalizePowerShellCommandText(raw)
-		psMarks = computePowerShellBracketMarks(raw)
+		if strings.ContainsAny(raw, ";|&\r\n") || strings.Contains(raw, "--%") {
+			psMarks = computePowerShellBracketMarks(raw)
+		}
 	}
 	var (
 		segments         []windowsShellSegment

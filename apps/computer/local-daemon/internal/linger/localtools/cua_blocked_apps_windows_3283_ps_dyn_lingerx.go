@@ -283,6 +283,9 @@ func analyzePowerShellInvokeItemRaw(rawSegment string, depth int, allowTailFallb
 }
 
 func findPowerShellDotNetProcessCall(raw string) (methodRest string, isStaticStart bool, ok bool) {
+	if !strings.Contains(raw, "::") {
+		return "", false, false
+	}
 	s := normalizePowerShellCommandText(raw)
 	low := asciiLowerString(s)
 	searchFrom := 0
@@ -389,6 +392,9 @@ func isWindowsPowerShellCimWmiCmdlet(raw string) bool {
 }
 
 func hasPowerShellWmiClassCreate(raw string) bool {
+	if !strings.ContainsRune(raw, '[') || !strings.ContainsRune(raw, '.') {
+		return false
+	}
 	low := asciiLowerString(normalizePowerShellCommandText(raw))
 	return strings.Contains(low, "[wmiclass]") && strings.Contains(low, ".create(")
 }

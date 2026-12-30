@@ -116,61 +116,93 @@ func extractWindowsPowerShellIEXArg(args []string) (string, bool) {
 	return unwrapped, true
 }
 
-// extractPowerShellSubexpressions extracts balanced `$(...)` subexpressions
-// outside single-quoted literals (PowerShell expands `$(...)` inside double quotes).
+type psSubexprOpenFrame struct {
+	start     int
+	isSubExpr bool
+	inQuote   byte
+}
+
+type psSubexprSpan struct {
+	start int
+	end   int
+}
+
+// extractPowerShellSubexpressions extracts outermost balanced `$(...)`
+// subexpressions in a single O(N) stack pass outside single-quoted literals
+// (PowerShell expands `$(...)` inside double quotes).
 func extractPowerShellSubexpressions(raw string) []string {
-	var out []string
-	inSingle := false
-	for i := 0; i < len(raw); i++ {
+	if !strings.Contains(raw, "$(") {
+		return nil
+	}
+	n := len(raw)
+	stack := make([]psSubexprOpenFrame, 1, 16)
+	var spans []psSubexprSpan
+	for i := 0; i < n; i++ {
 		ch := raw[i]
-		if inSingle {
+		cur := &stack[len(stack)-1]
+		if cur.inQuote == '\'' {
 			if ch == '\'' {
-				if i+1 < len(raw) && raw[i+1] == '\'' {
+				if i+1 < n && raw[i+1] == '\'' {
 					i++
 					continue
 				}
-				inSingle = false
+				cur.inQuote = 0
 			}
 			continue
 		}
-		if ch == '\'' {
-			inSingle = true
-			continue
-		}
-		if ch == '$' && i+1 < len(raw) && raw[i+1] == '(' {
-			depth := 1
-			start := i + 2
-			j := start
-			subQuote := byte(0)
-			for j < len(raw) && depth > 0 {
-				c := raw[j]
-				if subQuote != 0 {
-					if c == subQuote {
-						if j+1 < len(raw) && raw[j+1] == subQuote {
-							j += 2
-							continue
-						}
-						subQuote = 0
-					}
-					j++
+		if cur.inQuote == '"' {
+			if ch == '`' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == '"' {
+				if i+1 < n && raw[i+1] == '"' {
+					i++
 					continue
 				}
-				switch c {
-				case '\'', '"':
-					subQuote = c
-				case '(':
-					depth++
-				case ')':
-					depth--
-				}
-				j++
+				cur.inQuote = 0
+				continue
 			}
-			if depth == 0 {
-				if inner := strings.TrimSpace(raw[start : j-1]); inner != "" {
-					out = append(out, inner)
-				}
-				i = j - 1
+			if ch == '$' && i+1 < n && raw[i+1] == '(' {
+				stack = append(stack, psSubexprOpenFrame{start: i + 2, isSubExpr: true})
+				i++
 			}
+			continue
+		}
+		if ch == '`' && i+1 < n {
+			i++
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			cur.inQuote = ch
+		case '$':
+			if i+1 < n && raw[i+1] == '(' {
+				stack = append(stack, psSubexprOpenFrame{start: i + 2, isSubExpr: true})
+				i++
+			}
+		case '(':
+			stack = append(stack, psSubexprOpenFrame{start: i + 1, isSubExpr: false})
+		case ')':
+			if len(stack) > 1 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if top.isSubExpr {
+					for len(spans) > 0 && spans[len(spans)-1].start > top.start {
+						spans = spans[:len(spans)-1]
+					}
+					spans = append(spans, psSubexprSpan{start: top.start, end: i})
+				}
+			}
+		}
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(spans))
+	for _, sp := range spans {
+		if inner := strings.TrimSpace(raw[sp.start:sp.end]); inner != "" {
+			out = append(out, inner)
 		}
 	}
 	return out
