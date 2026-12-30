@@ -1,5 +1,5 @@
 {
-  "chatDividers": {
-    "noticeContextCompactedModel": "使用 {model} 完成长对话整理"
+  "compactionFallback": {
+    "noticeContextCompactedModel": "主模型暂时繁忙，已使用 {model} 完成长对话整理"
   }
 }

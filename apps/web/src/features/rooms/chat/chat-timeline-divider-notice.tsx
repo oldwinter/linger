@@ -19,6 +19,7 @@ import {
 import { runtimeModelLabel } from "../members/runtime-model-label";
 import { reasoningEffortLabel } from "../members/reasoning-effort-label";
 import { chatDividersMessages } from "./chat-dividers.messages";
+import { compactionFallbackMessages } from "./compaction-fallback.messages";
 
 type RoomNotice = NonNullable<TeamHubMessage["notice"]>;
 export type ContextCompactedNotice = Extract<
@@ -347,7 +348,7 @@ function ContextCompactedDivider({
           <span className="inline-flex min-w-0 items-center gap-1.5">
             <DividerDot />
             <span className="truncate">
-              {t(chatDividersMessages.noticeContextCompactedModel, {
+              {t(compactionFallbackMessages.noticeContextCompactedModel, {
                 model: modelLabel,
               })}
             </span>
