@@ -22,6 +22,8 @@ type pendingDeliverStart struct {
 	slot            string
 	phase           string
 	targetIsRoutine bool
+	result          string
+	emitStart       bool
 }
 
 type deliverStateSnap struct {
@@ -123,14 +125,14 @@ func openItemsFromLocks(dLocks []string) []string {
 
 // reconcileObservedLocksLocked builds the true chronological lock acquisition sequence across consecutive
 // SQL callbacks without any rank sorting or silent deduplication:
-//   - Fails closed if an inactive transaction (pid == 0) reports locks.
+//   - Fails closed if an inactive transaction (pid == 0) has any live OR prior held locks.
 //   - Fails closed if PostgreSQL reports duplicate lock names or a previously acquired lock vanishes mid-tx.
 //   - Appends newly acquired live pg_locks entries in exact callback arrival order.
 func (s *quietWakeTraceSession) reconcileObservedLocksLocked(actor string, pid uint32, prev []string, live []string) []string {
 	s.t.Helper()
 	if pid == 0 {
-		if len(live) != 0 {
-			s.t.Fatalf("fail-closed: inactive %s (pid=0) reported live pg_locks %v", actor, live)
+		if len(live) != 0 || len(prev) != 0 {
+			s.t.Fatalf("fail-closed: inactive %s (pid=0) has non-empty locks (prev=%v live=%v)", actor, prev, live)
 		}
 		return []string{}
 	}
@@ -271,8 +273,10 @@ func (s *quietWakeTraceSession) writeJSONL(path string) {
 }
 
 func (s *quietWakeTraceSession) resetDeliverStateLocked() {
-	s.dPID = 0
-	s.dObservedLocks = []string{}
+	s.t.Helper()
+	if s.dPID != 0 || len(s.dObservedLocks) != 0 {
+		s.t.Fatalf("fail-closed: resetDeliverStateLocked called while D still active (pid=%d locks=%v)", s.dPID, s.dObservedLocks)
+	}
 	s.dPendingStart = nil
 	s.dState = deliverStateSnap{
 		phase:             "idle",
@@ -284,8 +288,10 @@ func (s *quietWakeTraceSession) resetDeliverStateLocked() {
 }
 
 func (s *quietWakeTraceSession) resetTrackingStateLocked() {
-	s.tPID = 0
-	s.tObservedLocks = []string{}
+	s.t.Helper()
+	if s.tPID != 0 || len(s.tObservedLocks) != 0 {
+		s.t.Fatalf("fail-closed: resetTrackingStateLocked called while T still active (pid=%d locks=%v)", s.tPID, s.tObservedLocks)
+	}
 	s.tState = trackingStateSnap{
 		phase:         "idle",
 		op:            "none",

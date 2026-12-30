@@ -174,21 +174,33 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 			if s.dPendingStart != nil {
 				p := s.dPendingStart
 				s.dPendingStart = nil
-				s.dState = deliverStateSnap{
-					phase:             p.phase,
-					target:            p.slot,
-					targetIsRoutine:   p.targetIsRoutine,
-					wantIds:           []string{},
-					wantRebuildOwners: []string{},
-					checkedItems:      []string{},
+				if p.emitStart {
+					res := p.result
+					if res == "" {
+						res = "started"
+					}
+					if p.phase != "idle" {
+						s.dState = deliverStateSnap{
+							phase:             p.phase,
+							target:            p.slot,
+							targetIsRoutine:   p.targetIsRoutine,
+							wantIds:           []string{},
+							wantRebuildOwners: []string{},
+							checkedItems:      []string{},
+						}
+					}
+					s.emitLocked("DeliverStart", map[string]any{"wake": p.slot}, "deliver_start", res, nil, nil)
 				}
-				s.emitLocked("DeliverStart", map[string]any{"wake": p.slot}, "deliver_start", "started", nil, nil)
 			}
 			s.mu.Unlock()
 			return
 		}
 		if strings.EqualFold(trimmed, "commit") || strings.EqualFold(trimmed, "rollback") {
 			s.mu.Lock()
+			if liveD, _ := s.env.observeLiveLocks(pid, 0); len(liveD) != 0 {
+				s.mu.Unlock()
+				s.t.Fatalf("fail-closed: D pid=%d still holds pg_locks %v after %s", pid, liveD, trimmed)
+			}
 			s.dPID = 0
 			s.dObservedLocks = []string{}
 			s.mu.Unlock()
@@ -259,6 +271,10 @@ func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor str
 		}
 		if strings.EqualFold(trimmed, "commit") || strings.EqualFold(trimmed, "rollback") {
 			s.mu.Lock()
+			if _, liveT := s.env.observeLiveLocks(0, pid); len(liveT) != 0 {
+				s.mu.Unlock()
+				s.t.Fatalf("fail-closed: T pid=%d still holds pg_locks %v after %s", pid, liveT, trimmed)
+			}
 			s.tPID = 0
 			s.tObservedLocks = []string{}
 			s.mu.Unlock()
@@ -364,6 +380,8 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 				slot:            slot,
 				phase:           "suspending_unavail",
 				targetIsRoutine: true,
+				result:          "started",
+				emitStart:       true,
 			}
 			s.mu.Unlock()
 
@@ -380,10 +398,26 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 			s.mu.Unlock()
 			return
 		}
+		s.mu.Lock()
+		s.dPendingStart = &pendingDeliverStart{
+			slot:            slot,
+			phase:           "idle",
+			targetIsRoutine: false,
+			result:          "noop_unavailable",
+			emitStart:       true,
+		}
+		s.mu.Unlock()
+
 		if err := suspendUnavailableWake(ctx, e.mainPool, args, e.getNow()); err != nil {
 			s.t.Fatalf("suspendUnavailableWake noop: %v", err)
 		}
-		s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "noop_unavailable", nil, nil)
+		s.mu.Lock()
+		if s.dPendingStart != nil {
+			s.mu.Unlock()
+			s.t.Fatalf("suspendUnavailableWake noop returned without PostgreSQL BEGIN emitting DeliverStart")
+		}
+		s.resetDeliverStateLocked()
+		s.mu.Unlock()
 		return
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -403,6 +437,8 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 		slot:            slot,
 		phase:           "tx_begin",
 		targetIsRoutine: args.RoutineRunID != "",
+		result:          "started",
+		emitStart:       true,
 	}
 	s.mu.Unlock()
 
@@ -433,12 +469,22 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 					checkedItems:      []string{},
 				}
 				s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
+				s.dPendingStart = &pendingDeliverStart{
+					slot:            slot,
+					phase:           "suspending_unavail",
+					targetIsRoutine: true,
+					emitStart:       false,
+				}
 				s.mu.Unlock()
 
 				if err := suspendUnavailableWake(ctx, e.mainPool, args, e.getNow()); err != nil {
 					s.t.Fatalf("suspendUnavailableWake after recheck: %v", err)
 				}
 				s.mu.Lock()
+				if s.dPendingStart != nil {
+					s.mu.Unlock()
+					s.t.Fatalf("suspendUnavailableWake after recheck returned without PostgreSQL BEGIN callback")
+				}
 				s.resetDeliverStateLocked()
 				s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil)
 				s.mu.Unlock()

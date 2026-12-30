@@ -29,7 +29,7 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 		})
 	}
 
-	// ---- 43 Curated Real-Postgres 17 Scenarios ----
+	// ---- 49 Curated Real-Postgres 17 Scenarios ----
 
 	runScenario("curated_01_review_happy_path", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "review")
