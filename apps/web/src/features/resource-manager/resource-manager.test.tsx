@@ -6,6 +6,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
@@ -1165,6 +1166,37 @@ describe("Shared single in-flight health polling (P2-19)", () => {
 });
 
 describe("ResourceHealthCapsule adaptive visibility", () => {
+  it("shows assistant names without exposing task IDs or runtime identifiers", async () => {
+    const uuid = "550e8400-e29b-41d4-a716-446655440000";
+    const task = makeSnapshot().tasks[0]!;
+    const snapshot = makeSnapshot({
+      models: [],
+      tasks: [uuid, "", "Release Assistant"].map((agentId, index) => ({
+        ...task,
+        operationId: String(index),
+        agentId,
+        runtimeType: "codex",
+      })),
+    });
+    render(
+      wrapWithInterfaceMode(
+        true,
+        <ResourceHealthCapsule
+          client={makeMockClient(makeHealth(), snapshot)}
+          defaultOpen
+          tenantId="tenant-1"
+        />,
+      ),
+    );
+    const popover = within(
+      await screen.findByTestId("resource-health-popover"),
+    );
+    expect(await popover.findByText("Release Assistant")).toBeVisible();
+    expect(popover.getAllByText("Assistant Task")).toHaveLength(2);
+    expect(popover.queryByText(uuid)).toBeNull();
+    expect(popover.queryByText("codex")).toBeNull();
+  });
+
   it("stays completely hidden in BOTH Everyday and Engineering modes for normal, warning, and orphan-only states", async () => {
     for (const simple of [true, false]) {
       for (const sample of [

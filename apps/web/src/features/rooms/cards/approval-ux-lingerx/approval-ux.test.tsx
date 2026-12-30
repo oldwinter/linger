@@ -308,8 +308,8 @@ async function flushLazyCard() {
 afterEach(async () => {
   cleanup();
   resetApprovalUxStoreForTest();
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   await setLanguage("en");
 });
 
@@ -743,6 +743,46 @@ describe("Pillar 2: Collapsed / truncated payload one-click approve guard (Stric
 });
 
 describe("Pillar 3: Empty-composer 1–4 / Enter fast keyboard approval & all 8 guardrails (StrictMode)", () => {
+  it("coalesces overlay scans per frame and cancels pending scans on unmount", async () => {
+    vi.useFakeTimers();
+    const { unmount, container } = render(
+      <ApprovalKeyboardHost roomId="room_frame" tenantId="tenant_1">
+        <RoomMessageCard
+          card={makeRememberCard()}
+          currentActorId={sponsor.id}
+          messageId="msg_frame"
+          onDecision={vi.fn()}
+          roomId="room_frame"
+          tenantId="tenant_1"
+        />
+      </ApprovalKeyboardHost>,
+    );
+    await flushLazyCard();
+    await flushTimers(APPROVAL_COOLDOWN_MS + 100);
+    const query = vi.spyOn(document, "querySelectorAll");
+    const scans = () =>
+      query.mock.calls.filter(([selector]) => selector.includes("alertdialog"))
+        .length;
+    const frame = vi.spyOn(window, "requestAnimationFrame");
+    const cancel = vi.spyOn(window, "cancelAnimationFrame");
+    for (let i = 0; i < 10; ++i)
+      container.append(document.createElement("span"));
+    await Promise.resolve();
+    container.append(document.createElement("div"));
+    await Promise.resolve();
+    expect(scans()).toBe(0);
+    expect(frame).toHaveBeenCalledTimes(1);
+    await flushTimers(17);
+    expect(scans()).toBe(1);
+    container.append(document.createElement("div"));
+    await Promise.resolve();
+    expect(frame).toHaveBeenCalledTimes(2);
+    unmount();
+    expect(cancel).toHaveBeenCalledWith(frame.mock.results[1]!.value);
+    await flushTimers(17);
+    expect(scans()).toBe(1);
+  });
+
   it("shows desktop-only kbd hints when ready and approves/denies via 1–3 and Enter while enforcing all guardrails", async () => {
     vi.useFakeTimers();
     const onDecision = vi.fn().mockResolvedValue(undefined);

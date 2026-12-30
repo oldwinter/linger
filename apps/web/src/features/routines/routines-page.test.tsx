@@ -1220,6 +1220,14 @@ describe("RoutinesPage", () => {
     renderRoutinesPage();
     await screen.findByText("Morning Briefing");
 
+    const group = screen.getByTestId("routines-group-room-ops");
+    const title = within(group).getByRole("heading", { name: "Release Ops" });
+    const identity = title.parentElement!.parentElement!;
+    expect(identity).not.toHaveClass("flex-1");
+    expect(identity.parentElement).toHaveClass("flex-wrap");
+    expect(within(group).getByText("Add automation")).toBeVisible();
+    expect(within(group).getByText("Open chat")).toBeVisible();
+
     const header = within(screen.getByTestId("routines-page-header"));
     const actions = header.getByTestId(
       "global-new-routine-button",

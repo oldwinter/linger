@@ -14,6 +14,7 @@ import {
   Link,
   RouterProvider,
   useOutletContext,
+  useLocation,
 } from "react-router";
 import {
   afterEach,
@@ -56,6 +57,7 @@ import {
   tenantRoomsQueryKey,
 } from "./room-queries";
 import { browserRoomMessageOutbox } from "./chat/room-message-outbox";
+import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { RoomShell } from "./room-shell";
 import { RoomSurface } from "./room-surface";
 import {
@@ -1122,12 +1124,40 @@ function shellControl(name: string) {
   return screen.findByRole("button", { name }, { timeout: 10_000 });
 }
 
+it("keeps the interface value across unrelated navigation state and refreshes it on a mode change", async () => {
+  const observe = vi.fn();
+  function Probe() {
+    observe(useLocation().key, useInterfaceMode());
+    return null;
+  }
+  const { router } = await renderAccountShell({
+    content: <Probe />,
+    initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+  });
+  await screen.findByRole("link", { name: "all" });
+  const before = observe.mock.lastCall!;
+  const mode = before[1];
+  await act(async () => {
+    await router.navigate(router.state.location.pathname, {
+      state: { refresh: true },
+    });
+  });
+  expect(observe.mock.lastCall![0]).not.toBe(before[0]);
+  expect(observe.mock.lastCall![1]).toBe(mode);
+  act(() => {
+    mode.choose(mode.simple ? "expert" : "simple");
+  });
+  expect(observe.mock.lastCall![1].simple).toBe(!mode.simple);
+});
+
 async function renderAccountShell({
+  content = <p>Shell content</p>,
   anotherMeReady = Promise.resolve(),
   initialEntry = "/t/tenant-northstar/apps",
   nextTenantLoader = Promise.resolve(),
   configureRuntime,
 }: {
+  content?: React.ReactNode;
   /** Holds the Another Me read until it settles. */
   anotherMeReady?: Promise<void>;
   initialEntry?: string;
@@ -1186,7 +1216,7 @@ async function renderAccountShell({
         element: <RoomShell />,
         loader: ({ params }) =>
           params.tenantId === nextTenant.id ? nextTenantLoader : null,
-        children: [{ path: "*", element: <p>Shell content</p> }],
+        children: [{ path: "*", element: content }],
       },
     ],
     { initialEntries: [initialEntry] },
