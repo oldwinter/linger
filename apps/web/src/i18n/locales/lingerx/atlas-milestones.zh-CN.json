@@ -399,6 +399,14 @@
     "node_win11_mcpproxy_shadowgit_probe_v0164_title": "Windows mcpproxy stdio 安全白名单与 Win11 影子仓库/巡视探针并发取消加固",
     "node_win11_mcpproxy_shadowgit_probe_v0164_summary": "在 Windows mcpproxy stdio 代理强制执行环境变量黑名单、键名去重与严格命令白名单，并加固 Win11 影子仓库换行/环境及巡视探针并发取消稳定性。",
     "node_win11_mcpproxy_shadowgit_probe_v0164_before": "Windows stdio MCP 代理面临大小写变体环境变量注入与命令匹配偏宽风险，Win11 影子仓库检查点与巡视探针也存在换行符、环境差异及并发取消竞态。",
-    "node_win11_mcpproxy_shadowgit_probe_v0164_after": "收紧 Windows mcpproxy stdio 环境变量黑名单、忽略大小写键去重与严格可执行文件白名单（PR #3086），并加固 Win11 shadow-git 换行符/环境归一化与 lookaroundprobe 并发取消安全性（PR #3083）。"
+    "node_win11_mcpproxy_shadowgit_probe_v0164_after": "收紧 Windows mcpproxy stdio 环境变量黑名单、忽略大小写键去重与严格可执行文件白名单（PR #3086），并加固 Win11 shadow-git 换行符/环境归一化与 lookaroundprobe 并发取消安全性（PR #3083）。",
+    "node_standalone_gateway_live_language_v0165_title": "独立纯网关就地语言热切换、焦点稳固与超 20 版更新日志校验",
+    "node_standalone_gateway_live_language_v0165_summary": "桌面独立纯网关在快捷设置中支持就地切换简体中文与 English，实时同步正文与窗口标题栏，保留当前面板、搜索内容、监听状态与键盘焦点，并补齐超越最近 20 个版本的更新日志历史测试。",
+    "node_standalone_gateway_live_language_v0165_before": "在桌面独立纯网关切换语言会重载正文与标题栏页面，容易丢失键盘焦点、当前面板、搜索内容与界面连续性。",
+    "node_standalone_gateway_live_language_v0165_after": "在桌面壳页 gateway.html 与 window-manager.ts 中，快捷设置可就地切换简体中文/English 并实时同步网关正文与窗口标题栏，保留当前面板、搜索内容与持续监听状态，自动重新遮罩已展开密钥并按需渲染隐藏列表；键盘操作、快速连续或重试切换时焦点稳固留在所选按钮且选中态严格跟随屏幕实际语言，同时在 changelog.test.ts 中补齐超越最近 20 个版本的历史校验（PR #3129，提交 549ebf8b、1884c351）。",
+    "node_standalone_gateway_theme_airgap_sync_v0166_title": "独立纯网关独立主题记忆、纯黑防覆盖与纯本地飞行模式命名统一",
+    "node_standalone_gateway_theme_airgap_sync_v0166_summary": "独立纯网关与完整版工作区分别持久记住外观主题，重启时标题栏与页面保持一致，系统深色下锁定纯黑真黑显示，快捷设置快速切主题保留焦点并支持失败回退，同时统一纯本地飞行模式命名。",
+    "node_standalone_gateway_theme_airgap_sync_v0166_before": "重新打开独立纯网关时标题栏与页面主题可能不同步，系统深色模式会覆盖纯黑背景，连续切换外观若保存失败缺少自动回退，侧栏还会常驻显示过期的「仅本地」提示。",
+    "node_standalone_gateway_theme_airgap_sync_v0166_after": "独立纯网关与完整版工作区分别持久记住外观主题，重启网关时标题栏与页面主题保持一致；系统深色模式下选择「纯黑」仍锁定真黑 #000000（标题栏 #07080a）不被系统深色覆盖；快捷设置快速切换外观即时生效且保留键盘焦点，连续切换若最后一次保存失败自动回退上一次选择；统一顶栏与快捷设置的「纯本地飞行模式 / Air-Gapped Mode」命名并移除侧栏常驻的「仅本地 / Local Only」过期提示（PR #3177，提交 7f5659ef）。"
   }
 }

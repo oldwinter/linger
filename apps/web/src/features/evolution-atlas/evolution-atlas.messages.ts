@@ -1516,6 +1516,22 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Windows stdio MCP proxies risked case-variant environment injection or lax executable matching, while Win11 shadow-git checkpoints and Look Around probes faced EOL, environment, and cancellation races.",
   node_win11_mcpproxy_shadowgit_probe_v0164_after:
     "Tightens Windows mcpproxy stdio environment blocklists, case-insensitive key deduplication, and strict executable allowlists (PR #3086), and hardens Win11 shadow-git EOL/env normalization alongside lookaroundprobe concurrency and cancellation safety (PR #3083).",
+  node_standalone_gateway_live_language_v0165_title:
+    "Standalone gateway in-place language switching, focus stability, and full changelog test coverage",
+  node_standalone_gateway_live_language_v0165_summary:
+    "Switch between English and Simplified Chinese in place inside Desktop standalone gateway Quick Settings, syncing the console and title bar live while keeping panel state, search text, listener uptime, and keyboard focus intact.",
+  node_standalone_gateway_live_language_v0165_before:
+    "Switching languages in the Desktop standalone gateway reloaded the console and title bar, dropping keyboard focus, current panel or search state, and active view continuity.",
+  node_standalone_gateway_live_language_v0165_after:
+    "In Desktop gateway.html and window-manager.ts, Quick Settings switches between English and Simplified Chinese in place across both the console and title bar while keeping the active panel, search query, and listener state running, re-masking any revealed key, rendering hidden lists on demand, and holding keyboard focus and selected state on the rendered language across rapid or retried switches; changelog.test.ts also verifies release history beyond the latest 20 releases (PR #3129, commits 549ebf8b, 1884c351).",
+  node_standalone_gateway_theme_airgap_sync_v0166_title:
+    "Standalone gateway independent themes, Pure Black lock, and unified Air-Gapped Mode labels",
+  node_standalone_gateway_theme_airgap_sync_v0166_summary:
+    "Remember standalone gateway and full workspace themes independently so title bar and page match on restart, preserve true Pure Black under OS Dark Mode, keep rapid Quick Settings switches responsive with rollback on failed save, and unify Air-Gapped Mode naming.",
+  node_standalone_gateway_theme_airgap_sync_v0166_before:
+    "Reopening the standalone gateway could mismatch title-bar and page themes or let OS Dark Mode override Pure Black, rapid theme toggles risked losing focus or stale saves, and the sidebar always showed a stale Local Only notice.",
+  node_standalone_gateway_theme_airgap_sync_v0166_after:
+    "Persists standalone gateway and full workspace appearance separately so the title bar and gateway page match on restart; scopes OS dark media queries to :root:not([data-theme]) so Pure Black stays true #000000 (title bar #07080a) under system Dark Mode; applies rapid Quick Settings theme toggles immediately while preserving keyboard focus and restoring the prior selection if the final save fails; and unifies toolbar and Quick Settings Air-Gapped Mode wording while removing the always-on sidebar Local Only notice (PR #3177, commit 7f5659ef).",
 });
 
 const nodeMessages: Record<string, Message<string>> = {
