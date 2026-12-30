@@ -42,11 +42,16 @@ import {
   buildWebhookCallbackUrl,
   createWebhookEndpoint,
   formatRedactedWhereRuleSummary,
+  formatWebhookError,
+  isValidWebhookEndpoint,
+  isValidWebhookEndpointWithSecret,
   normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
   normalizeWebhookWhereRules,
+  removeCachedWebhookEndpoint,
   rotateWebhookSecret,
   updateWebhookEndpoint,
+  upsertCachedWebhookEndpoint,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   webhooksListQueryOptions,
@@ -262,34 +267,40 @@ export function WebhooksManagementSection({
   }
 
   function replaceCachedEndpoint(updated: WebhookEndpoint) {
+    if (!isValidWebhookEndpoint(updated)) return;
     queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
       webhooksQueryKey(tenantId),
       (current) => {
         const existingItems = Array.isArray(current?.items)
           ? current.items.filter(
               (item): item is WebhookEndpoint =>
-                Boolean(item) && typeof item === "object",
+                Boolean(item) &&
+                typeof item === "object" &&
+                isValidWebhookEndpoint(item),
             )
           : [];
-        const exists = existingItems.some((item) => item.id === updated.id);
-        return {
-          items: exists
-            ? existingItems.map((item) =>
-                item.id === updated.id ? updated : item,
-              )
-            : [updated, ...existingItems],
-        };
+        return upsertCachedWebhookEndpoint({ items: existingItems }, updated);
       },
     );
+  }
+
+  function reportUpdateError(message: string) {
+    if (editingEndpoint) setFormError(message);
+    else if (removingRule) setRemoveRuleError(message);
+    else setNotice({ text: message, tone: "danger" });
   }
 
   const createMutation = useMutation({
     mutationFn: (body: WebhookCreateRequest) =>
       createWebhookEndpoint(client.api, tenantId, body),
     onError: (error) => {
-      setFormError(error instanceof Error ? error.message : t(m.actionFailed));
+      setFormError(formatWebhookError(error, t, t(m.actionFailed)));
     },
     onSuccess: (created) => {
+      if (!isValidWebhookEndpointWithSecret(created)) {
+        setFormError(t(m.actionFailed));
+        return;
+      }
       // Reveal the one-time signing secret and close the dialog before mutating
       // the list cache so the secret can never be lost to an unexpected cache shape.
       setCreateOpen(false);
@@ -317,17 +328,13 @@ export function WebhooksManagementSection({
         input.body,
       ).then((endpoint) => ({ endpoint, noticeText: input.noticeText })),
     onError: (error) => {
-      const message =
-        error instanceof Error ? error.message : t(m.actionFailed);
-      if (editingEndpoint) {
-        setFormError(message);
-      } else if (removingRule) {
-        setRemoveRuleError(message);
-      } else {
-        setNotice({ text: message, tone: "danger" });
-      }
+      reportUpdateError(formatWebhookError(error, t, t(m.actionFailed)));
     },
     onSuccess: ({ endpoint, noticeText }) => {
+      if (!isValidWebhookEndpoint(endpoint)) {
+        reportUpdateError(t(m.actionFailed));
+        return;
+      }
       replaceCachedEndpoint(endpoint);
       setEditingEndpoint(null);
       setFormError(null);
@@ -341,11 +348,13 @@ export function WebhooksManagementSection({
     mutationFn: (hookId: string) =>
       rotateWebhookSecret(client.api, tenantId, hookId),
     onError: (error) => {
-      setRotateError(
-        error instanceof Error ? error.message : t(m.actionFailed),
-      );
+      setRotateError(formatWebhookError(error, t, t(m.actionFailed)));
     },
     onSuccess: (rotated) => {
+      if (!isValidWebhookEndpointWithSecret(rotated)) {
+        setRotateError(t(m.actionFailed));
+        return;
+      }
       setRotatingEndpoint(null);
       setRotateError(null);
       setNotice(null);
@@ -366,24 +375,12 @@ export function WebhooksManagementSection({
         }),
       ).then(() => hookId),
     onError: (error) => {
-      setDeleteError(
-        error instanceof Error ? error.message : t(m.actionFailed),
-      );
+      setDeleteError(formatWebhookError(error, t, t(m.actionFailed)));
     },
     onSuccess: (deletedId) => {
       queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
         webhooksQueryKey(tenantId),
-        (current) => {
-          const existingItems = Array.isArray(current?.items)
-            ? current.items.filter(
-                (item): item is WebhookEndpoint =>
-                  Boolean(item) && typeof item === "object",
-              )
-            : [];
-          return {
-            items: existingItems.filter((item) => item.id !== deletedId),
-          };
-        },
+        (current) => removeCachedWebhookEndpoint(current, deletedId),
       );
       setDeletingEndpoint(null);
       setDeleteError(null);
@@ -391,7 +388,7 @@ export function WebhooksManagementSection({
         current === deletedId ? null : current,
       );
       setRevealedSecret((current) =>
-        current?.endpoint.id === deletedId ? null : current,
+        current?.endpoint?.id === deletedId ? null : current,
       );
       setNotice({ text: t(m.webhookDeletedNotice), tone: "success" });
     },
@@ -454,9 +451,7 @@ export function WebhooksManagementSection({
       Array.isArray(webhooksQuery.data?.items)
         ? webhooksQuery.data.items.filter(
             (endpoint): endpoint is WebhookEndpoint =>
-              Boolean(endpoint) &&
-              typeof endpoint === "object" &&
-              typeof endpoint.id === "string",
+              isValidWebhookEndpoint(endpoint),
           )
         : EMPTY_WEBHOOK_ENDPOINTS,
     [webhooksQuery.data?.items],
@@ -558,7 +553,7 @@ export function WebhooksManagementSection({
       </div>
 
       {/* One-time signing secret banner shown after creation or secret rotation */}
-      {revealedSecret ? (
+      {revealedSecret && isValidWebhookEndpoint(revealedSecret.endpoint) ? (
         <div
           className="flex flex-col gap-2.5 rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] p-4 text-xs text-[var(--app-status-warning-text)]"
           data-testid="webhook-secret-reveal-banner"
@@ -672,7 +667,8 @@ export function WebhooksManagementSection({
             </div>
           </div>
 
-          {Object.hasOwn(
+          {typeof revealedSecret.endpoint.adapter === "string" &&
+          Object.hasOwn(
             WEBHOOK_ADAPTER_SIGNATURE_HINTS,
             revealedSecret.endpoint.adapter,
           ) ? (
@@ -726,9 +722,11 @@ export function WebhooksManagementSection({
           role="alert"
         >
           <p className="text-sm text-[var(--app-status-danger-text)]">
-            {webhooksQuery.error instanceof Error
-              ? webhooksQuery.error.message
-              : t(m.webhooksUnavailable)}
+            {formatWebhookError(
+              webhooksQuery.error,
+              t,
+              t(m.webhooksUnavailable),
+            )}
           </p>
           <Button
             onClick={() => void webhooksQuery.refetch()}
@@ -785,8 +783,14 @@ export function WebhooksManagementSection({
             const pickFields = normalizeWebhookPickFields(
               endpoint.filters?.pick,
             );
-            const subjectFrom = endpoint.filters?.subject_from;
-            const containsFilter = endpoint.filters?.contains;
+            const subjectFrom =
+              typeof endpoint.filters?.subject_from === "string"
+                ? endpoint.filters.subject_from
+                : "";
+            const containsFilter =
+              typeof endpoint.filters?.contains === "string"
+                ? endpoint.filters.contains
+                : "";
             const hasSecretEpoch = isPositiveInteger(endpoint.secret_epoch);
             const hasRateLimit = isPositiveInteger(
               endpoint.rate_limit_per_hour,

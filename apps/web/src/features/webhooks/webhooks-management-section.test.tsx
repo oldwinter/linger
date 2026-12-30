@@ -23,7 +23,12 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { WebhookFormDialog } from "./webhook-form-dialog";
 import {
   buildWebhookCallbackUrl,
+  createWebhookEndpoint,
   formatRedactedWhereRuleSummary,
+  formatWebhookError,
+  rotateWebhookSecret,
+  updateWebhookEndpoint,
+  upsertCachedWebhookEndpoint,
   webhooksQueryKey,
   type WebhookWhereRule,
 } from "./webhook-queries";
@@ -1690,4 +1695,257 @@ describe("WebhooksManagementSection", () => {
       }
     },
   );
+
+  it.each(["en", "zh-CN"] as const)(
+    "fails closed on malformed 200 OK create/rotate/update webhook responses, keeps dialogs open, and never leaks raw JS TypeError (%s)",
+    async (language) => {
+      await setLanguage(language);
+      try {
+        const zh = language === "zh-CN";
+        const expectedActionFailed = zh
+          ? zhCN.webhooks.actionFailed
+          : "Webhook request failed. Try again.";
+        const runtime = createTestTeamHubRuntime();
+        const tenantId = runtime.seed.tenant.id;
+        const existing = makeEndpoint({
+          id: "wh_chaos_1",
+          ingest_path: "/hooks/v1/wh_chaos_1",
+          name: "Chaos Hook",
+          tenant_id: tenantId,
+        });
+
+        runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+          items: [existing],
+        }));
+
+        // 1. POST /webhooks -> 200 OK {} and 200 OK null keep Create dialog open with localized alert.
+        let createAttempt = 0;
+        runtime.server.on("POST", "/v0/tenants/{tenantId}/webhooks", () => {
+          createAttempt += 1;
+          return createAttempt === 1
+            ? new Response("{}", {
+                headers: { "content-type": "application/json" },
+                status: 200,
+              })
+            : new Response("null", {
+                headers: { "content-type": "application/json" },
+                status: 200,
+              });
+        });
+
+        // 2. POST /rotate-secret -> 200 OK {} and 200 OK null keep Rotate dialog open with localized alert.
+        let rotateAttempt = 0;
+        runtime.server.on(
+          "POST",
+          "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
+          () => {
+            rotateAttempt += 1;
+            return rotateAttempt === 1
+              ? new Response("{}", {
+                  headers: { "content-type": "application/json" },
+                  status: 200,
+                })
+              : new Response("null", {
+                  headers: { "content-type": "application/json" },
+                  status: 200,
+                });
+          },
+        );
+
+        // 3. PATCH /webhooks/:id -> 200 OK null (for toggle AND Edit save) shows clean alert, never TypeError.
+        runtime.server.on(
+          "PATCH",
+          "/v0/tenants/{tenantId}/webhooks/{hookId}",
+          () =>
+            new Response("null", {
+              headers: { "content-type": "application/json" },
+              status: 200,
+            }),
+        );
+
+        renderWebhooks(runtime);
+        const card = await screen.findByTestId("webhook-card-wh_chaos_1");
+
+        // Create flow: 200 {} then 200 null
+        fireEvent.click(screen.getByTestId("webhooks-create-btn"));
+        const createDialog = await screen.findByRole("dialog", {
+          name: zh ? zhCN.webhooks.createDialogTitle : "Create inbound webhook",
+        });
+        fireEvent.change(
+          within(createDialog).getByLabelText(
+            zh ? zhCN.webhooks.nameLabel : "Endpoint name",
+          ),
+          { target: { value: "Bad Create Hook" } },
+        );
+        const createSubmitBtn = within(createDialog).getByRole("button", {
+          name: zh ? zhCN.webhooks.createEndpointSubmit : "Create webhook",
+        });
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          fireEvent.click(createSubmitBtn);
+          const createAlert = await within(createDialog).findByRole("alert");
+          expect(createAlert).toHaveTextContent(expectedActionFailed);
+          expect(createAlert.textContent).not.toMatch(
+            /Cannot read propert|TypeError|ingest_path/i,
+          );
+          expect(createDialog).toBeVisible();
+          expect(
+            screen.queryByTestId("webhook-secret-reveal-banner"),
+          ).toBeNull();
+        }
+        fireEvent.click(
+          within(createDialog).getByRole("button", {
+            name: zh ? zhCN.common.cancel : "Cancel",
+          }),
+        );
+
+        // Rotate flow: 200 {} then 200 null
+        fireEvent.click(within(card).getByTestId("webhook-rotate-wh_chaos_1"));
+        const rotateDialog = await screen.findByRole("dialog", {
+          name: zh
+            ? zhCN.webhooks.rotateConfirmTitle
+            : "Rotate signing secret?",
+        });
+        const rotateConfirmBtn = within(rotateDialog).getByRole("button", {
+          name: zh ? zhCN.webhooks.rotateConfirmAction : "Rotate secret",
+        });
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          fireEvent.click(rotateConfirmBtn);
+          const rotateAlert = await within(rotateDialog).findByRole("alert");
+          expect(rotateAlert).toHaveTextContent(expectedActionFailed);
+          expect(rotateAlert.textContent).not.toMatch(
+            /Cannot read propert|TypeError|ingest_path/i,
+          );
+          expect(rotateDialog).toBeVisible();
+          expect(
+            screen.queryByTestId("webhook-secret-reveal-banner"),
+          ).toBeNull();
+        }
+        fireEvent.click(
+          within(rotateDialog).getByRole("button", {
+            name: zh ? zhCN.common.cancel : "Cancel",
+          }),
+        );
+
+        // PATCH via toggle switch: 200 null -> clean localized alert, zero raw TypeError.
+        fireEvent.click(within(card).getByRole("switch"));
+        const toggleAlert = await screen.findByRole("alert");
+        expect(toggleAlert).toHaveTextContent(expectedActionFailed);
+        expect(toggleAlert.textContent).not.toMatch(
+          /Cannot read propert|TypeError|reading 'id'/i,
+        );
+
+        // PATCH via Edit dialog: 200 null keeps Edit dialog open with localized alert.
+        fireEvent.click(
+          within(card).getByRole("button", {
+            name: zh
+              ? uxA11yW1ZhCN.uxA11yW1.editWebhookTarget.replace(
+                  "{name}",
+                  "Chaos Hook",
+                )
+              : "Edit Chaos Hook",
+          }),
+        );
+        const editDialog = await screen.findByRole("dialog", {
+          name: zh ? zhCN.webhooks.editDialogTitle : "Edit webhook",
+        });
+        fireEvent.click(
+          within(editDialog).getByRole("button", {
+            name: zh ? zhCN.webhooks.saveChanges : "Save changes",
+          }),
+        );
+        const editAlert = await within(editDialog).findByRole("alert");
+        expect(editAlert).toHaveTextContent(expectedActionFailed);
+        expect(editAlert.textContent).not.toMatch(
+          /Cannot read propert|TypeError|reading 'id'/i,
+        );
+        expect(editDialog).toBeVisible();
+      } finally {
+        resetLanguageForTest();
+      }
+    },
+  );
+
+  it("validates webhook write responses, cache upserts, and error sanitization fail-closed", async () => {
+    const validEndpoint = makeEndpoint({
+      id: "wh_valid_1",
+      ingest_path: "/hooks/v1/wh_valid_1",
+    });
+    const malformedWritePayloads = [
+      "null",
+      "{}",
+      "[]",
+      "<html>bad gateway</html>",
+      JSON.stringify({ endpoint: null, secret: "whsec_ok" }),
+      JSON.stringify({ endpoint: { id: "wh_valid_1" }, secret: "whsec_ok" }),
+      JSON.stringify({ endpoint: validEndpoint, secret: "" }),
+      JSON.stringify({ endpoint: validEndpoint }),
+      JSON.stringify({
+        endpoint: { ...validEndpoint, id: "wh_wrong" },
+        secret: "whsec_ok",
+      }),
+    ];
+
+    for (const raw of malformedWritePayloads) {
+      const api = {
+        POST: vi.fn().mockResolvedValue({ data: raw }),
+        PATCH: vi.fn().mockResolvedValue({ data: raw }),
+      };
+      await expect(
+        rotateWebhookSecret(api as never, "tenant-1", "wh_valid_1"),
+      ).rejects.toMatchObject({ code: "WEBHOOK_INVALID_RESPONSE" });
+      await expect(
+        updateWebhookEndpoint(api as never, "tenant-1", "wh_valid_1", {
+          enabled: false,
+        }),
+      ).rejects.toMatchObject({ code: "WEBHOOK_INVALID_RESPONSE" });
+    }
+
+    const createBadApi = {
+      POST: vi.fn().mockResolvedValue({
+        data: JSON.stringify({ endpoint: validEndpoint, secret: "   " }),
+      }),
+    };
+    await expect(
+      createWebhookEndpoint(createBadApi as never, "tenant-1", {
+        adapter: "github",
+        name: "Test",
+      }),
+    ).rejects.toMatchObject({ code: "WEBHOOK_INVALID_RESPONSE" });
+
+    // upsertCachedWebhookEndpoint ignores invalid inputs and strips null/corrupt cache entries.
+    expect(
+      upsertCachedWebhookEndpoint(
+        { items: [null, {}, validEndpoint] },
+        null as never,
+      ),
+    ).toEqual({ items: [validEndpoint] });
+    expect(
+      upsertCachedWebhookEndpoint({ items: null }, { id: "" } as never),
+    ).toEqual({ items: [] });
+
+    // formatWebhookError sanitizes raw JS/IPC/path strings while preserving clean messages.
+    const t = ((msg: { defaultMessage?: string }) =>
+      msg.defaultMessage ?? "fallback") as never;
+    expect(
+      formatWebhookError(
+        new TypeError("Cannot read properties of null (reading 'id')"),
+        t,
+        "Webhook request failed. Try again.",
+      ),
+    ).toBe("Webhook request failed. Try again.");
+    expect(
+      formatWebhookError(
+        new Error("EACCES: permission denied, open '/etc/shadow'"),
+        t,
+        "Webhook request failed. Try again.",
+      ),
+    ).toBe("Webhook request failed. Try again.");
+    expect(
+      formatWebhookError(
+        new Error("Webhook service offline"),
+        t,
+        "Webhook request failed. Try again.",
+      ),
+    ).toBe("Webhook service offline");
+  });
 });

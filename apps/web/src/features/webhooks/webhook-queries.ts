@@ -5,7 +5,30 @@ import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
 import type { Message } from "@/i18n/messages";
 
+import {
+  formatWebhookError,
+  invalidWebhookResponseError,
+  isValidWebhookDelivery,
+  isValidWebhookEndpoint,
+  isValidWebhookEndpointWithSecret,
+  isWebhookRecord,
+  normalizeWebhookDeliveries,
+  removeCachedWebhookEndpoint,
+  requireValidWebhookEndpoint,
+  requireValidWebhookEndpointWithSecret,
+  upsertCachedWebhookEndpoint,
+} from "./webhook-response-guard";
 import { webhooksMessages as m } from "./webhooks.messages";
+
+export {
+  formatWebhookError,
+  isValidWebhookDelivery,
+  isValidWebhookEndpoint,
+  isValidWebhookEndpointWithSecret,
+  normalizeWebhookDeliveries,
+  removeCachedWebhookEndpoint,
+  upsertCachedWebhookEndpoint,
+};
 
 export type WebhookAdapter = components["schemas"]["WebhookAdapter"];
 export type WebhookDelivery = components["schemas"]["WebhookDelivery"];
@@ -282,6 +305,14 @@ export function webhookDeliveriesQueryKey(tenantId: string, hookId: string) {
   return ["teamhub", tenantId, "webhooks", hookId, "deliveries"] as const;
 }
 
+function parseWebhookPayload(raw: unknown): unknown {
+  try {
+    return parseWebhookJsonWithExactNumbers<unknown>(raw);
+  } catch {
+    throw invalidWebhookResponseError();
+  }
+}
+
 export function webhooksListQueryOptions(api: TeamHubApi, tenantId: string) {
   return queryOptions({
     enabled: tenantId.length > 0,
@@ -291,9 +322,19 @@ export function webhooksListQueryOptions(api: TeamHubApi, tenantId: string) {
           params: { path: { tenantId }, query: { limit: 100 } },
           parseAs: "text",
         }),
-      ).then((raw) =>
-        parseWebhookJsonWithExactNumbers<{ items?: WebhookEndpoint[] }>(raw),
-      ),
+      ).then((raw) => {
+        const parsed = parseWebhookPayload(raw);
+        if (isWebhookRecord(parsed) && parsed.items === null) {
+          return { items: null as unknown as WebhookEndpoint[] };
+        }
+        const items =
+          isWebhookRecord(parsed) && Array.isArray(parsed.items)
+            ? parsed.items.filter((item): item is WebhookEndpoint =>
+                isValidWebhookEndpoint(item),
+              )
+            : [];
+        return { items };
+      }),
     queryKey: webhooksQueryKey(tenantId),
     retry: false,
   });
@@ -312,7 +353,7 @@ export function createWebhookEndpoint(
       parseAs: "text",
     }),
   ).then((raw) =>
-    parseWebhookJsonWithExactNumbers<WebhookEndpointWithSecret>(raw),
+    requireValidWebhookEndpointWithSecret(parseWebhookPayload(raw)),
   );
 }
 
@@ -329,7 +370,9 @@ export function updateWebhookEndpoint(
       params: { path: { hookId, tenantId } },
       parseAs: "text",
     }),
-  ).then((raw) => parseWebhookJsonWithExactNumbers<WebhookEndpoint>(raw));
+  ).then((raw) =>
+    requireValidWebhookEndpoint(parseWebhookPayload(raw), hookId),
+  );
 }
 
 export function rotateWebhookSecret(
@@ -343,7 +386,7 @@ export function rotateWebhookSecret(
       parseAs: "text",
     }),
   ).then((raw) =>
-    parseWebhookJsonWithExactNumbers<WebhookEndpointWithSecret>(raw),
+    requireValidWebhookEndpointWithSecret(parseWebhookPayload(raw), hookId),
   );
 }
 
@@ -355,11 +398,15 @@ export function webhookDeliveriesQueryOptions(
   return queryOptions({
     enabled: tenantId.length > 0 && hookId.length > 0,
     queryFn: () =>
-      teamHubData(
+      teamHubData<unknown>(
         api.GET("/v0/tenants/{tenantId}/webhooks/{hookId}/deliveries", {
           params: { path: { hookId, tenantId }, query: { limit: 50 } },
         }),
-      ),
+      ).then((raw) => ({
+        items: isWebhookRecord(raw)
+          ? normalizeWebhookDeliveries(raw.items)
+          : [],
+      })),
     queryKey: webhookDeliveriesQueryKey(tenantId, hookId),
     retry: false,
   });
