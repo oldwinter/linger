@@ -290,9 +290,18 @@ type OMLXConfig struct {
 	// mutations (such as hot/SSD cache clear) for a non-managed loopback
 	// instance. External attached engines leave this false so they stay
 	// strictly read-only.
-	AllowAdminWrite         bool
-	NoHFCache               bool
-	TotalMemoryBytes        uint64
+	AllowAdminWrite  bool
+	NoHFCache        bool
+	TotalMemoryBytes uint64
+	// MetalWorkingSetBytes optionally specifies the host Metal
+	// recommendedMaxWorkingSetSize (or wired limit cap) in bytes for unified
+	// memory budget, safe concurrency, and FitsNow admission calculations.
+	MetalWorkingSetBytes uint64
+	// DetectUnifiedMemory optionally supplies deterministic (totalBytes,
+	// metalWorkingSetBytes) snapshots for cross-platform tests; when nil,
+	// live Apple Silicon Metal working-set detection is used when matching
+	// TotalMemoryBytes.
+	DetectUnifiedMemory     func() (totalBytes, metalWorkingSetBytes uint64)
 	MaxContextTokens        uint64
 	RuntimeDescriptorPath   string
 	MemoryGuardMode         string
@@ -6816,10 +6825,14 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		stats = &fetched
 	}
 
-	guard := cfg.EffectiveMemoryGuard()
+	totalMemoryBytes, metalWorkingSetBytes := resolveOMLXUnifiedMemory(cfg)
+	cfgForGuard := cfg
+	cfgForGuard.TotalMemoryBytes = totalMemoryBytes
+	guard := cfgForGuard.EffectiveMemoryGuard()
 	baseConcurrency := uint64(guard.MaxConcurrentRequests)
-	memBudget := ComputeUnifiedMemoryBudget(cfg.TotalMemoryBytes, 0)
-	safeRedline := computeUnifiedMemorySafeRedlineBytes(cfg.TotalMemoryBytes, 0)
+	memBudget := ComputeUnifiedMemoryBudget(totalMemoryBytes, metalWorkingSetBytes)
+	safeRedline := computeOMLXSafeBudgetBytes(totalMemoryBytes, metalWorkingSetBytes)
+	confirmedResidentBytes := computeOMLXConfirmedResidentBytes(entries, statusPoolUsedBytes, hasLoadedFlag)
 	v1URL := baseURL + "/v1"
 
 	models := make([]wire.LocalModel, 0, len(entries))
@@ -7002,7 +7015,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		b.mu.Unlock()
 		contextTokens := clampOMLXContextTokens(
 			nativeContextTokens,
-			cfg.TotalMemoryBytes,
+			totalMemoryBytes,
 			memBytes,
 			servedID,
 			entry.Parameters,
@@ -7049,34 +7062,16 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			offload = "cpu"
 		}
 
-		rowConcurrency := memBudget.MaxSafeConcurrency(memBytes, baseConcurrency)
-		if rowConcurrency == 0 {
-			rowConcurrency = 1
-		}
-		var fitsNow *bool
-		var pressureWarning *wire.LocalModelPressureWarning
-		if cfg.TotalMemoryBytes > 0 && cfg.TotalMemoryBytes <= UnifiedMemory24GiBThresholdBytes && safeRedline > 0 && memBytes > 0 {
-			redlineCopy := min(safeRedline, maxWireInteger)
-			if memBytes > safeRedline {
-				fits := false
-				fitsNow = &fits
-				pressureWarning = &wire.LocalModelPressureWarning{
-					Level:       "high",
-					Pool:        poolID,
-					BudgetBytes: &redlineCopy,
-				}
-			} else {
-				fits := true
-				fitsNow = &fits
-				if memBytes+UnifiedMemoryConcurrencyReserveBytes > safeRedline {
-					pressureWarning = &wire.LocalModelPressureWarning{
-						Level:       "soft",
-						Pool:        poolID,
-						BudgetBytes: &redlineCopy,
-					}
-				}
-			}
-		}
+		rowConcurrency, fitsNow, pressureWarning := evaluateOMLXModelFitAndConcurrency(
+			memBudget,
+			safeRedline,
+			confirmedResidentBytes,
+			memBytes,
+			baseConcurrency,
+			state == "loaded",
+			hasLoadedFlag,
+			poolID,
+		)
 		quant := clip(strings.TrimSpace(entry.Quantization), 64)
 		if quant == "" {
 			quant = "MLX"
@@ -7275,7 +7270,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	var pools []wire.LocalModelPool
-	if cfg.TotalMemoryBytes > 0 {
+	if totalMemoryBytes > 0 {
 		poolID := "unified"
 		poolKindVal := "unified"
 		if runtime.GOOS != "darwin" {
@@ -7297,7 +7292,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			{
 				ID:         poolID,
 				Kind:       poolKindVal,
-				TotalBytes: min(cfg.TotalMemoryBytes, maxWireInteger),
+				TotalBytes: min(totalMemoryBytes, maxWireInteger),
 				UsedBytes:  min(usedPoolBytes, maxWireInteger),
 				Holders:    holders,
 			},
@@ -7307,8 +7302,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	host := omlxHostInfo(cfg.ModelDir, DiskFreeBytes)
-	if cfg.TotalMemoryBytes > 0 {
-		host.RamTotalBytes = min(cfg.TotalMemoryBytes, maxWireInteger)
+	if totalMemoryBytes > 0 {
+		host.RamTotalBytes = min(totalMemoryBytes, maxWireInteger)
 	}
 	snapshot := wire.LocalModelsSnapshot{
 		Available:   true,
