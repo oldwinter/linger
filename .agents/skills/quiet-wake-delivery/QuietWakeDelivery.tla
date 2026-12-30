@@ -149,7 +149,7 @@ DeliverWaitPositive(pending) ==
   ELSE IF \E w \in pending : IsWakeDue(wakeKind[w]) THEN ~roomQuiet
   ELSE TRUE
 
-(* Mirrors LockDeliveryTrackingItems WHERE id = ANY(ids) OR owner = ANY(rebuild_owners) (quiet_wake.sql:327-330). *)
+(* Mirrors LockDeliveryTrackingItems WHERE id = ANY(ids) OR owner = ANY(rebuild_owners) (quiet_wake.sql:435-438). *)
 DeliverNeededItems ==
   IF Len(dWantRebuildOwners) > 0 THEN Items
   ELSE IF Len(dWantIds) = 0 THEN {}
@@ -405,7 +405,7 @@ DeliverStart ==
   /\ deliverOps < MaxDeliverOps /\ dPhase = "idle"
   /\ \E w \in Wakes : DeliverStartFor(w)
 
-(* Single batch SQL LockDeliveryTrackingItems WHERE status='open' ... ORDER BY id FOR SHARE (quiet_wake.sql:324-330). *)
+(* Single batch SQL LockDeliveryTrackingItems WHERE status='open' ... ORDER BY id FOR SHARE (quiet_wake.sql:432-438). *)
 DeliverLockItems ==
   /\ dPhase = "tx_begin"
   /\ DeliverNeededItems /= {}
