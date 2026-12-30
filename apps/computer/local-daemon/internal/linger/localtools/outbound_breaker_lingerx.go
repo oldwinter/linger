@@ -25,17 +25,19 @@ var (
 	browserHTTP401Re   = compileBrowserHTTPStatusRe("401", `unauthorized`)
 	browserHTTP403Re   = compileBrowserHTTPStatusRe("403", `forbidden`)
 	browserHTTP503Re   = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
-	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*"?Retry-After"?\s*[:=]\s*`)
+	browserHTTP5xxRe   = regexp.MustCompile(`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=)(5[0-9]{2})\b`)
+	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n(,;])\s*"?Retry-After"?\s*[:=]\s*`)
 )
 
 func compileBrowserHTTPStatusRe(code, reasonPattern string) *regexp.Regexp {
-	// Require an explicit HTTP protocol marker ("HTTP 429", "HTTP/1.1 429"),
-	// structured status label ("status=429", "status_code: 429", "statusCode 429"),
-	// JSON status field ("status":429), or an anchored "<code > <reason>" at
-	// line start / immediately after an error prefix colon. Never match bare
-	// prose phrases such as "Too Many Requests" or mid-sentence quoted text.
+	// Strictly anchor every HTTP status pattern to the start of an error-chain
+	// segment (never unanchored substring scanning over mid-sentence prose):
+	//   1. Protocol status prefix: "HTTP 429", "HTTP/1.1 429", "HTTP/2 429", "HTTP status 429"
+	//   2. Anchored "<code > <canonical reason>": "429 Too Many Requests", "401 Unauthorized"
+	//   3. Anchored status field: "status=429", "status: 401", "status_code=429", "statusCode: 429"
+	//   4. Structured key=value metadata prefix ending in status=<code>: "method=GET status=429"
 	return regexp.MustCompile(fmt.Sprintf(
-		`(?im)(?:(?:^|[\r\n(\s:=,])(?:http(?:/[0-9.]+)?\s+%[1]s|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)%[1]s)\b|(?:^|[\r\n{,\s])"(?:http[_-]?)?status(?:[_-]?code)?"\s*:\s*(?:%[1]s\b|"%[1]s")|(?:(?:^|[\r\n])\s*|:\s+)%[1]s\s+%[2]s\b)`,
+		`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?%[1]s\b|%[1]s\s+%[2]s\b|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)%[1]s\b|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=%[1]s\b)`,
 		code,
 		reasonPattern,
 	))
@@ -357,33 +359,40 @@ func classifyBrowserErrorOutcome(errText string, fallbackRetryAfter time.Duratio
 		return 0, 0, false
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		if errMeta, ok := inspectStructuredBrowserOutcome(json.RawMessage(trimmed), now, 0); ok {
-			if errMeta.hasStatus {
-				if !isBreakerHTTPStatus(errMeta.statusCode) {
-					return 0, 0, false
-				}
-				retryAfter := time.Duration(0)
-				if errMeta.statusCode == http.StatusTooManyRequests || errMeta.statusCode == http.StatusServiceUnavailable {
-					retryAfter = errMeta.retryAfter
-					if retryAfter == 0 {
-						retryAfter = fallbackRetryAfter
-					}
-				}
-				return errMeta.statusCode, retryAfter, true
-			}
-			effectiveRetry := errMeta.retryAfter
-			if effectiveRetry == 0 {
-				effectiveRetry = fallbackRetryAfter
-			}
-			for _, nestedErr := range errMeta.errorTexts {
-				if status, retryAfter, matched := classifyBrowserErrorText(nestedErr, effectiveRetry, now); matched {
-					return status, retryAfter, true
-				}
-			}
-			return 0, 0, false
+		if status, retryAfter, matched, isJSON := classifyBrowserJSONError(trimmed, fallbackRetryAfter, now); isJSON {
+			return status, retryAfter, matched
 		}
 	}
 	return classifyBrowserErrorText(trimmed, fallbackRetryAfter, now)
+}
+
+func classifyBrowserJSONError(raw string, fallbackRetryAfter time.Duration, now time.Time) (status int, retryAfter time.Duration, matched bool, isJSON bool) {
+	errMeta, ok := inspectStructuredBrowserOutcome(json.RawMessage(raw), now, 0)
+	if !ok {
+		return 0, 0, false, false
+	}
+	if errMeta.hasStatus {
+		if !isBreakerHTTPStatus(errMeta.statusCode) {
+			return 0, 0, false, true
+		}
+		if errMeta.statusCode == http.StatusTooManyRequests || errMeta.statusCode == http.StatusServiceUnavailable {
+			retryAfter = errMeta.retryAfter
+			if retryAfter == 0 {
+				retryAfter = fallbackRetryAfter
+			}
+		}
+		return errMeta.statusCode, retryAfter, true, true
+	}
+	effectiveRetry := errMeta.retryAfter
+	if effectiveRetry == 0 {
+		effectiveRetry = fallbackRetryAfter
+	}
+	for _, nestedErr := range errMeta.errorTexts {
+		if code, retry, ok := classifyBrowserErrorText(nestedErr, effectiveRetry, now); ok {
+			return code, retry, true, true
+		}
+	}
+	return 0, 0, false, true
 }
 
 func classifyBrowserErrorText(trimmed string, fallbackRetryAfter time.Duration, now time.Time) (int, time.Duration, bool) {
@@ -393,18 +402,101 @@ func classifyBrowserErrorText(trimmed string, fallbackRetryAfter time.Duration, 
 		}
 		return parseRetryAfter(trimmed, now)
 	}
-	switch {
-	case browserHTTP429Re.MatchString(trimmed):
-		return http.StatusTooManyRequests, retryFor(), true
-	case browserHTTP401Re.MatchString(trimmed):
-		return http.StatusUnauthorized, 0, true
-	case browserHTTP403Re.MatchString(trimmed):
-		return http.StatusForbidden, 0, true
-	case browserHTTP503Re.MatchString(trimmed):
-		return http.StatusServiceUnavailable, retryFor(), true
-	default:
-		return 0, 0, false
+	for _, segment := range splitBrowserErrorSegments(trimmed) {
+		if strings.HasPrefix(segment, "{") {
+			if status, retryAfter, matched, isJSON := classifyBrowserJSONError(segment, fallbackRetryAfter, now); isJSON {
+				if matched {
+					return status, retryAfter, true
+				}
+				continue
+			}
+		}
+		if status, ok := matchBrowserErrorSegmentStatus(segment); ok {
+			retryAfter := time.Duration(0)
+			if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+				retryAfter = retryFor()
+			}
+			return status, retryAfter, true
+		}
 	}
+	return 0, 0, false
+}
+
+func matchBrowserErrorSegmentStatus(segment string) (int, bool) {
+	switch {
+	case browserHTTP429Re.MatchString(segment):
+		return http.StatusTooManyRequests, true
+	case browserHTTP401Re.MatchString(segment):
+		return http.StatusUnauthorized, true
+	case browserHTTP403Re.MatchString(segment):
+		return http.StatusForbidden, true
+	case browserHTTP503Re.MatchString(segment):
+		return http.StatusServiceUnavailable, true
+	}
+	if match := browserHTTP5xxRe.FindStringSubmatch(segment); len(match) == 2 {
+		if code, err := strconv.Atoi(match[1]); err == nil && code >= 500 && code < 600 {
+			return code, true
+		}
+	}
+	return 0, false
+}
+
+// splitBrowserErrorSegments splits an error string into trimmed segments at
+// line breaks and unquoted ": " Go error-wrap boundaries. Each line yields its
+// full trimmed text plus the suffix after each unquoted ": " boundary so
+// "status: 401" and wrapped errors like "browser_navigate: HTTP 429 ..." start
+// a segment cleanly while mid-sentence prose never starts a segment with an
+// HTTP status marker.
+func splitBrowserErrorSegments(text string) []string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	segments := make([]string, 0, len(lines)*2)
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		segments = append(segments, line)
+		var quote byte
+		escaped := false
+		for i := 0; i < len(line)-1; i++ {
+			ch := line[i]
+			if quote != 0 {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' && quote != '`' {
+					escaped = true
+					continue
+				}
+				if ch == quote {
+					quote = 0
+				}
+				continue
+			}
+			switch ch {
+			case '"', '`':
+				quote = ch
+			case '\'':
+				// Ignore apostrophes inside contractions/possessives (e.g. "user's").
+				if i == 0 || !isASCIIWordByte(line[i-1]) {
+					quote = ch
+				}
+			case ':':
+				if line[i+1] == ' ' || line[i+1] == '\t' {
+					if suffix := strings.TrimSpace(line[i+2:]); suffix != "" {
+						segments = append(segments, suffix)
+					}
+				}
+			}
+		}
+	}
+	return segments
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func isBreakerHTTPStatus(statusCode int) bool {
@@ -607,19 +699,35 @@ func parseRetryAfterText(text string, now time.Time) time.Duration {
 		if end := strings.IndexAny(value, "\r\n"); end >= 0 {
 			value = value[:end]
 		}
+		if match[0] < len(text) && text[match[0]] == '(' {
+			if closeParen := strings.IndexByte(value, ')'); closeParen >= 0 {
+				value = value[:closeParen]
+			}
+		}
 		value = strings.TrimSpace(value)
 		if value == "" {
 			continue
 		}
+		quoted := false
 		if value[0] == '"' || value[0] == '\'' {
+			quoted = true
 			quote := value[0]
 			value = value[1:]
 			if end := strings.IndexByte(value, quote); end >= 0 {
 				value = value[:end]
 			}
+		} else if semi := strings.IndexByte(value, ';'); semi >= 0 {
+			value = value[:semi]
 		}
 		if retry := parseRetryAfterValue(value, now); retry > 0 {
 			return retry
+		}
+		if !quoted {
+			if comma := strings.IndexByte(value, ','); comma >= 0 {
+				if retry := parseRetryAfterValue(value[:comma], now); retry > 0 {
+					return retry
+				}
+			}
 		}
 	}
 	return 0
@@ -627,7 +735,7 @@ func parseRetryAfterText(text string, now time.Time) time.Duration {
 
 func parseRetryAfterValue(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
-	value = strings.TrimRight(value, " \t,;]}\"'")
+	value = strings.TrimRight(value, " \t,;)]}\"'")
 	value = strings.TrimLeft(value, " \t\"'")
 	if value == "" {
 		return 0
