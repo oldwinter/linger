@@ -833,8 +833,8 @@ SELECT 'wi_' || g, 't_' || ((g - 1) % 5 + 1), g, CASE WHEN g % 3 = 0 THEN 'task'
        'h_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1), timestamptz '2026-12-01T00:00:00Z' + (g * interval '30 seconds'),
        timestamptz '2026-12-01T00:00:00Z' + (g * interval '30 seconds'),
        CASE WHEN g % 10 = 0 THEN 'waiting external' ELSE NULL END, CASE WHEN g % 10 = 0 AND g % 20 = 0 THEN 'github:pr-' || g ELSE NULL END FROM generate_series(1, 8000) g;
-INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id) VALUES
-  ('wi_q1','t_1',90001,'issue','Q1','','medium','open','h_1','h_1'),('wi_q2','t_1',90002,'issue','Q2','','medium','open','h_1','h_1'),('wi_q3','t_1',90003,'issue','Q3','','medium','open','h_1','h_1');
+INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id, created_at, updated_at) VALUES
+  ('wi_q1','t_1',90001,'issue','Q1','','medium','open','h_1','h_1',timestamptz '2026-12-04T00:01:00Z',timestamptz '2026-12-04T00:01:00Z'),('wi_q2','t_1',90002,'issue','Q2','','medium','open','h_1','h_1',timestamptz '2026-12-04T00:02:00Z',timestamptz '2026-12-04T00:02:00Z'),('wi_q3','t_1',90003,'issue','Q3','','medium','open','h_1','h_1',timestamptz '2026-12-04T00:03:00Z',timestamptz '2026-12-04T00:03:00Z');
 INSERT INTO voice_live_tasks(work_item_id, room_id, owner_actor_id, home_room_id, ordinal, voice_session_id, goal, surface)
 SELECT 'wi_' || g, 'r_' || ((g - 1) % 120 + 1), 'h_' || (((g - 1) % 120) % 5 + 1), 'r_' || ((g % 30) + 1), g, 'vs_' || g, 'g', 'workspace' FROM generate_series(1, 400) g;
 INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id)
