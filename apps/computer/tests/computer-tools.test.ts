@@ -10780,7 +10780,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
     context: { redactSecrets: (text: string) => string };
     page: {
       isClosed: () => boolean;
-      context?: () => { isClosed: () => boolean };
+      context?: () => { isClosed: () => boolean; browser?: () => unknown };
       browserContext?: { isClosingOrClosed: () => boolean };
       url: () => string;
       title: () => Promise<string>;
@@ -11299,20 +11299,68 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
 
     // 6. Browser/context/page close triggered by a JS dialog callback during
     //    Phase 1 or Phase 2 (for both before-Tab and after-Tab dialog listener
-    //    orders, plus synchronous page.close() _closeWasCalled) must fail
-    //    closed with BROWSER_DISCONNECTED rather than COMPUTER_TARGET_OCCLUDED
-    //    (alertdialog), while a live open page still preempts with alertdialog.
+    //    orders, plus synchronous page.close() _closeWasCalled, client
+    //    browser.close() _closeWasCalled / disconnect, and server
+    //    _browser._startedClosing) must fail closed with BROWSER_DISCONNECTED
+    //    rather than COMPUTER_TARGET_OCCLUDED (alertdialog), while a live open
+    //    page still preempts with alertdialog.
     const { EventEmitter } = await import("node:events");
     for (const scenario of [
       { phase: "phase2-title", order: "before-tab", closeKind: "context" },
       { phase: "phase2-title", order: "after-tab", closeKind: "context" },
       { phase: "phase2-title", order: "after-tab", closeKind: "page" },
+      {
+        phase: "phase2-title",
+        order: "before-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-server",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-disconnected",
+      },
       { phase: "phase1-probe", order: "before-tab", closeKind: "context" },
       { phase: "phase1-probe", order: "after-tab", closeKind: "context" },
+      {
+        phase: "phase1-probe",
+        order: "before-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase1-probe",
+        order: "after-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase1-probe",
+        order: "after-tab",
+        closeKind: "browser-server",
+      },
       { phase: "phase2-title", order: "after-tab", closeKind: "none" },
     ] as const) {
       let disposed6 = 0;
       let ctxClosed6 = false;
+      const clientBrowser6 = {
+        _closeWasCalled: false,
+        _isConnected: true,
+        isConnected() {
+          return this._isConnected;
+        },
+      };
+      const serverBrowser6 = {
+        _startedClosing: false,
+        isConnected: () => true,
+      };
       const pageEmitter = new EventEmitter();
       const tab6 = Object.assign(
         Object.create(tools.Tab.prototype),
@@ -11330,7 +11378,10 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       const fakePage = Object.assign(pageEmitter, {
         _closeWasCalled: false,
         isClosed: () => false,
-        context: () => ({ isClosed: () => ctxClosed6 }),
+        context: () => ({
+          isClosed: () => ctxClosed6,
+          browser: () => clientBrowser6,
+        }),
         url: () => "http://127.0.0.1:9999/occluded-long",
         title: async () => {
           if (scenario.phase === "phase2-title") {
@@ -11345,7 +11396,10 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
         _connection: {
           toImpl: () => ({
             isClosedOrClosingOrCrashed: () => false,
-            browserContext: { isClosingOrClosed: () => ctxClosed6 },
+            browserContext: {
+              isClosingOrClosed: () => ctxClosed6,
+              _browser: serverBrowser6,
+            },
             mainFrame: () => ({
               selectors: {
                 query: async () => ({
@@ -11370,6 +11424,12 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
           ctxClosed6 = true;
         } else if (scenario.closeKind === "page") {
           fakePage._closeWasCalled = true;
+        } else if (scenario.closeKind === "browser-client") {
+          clientBrowser6._closeWasCalled = true;
+        } else if (scenario.closeKind === "browser-server") {
+          serverBrowser6._startedClosing = true;
+        } else if (scenario.closeKind === "browser-disconnected") {
+          clientBrowser6._isConnected = false;
         }
       };
       const onTabDialog = (dialog: {
@@ -11421,6 +11481,73 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
         );
       } else {
         expect(err6?.structuredContent, label).toEqual({
+          outcome: "not_dispatched",
+          code: "BROWSER_DISCONNECTED",
+        });
+      }
+    }
+
+    // 7. Calling checkClickTargetActionable while a JS dialog is already open
+    //    and whole-browser shutdown has started (_startedClosing or client
+    //    _closeWasCalled) must fail closed at entry with BROWSER_DISCONNECTED,
+    //    while an open browser with an open dialog still reports alertdialog.
+    for (const entryMode of [
+      "server-started-closing",
+      "client-close-called",
+      "live-open-browser",
+    ] as const) {
+      const tab7 = Object.create(tools.Tab.prototype) as PatchedTabLike & {
+        _modalStates: unknown[];
+      };
+      tab7.context = { redactSecrets: (text) => text };
+      tab7._initializedPromise = Promise.resolve();
+      tab7._modalStates = [
+        { type: "dialog", description: '"alert" dialog with message "open"' },
+      ];
+      tab7.page = {
+        isClosed: () => false,
+        context: () => ({
+          isClosed: () => false,
+          browser: () => ({
+            _closeWasCalled: entryMode === "client-close-called",
+            isConnected: () => true,
+          }),
+        }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => "Occluded Long Page",
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            browserContext: {
+              isClosingOrClosed: () => false,
+              _browser: {
+                _startedClosing: entryMode === "server-started-closing",
+                isConnected: () => true,
+              },
+            },
+            mainFrame: () => ({}),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({ snapshot: "" }),
+      };
+      let err7: OccludedPreClickError | undefined;
+      try {
+        await tab7.checkClickTargetActionable(locator, "e1", 500);
+      } catch (err) {
+        err7 = err as OccludedPreClickError;
+      }
+      if (entryMode === "live-open-browser") {
+        expect(err7?.structuredContent?.outcome, entryMode).toBe(
+          "not_dispatched",
+        );
+        expect(err7?.structuredContent?.code, entryMode).toBe(
+          "COMPUTER_TARGET_OCCLUDED",
+        );
+        expect(err7?.structuredContent?.occluder?.role, entryMode).toBe(
+          "alertdialog",
+        );
+      } else {
+        expect(err7?.structuredContent, entryMode).toEqual({
           outcome: "not_dispatched",
           code: "BROWSER_DISCONNECTED",
         });

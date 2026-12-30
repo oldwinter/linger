@@ -11,7 +11,7 @@ patchedDependencies:
   '@hocuspocus/server@4.3.0': c6b938c4b952964ade14a2e8099774cb3f489c06a7522ed2264f158b14387b70
   '@livekit/agents@1.7.1': 54999325a2f29c5c1b7b80fcde8407930739c88dfa83935cba61713c32943236
   deepagents@1.12.0: 7a922549743b0a521c959c1d7400ddb6cad1ca8c43c7692e2dc8847bd3f2ea25
-  playwright-core@1.66.0-alpha-2026-11-18: 06868d924d1779887f98e3033de0f989d588f230ab808326349df08fd44c8944
+  playwright-core@1.66.0-alpha-2026-11-18: c58b6b5c0de8c5af06eaf27f5bca06d1d74bf8a68dcb23144f29c66c02609309
   proxy-chain@3.0.4: 4fce2a4b0da62e2176f030a2256340dda95905d66201978a00d951d25598088b
 
 importers:
@@ -11136,7 +11136,7 @@ snapshots:
   '@playwright/mcp@0.0.86':
     dependencies:
       playwright: 1.66.0-alpha-2026-11-18
-      playwright-core: 1.66.0-alpha-2026-11-18(patch_hash=06868d924d1779887f98e3033de0f989d588f230ab808326349df08fd44c8944)
+      playwright-core: 1.66.0-alpha-2026-11-18(patch_hash=c58b6b5c0de8c5af06eaf27f5bca06d1d74bf8a68dcb23144f29c66c02609309)
 
   '@playwright/test@1.61.1':
     dependencies:
@@ -15867,7 +15867,7 @@ snapshots:
 
   playwright-core@1.65.1: {}
 
-  playwright-core@1.66.0-alpha-2026-11-18(patch_hash=06868d924d1779887f98e3033de0f989d588f230ab808326349df08fd44c8944): {}
+  playwright-core@1.66.0-alpha-2026-11-18(patch_hash=c58b6b5c0de8c5af06eaf27f5bca06d1d74bf8a68dcb23144f29c66c02609309): {}
 
   playwright@1.61.1:
     dependencies:
@@ -15877,7 +15877,7 @@ snapshots:
 
   playwright@1.66.0-alpha-2026-11-18:
     dependencies:
-      playwright-core: 1.66.0-alpha-2026-11-18(patch_hash=06868d924d1779887f98e3033de0f989d588f230ab808326349df08fd44c8944)
+      playwright-core: 1.66.0-alpha-2026-11-18(patch_hash=c58b6b5c0de8c5af06eaf27f5bca06d1d74bf8a68dcb23144f29c66c02609309)
 
   pluralize@8.0.0: {}
 
