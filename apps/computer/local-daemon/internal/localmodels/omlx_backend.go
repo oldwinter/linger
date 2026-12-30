@@ -4403,6 +4403,7 @@ func (b *OMLXBackend) loadModelWithRole(ctx context.Context, modelID string, req
 		}
 		return nil
 	}
+	var failureBody []byte
 	runLoadPost := func(pathSuffix string) (statusCode int, dispatched bool, guardErr, postErr error) {
 		postDispatched.Store(false)
 		reqCtx, endpoint, reqDone, err := b.beginLoadPostRequest(ctx, op, pathSuffix)
@@ -4410,7 +4411,7 @@ func (b *OMLXBackend) loadModelWithRole(ctx context.Context, modelID string, req
 			return 0, false, err, nil
 		}
 		defer reqDone()
-		statusCode, dispatched, postErr = b.postModelLifecycleTracked(reqCtx, b.loadClient, endpoint, &postDispatched)
+		statusCode, dispatched, postErr = b.postModelLifecycleTracked(reqCtx, b.loadClient, endpoint, &postDispatched, &failureBody)
 		return statusCode, dispatched, nil, postErr
 	}
 	if err := prePostGuard(); err != nil {
@@ -4474,7 +4475,7 @@ func (b *OMLXBackend) loadModelWithRole(ctx context.Context, modelID string, req
 	if statusCode < 200 || statusCode >= 300 {
 		b.clearExternalStopMarkerIfUnaccepted(op)
 		releaseOp(false)
-		return &omlxHTTPStatusError{op: "load", statusCode: statusCode}
+		return &omlxHTTPStatusError{op: "load", statusCode: statusCode, body: failureBody}
 	}
 	// Synchronous success must validate the ORIGINAL generation, stop
 	// flag, baseURL, and child exit channel under b.mu before publishing: a
@@ -4535,10 +4536,10 @@ func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
 }
 
 func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, bool, error) {
-	return b.postModelLifecycleTracked(ctx, client, endpoint, nil)
+	return b.postModelLifecycleTracked(ctx, client, endpoint, nil, nil)
 }
 
-func (b *OMLXBackend) postModelLifecycleTracked(ctx context.Context, client *http.Client, endpoint string, postDispatched *atomic.Bool) (int, bool, error) {
+func (b *OMLXBackend) postModelLifecycleTracked(ctx context.Context, client *http.Client, endpoint string, postDispatched *atomic.Bool, failureBody *[]byte) (int, bool, error) {
 	if validatedLoopbackURL(endpoint) == "" {
 		return 0, false, errors.New("refusing non-loopback omlx lifecycle request")
 	}
@@ -4596,8 +4597,7 @@ func (b *OMLXBackend) postModelLifecycleTracked(ctx context.Context, client *htt
 	if postDispatched != nil {
 		postDispatched.Store(true)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
+	readLoadFailure(resp, failureBody)
 	return resp.StatusCode, true, nil
 }
 

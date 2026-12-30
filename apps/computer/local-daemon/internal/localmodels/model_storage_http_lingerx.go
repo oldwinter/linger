@@ -54,10 +54,10 @@ type ModelStorageOptions struct {
 }
 
 type modelStorageHandler struct {
-	opts ModelStorageOptions
-
-	mu        sync.Mutex
-	relocator *DirRelocator
+	opts         ModelStorageOptions
+	referencesMu sync.Mutex
+	mu           sync.Mutex
+	relocator    *DirRelocator
 }
 
 // NewModelStorageHTTPHandler mounts the owner-only control-socket endpoints
@@ -78,6 +78,8 @@ func (h *modelStorageHandler) serveHTTP(w http.ResponseWriter, r *http.Request) 
 	timeoutCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	switch r.URL.Path {
+	case "/v1/local-models/storage/reuse":
+		h.serveReuse(w, r)
 	case "/v1/local-models/storage":
 		if r.Method != http.MethodGet {
 			writeModelStorageError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is allowed for model storage.")

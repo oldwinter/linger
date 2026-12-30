@@ -192,6 +192,7 @@ import {
 } from "./local-models-rules";
 import { type ByokDraftState, isByokDraftDirty } from "./byok-endpoint";
 import { ByokPanel } from "./byok-panel";
+import { ModelReusePanel } from "./locmodel-ux-lingerx/model-reuse-panel";
 import {
   activeSourceLabel,
   ModelSourceTabs,
@@ -2474,8 +2475,7 @@ function Library({
       : null
     : spotlightNode;
   const showAllOverview = effectiveAngle === "all";
-  const showChatList =
-    effectiveAngle === "all" || effectiveAngle === "chat_vision";
+  const showChatList = showAllOverview || effectiveAngle === "chat_vision";
 
   return (
     <>
@@ -2496,7 +2496,9 @@ function Library({
       {readOnly && !offline ? (
         <Notice>{t(m.readOnlyNotice, { name })}</Notice>
       ) : null}
-
+      {isLocalDesktop && !readOnly && !offline && showChatList ? (
+        <ModelReusePanel scope={JSON.stringify([tenantId, computerId])} />
+      ) : null}
       {independent ? (
         <Notice>{t(m.independentKit, { model: independent })}</Notice>
       ) : null}

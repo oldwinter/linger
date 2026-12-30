@@ -369,6 +369,7 @@ type Library struct {
 	// loadReservations serializes manual/ensure/automatic loads per model
 	// from admission through settled completion. Guarded by mu.
 	loadReservations      map[string]*loadReservation
+	visionOffers          map[string]visionReceipt
 	nextLoadReservationID uint64
 	// deferredUpgradeWaiters tracks active per-model waiter tokens waiting for
 	// a blocking loadReservation to release before dispatching a queued
@@ -3754,6 +3755,9 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 // the crash circuit breaker; only an explicit manual success (or verified
 // stability) does.
 func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline time.Time, ensureOrigin bool) (refusal *wire.LocalModelActionRefusal, answered bool) {
+	if strings.HasPrefix(strings.TrimSpace(action.Model), referencePrefix) {
+		return &wire.LocalModelActionRefusal{Code: "READ_ONLY_REFERENCE"}, true
+	}
 	action, replacement := l.prepareJITLoadAction(action, ensureOrigin)
 	if action.Name == ActionLoad {
 		if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
@@ -4833,11 +4837,9 @@ func (l *Library) runBackendLoadActionWithOptions(
 		if opts.attemptCtx != nil {
 			parentCtx = opts.attemptCtx
 		}
-		// Centralize unified-memory admission inside the load worker so the
-		// reservation stays task-bound until terminal publication or rollback,
-		// independent of caller context cancellation.
+		// Admission stays task-bound through settlement even on caller cancellation.
 		admitCtx, admitCancel := context.WithTimeout(parentCtx, l.actionTimeout)
-		arbGrant, arbRefusal, _ := l.admitModelLoadForAction(admitCtx, modelID, opts.jitReplacement)
+		arbGrant, arbRefusal := l.admitBackendLoad(admitCtx, modelID, backend, opts)
 		admitCancel()
 		if arbRefusal != nil {
 			if opts.usePresetGen {
@@ -4912,7 +4914,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 				if fencedLoadCtx != nil {
 					loadCtx = fencedLoadCtx
 				}
-				err = backend.LoadModel(loadCtx, modelID)
+				err = l.loadWithVisionRecovery(loadCtx, modelID, backend, opts, appliedPreset, reservation, &arbGrant)
 				if err == nil {
 					loadConfirmed = true
 				}

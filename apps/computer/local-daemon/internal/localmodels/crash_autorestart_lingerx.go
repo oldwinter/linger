@@ -1677,6 +1677,7 @@ type startLoadOptions struct {
 }
 
 type backendLoadOptions struct {
+	visionRetry    *visionReceipt
 	autoRestart    bool
 	ensureOrigin   bool
 	jitReplacement []string
