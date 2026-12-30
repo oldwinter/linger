@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.17.0",
+      "publishedAt": "2026-12-31",
+      "zh": {
+        "headline": "本地模型与算力协同升级、本地插件生态、移动端今日简报与端侧流式对话、桌面指聊与快捷面板焕新",
+        "summary": "本次版本围绕本地智能算力调度、开放扩展生态与跨端日常连贯体验带来全面跃升。桌面端新增自托管模型自动发现、24 GB 本地内存统一仲裁、已验证局域网算力节点协同卸载与隐私气闸本地回环兜底，并上线本地插件架构、屏幕指聊区域重截对比、多屏快捷面板定位、提示词缓存倒计时及资料库与会议工作区命令行全量对齐。Android 与 iOS 同步迎来个人脉搏今日简报、个人词库、只读个人知识库导入、语音识别与总结语种解耦，以及端侧本地模型逐字实时流式输出，全端同步强化多电脑草稿隔离、撤回消息零残留清理与隐私安全边界。",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "自托管模型发现、Apple 芯片 oMLX 全面增强、24 GB 内存仲裁与局域网算力协同",
+            "summary": "在「设置 › 模型」中自动发现并直连自托管模型服务，支持直接复用只读本地模型目录免重复拷贝，并在视觉模型加载受限时安全回退至纯文本模式；Apple 芯片 macOS 上的 oMLX 运行时全面升级，带来分模型家族采样预设、思考深度切换与超 64K 长上下文平滑压缩，以及智能模型选择、缓存探测与维护、推测解码护栏、Metal 内存不足自动恢复、实时流式测速、按请求加载 LoRA、模型别名、多模态向量与按模型空闲自动卸载。内置 24 GB 本地内存统一仲裁器协同调度对话、语音与多模态任务并支持低延迟任务分级切换，本机算力繁忙时可将请求卸载至已验证的局域网算力节点，隐私气闸亦支持本机回环无缝兜底。"
+          },
+          {
+            "icon": "plug",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "本地插件生态、桌面指聊重截与多屏快捷面板、用量洞察及工作区命令行全量对齐",
+            "summary": "新增本地插件架构，支持在桌面端导入插件压缩包并经所有者确认后扩展本地智能体运行时、支持所有者发起 OAuth 的 MCP 连接器、命令行技能与私密消息渠道，凭据全程留在本地；MCP 扩展工具同步引入工具清单基线校验，首次启用或检测到高风险变更时需所有者审批确认。桌面端屏幕指聊（Point & Chat）支持一键重截同一区域或重选区域并在内存中对比原截图与新截图，快捷面板（Quick Panel）支持跟随鼠标、跟随焦点窗口或固定显示器定位且断屏自动平滑回退，切换不中断草稿。用量面板新增提示词缓存剩余时间倒计时、53 周活动热力图与可选侧栏额度提示；资料库（搜索、存储概览、回收站）与会议工作区（备忘、转写修订、发言人、隐藏及按需重生成失败纪要）实现命令行全量对齐；本地资料库区分按文件名与按内容检索并明示索引状态，定时自动化新增前置依赖预检与本地停用草稿保存。"
+          },
+          {
+            "icon": "sparkles",
+            "module": "briefing",
+            "actionPath": "briefing",
+            "title": "移动端个人脉搏今日简报、端侧逐字流式推理、个人词库与跨端草稿连续性",
+            "summary": "Android 与 iOS 移动客户端同步上线个人脉搏「今日简报」，支持交互式策展与撤销保护，并新增个人词库管理、只读个人知识库导入以及语音识别与总结语种独立配置。移动端端侧模型升级为本机回环逐字实时流式输出，配备灵敏取消体验与原生模型家族对话模板，离线对话反馈更跟手。Web、桌面端、Android 与 iOS 全端补齐多电脑目标消歧与离线草稿保留——绑定多台电脑时可为消息与草稿锁定指定目标电脑，离线草稿在重连后准确投递；撤回消息时自动彻底清理引用上下文、输入草稿、待发队列与本地缓存，Android 同步补齐离线工作区横幅提示并进一步提升 iOS 简报与推送通知稳定性。"
+          }
+        ],
+        "fixes": [
+          "桌面端与快捷面板：文档 HTML 预览启用独立隔离 HTTP 源，原生网页预览补齐本地化报错与重试、加载进度条、桌面版浏览器标识与标签标题同步；暂存桌面壳更新支持跨重启保留并在显式退出（含 macOS Cmd+Q 确认）时自动应用，静默后台检查网络错误并忽略远程模式过期本地包；修复快捷面板显示菜单重叠、重截并发锁、网关主题与设置响应及密钥轮换剪贴板写入，并加固 Windows 更新校验、安装目录文件占用与 macOS 镜像打包稳定性",
+          "聊天与界面体验：Another Me 新消息到达提醒默认改为右上角卡片并支持在设置中切换显示位置，置顶对话标题完成本地化并提升侧栏可读性；大幅优化 Live Studio 协作画布 2D 视口渲染、触控板缩放平移手势与局部实时同步，并精简首屏脚本加载体积；修复 390px 窄屏自动化与标签栏重叠，稳定聊天高频交互路径，完善信任网络、实时中心、年度回顾浮层、本地安全金库离线提示、隐私气闸暂停徽章、本地模型展示、异常列表容错与退出登录无障碍标签",
+          "本地模型与多模态：多端同步升级内置本地模型运行时，改进后台自动修复、离线安装恢复与空闲休眠隔离；自托管端点切换、降级与重启期间保持路由隔离，避免在普通局域网代理响应中暴露凭据，并区分导入模型与下载模型及独立排队；强化 macOS 统一内存与芯片型号探测及 24 GB 预算保护，优化 oMLX 本机探测以防止重复拉起并兼容 Windows 本机网络回环环境，收紧多模态生图、视频与识字及语音子进程回收，并隔离本地向量检索模型与对话和语音调用",
+          "长对话与智能体工具：长上下文自动压缩现会保留当前用户核心约束并屏蔽冗长工具输出，连续失败后自动进入冷却并支持手动重试，遇到速率限制时可走隐私安全兜底；新增上下文感知的本机电脑 MCP 工具按需暴露与更高效的本地模型工具调用自动修复，大文件支持流式行范围读取，本地长视频任务超时后保留恢复查询，并收敛重复的可选工具探测超时；外部访问熔断在收到明确拒绝时立即暂停并展示清晰提醒与重试倒计时，补齐已审批空操作回执与更新回滚后的房间预热恢复",
+          "隐私气闸与安全加固：跨全部本地代理与传输链路持续加固隐私气闸严格模式边界，同时减少对普通代码标识符的误判并限定复杂规则扫描耗时；收紧冷启动纯本地飞行模式隔离、多机路由安全等级校验与已验证局域网卸载目标核验，全面强化工作区、本地资料库、技能发现、Git 仓库操作及 Windows 电脑操控应用黑名单的路径与权限防护；加固 MCP 工具基线校验、GitHub 敏感路径写入防护、文档预览跨源与请求来源校验，以及命令行建议命令在 Windows 下的参数安全校验",
+          "移动端与跨端协同：跨 Android、iOS 与桌面伴侣端统一配对链接与二维码严格校验，消除工作区刷新与启动加载时的并发异常；Android 与 iOS 撤回消息后彻底同步清理本地缓存中的历史引用与空房间数据，严格执行指定配对电脑目标投递与离线草稿保留；加固移动端端侧对话文本清洗与流式读取空闲超时控制，提升离线工作区横幅、iOS 简报播放与推送体验",
+          "房间、资料库与性能：房间附件下载新增强缓存校验与分段断点续传支持，撤回的排队消息在搜索、房间预览、未读数、画廊、附件、静默唤醒、表情回应与子话题中保持一致隐藏；跨收件箱、房间列表、文档绑定、全文检索、画廊、目录树、会议、个人脉搏、外部渠道与实时语音统一所有者与成员可见性边界，阻止已离开成员或删除中房间的陈旧访问；加速多文档权限查询、跨房间与单房间消息搜索、个人脉搏历史扫描及核心热查询并隔离后台任务池，完整保留导出包中的智能体与技能快照，修复单字符日周报、不可用会议纪要无限轮询、多字节 IM 昵称截断乱码与本地资料库元数据分页问题",
+          "语音、日历与电脑操控：实时语音新增会话内单份日历草稿修订与时间及参会人数校验，支持在助手运行期间通过语音纠偏，区分本地 Qwen3 实时语音预览与最终转写结果，并在空闲时预热稳定的语音提示词前缀；不可访问房间的定时任务在派发前自动挂起，支持已启用的只读追踪附带目标回执自动暂停，并避免初始诊断未就绪时触发过长的后台反思冷却；提速 macOS 电脑操控窗口查询并预热智能体浏览器，改进 Windows 按标题与标识选取窗口、遮挡后画面刷新节奏、账号登录状态检测及主机断连中继回收"
+        ]
+      },
+      "en": {
+        "headline": "Local AI & LAN Offload Upgrades, Local Plugin Ecosystem, Mobile Today's Brief & Edge Streaming, and Desktop Point & Chat",
+        "summary": "This release delivers a major leap across local AI orchestration, extensibility, and cross-device continuity. On Desktop, LingerX adds self-hosted model endpoint discovery, centralized 24 GB local memory arbitration, verified LAN peer offload, local-loopback fallback for Privacy Airlock, a local plugin architecture, Point & Chat region recapture, multi-display Quick Panel placement, prompt-cache expiry countdowns, and full CLI parity for Library and Meeting Workspace. Android and iOS gain Personal Pulse Today's Brief, Personal Vocabulary, read-only Personal Wiki import, decoupled voice recognition and summary languages, and live token-by-token on-device streaming, alongside cross-device paired-computer draft pinning, clean message-withdrawal scrubbing, and broad privacy and security hardening.",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Self-hosted model discovery, upgraded Apple silicon oMLX, 24 GB memory arbitration & LAN peer offload",
+            "summary": "Discover and connect self-hosted model endpoints directly from Settings › Models, reuse existing read-only local model folders without copying files, and recover safely to text-only mode if vision loading fails. On Apple silicon macOS, the oMLX runtime gains model-family sampling profiles, thinking-depth controls, smooth >64K local compaction, smarter model selection, cache probing and maintenance, speculative decoding guardrails, Metal out-of-memory recovery, live streaming benchmarks, per-request LoRA, model aliases, multimodal embeddings, and per-model idle unloading with capacity caps. A centralized 24 GB local memory arbiter coordinates chat, voice, and multimodal workloads with fast task-tier failover, while verified LAN ComputeMesh peers can offload busy local compute and Privacy Airlock supports live local-loopback fallback."
+          },
+          {
+            "icon": "plug",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Local plugin ecosystem, Desktop Point & Chat recapture & multi-display Quick Panel, Usage insights & workspace CLI parity",
+            "summary": "Adds a local plugin architecture so Desktop can import owner-approved plugin packages for local agent runtimes, MCP connectors with owner-initiated OAuth, CLI skills, and private messaging channels while keeping credentials local; MCP tool catalogs now verify saved baselines and require owner approval for unexpected or high-risk tool changes. Desktop Point & Chat adds one-click region recapture and reselection with in-memory Before/After frame comparison, while Quick Panel supports multi-display placement (follow cursor, follow focused display, or fixed display with automatic fallback on disconnect) without interrupting drafts. Usage adds an honest prompt-cache expiry countdown, a 53-week activity heatmap, and an opt-in sidebar quota strip; Library (search, storage summary, trash) and Meeting Workspace (memos, transcript edits, speakers, hide, and on-demand regeneration of unavailable summaries) achieve full CLI parity; Local Vault distinguishes filename vs. indexed content search with clear index-status feedback; and scheduled automations add preflight dependency checks with local disabled drafts."
+          },
+          {
+            "icon": "sparkles",
+            "module": "briefing",
+            "actionPath": "briefing",
+            "title": "Mobile Personal Pulse Today's Brief, on-device live streaming, Personal Vocabulary & cross-device continuity",
+            "summary": "Android and iOS launch Personal Pulse Today's Brief with interactive curation and undo protection, alongside Personal Vocabulary management, read-only Personal Wiki import, and decoupled voice recognition and summary languages. On-device mobile AI upgrades to live token-by-token streaming with responsive cancellation and native model-family chat templates across Android and iOS. Across Web, Desktop, Android, and iOS, paired-computer target disambiguation lets you pin messages and retained offline drafts to a specific computer when multiple devices are linked, message withdrawal automatically scrubs retracted quotes from drafts, queued sends, and local caches, and mobile gains Android offline workspace banners alongside stronger iOS Briefing and push notification reliability."
+          }
+        ],
+        "fixes": [
+          "Desktop & Quick Panel: Isolated HTML document previews on a dedicated HTTP origin and polished native web previews with localized errors and retry, a loading bar, desktop Chrome User-Agent, and synced tab titles; persisted staged shell updates across restarts and applied waiting updates on explicit quit (including macOS Cmd+Q confirmation), silenced background update network errors, and ignored stale local bundles in remote mode; fixed Quick Panel display-menu overlap, Point & Chat recapture locking, gateway theme responsiveness, and key-rotation clipboard writes; and hardened Windows update verification, install-directory lock handling, and macOS image packaging",
+          "Chat & Web Experience: Defaulted Another Me arrival notices to a top-right card with a configurable position setting and localized pinned chat titles with clearer sidebar readability; sped up Live Studio 2D viewport rendering, trackpad ergonomics, and scoped live sync while trimming initial web bundle weight; fixed 390px narrow-screen automation and tab overlaps, stabilized chat hot paths, and polished Trust Network, Live Center, Wrapped popovers, offline Local Secure Vault notices, paused Privacy Airlock badges, local model visibility, incomplete-list resilience, and sign-out accessibility",
+          "Local Models & Multimodal: Updated the bundled local model runtime across platforms with smoother background repair, offline install recovery, and dormant idle isolation; isolated self-hosted routes across switches, downgrades, and restarts while keeping credentials off plain LAN proxy responses, separating self-hosted queues from BYOK providers, and distinguishing imported vs. downloaded local models; hardened macOS unified-memory and CPU detection with overflow-safe 24 GB budget guards, resilient local oMLX probes (preventing duplicate launches and handling Windows loopback networking quirks), multimodal subprocess cleanup, and cleaner separation of local retrieval models from chat and voice consumers",
+          "Long-Chat & Agent Tools: Long-context compaction now retains active user constraints, keeps bulky tool bodies masked, pauses automatic retries after repeated failures with manual retry, and supports privacy-safe fallback on rate limits; added context-aware local computer MCP tool exposure and faster repair for malformed local tool calls, streamed large-file line reads, preserved slow local video job recovery after timeouts, and cooled down repeated optional tool discovery timeouts; and surfaced clear user-facing outbound pause alerts and retry timers on explicit denials alongside approved no-op receipts and room warm-up recovery after update rollbacks",
+          "Privacy Airlock & Security: Strengthened Privacy Airlock strict-mode boundaries across all local proxy and transport layers while cutting false positives on ordinary code identifiers and capping expensive pattern scanning; tightened cold-start Air-Gapped Mode isolation, consistent security-level enforcement across local fallback routes, and verified LAN peer offload target checks; reinforced path, permission, and confinement safeguards across workspaces, Local Vault, skill discovery, Git operations, and Windows Computer Use app blocklists; and hardened MCP baseline verification, GitHub sensitive-path write guards, preview isolation and origin checks, and Windows CLI command-suggestion safety",
+          "Mobile & Companion: Unified pairing link and QR code validation across Android, iOS, and desktop companion while eliminating concurrency issues during workspace refresh and startup state loading; ensured Android and iOS thoroughly clear withdrawn message quotes and cached room data alongside paired-computer target delivery and offline draft retention; and hardened on-device chat text sanitization, stream idle timeouts, offline workspace banners, and iOS Briefing and push notification reliability",
+          "Rooms & Library Backend: Added strong cache validation and resumable byte-range downloads for room attachments, and excluded withdrawn queued messages consistently across search, room previews, unreads, galleries, attachments, quiet wakes, reactions, and threads; unified owner and member visibility checks across inbox, room lists, document bindings, search, galleries, trees, meetings, Personal Pulse, external channels, and live voice; sped up multi-document access lookups, message search, Personal Pulse history scans, and core room queries with isolated background job pools; preserved agents and skill snapshots across package exports; and fixed one-character daily/weekly reports, stuck unavailable meeting-summary polling, multi-byte IM display-name truncation, and Local Vault pagination",
+          "Voice & Computer Use: Added single in-session calendar draft revision with timestamp and attendee validation in live voice, kept voice steering available during active runs, distinguished guarded local Qwen3 live previews from final transcripts, and stabilized idle voice prompt prefills; suspended inaccessible scheduled room routines before dispatch, supported auto-pausing opted-in read-only watches with goal receipts, and avoided premature reflection cooldowns while initial runtime diagnostics are pending; and accelerated macOS Computer Use window queries with pre-warmed Agent Chrome while refining Windows window selection, smoother screenshot capture after occluded windows, sign-in status checks, and host-disconnect relay cleanup"
+        ]
+      }
+    },
+    {
       "version": "0.16.6",
       "publishedAt": "2026-12-29",
       "zh": {
