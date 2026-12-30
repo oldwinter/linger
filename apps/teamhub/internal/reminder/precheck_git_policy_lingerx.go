@@ -225,6 +225,27 @@ func validateReadOnlyGitArgs(args []string) bool {
 	return ok
 }
 
+func isAllowedExactReadOnlyGitLongFlag(subcommand, flagName string) bool {
+	switch flagName {
+	case "--exclude":
+		// Exact ref-exclusion filter on revision-walking subcommands; all
+		// prefixes of --exclude-from / --exclude-per-directory (including
+		// --exclude-f, --exclude-p, --exclude-, --exc) and ls-files --exclude
+		// remain rejected fail-closed.
+		return subcommand == "log" || subcommand == "rev-list" || subcommand == "shortlog"
+	case "--text":
+		// Exact equivalent of -a on diff/log/show/grep; --textc..--textconv
+		// remain rejected fail-closed.
+		return subcommand == "diff" || subcommand == "log" || subcommand == "show" || subcommand == "grep"
+	case "--ignore-rev":
+		// Commit-OID-only blame filter (never reads a file from disk);
+		// --ignore-revs..--ignore-revs-file remain rejected fail-closed.
+		return subcommand == "blame"
+	default:
+		return false
+	}
+}
+
 func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	flagName, _, _ := strings.Cut(arg, "=")
 	if strings.HasPrefix(flagName, "--") {
@@ -246,11 +267,13 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 				return true
 			}
 		}
-		// Git accepts unique prefixes. The shortest one depends on the
-		// subcommand and Git version, so reject every prefix of a banned name.
-		for _, banned := range bannedGitLongFlags {
-			if strings.HasPrefix(banned, flagName) {
-				return true
+		if !isAllowedExactReadOnlyGitLongFlag(subcommand, flagName) {
+			// Git accepts unique prefixes. The shortest one depends on the
+			// subcommand and Git version, so reject every prefix of a banned name.
+			for _, banned := range bannedGitLongFlags {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
 			}
 		}
 		return false
@@ -440,10 +463,12 @@ func applyHardenedGitPrecheckEnv(kept map[string]string) {
 }
 
 // Clean and process filters and file-reading repository configs can execute or
-// disclose outside files even during read-only commands. Verify the target is a
-// real Git repository (--local fails closed outside a repo) and inspect all
-// effective key names and scopes (including -C, includes, and worktreeConfig)
-// before allowing Git to inspect the working tree. Never expose config in Detail.
+// disclose outside files even during read-only commands. Pre-scan repo-local
+// config files with --no-includes before repo discovery so include.path /
+// includeIf.*.path pointing to a FIFO fails closed immediately without hanging,
+// then verify the target is a real Git repository (--local fails closed outside
+// a repo) and inspect all effective key names and scopes with --no-includes.
+// Never expose config in Detail.
 func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args, env []string, dir string) bool {
 	if parent != nil && parent.Err() != nil {
 		return false
@@ -452,14 +477,17 @@ func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args
 	if idx < 0 {
 		return false
 	}
-	localProbe := append(slices.Clone(args[:idx]), "config", "--local", "--null", "--list", "--name-only")
+	if !verifyConfinedGitLocalConfigFilesNoIncludes(ctx, executable, args[:idx], env, dir, isSafeGitPrecheckConfigEntry) {
+		return false
+	}
+	localProbe := append(slices.Clone(args[:idx]), "config", "--local", "--no-includes", "--null", "--list", "--name-only")
 	localCmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(localProbe))
 	localCmd.Dir, localCmd.Env = dir, env
 	if !runGitLocalConfigRepoCheck(ctx, localCmd) {
 		return false
 	}
 
-	probe := append(slices.Clone(args[:idx]), "config", "--show-scope", "--includes", "--null", "--list", "--name-only")
+	probe := append(slices.Clone(args[:idx]), "config", "--show-scope", "--no-includes", "--null", "--list", "--name-only")
 	cmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(probe))
 	cmd.Dir, cmd.Env = dir, env
 	return streamInspectGitConfigScopeKeys(ctx, cmd)

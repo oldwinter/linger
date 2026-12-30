@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -15,7 +16,15 @@ const (
 	maxGitControlWalkDirs    = 16384
 	maxGitControlWalkEntries = 262144
 	maxGitOutsideSymlinkDirs = 64
+	maxGitWalkSymlinkDirs    = 4096
+	maxGitSymlinkGraphDepth  = 128
 )
+
+type confinedGitSymlinkDir struct {
+	relPath            string
+	outsideOrProtected bool
+	targetRelSlash     string
+}
 
 var gitWorkingTreeControlFiles = []string{
 	".gitattributes",
@@ -221,31 +230,153 @@ func verifyConfinedGitControlFiles(
 	return topLevel, outsideSymlinkDirs, true
 }
 
-func inspectConfinedGitSymlinkDirEntry(topLevel, childPath string) (isOutsideDir, ok bool) {
+func inspectConfinedGitSymlinkDirEntry(topLevel, childPath string) (entry confinedGitSymlinkDir, isDir, ok bool) {
 	sinfo, serr := os.Stat(childPath)
 	if errors.Is(serr, os.ErrNotExist) {
-		return false, true
+		return confinedGitSymlinkDir{}, false, true
 	}
 	if serr != nil {
-		return false, false
+		return confinedGitSymlinkDir{}, false, false
 	}
 	if !sinfo.IsDir() {
-		return false, true
+		return confinedGitSymlinkDir{}, false, true
 	}
 	resolvedTarget, rerr := filepath.EvalSymlinks(childPath)
 	if rerr != nil {
-		return false, false
+		return confinedGitSymlinkDir{}, false, false
 	}
 	relTarget, relErr := filepath.Rel(topLevel, filepath.Clean(resolvedTarget))
 	if relErr == nil && isWithinPrecheckRel(relTarget) && (relTarget == "." || !isProtectedPrecheckPath(relTarget)) {
-		return false, true
+		targetRelSlash := ""
+		if relTarget != "." {
+			targetRelSlash = filepath.ToSlash(relTarget)
+		}
+		return confinedGitSymlinkDir{
+			outsideOrProtected: false,
+			targetRelSlash:     targetRelSlash,
+		}, true, true
 	}
 	for _, ctrlName := range gitWorkingTreeControlFiles {
 		if _, cerr := os.Lstat(filepath.Join(childPath, ctrlName)); !errors.Is(cerr, os.ErrNotExist) {
-			return false, false
+			return confinedGitSymlinkDir{}, false, false
 		}
 	}
-	return true, true
+	return confinedGitSymlinkDir{outsideOrProtected: true}, true, true
+}
+
+func normalizeConfinedGitWalkDirKey(relSlash string) string {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.ToLower(relSlash)
+	}
+	return relSlash
+}
+
+func parentConfinedGitRelSlash(relSlash string) string {
+	if idx := strings.LastIndexByte(relSlash, '/'); idx >= 0 {
+		return relSlash[:idx]
+	}
+	return ""
+}
+
+func markConfinedGitDirAncestors(relSlash string, includeSelf bool, dest map[string]bool) {
+	cur := relSlash
+	if includeSelf {
+		dest[cur] = true
+	}
+	for cur != "" {
+		cur = parentConfinedGitRelSlash(cur)
+		dest[cur] = true
+	}
+}
+
+func collectRiskyConfinedGitSymlinkDirs(dirSymlinks []confinedGitSymlinkDir, protectedDirs []string) ([]string, bool) {
+	if len(dirSymlinks) == 0 {
+		return nil, true
+	}
+	hasProtectedUnderDir := make(map[string]bool, len(protectedDirs)*2+1)
+	for _, pDir := range protectedDirs {
+		markConfinedGitDirAncestors(normalizeConfinedGitWalkDirKey(pDir), true, hasProtectedUnderDir)
+	}
+	hasOutsideUnderDir := make(map[string]bool, len(dirSymlinks))
+	dirChildren := make(map[string][]string)
+	dirChildSeen := make(map[string]struct{})
+	directInsideTargets := make(map[string][]string)
+
+	for _, sym := range dirSymlinks {
+		normRel := normalizeConfinedGitWalkDirKey(sym.relPath)
+		if sym.outsideOrProtected {
+			markConfinedGitDirAncestors(normRel, false, hasOutsideUnderDir)
+			continue
+		}
+		parentKey := parentConfinedGitRelSlash(normRel)
+		targetKey := normalizeConfinedGitWalkDirKey(sym.targetRelSlash)
+		directInsideTargets[parentKey] = append(directInsideTargets[parentKey], targetKey)
+		cur := parentKey
+		for cur != "" {
+			anc := parentConfinedGitRelSlash(cur)
+			edgeKey := anc + "\x00" + cur
+			if _, seen := dirChildSeen[edgeKey]; !seen {
+				dirChildSeen[edgeKey] = struct{}{}
+				dirChildren[anc] = append(dirChildren[anc], cur)
+			}
+			cur = anc
+		}
+	}
+
+	const (
+		dfsUnvisited uint8 = iota
+		dfsVisiting
+		dfsDone
+	)
+	state := make(map[string]uint8, len(dirSymlinks)*2)
+	risky := make(map[string]bool, len(dirSymlinks)*2)
+
+	var dirIsRisky func(dirKey string, depth int) bool
+	dirIsRisky = func(dirKey string, depth int) bool {
+		if depth > maxGitSymlinkGraphDepth {
+			return true
+		}
+		if hasProtectedUnderDir[dirKey] || hasOutsideUnderDir[dirKey] {
+			state[dirKey] = dfsDone
+			risky[dirKey] = true
+			return true
+		}
+		switch state[dirKey] {
+		case dfsVisiting:
+			return true
+		case dfsDone:
+			return risky[dirKey]
+		}
+		state[dirKey] = dfsVisiting
+		for _, childDir := range dirChildren[dirKey] {
+			if dirIsRisky(childDir, depth+1) {
+				state[dirKey] = dfsDone
+				risky[dirKey] = true
+				return true
+			}
+		}
+		for _, targetDir := range directInsideTargets[dirKey] {
+			if dirIsRisky(targetDir, depth+1) {
+				state[dirKey] = dfsDone
+				risky[dirKey] = true
+				return true
+			}
+		}
+		state[dirKey] = dfsDone
+		risky[dirKey] = false
+		return false
+	}
+
+	var out []string
+	for _, sym := range dirSymlinks {
+		if sym.outsideOrProtected || dirIsRisky(normalizeConfinedGitWalkDirKey(sym.targetRelSlash), 0) {
+			if len(out) >= maxGitOutsideSymlinkDirs {
+				return nil, false
+			}
+			out = append(out, sym.relPath)
+		}
+	}
+	return out, true
 }
 
 func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideSymlinkDirs []string, ok bool) {
@@ -257,6 +388,10 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 	stack := []walkNode{{dir: topLevel, relSlash: "", depth: 0}}
 	dirsVisited := 0
 	entriesVisited := 0
+	var (
+		dirSymlinks   []confinedGitSymlinkDir
+		protectedDirs []string
+	)
 
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
@@ -283,7 +418,12 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 						return false
 					}
 					name := de.Name()
+					childRel := name
+					if cur.relSlash != "" {
+						childRel = cur.relSlash + "/" + name
+					}
 					if name == ".git" {
+						protectedDirs = append(protectedDirs, childRel)
 						continue
 					}
 					childPath := filepath.Join(cur.dir, name)
@@ -304,25 +444,25 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 					if lerr != nil {
 						return false
 					}
-					childRel := name
-					if cur.relSlash != "" {
-						childRel = cur.relSlash + "/" + name
-					}
 					if linfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(childPath, linfo) {
-						isOutsideDir, symOK := inspectConfinedGitSymlinkDirEntry(topLevel, childPath)
+						symEntry, isDir, symOK := inspectConfinedGitSymlinkDirEntry(topLevel, childPath)
 						if !symOK {
 							return false
 						}
-						if isOutsideDir {
-							if len(outsideSymlinkDirs) >= maxGitOutsideSymlinkDirs {
+						if isDir {
+							if len(dirSymlinks) >= maxGitWalkSymlinkDirs {
 								return false
 							}
-							outsideSymlinkDirs = append(outsideSymlinkDirs, childRel)
+							symEntry.relPath = childRel
+							dirSymlinks = append(dirSymlinks, symEntry)
 						}
 						continue
 					}
 					if !linfo.IsDir() {
 						continue
+					}
+					if isProtectedPrecheckPath(childRel) {
+						protectedDirs = append(protectedDirs, childRel)
 					}
 					if cur.depth+1 > maxGitControlWalkDepth {
 						return false
@@ -341,7 +481,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 			return nil, false
 		}
 	}
-	return outsideSymlinkDirs, true
+	return collectRiskyConfinedGitSymlinkDirs(dirSymlinks, protectedDirs)
 }
 
 func collectGitHistoryRevCandidates(inv parsedReadOnlyGitInvocation) []string {
@@ -392,19 +532,47 @@ func verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
 	if len(outsideSymlinkDirs) == 0 {
 		return true, false, false
 	}
-	probeArgs := []string{"rev-list", "--all", "--full-history", "--max-count=1"}
+	var validRevs []string
 	for _, cand := range collectGitHistoryRevCandidates(inv) {
 		valid, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, cand)
 		if to || canc {
 			return false, to, canc
 		}
 		if valid {
-			probeArgs = append(probeArgs, cand)
+			validRevs = append(validRevs, cand)
 		}
 	}
+
+	probeArgs := make([]string, 0, 6+len(validRevs)+len(outsideSymlinkDirs))
+	probeArgs = append(probeArgs, "--literal-pathspecs", "rev-list", "--all", "--full-history", "--max-count=1")
+	probeArgs = append(probeArgs, validRevs...)
 	probeArgs = append(probeArgs, "--")
 	probeArgs = append(probeArgs, outsideSymlinkDirs...)
 
+	unused, to, canc := runGitHistoryUnusedProbe(runCtx, parentCtx, execPath, topLevel, env, probeArgs)
+	if !unused || to || canc {
+		return false, to, canc
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		// On case-insensitive filesystems, a deleted directory with different
+		// casing in Git history can still traverse a symlink on disk.
+		icaseArgs := make([]string, 0, 5+len(validRevs)+len(outsideSymlinkDirs))
+		icaseArgs = append(icaseArgs, "rev-list", "--all", "--full-history", "--max-count=1")
+		icaseArgs = append(icaseArgs, validRevs...)
+		icaseArgs = append(icaseArgs, "--")
+		for _, dir := range outsideSymlinkDirs {
+			icaseArgs = append(icaseArgs, ":(literal,icase)"+dir)
+		}
+		return runGitHistoryUnusedProbe(runCtx, parentCtx, execPath, topLevel, env, icaseArgs)
+	}
+	return true, false, false
+}
+
+func runGitHistoryUnusedProbe(
+	runCtx, parentCtx context.Context,
+	execPath, topLevel string,
+	env, probeArgs []string,
+) (unused, timedOut, canceled bool) {
 	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
 	cmd.Dir, cmd.Env = topLevel, env
 	out := &limitedPrecheckBuffer{limit: 128}

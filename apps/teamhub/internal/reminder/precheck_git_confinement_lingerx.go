@@ -103,7 +103,8 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		}
 		if expectNonPathVal {
 			expectNonPathVal = false
-			if strings.ContainsRune(arg, '\x00') || ((subcommand == "log" || subcommand == "blame") && arg == "--") {
+			if strings.ContainsRune(arg, '\x00') ||
+				((subcommand == "log" || subcommand == "blame" || subcommand == "rev-list" || subcommand == "shortlog") && arg == "--") {
 				return parsedReadOnlyGitInvocation{}, false
 			}
 			continue
@@ -151,6 +152,10 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 				continue
 			}
 			if subcommand == "log" && isGitLogNonPathValueFlag(arg) {
+				expectNonPathVal = true
+				continue
+			}
+			if subcommand == "rev-list" && (arg == "--exclude" || arg == "--exclude-hidden") {
 				expectNonPathVal = true
 				continue
 			}

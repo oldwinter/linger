@@ -229,7 +229,8 @@ func streamInspectGitConfigScopeKeysWithPolicy(
 }
 
 func isBlockedRepoGitConfigKey(lowerName string) bool {
-	if strings.HasPrefix(lowerName, "includeif.") ||
+	if strings.HasPrefix(lowerName, "include.") ||
+		strings.HasPrefix(lowerName, "includeif.") ||
 		strings.HasPrefix(lowerName, "filter.") ||
 		strings.HasPrefix(lowerName, "mergetool.") ||
 		strings.HasPrefix(lowerName, "difftool.") ||
@@ -410,7 +411,7 @@ func classifyPureMetadataGitRevListFlag(arg string) (pure, consumesNext bool) {
 		"--since", "--until", "--after", "--before", "--since-as-filter",
 		"--max-age", "--min-age",
 		"--author", "--committer", "--grep", "--grep-reflog",
-		"--date", "--encoding", "--glob":
+		"--date", "--encoding", "--glob", "--exclude", "--exclude-hidden":
 		return true, !hasEq
 	default:
 		return false, false
@@ -495,7 +496,7 @@ func classifyPureMetadataGitShortlogFlag(arg string) (pure, consumesNext bool) {
 		"--topo-order", "--date-order", "--author-date-order",
 		"--regexp-ignore-case", "--fixed-strings", "--invert-grep", "--all-match":
 		return !hasEq, false
-	case "--format":
+	case "--format", "--exclude", "--exclude-hidden":
 		return hasEq, false
 	case "--branches", "--tags", "--remotes":
 		return true, false
@@ -629,7 +630,8 @@ func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPat
 	case "--max-count", "--skip", "--since", "--until", "--after", "--before",
 		"--since-as-filter", "--max-age", "--min-age",
 		"--author", "--committer", "--grep", "--grep-reflog",
-		"--date", "--encoding", "--decorate-refs", "--decorate-refs-exclude", "--glob":
+		"--date", "--encoding", "--decorate-refs", "--decorate-refs-exclude", "--glob",
+		"--exclude", "--exclude-hidden":
 		return true, !hasEq, false
 	default:
 		return false, false, false

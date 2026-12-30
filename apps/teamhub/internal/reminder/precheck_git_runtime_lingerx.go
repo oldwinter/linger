@@ -466,22 +466,28 @@ func verifyConfinedGitGitlinks(
 		if !verifyConfinedGitControlFilesInDir(resolvedSub) {
 			return false, false, false
 		}
-		if subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub); !subCtrlOK {
+		subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub)
+		if !subCtrlOK {
 			return false, false, false
-		} else if len(subOutsideSymlinks) > 0 {
-			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
-				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
-			)
-			if !unusedOK || symTO || symCanc {
-				return false, symTO, symCanc
-			}
 		}
+		// Audit submodule config (starting with isolated --file --no-includes
+		// pre-scan) strictly before spawning any repo-discovering git subprocess
+		// in resolvedSub so an include.path / includeIf.*.path FIFO cannot block
+		// history discovery or ls-files during setup_git_directory.
 		cfgOK, cfgTO, cfgCanc := gitPrecheckSubmoduleConfigSafe(runCtx, parentCtx, execPath, resolvedSub, subGitDir, env, resolvedRoot)
 		if cfgTO || cfgCanc {
 			return false, cfgTO, cfgCanc
 		}
 		if !cfgOK {
 			return false, false, false
+		}
+		if len(subOutsideSymlinks) > 0 {
+			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
+				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
+			)
+			if !unusedOK || symTO || symCanc {
+				return false, symTO, symCanc
+			}
 		}
 
 		lsCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"ls-files", "-s", "-z"}))
@@ -512,14 +518,19 @@ func gitPrecheckSubmoduleConfigSafe(
 	if parentCtx != nil && parentCtx.Err() != nil {
 		return false, false, errors.Is(parentCtx.Err(), context.Canceled)
 	}
-	localCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--local", "--null", "--list", "--name-only"}))
+	sawWorktree := false
+	if !verifyConfinedGitDirConfigFilesNoIncludes(runCtx, execPath, env, resolvedRoot, subGitDir, func(scope, name string) bool {
+		return isSafeGitSubmoduleConfigEntry(scope, name, &sawWorktree)
+	}) {
+		return checkGitRunCtxOutcome(runCtx, parentCtx)
+	}
+	localCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--local", "--no-includes", "--null", "--list", "--name-only"}))
 	localCmd.Dir, localCmd.Env = subDir, env
 	if !runGitLocalConfigRepoCheck(runCtx, localCmd) {
 		return checkGitRunCtxOutcome(runCtx, parentCtx)
 	}
 
-	sawWorktree := false
-	scopeCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--show-scope", "--includes", "--null", "--list", "--name-only"}))
+	scopeCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--show-scope", "--no-includes", "--null", "--list", "--name-only"}))
 	scopeCmd.Dir, scopeCmd.Env = subDir, env
 	if !streamInspectGitConfigScopeKeysWithPolicy(runCtx, scopeCmd, func(scope, name string) bool {
 		return isSafeGitSubmoduleConfigEntry(scope, name, &sawWorktree)
@@ -542,7 +553,7 @@ func verifyConfinedSubmoduleWorktree(
 	env []string,
 	resolvedRoot string,
 ) (ok, timedOut, canceled bool) {
-	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--includes", "--null", "--get-all", "core.worktree"}))
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--no-includes", "--null", "--get-all", "core.worktree"}))
 	cmd.Dir, cmd.Env = subDir, env
 	out := &limitedPrecheckBuffer{limit: maxGitMetadataFileBytes}
 	code, to, canc, err := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)

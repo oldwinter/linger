@@ -284,7 +284,7 @@ func scanConfinedGitPathAllParentCommits(
 	env []string,
 	topLevel string,
 ) (safe bool, validRecords int, candidateCommits []string, timedOut, canceled bool) {
-	probeArgs := []string{"log", "--full-history", "--diff-merges=separate", "--format=%x1e%H", "--raw", "--no-abbrev", "-z"}
+	probeArgs := []string{"--literal-pathspecs", "log", "--full-history", "--diff-merges=separate", "--format=%x1e%H", "--raw", "--no-abbrev", "-z"}
 	probeArgs = append(probeArgs, refFlags...)
 	probeArgs = append(probeArgs, leadRevs...)
 	probeArgs = append(probeArgs, "--", curPath)

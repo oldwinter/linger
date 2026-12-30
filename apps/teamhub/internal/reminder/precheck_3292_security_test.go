@@ -420,15 +420,12 @@ func TestPrecheck3292Finding3SubdirRenameLineageAndFollowCommitFiltersBlocked(t 
 		"git log --max-parents .env && false",
 		"git log --follow --exclude refs/heads/main --all -p -- sub/clean.go && false",
 		"git log --follow --exclude=refs/heads/main --all -p -- sub/clean.go && false",
-		"git log --follow --exclude refs/heads/nonexistent --all -- sub/safe.go && false",
-		"git log --follow --exclude=refs/heads/nonexistent --all -- sub/safe.go && false",
 		"git log --follow --exclude-hidden fetch --all -p -- sub/clean.go && false",
 		"git log --follow --exclude-hidden=fetch --all -p -- sub/clean.go && false",
 	}, canary, "sub/.env.old")
 
 	// Benign clean subdirectory rename must still pass across -L, --follow, --author, --grep,
-	// equals-form --min-parents/--max-parents, separate/equals --exclude-hidden, and blame.
-	// Note: --exclude itself remains fail-closed by bannedGitLongFlags prefix protection on --exclude-from.
+	// equals-form --min-parents/--max-parents, separate/equals --exclude and --exclude-hidden, and blame.
 	assertPrecheck3240AllPass(t, runners, "rem_3292_f3_pos", []string{
 		"git log -L 1,5:sub/safe.go",
 		"git log --follow -p -- sub/safe.go",
@@ -436,6 +433,8 @@ func TestPrecheck3292Finding3SubdirRenameLineageAndFollowCommitFiltersBlocked(t 
 		"git log --follow --grep=safe -p -- sub/safe.go",
 		"git log --follow --min-parents=1 -- sub/safe.go",
 		"git log --follow --max-parents=2 -- sub/safe.go",
+		"git log --follow --exclude refs/heads/nonexistent --all -- sub/safe.go",
+		"git log --follow --exclude=refs/heads/nonexistent --all -- sub/safe.go",
 		"git log --follow --exclude-hidden fetch --all -- sub/safe.go",
 		"git log --follow --exclude-hidden=fetch --all -- sub/safe.go",
 		"git log --follow --exclude-hidden fetch --all --exclude-hidden receive --all -- sub/safe.go",
@@ -873,31 +872,41 @@ func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) 
 	}
 	sharedTail := tail.String()
 
+	commitAt := func(ts, msg string) {
+		t.Helper()
+		runGitFixtureCmdWithEnv(t, repo, fixtureEnv, []string{
+			"GIT_AUTHOR_DATE=" + ts,
+			"GIT_COMMITTER_DATE=" + ts,
+		}, "commit", "-qm", msg)
+	}
+
 	mustWriteFile3213(t, filepath.Join(repo, "README.md"), "base\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q", "-b", "main")
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "README.md")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "base")
+	commitAt("2026-01-01T00:00:00Z", "base")
 
-	// Unmerged side branch renames sub/.env.old -> sub/clean.txt.
+	// Unmerged side branch renames sub/.env.old -> sub/clean.txt with strictly
+	// newer deterministic timestamps than main so raw Git --follow --all does
+	// not flake across 1-second wall-clock boundaries against HEAD.
 	runGitFixtureCmd(t, repo, fixtureEnv, "checkout", "-qb", "side")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", ".env.old"), "SECRET="+canary+"\n"+sharedTail, 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "sub/.env.old")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "side add env.old")
+	commitAt("2026-01-01T00:03:00Z", "side add env.old")
 	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/.env.old", "sub/clean.txt")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "clean.txt"), "SECRET=REDACTED\n"+sharedTail, 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/clean.txt")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "side rename env.old")
+	commitAt("2026-01-01T00:04:00Z", "side rename env.old")
 
 	// main branch has clean sub/foo.txt -> sub/clean.txt plus unrelated sub/safe.txt.
 	runGitFixtureCmd(t, repo, fixtureEnv, "checkout", "-q", "main")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "foo.txt"), "foo\n"+sharedTail, 0o600)
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "safe.txt"), "safe v1\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/foo.txt", "sub/safe.txt")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "main add foo and safe")
+	commitAt("2026-01-01T00:01:00Z", "main add foo and safe")
 	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/foo.txt", "sub/clean.txt")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "safe.txt"), "safe v2\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/clean.txt", "sub/safe.txt")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "main rename foo and update safe")
+	commitAt("2026-01-01T00:02:00Z", "main rename foo and update safe")
 
 	// Configure fetch.hideRefs=refs/heads/main so --exclude-hidden fetch hides main and exposes side.
 	runGitFixtureCmd(t, repo, fixtureEnv, "config", "fetch.hideRefs", "refs/heads/main")
@@ -930,8 +939,6 @@ func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) 
 	assertPrecheck3240AllRejected(t, runners, "rem_3292_r2_block", []string{
 		"git log --follow --exclude refs/heads/main --all -p -- sub/clean.txt && false",
 		"git log --follow --exclude=refs/heads/main --all -p -- sub/clean.txt && false",
-		"git log --follow --exclude refs/heads/side --all -- sub/safe.txt && false",
-		"git log --follow --exclude=refs/heads/side --all -- sub/safe.txt && false",
 		"git log --follow --exclude-hidden fetch --all -p -- sub/clean.txt && false",
 		"git log --follow --exclude-hidden=fetch --all -p -- sub/clean.txt && false",
 		"git log --follow --min-parents 1 -- sub/safe.txt && false",
@@ -941,6 +948,8 @@ func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) 
 	assertPrecheck3240AllPass(t, runners, "rem_3292_r2_allow", []string{
 		"git log --follow --min-parents=1 -- sub/safe.txt",
 		"git log --follow --max-parents=2 -- sub/safe.txt",
+		"git log --follow --exclude refs/heads/side --all -- sub/safe.txt",
+		"git log --follow --exclude=refs/heads/side --all -- sub/safe.txt",
 		"git log --follow --exclude-hidden fetch --all -- sub/safe.txt",
 		"git log --follow --exclude-hidden=fetch --all -- sub/safe.txt",
 		"git log --follow --exclude-hidden receive --all -- sub/safe.txt",
