@@ -78,6 +78,11 @@ extension LingerAppStore {
         inlineQuotesByRoom.removeAll()
         retractedNoticesByRoom.removeAll()
         retractedMessageIdsByRoom.removeAll()
+        targetComputers.removeAll()
+        targetComputersLoaded = false
+        targetComputerByRoom.removeAll()
+        targetComputerErrorByRoom.removeAll()
+        targetComputerNoticeDismissedByRoom.removeAll()
         runWatchEventsByRunId.removeAll()
         runWatchSyncingByRunId.removeAll()
         runWatchErrorByRunId.removeAll()

@@ -58,38 +58,40 @@ type FakeServer struct {
 	MessageSendGate          chan struct{}
 	CancelledBackgroundTasks []string
 
-	Rooms              []api.RoomListItem
-	MessagesByRoom     map[string][]api.Message
-	RoomEventsByRoom   map[string][]api.RoomEventEnvelope
-	RunStatusesByRoom  map[string][]api.RoomRunStatus
-	RunningTasks       []api.TenantRunningTask
-	SidebarOrgByTenant map[string]api.RoomSidebarOrganizationState
-	PresentationByRun  map[string][]json.RawMessage
-	WorkItems          []api.WorkItem
-	RoutinesByRoom     map[string][]api.Routine
-	PocketNotes        []api.PocketNote
-	Documents          []api.Document
-	Agents             []api.TenantAgent
-	Computers          []api.LocalComputer
-	AppGrants          []api.LocalComputerAppGrant
-	BrowserPairing     *api.BrowserPairingState
-	BrowserToken       string
-	ForceLoadModels    map[string]bool
-	LastDecisionReq    map[string]api.DecisionRequest
-	LocalModels        api.LocalModelsView
-	ModelSource        api.ModelSourceView
-	ProactiveRules     api.ProactiveRuleBook
-	ExternalApps       api.ExternalAppList
-	WebSearchBackends  api.WebSearchBackendList
-	VoicePolicy        api.VoiceMediaPolicy
-	VoiceSession       api.VoiceSession
-	VoiceCapture       api.VoiceCapture
-	VoiceQuestions     []api.VoiceCaptureQuestion
-	AccountProfile     api.AccountProfile
-	Identity           api.CurrentIdentity
-	ObservedOrigin     int
-	ObservedSecFetch   int
-	RequestedEndpoints []string
+	Rooms                       []api.RoomListItem
+	MessagesByRoom              map[string][]api.Message
+	RoomEventsByRoom            map[string][]api.RoomEventEnvelope
+	RunStatusesByRoom           map[string][]api.RoomRunStatus
+	RunningTasks                []api.TenantRunningTask
+	SidebarOrgByTenant          map[string]api.RoomSidebarOrganizationState
+	PresentationByRun           map[string][]json.RawMessage
+	WorkItems                   []api.WorkItem
+	RoutinesByRoom              map[string][]api.Routine
+	PocketNotes                 []api.PocketNote
+	Documents                   []api.Document
+	Agents                      []api.TenantAgent
+	Computers                   []api.LocalComputer
+	TargetComputerMismatchRooms map[string]bool
+	LastCreateMessageTargetID   string
+	AppGrants                   []api.LocalComputerAppGrant
+	BrowserPairing              *api.BrowserPairingState
+	BrowserToken                string
+	ForceLoadModels             map[string]bool
+	LastDecisionReq             map[string]api.DecisionRequest
+	LocalModels                 api.LocalModelsView
+	ModelSource                 api.ModelSourceView
+	ProactiveRules              api.ProactiveRuleBook
+	ExternalApps                api.ExternalAppList
+	WebSearchBackends           api.WebSearchBackendList
+	VoicePolicy                 api.VoiceMediaPolicy
+	VoiceSession                api.VoiceSession
+	VoiceCapture                api.VoiceCapture
+	VoiceQuestions              []api.VoiceCaptureQuestion
+	AccountProfile              api.AccountProfile
+	Identity                    api.CurrentIdentity
+	ObservedOrigin              int
+	ObservedSecFetch            int
+	RequestedEndpoints          []string
 
 	closed               bool
 	sseSubs              map[chan SSEFrame]struct{}
@@ -699,25 +701,29 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "simulated temporary send outage")
 			return
 		}
-		var req api.CreateMessageRequest
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil || req.Segments == nil {
+		req, decodeErr := decodeFakeCreateMessageRequest(r.Body)
+		if decodeErr != nil || req.Segments == nil {
 			writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "message content is invalid (segments required, unknown fields disallowed)")
 			return
 		}
+		if status, code, message, rejected := f.validateTargetComputerForRoom(roomID, req.TargetComputerID); rejected {
+			writeJSONError(w, status, code, message)
+			return
+		}
 		f.mu.Lock()
+		f.LastCreateMessageTargetID = req.TargetComputerID
 		nextSeq := int64(len(f.MessagesByRoom[roomID]) + 1)
 		msg := api.Message{
-			ID:          fmt.Sprintf("msg_%d", nextSeq),
-			TenantID:    f.TenantID,
-			RoomID:      roomID,
-			RoomSeq:     &nextSeq,
-			Author:      api.ActorRef{ID: "act_human_1", TenantID: f.TenantID, Kind: "human", DisplayName: "Alex Rivera"},
-			MessageKind: "conversation",
-			RawMessage:  req.RawMessage,
-			Segments:    req.Segments,
-			CreatedAt:   time.Now().UTC(),
+			ID:               fmt.Sprintf("msg_%d", nextSeq),
+			TenantID:         f.TenantID,
+			RoomID:           roomID,
+			RoomSeq:          &nextSeq,
+			Author:           api.ActorRef{ID: "act_human_1", TenantID: f.TenantID, Kind: "human", DisplayName: "Alex Rivera"},
+			MessageKind:      "conversation",
+			RawMessage:       req.RawMessage,
+			Segments:         req.Segments,
+			TargetComputerID: req.TargetComputerID,
+			CreatedAt:        time.Now().UTC(),
 		}
 		f.MessagesByRoom[roomID] = append(f.MessagesByRoom[roomID], msg)
 		f.mu.Unlock()

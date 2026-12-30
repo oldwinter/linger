@@ -35,6 +35,7 @@ type demoState struct {
 	workingRoomIDs   map[string]bool
 	pendingDecisions []PendingDecisionDTO
 	blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	computers        []api.LocalComputer
 	pulse            *personalPulseDemoState
 	voiceVocabulary  *voiceVocabularyDemoState
 	nextSeq          int64
@@ -440,7 +441,31 @@ func newDemoState() *demoState {
 			},
 		},
 		blockedTerminals: []api.NeedsYouInboxHerdrTerminalItem{term},
-		nextSeq:          10,
+		computers: []api.LocalComputer{
+			{
+				ComputerID:      "comp_macbook_a1b2c3d4",
+				DisplayName:     "MacBook Pro",
+				Status:          "online",
+				Platform:        strPtr("darwin"),
+				DaemonVersion:   strPtr("0.1.9"),
+				UpgradeRequired: false,
+				LastSeenAt:      timePtr(now),
+				Runtimes:        []api.LocalComputerRuntime{},
+				WorkspaceGrants: []api.LocalComputerWorkspaceGrant{},
+			},
+			{
+				ComputerID:      "comp_macbook_e5f60718",
+				DisplayName:     "MacBook Pro",
+				Status:          "offline",
+				Platform:        strPtr("darwin"),
+				DaemonVersion:   strPtr("0.1.9"),
+				UpgradeRequired: false,
+				LastSeenAt:      timePtr(now.Add(-2 * time.Hour)),
+				Runtimes:        []api.LocalComputerRuntime{},
+				WorkspaceGrants: []api.LocalComputerWorkspaceGrant{},
+			},
+		},
+		nextSeq: 10,
 	}
 }
 
@@ -538,14 +563,15 @@ func (d *demoState) roomDetailScope(roomID string) RoomDetailScopeDTO {
 	}
 	slices.Sort(retractedIDs)
 	return RoomDetailScopeDTO{
-		RoomID:              roomID,
-		Room:                rmCopy,
-		Messages:            msgs,
-		HasMore:             false,
-		Draft:               d.drafts[roomID],
-		DraftReplyToID:      d.draftMeta[roomID].ReplyToID,
-		RetractedMessageIDs: retractedIDs,
-		ActorAvatars:        BuildActorAvatarMap(d.agentList, d.actorList, roomSlice, msgs),
+		RoomID:                roomID,
+		Room:                  rmCopy,
+		Messages:              msgs,
+		HasMore:               false,
+		Draft:                 d.drafts[roomID],
+		DraftReplyToID:        d.draftMeta[roomID].ReplyToID,
+		DraftTargetComputerID: d.draftMeta[roomID].TargetComputerID,
+		RetractedMessageIDs:   retractedIDs,
+		ActorAvatars:          BuildActorAvatarMap(d.agentList, d.actorList, roomSlice, msgs),
 	}
 }
 
@@ -557,7 +583,7 @@ func (d *demoState) liveScope() LiveScopeDTO {
 		RunningTasks:      []api.TenantRunningTask{},
 		PendingDecisions:  slices.Clone(d.pendingDecisions),
 		BlockedTerminals:  slices.Clone(d.blockedTerminals),
-		Computers:         []api.LocalComputer{},
+		Computers:         slices.Clone(d.computers),
 		ActorAvatars:      BuildActorAvatarMap(d.agentList, d.actorList, d.rooms, nil),
 		NeedsYouAvailable: true,
 		NeedsYouCounts: api.NeedsYouInboxCounts{
@@ -572,7 +598,7 @@ func (d *demoState) setDraft(roomID, text string) {
 		delete(d.drafts, roomID)
 		if meta, ok := d.draftMeta[roomID]; ok {
 			meta.InlineQuotes = nil
-			if meta.ReplyToID == "" {
+			if meta.ReplyToID == "" && meta.TargetComputerID == "" {
 				delete(d.draftMeta, roomID)
 			} else {
 				d.draftMeta[roomID] = meta
@@ -582,7 +608,7 @@ func (d *demoState) setDraft(roomID, text string) {
 		d.drafts[roomID] = text
 		if meta, ok := d.draftMeta[roomID]; ok && len(meta.InlineQuotes) > 0 {
 			meta.InlineQuotes = state.FilterActiveInlineQuotes(text, meta.InlineQuotes)
-			if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 {
+			if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
 				delete(d.draftMeta, roomID)
 			} else {
 				d.draftMeta[roomID] = meta
@@ -593,10 +619,19 @@ func (d *demoState) setDraft(roomID, text string) {
 }
 
 func (d *demoState) setDraftWithMeta(roomID, text, replyToID string, quotes []state.InlineQuote) {
+	d.setDraftWithFullMeta(roomID, text, replyToID, quotes, nil)
+}
+
+func (d *demoState) setDraftWithFullMeta(roomID, text, replyToID string, quotes []state.InlineQuote, targetComputerID *string) {
 	d.mu.Lock()
+	effectiveTarget := strings.TrimSpace(d.draftMeta[roomID].TargetComputerID)
+	if targetComputerID != nil {
+		effectiveTarget = strings.TrimSpace(*targetComputerID)
+	}
 	meta := state.RoomDraftMeta{
-		ReplyToID:    strings.TrimSpace(replyToID),
-		InlineQuotes: state.FilterActiveInlineQuotes(text, quotes),
+		ReplyToID:        strings.TrimSpace(replyToID),
+		InlineQuotes:     state.FilterActiveInlineQuotes(text, quotes),
+		TargetComputerID: effectiveTarget,
 	}
 	if tombstones := d.retracted[roomID]; len(tombstones) > 0 {
 		text, meta, _, _ = state.CleanDraftForRetracted(text, meta, tombstones)
@@ -606,7 +641,22 @@ func (d *demoState) setDraftWithMeta(roomID, text, replyToID string, quotes []st
 	} else {
 		d.drafts[roomID] = text
 	}
-	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 {
+	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
+		delete(d.draftMeta, roomID)
+	} else {
+		if d.draftMeta == nil {
+			d.draftMeta = map[string]state.RoomDraftMeta{}
+		}
+		d.draftMeta[roomID] = meta
+	}
+	d.mu.Unlock()
+}
+
+func (d *demoState) setDraftTargetComputer(roomID, targetComputerID string) {
+	d.mu.Lock()
+	meta := d.draftMeta[roomID]
+	meta.TargetComputerID = strings.TrimSpace(targetComputerID)
+	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
 		delete(d.draftMeta, roomID)
 	} else {
 		if d.draftMeta == nil {

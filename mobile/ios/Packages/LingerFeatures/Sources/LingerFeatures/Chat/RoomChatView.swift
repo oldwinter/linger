@@ -24,6 +24,8 @@ public struct RoomChatView: View {
     @State private var hasInitialScrolled = false
     @State private var lastSeenMessageCount = 0
     @State private var replyTarget: MessageDTO?
+    @State private var showTargetComputerPicker = false
+    @State private var pendingTargetComputerSwitch: PendingTargetComputerSwitch?
     @State private var actionTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var excerptTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var forwardTarget: ScopedWorkspaceTarget<MessageDTO>?
@@ -223,6 +225,10 @@ public struct RoomChatView: View {
                     uploads: store.pendingUploads(for: roomId),
                     replyTarget: replyTarget,
                     retractedNotice: store.retractedNoticesByRoom[roomId],
+                    targetComputers: store.targetComputers,
+                    selectedTargetComputerId: store.selectedTargetComputerId(for: roomId),
+                    targetComputerProblem: store.targetComputerProblem(for: roomId),
+                    targetComputerNoticeDismissed: store.targetComputerNoticeDismissedByRoom.contains(roomId),
                     isStreaming: store.isStreamingOrRunning(roomId: roomId),
                     draft: $draftText,
                     onDraftChange: {
@@ -238,6 +244,20 @@ public struct RoomChatView: View {
                     },
                     onDismissRetractedNotice: {
                         store.dismissRetractedQuoteNotice(roomId: roomId)
+                    },
+                    onOpenTargetComputerPicker: {
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            Task { await store.refreshTargetComputers(workspace: currentWorkspace) }
+                        }
+                        showTargetComputerPicker = true
+                    },
+                    onDismissTargetComputerNotice: {
+                        store.dismissTargetComputerNotice(roomId: roomId)
+                    },
+                    onRetryTargetComputer: {
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            Task { await store.revalidateTargetComputerOutbox(roomId: roomId, workspace: currentWorkspace) }
+                        }
                     },
                     onOpenAttach: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
@@ -263,6 +283,10 @@ public struct RoomChatView: View {
                     },
                     onSend: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        if store.targetComputerProblem(for: roomId) != nil {
+                            Task { await store.refreshTargetComputers(workspace: currentWorkspace) }
+                            return
+                        }
                         let textToSend = draftText
                         let replyId = replyTarget?.id
                         draftText = ""
@@ -273,6 +297,7 @@ public struct RoomChatView: View {
                             await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId, workspace: currentWorkspace)
                             guard currentWorkspace === store.currentWorkspace else { return }
                             draftText = store.draftText(for: roomId)
+                            replyTarget = store.draftReplies[roomId]
                         }
                     },
                     onStopGenerating: {
@@ -324,6 +349,14 @@ public struct RoomChatView: View {
                 store.draftReplies[roomId] = replyTarget
             }
         }
+        .targetComputerPresentations(
+            store: store,
+            roomId: roomId,
+            draftText: draftText,
+            replyTarget: replyTarget,
+            showPicker: $showTargetComputerPicker,
+            pendingSwitch: $pendingTargetComputerSwitch
+        )
         .onAppear {
             replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
@@ -366,6 +399,8 @@ public struct RoomChatView: View {
             drawerOpen = false
             leaveConfirmTarget = nil
             replyTarget = nil
+            showTargetComputerPicker = false
+            pendingTargetComputerSwitch = nil
             actionTarget = nil
             excerptTarget = nil
             forwardTarget = nil
@@ -1398,6 +1433,12 @@ public struct RoomChatView: View {
         return HStack {
             Spacer(minLength: 44)
             VStack(alignment: .trailing, spacing: 4) {
+                if !message.targetComputerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MessageTargetComputerBadgeView(
+                        computerId: message.targetComputerId,
+                        computers: store.targetComputers
+                    )
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     if let quoted {
                         quotedMessageBar(quoted, hub: hub, ink: bubbleInk, muted: bubbleInk.opacity(0.76), proxy: proxy)

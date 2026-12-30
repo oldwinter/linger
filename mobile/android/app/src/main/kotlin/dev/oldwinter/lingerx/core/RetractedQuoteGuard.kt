@@ -63,9 +63,10 @@ data class PersistedDraftQuoteMeta(
     @SerialName("reply_target") val replyTarget: PersistedReplyQuoteTarget? = null,
     @SerialName("reply_to_id") val replyToId: String = "",
     @SerialName("inline_quotes") val inlineQuotes: List<InlineQuoteProvenance> = emptyList(),
+    @SerialName("target_computer_id") val targetComputerId: String = "",
 ) {
     fun isEmpty(): Boolean =
-        replyTarget == null && replyToId.isBlank() && inlineQuotes.isEmpty()
+        replyTarget == null && replyToId.isBlank() && inlineQuotes.isEmpty() && targetComputerId.isBlank()
 
     fun effectiveReplyToId(): String =
         replyTarget?.messageId?.trim()?.takeIf(String::isNotEmpty) ?: replyToId.trim()

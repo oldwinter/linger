@@ -363,14 +363,15 @@ func (s *AppStore) writeRoomDraftToCache(ctx context.Context, session OutboxSess
 	}
 	s.mu.RUnlock()
 
-	if text == "" && meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 {
+	if text == "" && meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
 		_ = cs.DeleteRoomDraftMeta(ctx, roomID)
 		return
 	}
 	_ = cs.SaveRoomDraftMeta(ctx, roomID, persistedRoomDraftRecord{
-		Text:         text,
-		ReplyToID:    meta.ReplyToID,
-		InlineQuotes: meta.InlineQuotes,
+		Text:             text,
+		ReplyToID:        meta.ReplyToID,
+		InlineQuotes:     meta.InlineQuotes,
+		TargetComputerID: meta.TargetComputerID,
 	})
 }
 
@@ -498,6 +499,7 @@ func (s *AppStore) scrubOutboxRowsUnderCacheMu(
 					firstErr = ackErr
 				}
 			} else {
+				s.clearPausedTargetOutboxItem(item.ID)
 				outboxDropped++
 			}
 			continue
@@ -666,7 +668,7 @@ func (s *AppStore) applyRetractionsWithMode(
 		} else {
 			s.roomDrafts[rid] = nextDraft
 		}
-		if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 {
+		if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 && nextMeta.TargetComputerID == "" {
 			delete(s.roomDraftMeta, rid)
 		} else {
 			if s.roomDraftMeta == nil {
@@ -703,13 +705,14 @@ func (s *AppStore) applyRetractionsWithMode(
 			// Clean persisted room_draft_meta even if RAM draft had not been hydrated yet.
 			if draftCleared || draftReplyCleared {
 				var dErr error
-				if nextDraft == "" && nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 {
+				if nextDraft == "" && nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 && nextMeta.TargetComputerID == "" {
 					dErr = cs.DeleteRoomDraftMeta(ctx, rid)
 				} else {
 					dErr = cs.SaveRoomDraftMeta(ctx, rid, persistedRoomDraftRecord{
-						Text:         nextDraft,
-						ReplyToID:    nextMeta.ReplyToID,
-						InlineQuotes: nextMeta.InlineQuotes,
+						Text:             nextDraft,
+						ReplyToID:        nextMeta.ReplyToID,
+						InlineQuotes:     nextMeta.InlineQuotes,
+						TargetComputerID: nextMeta.TargetComputerID,
 					})
 				}
 				if dErr != nil && scrubErr == nil {
@@ -721,7 +724,7 @@ func (s *AppStore) applyRetractionsWithMode(
 					if json.Unmarshal([]byte(raw), &rec) == nil {
 						cleanedText, cleanedMeta, bodyCh, replyCh := CleanDraftForRetracted(
 							rec.Text,
-							RoomDraftMeta{ReplyToID: rec.ReplyToID, InlineQuotes: rec.InlineQuotes},
+							RoomDraftMeta{ReplyToID: rec.ReplyToID, InlineQuotes: rec.InlineQuotes, TargetComputerID: rec.TargetComputerID},
 							withdrawnSnapshot,
 						)
 						if bodyCh || replyCh {
@@ -730,13 +733,14 @@ func (s *AppStore) applyRetractionsWithMode(
 							nextDraft = cleanedText
 							nextMeta = cleanedMeta
 							var dErr error
-							if cleanedText == "" && cleanedMeta.ReplyToID == "" && len(cleanedMeta.InlineQuotes) == 0 {
+							if cleanedText == "" && cleanedMeta.ReplyToID == "" && len(cleanedMeta.InlineQuotes) == 0 && cleanedMeta.TargetComputerID == "" {
 								dErr = cs.DeleteRoomDraftMeta(ctx, rid)
 							} else {
 								dErr = cs.SaveRoomDraftMeta(ctx, rid, persistedRoomDraftRecord{
-									Text:         cleanedText,
-									ReplyToID:    cleanedMeta.ReplyToID,
-									InlineQuotes: cleanedMeta.InlineQuotes,
+									Text:             cleanedText,
+									ReplyToID:        cleanedMeta.ReplyToID,
+									InlineQuotes:     cleanedMeta.InlineQuotes,
+									TargetComputerID: cleanedMeta.TargetComputerID,
 								})
 							}
 							if dErr != nil && scrubErr == nil {
