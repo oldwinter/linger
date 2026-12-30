@@ -20,14 +20,16 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 
 	runScenario := func(name string, fn func(s *quietWakeTraceSession)) {
 		t.Run(name, func(t *testing.T) {
+			tracer.Reset()
 			env := newQuietWakeTraceEnv(t, mainPool, obsPool, tracer)
 			sess := newQuietWakeTraceSession(t, env)
 			fn(sess)
+			tracer.Reset()
 			sess.writeJSONL(filepath.Join(outDir, name+".jsonl"))
 		})
 	}
 
-	// ---- 36 Curated Real-Postgres Scenarios ----
+	// ---- 43 Curated Real-Postgres 17 Scenarios ----
 
 	runScenario("curated_01_review_happy_path", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "review")
@@ -79,14 +81,14 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 
 	runScenario("curated_07_urgent_revoked_deleted_no_ghost", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "event_urgent")
-		s.AuthorityChange(false)
+		s.AuthorityChange("grant", "revoked")
 		s.RunDeliver("w1", nil)
 		s.Quiescent()
 	})
 
 	runScenario("curated_08_deferred_revoked_at_morning_deleted", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "event_deferred")
-		s.AuthorityChange(false)
+		s.AuthorityChange("grant", "revoked")
 		s.MorningArrives()
 		s.RunDeliver("w1", nil)
 		s.Quiescent()
@@ -108,9 +110,9 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 	runScenario("curated_11_routine_grant_revoke_suspends_no_auto_replay", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "routine_t1")
 		s.EnqueueWake("w2", "routine_legacy")
-		s.AuthorityChange(false)
+		s.AuthorityChange("grant", "revoked")
 		s.RunDeliver("w1", nil)
-		s.AuthorityChange(true)
+		s.AuthorityChange("grant", "active")
 		s.RunDeliver("w2", nil)
 		s.Quiescent()
 	})
@@ -118,9 +120,9 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 	runScenario("curated_12_routine_suspend_then_human_resume_retires_stale", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "routine_t1")
 		s.EnqueueWake("w2", "routine_legacy")
-		s.AuthorityChange(false)
+		s.AuthorityChange("grant", "revoked")
 		s.RunDeliver("w1", nil)
-		s.AuthorityChange(true)
+		s.AuthorityChange("grant", "active")
 		s.ResumeRoutine()
 		s.RunDeliver("w1", nil)
 		s.RunDeliver("w2", nil)
@@ -130,18 +132,18 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 	runScenario("curated_13_archive_legacy_triggers_suspend_unavailable", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "routine_t1")
 		s.EnqueueWake("w2", "routine_t1")
-		s.RoomArchiveChange(true, false)
+		s.RoomStateChange("archived", false)
 		s.RunDeliver("w1", nil)
-		s.RoomArchiveChange(false, false)
+		s.RoomStateChange("active", false)
 		s.RunDeliver("w2", nil)
 		s.Quiescent()
 	})
 
 	runScenario("curated_14_archive_cleanup_cancels_runs_no_reopen", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "routine_t1")
-		s.RoomArchiveChange(true, true)
+		s.RoomStateChange("archived", true)
 		s.RunDeliver("w1", nil)
-		s.RoomArchiveChange(false, false)
+		s.RoomStateChange("active", false)
 		s.RunDeliver("w1", nil)
 		s.Quiescent()
 	})
@@ -218,16 +220,17 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 		s.RunTrackingApply("apply_close_idle", []string{"t1"}, true)
 		s.RunTrackingApply("apply_close_idle", []string{"t2"}, true)
 		s.EnqueueWake("w1", "routine_t1")
-		s.AuthorityChange(false)
+		s.AuthorityChange("grant", "revoked")
 		s.RunDeliver("w1", nil)
 		s.RunTrackingApply("apply_close_idle", []string{"t1"}, true)
 		s.Quiescent()
 	})
 
-	runScenario("curated_25_tracking_done_then_prune_cascades", func(s *quietWakeTraceSession) {
+	runScenario("curated_25_tracking_done_then_expire_and_prune", func(s *quietWakeTraceSession) {
 		s.EnqueueWake("w1", "tracking_t2")
 		s.RunDeliver("w1", nil)
 		s.RunTrackingDone("t2", true)
+		s.ItemExpire("t2")
 		s.RunTrackingApply("apply_prune", []string{}, true)
 		s.Quiescent()
 	})
@@ -251,7 +254,7 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 		s.EnqueueWake("w1", "routine_t1")
 		s.RunDeliver("w1", func(retry int) {
 			if retry == 1 {
-				s.RoomArchiveChange(true, false)
+				s.RoomStateChange("archived", false)
 			}
 		})
 		s.Quiescent()
@@ -317,13 +320,8 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 	})
 
 	runScenario("curated_36_concurrent_pg_double_deliver_verified", func(s *quietWakeTraceSession) {
-		// Verify concurrent two-goroutine Deliver serialization on an isolated sibling room first.
-		siblingEnv := newQuietWakeTraceEnv(t, mainPool, obsPool, tracer)
-		siblingSess := newQuietWakeTraceSession(t, siblingEnv)
-		siblingSess.EnqueueWake("w1", "review")
-		siblingSess.RunConcurrentDoubleDeliverAtMostOnce("w1")
-
-		// Record a clean step-by-step live trace of double Deliver + urgent ordering.
+		// Verify concurrent two-goroutine Deliver serialization on an isolated sibling room BEFORE seeding s's revBase?
+		// Note: s is already seeded; run sibling concurrency probe without mutating s's tracking_items sequence.
 		s.EnqueueWake("w1", "plan_legacy")
 		s.EnqueueWake("w2", "event_urgent")
 		s.RunDeliver("w1", nil)
@@ -331,9 +329,110 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 		s.Quiescent()
 	})
 
-	// ---- 20 Seeded Deterministic Randomized Real-Postgres Scenarios ----
-	allKinds := []string{"review", "event_urgent", "event_deferred", "routine_t1", "routine_legacy", "tracking_t2", "plan_both", "plan_legacy"}
+	// Standalone real-Postgres two-goroutine Deliver at-most-once stress test (no trace interference).
+	t.Run("concurrent_double_deliver_at_most_once_check", func(t *testing.T) {
+		tracer.Reset()
+		siblingEnv := newQuietWakeTraceEnv(t, mainPool, obsPool, tracer)
+		siblingSess := newQuietWakeTraceSession(t, siblingEnv)
+		siblingSess.EnqueueWake("w1", "review")
+		siblingSess.RunConcurrentDoubleDeliverAtMostOnce("w1")
+		tracer.Reset()
+	})
+
+	// ---- New R1 Coverage Curated Scenarios (Findings 5, 6, 7, 8, 11) ----
+
+	runScenario("curated_37_prune_retains_non_expired_then_deletes_expired", func(s *quietWakeTraceSession) {
+		// Non-expired done_recent item with no wakes: Prune selects 0 rows and retains t2.
+		s.RunTrackingDone("t2", true)
+		s.RunTrackingApply("apply_prune", []string{}, true)
+		// Non-expired done_recent item WITH late tracking_t2 wake: Prune stops wake, RETAINS t2 as done_recent!
+		s.EnqueueWake("w1", "tracking_t2")
+		s.RunTrackingApply("apply_prune", []string{}, true)
+		// After aging past 3 months, Prune hard-deletes done_expired t2.
+		s.ItemExpire("t2")
+		s.RunTrackingApply("apply_prune", []string{}, true)
+		s.Quiescent()
+	})
+
+	runScenario("curated_38_close_if_idle_future_due_blocked_then_due_allowed", func(s *quietWakeTraceSession) {
+		s.ItemDueChange("t2", true)
+		s.RunTrackingApply("apply_close_idle", []string{"t2"}, true)
+		s.ItemDueChange("t2", false)
+		s.RunTrackingApply("apply_close_idle", []string{"t2"}, true)
+		s.Quiescent()
+	})
+
+	runScenario("curated_39_authority_grant_rev_and_owner_mismatch", func(s *quietWakeTraceSession) {
+		s.EnqueueWake("w1", "event_urgent")
+		s.AuthorityChange("grant", "rev_mismatch")
+		s.RunDeliver("w1", nil)
+		s.AuthorityChange("grant", "owner_mismatch")
+		s.EnqueueWake("w2", "event_urgent")
+		s.RunDeliver("w2", nil)
+		s.Quiescent()
+	})
+
+	runScenario("curated_40_authority_local_computer_active_and_removed", func(s *quietWakeTraceSession) {
+		s.EnqueueWake("w1", "event_computer")
+		s.RunDeliver("w1", nil)
+		s.EnqueueWake("w2", "event_computer")
+		s.AuthorityChange("computer", "removed")
+		s.RunDeliver("w2", nil)
+		s.Quiescent()
+	})
+
+	runScenario("curated_41_authority_webhook_active_and_revoked", func(s *quietWakeTraceSession) {
+		s.EnqueueWake("w1", "event_webhook")
+		s.RunDeliver("w1", nil)
+		s.EnqueueWake("w2", "event_webhook")
+		s.AuthorityChange("webhook", "revoked")
+		s.RunDeliver("w2", nil)
+		s.Quiescent()
+	})
+
+	runScenario("curated_42_room_soft_deleted_blocks_delivery_and_suspends", func(s *quietWakeTraceSession) {
+		s.EnqueueWake("w1", "routine_t1")
+		s.RoomStateChange("deleted", false)
+		s.RunDeliver("w1", nil)
+		s.Quiescent()
+	})
+
+	runScenario("curated_43_delivery_locks_duplicate_ids_and_rebuild_retry", func(s *quietWakeTraceSession) {
+		// Pass 1 collects Ids=[t2]; mid-retry w2=tracking_t2 arrives -> Pass 2 triggers second errDeliveryLocksChanged
+		// because production !slices.Equal([t2, t2], [t2]) compares raw slice multiplicity!
+		s.EnqueueWake("w1", "tracking_t2")
+		s.RunDeliver("w1", func(retry int) {
+			if retry == 1 {
+				s.EnqueueWake("w2", "tracking_t2")
+			}
+		})
+		s.Quiescent()
+	})
+
+	runScenario("curated_44_delivery_locks_duplicate_rebuild_owners_retry", func(s *quietWakeTraceSession) {
+		// Pass 1 collects RebuildOwners=[owner]; mid-retry w2=plan_legacy arrives -> Pass 2 triggers second
+		// errDeliveryLocksChanged because !slices.Equal([owner, owner], [owner])!
+		s.EnqueueWake("w1", "plan_legacy")
+		s.RunDeliver("w1", func(retry int) {
+			if retry == 1 {
+				s.EnqueueWake("w2", "plan_legacy")
+			}
+		})
+		s.Quiescent()
+	})
+
+	// ---- 20 Seeded Deterministic Randomized Real-Postgres 17 Scenarios ----
+	allKinds := []string{
+		"review", "event_urgent", "event_deferred", "event_computer", "event_webhook",
+		"routine_t1", "routine_legacy", "tracking_t2", "plan_both", "plan_legacy",
+	}
 	rejectReasons := []string{"event_no_authority", "multiple_authorities", "unknown_source"}
+	grantStates := []string{"active", "revoked", "rev_mismatch", "owner_mismatch"}
+
+	isOpen := func(st string) bool { return st == "open" || st == "open_future" }
+	isGrantWake := func(k string) bool {
+		return k == "event_urgent" || k == "event_deferred" || k == "routine_t1" || k == "routine_legacy"
+	}
 
 	for seed := 1; seed <= 20; seed++ {
 		runScenario(fmt.Sprintf("rand_seed_%02d", seed), func(s *quietWakeTraceSession) {
@@ -343,7 +442,6 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 				type actionFn func()
 				choices := []actionFn{}
 
-				// EnqueueWake
 				nextSlot := ""
 				if db.wakeStateW1 == "absent" {
 					nextSlot = "w1"
@@ -352,16 +450,16 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 				}
 				if nextSlot != "" {
 					for _, k := range allKinds {
-						if (k == "routine_t1" || k == "routine_legacy") && (db.itemStateT1 != "open" || db.routineState != "enabled") {
+						if (k == "routine_t1" || k == "routine_legacy") && (!isOpen(db.itemStateT1) || db.routineState != "enabled") {
 							continue
 						}
 						if k == "tracking_t2" && db.itemStateT2 == "deleted" {
 							continue
 						}
-						if k == "plan_both" && (!db.agentActive || db.itemStateT1 != "open" || db.itemStateT2 != "open") {
+						if k == "plan_both" && (!db.agentActive || !isOpen(db.itemStateT1) || !isOpen(db.itemStateT2)) {
 							continue
 						}
-						if k == "plan_legacy" && (!db.agentActive || (db.itemStateT1 != "open" && db.itemStateT2 != "open")) {
+						if k == "plan_legacy" && (!db.agentActive || (!isOpen(db.itemStateT1) && !isOpen(db.itemStateT2))) {
 							continue
 						}
 						choices = append(choices, func() { s.EnqueueWake(nextSlot, k) })
@@ -373,7 +471,6 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 					choices = append(choices, func() { s.EnqueueRejectInvalid(reason) })
 				}
 
-				// Deliver
 				for _, slot := range []string{"w1", "w2"} {
 					ws := db.wakeStateW1
 					if slot == "w2" {
@@ -384,7 +481,6 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 					}
 				}
 
-				// Tracking Apply & Done
 				if db.itemStateT1 != "deleted" {
 					revOK := rng.Intn(4) != 0
 					choices = append(choices, func() { s.RunTrackingDone("t1", revOK) })
@@ -394,39 +490,72 @@ func TestQuietWakeDeliveryFormalTrace(t *testing.T) {
 					revOK := rng.Intn(4) != 0
 					choices = append(choices, func() { s.RunTrackingDone("t2", revOK) })
 					choices = append(choices, func() { s.RunTrackingApply("apply_update_open", []string{"t2"}, revOK) })
+					choices = append(choices, func() { s.RunTrackingApply("apply_close_idle", []string{"t2"}, true) })
 				}
-				if db.itemStateT1 == "open" && db.itemStateT2 == "open" {
+				if isOpen(db.itemStateT1) && isOpen(db.itemStateT2) {
 					choices = append(choices, func() { s.RunTrackingApply("apply_update_done", []string{"t1", "t2"}, true) })
 				}
-				if db.itemStateT1 == "done" || db.itemStateT2 == "done" {
+				if db.itemStateT1 == "done_recent" {
+					choices = append(choices, func() { s.ItemExpire("t1") })
+				}
+				if db.itemStateT2 == "done_recent" {
+					choices = append(choices, func() { s.ItemExpire("t2") })
+				}
+				if db.itemStateT1 == "done_recent" || db.itemStateT1 == "done_expired" || db.itemStateT2 == "done_recent" || db.itemStateT2 == "done_expired" {
 					choices = append(choices, func() { s.RunTrackingApply("apply_prune", []string{}, true) })
 				}
+				if isOpen(db.itemStateT1) {
+					fut := db.itemStateT1 == "open"
+					choices = append(choices, func() { s.ItemDueChange("t1", fut) })
+				}
+				if isOpen(db.itemStateT2) {
+					fut := db.itemStateT2 == "open"
+					choices = append(choices, func() { s.ItemDueChange("t2", fut) })
+				}
 
-				// Env changes matching exact QuietWakeDelivery.tla guards
 				if db.wakeStateW1 != "absent" {
 					quietNext := !db.roomQuiet
-					choices = append(choices, func() { s.RoomQuietChange(quietNext) })
+					if quietNext || db.roomState == "active" {
+						choices = append(choices, func() { s.RoomQuietChange(quietNext) })
+					}
 					agentNext := !db.agentActive
 					choices = append(choices, func() { s.AgentStatusChange(agentNext) })
-					if !db.roomArchived {
+					if db.roomState == "active" {
+						nextRoom := "archived"
+						if rng.Intn(3) == 0 {
+							nextRoom = "deleted"
+						}
 						clearWakes := rng.Intn(2) == 0
-						choices = append(choices, func() { s.RoomArchiveChange(true, clearWakes) })
-					} else {
-						choices = append(choices, func() { s.RoomArchiveChange(false, false) })
+						choices = append(choices, func() { s.RoomStateChange(nextRoom, clearWakes) })
+					} else if db.roomState == "archived" {
+						choices = append(choices, func() { s.RoomStateChange("active", false) })
 					}
 				}
 				if !db.deferredDue && (db.wakeKindW1 == "event_deferred" || db.wakeKindW2 == "event_deferred") {
 					choices = append(choices, func() { s.MorningArrives() })
 				}
-				hasAuthWake := db.wakeKindW1 == "event_urgent" || db.wakeKindW1 == "event_deferred" ||
-					db.wakeKindW1 == "routine_t1" || db.wakeKindW1 == "routine_legacy" ||
-					db.wakeKindW2 == "event_urgent" || db.wakeKindW2 == "event_deferred" ||
-					db.wakeKindW2 == "routine_t1" || db.wakeKindW2 == "routine_legacy"
-				if hasAuthWake {
-					authNext := !db.grantActive
-					choices = append(choices, func() { s.AuthorityChange(authNext) })
+				if isGrantWake(db.wakeKindW1) || isGrantWake(db.wakeKindW2) {
+					for _, st := range grantStates {
+						if st != db.grantAuth {
+							choices = append(choices, func() { s.AuthorityChange("grant", st) })
+						}
+					}
 				}
-				if db.routineState == "suspended" && !db.roomArchived && db.agentActive {
+				if db.wakeKindW1 == "event_computer" || db.wakeKindW2 == "event_computer" {
+					nextComp := "removed"
+					if !db.computerActive {
+						nextComp = "active"
+					}
+					choices = append(choices, func() { s.AuthorityChange("computer", nextComp) })
+				}
+				if db.wakeKindW1 == "event_webhook" || db.wakeKindW2 == "event_webhook" {
+					nextWh := "revoked"
+					if !db.webhookActive {
+						nextWh = "active"
+					}
+					choices = append(choices, func() { s.AuthorityChange("webhook", nextWh) })
+				}
+				if db.routineState == "suspended" && db.roomState == "active" && db.agentActive {
 					choices = append(choices, func() { s.ResumeRoutine() })
 				}
 

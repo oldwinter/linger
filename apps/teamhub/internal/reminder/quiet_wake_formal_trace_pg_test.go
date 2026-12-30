@@ -6,25 +6,23 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type traceActorKey struct{}
@@ -40,12 +38,6 @@ func traceActorFromContext(ctx context.Context) string {
 	return ""
 }
 
-type tracedSQLEvent struct {
-	Actor string
-	SQL   string
-	Err   error
-}
-
 type sqlPauseHook struct {
 	actor   string
 	match   string
@@ -54,31 +46,43 @@ type sqlPauseHook struct {
 	once    sync.Once
 }
 
+type sqlStartHandler func(ctx context.Context, actor string, pid uint32, sql string)
+type sqlEndHandler func(ctx context.Context, actor string, pid uint32, sql string, err error)
+
 type quietWakeSQLTracer struct {
-	mu     sync.Mutex
-	events []tracedSQLEvent
-	hooks  []*sqlPauseHook
+	mu           sync.Mutex
+	onQueryStart sqlStartHandler
+	onQueryEnd   sqlEndHandler
+	hooks        []*sqlPauseHook
+	beforeHooks  []*sqlPauseHook
+	actorLastPID map[string]uint32
+}
+
+func newQuietWakeSQLTracer() *quietWakeSQLTracer {
+	return &quietWakeSQLTracer{actorLastPID: map[string]uint32{}}
 }
 
 func (tr *quietWakeSQLTracer) Reset() {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	tr.events = nil
+	tr.onQueryStart = nil
+	tr.onQueryEnd = nil
 	tr.hooks = nil
+	tr.beforeHooks = nil
+	tr.actorLastPID = map[string]uint32{}
 }
 
-func (tr *quietWakeSQLTracer) Events() []tracedSQLEvent {
+func (tr *quietWakeSQLTracer) SetHandlers(startFn sqlStartHandler, endFn sqlEndHandler) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	return slices.Clone(tr.events)
+	tr.onQueryStart = startFn
+	tr.onQueryEnd = endFn
 }
 
-func (tr *quietWakeSQLTracer) DrainEvents() []tracedSQLEvent {
+func (tr *quietWakeSQLTracer) ActorPID(actor string) uint32 {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	out := slices.Clone(tr.events)
-	tr.events = nil
-	return out
+	return tr.actorLastPID[actor]
 }
 
 func (tr *quietWakeSQLTracer) AddPauseAfter(actor, sqlSubstr string) *sqlPauseHook {
@@ -97,6 +101,7 @@ func (tr *quietWakeSQLTracer) AddPauseAfter(actor, sqlSubstr string) *sqlPauseHo
 func (tr *quietWakeSQLTracer) ClearHooks() {
 	tr.mu.Lock()
 	tr.hooks = nil
+	tr.beforeHooks = nil
 	tr.mu.Unlock()
 }
 
@@ -105,33 +110,68 @@ type traceQueryCtxKey struct{}
 type traceQueryStartData struct {
 	actor string
 	sql   string
+	pid   uint32
 }
 
-func (tr *quietWakeSQLTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (tr *quietWakeSQLTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	actor := traceActorFromContext(ctx)
+	var pid uint32
+	if conn != nil && conn.PgConn() != nil {
+		pid = conn.PgConn().PID()
+	}
+	if actor != "" && pid != 0 {
+		tr.mu.Lock()
+		tr.actorLastPID[actor] = pid
+		startFn := tr.onQueryStart
+		var matched []*sqlPauseHook
+		for _, h := range tr.beforeHooks {
+			if h.actor == actor && strings.Contains(data.SQL, h.match) {
+				matched = append(matched, h)
+			}
+		}
+		tr.mu.Unlock()
+		if startFn != nil {
+			startFn(ctx, actor, pid, data.SQL)
+		}
+		for _, h := range matched {
+			h.once.Do(func() {
+				close(h.reached)
+				select {
+				case <-h.release:
+				case <-ctx.Done():
+				}
+			})
+		}
+	}
 	return context.WithValue(ctx, traceQueryCtxKey{}, traceQueryStartData{
-		actor: traceActorFromContext(ctx),
+		actor: actor,
 		sql:   data.SQL,
+		pid:   pid,
 	})
 }
 
-func (tr *quietWakeSQLTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+func (tr *quietWakeSQLTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
 	start, ok := ctx.Value(traceQueryCtxKey{}).(traceQueryStartData)
 	if !ok || start.actor == "" {
 		return
 	}
-	var matched []*sqlPauseHook
+	pid := start.pid
+	if pid == 0 && conn != nil && conn.PgConn() != nil {
+		pid = conn.PgConn().PID()
+	}
 	tr.mu.Lock()
-	tr.events = append(tr.events, tracedSQLEvent{
-		Actor: start.actor,
-		SQL:   start.sql,
-		Err:   data.Err,
-	})
+	handler := tr.onQueryEnd
+	var matched []*sqlPauseHook
 	for _, h := range tr.hooks {
 		if h.actor == start.actor && strings.Contains(start.sql, h.match) {
 			matched = append(matched, h)
 		}
 	}
 	tr.mu.Unlock()
+
+	if handler != nil {
+		handler(ctx, start.actor, pid, start.sql, data.Err)
+	}
 
 	for _, h := range matched {
 		h.once.Do(func() {
@@ -144,25 +184,45 @@ func (tr *quietWakeSQLTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, da
 	}
 }
 
-func findLocalPostgresBinDir() (string, error) {
+var pgMajorVersionRe = regexp.MustCompile(`(\d+)(?:\.\d+)?`)
+
+func postgresBinMajorVersion(binDir string) (int, error) {
+	out, err := exec.Command(filepath.Join(binDir, "initdb"), "--version").CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("initdb --version in %s: %w (%s)", binDir, err, strings.TrimSpace(string(out)))
+	}
+	m := pgMajorVersionRe.FindStringSubmatch(string(out))
+	if len(m) < 2 {
+		return 0, fmt.Errorf("parse initdb --version %q", strings.TrimSpace(string(out)))
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, err
+	}
+	return major, nil
+}
+
+func findLocalPostgres17BinDir() (string, error) {
 	candidates := []string{}
 	if envBin := strings.TrimSpace(os.Getenv("E2E_REAL_PG_BIN")); envBin != "" {
 		candidates = append(candidates, envBin)
 	}
+	candidates = append(candidates,
+		"/opt/homebrew/opt/postgresql@17/bin",
+		"/usr/lib/postgresql/17/bin",
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	)
 	if p, err := exec.LookPath("initdb"); err == nil {
 		candidates = append(candidates, filepath.Dir(p))
 	}
-	candidates = append(candidates,
-		"/opt/homebrew/bin",
-		"/opt/homebrew/opt/postgresql@17/bin",
-		"/usr/local/bin",
-		"/usr/lib/postgresql/17/bin",
-		"/usr/lib/postgresql/16/bin",
-	)
+	seen := map[string]bool{}
+	var rejected []string
 	for _, dir := range candidates {
-		if dir == "" {
+		if dir == "" || seen[dir] {
 			continue
 		}
+		seen[dir] = true
 		ok := true
 		for _, tool := range []string{"initdb", "pg_ctl", "createdb", "postgres"} {
 			if _, err := os.Stat(filepath.Join(dir, tool)); err != nil {
@@ -170,11 +230,21 @@ func findLocalPostgresBinDir() (string, error) {
 				break
 			}
 		}
-		if ok {
-			return dir, nil
+		if !ok {
+			continue
 		}
+		major, err := postgresBinMajorVersion(dir)
+		if err != nil {
+			rejected = append(rejected, fmt.Sprintf("%s (%v)", dir, err))
+			continue
+		}
+		if major < 17 {
+			rejected = append(rejected, fmt.Sprintf("%s (PostgreSQL %d < 17)", dir, major))
+			continue
+		}
+		return dir, nil
 	}
-	return "", errors.New("could not find local PostgreSQL binaries (initdb, pg_ctl, createdb, postgres); set TEST_DATABASE_URL or E2E_REAL_PG_BIN")
+	return "", fmt.Errorf("formal_trace requires PostgreSQL 17+ binaries (initdb, pg_ctl, createdb, postgres); rejected=%v; set TEST_DATABASE_URL or E2E_REAL_PG_BIN", rejected)
 }
 
 func pickFreeLocalPort(t *testing.T) int {
@@ -231,9 +301,9 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 		parsed.Path = "/" + dbName
 		dbURL = parsed.String()
 	} else {
-		binDir, err := findLocalPostgresBinDir()
+		binDir, err := findLocalPostgres17BinDir()
 		if err != nil {
-			t.Fatalf("formal_trace requires a real PostgreSQL instance (no t.Skip): %v", err)
+			t.Fatalf("formal_trace requires PostgreSQL 17+ (no t.Skip): %v", err)
 		}
 		root := t.TempDir()
 		dataDir := filepath.Join(root, "pgdata")
@@ -259,7 +329,7 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 		t.Fatalf("migrations.Up: %v", err)
 	}
 
-	tracer := &quietWakeSQLTracer{}
+	tracer := newQuietWakeSQLTracer()
 	mainCfg, err := pgxpool.ParseConfig(dbURL)
 	if err != nil {
 		t.Fatalf("parse main pool config: %v", err)
@@ -283,6 +353,18 @@ func openFormalTracePostgresPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, *
 	}
 	t.Cleanup(obsPool.Close)
 
+	// Fail closed unless the live PostgreSQL server is major version 17+ (matching CI pgvector:0.8.6-pg17).
+	var serverVerNum int
+	var serverVerStr string
+	if err := obsPool.QueryRow(ctx,
+		`SELECT current_setting('server_version_num')::int, current_setting('server_version')`).
+		Scan(&serverVerNum, &serverVerStr); err != nil {
+		t.Fatalf("query server_version_num: %v", err)
+	}
+	if serverVerNum < 170000 {
+		t.Fatalf("formal_trace requires PostgreSQL 17+ (matching CI), got %s (server_version_num=%d)", serverVerStr, serverVerNum)
+	}
+
 	return mainPool, obsPool, tracer
 }
 
@@ -292,33 +374,34 @@ type quietWakeTraceEnv struct {
 	obsPool  *pgxpool.Pool
 	tracer   *quietWakeSQLTracer
 
-	tenantID string
-	roomID   string
-	humanID  string
-	agentID  string
-	owner    TrackingOwner
-	svc      *Service
-	tracking *TrackingService
+	tenantID       string
+	roomID         string
+	humanID        string
+	otherAccountID string
+	agentID        string
+	owner          TrackingOwner
+	svc            *Service
+	tracking       *TrackingService
 
-	t1ID       string
-	t2ID       string
-	t1SeenRevs []int64
-	t2SeenRevs []int64
-	r1ID       string
-	connID     string
-	grant      GrantReference
+	t1ID      string
+	t2ID      string
+	revBase   int64
+	r1ID      string
+	connID    string
+	grant     GrantReference
+	compID    string
+	webhookID string
 
-	baseNow    time.Time
-	now        time.Time
-	morningAt  time.Time
-	deferredAt time.Time
+	baseNow   time.Time
+	now       time.Time
+	morningAt time.Time
 
-	wakeIDs     map[string]string // "w1"/"w2" -> real DB wake ID
-	wakeKinds   map[string]string // "w1"/"w2" -> model wakeKind
-	wakeRunIDs  map[string]string // "w1"/"w2" -> real DB routine_runs ID (only for routine_t1)
-	wakeMsgIDs  map[string]string // "w1"/"w2" -> delivered messages.id (captured live from DB)
-	wakeJobs    map[string]deliverArgs
-	humanFields TrackingFields
+	wakeIDs         map[string]string // "w1"/"w2" -> real DB wake ID
+	deletedWakeKind map[string]string // populated ONLY by readLiveDBState from prior live DB rows
+	wakeRunIDs      map[string]string // "w1"/"w2" -> real DB routine_runs ID
+	wakeMsgIDs      map[string]string // "w1"/"w2" -> delivered messages.id
+	wakeJobs        map[string]deliverArgs
+	humanFields     TrackingFields
 }
 
 func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer *quietWakeSQLTracer) *quietWakeTraceEnv {
@@ -328,9 +411,12 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 	tenantID := ids.New("ten")
 	roomID := ids.New("room")
 	humanID := ids.New("human")
+	otherAccountID := ids.New("acct")
 	agentID := ids.New("bot")
 	connID := ids.New("conn")
 	grantID := ids.New("grant")
+	compID := "comp_" + hex.EncodeToString([]byte(ids.New("c")[2:10]))
+	webhookID := ids.New("wh")
 
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -339,14 +425,15 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 		}
 	}
 
-	exec(`INSERT INTO accounts(id,email,password_hash) VALUES ($1,$1||'@example.com','x')`, humanID)
+	exec(`INSERT INTO accounts(id,email,password_hash) VALUES ($1,$1||'@example.com','x'),($2,$2||'@example.com','x')`,
+		humanID, otherAccountID)
 	exec(`INSERT INTO actors(id,tenant_id,kind,display_name,account_id,handle) VALUES
 		($1,$3,'human','Owner',$1,NULL),($2,$3,'agent','AnotherMe',NULL,'anotherme-'||$2)`,
 		humanID, agentID, tenantID)
 	exec(`INSERT INTO agent_registrations(actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,
 		agent_type,represented_human_actor_id,user_artifact_owner_actor_id,computer_id,local_runtime_type,workspace_grant_id)
-		VALUES($1,$2,$1,'active','Assist owner','test-model',$3,'anotherme',$3,$3,'comp_test','codex','grant_test')`,
-		agentID, tenantID, humanID)
+		VALUES($1,$2,$1,'active','Assist owner','test-model',$3,'anotherme',$3,$3,$4,'codex','grant_test')`,
+		agentID, tenantID, humanID, compID)
 	exec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id,direct_human_actor_id,direct_agent_actor_id)
 		VALUES ($1,$2,'AnotherMe Direct',$3,$3,$4)`, roomID, tenantID, humanID, agentID)
 	exec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
@@ -355,6 +442,10 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 		VALUES ($1,$2,'gmail',$1,'active','gmail')`, connID, humanID)
 	exec(`INSERT INTO external_connection_agent_grants(id,connection_id,tenant_id,agent_actor_id,represented_human_actor_id,status)
 		VALUES ($1,$2,$3,$4,$5,'active')`, grantID, connID, tenantID, agentID, humanID)
+	exec(`INSERT INTO local_computers(computer_id,display_name,status,owner_tenant_id,owner_actor_id,last_seen_at)
+		VALUES ($1,'Owner Mac','online',$2,$3,now())`, compID, tenantID, humanID)
+	exec(`INSERT INTO webhook_endpoints(id,tenant_id,owner_actor_id,name,adapter,secret_ciphertext,created_by_actor_id,enabled,managed)
+		VALUES ($1,$2,$3,'Alerts','standard','\x0102'::bytea,$3,true,false)`, webhookID, tenantID, humanID)
 
 	owner := TrackingOwner{TenantID: tenantID, ActorID: humanID}
 	fields := TrackingFields{
@@ -364,25 +455,30 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 		SourceDate:     "2026-12-22",
 		SourceTimezone: "UTC",
 	}
+
+	// Order Create inputs by deterministic trackingStableID so PostgreSQL assigns revBase+1 to t1 and revBase+2 to t2.
+	keyA, keyB := "item-alpha", "item-beta"
+	if trackingStableID(owner, keyA) > trackingStableID(owner, keyB) {
+		keyA, keyB = keyB, keyA
+	}
 	trackingSvc := NewTrackingService(mainPool)
 	created, err := trackingSvc.Apply(ctx, owner, TrackingChanges{
 		Create: []TrackingCreate{
-			{TrackingFields: fields, IdempotencyKey: "item-alpha"},
-			{TrackingFields: fields, IdempotencyKey: "item-beta"},
+			{TrackingFields: fields, IdempotencyKey: keyA},
+			{TrackingFields: fields, IdempotencyKey: keyB},
 		},
 	})
 	if err != nil || len(created.Items) != 2 {
 		t.Fatalf("seed tracking items: items=%+v err=%v", created, err)
 	}
-	itemA, itemB := created.Items[0], created.Items[1]
-	if itemA.ID > itemB.ID {
-		itemA, itemB = itemB, itemA
+	itemT1, itemT2 := created.Items[0], created.Items[1]
+	if itemT1.ID >= itemT2.ID || itemT2.Revision != itemT1.Revision+1 {
+		t.Fatalf("unexpected seeded tracking order/revs: t1=%+v t2=%+v", itemT1, itemT2)
 	}
-	idA, idB := itemA.ID, itemB.ID
+	revBase := itemT1.Revision - 1
 
-	baseNow := time.Date(2026, 12, 22, 23, 0, 0, 0, time.UTC)
-	deferredAt := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
-	morningAt := deferredAt.Add(time.Minute)
+	baseNow := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	morningAt := baseNow.Add(9*time.Hour + time.Minute)
 
 	svc := New(mainPool)
 	svc.SetClock(func() time.Time { return baseNow })
@@ -391,7 +487,7 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 	createdRoutine, err := svc.Create(ctx, AgentCaller(agentAuth), roomID, ids.New("key"), make([]byte, 32), CreateInput{
 		Name:            "Track t1",
 		Instruction:     "Check t1 status",
-		TrackingItemID:  idA,
+		TrackingItemID:  itemT1.ID,
 		TrackingPurpose: "monitor item t1",
 		Cadence:         Cadence{Kind: "every_n_minutes", Timezone: "UTC", IntervalMinutes: &minutes},
 	})
@@ -400,34 +496,35 @@ func newQuietWakeTraceEnv(t *testing.T, mainPool, obsPool *pgxpool.Pool, tracer 
 	}
 
 	env := &quietWakeTraceEnv{
-		t:           t,
-		mainPool:    mainPool,
-		obsPool:     obsPool,
-		tracer:      tracer,
-		tenantID:    tenantID,
-		roomID:      roomID,
-		humanID:     humanID,
-		agentID:     agentID,
-		owner:       owner,
-		svc:         svc,
-		tracking:    trackingSvc,
-		t1ID:        idA,
-		t2ID:        idB,
-		t1SeenRevs:  []int64{itemA.Revision},
-		t2SeenRevs:  []int64{itemB.Revision},
-		r1ID:        createdRoutine.Value.ID,
-		connID:      connID,
-		grant:       GrantReference{ID: grantID, Revision: 1, ConnectionID: connID, AgentActorID: agentID, TenantID: tenantID},
-		baseNow:     baseNow,
-		now:         baseNow,
-		morningAt:   morningAt,
-		deferredAt:  deferredAt,
-		wakeIDs:     map[string]string{},
-		wakeKinds:   map[string]string{"w1": "none", "w2": "none"},
-		wakeRunIDs:  map[string]string{},
-		wakeMsgIDs:  map[string]string{},
-		wakeJobs:    map[string]deliverArgs{},
-		humanFields: fields,
+		t:               t,
+		mainPool:        mainPool,
+		obsPool:         obsPool,
+		tracer:          tracer,
+		tenantID:        tenantID,
+		roomID:          roomID,
+		humanID:         humanID,
+		otherAccountID:  otherAccountID,
+		agentID:         agentID,
+		owner:           owner,
+		svc:             svc,
+		tracking:        trackingSvc,
+		t1ID:            itemT1.ID,
+		t2ID:            itemT2.ID,
+		revBase:         revBase,
+		r1ID:            createdRoutine.Value.ID,
+		connID:          connID,
+		grant:           GrantReference{ID: grantID, Revision: 1, ConnectionID: connID, AgentActorID: agentID, TenantID: tenantID},
+		compID:          compID,
+		webhookID:       webhookID,
+		baseNow:         baseNow,
+		now:             baseNow,
+		morningAt:       morningAt,
+		wakeIDs:         map[string]string{},
+		deletedWakeKind: map[string]string{},
+		wakeRunIDs:      map[string]string{},
+		wakeMsgIDs:      map[string]string{},
+		wakeJobs:        map[string]deliverArgs{},
+		humanFields:     fields,
 	}
 	svc.SetClock(func() time.Time { return env.now })
 	return env
@@ -458,175 +555,4 @@ func (e *quietWakeTraceEnv) wakeSymByID(realID string) string {
 		}
 	}
 	return ""
-}
-
-type liveDBState struct {
-	itemStateT1    string
-	itemStateT2    string
-	itemRevT1      int
-	itemRevT2      int
-	rawRevT1       int64
-	rawRevT2       int64
-	routineState   string
-	wakeStateW1    string
-	wakeStateW2    string
-	wakeKindW1     string
-	wakeKindW2     string
-	wakeRunStateW1 string
-	wakeRunStateW2 string
-	deliverCountW1 int
-	deliverCountW2 int
-	roomQuiet      bool
-	deferredDue    bool
-	grantActive    bool
-	roomArchived   bool
-	agentActive    bool
-}
-
-func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
-	e.t.Helper()
-	ctx := e.t.Context()
-	q := store.New(e.obsPool)
-
-	readItem := func(id string, seenRevs *[]int64) (string, int, int64) {
-		var status string
-		var rev int64
-		err := e.obsPool.QueryRow(ctx,
-			`SELECT status, revision FROM memory_index.tracking_items WHERE id=$1 AND tenant_id=$2`,
-			id, e.tenantID).Scan(&status, &rev)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "deleted", 0, 0
-		}
-		if err != nil {
-			e.t.Fatalf("read tracking item %s: %v", id, err)
-		}
-		if len(*seenRevs) == 0 || rev > (*seenRevs)[len(*seenRevs)-1] {
-			*seenRevs = append(*seenRevs, rev)
-		} else if rev < (*seenRevs)[len(*seenRevs)-1] {
-			e.t.Fatalf("non-monotonic tracking item revision for %s: got %d < last %d", id, rev, (*seenRevs)[len(*seenRevs)-1])
-		}
-		return status, len(*seenRevs), rev
-	}
-	st1, rev1, rawRev1 := readItem(e.t1ID, &e.t1SeenRevs)
-	st2, rev2, rawRev2 := readItem(e.t2ID, &e.t2SeenRevs)
-
-	routineState := "deleted"
-	{
-		var enabled bool
-		var lastStatus pgtype.Text
-		var lastDetail string
-		err := e.obsPool.QueryRow(ctx,
-			`SELECT enabled, last_fire_status, coalesce(last_fire_detail,'') FROM room_reminders WHERE id=$1 AND tenant_id=$2`,
-			e.r1ID, e.tenantID).Scan(&enabled, &lastStatus, &lastDetail)
-		if err == nil {
-			rec := store.RoomReminder{Enabled: enabled, LastFireStatus: lastStatus, LastFireDetail: lastDetail}
-			if suspendedForAccess(rec) {
-				routineState = "suspended"
-			} else if enabled {
-				routineState = "enabled"
-			} else {
-				routineState = "suspended"
-			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			e.t.Fatalf("read routine %s: %v", e.r1ID, err)
-		}
-	}
-
-	readWake := func(slot string) (string, string, int) {
-		wID := e.wakeIDs[slot]
-		if wID == "" {
-			return "absent", "none", 0
-		}
-		var deliveredAt pgtype.Timestamptz
-		var msgID pgtype.Text
-		err := e.obsPool.QueryRow(ctx,
-			`SELECT delivered_at, message_id FROM proactive_pending_wakes WHERE id=$1`, wID).
-			Scan(&deliveredAt, &msgID)
-		wState := "deleted"
-		if err == nil {
-			if deliveredAt.Valid {
-				wState = "delivered"
-				if msgID.Valid && msgID.String != "" {
-					e.wakeMsgIDs[slot] = msgID.String
-				}
-			} else {
-				wState = "pending"
-			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			e.t.Fatalf("read wake %s: %v", wID, err)
-		}
-
-		rState := "none"
-		if runID := e.wakeRunIDs[slot]; runID != "" {
-			var status string
-			var runMsgID pgtype.Text
-			err := e.obsPool.QueryRow(ctx,
-				`SELECT status, message_id FROM routine_runs WHERE id=$1 AND tenant_id=$2`,
-				runID, e.tenantID).Scan(&status, &runMsgID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				rState = "deleted"
-			} else if err != nil {
-				e.t.Fatalf("read routine_run %s: %v", runID, err)
-			} else if status == RunStatusRunning && runMsgID.Valid && runMsgID.String != "" {
-				rState = "delivered"
-			} else {
-				rState = status
-			}
-		}
-
-		dCount := 0
-		if recordedMsgID := e.wakeMsgIDs[slot]; recordedMsgID != "" {
-			var cnt int
-			if err := e.obsPool.QueryRow(ctx,
-				`SELECT count(*) FROM messages WHERE id=$1 AND tenant_id=$2`,
-				recordedMsgID, e.tenantID).Scan(&cnt); err != nil {
-				e.t.Fatalf("count delivered messages for %s: %v", slot, err)
-			}
-			dCount = cnt
-		}
-		return wState, rState, dCount
-	}
-	ws1, rs1, dc1 := readWake("w1")
-	ws2, rs2, dc2 := readWake("w2")
-
-	var archivedAt pgtype.Timestamptz
-	if err := e.obsPool.QueryRow(ctx, `SELECT archived_at FROM rooms WHERE id=$1`, e.roomID).Scan(&archivedAt); err != nil {
-		e.t.Fatalf("read room archived_at: %v", err)
-	}
-	var agentStatus string
-	if err := e.obsPool.QueryRow(ctx, `SELECT status FROM agent_registrations WHERE actor_id=$1`, e.agentID).Scan(&agentStatus); err != nil {
-		e.t.Fatalf("read agent status: %v", err)
-	}
-	var grantStatus string
-	if err := e.obsPool.QueryRow(ctx, `SELECT status FROM external_connection_agent_grants WHERE id=$1`, e.grant.ID).Scan(&grantStatus); err != nil {
-		e.t.Fatalf("read grant status: %v", err)
-	}
-	lastConv, err := q.GetRoomLastConversationAt(ctx, e.roomID)
-	if err != nil {
-		e.t.Fatalf("GetRoomLastConversationAt: %v", err)
-	}
-	roomQuiet := Wait(lastConv, e.now, Window) == 0
-
-	return liveDBState{
-		itemStateT1:    st1,
-		itemStateT2:    st2,
-		itemRevT1:      rev1,
-		itemRevT2:      rev2,
-		rawRevT1:       rawRev1,
-		rawRevT2:       rawRev2,
-		routineState:   routineState,
-		wakeStateW1:    ws1,
-		wakeStateW2:    ws2,
-		wakeKindW1:     e.wakeKinds["w1"],
-		wakeKindW2:     e.wakeKinds["w2"],
-		wakeRunStateW1: rs1,
-		wakeRunStateW2: rs2,
-		deliverCountW1: dc1,
-		deliverCountW2: dc2,
-		roomQuiet:      roomQuiet,
-		deferredDue:    !e.deferredAt.After(e.now),
-		grantActive:    grantStatus == "active",
-		roomArchived:   archivedAt.Valid,
-		agentActive:    agentStatus == "active",
-	}
 }

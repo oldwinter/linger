@@ -3,6 +3,7 @@
 package reminder
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -45,7 +46,7 @@ func (s *quietWakeTraceSession) snapshotDeliveredBatch(beforeMsgIDs map[string]b
 		if slot != "" {
 			e.wakeMsgIDs[slot] = msgID
 			seq = append(seq, slot)
-			if e.wakeKinds[slot] == "plan_both" || e.wakeKinds[slot] == "plan_legacy" {
+			if e.deletedWakeKind[slot] == "plan_both" || e.deletedWakeKind[slot] == "plan_legacy" {
 				for _, realItemID := range planIDs {
 					if sym := e.itemSym(realItemID); sym != "" {
 						planSet[sym] = true
@@ -83,80 +84,250 @@ func (s *quietWakeTraceSession) existingDeliveredMessageIDs() map[string]bool {
 	return out
 }
 
-func (s *quietWakeTraceSession) projectWakeLocks(locks wakeLocks) ([]string, bool, bool) {
-	items := []string{}
+// projectWakeLocksOrdered preserves exact slice order and duplicate multiplicity from deliveryLocks().
+func (s *quietWakeTraceSession) projectWakeLocksOrdered(locks wakeLocks) ([]string, int, bool) {
+	ids := make([]string, 0, len(locks.items.Ids))
 	for _, realID := range locks.items.Ids {
 		if sym := s.env.itemSym(realID); sym != "" {
-			items = append(items, sym)
+			ids = append(ids, sym)
 		}
 	}
-	rebuild := len(locks.items.RebuildOwners) > 0
+	rebuildCnt := len(locks.items.RebuildOwners)
 	routine := slices.Contains(locks.routines, s.env.r1ID)
-	return sortedUnique(items), rebuild, routine
+	return ids, rebuildCnt, routine
 }
 
-func (s *quietWakeTraceSession) emitDeliverPassLocks(locks wakeLocks, preDB liveDBState, sqlEvents []tracedSQLEvent) {
-	s.t.Helper()
-	wantItems, wantRebuild, wantRoutine := s.projectWakeLocks(locks)
-	needed := wantItems
-	if wantRebuild {
-		needed = []string{"t1", "t2"}
+func (s *quietWakeTraceSession) deliverNeededItemsLocked() []string {
+	if s.dState.wantRebuildCnt > 0 {
+		return []string{"t1", "t2"}
 	}
-	sawItemLockSQL := false
-	sawRoutineLockSQL := false
-	sawRoomLockSQL := false
-	for _, ev := range sqlEvents {
-		if ev.Actor != "D" {
-			continue
-		}
-		if strings.Contains(ev.SQL, "LockDeliveryTrackingItems") {
-			sawItemLockSQL = true
-		}
-		if strings.Contains(ev.SQL, "LockRoomReminder") {
-			sawRoutineLockSQL = true
-		}
-		if strings.Contains(ev.SQL, "LockRoomPendingWakes") {
-			sawRoomLockSQL = true
-		}
-	}
+	return sortedUnique(s.dState.wantIds)
+}
 
-	if len(needed) > 0 {
-		if !sawItemLockSQL {
-			s.t.Fatalf("expected real LockDeliveryTrackingItems SQL when needed=%v", needed)
-		}
-		for _, ti := range needed {
-			s.dState.checkedItems = sortedUnique(append(s.dState.checkedItems, ti))
-			isOpen := (ti == "t1" && preDB.itemStateT1 == "open") || (ti == "t2" && preDB.itemStateT2 == "open")
-			if isOpen {
-				s.dState.openItems = sortedUnique(append(s.dState.openItems, ti))
-				s.dState.heldLocks = sortedUnique(append(s.dState.heldLocks, "item_"+ti))
+func pruneSelectedFromDB(db liveDBState) []string {
+	out := []string{}
+	hasPendingFor := func(ti string) bool {
+		for _, pair := range [][2]string{{db.wakeStateW1, db.wakeKindW1}, {db.wakeStateW2, db.wakeKindW2}} {
+			if pair[0] != "pending" {
+				continue
 			}
-			if len(s.dState.checkedItems) == len(needed) {
-				s.dState.phase = "locks_ready"
-			} else {
-				s.dState.phase = "tx_begin"
+			k := pair[1]
+			if ti == "t1" && (k == "routine_t1" || k == "routine_legacy") {
+				return true
 			}
-			s.emitWithDB("DeliverLockItem", preDB, map[string]any{"item": ti}, "deliver_lock", "locked", nil, nil)
+			if ti == "t2" && k == "tracking_t2" {
+				return true
+			}
+		}
+		return false
+	}
+	if db.itemStateT1 == "done_expired" || (db.itemStateT1 == "done_recent" && (db.routineState != "deleted" || hasPendingFor("t1"))) {
+		out = append(out, "t1")
+	}
+	if db.itemStateT2 == "done_expired" || (db.itemStateT2 == "done_recent" && hasPendingFor("t2")) {
+		out = append(out, "t2")
+	}
+	return out
+}
+
+// handleSQLStart captures live linearization-point peer pg_locks immediately before COMMIT/ROLLBACK
+// releases locks and wakes a concurrent blocked peer in PostgreSQL.
+func (s *quietWakeTraceSession) handleSQLStart(_ context.Context, actor string, _ uint32, sql string) {
+	trimmed := strings.TrimSpace(sql)
+	if !strings.EqualFold(trimmed, "commit") && !strings.EqualFold(trimmed, "rollback") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if actor == "D" && s.tPID != 0 {
+		_, tLocks := s.env.observeLiveLocks(0, s.tPID)
+		s.peerTLocksAtDClose = tLocks
+	}
+	if actor == "T" && s.dPID != 0 && s.dState.phase != "suspending_unavail" {
+		dLocks, _ := s.env.observeLiveLocks(s.dPID, 0)
+		s.peerDLocksAtTClose = dLocks
+	}
+}
+
+// handleSQLCallback executes synchronously inside pgx.TraceQueryEnd while the PostgreSQL transaction
+// is still open, querying live pg_locks + xmax for the exact backend PID before emitting each step.
+func (s *quietWakeTraceSession) handleSQLCallback(ctx context.Context, actor string, pid uint32, sql string, qErr error) {
+	if qErr != nil {
+		return
+	}
+	trimmed := strings.TrimSpace(sql)
+
+	switch actor {
+	case "D":
+		if strings.EqualFold(trimmed, "begin") {
+			s.mu.Lock()
+			s.dPID = pid
+			s.mu.Unlock()
+			return
+		}
+		if strings.EqualFold(trimmed, "commit") || strings.EqualFold(trimmed, "rollback") {
+			s.mu.Lock()
+			s.dPID = 0
+			s.mu.Unlock()
+			return
+		}
+
+		// If a concurrent scenario gates D's post-unblock emission until T's commit step is logged, wait first.
+		if strings.Contains(sql, "LockDeliveryTrackingItems") {
+			s.mu.Lock()
+			gate := s.dBeforeEmit
+			s.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.dState.phase == "idle" {
+			return
+		}
+		if s.dState.phase == "suspending_unavail" {
+			if strings.Contains(sql, "LockRoomPendingWakes") {
+				dLocks, _ := s.env.observeLiveLocks(s.dPID, s.tPID)
+				if !slices.Contains(dLocks, "exec_room") || !slices.Contains(dLocks, "room_wake_adv") {
+					s.t.Fatalf("suspendUnavailableWake missing live pg_locks (exec_room/room_wake_adv): got %v", dLocks)
+				}
+			}
+			return
+		}
+
+		switch {
+		case strings.Contains(sql, "LockDeliveryTrackingItems"):
+			needed := s.deliverNeededItemsLocked()
+			for idx, ti := range needed {
+				s.dState.checkedItems = sortedUnique(append(s.dState.checkedItems, ti))
+				if idx == len(needed)-1 {
+					s.dState.phase = "locks_ready"
+				} else {
+					s.dState.phase = "tx_begin"
+				}
+				var maxRankPtr *int
+				if len(needed) == 2 && idx == 0 {
+					r := lockRank("item_t1")
+					maxRankPtr = &r
+				}
+				s.emitLocked("DeliverLockItem", map[string]any{"item": ti}, "deliver_lock", "locked", nil, nil, maxRankPtr, nil)
+			}
+		case strings.Contains(sql, "LockRoomReminder"):
+			s.dState.phase = "locks_ready"
+			s.emitLocked("DeliverLockRoutine", nil, "deliver_lock", "locked", nil, nil, nil, nil)
+		case strings.Contains(sql, "LockRoomPendingWakes"):
+			s.dState.phase = "room_locked"
+			s.emitLocked("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil, nil, nil)
+		}
+
+	case "T":
+		if strings.EqualFold(trimmed, "begin") {
+			s.mu.Lock()
+			s.tPID = pid
+			if s.tState.op == "done_single" && !s.tState.emittedStart {
+				s.tState.emittedStart = true
+				s.emitLocked("TrackingStartDone", map[string]any{
+					"item":          s.tState.targets[0],
+					"expectedRevOK": s.tState.expectedRevOK,
+				}, "tracking_start", "started", nil, nil, nil, nil)
+			}
+			s.mu.Unlock()
+			return
+		}
+		if strings.EqualFold(trimmed, "commit") || strings.EqualFold(trimmed, "rollback") {
+			s.mu.Lock()
+			s.tPID = 0
+			s.mu.Unlock()
+			return
+		}
+
+		if strings.Contains(sql, "ORDER BY id FOR NO KEY UPDATE") || strings.Contains(sql, "CompleteTrackingItem") {
+			s.mu.Lock()
+			gate := s.tBeforeEmit
+			s.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.tState.phase == "idle" {
+			return
+		}
+
+		switch {
+		case strings.Contains(sql, "pg_advisory_xact_lock") && strings.Contains(sql, "tracking_items:"):
+			if s.tState.op != "done_single" && !s.tState.emittedStart {
+				s.tState.emittedStart = true
+				argTargets := sortedUnique(s.tState.targets)
+				if s.tState.op == "apply_prune" {
+					argTargets = []string{}
+					s.tState.targets = pruneSelectedFromDB(s.env.readLiveDBState())
+				}
+				if len(s.tState.targets) == 0 {
+					s.tState.phase = "items_locked"
+				} else {
+					s.tState.phase = "locking_items"
+				}
+				s.emitLocked("TrackingStartApply", map[string]any{
+					"op":            s.tState.op,
+					"targets":       argTargets,
+					"expectedRevOK": s.tState.expectedRevOK,
+				}, "tracking_start", "started", nil, nil, nil, nil)
+			}
+		case strings.Contains(sql, "ORDER BY id FOR NO KEY UPDATE") ||
+			strings.Contains(sql, "ORDER BY i.id FOR NO KEY UPDATE") ||
+			strings.Contains(sql, "CompleteTrackingItem"):
+			targets := sortedUnique(s.tState.targets)
+			for idx, ti := range targets {
+				s.tState.checkedItems = sortedUnique(append(s.tState.checkedItems, ti))
+				if idx == len(targets)-1 {
+					s.tState.phase = "items_locked"
+				} else {
+					s.tState.phase = "locking_items"
+				}
+				var maxRankPtr *int
+				if len(targets) == 2 && idx == 0 {
+					r := lockRank("item_t1")
+					maxRankPtr = &r
+				}
+				s.emitLocked("TrackingLockItem", map[string]any{"item": ti}, "tracking_lock", "locked", nil, nil, nil, maxRankPtr)
+			}
+		case strings.Contains(sql, "FOR UPDATE OF r") || strings.Contains(sql, "LockTrackingItemRoomRemindersForDelete"):
+			if !s.tState.emittedRoutine {
+				_, tLocks := s.env.observeLiveLocks(s.dPID, s.tPID)
+				if slices.Contains(tLocks, "routine_r1") {
+					s.tState.emittedRoutine = true
+					s.tState.phase = "routine_locked"
+					s.emitLocked("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil, nil, nil)
+				}
+			}
+		case strings.Contains(sql, "LockRoomPendingWakes"):
+			if !s.tState.emittedRoom {
+				_, tLocks := s.env.observeLiveLocks(s.dPID, s.tPID)
+				if slices.Contains(tLocks, "room_wake_adv") {
+					s.tState.emittedRoom = true
+					s.tState.phase = "room_locked"
+					s.emitLocked("TrackingLockRoom", nil, "tracking_lock", "locked", nil, nil, nil, nil)
+				}
+			}
 		}
 	}
-	if wantRoutine {
-		if !sawRoutineLockSQL {
-			s.t.Fatalf("expected real LockRoomReminder SQL when wantRoutine=true")
-		}
-		s.dState.heldLocks = sortedUnique(append(s.dState.heldLocks, "exec_room", "routine_r1"))
-		s.dState.phase = "locks_ready"
-		s.emitWithDB("DeliverLockRoutine", preDB, nil, "deliver_lock", "locked", nil, nil)
-	}
-	if !sawRoomLockSQL {
-		s.t.Fatalf("expected real LockRoomPendingWakes SQL inside deliverBatch")
-	}
-	s.dState.heldLocks = sortedUnique(append(s.dState.heldLocks, "room_wake_adv"))
-	s.dState.phase = "room_locked"
-	s.emitWithDB("DeliverLockRoom", preDB, nil, "deliver_lock", "locked", nil, nil)
 }
 
 // RunDeliver drives real GetPendingWakeRoom + deliverBatch loop + suspendUnavailableWake (exact deliverWake path).
-// Optional betweenPasses callback fires after errDeliveryLocksChanged (before the next deliverBatch pass).
+// All lock steps fire live inside handleSQLCallback while the PostgreSQL tx holds live pg_locks.
 func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry int)) {
 	s.t.Helper()
 	ctx := withTraceActor(s.t.Context(), "D")
@@ -166,27 +337,30 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 		s.t.Fatalf("RunDeliver: slot %s has no enqueued wake", slot)
 	}
 
-	e.tracer.DrainEvents()
 	wake, err := store.New(e.mainPool).GetPendingWakeRoom(ctx, args.WakeID)
 	if errors.Is(err, pgx.ErrNoRows) && args.RoutineRunID != "" {
 		db := e.readLiveDBState()
 		runRunning := (slot == "w1" && db.wakeRunStateW1 == "running") || (slot == "w2" && db.wakeRunStateW2 == "running")
 		if runRunning && db.routineState != "deleted" {
+			s.mu.Lock()
 			s.dState = deliverStateSnap{
 				phase:           "suspending_unavail",
 				target:          slot,
 				targetIsRoutine: true,
-				wantItems:       []string{},
+				wantIds:         []string{},
 				checkedItems:    []string{},
-				openItems:       []string{},
-				heldLocks:       []string{},
 			}
-			s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil)
+			s.emitLocked("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil, nil, nil)
+			s.mu.Unlock()
+
 			if err := suspendUnavailableWake(ctx, e.mainPool, args, e.now); err != nil {
 				s.t.Fatalf("suspendUnavailableWake: %v", err)
 			}
-			s.resetDeliverState()
-			s.emit("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil)
+			s.waitBeforeEmitD(ctx)
+			s.mu.Lock()
+			s.resetDeliverStateLocked()
+			s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil, nil, nil)
+			s.mu.Unlock()
 			return
 		}
 		if err := suspendUnavailableWake(ctx, e.mainPool, args, e.now); err != nil {
@@ -207,72 +381,67 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 		return
 	}
 
+	s.mu.Lock()
 	s.dState = deliverStateSnap{
 		phase:           "tx_begin",
 		target:          slot,
 		targetIsRoutine: args.RoutineRunID != "",
-		wantItems:       []string{},
+		wantIds:         []string{},
 		checkedItems:    []string{},
-		openItems:       []string{},
-		heldLocks:       []string{},
 	}
-	s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil)
+	s.emitLocked("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil, nil, nil)
+	s.mu.Unlock()
 
 	var locks wakeLocks
 	for {
 		beforeMsgs := s.existingDeliveredMessageIDs()
-		passLocks := wakeLocks{
-			items: store.LockDeliveryTrackingItemsParams{
-				Ids:           slices.Clone(locks.items.Ids),
-				RebuildOwners: slices.Clone(locks.items.RebuildOwners),
-			},
-			routines: slices.Clone(locks.routines),
-		}
 		prePassDB := e.readLiveDBState()
-		e.tracer.DrainEvents()
 		wait, batchErr := deliverBatch(ctx, e.mainPool, wake.RoomID, args.WakeID, e.now, Window, &locks)
-		sqlEvents := e.tracer.DrainEvents()
-
-		s.emitDeliverPassLocks(passLocks, prePassDB, sqlEvents)
 
 		if errors.Is(batchErr, errWakeUnavailable) {
 			db := e.readLiveDBState()
 			runRunning := (slot == "w1" && db.wakeRunStateW1 == "running") || (slot == "w2" && db.wakeRunStateW2 == "running")
 			if args.RoutineRunID != "" && runRunning && db.routineState != "deleted" {
+				s.mu.Lock()
 				s.dState = deliverStateSnap{
 					phase:           "suspending_unavail",
 					target:          slot,
 					targetIsRoutine: true,
-					wantItems:       []string{},
+					wantIds:         []string{},
 					checkedItems:    []string{},
-					openItems:       []string{},
-					heldLocks:       []string{},
 				}
-				s.emit("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
+				s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil, nil, nil)
+				s.mu.Unlock()
+
 				if err := suspendUnavailableWake(ctx, e.mainPool, args, e.now); err != nil {
 					s.t.Fatalf("suspendUnavailableWake after recheck: %v", err)
 				}
-				s.resetDeliverState()
-				s.emit("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil)
+				s.mu.Lock()
+				s.resetDeliverStateLocked()
+				s.emitLocked("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil, nil, nil)
+				s.mu.Unlock()
 				return
 			}
-			s.resetDeliverState()
-			s.emit("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
+			s.mu.Lock()
+			s.resetDeliverStateLocked()
+			s.emitLocked("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil, nil, nil)
+			s.mu.Unlock()
 			return
 		}
 		if errors.Is(batchErr, errDeliveryLocksChanged) {
-			nextWantItems, nextWantRebuild, nextWantRoutine := s.projectWakeLocks(locks)
+			nextWantIds, nextWantRebuildCnt, nextWantRoutine := s.projectWakeLocksOrdered(locks)
+			s.mu.Lock()
 			s.dState.phase = "tx_begin"
-			s.dState.wantItems = nextWantItems
-			s.dState.wantRebuild = nextWantRebuild
+			s.dState.wantIds = nextWantIds
+			s.dState.wantRebuildCnt = nextWantRebuildCnt
 			s.dState.wantRoutine = nextWantRoutine
 			s.dState.checkedItems = []string{}
-			s.dState.openItems = []string{}
-			s.dState.heldLocks = []string{}
 			s.dState.retries++
-			s.emit("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil)
+			retryNum := s.dState.retries
+			s.emitLocked("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil, nil, nil)
+			s.mu.Unlock()
 			if betweenPasses != nil {
-				betweenPasses(s.dState.retries)
+				betweenPasses(retryNum)
 			}
 			continue
 		}
@@ -280,91 +449,61 @@ func (s *quietWakeTraceSession) RunDeliver(slot string, betweenPasses func(retry
 			s.t.Fatalf("deliverBatch unexpected error: %v", batchErr)
 		}
 
-		sawCommit := false
-		for _, ev := range sqlEvents {
-			if ev.Actor == "D" && strings.EqualFold(strings.TrimSpace(ev.SQL), "commit") {
-				sawCommit = true
-			}
-		}
-		if !sawCommit && wait > 0 {
-			s.resetDeliverState()
-			s.emit("DeliverRecheckSnooze", nil, "deliver_snooze", "snoozed", nil, nil)
+		// Distinguish pure snooze rollback (no wake state changed, wait > 0) vs commit (delivered / delivered_zero / delivered_and_snoozed).
+		deliveredSeq, planItems := s.snapshotDeliveredBatch(beforeMsgs)
+		postPassDB := e.readLiveDBState()
+		targetDeferred := (slot == "w1" && prePassDB.wakeKindW1 == "event_deferred" && !prePassDB.deferredDue) ||
+			(slot == "w2" && prePassDB.wakeKindW2 == "event_deferred" && !prePassDB.deferredDue)
+		queueChanged := postPassDB.wakeStateW1 != prePassDB.wakeStateW1 ||
+			postPassDB.wakeStateW2 != prePassDB.wakeStateW2 ||
+			postPassDB.routineState != prePassDB.routineState ||
+			postPassDB.wakeRunStateW1 != prePassDB.wakeRunStateW1 ||
+			postPassDB.wakeRunStateW2 != prePassDB.wakeRunStateW2
+		if wait > 0 && len(deliveredSeq) == 0 && !queueChanged && (!targetDeferred || !prePassDB.roomQuiet || !hasOtherDueWake(prePassDB, slot)) {
+			s.mu.Lock()
+			s.resetDeliverStateLocked()
+			s.emitLocked("DeliverRecheckSnooze", nil, "deliver_snooze", "snoozed", nil, nil, nil, nil)
+			s.mu.Unlock()
 			return
 		}
 
-		deliveredSeq, planItems := s.snapshotDeliveredBatch(beforeMsgs)
 		result := "delivered_zero"
 		if wait > 0 {
 			result = "delivered_and_snoozed"
 		} else if len(deliveredSeq) > 0 {
 			result = "delivered"
 		}
-		s.resetDeliverState()
-		s.emit("DeliverCommit", nil, "deliver_commit", result, deliveredSeq, planItems)
+		s.mu.Lock()
+		s.resetDeliverStateLocked()
+		s.emitLocked("DeliverCommit", nil, "deliver_commit", result, deliveredSeq, planItems, nil, nil)
+		s.mu.Unlock()
 		return
 	}
 }
 
-func (s *quietWakeTraceSession) emitTrackingSQLSteps(op string, targets []string, expectedRevOK bool, preDB liveDBState, sqlEvents []tracedSQLEvent) {
-	s.t.Helper()
-	sortedTargets := sortedUnique(targets)
-	for _, ti := range sortedTargets {
-		s.tState.checkedItems = sortedUnique(append(s.tState.checkedItems, ti))
-		exists := (ti == "t1" && preDB.itemStateT1 != "deleted") || (ti == "t2" && preDB.itemStateT2 != "deleted")
-		if exists {
-			s.tState.heldLocks = sortedUnique(append(s.tState.heldLocks, "item_"+ti))
-		}
-		if len(s.tState.checkedItems) == len(sortedTargets) {
-			s.tState.phase = "items_locked"
-		} else {
-			s.tState.phase = "locking_items"
-		}
-		s.emitWithDB("TrackingLockItem", preDB, map[string]any{"item": ti}, "tracking_lock", "locked", nil, nil)
+func hasOtherDueWake(db liveDBState, targetSlot string) bool {
+	otherState, otherKind := db.wakeStateW2, db.wakeKindW2
+	if targetSlot == "w2" {
+		otherState, otherKind = db.wakeStateW1, db.wakeKindW1
 	}
+	if otherState != "pending" {
+		return false
+	}
+	if otherKind == "event_deferred" {
+		return db.deferredDue
+	}
+	return otherKind != "none"
+}
 
-	allOpen := true
-	for _, ti := range sortedTargets {
-		if (ti == "t1" && preDB.itemStateT1 != "open") || (ti == "t2" && preDB.itemStateT2 != "open") {
-			allOpen = false
+func (s *quietWakeTraceSession) waitBeforeEmitD(ctx context.Context) {
+	s.mu.Lock()
+	gate := s.dBeforeEmit
+	s.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
 		}
-	}
-	needsRoutine := preDB.routineState != "deleted" && slices.Contains(sortedTargets, "t1") &&
-		((op == "apply_update_done" && expectedRevOK && allOpen) ||
-			(op == "apply_close_idle" && preDB.itemStateT1 == "open") ||
-			(op == "apply_delete") ||
-			(op == "apply_prune" && preDB.itemStateT1 == "done") ||
-			(op == "done_single" && expectedRevOK && preDB.itemStateT1 != "deleted"))
-	if needsRoutine {
-		sawRoutineSQL := false
-		for _, ev := range sqlEvents {
-			if ev.Actor == "T" && (strings.Contains(ev.SQL, "LockTrackingItemRoomRemindersForDelete") || strings.Contains(ev.SQL, "FOR UPDATE OF r")) {
-				sawRoutineSQL = true
-			}
-		}
-		if !sawRoutineSQL {
-			s.t.Fatalf("expected real routine lock SQL for op=%s targets=%v", op, sortedTargets)
-		}
-		s.tState.heldLocks = sortedUnique(append(s.tState.heldLocks, "routine_r1"))
-		s.tState.phase = "routine_locked"
-		s.emitWithDB("TrackingLockRoutine", preDB, nil, "tracking_lock", "locked", nil, nil)
-	}
-
-	stopsRoutine := needsRoutine && (op != "apply_close_idle" || preDB.routineState == "suspended")
-	hasPendingRoutineWake := (preDB.wakeStateW1 == "pending" && (preDB.wakeKindW1 == "routine_t1" || preDB.wakeKindW1 == "routine_legacy")) ||
-		(preDB.wakeStateW2 == "pending" && (preDB.wakeKindW2 == "routine_t1" || preDB.wakeKindW2 == "routine_legacy"))
-	if stopsRoutine && hasPendingRoutineWake {
-		sawRoomSQL := false
-		for _, ev := range sqlEvents {
-			if ev.Actor == "T" && strings.Contains(ev.SQL, "LockRoomPendingWakes") {
-				sawRoomSQL = true
-			}
-		}
-		if !sawRoomSQL {
-			s.t.Fatalf("expected real LockRoomPendingWakes SQL in cancelRoutineWakesTx for op=%s", op)
-		}
-		s.tState.heldLocks = sortedUnique(append(s.tState.heldLocks, "room_wake_adv"))
-		s.tState.phase = "room_locked"
-		s.emitWithDB("TrackingLockRoom", preDB, nil, "tracking_lock", "locked", nil, nil)
 	}
 }
 
@@ -382,59 +521,27 @@ func (s *quietWakeTraceSession) expectedRevFor(preDB liveDBState, ti string, ok 
 	return actual
 }
 
-// RunTrackingApply drives real TrackingService.Apply and projects live SQL lock & commit outcomes.
+// RunTrackingApply drives real TrackingService.Apply; all lock steps emit live inside handleSQLCallback.
 func (s *quietWakeTraceSession) RunTrackingApply(op string, targets []string, expectedRevOK bool) {
 	s.t.Helper()
 	ctx := withTraceActor(s.t.Context(), "T")
 	e := s.env
 	preDB := e.readLiveDBState()
-
-	effectiveTargets := sortedUnique(targets)
-	if op == "apply_prune" {
-		effectiveTargets = []string{}
-		if preDB.itemStateT1 == "done" {
-			effectiveTargets = append(effectiveTargets, "t1")
-		}
-		if preDB.itemStateT2 == "done" {
-			effectiveTargets = append(effectiveTargets, "t2")
-		}
-		if len(effectiveTargets) > 0 {
-			if _, err := e.obsPool.Exec(s.t.Context(),
-				`UPDATE memory_index.tracking_items SET updated_at=now()-interval '4 months' WHERE tenant_id=$1 AND status='done'`,
-				e.tenantID); err != nil {
-				s.t.Fatalf("age done items for prune: %v", err)
-			}
-		}
-	}
-
-	phase := "locking_items"
-	if len(effectiveTargets) == 0 {
-		phase = "items_locked"
-	}
-	s.tState = trackingStateSnap{
-		phase:         phase,
-		op:            op,
-		targets:       effectiveTargets,
-		checkedItems:  []string{},
-		expectedRevOK: expectedRevOK,
-		heldLocks:     []string{"owner_adv"},
-	}
-	argTargets := sortedUnique(targets)
-	if op == "apply_prune" {
-		argTargets = []string{}
-	}
-	s.emit("TrackingStartApply", map[string]any{
-		"op":            op,
-		"targets":       argTargets,
-		"expectedRevOK": expectedRevOK,
-	}, "tracking_start", "started", nil, nil)
+	sortedTargets := sortedUnique(targets)
 
 	var changes TrackingChanges
 	switch op {
 	case "apply_update_open":
-		for _, ti := range effectiveTargets {
+		for _, ti := range sortedTargets {
 			f := e.humanFields
 			f.Content = fmt.Sprintf("Updated %s rev %d", ti, s.expectedRevFor(preDB, ti, true))
+			var dueAt *time.Time
+			if err := e.obsPool.QueryRow(s.t.Context(),
+				`SELECT due_at FROM memory_index.tracking_items WHERE id=$1 AND tenant_id=$2`,
+				e.itemID(ti), e.tenantID).Scan(&dueAt); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				s.t.Fatalf("read due_at for %s: %v", ti, err)
+			}
+			f.DueAt = dueAt
 			changes.Update = append(changes.Update, TrackingUpdate{
 				TrackingFields:  f,
 				TrackingVersion: TrackingVersion{ID: e.itemID(ti), ExpectedRevision: s.expectedRevFor(preDB, ti, expectedRevOK)},
@@ -442,7 +549,7 @@ func (s *quietWakeTraceSession) RunTrackingApply(op string, targets []string, ex
 			})
 		}
 	case "apply_update_done":
-		for _, ti := range effectiveTargets {
+		for _, ti := range sortedTargets {
 			changes.Update = append(changes.Update, TrackingUpdate{
 				TrackingFields:  e.humanFields,
 				TrackingVersion: TrackingVersion{ID: e.itemID(ti), ExpectedRevision: s.expectedRevFor(preDB, ti, expectedRevOK)},
@@ -450,13 +557,13 @@ func (s *quietWakeTraceSession) RunTrackingApply(op string, targets []string, ex
 			})
 		}
 	case "apply_close_idle":
-		for _, ti := range effectiveTargets {
+		for _, ti := range sortedTargets {
 			changes.CloseIfIdle = append(changes.CloseIfIdle, TrackingVersion{
 				ID: e.itemID(ti), ExpectedRevision: s.expectedRevFor(preDB, ti, true),
 			})
 		}
 	case "apply_delete":
-		for _, ti := range effectiveTargets {
+		for _, ti := range sortedTargets {
 			changes.Delete = append(changes.Delete, TrackingVersion{
 				ID: e.itemID(ti), ExpectedRevision: s.expectedRevFor(preDB, ti, expectedRevOK),
 			})
@@ -467,11 +574,17 @@ func (s *quietWakeTraceSession) RunTrackingApply(op string, targets []string, ex
 		s.t.Fatalf("unsupported tracking apply op %q", op)
 	}
 
-	e.tracer.DrainEvents()
-	res, err := e.tracking.Apply(ctx, e.owner, changes)
-	sqlEvents := e.tracer.DrainEvents()
+	s.mu.Lock()
+	s.tState = trackingStateSnap{
+		phase:         "locking_items",
+		op:            op,
+		targets:       sortedTargets,
+		checkedItems:  []string{},
+		expectedRevOK: expectedRevOK,
+	}
+	s.mu.Unlock()
 
-	s.emitTrackingSQLSteps(op, effectiveTargets, expectedRevOK, preDB, sqlEvents)
+	res, err := e.tracking.Apply(ctx, e.owner, changes)
 
 	var outcome string
 	switch {
@@ -484,38 +597,34 @@ func (s *quietWakeTraceSession) RunTrackingApply(op string, targets []string, ex
 	default:
 		outcome = "committed"
 	}
-	s.resetTrackingState()
-	s.emit("TrackingCommit", nil, "tracking_commit", outcome, nil, nil)
+
+	s.mu.Lock()
+	s.resetTrackingStateLocked()
+	s.emitLocked("TrackingCommit", nil, "tracking_commit", outcome, nil, nil, nil, nil)
+	s.mu.Unlock()
 }
 
-// RunTrackingDone drives real TrackingService.Done (without OwnerAdvLock).
+// RunTrackingDone drives real TrackingService.Done; all lock steps emit live inside handleSQLCallback.
 func (s *quietWakeTraceSession) RunTrackingDone(ti string, expectedRevOK bool) {
 	s.t.Helper()
 	ctx := withTraceActor(s.t.Context(), "T")
 	e := s.env
 	preDB := e.readLiveDBState()
 
+	s.mu.Lock()
 	s.tState = trackingStateSnap{
 		phase:         "locking_items",
 		op:            "done_single",
 		targets:       []string{ti},
 		checkedItems:  []string{},
 		expectedRevOK: expectedRevOK,
-		heldLocks:     []string{},
 	}
-	s.emit("TrackingStartDone", map[string]any{
-		"item":          ti,
-		"expectedRevOK": expectedRevOK,
-	}, "tracking_start", "started", nil, nil)
+	s.mu.Unlock()
 
-	e.tracer.DrainEvents()
 	_, err := e.tracking.Done(ctx, e.owner, TrackingVersion{
 		ID:               e.itemID(ti),
 		ExpectedRevision: s.expectedRevFor(preDB, ti, expectedRevOK),
 	})
-	sqlEvents := e.tracer.DrainEvents()
-
-	s.emitTrackingSQLSteps("done_single", []string{ti}, expectedRevOK, preDB, sqlEvents)
 
 	outcome := "committed"
 	if errors.Is(err, ErrTrackingConflict) {
@@ -523,30 +632,42 @@ func (s *quietWakeTraceSession) RunTrackingDone(ti string, expectedRevOK bool) {
 	} else if err != nil {
 		s.t.Fatalf("TrackingService.Done(%s) unexpected error: %v", ti, err)
 	}
-	s.resetTrackingState()
-	s.emit("TrackingCommit", nil, "tracking_commit", outcome, nil, nil)
+
+	s.mu.Lock()
+	s.resetTrackingStateLocked()
+	s.emitLocked("TrackingCommit", nil, "tracking_commit", outcome, nil, nil, nil, nil)
+	s.mu.Unlock()
 }
 
-func (s *quietWakeTraceSession) waitForBlockedQuery(queryFrag string) {
+// waitForBlockedByPID proves via live pg_stat_activity + pg_blocking_pids(blockedPID) that
+// exact backend PID blockedPID is currently waiting on exact blockerPID on the expected SQL query.
+func (s *quietWakeTraceSession) waitForBlockedByPID(blockedActor, blockerActor, queryFrag string) {
 	s.t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
+		blockedPID := s.env.tracer.ActorPID(blockedActor)
+		blockerPID := s.env.tracer.ActorPID(blockerActor)
+		if blockedPID == 0 || blockerPID == 0 {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
 		var blocked bool
 		err := s.env.obsPool.QueryRow(s.t.Context(), `
 			SELECT EXISTS(
 				SELECT 1 FROM pg_stat_activity
-				WHERE datname=current_database()
-				  AND pid <> pg_backend_pid()
-				  AND cardinality(pg_blocking_pids(pid)) > 0
-				  AND query LIKE $1
-			)`, "%"+queryFrag+"%").Scan(&blocked)
+				WHERE datname = current_database()
+				  AND pid = $1
+				  AND $2 = ANY(pg_blocking_pids(pid))
+				  AND query LIKE $3
+			)`, int32(blockedPID), int32(blockerPID), "%"+queryFrag+"%").Scan(&blocked)
 		if err != nil {
-			s.t.Fatalf("poll pg_blocking_pids(%s): %v", queryFrag, err)
+			s.t.Fatalf("poll pg_blocking_pids(%s->%s, %s): %v", blockedActor, blockerActor, queryFrag, err)
 		}
 		if blocked {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	s.t.Fatalf("timed out waiting for blocked PostgreSQL query matching %q", queryFrag)
+	s.t.Fatalf("timed out waiting for %s (pid=%d) blocked by %s (pid=%d) on query %q",
+		blockedActor, s.env.tracer.ActorPID(blockedActor), blockerActor, s.env.tracer.ActorPID(blockerActor), queryFrag)
 }

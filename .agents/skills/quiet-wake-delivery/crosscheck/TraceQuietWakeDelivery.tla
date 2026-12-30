@@ -8,7 +8,9 @@ traceVars == <<vars, i>>
 (*
  * Pure live-observable state schema: intentionally omits TLC-only search bounds
  * stepCount and deliverOps. Every key is projected directly from live PostgreSQL
- * table/lock snapshots, pgx.QueryTracer observations, and real Go return values.
+ * table/sequence/pg_locks/xmax snapshots, pgx.QueryTracer callbacks, and real Go
+ * return values. Set-valued projections enforce strict canonical ordering and
+ * uniqueness so Trace cannot broaden the Next domain.
  *)
 BaseKeys == {
   "action",
@@ -19,9 +21,11 @@ BaseKeys == {
   "wakeKindW1", "wakeKindW2",
   "wakeRunStateW1", "wakeRunStateW2",
   "deliverCountW1", "deliverCountW2",
-  "roomQuiet", "deferredDue", "grantActive", "roomArchived", "agentActive",
+  "roomQuiet", "deferredDue",
+  "grantAuth", "computerActive", "webhookActive",
+  "roomState", "agentActive",
   "dPhase", "dTarget", "dTargetIsRoutine",
-  "dWantItems", "dWantRebuild", "dWantRoutine",
+  "dWantIds", "dWantRebuildCount", "dWantRoutine",
   "dCheckedItems", "dOpenItems", "dHeldLocks", "dRetries",
   "tPhase", "tOp", "tTargets", "tCheckedItems", "tExpectedRevOK", "tHeldLocks",
   "lastAction", "lastResult", "lastDeliveredSeq", "lastDeliveredPlanItems"
@@ -31,7 +35,15 @@ TraceInit ==
   /\ Init
   /\ i = 1
 
-SeqToSet(seq) == {seq[k] : k \in 1..Len(seq)}
+(* Strict canonical sequence predicates: reject unsorted or duplicate sequences. *)
+StrictSortedItemSeq(seq) ==
+  seq \in {<<>>, <<"t1">>, <<"t2">>, <<"t1", "t2">>}
+
+StrictSortedLockSeq(seq) ==
+  /\ \A k \in 1..Len(seq) : seq[k] \in Locks
+  /\ \A k \in 1..(Len(seq) - 1) : LockRank(seq[k]) < LockRank(seq[k + 1])
+
+CanonicalSet(seq) == {seq[k] : k \in 1..Len(seq)}
 
 StateMatches(e) ==
   /\ itemState' = [ti \in Items |-> IF ti = "t1" THEN e.itemStateT1 ELSE e.itemStateT2]
@@ -43,29 +55,31 @@ StateMatches(e) ==
   /\ deliverCount' = [w \in Wakes |-> IF w = "w1" THEN e.deliverCountW1 ELSE e.deliverCountW2]
   /\ roomQuiet' = e.roomQuiet
   /\ deferredDue' = e.deferredDue
-  /\ grantActive' = e.grantActive
-  /\ roomArchived' = e.roomArchived
+  /\ grantAuth' = e.grantAuth
+  /\ computerActive' = e.computerActive
+  /\ webhookActive' = e.webhookActive
+  /\ roomState' = e.roomState
   /\ agentActive' = e.agentActive
   /\ dPhase' = e.dPhase
   /\ dTarget' = e.dTarget
   /\ dTargetIsRoutine' = e.dTargetIsRoutine
-  /\ dWantItems' = SeqToSet(e.dWantItems)
-  /\ dWantRebuild' = e.dWantRebuild
+  /\ dWantIds' = e.dWantIds
+  /\ dWantRebuildCount' = e.dWantRebuildCount
   /\ dWantRoutine' = e.dWantRoutine
-  /\ dCheckedItems' = SeqToSet(e.dCheckedItems)
-  /\ dOpenItems' = SeqToSet(e.dOpenItems)
-  /\ dHeldLocks' = SeqToSet(e.dHeldLocks)
+  /\ StrictSortedItemSeq(e.dCheckedItems) /\ dCheckedItems' = CanonicalSet(e.dCheckedItems)
+  /\ StrictSortedItemSeq(e.dOpenItems) /\ dOpenItems' = CanonicalSet(e.dOpenItems)
+  /\ StrictSortedLockSeq(e.dHeldLocks) /\ dHeldLocks' = CanonicalSet(e.dHeldLocks)
   /\ dRetries' = e.dRetries
   /\ tPhase' = e.tPhase
   /\ tOp' = e.tOp
-  /\ tTargets' = SeqToSet(e.tTargets)
-  /\ tCheckedItems' = SeqToSet(e.tCheckedItems)
+  /\ StrictSortedItemSeq(e.tTargets) /\ tTargets' = CanonicalSet(e.tTargets)
+  /\ StrictSortedItemSeq(e.tCheckedItems) /\ tCheckedItems' = CanonicalSet(e.tCheckedItems)
   /\ tExpectedRevOK' = e.tExpectedRevOK
-  /\ tHeldLocks' = SeqToSet(e.tHeldLocks)
+  /\ StrictSortedLockSeq(e.tHeldLocks) /\ tHeldLocks' = CanonicalSet(e.tHeldLocks)
   /\ lastAction' = e.lastAction
   /\ lastResult' = e.lastResult
   /\ lastDeliveredSeq' = e.lastDeliveredSeq
-  /\ lastDeliveredPlanItems' = SeqToSet(e.lastDeliveredPlanItems)
+  /\ StrictSortedItemSeq(e.lastDeliveredPlanItems) /\ lastDeliveredPlanItems' = CanonicalSet(e.lastDeliveredPlanItems)
 
 ActionStep(e) ==
   \/ (e.action = "EnqueueWake"
@@ -108,8 +122,9 @@ ActionStep(e) ==
   \/ (e.action = "TrackingStartApply"
         /\ DOMAIN e = BaseKeys \cup {"op", "targets", "expectedRevOK"}
         /\ e.op \in {"apply_update_open", "apply_update_done", "apply_close_idle", "apply_delete", "apply_prune"}
+        /\ StrictSortedItemSeq(e.targets)
         /\ e.expectedRevOK \in BOOLEAN
-        /\ TrackingStartApplyFor(e.op, SeqToSet(e.targets), e.expectedRevOK))
+        /\ TrackingStartApplyFor(e.op, CanonicalSet(e.targets), e.expectedRevOK))
   \/ (e.action = "TrackingStartDone"
         /\ DOMAIN e = BaseKeys \cup {"item", "expectedRevOK"}
         /\ e.item \in Items /\ e.expectedRevOK \in BOOLEAN
@@ -127,6 +142,14 @@ ActionStep(e) ==
   \/ (e.action = "TrackingCommit"
         /\ DOMAIN e = BaseKeys
         /\ TrackingCommit)
+  \/ (e.action = "ItemDueChange"
+        /\ DOMAIN e = BaseKeys \cup {"item", "future"}
+        /\ e.item \in Items /\ e.future \in BOOLEAN
+        /\ ItemDueChangeFor(e.item, e.future))
+  \/ (e.action = "ItemExpire"
+        /\ DOMAIN e = BaseKeys \cup {"item"}
+        /\ e.item \in Items
+        /\ ItemExpireFor(e.item))
   \/ (e.action = "RoomQuietChange"
         /\ DOMAIN e = BaseKeys \cup {"quiet"}
         /\ e.quiet \in BOOLEAN
@@ -135,13 +158,13 @@ ActionStep(e) ==
         /\ DOMAIN e = BaseKeys
         /\ MorningArrives)
   \/ (e.action = "AuthorityChange"
-        /\ DOMAIN e = BaseKeys \cup {"active"}
-        /\ e.active \in BOOLEAN
-        /\ AuthorityChangeFor(e.active))
-  \/ (e.action = "RoomArchiveChange"
-        /\ DOMAIN e = BaseKeys \cup {"archived", "clearWakes"}
-        /\ e.archived \in BOOLEAN /\ e.clearWakes \in BOOLEAN
-        /\ RoomArchiveChangeFor(e.archived, e.clearWakes))
+        /\ DOMAIN e = BaseKeys \cup {"target", "state"}
+        /\ e.target \in {"grant", "computer", "webhook"}
+        /\ AuthorityChangeFor(e.target, e.state))
+  \/ (e.action = "RoomStateChange"
+        /\ DOMAIN e = BaseKeys \cup {"state", "clearWakes"}
+        /\ e.state \in RoomStates /\ e.clearWakes \in BOOLEAN
+        /\ RoomStateChangeFor(e.state, e.clearWakes))
   \/ (e.action = "AgentStatusChange"
         /\ DOMAIN e = BaseKeys \cup {"active"}
         /\ e.active \in BOOLEAN

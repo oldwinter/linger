@@ -22,22 +22,22 @@ type deliverStateSnap struct {
 	phase           string
 	target          string
 	targetIsRoutine bool
-	wantItems       []string
-	wantRebuild     bool
+	wantIds         []string
+	wantRebuildCnt  int
 	wantRoutine     bool
 	checkedItems    []string
-	openItems       []string
-	heldLocks       []string
 	retries         int
 }
 
 type trackingStateSnap struct {
-	phase         string
-	op            string
-	targets       []string
-	checkedItems  []string
-	expectedRevOK bool
-	heldLocks     []string
+	phase          string
+	op             string
+	targets        []string
+	checkedItems   []string
+	expectedRevOK  bool
+	emittedStart   bool
+	emittedRoutine bool
+	emittedRoom    bool
 }
 
 type quietWakeTraceSession struct {
@@ -45,23 +45,27 @@ type quietWakeTraceSession struct {
 	env   *quietWakeTraceEnv
 	steps []map[string]any
 
-	mu     sync.Mutex
-	dState deliverStateSnap
-	tState trackingStateSnap
+	mu                 sync.Mutex
+	dPID               uint32
+	tPID               uint32
+	dState             deliverStateSnap
+	tState             trackingStateSnap
+	dBeforeEmit        chan struct{}
+	tBeforeEmit        chan struct{}
+	peerTLocksAtDClose []string
+	peerDLocksAtTClose []string
 }
 
 func newQuietWakeTraceSession(t *testing.T, env *quietWakeTraceEnv) *quietWakeTraceSession {
 	t.Helper()
-	return &quietWakeTraceSession{
+	s := &quietWakeTraceSession{
 		t:   t,
 		env: env,
 		dState: deliverStateSnap{
 			phase:        "idle",
 			target:       "none",
-			wantItems:    []string{},
+			wantIds:      []string{},
 			checkedItems: []string{},
-			openItems:    []string{},
-			heldLocks:    []string{},
 		},
 		tState: trackingStateSnap{
 			phase:         "idle",
@@ -69,9 +73,10 @@ func newQuietWakeTraceSession(t *testing.T, env *quietWakeTraceEnv) *quietWakeTr
 			targets:       []string{},
 			checkedItems:  []string{},
 			expectedRevOK: true,
-			heldLocks:     []string{},
 		},
 	}
+	env.tracer.SetHandlers(s.handleSQLStart, s.handleSQLCallback)
+	return s
 }
 
 func sortedUnique(in []string) []string {
@@ -90,15 +95,64 @@ func nonNilSlice(in []string) []string {
 	return slices.Clone(in)
 }
 
-func (s *quietWakeTraceSession) emit(action string, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) {
-	s.t.Helper()
-	s.emitWithDB(action, s.env.readLiveDBState(), extra, lastAct, lastRes, deliveredSeq, planItems)
+func openItemsFromLocks(dLocks []string) []string {
+	out := []string{}
+	if slices.Contains(dLocks, "item_t1") {
+		out = append(out, "t1")
+	}
+	if slices.Contains(dLocks, "item_t2") {
+		out = append(out, "t2")
+	}
+	return out
 }
 
-func (s *quietWakeTraceSession) emitWithDB(action string, db liveDBState, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) {
+func filterLocksMaxRank(locks []string, maxRank int) []string {
+	out := []string{}
+	for _, l := range locks {
+		if lockRank(l) <= maxRank {
+			out = append(out, l)
+		}
+	}
+	return sortLocksByRank(out)
+}
+
+func (s *quietWakeTraceSession) emit(action string, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) {
 	s.t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.emitLocked(action, extra, lastAct, lastRes, deliveredSeq, planItems, nil, nil)
+}
+
+func (s *quietWakeTraceSession) emitLocked(
+	action string,
+	extra map[string]any,
+	lastAct, lastRes string,
+	deliveredSeq, planItems []string,
+	dLockMaxRank *int,
+	tLockMaxRank *int,
+) {
+	s.t.Helper()
+	db := s.env.readLiveDBState()
+	obsDPID := s.dPID
+	if s.dState.phase == "suspending_unavail" {
+		obsDPID = 0
+	}
+	dLocks, tLocks := s.env.observeLiveLocks(obsDPID, s.tPID)
+	if s.peerTLocksAtDClose != nil {
+		tLocks = s.peerTLocksAtDClose
+		s.peerTLocksAtDClose = nil
+	}
+	if s.peerDLocksAtTClose != nil {
+		dLocks = s.peerDLocksAtTClose
+		s.peerDLocksAtTClose = nil
+	}
+	if dLockMaxRank != nil {
+		dLocks = filterLocksMaxRank(dLocks, *dLockMaxRank)
+	}
+	if tLockMaxRank != nil {
+		tLocks = filterLocksMaxRank(tLocks, *tLockMaxRank)
+	}
+	dOpen := openItemsFromLocks(dLocks)
 
 	step := map[string]any{
 		"action":                 action,
@@ -117,25 +171,27 @@ func (s *quietWakeTraceSession) emitWithDB(action string, db liveDBState, extra 
 		"deliverCountW2":         db.deliverCountW2,
 		"roomQuiet":              db.roomQuiet,
 		"deferredDue":            db.deferredDue,
-		"grantActive":            db.grantActive,
-		"roomArchived":           db.roomArchived,
+		"grantAuth":              db.grantAuth,
+		"computerActive":         db.computerActive,
+		"webhookActive":          db.webhookActive,
+		"roomState":              db.roomState,
 		"agentActive":            db.agentActive,
 		"dPhase":                 s.dState.phase,
 		"dTarget":                s.dState.target,
 		"dTargetIsRoutine":       s.dState.targetIsRoutine,
-		"dWantItems":             sortedUnique(s.dState.wantItems),
-		"dWantRebuild":           s.dState.wantRebuild,
+		"dWantIds":               nonNilSlice(s.dState.wantIds),
+		"dWantRebuildCount":      s.dState.wantRebuildCnt,
 		"dWantRoutine":           s.dState.wantRoutine,
 		"dCheckedItems":          sortedUnique(s.dState.checkedItems),
-		"dOpenItems":             sortedUnique(s.dState.openItems),
-		"dHeldLocks":             sortedUnique(s.dState.heldLocks),
+		"dOpenItems":             dOpen,
+		"dHeldLocks":             dLocks,
 		"dRetries":               s.dState.retries,
 		"tPhase":                 s.tState.phase,
 		"tOp":                    s.tState.op,
 		"tTargets":               sortedUnique(s.tState.targets),
 		"tCheckedItems":          sortedUnique(s.tState.checkedItems),
 		"tExpectedRevOK":         s.tState.expectedRevOK,
-		"tHeldLocks":             sortedUnique(s.tState.heldLocks),
+		"tHeldLocks":             tLocks,
 		"lastAction":             lastAct,
 		"lastResult":             lastRes,
 		"lastDeliveredSeq":       nonNilSlice(deliveredSeq),
@@ -175,25 +231,24 @@ func (s *quietWakeTraceSession) writeJSONL(path string) {
 	}
 }
 
-func (s *quietWakeTraceSession) resetDeliverState() {
+func (s *quietWakeTraceSession) resetDeliverStateLocked() {
+	s.dPID = 0
 	s.dState = deliverStateSnap{
 		phase:        "idle",
 		target:       "none",
-		wantItems:    []string{},
+		wantIds:      []string{},
 		checkedItems: []string{},
-		openItems:    []string{},
-		heldLocks:    []string{},
 	}
 }
 
-func (s *quietWakeTraceSession) resetTrackingState() {
+func (s *quietWakeTraceSession) resetTrackingStateLocked() {
+	s.tPID = 0
 	s.tState = trackingStateSnap{
 		phase:         "idle",
 		op:            "none",
 		targets:       []string{},
 		checkedItems:  []string{},
 		expectedRevOK: true,
-		heldLocks:     []string{},
 	}
 }
 
@@ -207,7 +262,7 @@ func (s *quietWakeTraceSession) ensureItemTimestampsBeforeWakes() {
 	}
 }
 
-// EnqueueWake drives real EnqueueTx or QueueTrackingPlanTx and records the persisted wake ID and River job args.
+// EnqueueWake drives real EnqueueTx or QueueTrackingPlanTx and records only DB wake/run/job IDs.
 func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 	s.t.Helper()
 	ctx := s.t.Context()
@@ -245,7 +300,11 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 		}
 	case "event_deferred":
 		grantCopy := e.grant
-		deliverAt := e.deferredAt
+		deliverAt := e.morningAt.Add(-time.Minute)
+		if !deliverAt.After(e.now) {
+			deliverAt = e.now.Add(2 * time.Hour)
+			e.morningAt = deliverAt.Add(time.Minute)
+		}
 		wake = Wake{
 			Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID,
 			Author: store.Actor{ID: e.humanID}, Agent: store.Actor{ID: e.agentID},
@@ -253,6 +312,24 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 		}
 		if err := EnqueueTx(ctx, tx, wake); err != nil {
 			s.t.Fatalf("EnqueueTx event_deferred: %v", err)
+		}
+	case "event_computer":
+		wake = Wake{
+			Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID,
+			Author: store.Actor{ID: e.humanID}, Agent: store.Actor{ID: e.agentID},
+			Body: "[Proactive computer] alert " + slot, ComputerID: e.compID,
+		}
+		if err := EnqueueTx(ctx, tx, wake); err != nil {
+			s.t.Fatalf("EnqueueTx event_computer: %v", err)
+		}
+	case "event_webhook":
+		wake = Wake{
+			Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID,
+			Author: store.Actor{ID: e.humanID}, Agent: store.Actor{ID: e.agentID},
+			Body: "[Proactive webhook] alert " + slot, WebhookEndpointID: e.webhookID,
+		}
+		if err := EnqueueTx(ctx, tx, wake); err != nil {
+			s.t.Fatalf("EnqueueTx event_webhook: %v", err)
 		}
 	case "routine_t1":
 		stored, err := q.GetRoomReminder(ctx, store.GetRoomReminderParams{ID: e.r1ID, RoomID: e.roomID, TenantID: e.tenantID})
@@ -354,7 +431,6 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 	}
 
 	e.wakeIDs[slot] = newWakeID
-	e.wakeKinds[slot] = kind
 	if runID != "" {
 		e.wakeRunIDs[slot] = runID
 	}
@@ -363,9 +439,10 @@ func (s *quietWakeTraceSession) EnqueueWake(slot, kind string) {
 	s.emit("EnqueueWake", map[string]any{"wake": slot, "kind": kind}, "enqueue", "enqueued", nil, nil)
 }
 
-// EnqueueRejectInvalid drives real EnqueueTx validation errors with zero DB writes.
+// EnqueueRejectInvalid opens a real PostgreSQL tx, invokes real EnqueueTx, verifies 0 rows written, and rolls back.
 func (s *quietWakeTraceSession) EnqueueRejectInvalid(reason string) {
 	s.t.Helper()
+	ctx := s.t.Context()
 	e := s.env
 	var bad Wake
 	switch reason {
@@ -373,16 +450,40 @@ func (s *quietWakeTraceSession) EnqueueRejectInvalid(reason string) {
 		bad = Wake{Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID, Body: "unscoped event"}
 	case "multiple_authorities":
 		grantCopy := e.grant
-		bad = Wake{Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID, Body: "dual auth", Grant: &grantCopy, ComputerID: "comp_1"}
+		bad = Wake{Source: SourceEvent, TenantID: e.tenantID, RoomID: e.roomID, Body: "dual auth", Grant: &grantCopy, ComputerID: e.compID}
 	case "unknown_source":
 		bad = Wake{Source: "bogus_source", TenantID: e.tenantID, RoomID: e.roomID, Body: "unknown src"}
 	default:
 		s.t.Fatalf("unknown reject reason %q", reason)
 	}
-	err := EnqueueTx(s.t.Context(), nil, bad)
+
+	var beforeCount int
+	if err := e.obsPool.QueryRow(ctx, `SELECT count(*) FROM proactive_pending_wakes WHERE room_id=$1`, e.roomID).Scan(&beforeCount); err != nil {
+		s.t.Fatalf("count wakes before EnqueueRejectInvalid: %v", err)
+	}
+
+	tx, err := e.mainPool.Begin(ctx)
+	if err != nil {
+		s.t.Fatalf("EnqueueRejectInvalid begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	err = EnqueueTx(ctx, tx, bad)
 	if err == nil {
 		s.t.Fatalf("EnqueueTx unexpectedly accepted invalid wake (%s)", reason)
 	}
+
+	var inTxCount int
+	if qErr := tx.QueryRow(ctx, `SELECT count(*) FROM proactive_pending_wakes WHERE room_id=$1`, e.roomID).Scan(&inTxCount); qErr != nil {
+		s.t.Fatalf("count wakes inside rejected tx: %v", qErr)
+	}
+	if inTxCount != beforeCount {
+		s.t.Fatalf("rejected EnqueueTx mutated proactive_pending_wakes: before=%d after=%d", beforeCount, inTxCount)
+	}
+	if rbErr := tx.Rollback(ctx); rbErr != nil {
+		s.t.Fatalf("rollback rejected EnqueueTx tx: %v", rbErr)
+	}
+
 	var res string
 	switch {
 	case errors.Is(err, ErrGrantRevoked):
@@ -397,7 +498,38 @@ func (s *quietWakeTraceSession) EnqueueRejectInvalid(reason string) {
 	s.emit("EnqueueRejectInvalid", map[string]any{"reason": reason}, "enqueue_rejected", res, nil, nil)
 }
 
-// RoomQuietChange either posts a real conversation message (making room busy) or advances clock past Window.
+// ItemDueChange sets due_at to future (now()+1h) or NULL without touching tracking_items.revision.
+func (s *quietWakeTraceSession) ItemDueChange(ti string, future bool) {
+	s.t.Helper()
+	ctx := s.t.Context()
+	if future {
+		if _, err := s.env.obsPool.Exec(ctx,
+			`UPDATE memory_index.tracking_items SET due_at=now()+interval '1 hour' WHERE id=$1 AND tenant_id=$2`,
+			s.env.itemID(ti), s.env.tenantID); err != nil {
+			s.t.Fatalf("set future due_at on %s: %v", ti, err)
+		}
+	} else {
+		if _, err := s.env.obsPool.Exec(ctx,
+			`UPDATE memory_index.tracking_items SET due_at=NULL WHERE id=$1 AND tenant_id=$2`,
+			s.env.itemID(ti), s.env.tenantID); err != nil {
+			s.t.Fatalf("clear future due_at on %s: %v", ti, err)
+		}
+	}
+	s.emit("ItemDueChange", map[string]any{"item": ti, "future": future}, "env_change", "env_updated", nil, nil)
+}
+
+// ItemExpire ages a done_recent item past the 3-month retention window without touching revision.
+func (s *quietWakeTraceSession) ItemExpire(ti string) {
+	s.t.Helper()
+	ctx := s.t.Context()
+	if _, err := s.env.obsPool.Exec(ctx,
+		`UPDATE memory_index.tracking_items SET updated_at=now()-interval '4 months' WHERE id=$1 AND tenant_id=$2 AND status='done'`,
+		s.env.itemID(ti), s.env.tenantID); err != nil {
+		s.t.Fatalf("expire done item %s: %v", ti, err)
+	}
+	s.emit("ItemExpire", map[string]any{"item": ti}, "env_change", "env_updated", nil, nil)
+}
+
 func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 	s.t.Helper()
 	ctx := s.t.Context()
@@ -428,14 +560,19 @@ func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 		}
 		if wait := Wait(last, e.now, Window); wait > 0 {
 			nextNow := e.now.Add(wait + time.Second)
-			if !nextNow.Before(e.deferredAt) {
-				// Keep deferredAt strictly in the future until MorningArrives runs.
-				shift := nextNow.Sub(e.deferredAt) + time.Hour
-				e.deferredAt = e.deferredAt.Add(shift)
-				e.morningAt = e.deferredAt.Add(time.Minute)
+			var minDeliverAt time.Time
+			var hasDeferred bool
+			if err := e.obsPool.QueryRow(ctx,
+				`SELECT min(deliver_at) IS NOT NULL, coalesce(min(deliver_at), now()) FROM proactive_pending_wakes WHERE room_id=$1 AND deliver_at IS NOT NULL`,
+				e.roomID).Scan(&hasDeferred, &minDeliverAt); err != nil {
+				s.t.Fatalf("read deferred deliver_at: %v", err)
+			}
+			if hasDeferred && !nextNow.Before(minDeliverAt) {
+				shifted := nextNow.Add(time.Hour)
+				e.morningAt = shifted.Add(time.Minute)
 				if _, err := e.obsPool.Exec(ctx,
 					`UPDATE proactive_pending_wakes SET deliver_at=$2 WHERE room_id=$1 AND deliver_at IS NOT NULL`,
-					e.roomID, e.deferredAt); err != nil {
+					e.roomID, shifted); err != nil {
 					s.t.Fatalf("preserve deferred deliver_at: %v", err)
 				}
 			}
@@ -447,48 +584,132 @@ func (s *quietWakeTraceSession) RoomQuietChange(quiet bool) {
 
 func (s *quietWakeTraceSession) MorningArrives() {
 	s.t.Helper()
+	ctx := s.t.Context()
 	e := s.env
-	if e.now.Before(e.morningAt) {
+	var target time.Time
+	var hasDeferred bool
+	if err := e.obsPool.QueryRow(ctx,
+		`SELECT max(deliver_at) IS NOT NULL, coalesce(max(deliver_at), now()) FROM proactive_pending_wakes WHERE room_id=$1 AND deliver_at IS NOT NULL`,
+		e.roomID).Scan(&hasDeferred, &target); err != nil {
+		s.t.Fatalf("read deferred deliver_at for morning: %v", err)
+	}
+	if hasDeferred {
+		next := target.Add(time.Minute)
+		if e.now.Before(next) {
+			e.now = next
+		}
+	} else if e.now.Before(e.morningAt) {
 		e.now = e.morningAt
 	}
 	s.emit("MorningArrives", nil, "env_change", "env_updated", nil, nil)
 }
 
-func (s *quietWakeTraceSession) AuthorityChange(active bool) {
+func (s *quietWakeTraceSession) AuthorityChange(target, state string) {
 	s.t.Helper()
 	ctx := s.t.Context()
 	e := s.env
-	if active {
-		if _, err := e.obsPool.Exec(ctx,
-			`UPDATE external_connection_agent_grants SET status='active', revoked_at=NULL WHERE id=$1`,
-			e.grant.ID); err != nil {
-			s.t.Fatalf("restore grant: %v", err)
+	switch target {
+	case "grant":
+		switch state {
+		case "active":
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connection_agent_grants SET status='active', revoked_at=NULL, revision=$2 WHERE id=$1`,
+				e.grant.ID, e.grant.Revision); err != nil {
+				s.t.Fatalf("restore grant active: %v", err)
+			}
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connections SET account_id=$2 WHERE id=$1`, e.connID, e.humanID); err != nil {
+				s.t.Fatalf("restore grant owner: %v", err)
+			}
+		case "revoked":
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connection_agent_grants SET status='revoked', revoked_at=now(), revision=$2 WHERE id=$1`,
+				e.grant.ID, e.grant.Revision); err != nil {
+				s.t.Fatalf("revoke grant: %v", err)
+			}
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connections SET account_id=$2 WHERE id=$1`, e.connID, e.humanID); err != nil {
+				s.t.Fatalf("normalize grant owner on revoke: %v", err)
+			}
+		case "rev_mismatch":
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connection_agent_grants SET status='active', revoked_at=NULL, revision=$2 WHERE id=$1`,
+				e.grant.ID, e.grant.Revision+1); err != nil {
+				s.t.Fatalf("rotate grant revision: %v", err)
+			}
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connections SET account_id=$2 WHERE id=$1`, e.connID, e.humanID); err != nil {
+				s.t.Fatalf("normalize grant owner on rev_mismatch: %v", err)
+			}
+		case "owner_mismatch":
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connection_agent_grants SET status='active', revoked_at=NULL, revision=$2 WHERE id=$1`,
+				e.grant.ID, e.grant.Revision); err != nil {
+				s.t.Fatalf("normalize grant status on owner_mismatch: %v", err)
+			}
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE external_connections SET account_id=$2 WHERE id=$1`, e.connID, e.otherAccountID); err != nil {
+				s.t.Fatalf("set owner_mismatch on connection: %v", err)
+			}
+		default:
+			s.t.Fatalf("unknown grant state %q", state)
 		}
-	} else {
-		if _, err := e.obsPool.Exec(ctx,
-			`UPDATE external_connection_agent_grants SET status='revoked', revoked_at=now() WHERE id=$1`,
-			e.grant.ID); err != nil {
-			s.t.Fatalf("revoke grant: %v", err)
+	case "computer":
+		switch state {
+		case "active":
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE local_computers SET status='online', removed_at=NULL WHERE computer_id=$1`, e.compID); err != nil {
+				s.t.Fatalf("restore computer: %v", err)
+			}
+		case "removed":
+			if _, err := e.obsPool.Exec(ctx,
+				`UPDATE local_computers SET status='removed', removed_at=now() WHERE computer_id=$1`, e.compID); err != nil {
+				s.t.Fatalf("remove computer: %v", err)
+			}
+		default:
+			s.t.Fatalf("unknown computer state %q", state)
 		}
+	case "webhook":
+		enabled := state == "active"
+		if _, err := e.obsPool.Exec(ctx,
+			`UPDATE webhook_endpoints SET enabled=$2 WHERE id=$1`, e.webhookID, enabled); err != nil {
+			s.t.Fatalf("set webhook enabled=%v: %v", enabled, err)
+		}
+	default:
+		s.t.Fatalf("unknown authority target %q", target)
 	}
-	s.emit("AuthorityChange", map[string]any{"active": active}, "env_change", "env_updated", nil, nil)
+	s.emit("AuthorityChange", map[string]any{"target": target, "state": state}, "env_change", "env_updated", nil, nil)
 }
 
-func (s *quietWakeTraceSession) RoomArchiveChange(archived, clearWakes bool) {
+func (s *quietWakeTraceSession) RoomStateChange(state string, clearWakes bool) {
 	s.t.Helper()
 	ctx := s.t.Context()
 	e := s.env
-	if _, err := e.obsPool.Exec(ctx,
-		`UPDATE rooms SET archived_at=CASE WHEN $2 THEN now() END, archived_by_actor_id=CASE WHEN $2 THEN created_by_actor_id END WHERE id=$1`,
-		e.roomID, archived); err != nil {
-		s.t.Fatalf("set room archived=%v: %v", archived, err)
+	switch state {
+	case "active":
+		if _, err := e.obsPool.Exec(ctx,
+			`UPDATE rooms SET archived_at=NULL, archived_by_actor_id=NULL WHERE id=$1`, e.roomID); err != nil {
+			s.t.Fatalf("unarchive room: %v", err)
+		}
+	case "archived":
+		if _, err := e.obsPool.Exec(ctx,
+			`UPDATE rooms SET archived_at=now(), archived_by_actor_id=created_by_actor_id WHERE id=$1`, e.roomID); err != nil {
+			s.t.Fatalf("archive room: %v", err)
+		}
+	case "deleted":
+		if _, err := e.obsPool.Exec(ctx,
+			`UPDATE rooms SET deletion_started_at=now(), deletion_started_by_actor_id=created_by_actor_id, deleted_at=now(), deleted_by_actor_id=created_by_actor_id WHERE id=$1`, e.roomID); err != nil {
+			s.t.Fatalf("soft-delete room: %v", err)
+		}
+	default:
+		s.t.Fatalf("unknown room state %q", state)
 	}
-	if archived && clearWakes {
+	if state != "active" && clearWakes {
 		if err := store.New(e.mainPool).DeleteRoomUndeliveredWakes(ctx, e.roomID); err != nil {
 			s.t.Fatalf("DeleteRoomUndeliveredWakes: %v", err)
 		}
 	}
-	s.emit("RoomArchiveChange", map[string]any{"archived": archived, "clearWakes": clearWakes}, "env_change", "env_updated", nil, nil)
+	s.emit("RoomStateChange", map[string]any{"state": state, "clearWakes": clearWakes}, "env_change", "env_updated", nil, nil)
 }
 
 func (s *quietWakeTraceSession) AgentStatusChange(active bool) {
@@ -506,7 +727,6 @@ func (s *quietWakeTraceSession) AgentStatusChange(active bool) {
 	s.emit("AgentStatusChange", map[string]any{"active": active}, "env_change", "env_updated", nil, nil)
 }
 
-// ResumeRoutine drives real Service.Update (which runs retireUndispatchedTx inside service.go).
 func (s *quietWakeTraceSession) ResumeRoutine() {
 	s.t.Helper()
 	enabled := true

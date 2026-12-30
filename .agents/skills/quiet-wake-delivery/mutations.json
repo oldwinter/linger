@@ -22,20 +22,24 @@
       ]
     },
     {
-      "id": "abba-deliver-reverse-item-lock-deadlock",
-      "description": "Reverse NextDeliverItem (t2 before t1) so concurrent Deliver and TrackingService.Apply form a genuine PostgreSQL AB-BA lock deadlock",
+      "id": "deliver-retry-retains-room-lock-deadlock",
+      "description": "Fail to release room_wake_adv on errDeliveryLocksChanged rollback (quiet_wake.go:281,314), creating a genuine AB-BA lock deadlock with TrackingService",
       "expectedViolation": "NoDeadlock",
-      "expectedTraceActionSequence": ["DeliverLockItem", "TrackingLockItem"],
+      "expectedTraceActionSequence": [
+        "DeliverLockRoom",
+        "DeliverRecheckLocksChanged",
+        "DeliverLockItem"
+      ],
       "replacements": [
         {
-          "find": "NextDeliverItem ==\n  IF \"t1\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t1\"\n  ELSE IF \"t2\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t2\"\n  ELSE \"none\"\n",
-          "replace": "NextDeliverItem ==\n  IF \"t2\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t2\"\n  ELSE IF \"t1\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t1\"\n  ELSE \"none\"\n"
+          "find": "       /\\ dCheckedItems' = {} /\\ dOpenItems' = {}\n       /\\ dHeldLocks' = {}\n",
+          "replace": "       /\\ dCheckedItems' = {} /\\ dOpenItems' = {}\n       /\\ dHeldLocks' = dHeldLocks\n"
         }
       ]
     },
     {
       "id": "deliver-retry-forgets-lock-update-deadlock",
-      "description": "Forget to update dWantItems on errDeliveryLocksChanged (quiet_wake.go:313), causing deliverWake to spin to MaxLockRetries and deadlock",
+      "description": "Forget to update dWantIds on errDeliveryLocksChanged (quiet_wake.go:313), causing deliverWake to spin to MaxLockRetries and deadlock",
       "expectedViolation": "NoDeadlock",
       "expectedTraceActionSequence": [
         "DeliverStart",
@@ -43,8 +47,8 @@
       ],
       "replacements": [
         {
-          "find": "       /\\ dWantItems' = reqItems\n       /\\ dWantRebuild' = reqRebuild\n",
-          "replace": "       /\\ dWantItems' = dWantItems\n       /\\ dWantRebuild' = reqRebuild\n"
+          "find": "       /\\ dWantIds' = reqIds\n       /\\ dWantRebuildCount' = reqRebuild\n",
+          "replace": "       /\\ dWantIds' = dWantIds\n       /\\ dWantRebuildCount' = reqRebuild\n"
         }
       ]
     },
@@ -65,7 +69,7 @@
     },
     {
       "id": "tracking-reverse-item-lock-order",
-      "description": "Reverse NextTrackingItem to lock t2 before t1 (dropping ORDER BY id in Apply FOR NO KEY UPDATE at tracking_items.go:246)",
+      "description": "Reverse NextTrackingItem to lock t2 before t1 (dropping ORDER BY id in Apply FOR NO KEY UPDATE at tracking_items.go:254)",
       "expectedViolation": "LockOrderPreserved",
       "expectedTraceActionSequence": [
         "TrackingStartApply",
@@ -76,6 +80,18 @@
         {
           "find": "NextTrackingItem ==\n  IF \"t1\" \\in (tTargets \\ tCheckedItems) THEN \"t1\"\n  ELSE IF \"t2\" \\in (tTargets \\ tCheckedItems) THEN \"t2\"\n  ELSE \"none\"\n",
           "replace": "NextTrackingItem ==\n  IF \"t2\" \\in (tTargets \\ tCheckedItems) THEN \"t2\"\n  ELSE IF \"t1\" \\in (tTargets \\ tCheckedItems) THEN \"t1\"\n  ELSE \"none\"\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-lock-routine-before-items-cycle",
+      "description": "Allow DeliverLockRoutine before DeliverLockItem completes (violating quiet_wake.go:286-292), forming a live AB-BA wait cycle with TrackingService",
+      "expectedViolation": "LockGraphAcyclic",
+      "expectedTraceActionSequence": ["DeliverLockRoutine", "TrackingLockItem"],
+      "replacements": [
+        {
+          "find": "DeliverLockRoutine ==\n  /\\ dPhase \\in {\"tx_begin\", \"locks_ready\"}\n  /\\ dCheckedItems = DeliverNeededItems\n",
+          "replace": "DeliverLockRoutine ==\n  /\\ dPhase \\in {\"tx_begin\", \"locks_ready\"}\n"
         }
       ]
     },
@@ -108,20 +124,8 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ (~dWantRoutine \\/ \"routine_r1\" \\in dHeldLocks)\n  /\\ \"room_wake_adv\" \\notin dHeldLocks\n",
+          "find": "  /\\ (~dWantRoutine \\/ \"exec_room\" \\in dHeldLocks)\n  /\\ \"room_wake_adv\" \\notin dHeldLocks\n",
           "replace": "  /\\ \"room_wake_adv\" \\notin dHeldLocks\n"
-        }
-      ]
-    },
-    {
-      "id": "abba-deliver-reverse-item-lock-cycle",
-      "description": "Reverse NextDeliverItem (t2 before t1) to produce a live cyclic wait-for edge between Deliver and Apply",
-      "expectedViolation": "LockGraphAcyclic",
-      "expectedTraceActionSequence": ["DeliverLockItem", "TrackingLockItem"],
-      "replacements": [
-        {
-          "find": "NextDeliverItem ==\n  IF \"t1\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t1\"\n  ELSE IF \"t2\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t2\"\n  ELSE \"none\"\n",
-          "replace": "NextDeliverItem ==\n  IF \"t2\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t2\"\n  ELSE IF \"t1\" \\in (DeliverNeededItems \\ dCheckedItems) THEN \"t1\"\n  ELSE \"none\"\n"
         }
       ]
     },
@@ -178,7 +182,7 @@
     },
     {
       "id": "tracking-close-idle-ignores-enabled-routine",
-      "description": "Drop enabled-routine guard in TrackingService.Apply CloseIfIdle (tracking_items.go:295-298), closing t1 while r1 is still enabled",
+      "description": "Drop enabled-routine guard in TrackingService.Apply CloseIfIdle (tracking_items.go:297-315), closing t1 while r1 is still enabled",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "TrackingStartApply",
@@ -190,6 +194,38 @@
         {
           "find": "               itemState[ti] /= \"open\" \\/ (ti = \"t1\" /\\ routineState = \"enabled\")))\n",
           "replace": "               itemState[ti] /= \"open\"))\n"
+        }
+      ]
+    },
+    {
+      "id": "tracking-close-idle-ignores-future-due",
+      "description": "Drop due_at <= now guard in TrackingService.Apply CloseIfIdle (tracking_items.go:303), closing a future-due open tracking item",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "TrackingStartApply",
+        "ItemDueChange",
+        "TrackingCommit"
+      ],
+      "replacements": [
+        {
+          "find": "               itemState[ti] /= \"open\" \\/ (ti = \"t1\" /\\ routineState = \"enabled\")))\n",
+          "replace": "               ~IsItemOpen(itemState[ti]) \\/ (ti = \"t1\" /\\ routineState = \"enabled\")))\n"
+        }
+      ]
+    },
+    {
+      "id": "tracking-prune-deletes-non-expired-done",
+      "description": "Drop 3-month retention expiry check in TrackingService.Apply Prune (tracking_items.go:321-375), hard-deleting non-expired done items",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "TrackingCommit",
+        "TrackingStartApply",
+        "TrackingCommit"
+      ],
+      "replacements": [
+        {
+          "find": "           ELSE IF tOp = \"apply_prune\" THEN {ti \\in tTargets : itemState[ti] = \"done_expired\"}\n",
+          "replace": "           ELSE IF tOp = \"apply_prune\" THEN {ti \\in tTargets : IsItemDone(itemState[ti])}\n"
         }
       ]
     },
@@ -251,7 +287,7 @@
     },
     {
       "id": "deliver-bypass-lock-recheck-items",
-      "description": "Drop RequiredItems equality check in DeliverCommit (quiet_wake.go:312), delivering tracking/plan wake without holding ItemLock",
+      "description": "Drop RequiredLockIds equality check in DeliverCommit (quiet_wake.go:312), delivering tracking/plan wake without holding ItemLock",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -261,14 +297,14 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ RequiredItems(LivePendingWakes) = dWantItems\n  /\\ RequiredRebuild(LivePendingWakes) = dWantRebuild\n",
-          "replace": "  /\\ RequiredRebuild(LivePendingWakes) = dWantRebuild\n"
+          "find": "  /\\ RequiredLockIds(LivePendingWakes) = dWantIds\n  /\\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount\n",
+          "replace": "  /\\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount\n"
         }
       ]
     },
     {
       "id": "deliver-bypass-lock-recheck-rebuild",
-      "description": "Drop RequiredRebuild equality check in DeliverCommit (quiet_wake.go:312), delivering legacy plan without locking owner items",
+      "description": "Drop RequiredRebuildCount equality check in DeliverCommit (quiet_wake.go:312), delivering legacy plan without locking owner items",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -278,14 +314,14 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ RequiredItems(LivePendingWakes) = dWantItems\n  /\\ RequiredRebuild(LivePendingWakes) = dWantRebuild\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n",
-          "replace": "  /\\ RequiredItems(LivePendingWakes) = dWantItems\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n"
+          "find": "  /\\ RequiredLockIds(LivePendingWakes) = dWantIds\n  /\\ RequiredRebuildCount(LivePendingWakes) = dWantRebuildCount\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n",
+          "replace": "  /\\ RequiredLockIds(LivePendingWakes) = dWantIds\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n"
         }
       ]
     },
     {
       "id": "deliver-bypass-lock-recheck-routine",
-      "description": "Drop RequiredRoutine equality check in DeliverCommit (quiet_wake.go:312), delivering routine wake without RoutineLock",
+      "description": "Drop dueWakeRoutines collection in deliverBatch (quiet_wake.go:311), delivering routine wake without RoutineLock",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -294,8 +330,8 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ RequiredRebuild(LivePendingWakes) = dWantRebuild\n  /\\ RequiredRoutine(LivePendingWakes) = dWantRoutine\n",
-          "replace": "  /\\ RequiredRebuild(LivePendingWakes) = dWantRebuild\n"
+          "find": "RequiredRoutine(pending) ==\n  \\E w \\in pending : IsWakeDue(wakeKind[w]) /\\ IsRoutineKind(wakeKind[w])\n",
+          "replace": "RequiredRoutine(pending) == FALSE\n"
         }
       ]
     },
@@ -310,7 +346,7 @@
       ],
       "replacements": [
         {
-          "find": "       [] wakeKind[w] = \"event_urgent\" -> grantActive\n",
+          "find": "       [] wakeKind[w] = \"event_urgent\" -> WakeAuthValid(\"event_urgent\")\n",
           "replace": "       [] wakeKind[w] = \"event_urgent\" -> TRUE\n"
         }
       ]
@@ -328,14 +364,14 @@
       "expectedTraceActionSequence": ["EnqueueWake", "DeliverCommit"],
       "replacements": [
         {
-          "find": "       [] wakeKind[w] = \"event_deferred\" -> grantActive\n",
+          "find": "       [] wakeKind[w] = \"event_deferred\" -> WakeAuthValid(\"event_deferred\")\n",
           "replace": "       [] wakeKind[w] = \"event_deferred\" -> TRUE\n"
         }
       ]
     },
     {
-      "id": "deliver-bypass-routine-grant",
-      "description": "Drop grantActive revocation check inside admitRoutineWake (wake_guard.go:91)",
+      "id": "deliver-bypass-grant-revision-check",
+      "description": "Drop grant generation revision equality in GrantReference.CheckForOwner (grant_reference.go:45), reviving events after regrant rotation",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -344,7 +380,71 @@
       ],
       "replacements": [
         {
-          "find": "            /\\ (~grantActive \\/ ~RoomQueueLive) ) )\n",
+          "find": "GrantAuthorized == grantAuth = \"active\"\n",
+          "replace": "GrantAuthorized == grantAuth \\in {\"active\", \"rev_mismatch\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-bypass-grant-owner-check",
+      "description": "Drop owner account check in GrantReference.CheckForOwner (grant_reference.go:56), delivering event after connection owner mismatch",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "EnqueueWake",
+        "AuthorityChange",
+        "DeliverCommit"
+      ],
+      "replacements": [
+        {
+          "find": "GrantAuthorized == grantAuth = \"active\"\n",
+          "replace": "GrantAuthorized == grantAuth \\in {\"active\", \"owner_mismatch\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-bypass-computer-authority",
+      "description": "Drop CheckComputer authority check in WakeAuthorized (computer_authority.go:82-88), delivering event from removed Local Computer",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "EnqueueWake",
+        "AuthorityChange",
+        "DeliverCommit"
+      ],
+      "replacements": [
+        {
+          "find": "       [] wakeKind[w] = \"event_computer\" -> WakeAuthValid(\"event_computer\")\n",
+          "replace": "       [] wakeKind[w] = \"event_computer\" -> TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-bypass-webhook-authority",
+      "description": "Drop CheckWebhookEndpoint authority check in CheckPendingWakeAuthorized (computer_authority.go:67-73), delivering event from revoked Webhook Endpoint",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "EnqueueWake",
+        "AuthorityChange",
+        "DeliverCommit"
+      ],
+      "replacements": [
+        {
+          "find": "       [] wakeKind[w] = \"event_webhook\" -> WakeAuthValid(\"event_webhook\")\n",
+          "replace": "       [] wakeKind[w] = \"event_webhook\" -> TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-bypass-routine-grant",
+      "description": "Drop GrantAuthorized revocation check inside admitRoutineWake (wake_guard.go:91)",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "EnqueueWake",
+        "AuthorityChange",
+        "DeliverCommit"
+      ],
+      "replacements": [
+        {
+          "find": "            /\\ (~GrantAuthorized \\/ ~RoomQueueLive) ) )\n",
           "replace": "            /\\ (~RoomQueueLive) ) )\n"
         }
       ]
@@ -435,13 +535,29 @@
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "EnqueueWake",
-        "RoomArchiveChange",
+        "RoomStateChange",
         "DeliverCommit"
       ],
       "replacements": [
         {
-          "find": "RoomQueueLive == ~roomArchived /\\ agentActive\n",
-          "replace": "RoomQueueLive == agentActive\n"
+          "find": "RoomQueueLive == (roomState = \"active\") /\\ agentActive\n",
+          "replace": "RoomQueueLive == (roomState \\in {\"active\", \"archived\"}) /\\ agentActive\n"
+        }
+      ]
+    },
+    {
+      "id": "deliver-bypass-live-queue-deleted-filter",
+      "description": "Drop room.deleted_at IS NULL filter in ListUndeliveredWakes (quiet_wake.sql:29), delivering into soft-deleted room",
+      "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
+      "expectedTraceActionSequence": [
+        "EnqueueWake",
+        "RoomStateChange",
+        "DeliverCommit"
+      ],
+      "replacements": [
+        {
+          "find": "RoomQueueLive == (roomState = \"active\") /\\ agentActive\n",
+          "replace": "RoomQueueLive == (roomState \\in {\"active\", \"deleted\"}) /\\ agentActive\n"
         }
       ]
     },
@@ -456,14 +572,14 @@
       ],
       "replacements": [
         {
-          "find": "RoomQueueLive == ~roomArchived /\\ agentActive\n",
-          "replace": "RoomQueueLive == ~roomArchived\n"
+          "find": "RoomQueueLive == (roomState = \"active\") /\\ agentActive\n",
+          "replace": "RoomQueueLive == (roomState = \"active\")\n"
         }
       ]
     },
     {
       "id": "tracking-apply-reopens-done-item",
-      "description": "Drop status='open' guard in TrackingService.Apply Update (tracking_items.go:276), allowing closed item reopen",
+      "description": "Drop status='open' guard in TrackingService.Apply Update (tracking_items.go:283), allowing closed item reopen",
       "expectedViolation": "NoGhostDeliveryAfterClosureOrRevoke",
       "expectedTraceActionSequence": [
         "TrackingStartApply",
@@ -473,14 +589,14 @@
       ],
       "replacements": [
         {
-          "find": "       CASE tOp \\in {\"apply_update_open\", \"apply_update_done\"} ->\n              (~tExpectedRevOK \\/ \\E ti \\in tTargets : itemState[ti] /= \"open\")\n",
+          "find": "       CASE tOp \\in {\"apply_update_open\", \"apply_update_done\"} ->\n              (~tExpectedRevOK \\/ \\E ti \\in tTargets : ~IsItemOpen(itemState[ti]))\n",
           "replace": "       CASE tOp \\in {\"apply_update_open\", \"apply_update_done\"} ->\n              (~tExpectedRevOK \\/ \\E ti \\in tTargets : itemState[ti] = \"deleted\")\n"
         }
       ]
     },
     {
       "id": "deliver-bypass-quiet-window",
-      "description": "Drop quiet-window wait in deliverWait (quiet_wake.go:440-450), delivering while conversation is active",
+      "description": "Drop quiet-window wait in deliverWait (quiet_wake.go:444-459), delivering while conversation is active",
       "expectedViolation": "QuietWindowAndUrgentPriority",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -496,7 +612,7 @@
     },
     {
       "id": "deliver-flushes-deferred-wake-early",
-      "description": "Drop DeliverAt check in isWakeDue (quiet_wake.go:436), flushing overnight deferred wakes before morning",
+      "description": "Drop DeliverAt check in isWakeDue (quiet_wake.go:440), flushing overnight deferred wakes before morning",
       "expectedViolation": "QuietWindowAndUrgentPriority",
       "expectedTraceActionSequence": ["EnqueueWake", "DeliverCommit"],
       "replacements": [
@@ -546,7 +662,7 @@
       "replacements": [
         {
           "find": "  /\\ UNCHANGED <<dbVars, envVars, dVars, tVars, deliverOps>>\n\nEnqueueRejectInvalid ==\n",
-          "replace": "  /\\ wakeState' = [wakeState EXCEPT ![\"w1\"] = \"pending\"]\n  /\\ UNCHANGED <<itemState, itemRev, routineState, wakeKind, wakeRunState, deliverCount, envVars, dVars, tVars, deliverOps>>\n\nEnqueueRejectInvalid ==\n"
+          "replace": "  /\\ wakeState' = [wakeState EXCEPT ![\"w1\"] = \"pending\"]\n  /\\ UNCHANGED <<itemState, itemRev, revSeq, routineState, wakeKind, wakeRunState, deliverCount, envVars, dVars, tVars, deliverOps>>\n\nEnqueueRejectInvalid ==\n"
         }
       ]
     },
@@ -570,7 +686,7 @@
     },
     {
       "id": "resume-routine-skips-wake-cancel",
-      "description": "Skip cancelRoutineWakesTx inside retireUndispatchedTx on ResumeRoutine (wake_guard.go:102)",
+      "description": "Skip cancelRoutineWakesTx inside retireUndispatchedTx on ResumeRoutine (wake_guard.go:104)",
       "expectedViolation": "SuspendedRoutineNoAutoReplay",
       "expectedTraceActionSequence": [
         "EnqueueWake",
@@ -580,7 +696,7 @@
       ],
       "replacements": [
         {
-          "find": "  /\\ wakeState' = [w \\in Wakes |->\n       IF wakeState[w] = \"pending\" /\\ IsRoutineKind(wakeKind[w]) THEN \"deleted\" ELSE wakeState[w]]\n",
+          "find": "  /\\ wakeState' = [w \\in Wakes |-> IF wakeState[w] = \"pending\" /\\ IsRoutineKind(wakeKind[w]) THEN \"deleted\" ELSE wakeState[w]]\n",
           "replace": "  /\\ wakeState' = wakeState\n"
         }
       ]
@@ -607,7 +723,7 @@
       "expectedViolation": "SuspendedRoutineNoAutoReplay",
       "expectedTraceActionSequence": [
         "EnqueueWake",
-        "RoomArchiveChange",
+        "RoomStateChange",
         "DeliverStart",
         "DeliverSuspendUnavailable"
       ],
@@ -624,7 +740,7 @@
       "expectedViolation": "SuspendedRoutineNoAutoReplay",
       "expectedTraceActionSequence": [
         "EnqueueWake",
-        "RoomArchiveChange",
+        "RoomStateChange",
         "DeliverStart",
         "DeliverSuspendUnavailable"
       ],

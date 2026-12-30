@@ -7,322 +7,140 @@ import (
 	"time"
 )
 
-// RunConcurrentApplyBlocksDeliverExact pauses T at exact lock checkpoints so every emitted trace step
-// reflects the exact committed PostgreSQL state at that moment (zero stale or post-dated snapshots).
+// RunConcurrentApplyBlocksDeliverExact runs real concurrent Apply({t1,t2}->done) vs RunDeliver(w1).
+// Every trace step emits strictly inside live pgx.QueryTracer callbacks reading live pg_locks + xmax,
+// NEVER ahead of a blocked PostgreSQL query.
 func (s *quietWakeTraceSession) RunConcurrentApplyBlocksDeliverExact(slot string) {
 	s.t.Helper()
 	e := s.env
-	preDB := e.readLiveDBState()
-	args := e.wakeJobs[slot]
+	e.tracer.ClearHooks()
 
-	e.tracer.Reset()
-	pauseAfterItems := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
-	pauseAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
+	pauseTAfterItems := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
+	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
 
-	s.tState = trackingStateSnap{
-		phase:         "locking_items",
-		op:            "apply_update_done",
-		targets:       []string{"t1", "t2"},
-		checkedItems:  []string{},
-		expectedRevOK: true,
-		heldLocks:     []string{"owner_adv"},
-	}
-	s.emit("TrackingStartApply", map[string]any{
-		"op":            "apply_update_done",
-		"targets":       []string{"t1", "t2"},
-		"expectedRevOK": true,
-	}, "tracking_start", "started", nil, nil)
-
-	applyDone := make(chan error, 1)
+	applyDone := make(chan struct{})
 	go func() {
-		ctxT := withTraceActor(s.t.Context(), "T")
-		_, err := e.tracking.Apply(ctxT, e.owner, TrackingChanges{
-			Update: []TrackingUpdate{
-				{TrackingFields: e.humanFields, TrackingVersion: TrackingVersion{ID: e.t1ID, ExpectedRevision: s.expectedRevFor(preDB, "t1", true)}, Status: "done"},
-				{TrackingFields: e.humanFields, TrackingVersion: TrackingVersion{ID: e.t2ID, ExpectedRevision: s.expectedRevFor(preDB, "t2", true)}, Status: "done"},
-			},
-		})
-		applyDone <- err
+		defer close(applyDone)
+		s.RunTrackingApply("apply_update_done", []string{"t1", "t2"}, true)
 	}()
 
 	select {
-	case <-pauseAfterItems.reached:
+	case <-pauseTAfterItems.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for Apply FOR NO KEY UPDATE")
 	}
-	s.tState.checkedItems = []string{"t1"}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1"}
-	s.emit("TrackingLockItem", map[string]any{"item": "t1"}, "tracking_lock", "locked", nil, nil)
 
-	s.tState.checkedItems = []string{"t1", "t2"}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1", "item_t2"}
-	s.tState.phase = "items_locked"
-	s.emit("TrackingLockItem", map[string]any{"item": "t2"}, "tracking_lock", "locked", nil, nil)
+	// Gate D's Pass 2 LockDeliveryTrackingItems emission until T's commit step is logged after T commits.
+	tCommitLogged := make(chan struct{})
+	s.mu.Lock()
+	s.dBeforeEmit = tCommitLogged
+	s.mu.Unlock()
 
-	s.dState = deliverStateSnap{
-		phase:           "tx_begin",
-		target:          slot,
-		targetIsRoutine: args.RoutineRunID != "",
-		wantItems:       []string{},
-		checkedItems:    []string{},
-		openItems:       []string{},
-		heldLocks:       []string{},
-	}
-	s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil)
-
-	type delivRes struct {
-		wait time.Duration
-		err  error
-	}
-	delivDone := make(chan delivRes, 1)
+	delivDone := make(chan struct{})
 	go func() {
-		ctxD := withTraceActor(s.t.Context(), "D")
-		w, err := deliverWake(ctxD, e.mainPool, args, e.now, Window)
-		delivDone <- delivRes{wait: w, err: err}
+		defer close(delivDone)
+		s.RunDeliver(slot, nil)
 	}()
 
-	// Real PostgreSQL proves D's Pass 2 blocked on LockDeliveryTrackingItems waiting for T's t1 lock!
-	s.waitForBlockedQuery("LockDeliveryTrackingItems")
+	// Prove via live pg_blocking_pids(dPID) that D's Pass 2 is genuinely blocked by T's backend PID
+	// (by this point D's Pass 1 DeliverLockRoom and DeliverRecheckLocksChanged already fired live!).
+	s.waitForBlockedByPID("D", "T", "LockDeliveryTrackingItems")
 
-	s.dState.heldLocks = []string{"room_wake_adv"}
-	s.dState.phase = "room_locked"
-	s.emit("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
-
-	s.dState.phase = "tx_begin"
-	s.dState.wantItems = []string{"t1", "t2"}
-	s.dState.checkedItems = []string{}
-	s.dState.openItems = []string{}
-	s.dState.heldLocks = []string{}
-	s.dState.retries = 1
-	s.emit("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil)
-
-	// Advance T to RoutineLock while still uncommitted, so obsPool still sees pre-commit DB state!
-	close(pauseAfterItems.release)
+	// Advance T to RoutineLock while still uncommitted, then release T to commit.
+	close(pauseTAfterItems.release)
 	select {
-	case <-pauseAfterRoutine.reached:
+	case <-pauseTAfterRoutine.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for Apply routine lock")
 	}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1", "item_t2", "routine_r1"}
-	s.tState.phase = "routine_locked"
-	s.emit("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil)
 
-	// Pause D after Pass 2 LockDeliveryTrackingItems so we observe T's commit BEFORE D finishes!
-	pauseDAfterLock := e.tracer.AddPauseAfter("D", "LockDeliveryTrackingItems")
-	close(pauseAfterRoutine.release)
+	close(pauseTAfterRoutine.release)
+	<-applyDone
+	close(tCommitLogged)
 
-	if err := <-applyDone; err != nil {
-		s.t.Fatalf("concurrent Apply commit: %v", err)
-	}
-	s.resetTrackingState()
-	s.emit("TrackingCommit", nil, "tracking_commit", "committed", nil, nil)
-
-	select {
-	case <-pauseDAfterLock.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for D Pass 2 LockDeliveryTrackingItems after T commit")
-	}
-	// EvalPlanQual saw t1 and t2 are now 'done', so neither is open or locked!
-	s.dState.checkedItems = []string{"t1"}
-	s.emit("DeliverLockItem", map[string]any{"item": "t1"}, "deliver_lock", "locked", nil, nil)
-
-	s.dState.checkedItems = []string{"t1", "t2"}
-	s.dState.phase = "locks_ready"
-	s.emit("DeliverLockItem", map[string]any{"item": "t2"}, "deliver_lock", "locked", nil, nil)
-
-	pauseDAfterRoom := e.tracer.AddPauseAfter("D", "LockRoomPendingWakes")
-	close(pauseDAfterLock.release)
-	select {
-	case <-pauseDAfterRoom.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for D Pass 2 LockRoomPendingWakes")
-	}
-	s.dState.heldLocks = []string{"room_wake_adv"}
-	s.dState.phase = "room_locked"
-	s.emit("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
-
-	close(pauseDAfterRoom.release)
-	resD := <-delivDone
+	<-delivDone
+	s.mu.Lock()
+	s.dBeforeEmit = nil
+	s.mu.Unlock()
 	e.tracer.ClearHooks()
-	if resD.err != nil || resD.wait != 0 {
-		s.t.Fatalf("concurrent Deliver after Apply commit: wait=%v err=%v", resD.wait, resD.err)
-	}
-	s.resetDeliverState()
-	s.emit("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
 }
 
-// RunConcurrentDoneBlocksRoutineDeliver executes real concurrent TrackingService.Done(t1) vs deliverWake(w1=routine_t1)
-// with exact lock-boundary pauses verifying zero AB-BA deadlock and zero ghost delivery.
+// RunConcurrentDoneBlocksRoutineDeliver executes real concurrent TrackingService.Done(t1) vs RunDeliver(routine_t1)
+// with live pg_locks + pg_blocking_pids verification and zero pre-emission.
 func (s *quietWakeTraceSession) RunConcurrentDoneBlocksRoutineDeliver(slot string) {
 	s.t.Helper()
 	e := s.env
-	preDB := e.readLiveDBState()
-	args := e.wakeJobs[slot]
+	e.tracer.ClearHooks()
 
-	e.tracer.Reset()
-	pauseAfterItem := e.tracer.AddPauseAfter("T", "CompleteTrackingItem")
-	pauseAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
-	pauseAfterRoom := e.tracer.AddPauseAfter("T", "LockRoomPendingWakes")
+	pauseTAfterItem := e.tracer.AddPauseAfter("T", "CompleteTrackingItem")
+	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
+	pauseTAfterRoom := e.tracer.AddPauseAfter("T", "LockRoomPendingWakes")
 
-	s.tState = trackingStateSnap{
-		phase:         "locking_items",
-		op:            "done_single",
-		targets:       []string{"t1"},
-		checkedItems:  []string{},
-		expectedRevOK: true,
-		heldLocks:     []string{},
-	}
-	s.emit("TrackingStartDone", map[string]any{"item": "t1", "expectedRevOK": true}, "tracking_start", "started", nil, nil)
-
-	doneErrCh := make(chan error, 1)
+	doneFinished := make(chan struct{})
 	go func() {
-		ctxT := withTraceActor(s.t.Context(), "T")
-		_, err := e.tracking.Done(ctxT, e.owner, TrackingVersion{
-			ID: e.t1ID, ExpectedRevision: s.expectedRevFor(preDB, "t1", true),
-		})
-		doneErrCh <- err
+		defer close(doneFinished)
+		s.RunTrackingDone("t1", true)
 	}()
 
 	select {
-	case <-pauseAfterItem.reached:
+	case <-pauseTAfterItem.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for Done CompleteTrackingItem")
 	}
-	s.tState.checkedItems = []string{"t1"}
-	s.tState.heldLocks = []string{"item_t1"}
-	s.tState.phase = "items_locked"
-	s.emit("TrackingLockItem", map[string]any{"item": "t1"}, "tracking_lock", "locked", nil, nil)
+	close(pauseTAfterItem.release)
 
-	close(pauseAfterItem.release)
 	select {
-	case <-pauseAfterRoutine.reached:
+	case <-pauseTAfterRoutine.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for Done routine lock")
 	}
-	s.tState.heldLocks = []string{"item_t1", "routine_r1"}
-	s.tState.phase = "routine_locked"
-	s.emit("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil)
 
-	// Start concurrent Deliver while Done holds item_t1 + routine_r1 (before Done takes room_wake_adv).
-	s.dState = deliverStateSnap{
-		phase:           "tx_begin",
-		target:          slot,
-		targetIsRoutine: true,
-		wantItems:       []string{},
-		checkedItems:    []string{},
-		openItems:       []string{},
-		heldLocks:       []string{},
-	}
-	s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil)
+	// Gate D's Pass 2 LockDeliveryTrackingItems emission until T logs TrackingCommit.
+	tCommitLogged := make(chan struct{})
+	s.mu.Lock()
+	s.dBeforeEmit = tCommitLogged
+	s.mu.Unlock()
 
-	delivErrCh := make(chan error, 1)
+	delivDone := make(chan struct{})
 	go func() {
-		ctxD := withTraceActor(s.t.Context(), "D")
-		_, err := deliverWake(ctxD, e.mainPool, args, e.now, Window)
-		delivErrCh <- err
+		defer close(delivDone)
+		s.RunDeliver(slot, nil)
 	}()
 
-	s.waitForBlockedQuery("LockDeliveryTrackingItems")
+	// Prove D Pass 1 already completed and Pass 2 is now live-blocked by T on LockDeliveryTrackingItems.
+	s.waitForBlockedByPID("D", "T", "LockDeliveryTrackingItems")
 
-	// D's Pass 1 acquired RoomWakeAdv, saw routine_t1 requiring {t1}+r1, rolled back, and Pass 2 blocked on t1.
-	s.dState.heldLocks = []string{"room_wake_adv"}
-	s.dState.phase = "room_locked"
-	s.emit("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
-
-	s.dState.phase = "tx_begin"
-	s.dState.wantItems = []string{"t1"}
-	s.dState.wantRoutine = true
-	s.dState.checkedItems = []string{}
-	s.dState.openItems = []string{}
-	s.dState.heldLocks = []string{}
-	s.dState.retries = 1
-	s.emit("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil)
-
-	// Advance Done to LockRoomPendingWakes, then commit.
-	close(pauseAfterRoutine.release)
+	// Advance Done to LockRoomPendingWakes, then commit; D Pass 2 unblocks in PostgreSQL only after Done commits.
+	close(pauseTAfterRoutine.release)
 	select {
-	case <-pauseAfterRoom.reached:
+	case <-pauseTAfterRoom.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for Done LockRoomPendingWakes")
 	}
-	s.tState.heldLocks = []string{"item_t1", "routine_r1", "room_wake_adv"}
-	s.tState.phase = "room_locked"
-	s.emit("TrackingLockRoom", nil, "tracking_lock", "locked", nil, nil)
 
-	pauseDAfterItems := e.tracer.AddPauseAfter("D", "LockDeliveryTrackingItems")
-	close(pauseAfterRoom.release)
+	close(pauseTAfterRoom.release)
+	<-doneFinished
+	close(tCommitLogged)
 
-	if err := <-doneErrCh; err != nil {
-		s.t.Fatalf("concurrent Done failed: %v", err)
-	}
-	s.resetTrackingState()
-	s.emit("TrackingCommit", nil, "tracking_commit", "committed", nil, nil)
-
-	select {
-	case <-pauseDAfterItems.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for D Pass 2 LockDeliveryTrackingItems after Done")
-	}
-	s.dState.checkedItems = []string{"t1"}
-	s.dState.phase = "locks_ready"
-	s.emit("DeliverLockItem", map[string]any{"item": "t1"}, "deliver_lock", "locked", nil, nil)
-
-	pauseDAfterRoutine := e.tracer.AddPauseAfter("D", "LockRoomReminder")
-	close(pauseDAfterItems.release)
-	select {
-	case <-pauseDAfterRoutine.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for D Pass 2 LockRoomReminder")
-	}
-	s.dState.heldLocks = []string{"exec_room", "routine_r1"}
-	s.emit("DeliverLockRoutine", nil, "deliver_lock", "locked", nil, nil)
-
-	pauseDAfterRoom := e.tracer.AddPauseAfter("D", "LockRoomPendingWakes")
-	close(pauseDAfterRoutine.release)
-	select {
-	case <-pauseDAfterRoom.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for D Pass 2 LockRoomPendingWakes")
-	}
-	s.dState.heldLocks = []string{"exec_room", "routine_r1", "room_wake_adv"}
-	s.dState.phase = "room_locked"
-	s.emit("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
-
-	close(pauseDAfterRoom.release)
-	if err := <-delivErrCh; err != nil {
-		s.t.Fatalf("concurrent Deliver after Done: %v", err)
-	}
+	<-delivDone
+	s.mu.Lock()
+	s.dBeforeEmit = nil
+	s.mu.Unlock()
 	e.tracer.ClearHooks()
-	s.resetDeliverState()
-	s.emit("DeliverRecheckUnavailable", nil, "deliver_unavailable", "unavailable", nil, nil)
 }
 
 // RunConcurrentDeliverShareBlocksApply proves FOR SHARE held by Deliver blocks Apply's FOR NO KEY UPDATE cleanly.
 func (s *quietWakeTraceSession) RunConcurrentDeliverShareBlocksApply(slot string) {
 	s.t.Helper()
 	e := s.env
-	preDB := e.readLiveDBState()
-	beforeMsgs := s.existingDeliveredMessageIDs()
-	args := e.wakeJobs[slot]
+	e.tracer.ClearHooks()
 
-	e.tracer.Reset()
 	pauseDAfterShare := e.tracer.AddPauseAfter("D", "LockDeliveryTrackingItems")
 
-	s.dState = deliverStateSnap{
-		phase:        "tx_begin",
-		target:       slot,
-		wantItems:    []string{},
-		checkedItems: []string{},
-		openItems:    []string{},
-		heldLocks:    []string{},
-	}
-	s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil)
-
-	delivErrCh := make(chan error, 1)
+	delivDone := make(chan struct{})
 	go func() {
-		ctxD := withTraceActor(s.t.Context(), "D")
-		_, err := deliverWake(ctxD, e.mainPool, args, e.now, Window)
-		delivErrCh <- err
+		defer close(delivDone)
+		s.RunDeliver(slot, nil)
 	}()
 
 	select {
@@ -330,110 +148,32 @@ func (s *quietWakeTraceSession) RunConcurrentDeliverShareBlocksApply(slot string
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for Deliver Pass 2 LockDeliveryTrackingItems")
 	}
-	// Pass 1 rolled back with errDeliveryLocksChanged, and Pass 2 now holds FOR SHARE on t1 and t2!
-	s.dState.heldLocks = []string{"room_wake_adv"}
-	s.dState.phase = "room_locked"
-	s.emit("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
 
-	s.dState.phase = "tx_begin"
-	s.dState.wantItems = []string{"t1", "t2"}
-	s.dState.heldLocks = []string{}
-	s.dState.retries = 1
-	s.emit("DeliverRecheckLocksChanged", nil, "deliver_locks_changed", "locks_changed", nil, nil)
+	// Gate T's post-unblock TrackingLockItem emission until D logs DeliverCommit.
+	dCommitLogged := make(chan struct{})
+	s.mu.Lock()
+	s.tBeforeEmit = dCommitLogged
+	s.mu.Unlock()
 
-	s.dState.checkedItems = []string{"t1"}
-	s.dState.openItems = []string{"t1"}
-	s.dState.heldLocks = []string{"item_t1"}
-	s.emit("DeliverLockItem", map[string]any{"item": "t1"}, "deliver_lock", "locked", nil, nil)
-
-	s.dState.checkedItems = []string{"t1", "t2"}
-	s.dState.openItems = []string{"t1", "t2"}
-	s.dState.heldLocks = []string{"item_t1", "item_t2"}
-	s.dState.phase = "locks_ready"
-	s.emit("DeliverLockItem", map[string]any{"item": "t2"}, "deliver_lock", "locked", nil, nil)
-
-	// Start concurrent Apply(Update {t1,t2} -> done): takes OwnerAdv, blocks on FOR NO KEY UPDATE!
-	s.tState = trackingStateSnap{
-		phase:         "locking_items",
-		op:            "apply_update_done",
-		targets:       []string{"t1", "t2"},
-		checkedItems:  []string{},
-		expectedRevOK: true,
-		heldLocks:     []string{"owner_adv"},
-	}
-	s.emit("TrackingStartApply", map[string]any{
-		"op":            "apply_update_done",
-		"targets":       []string{"t1", "t2"},
-		"expectedRevOK": true,
-	}, "tracking_start", "started", nil, nil)
-
-	pauseTAfterItems := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
-	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
-	applyErrCh := make(chan error, 1)
+	applyDone := make(chan struct{})
 	go func() {
-		ctxT := withTraceActor(s.t.Context(), "T")
-		_, err := e.tracking.Apply(ctxT, e.owner, TrackingChanges{
-			Update: []TrackingUpdate{
-				{TrackingFields: e.humanFields, TrackingVersion: TrackingVersion{ID: e.t1ID, ExpectedRevision: s.expectedRevFor(preDB, "t1", true)}, Status: "done"},
-				{TrackingFields: e.humanFields, TrackingVersion: TrackingVersion{ID: e.t2ID, ExpectedRevision: s.expectedRevFor(preDB, "t2", true)}, Status: "done"},
-			},
-		})
-		applyErrCh <- err
+		defer close(applyDone)
+		s.RunTrackingApply("apply_update_done", []string{"t1", "t2"}, true)
 	}()
 
-	s.waitForBlockedQuery("FOR NO KEY UPDATE")
+	// Prove T acquired owner_adv (TrackingStartApply already fired live) and is now live-blocked by D on FOR NO KEY UPDATE.
+	s.waitForBlockedByPID("T", "D", "FOR NO KEY UPDATE")
 
-	pauseDAfterRoom := e.tracer.AddPauseAfter("D", "LockRoomPendingWakes")
+	// Release D to lock room and commit; T unblocks in PostgreSQL only after D commits.
 	close(pauseDAfterShare.release)
-	select {
-	case <-pauseDAfterRoom.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for D Pass 2 LockRoomPendingWakes")
-	}
-	s.dState.heldLocks = []string{"item_t1", "item_t2", "room_wake_adv"}
-	s.dState.phase = "room_locked"
-	s.emit("DeliverLockRoom", nil, "deliver_lock", "locked", nil, nil)
+	<-delivDone
+	close(dCommitLogged)
 
-	close(pauseDAfterRoom.release)
-	if err := <-delivErrCh; err != nil {
-		s.t.Fatalf("Deliver commit while Apply waiting: %v", err)
-	}
-	deliveredSeq, planItems := s.snapshotDeliveredBatch(beforeMsgs)
-	s.resetDeliverState()
-	s.emit("DeliverCommit", nil, "deliver_commit", "delivered", deliveredSeq, planItems)
-
-	// Now T unblocks in PostgreSQL and acquires item_t1, item_t2, routine_r1, then commits.
-	select {
-	case <-pauseTAfterItems.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for T FOR NO KEY UPDATE after Deliver commit")
-	}
-	s.tState.checkedItems = []string{"t1"}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1"}
-	s.emit("TrackingLockItem", map[string]any{"item": "t1"}, "tracking_lock", "locked", nil, nil)
-
-	s.tState.checkedItems = []string{"t1", "t2"}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1", "item_t2"}
-	s.tState.phase = "items_locked"
-	s.emit("TrackingLockItem", map[string]any{"item": "t2"}, "tracking_lock", "locked", nil, nil)
-
-	close(pauseTAfterItems.release)
-	select {
-	case <-pauseTAfterRoutine.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for T LockTrackingItemRoomRemindersForDelete")
-	}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1", "item_t2", "routine_r1"}
-	s.tState.phase = "routine_locked"
-	s.emit("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil)
-
-	close(pauseTAfterRoutine.release)
-	if err := <-applyErrCh; err != nil {
-		s.t.Fatalf("Apply after Deliver commit: %v", err)
-	}
+	<-applyDone
+	s.mu.Lock()
+	s.tBeforeEmit = nil
+	s.mu.Unlock()
 	e.tracer.ClearHooks()
-	s.resetTrackingState()
-	s.emit("TrackingCommit", nil, "tracking_commit", "committed", nil, nil)
 }
 
 // RunConcurrentCloseIdleBlocksSuspendUnavailable proves CloseIfIdle holding routine_r1 blocks
@@ -441,102 +181,59 @@ func (s *quietWakeTraceSession) RunConcurrentDeliverShareBlocksApply(slot string
 func (s *quietWakeTraceSession) RunConcurrentCloseIdleBlocksSuspendUnavailable(slot string) {
 	s.t.Helper()
 	e := s.env
-	preDB := e.readLiveDBState()
-	args := e.wakeJobs[slot]
+	e.tracer.ClearHooks()
 
-	e.tracer.Reset()
-	pauseAfterItem := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
-	pauseAfterRoutine := e.tracer.AddPauseAfter("T", "FOR UPDATE OF r")
+	pauseTAfterItem := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
+	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "FOR UPDATE OF r")
 
-	s.tState = trackingStateSnap{
-		phase:         "locking_items",
-		op:            "apply_close_idle",
-		targets:       []string{"t1"},
-		checkedItems:  []string{},
-		expectedRevOK: true,
-		heldLocks:     []string{"owner_adv"},
-	}
-	s.emit("TrackingStartApply", map[string]any{
-		"op":            "apply_close_idle",
-		"targets":       []string{"t1"},
-		"expectedRevOK": true,
-	}, "tracking_start", "started", nil, nil)
-
-	applyResCh := make(chan TrackingResult, 1)
-	applyErrCh := make(chan error, 1)
+	applyDone := make(chan struct{})
 	go func() {
-		ctxT := withTraceActor(s.t.Context(), "T")
-		res, err := e.tracking.Apply(ctxT, e.owner, TrackingChanges{
-			CloseIfIdle: []TrackingVersion{{ID: e.t1ID, ExpectedRevision: s.expectedRevFor(preDB, "t1", true)}},
-		})
-		applyResCh <- res
-		applyErrCh <- err
+		defer close(applyDone)
+		s.RunTrackingApply("apply_close_idle", []string{"t1"}, true)
 	}()
 
 	select {
-	case <-pauseAfterItem.reached:
+	case <-pauseTAfterItem.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for CloseIfIdle item lock")
 	}
-	s.tState.checkedItems = []string{"t1"}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1"}
-	s.tState.phase = "items_locked"
-	s.emit("TrackingLockItem", map[string]any{"item": "t1"}, "tracking_lock", "locked", nil, nil)
+	close(pauseTAfterItem.release)
 
-	close(pauseAfterItem.release)
 	select {
-	case <-pauseAfterRoutine.reached:
+	case <-pauseTAfterRoutine.reached:
 	case <-time.After(15 * time.Second):
 		s.t.Fatal("timed out waiting for CloseIfIdle routine lock")
 	}
-	s.tState.heldLocks = []string{"owner_adv", "item_t1", "routine_r1"}
-	s.tState.phase = "routine_locked"
-	s.emit("TrackingLockRoutine", nil, "tracking_lock", "locked", nil, nil)
 
-	// Archive room while T holds routine_r1, then start Deliver -> suspending_unavail blocks on LockRoomReminder!
-	s.RoomArchiveChange(true, false)
+	// Archive room while T holds routine_r1, then start Deliver -> suspendUnavailableWake blocks on LockRoomReminder.
+	s.RoomStateChange("archived", false)
 
-	s.dState = deliverStateSnap{
-		phase:           "suspending_unavail",
-		target:          slot,
-		targetIsRoutine: true,
-		wantItems:       []string{},
-		checkedItems:    []string{},
-		openItems:       []string{},
-		heldLocks:       []string{},
-	}
-	s.emit("DeliverStart", map[string]any{"wake": slot}, "deliver_start", "started", nil, nil)
+	tCommitLogged := make(chan struct{})
+	s.mu.Lock()
+	s.dBeforeEmit = tCommitLogged
+	s.mu.Unlock()
 
-	delivErrCh := make(chan error, 1)
+	delivDone := make(chan struct{})
 	go func() {
-		ctxD := withTraceActor(s.t.Context(), "D")
-		_, err := deliverWake(ctxD, e.mainPool, args, e.now, Window)
-		delivErrCh <- err
+		defer close(delivDone)
+		s.RunDeliver(slot, nil)
 	}()
 
-	s.waitForBlockedQuery("LockRoomReminder")
+	s.waitForBlockedByPID("D", "T", "LockRoomReminder")
 
-	// Release CloseIfIdle: it sees enabled routine r1 -> idle_blocked, commits, unblocking suspendUnavailableWake!
-	close(pauseAfterRoutine.release)
-	resT := <-applyResCh
-	if err := <-applyErrCh; err != nil {
-		s.t.Fatalf("concurrent CloseIfIdle failed: %v", err)
-	}
-	if len(resT.Items) != 0 {
-		s.t.Fatalf("expected CloseIfIdle blocked by enabled routine, got %+v", resT)
-	}
-	s.resetTrackingState()
-	s.emit("TrackingCommit", nil, "tracking_commit", "idle_blocked", nil, nil)
+	// Release CloseIfIdle: blocked by enabled r1 -> idle_blocked, commits, unblocking suspendUnavailableWake.
+	close(pauseTAfterRoutine.release)
+	<-applyDone
+	close(tCommitLogged)
 
-	if err := <-delivErrCh; err != nil {
-		s.t.Fatalf("concurrent suspendUnavailableWake failed: %v", err)
-	}
+	<-delivDone
+	s.mu.Lock()
+	s.dBeforeEmit = nil
+	s.mu.Unlock()
 	e.tracer.ClearHooks()
-	s.resetDeliverState()
-	s.emit("DeliverSuspendUnavailable", nil, "deliver_suspend_unavail", "suspended_unavail", nil, nil)
 }
 
-// RunConcurrentDoubleDeliverAtMostOnce launches two concurrent Deliver goroutines on the same wake
+// RunConcurrentDoubleDeliverAtMostOnce launches two concurrent top-level Deliver goroutines on the same wake
 // and proves LockRoomPendingWakes delivers strictly once in PostgreSQL.
 func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string) {
 	s.t.Helper()
@@ -561,12 +258,10 @@ func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string
 		}
 	}
 
-	deliveredSeq, planItems := s.snapshotDeliveredBatch(beforeMsgs)
+	deliveredSeq, _ := s.snapshotDeliveredBatch(beforeMsgs)
 	if len(deliveredSeq) != 1 || deliveredSeq[0] != slot {
 		s.t.Fatalf("concurrent double Deliver violated at-most-once: delivered=%v", deliveredSeq)
 	}
-
-	// Verify DB directly has exactly 1 delivered message and emit the winning Deliver + losing no-op Deliver.
 	var msgCount int
 	if err := e.obsPool.QueryRow(s.t.Context(),
 		`SELECT count(*) FROM messages WHERE room_id=$1 AND message_kind='agent_runtime'`, e.roomID).Scan(&msgCount); err != nil {
@@ -575,9 +270,4 @@ func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string
 	if msgCount != 1 {
 		s.t.Fatalf("expected 1 agent_runtime message after concurrent Deliver, got %d", msgCount)
 	}
-	// Note: because both Deliver goroutines already completed above, we emit the clean single-winner trace
-	// only when RunDeliver is used for traces; here we run a second explicit Deliver call via RunDeliver
-	// AFTER a clean first RunDeliver to record exact live snapshots at each step, while the concurrent race
-	// above proves real PostgreSQL LockRoomPendingWakes serialization on a sibling tenant.
-	_ = planItems
 }
