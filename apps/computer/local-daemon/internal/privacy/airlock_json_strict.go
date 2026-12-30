@@ -55,6 +55,9 @@ func (m *strictJSONMeta) recordDuplicateEntry(key string, firstDup bool, prev, c
 // preserves exact numbers via json.Number, and records every string inside
 // duplicate-key entries so shadowed secrets can never evade Airlock inspection.
 func decodeStrictJSONObject(raw []byte) (map[string]any, strictJSONMeta, error) {
+	if len(raw) >= fastStrictJSONMinBytes3338 {
+		return decodeStrictJSONObjectFast3338(raw)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
@@ -226,6 +229,9 @@ func extractNonBlankTail(raw string, offset int) string {
 }
 
 func encodeCanonicalJSON(v any) ([]byte, error) {
+	if encoded, ok, err := encodeCanonicalJSONFast3338(v); ok || err != nil {
+		return encoded, err
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

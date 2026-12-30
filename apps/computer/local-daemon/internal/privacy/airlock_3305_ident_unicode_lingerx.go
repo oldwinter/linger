@@ -70,36 +70,10 @@ func hasUpperAlpha3305(s string) bool {
 	return false
 }
 
-// isCamelSecretBoundaryRight3305 recognizes end-of-atom, non-alnum, lowercase,
-// TitleCase ([A-Z][a-z]), version tags ([A-Z][0-9], e.g. V2Handler), and
-// acronym-to-TitleCase boundaries ([A-Z]{2,}[a-z], e.g. HTTPHandler).
+// isCamelSecretBoundaryRight3305 delegates to the 3338 boundary check covering
+// end-of-atom uppercase acronyms and digit-to-TitleCase transitions.
 func isCamelSecretBoundaryRight3305(s string, pos int) bool {
-	if pos >= len(s) {
-		return true
-	}
-	c := s[pos]
-	if !isAlphaNum(c) || (c >= 'a' && c <= 'z') {
-		return true
-	}
-	if c >= 'A' && c <= 'Z' && pos+1 < len(s) {
-		next := s[pos+1]
-		if (next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') {
-			return true
-		}
-		if next >= 'A' && next <= 'Z' {
-			// Uppercase acronym (2..8 chars) followed by a lowercase letter or digit
-			// (e.g. HTTPHandler, TLS13Handler).
-			k := pos + 2
-			limit := min(len(s), pos+10)
-			for k < limit && s[k] >= 'A' && s[k] <= 'Z' {
-				k++
-			}
-			if k < len(s) && ((s[k] >= 'a' && s[k] <= 'z') || (s[k] >= '0' && s[k] <= '9')) {
-				return true
-			}
-		}
-	}
-	return false
+	return isCamelSecretBoundaryRight3338(s, pos)
 }
 
 // decodeStackBase643305 decodes a compact Base64/RawURL string of length <= 256
@@ -196,35 +170,10 @@ func hasCamelCaseBase64BinaryDisguise3305(s string) bool {
 	return false
 }
 
-// isNarrowUniformBase64Stack3305 detects vertical width-1 (>=12 lines) and
-// width-2 (>=8 lines) uniform Base64 stacks so allOrdinaryProse never suppresses
-// decoding on "Y\nW\nR..." or "Gy\nKd\n"*20.
-func isNarrowUniformBase64Stack3305(lines []string) bool {
-	if len(lines) < 8 {
-		return false
-	}
-	firstLen := len(lines[0])
-	if firstLen != 1 && firstLen != 2 {
-		return false
-	}
-	if firstLen == 1 && len(lines) < 12 {
-		return false
-	}
-	for idx, ln := range lines {
-		if idx < len(lines)-1 && len(ln) != firstLen {
-			return false
-		}
-		if idx == len(lines)-1 && len(ln) > firstLen {
-			return false
-		}
-	}
-	return true
-}
-
 // shouldTrustMultilineWrappedBinary3305 extends wrapped-binary multiline
-// Base64 detection to width-1 (>=16 decoded bytes) and TitleCase/mixed width-2
-// (>=8 lines, >=16 decoded bytes) vertical stacks while keeping benign lists of
-// uppercase state codes or stacked code identifiers free of false positives.
+// Base64 detection to narrow width 1..3 (uniform or mixed) vertical stacks
+// while keeping benign lists of numbers, state codes, months, or code
+// identifiers free of false positives.
 func shouldTrustMultilineWrappedBinary3305(
 	lines []string,
 	decoded []byte,
@@ -238,6 +187,9 @@ func shouldTrustMultilineWrappedBinary3305(
 	if len(lines) < 2 {
 		return false
 	}
+	if shouldTrustNarrowMultilineBinary3338(lines, decoded) {
+		return true
+	}
 	firstLen := len(lines[0])
 	uniformAll := firstLen >= 1
 	for idx, ln := range lines {
@@ -250,49 +202,7 @@ func shouldTrustMultilineWrappedBinary3305(
 			break
 		}
 	}
-	if uniformAll && firstLen <= 3 && len(lines) >= 8 && len(decoded) >= minShortRawURLBinaryAutoBlockBytes {
-		if firstLen == 1 {
-			var hasUpper, hasLower, hasDigitOrSym bool
-			for _, ln := range lines {
-				for i := 0; i < len(ln); i++ {
-					c := ln[i]
-					switch {
-					case c >= 'A' && c <= 'Z':
-						hasUpper = true
-					case c >= 'a' && c <= 'z':
-						hasLower = true
-					default:
-						hasDigitOrSym = true
-					}
-				}
-			}
-			if (hasUpper && hasLower) || hasDigitOrSym || len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
-				return true
-			}
-		}
-		if firstLen == 2 {
-			allUpperOnly := true
-			allLowerOnly := true
-			for _, ln := range lines {
-				for i := 0; i < len(ln); i++ {
-					c := ln[i]
-					if c < 'A' || c > 'Z' {
-						allUpperOnly = false
-					}
-					if c < 'a' || c > 'z' {
-						allLowerOnly = false
-					}
-				}
-			}
-			if !allUpperOnly && (!allLowerOnly || len(decoded) >= midShortRawURLBinaryAutoBlockBytes) {
-				return true
-			}
-		}
-		if firstLen == 3 && !allOrdinaryProse {
-			return true
-		}
-	}
-	if allWordOrSnake {
+	if allWordOrSnake || allOrdinaryProse {
 		return false
 	}
 	if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
@@ -304,46 +214,10 @@ func shouldTrustMultilineWrappedBinary3305(
 	return uniformShort && len(decoded) >= minShortRawURLBinaryAutoBlockBytes
 }
 
-// hasProviderIDExplicitBinarySuffix3305 closes the 16..23 B dense invalid-UTF-8
-// gap on call_/resp_/msg_ provider IDs (requiring >=90% invalid UTF-8 and
-// >=95% non-printable ASCII below 24 B so real random base62 IDs stay allowed).
+// hasProviderIDExplicitBinarySuffix3305 delegates to the 3338 multi-delimiter
+// provider-ID checker covering all '_'/'-' suffixes and segments.
 func hasProviderIDExplicitBinarySuffix3305(compact string) bool {
-	if !isKnownProviderIDPrefixToken(compact) {
-		return false
-	}
-	sep := strings.IndexAny(compact, "_-")
-	if sep < 0 || sep+12 > len(compact) {
-		return false
-	}
-	suffix := compact[sep+1:]
-	if len(suffix) < 12 || isPureHexString(suffix) || isPureHexOrHyphenHex(suffix) {
-		return false
-	}
-	dec, ok := decodeBoundedBase64(suffix)
-	if !ok {
-		return false
-	}
-	if hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec) {
-		return true
-	}
-	if len(dec) < minShortRawURLBinaryAutoBlockBytes || utf8.Valid(dec) {
-		return false
-	}
-	nonPrintable := 0
-	for _, c := range dec {
-		if c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7e) {
-			continue
-		}
-		nonPrintable++
-	}
-	invalidUTF8 := countInvalidUTF8Bytes3265(dec)
-	if len(dec) >= 32 {
-		return invalidUTF8*3 >= len(dec)*2 && nonPrintable*4 >= len(dec)*3
-	}
-	if len(dec) >= 24 {
-		return invalidUTF8*4 >= len(dec)*3 && nonPrintable*5 >= len(dec)*4
-	}
-	return invalidUTF8*10 >= len(dec)*9 && nonPrintable*20 >= len(dec)*19
+	return hasProviderIDExplicitBinarySuffix3338(compact)
 }
 
 // isZeroWidthFormatRune3305 fast-paths the hottest combining-mark blocks
@@ -352,6 +226,9 @@ func hasProviderIDExplicitBinarySuffix3305(compact string) bool {
 func isZeroWidthFormatRune3305(r rune) bool {
 	if r < 0x80 {
 		return false
+	}
+	if isInvisibleC1ControlRune3338(r) {
+		return true
 	}
 	if (r >= 0x0300 && r <= 0x036F) || (r >= 0x0483 && r <= 0x0489) {
 		return true
@@ -416,6 +293,9 @@ func needsInvisibleOrFullwidthNormalizeSlow3305(full string, start int) bool {
 	n := len(full)
 	for i := start; i < n; {
 		if full[i] < 0x80 {
+			if isNonWhitespaceASCIICtrl3338(full[i]) {
+				return true
+			}
 			i++
 			continue
 		}
@@ -453,25 +333,32 @@ func needsInvisibleOrFullwidthNormalizeSlow3305(full string, start int) bool {
 // strips invisible/combining runes plus ASCII-adjacent unicode.Mc runs in one
 // fast linear pass without allocating position-mapping slices.
 func normalizeInvisibleAndFullwidth3305(s string) string {
-	firstNonASCII := -1
+	firstSpecial := -1
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			firstNonASCII = i
+		if s[i] >= 0x80 || isNonWhitespaceASCIICtrl3338(s[i]) {
+			firstSpecial = i
 			break
 		}
 	}
-	if firstNonASCII < 0 || !needsInvisibleOrFullwidthNormalizeSlow3305(s, firstNonASCII) {
+	if firstSpecial < 0 {
+		return s
+	}
+	if s[firstSpecial] >= 0x80 && !needsInvisibleOrFullwidthNormalizeSlow3305(s, firstSpecial) {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
 	n := len(s)
-	b.WriteString(s[:firstNonASCII])
-	for i := firstNonASCII; i < n; {
+	b.WriteString(s[:firstSpecial])
+	for i := firstSpecial; i < n; {
 		if s[i] < 0x80 {
+			if isNonWhitespaceASCIICtrl3338(s[i]) {
+				i++
+				continue
+			}
 			asciiStart := i
 			i++
-			for i < n && s[i] < 0x80 {
+			for i < n && s[i] < 0x80 && !isNonWhitespaceASCIICtrl3338(s[i]) {
 				i++
 			}
 			b.WriteString(s[asciiStart:i])
@@ -524,6 +411,10 @@ func normalizeInvisibleAndFullwidthWithMap3305(s string) (normalized string, ori
 	n := len(s)
 	for i := 0; i < n; {
 		if s[i] < 0x80 {
+			if isNonWhitespaceASCIICtrl3338(s[i]) {
+				i++
+				continue
+			}
 			b.WriteByte(s[i])
 			origStart = append(origStart, i)
 			origEnd = append(origEnd, i+1)
@@ -582,19 +473,7 @@ func normalizeInvisibleAndFullwidthWithMap3305(s string) (normalized string, ori
 // "QUtJQTAwMDBU\u2028RVNURkFLRTk5\u2028OTk=") are reassembled cleanly by
 // standalone and multiline Base64 scanners.
 func normalizeUnicodeLineSeparatorsToNewline3305(s string) (string, bool) {
-	hasLineSep := false
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x80 {
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if isUnicodeLineSeparatorRune3305(r) {
-			hasLineSep = true
-			break
-		}
-		i += size - 1
-	}
-	if !hasLineSep {
+	if !strings.Contains(s, "\xc2\x85") && !strings.Contains(s, "\xe2\x80\xa8") && !strings.Contains(s, "\xe2\x80\xa9") {
 		return "", false
 	}
 	var b strings.Builder
@@ -602,9 +481,13 @@ func normalizeUnicodeLineSeparatorsToNewline3305(s string) (string, bool) {
 	n := len(s)
 	for i := 0; i < n; {
 		if s[i] < 0x80 {
+			if isNonWhitespaceASCIICtrl3338(s[i]) {
+				i++
+				continue
+			}
 			asciiStart := i
 			i++
-			for i < n && s[i] < 0x80 {
+			for i < n && s[i] < 0x80 && !isNonWhitespaceASCIICtrl3338(s[i]) {
 				i++
 			}
 			b.WriteString(s[asciiStart:i])

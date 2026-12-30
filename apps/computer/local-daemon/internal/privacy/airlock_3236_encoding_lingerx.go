@@ -223,12 +223,19 @@ func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *
 }
 
 // needsInvisibleOrFullwidthNormalize returns false with zero allocations for
-// all pure-ASCII strings and for non-ASCII strings without invisible format
+// all clean ASCII strings and for non-ASCII strings without invisible format/C1
 // runes, confusables, or ASCII-adjacent spacing combining marks.
 func needsInvisibleOrFullwidthNormalize(s string) bool {
+	if len(s) >= simdNormalizeCheckMinBytes3338 && isAllCleanASCIIAndWS3338(s) {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+		c := s[i]
+		if c >= 0x80 {
 			return needsInvisibleOrFullwidthNormalizeSlow3305(s, i)
+		}
+		if isNonWhitespaceASCIICtrl3338(c) {
+			return true
 		}
 	}
 	return false
@@ -512,8 +519,7 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	}
 	nonWS := 0
 	lineCount := 0
-	firstLineLen := 0
-	uniformNarrow := true
+	maxLineLen := 0
 	allOrdinaryProse := true
 	allWordOrIdent := true
 	hasPadOrStdSym := false
@@ -541,13 +547,8 @@ func looksLikeStandaloneBase643236(raw string) bool {
 		if sawPad {
 			return false
 		}
-		if lineCount == 0 {
-			firstLineLen = len(line)
-			if firstLineLen != 1 && firstLineLen != 2 {
-				uniformNarrow = false
-			}
-		} else if uniformNarrow && len(line) != firstLineLen && (start <= len(trimmed) || len(line) > firstLineLen) {
-			uniformNarrow = false
+		if len(line) > maxLineLen {
+			maxLineLen = len(line)
 		}
 		padInLine := 0
 		for i := 0; i < len(line); i++ {
@@ -583,6 +584,7 @@ func looksLikeStandaloneBase643236(raw string) bool {
 		}
 		if !isOrdinaryProseWord(line) && !isAllUpperASCIIWord(line) &&
 			!isUpperSnakeCaseIdentifier(line) &&
+			!isSafeSnakeCaseCodeIdentifier3305(line) &&
 			!(isLowercaseBenignPathSlug(line) && !hasEdgeOrConsecutiveSlugSep(line)) &&
 			!isCamelCaseCodeIdentifier(line) {
 			allWordOrIdent = false
@@ -592,7 +594,7 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	if nonWS < 12 {
 		return false
 	}
-	narrowStack := uniformNarrow && ((firstLineLen == 1 && lineCount >= 12) || (firstLineLen == 2 && lineCount >= 8))
+	narrowStack := maxLineLen <= 3 && lineCount >= 8 && nonWS >= 12
 	if lineCount > 1 && !narrowStack && (!hasMixedSignal || allOrdinaryProse || (allWordOrIdent && !hasPadOrStdSym)) {
 		return false
 	}
@@ -600,27 +602,43 @@ func looksLikeStandaloneBase643236(raw string) bool {
 }
 
 // appendMultilineWrappedBase64Slots scans multi-line strings (including
-// prose-prefixed or space/tab-indented wrapped base64 blocks) for contiguous
-// runs of >=2 base64 lines, joining and decoding each run with bounded budgets.
+// prose-prefixed, space/tab-indented, Markdown blockquote '> '-prefixed, and
+// blank-line-separated wrapped base64 blocks) for runs of >=2 base64 lines,
+// joining and decoding each run with bounded budgets.
 func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if !strings.ContainsAny(raw, "\r\n") {
 		return
 	}
+	scanMultilineWrappedBase64Pass3338(raw, false, depth, trusted, slots)
+	if strings.Contains(raw, "\n\n") || strings.Contains(raw, "\r\n\r\n") || strings.Contains(raw, ">\n>") || strings.Contains(raw, ">\r\n>") {
+		scanMultilineWrappedBase64Pass3338(raw, true, depth, trusted, slots)
+	}
+}
+
+func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	var run []string
 	runBytes := 0
 	runsChecked := 0
+	consecBlanks := 0
+	bridgedBlank := false
+	runQuoted := false
 
 	flushRun := func() {
 		if len(run) < 2 {
 			run = run[:0]
 			runBytes = 0
+			consecBlanks = 0
+			bridgedBlank = false
 			return
 		}
 		lines := run
 		totalLen := runBytes
+		hadBlank := bridgedBlank
 		run = run[:0]
 		runBytes = 0
+		consecBlanks = 0
+		bridgedBlank = false
 
 		allOrdinaryProse := true
 		allWordOrSnake := true
@@ -631,6 +649,7 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			}
 			if !isOrdinaryProseWord(ln) && !isAllUpperASCIIWord(ln) &&
 				!isUpperSnakeCaseIdentifier(ln) &&
+				!isSafeSnakeCaseCodeIdentifier3305(ln) &&
 				!(isLowercaseBenignPathSlug(ln) && !hasEdgeOrConsecutiveSlugSep(ln)) &&
 				!isCamelCaseCodeIdentifier(ln) {
 				allWordOrSnake = false
@@ -639,7 +658,7 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 				hasPadOrStdSym = true
 			}
 		}
-		if allOrdinaryProse && !isNarrowUniformBase64Stack3305(lines) {
+		if allOrdinaryProse && !isNarrowBase64Stack3338(lines, totalLen) {
 			return
 		}
 		if totalLen > maxEncoded {
@@ -669,10 +688,11 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
 			return
 		}
-		// For non-text binary decoded from a multi-line run, arm the Strict
-		// auto-block tracker when the run has wrapped-base64 structure
-		// (including narrow uniform line widths 2/3/4/6 and uneven >=40B wraps)
-		// while preserving stacked benign code identifiers.
+		// Avoid false-blocking two unrelated paragraphs bridged across a blank
+		// line when the second paragraph is an ordinary prose word without '='.
+		if hadBlank && len(lines) == 2 && !hasPadOrStdSym && isOrdinaryProseWord(lines[1]) {
+			return
+		}
 		runTrusted := opaqueTokenChecker(nil)
 		if shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) {
 			runTrusted = trusted
@@ -692,7 +712,20 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			start += nl + 1
 		}
 		trimmed := strings.Trim(line, " \t\r")
-		if trimmed == "" || !isCompactBase64Token(trimmed) {
+		trimmed, quoted := stripMarkdownQuotePrefix3338(trimmed)
+		if trimmed == "" {
+			if allowBlankLines && len(run) > 0 && consecBlanks < 2 && (!quoted || runQuoted) {
+				consecBlanks++
+				bridgedBlank = true
+				continue
+			}
+			flushRun()
+			continue
+		}
+		if len(run) > 0 && quoted != runQuoted {
+			flushRun()
+		}
+		if !isCompactBase64Token(trimmed) {
 			flushRun()
 			continue
 		}
@@ -700,10 +733,15 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			flushRun()
 			continue
 		}
-		if isUUIDShapeStrict(trimmed) || isGitSHAShape(trimmed) || isPureHexString(trimmed) || isDatedProtocolTag(trimmed) {
+		if isUUIDShapeStrict(trimmed) || isGitSHAShape(trimmed) || isPureHexString(trimmed) || isDatedProtocolTag(trimmed) ||
+			(allowBlankLines && (isKnownProviderIDPrefixToken(trimmed) || isSafeSnakeCaseCodeIdentifier3305(trimmed) || isCamelCaseCodeIdentifier(trimmed))) {
 			flushRun()
 			continue
 		}
+		if len(run) == 0 {
+			runQuoted = quoted
+		}
+		consecBlanks = 0
 		run = append(run, trimmed)
 		runBytes += len(trimmed)
 		if strings.HasSuffix(trimmed, "=") {

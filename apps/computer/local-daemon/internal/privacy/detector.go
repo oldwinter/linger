@@ -260,89 +260,91 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 		}
 		atom := input[start:i]
 
-		// 1. Known API key prefixes & JWTs (matching internal/provider/redact/sanitize.go).
-		if cat, label, risk := classifyKnownToken(atom); cat != "" {
-			trimmed := strings.TrimRight(atom, ".")
-			findings = append(findings, Finding{
-				Start:      start,
-				End:        start + len(trimmed),
-				Category:   cat,
-				Label:      label,
-				Value:      trimmed,
-				Risk:       risk,
-				Confidence: 1.0,
-				Source:     SourceDeterministic,
-			})
-		} else if enableHighEntropy && len(atom) >= minEntropyLen && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
-			trimmed := strings.TrimRight(atom, ".")
-			findings = append(findings, Finding{
-				Start:      start,
-				End:        start + len(trimmed),
-				Category:   CategorySecret,
-				Label:      "HIGH_ENTROPY_SECRET",
-				Value:      trimmed,
-				Risk:       RiskHigh,
-				Confidence: 0.85,
-				Source:     SourceDeterministic,
-			})
-		} else if len(atom) >= 12 {
-			if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
-				findings = append(findings, dotFindings...)
-			} else if len(atom) >= 16 {
-				if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
-					findings = append(findings, embeddedFindings...)
-				}
-			}
-		}
-
-		// 2. Bearer / Basic auth tokens (capture only the credential value).
-		if (len(atom) == 6 && strings.EqualFold(atom, "Bearer")) || (len(atom) == 5 && strings.EqualFold(atom, "Basic")) {
-			at := skipHorizontalSpace(input, i)
-			end := scanValueEnd(input, at)
-			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
+		if len(atom) >= 5 {
+			// 1. Known API key prefixes & JWTs (matching internal/provider/redact/sanitize.go).
+			if cat, label, risk := classifyKnownToken(atom); cat != "" {
+				trimmed := strings.TrimRight(atom, ".")
 				findings = append(findings, Finding{
-					Start:      at,
-					End:        end,
-					Category:   CategoryBearerToken,
-					Label:      strings.ToUpper(atom) + "_TOKEN",
-					Value:      input[at:end],
-					Risk:       RiskHigh,
-					Confidence: 0.98,
+					Start:      start,
+					End:        start + len(trimmed),
+					Category:   cat,
+					Label:      label,
+					Value:      trimmed,
+					Risk:       risk,
+					Confidence: 1.0,
 					Source:     SourceDeterministic,
 				})
+			} else if enableHighEntropy && len(atom) >= minEntropyLen && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
+				trimmed := strings.TrimRight(atom, ".")
+				findings = append(findings, Finding{
+					Start:      start,
+					End:        start + len(trimmed),
+					Category:   CategorySecret,
+					Label:      "HIGH_ENTROPY_SECRET",
+					Value:      trimmed,
+					Risk:       RiskHigh,
+					Confidence: 0.85,
+					Source:     SourceDeterministic,
+				})
+			} else if len(atom) >= 12 {
+				if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
+					findings = append(findings, dotFindings...)
+				} else if len(atom) >= 16 {
+					if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
+						findings = append(findings, embeddedFindings...)
+					}
+				}
 			}
-		}
 
-		// 3. Named credential assignments (JSON, env, shell, headers).
-		if len(atom) >= 6 {
-			at := i
-			if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
-				at++
+			// 2. Bearer / Basic auth tokens (capture only the credential value).
+			if (len(atom) == 6 && strings.EqualFold(atom, "Bearer")) || (len(atom) == 5 && strings.EqualFold(atom, "Basic")) {
+				at := skipHorizontalSpace(input, i)
+				end := scanValueEnd(input, at)
+				if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
+					findings = append(findings, Finding{
+						Start:      at,
+						End:        end,
+						Category:   CategoryBearerToken,
+						Label:      strings.ToUpper(atom) + "_TOKEN",
+						Value:      input[at:end],
+						Risk:       RiskHigh,
+						Confidence: 0.98,
+						Source:     SourceDeterministic,
+					})
+				}
 			}
-			at = skipHorizontalSpace(input, at)
-			if at < len(input) && (input[at] == ':' || input[at] == '=') && isCredentialFieldName(atom) {
-				at = skipHorizontalSpace(input, at+1)
-				valStart, valEnd := extractAssignedValue(input, at)
-				if valEnd-valStart >= 6 {
-					val := input[valStart:valEnd]
-					if !strings.HasPrefix(val, "{{") && !strings.HasPrefix(val, "[REDACTED") && !isBenignPlaceholderWord(val) {
-						findings = append(findings, Finding{
-							Start:      valStart,
-							End:        valEnd,
-							Category:   CategorySecret,
-							Label:      "CREDENTIAL_ASSIGNMENT",
-							Value:      val,
-							Risk:       RiskHigh,
-							Confidence: 0.92,
-							Source:     SourceDeterministic,
-						})
+
+			// 3. Named credential assignments (JSON, env, shell, headers).
+			if len(atom) >= 6 {
+				at := i
+				if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
+					at++
+				}
+				at = skipHorizontalSpace(input, at)
+				if at < len(input) && (input[at] == ':' || input[at] == '=') && isCredentialFieldName(atom) {
+					at = skipHorizontalSpace(input, at+1)
+					valStart, valEnd := extractAssignedValue(input, at)
+					if valEnd-valStart >= 6 {
+						val := input[valStart:valEnd]
+						if !strings.HasPrefix(val, "{{") && !strings.HasPrefix(val, "[REDACTED") && !isBenignPlaceholderWord(val) {
+							findings = append(findings, Finding{
+								Start:      valStart,
+								End:        valEnd,
+								Category:   CategorySecret,
+								Label:      "CREDENTIAL_ASSIGNMENT",
+								Value:      val,
+								Risk:       RiskHigh,
+								Confidence: 0.92,
+								Source:     SourceDeterministic,
+							})
+						}
 					}
 				}
 			}
 		}
 
 		// 4. URL userinfo credentials (scheme://user:pass@host).
-		if strings.HasPrefix(input[i:], "://") {
+		if i+2 < len(input) && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/' {
 			at := i + 3
 			end := at
 			for end < len(input) && !strings.ContainsRune("/\r\n\t ?#\"'<>}", rune(input[end])) {
@@ -705,7 +707,7 @@ func detectSSNs(input string) []Finding {
 }
 
 func detectCNResidentIDs(input string) []Finding {
-	if !hasConsecutiveDigits(input, 17) {
+	if !hasCNResidentIDDigitCandidate3338(input) {
 		return nil
 	}
 	matches := cnResidentIDPattern.FindAllStringIndex(input, -1)

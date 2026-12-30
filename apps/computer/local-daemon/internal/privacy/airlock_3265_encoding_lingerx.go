@@ -111,7 +111,8 @@ func isStrictOpaqueShortRawURLBinary3265(compact string, decoded []byte) bool {
 	if isPureHexString(compact) || isPureHexOrHyphenHex(compact) || isLowercasePrefixHexID(compact) ||
 		isAllUpperASCIIWord(compact) ||
 		(isLowercaseBenignPathSlug(compact) && !hasEdgeOrConsecutiveSlugSep(compact)) ||
-		isUpperSnakeCaseIdentifier(compact) || allASCIIBase10(compact) ||
+		(isUpperSnakeCaseIdentifier(compact) && !hasUpperSnakeExplicitBinary3338(decoded)) ||
+		allASCIIBase10(compact) ||
 		isCamelCaseCodeIdentifier(compact) {
 		return false
 	}
