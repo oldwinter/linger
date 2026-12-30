@@ -91,7 +91,7 @@ describe("LibraryTrashDrawer mutation races", () => {
     fireEvent.click(restore);
     await waitFor(() => expect(calls).toBe(1));
 
-    release?.();
+    release?.(teamHubErrorResponse(500, "INTERNAL", "restore failed upstream"));
     const alert = await within(drawer).findByRole("alert");
     expect(alert).not.toHaveTextContent("TypeError");
     expect(alert).not.toHaveTextContent("Cannot read properties of null");
