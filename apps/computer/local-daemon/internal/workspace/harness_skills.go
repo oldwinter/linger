@@ -94,8 +94,9 @@ func harnessSkillRootSpecs(runtimeType, userHome, piAgentDir string) []harnessSk
 
 // DiscoverHarnessSkills reads user-owned Skill trees for a Runtime harness
 // without importing their files. Hidden directories are skipped, symlink
-// escapes outside the allowed Skill roots or non-regular SKILL.md targets are
-// rejected, and valid cross-root links are deduplicated by canonical path.
+// escapes outside the allowed Skill roots or non-regular/hard-linked SKILL.md
+// targets are rejected, and valid cross-root links are deduplicated by
+// canonical path.
 func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessSkill, error) {
 	specs := harnessSkillRootSpecs(runtimeType, userHome, piAgentDir)
 	if len(specs) == 0 {
@@ -171,8 +172,8 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if !ok {
 				continue
 			}
-			meta, ok := parseSkillFrontmatter(raw)
-			if !ok || !safeSkillDiscoveryComponent(meta.Name) {
+			metaName, metaDesc, ok := ParseHarnessSkillManifest(raw)
+			if !ok {
 				continue
 			}
 			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
@@ -184,8 +185,8 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			}
 			seen[canonicalManifest] = true
 			result = append(result, HarnessSkill{
-				Name:        meta.Name,
-				Description: meta.Description,
+				Name:        metaName,
+				Description: metaDesc,
 				Path:        canonicalManifest,
 				Source:      source,
 				Enabled:     true,
@@ -219,6 +220,20 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 	return false
 }
 
+// ParseHarnessSkillManifest validates and parses raw SKILL.md bytes using the
+// exact 64 KiB size cap, frontmatter parser, and Skill component rules
+// enforced by DiscoverHarnessSkills.
+func ParseHarnessSkillManifest(raw []byte) (name, description string, ok bool) {
+	if len(raw) == 0 || len(raw) > 64*1024 {
+		return "", "", false
+	}
+	meta, valid := parseSkillFrontmatter(raw)
+	if !valid || !safeSkillDiscoveryComponent(meta.Name) {
+		return "", "", false
+	}
+	return meta.Name, meta.Description, true
+}
+
 func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
 	dirRoot, err := openSkillRoot(canonicalDir)
 	if err != nil {
@@ -248,6 +263,9 @@ func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error)
 	defer file.Close()
 	statInfo, err := file.Stat()
 	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 || !os.SameFile(info, statInfo) {
+		return nil, false, nil
+	}
+	if err := verifySingleLinkFile(file); err != nil {
 		return nil, false, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))

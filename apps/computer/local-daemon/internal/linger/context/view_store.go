@@ -1142,7 +1142,7 @@ func (s *ViewStore) fetchManifest(ctx context.Context, request ViewRequest, sour
 		}
 	}
 	for _, skill := range manifest.Skills {
-		if !packageNamePattern.MatchString(skill.PackageName) || len(skill.PackageName) > 64 ||
+		if !validSkillPackageName(skill.PackageName) ||
 			!manifestIDPattern.MatchString(skill.ManifestID) || !viewDigestPattern.MatchString(skill.PackageSHA256) {
 			return View{}, nil, errors.New("Context View manifest Skill is invalid")
 		}

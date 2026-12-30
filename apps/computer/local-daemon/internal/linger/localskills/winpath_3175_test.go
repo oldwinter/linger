@@ -24,7 +24,7 @@ func TestReservedWindowsDOSDeviceNamesValidation(t *testing.T) {
 		"CON.txt", "con.txt", "nul.md", "NUL.a.b", "CON .txt", "PRN  .md", "aux.tar.gz", "COM1.sh", "LPT9.json",
 		"CON ", "CON.", "CON . ", "CON:ads",
 	}
-	for i := 1; i <= 9; i++ {
+	for i := 0; i <= 9; i++ {
 		reservedSegments = append(reservedSegments,
 			fmt.Sprintf("COM%d", i), fmt.Sprintf("com%d", i),
 			fmt.Sprintf("LPT%d", i), fmt.Sprintf("lpt%d", i),
@@ -39,9 +39,9 @@ func TestReservedWindowsDOSDeviceNamesValidation(t *testing.T) {
 
 	rejectedRelPaths := []string{
 		"CON", "con", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-		"references/CON", "references/con.txt", "references/NUL.a.b", "references/CON .txt",
+		"COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		"CONIN", "CONOUT", "references/CON", "references/con.txt", "references/NUL.a.b", "references/CON .txt",
 		"references/nul.md", "scripts/com1.sh", "assets/lpt9.json",
 		"references/CON/notes.md", "references/aux.dir/readme.md",
 	}
@@ -54,10 +54,10 @@ func TestReservedWindowsDOSDeviceNamesValidation(t *testing.T) {
 	}
 
 	rejectedPkgNames := []string{
-		"con", "prn", "aux", "nul",
-		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-		"CON", "PRN", "AUX", "NUL", "COM1", "LPT9",
+		"con", "prn", "aux", "nul", "conin", "conout",
+		"com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+		"CON", "PRN", "AUX", "NUL", "COM0", "COM1", "LPT0", "LPT9",
 	}
 	for _, pkg := range rejectedPkgNames {
 		if validPackageName(pkg) {
@@ -68,10 +68,10 @@ func TestReservedWindowsDOSDeviceNamesValidation(t *testing.T) {
 	allowedRelPaths := []string{
 		"SKILL.md",
 		"console.md", "connect.txt", "null.json",
-		"com0.txt", "com10.txt", "lpt0.txt", "lpt10.txt",
+		"com10.txt", "lpt10.txt",
 		"aux_helper.md", "normal skill/notes.md",
 		"references/console.md", "references/connect.txt", "references/null.json",
-		"references/com0.txt", "references/com10.txt", "references/lpt0.txt", "references/lpt10.txt",
+		"references/com10.txt", "references/lpt10.txt",
 		"references/aux_helper.md", "references/normal skill/notes.md",
 	}
 	for _, rel := range allowedRelPaths {
@@ -81,7 +81,7 @@ func TestReservedWindowsDOSDeviceNamesValidation(t *testing.T) {
 	}
 
 	allowedPkgNames := []string{
-		"console", "connect", "null", "com0", "com10", "lpt0", "lpt10", "aux-helper", "sub",
+		"console", "connect", "null", "com10", "lpt10", "aux-helper", "sub",
 	}
 	for _, pkg := range allowedPkgNames {
 		if !validPackageName(pkg) {
@@ -148,9 +148,7 @@ func TestCatalogRejectsReservedDOSDeviceSkillsZeroLeakOnUnix(t *testing.T) {
 		"references/console.md",
 		"references/connect.txt",
 		"references/null.json",
-		"references/com0.txt",
 		"references/com10.txt",
-		"references/lpt0.txt",
 		"references/lpt10.txt",
 		"references/aux_helper.md",
 		"references/normal skill/notes.md",
@@ -221,7 +219,7 @@ func TestCatalogRejectsReservedDOSDeviceSkillsZeroLeakOnUnix(t *testing.T) {
 	pkgCmd := testPackageCommand(now, "codex", "console")
 	pkgCmd.ExpectedPackageSHA256 = safe.PackageSHA256
 	packaged := handleOutcome[packagedOutcome](t, catalog, pkgCmd)
-	if packaged.Outcome != wire.OutcomeSucceeded || packaged.FileCount != 10 {
-		t.Fatalf("package(console) = %+v, want succeeded with 10 files", packaged)
+	if packaged.Outcome != wire.OutcomeSucceeded || packaged.FileCount != 8 {
+		t.Fatalf("package(console) = %+v, want succeeded with 8 files", packaged)
 	}
 }

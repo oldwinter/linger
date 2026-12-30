@@ -57,8 +57,7 @@ func TestWin11ExtendedDOSDeviceNamesValidation(t *testing.T) {
 
 	benignSegments := []string{
 		"console.md", "null.md", "com10.txt", "lpt10.txt",
-		"conin", "conin.md", "conout", "conout.txt",
-		"com0", "com0.txt", "lpt0", "lpt0.txt",
+		"conin_log", "conin_log.md", "conout_log", "conout_log.txt",
 		"com11", "aux1", "conin$x", "conout$1",
 		"com\u00b0", "com\u00b4", "com\u00b90",
 	}
@@ -74,8 +73,7 @@ func TestWin11ExtendedDOSDeviceNamesValidation(t *testing.T) {
 	allowedRelPaths := []string{
 		"references/console.md", "references/null.md",
 		"references/com10.txt", "references/lpt10.txt",
-		"references/conin.md", "references/conout.txt",
-		"references/com0.txt", "references/lpt0.txt",
+		"references/conin_log.md", "references/conout_log.txt",
 		"references/com11.txt", "references/aux1.md",
 	}
 	for _, rel := range allowedRelPaths {
@@ -137,18 +135,16 @@ func TestCatalogRejectsWin11ExtendedDOSDeviceSkillsZeroLeakOnUnix(t *testing.T) 
 		writeSkillFile(t, filepath.Join(root, "has-com1-ref", "references", "COM\u00b9"),
 			"superscript com1 payload\n", 0o600)
 
-		benignDir := filepath.Join(root, "conin")
+		benignDir := filepath.Join(root, "conin-log")
 		writeSkillFile(t, filepath.Join(benignDir, "SKILL.md"),
-			"---\nname: conin\ndescription: Benign conin lookalike skill\n---\n", 0o600)
+			"---\nname: conin-log\ndescription: Benign conin-log lookalike skill\n---\n", 0o600)
 		for _, rel := range []string{
 			"references/console.md",
 			"references/null.md",
 			"references/com10.txt",
 			"references/lpt10.txt",
-			"references/conin.md",
-			"references/conout.txt",
-			"references/com0.txt",
-			"references/lpt0.txt",
+			"references/conin_log.md",
+			"references/conout_log.txt",
 			"references/com11.txt",
 			"references/aux1.md",
 		} {
@@ -184,9 +180,9 @@ func TestCatalogRejectsWin11ExtendedDOSDeviceSkillsZeroLeakOnUnix(t *testing.T) 
 		for _, item := range scanned.Items {
 			byName[item.Name] = item
 		}
-		benign, ok := byName["conin"]
+		benign, ok := byName["conin-log"]
 		if !ok || benign.Importability != "ready" || benign.NativeEnabled == nil || !*benign.NativeEnabled {
-			t.Fatalf("runtime=%s benign skill conin = %+v, want ready", rt, benign)
+			t.Fatalf("runtime=%s benign skill conin-log = %+v, want ready", rt, benign)
 		}
 		for _, badName := range append(append([]string(nil), extendedDevices...), "has-conin-ref", "has-conout-ref", "has-com1-ref") {
 			got, exists := byName[badName]
@@ -207,11 +203,11 @@ func TestCatalogRejectsWin11ExtendedDOSDeviceSkillsZeroLeakOnUnix(t *testing.T) 
 			}
 		}
 
-		pkgCmd := testPackageCommand(now, rt, "conin")
+		pkgCmd := testPackageCommand(now, rt, "conin-log")
 		pkgCmd.ExpectedPackageSHA256 = benign.PackageSHA256
 		packaged := handleOutcome[packagedOutcome](t, catalog, pkgCmd)
-		if packaged.Outcome != wire.OutcomeSucceeded || packaged.FileCount != 11 {
-			t.Fatalf("runtime=%s package(conin) = %+v, want succeeded with 11 files", rt, packaged)
+		if packaged.Outcome != wire.OutcomeSucceeded || packaged.FileCount != 9 {
+			t.Fatalf("runtime=%s package(conin-log) = %+v, want succeeded with 9 files", rt, packaged)
 		}
 	}
 }
