@@ -24,6 +24,7 @@ import {
   probeDynamicGitConfigOverrides,
   verifyConfinedGitTopLevel,
 } from "./git-hardening.js";
+import { validateRepoLocalCoreWorktree } from "./git-hardening-worktree.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import {
   discoverWorkspaceRoots,
@@ -54,10 +55,16 @@ function initRepoWithFiles(
   baseDir: string,
   name: string,
   files: Readonly<Record<string, string>>,
+  separateGitDir?: string,
 ): string {
   const repoDir = path.join(baseDir, name);
-  mkdirSync(repoDir, { recursive: true });
-  runSetupGit(repoDir, ["init", "-b", "main"]);
+  mkdirSync(separateGitDir ? baseDir : repoDir, { recursive: true });
+  runSetupGit(
+    separateGitDir ? baseDir : repoDir,
+    separateGitDir
+      ? ["init", "-b", "main", `--separate-git-dir=${separateGitDir}`, repoDir]
+      : ["init", "-b", "main"],
+  );
   runSetupGit(repoDir, ["config", "commit.gpgsign", "false"]);
   for (const [relPath, content] of Object.entries(files)) {
     const absPath = path.join(repoDir, relPath);
@@ -272,6 +279,32 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     }
   }
 
+  async function expectInspect403(
+    repoDir: string,
+    id: string,
+    diffPath?: string,
+  ): Promise<void> {
+    expect(
+      await inspectWorkspaceGit(
+        makeWorkspaceRoot(repoDir, id),
+        diffPath ? { diffPath } : {},
+      ),
+      id,
+    ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+  }
+
+  async function discoverSingleWorkspace(
+    targetPath: string,
+  ): Promise<ResolvedWorkspaceRoot> {
+    const roots = await discoverWorkspaceRoots({
+      getConfiguredRoots: () => [{ path: targetPath, source: "herdr" }],
+    });
+    expect(roots).toHaveLength(1);
+    return roots[0]!;
+  }
+  const discoverSingleRoot = async (targetPath: string) =>
+    (await discoverSingleWorkspace(targetPath)).rootReal;
+
   it("Group 1: blocks malicious absolute core.worktree (/etc, external dir, symlink, .git, and duplicate entries) with 403 UNSAFE_GIT_CONFIG and zero leak", async () => {
     const baseDir = makeTempDir("linger-3438-abs-");
     const { bridge, port } = await startHerdrBridge(
@@ -321,20 +354,14 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     });
     symlinkSync(victimOutside, path.join(symRepo, "link-out"));
     runSetupGit(symRepo, ["config", "core.worktree", "../link-out"]);
-    expect(
-      await inspectWorkspaceGit(makeWorkspaceRoot(symRepo, "ws_sym"), {
-        diffPath: "notes.txt",
-      }),
-    ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+    await expectInspect403(symRepo, "ws_sym", "notes.txt");
 
     // 1d. core.worktree = . (resolves to .git internal metadata directory)
     const dotGitRepo = initRepoWithFiles(baseDir, "repo-dotgit-wt", {
       config: "placeholder\n",
     });
     runSetupGit(dotGitRepo, ["config", "core.worktree", "."]);
-    expect(
-      await inspectWorkspaceGit(makeWorkspaceRoot(dotGitRepo, "ws_dotgit"), {}),
-    ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+    await expectInspect403(dotGitRepo, "ws_dotgit");
 
     // 1e. Duplicate core.worktree entries (first malicious /etc, second benign ..) fail closed
     const dupRepo = initRepoWithFiles(baseDir, "repo-dup-wt", {
@@ -345,11 +372,7 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "\n[core]\n\tworktree = /etc\n\tworktree = ..\n",
       { flag: "a" },
     );
-    expect(
-      await inspectWorkspaceGit(makeWorkspaceRoot(dupRepo, "ws_dup"), {
-        diffPath: "passwd",
-      }),
-    ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+    await expectInspect403(dupRepo, "ws_dup", "passwd");
 
     // 1f. Empty, nonexistent, and regular-file core.worktree values fail closed
     for (const [slug, wtVal] of [
@@ -361,10 +384,7 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
         "notes.txt": "placeholder\n",
       });
       runSetupGit(badRepo, ["config", "core.worktree", wtVal]);
-      expect(
-        await inspectWorkspaceGit(makeWorkspaceRoot(badRepo, `ws_${slug}`), {}),
-        `bad core.worktree (${slug})`,
-      ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+      await expectInspect403(badRepo, `ws_${slug}`);
     }
 
     // 1g. Malicious bare/standalone gitdir with core.worktree pointing to /etc or victim-outside fails closed
@@ -380,10 +400,9 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
         `\n[core]\n\tworktree = ${target}\n`,
         { flag: "a" },
       );
-      expect(
-        await probeDynamicGitConfigOverrides(bareDir),
-        `bare gitdir core.worktree (${slug})`,
-      ).toMatchObject({ ok: false });
+      expect(await probeDynamicGitConfigOverrides(bareDir), slug).toMatchObject(
+        { ok: false },
+      );
     }
   });
 
@@ -401,20 +420,33 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "utf8",
     );
 
+    const blockAll = (
+      repoDir: string,
+      diffPath: string,
+      secretNeedles: readonly string[],
+      label: string,
+    ) =>
+      assertAllSurfacesBlocked403({
+        baseDir,
+        repoDir,
+        diffPath,
+        secretNeedles,
+        herdrPort: port,
+        herdrToken: bridge.token(),
+        label,
+      });
+
     // 2a. Relative core.worktree = ../../.ssh in .git/config
     const relSshRepo = initRepoWithFiles(baseDir, "repo-rel-ssh", {
       config: "placeholder-ssh-config\n",
     });
     runSetupGit(relSshRepo, ["config", "core.worktree", "../../.ssh"]);
-    await assertAllSurfacesBlocked403({
-      baseDir,
-      repoDir: relSshRepo,
-      diffPath: "config",
-      secretNeedles: ["prod-bastion", "prod_ed25519"],
-      herdrPort: port,
-      herdrToken: bridge.token(),
-      label: "rel_ssh",
-    });
+    await blockAll(
+      relSshRepo,
+      "config",
+      ["prod-bastion", "prod_ed25519"],
+      "rel_ssh",
+    );
 
     // 2b. extensions.worktreeConfig = true + .git/config.worktree setting core.worktree = ../../.ssh
     const wtCfgRepo = initRepoWithFiles(baseDir, "repo-wtcfg-ssh", {
@@ -424,17 +456,13 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     writeFileSync(
       path.join(wtCfgRepo, ".git", "config.worktree"),
       "[core]\n\tworktree = ../../.ssh\n",
-      "utf8",
     );
-    await assertAllSurfacesBlocked403({
-      baseDir,
-      repoDir: wtCfgRepo,
-      diffPath: "config",
-      secretNeedles: ["prod-bastion", "prod_ed25519"],
-      herdrPort: port,
-      herdrToken: bridge.token(),
-      label: "worktree_config_ssh",
-    });
+    await blockAll(
+      wtCfgRepo,
+      "config",
+      ["prod-bastion", "prod_ed25519"],
+      "worktree_config_ssh",
+    );
 
     // 2c. In-repo include.path setting core.worktree = ../../.ssh (and /etc)
     const incSshRepo = initRepoWithFiles(baseDir, "repo-inc-ssh", {
@@ -446,15 +474,12 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "\n[include]\n\tpath = ../evil.gitconfig\n",
       { flag: "a" },
     );
-    await assertAllSurfacesBlocked403({
-      baseDir,
-      repoDir: incSshRepo,
-      diffPath: "config",
-      secretNeedles: ["prod-bastion", "prod_ed25519"],
-      herdrPort: port,
-      herdrToken: bridge.token(),
-      label: "include_path_ssh",
-    });
+    await blockAll(
+      incSshRepo,
+      "config",
+      ["prod-bastion", "prod_ed25519"],
+      "include_path_ssh",
+    );
 
     const incEtcRepo = initRepoWithFiles(baseDir, "repo-inc-etc", {
       passwd: "placeholder-passwd\n",
@@ -465,15 +490,7 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "\n[include]\n\tpath = ../nested/evil.gitconfig\n",
       { flag: "a" },
     );
-    await assertAllSurfacesBlocked403({
-      baseDir,
-      repoDir: incEtcRepo,
-      diffPath: "passwd",
-      secretNeedles: ["root:x:0:0"],
-      herdrPort: port,
-      herdrToken: bridge.token(),
-      label: "include_path_etc",
-    });
+    await blockAll(incEtcRepo, "passwd", ["root:x:0:0"], "include_path_etc");
 
     // 2d. Linked worktree with extensions.worktreeConfig = true and worktree-scoped core.worktree = /etc
     const linkedMain = initRepoWithFiles(baseDir, "repo-linked-main", {
@@ -496,17 +513,13 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     writeFileSync(
       path.join(linkedWtGitDir, "config.worktree"),
       "[core]\n\tworktree = /etc\n",
-      "utf8",
     );
-    await assertAllSurfacesBlocked403({
-      baseDir,
-      repoDir: linkedBadWt,
-      diffPath: "passwd",
-      secretNeedles: ["root:x:0:0", "/bin/bash", "/bin/sh"],
-      herdrPort: port,
-      herdrToken: bridge.token(),
-      label: "linked_worktree_config_etc",
-    });
+    await blockAll(
+      linkedBadWt,
+      "passwd",
+      ["root:x:0:0", "/bin/bash", "/bin/sh"],
+      "linked_worktree_config_etc",
+    );
   });
 
   it("Group 3: prevents discoverWorkspaceRoots root escalation to parent-folder or external directories and blocks sibling/parent file reads", async () => {
@@ -538,23 +551,16 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "README.md": "# untrusted child\n",
     });
     runSetupGit(childRepo, ["config", "core.worktree", parentFolder]);
-
-    const discoveredParent = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [{ path: childRepo, source: "herdr" }],
-    });
-    expect(discoveredParent).toHaveLength(1);
-    const childWs = discoveredParent[0]!;
+    const childWs = await discoverSingleWorkspace(childRepo);
     expect(childWs.rootReal).toBe(childRepo);
     expect(childWs.rootReal).not.toBe(realpathSync.native(parentFolder));
-
     for (const target of [
       "sibling-private/api-notes.txt",
       "secret-doc.txt",
       "../sibling-private/api-notes.txt",
       "../secret-doc.txt",
     ]) {
-      const readRes = await readWorkspaceFile(childWs, target);
-      expect(readRes.ok, `readWorkspaceFile(${target}) must fail`).toBe(false);
+      expect((await readWorkspaceFile(childWs, target)).ok, target).toBe(false);
     }
 
     // 3b. child repo sets relative core.worktree = ../.. (parent-folder) and external victim-outside
@@ -562,50 +568,32 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "README.md": "# untrusted rel\n",
     });
     runSetupGit(relParentChild, ["config", "core.worktree", "../.."]);
-    const discoveredRelParent = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [{ path: relParentChild, source: "herdr" }],
-    });
-    expect(discoveredRelParent).toHaveLength(1);
-    expect(discoveredRelParent[0]!.rootReal).toBe(relParentChild);
+    const relParentWs = await discoverSingleWorkspace(relParentChild);
+    expect(relParentWs.rootReal).toBe(relParentChild);
     expect(
-      (
-        await readWorkspaceFile(
-          discoveredRelParent[0]!,
-          "sibling-private/api-notes.txt",
-        )
-      ).ok,
+      (await readWorkspaceFile(relParentWs, "sibling-private/api-notes.txt"))
+        .ok,
     ).toBe(false);
 
     const extChildRepo = initRepoWithFiles(parentFolder, "untrusted-ext", {
       "README.md": "# untrusted ext\n",
     });
     runSetupGit(extChildRepo, ["config", "core.worktree", victimOutside]);
-
-    const discoveredExt = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [{ path: extChildRepo, source: "herdr" }],
-    });
-    expect(discoveredExt).toHaveLength(1);
-    const extWs = discoveredExt[0]!;
+    const extWs = await discoverSingleWorkspace(extChildRepo);
     expect(extWs.rootReal).toBe(extChildRepo);
     expect(extWs.rootReal).not.toBe(realpathSync.native(victimOutside));
-
-    const extRead = await readWorkspaceFile(extWs, "secret-doc.txt");
-    expect(extRead.ok).toBe(false);
+    expect((await readWorkspaceFile(extWs, "secret-doc.txt")).ok).toBe(false);
 
     // 3c. Defense-in-depth Layer 2: verifyConfinedGitTopLevel rejects spoofed parent/external/outer-repo/symlink/hardlink targets directly
-    expect(
-      await verifyConfinedGitTopLevel(
-        childRepo,
-        realpathSync.native(parentFolder),
-      ),
-    ).toBeUndefined();
-    expect(
-      await verifyConfinedGitTopLevel(
-        childRepo,
-        realpathSync.native(victimOutside),
-      ),
-    ).toBeUndefined();
-    expect(await verifyConfinedGitTopLevel(childRepo, "/etc")).toBeUndefined();
+    for (const target of [
+      realpathSync.native(parentFolder),
+      realpathSync.native(victimOutside),
+      "/etc",
+    ]) {
+      expect(
+        await verifyConfinedGitTopLevel(childRepo, target),
+      ).toBeUndefined();
+    }
 
     // Even when parent-folder is itself an outer Git repository, untrusted-child must never escalate to parent-folder.
     const outerParent = initRepoWithFiles(baseDir, "outer-repo-parent", {
@@ -618,14 +606,9 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     expect(
       await verifyConfinedGitTopLevel(innerChild, outerParent),
     ).toBeUndefined();
-    const innerRoots = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [{ path: innerChild, source: "herdr" }],
-    });
-    expect(innerRoots).toHaveLength(1);
-    expect(innerRoots[0]!.rootReal).toBe(innerChild);
-    expect((await readWorkspaceFile(innerRoots[0]!, "secret-doc.txt")).ok).toBe(
-      false,
-    );
+    const innerWs = await discoverSingleWorkspace(innerChild);
+    expect(innerWs.rootReal).toBe(innerChild);
+    expect((await readWorkspaceFile(innerWs, "secret-doc.txt")).ok).toBe(false);
 
     // Symlinked and hardlinked .git pointers must be rejected by verifyConfinedGitTopLevel.
     const fakeGitDir = path.join(baseDir, "fake-gitdir");
@@ -679,14 +662,9 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       expect(normalInspect.data.diff).toContain("version = 2");
     }
     expect(probeSession.probeSpawns).toBe(1);
-
-    const normalRoots = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [
-        { path: path.join(normalRepo, "src"), source: "herdr" },
-      ],
-    });
-    expect(normalRoots).toHaveLength(1);
-    expect(normalRoots[0]!.rootReal).toBe(normalRepo);
+    expect(await discoverSingleRoot(path.join(normalRepo, "src"))).toBe(
+      normalRepo,
+    );
 
     // 4b. Real git submodule checkout (.git/modules/sub/config sets core.worktree = ../../../sub)
     const subSource = initRepoWithFiles(baseDir, "sub-source", {
@@ -711,29 +689,18 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     writeFileSync(
       path.join(subCheckout, "lib.ts"),
       "export const subVal = 2;\n",
-      "utf8",
     );
 
-    const subProbeRoot = await probeDynamicGitConfigOverrides(subCheckout);
-    expect(subProbeRoot.ok).toBe(true);
-    const subProbeNested = await probeDynamicGitConfigOverrides(subNested);
-    expect(subProbeNested.ok).toBe(true);
+    expect((await probeDynamicGitConfigOverrides(subCheckout)).ok).toBe(true);
+    expect((await probeDynamicGitConfigOverrides(subNested)).ok).toBe(true);
 
     const subInspect = await inspectWorkspaceGit(
       makeWorkspaceRoot(subCheckout, "ws_sub"),
       {},
     );
-    expect(subInspect.ok).toBe(true);
-    if (subInspect.ok) {
-      expect(subInspect.data.is_git).toBe(true);
-      expect(subInspect.data.diff).toContain("subVal = 2");
-    }
-
-    const subNestedRoots = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [{ path: subNested, source: "herdr" }],
-    });
-    expect(subNestedRoots).toHaveLength(1);
-    expect(subNestedRoots[0]!.rootReal).toBe(subCheckout);
+    expect(subInspect).toMatchObject({ ok: true, data: { is_git: true } });
+    if (subInspect.ok) expect(subInspect.data.diff).toContain("subVal = 2");
+    expect(await discoverSingleRoot(subNested)).toBe(subCheckout);
 
     const subHerdrResp = await fetch(
       `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(subCheckout)}&include_pr=false`,
@@ -753,27 +720,20 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     ]);
     const linkedWt = realpathSync.native(linkedWtRaw);
     writeFileSync(
-      path.join(linkedWt, "src", "app.ts"),
+      path.join(linkedWt, "src/app.ts"),
       "export const version = 3;\n",
-      "utf8",
     );
     const linkedInspect = await inspectWorkspaceGit(
       makeWorkspaceRoot(linkedWt, "ws_linked"),
       {},
     );
-    expect(linkedInspect.ok).toBe(true);
-    if (linkedInspect.ok) {
-      expect(linkedInspect.data.is_git).toBe(true);
-      expect(linkedInspect.data.branch).toBe("feat/wt-3438");
-      expect(linkedInspect.data.diff).toContain("version = 3");
-    }
-    const linkedRoots = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [
-        { path: path.join(linkedWt, "src"), source: "herdr" },
-      ],
+    expect(linkedInspect).toMatchObject({
+      ok: true,
+      data: { is_git: true, branch: "feat/wt-3438" },
     });
-    expect(linkedRoots).toHaveLength(1);
-    expect(linkedRoots[0]!.rootReal).toBe(linkedWt);
+    if (linkedInspect.ok)
+      expect(linkedInspect.data.diff).toContain("version = 3");
+    expect(await discoverSingleRoot(path.join(linkedWt, "src"))).toBe(linkedWt);
 
     // 4d. Benign explicit core.worktree pointing to repo's own root (absolute and relative ..)
     const selfAbsRepo = initRepoWithFiles(baseDir, "self-abs-wt", {
@@ -781,26 +741,19 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
     });
     runSetupGit(selfAbsRepo, ["config", "core.worktree", selfAbsRepo]);
     writeFileSync(
-      path.join(selfAbsRepo, "src", "index.ts"),
+      path.join(selfAbsRepo, "src/index.ts"),
       "export const self = 2;\n",
-      "utf8",
     );
     const selfAbsInspect = await inspectWorkspaceGit(
       makeWorkspaceRoot(selfAbsRepo, "ws_self_abs"),
       {},
     );
-    expect(selfAbsInspect.ok).toBe(true);
-    if (selfAbsInspect.ok) {
-      expect(selfAbsInspect.data.is_git).toBe(true);
+    expect(selfAbsInspect).toMatchObject({ ok: true, data: { is_git: true } });
+    if (selfAbsInspect.ok)
       expect(selfAbsInspect.data.diff).toContain("self = 2");
-    }
-    const selfAbsRoots = await discoverWorkspaceRoots({
-      getConfiguredRoots: () => [
-        { path: path.join(selfAbsRepo, "src"), source: "herdr" },
-      ],
-    });
-    expect(selfAbsRoots).toHaveLength(1);
-    expect(selfAbsRoots[0]!.rootReal).toBe(selfAbsRepo);
+    expect(await discoverSingleRoot(path.join(selfAbsRepo, "src"))).toBe(
+      selfAbsRepo,
+    );
 
     const selfRelRepo = initRepoWithFiles(baseDir, "self-rel-wt", {
       "README.md": "v1\n",
@@ -816,5 +769,225 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       expect(selfRelInspect.data.is_git).toBe(true);
       expect(selfRelInspect.data.diff).toContain("+v2");
     }
+  });
+
+  it("Group 5: allows benign --separate-git-dir core.worktree and blocks malicious --separate-git-dir, config.worktree, external include.path, and symlink/hardlink origins", async () => {
+    const baseDir = makeTempDir("linger-3438-sep-gitdir-");
+    const { service, bridge, port } = await startHerdrBridge(
+      path.join(baseDir, "wt-state"),
+    );
+    const initSep = (
+      sub: string,
+      files: Readonly<Record<string, string>>,
+      repoName = "repo",
+      dataName = "gitdata",
+    ) => {
+      const dir = sub ? path.join(baseDir, sub) : baseDir;
+      const dataRaw = path.join(dir, dataName);
+      return {
+        repoDir: initRepoWithFiles(dir, repoName, files, dataRaw),
+        gitDataDir: realpathSync.native(dataRaw),
+      };
+    };
+    const blockAll = (
+      repoDir: string,
+      diffPath: string,
+      secretNeedles: readonly string[],
+      label: string,
+    ) =>
+      assertAllSurfacesBlocked403({
+        baseDir,
+        repoDir,
+        diffPath,
+        secretNeedles,
+        herdrPort: port,
+        herdrToken: bridge.token(),
+        label,
+      });
+
+    // 5a. Benign --separate-git-dir + core.worktree = <abs-repo>, linked wt, relative gitdir/origin
+    const { repoDir: sepRepo, gitDataDir: sepData } = initSep("benign", {
+      "src/app.ts": "export const sep = 1;\n",
+    });
+    runSetupGit(sepRepo, ["config", "core.worktree", sepRepo]);
+    writeFileSync(path.join(sepRepo, "src/app.ts"), "export const sep = 2;\n");
+
+    const sepInspect = await inspectWorkspaceGit(
+      makeWorkspaceRoot(sepRepo, "ws_sep_ok"),
+      {},
+    );
+    expect(sepInspect).toMatchObject({ ok: true, data: { is_git: true } });
+    if (sepInspect.ok) expect(sepInspect.data.diff).toContain("sep = 2");
+    expect(await discoverSingleRoot(path.join(sepRepo, "src"))).toBe(sepRepo);
+
+    const sepWt = await service.createWorktree({
+      repo_path: sepRepo,
+      branch: "feat/sep-ok-wt",
+      worktree_root: path.join(baseDir, "benign/worktrees"),
+    });
+    expect(sepWt.ok).toBe(true);
+    if (!sepWt.ok) return;
+    for (const d of [sepRepo, sepWt.data.path]) {
+      expect(
+        await service.inspectStatus(d, { includePr: false }),
+      ).toMatchObject({ ok: true, data: { is_git: true } });
+    }
+    for (const d of [
+      sepRepo,
+      path.join(sepRepo, "src"),
+      sepData,
+      sepWt.data.path,
+    ]) {
+      expect(await probeDynamicGitConfigOverrides(d), d).toMatchObject({
+        ok: true,
+      });
+    }
+
+    // With extensions.worktreeConfig=true, local core.worktree redirects linked worktrees -> 403 on wt.
+    runSetupGit(sepRepo, ["config", "extensions.worktreeConfig", "true"]);
+    expect(await probeDynamicGitConfigOverrides(sepRepo)).toMatchObject({
+      ok: true,
+    });
+    await expectInspect403(sepWt.data.path, "ws_sep_wt_ext_redirect");
+    runSetupGit(sepRepo, ["config", "--unset", "extensions.worktreeConfig"]);
+
+    // Relative gitdir + relative core.worktree + relative file:config origin
+    writeFileSync(path.join(sepRepo, ".git"), "gitdir: ../gitdata\n");
+    runSetupGit(sepRepo, ["config", "core.worktree", "../repo"]);
+    expect(await probeDynamicGitConfigOverrides(sepRepo)).toMatchObject({
+      ok: true,
+    });
+    for (const relOrigin of ["file:config", "file:../gitdata/config"]) {
+      const res = await validateRepoLocalCoreWorktree({
+        cwd: sepRepo,
+        platform: process.platform,
+        env: process.env,
+        timeout: 3_000,
+        execConfigProbe: async () => ({
+          stdout: Buffer.from(
+            `local\0${relOrigin}\0core.worktree\n${sepRepo}\0`,
+          ),
+          stderr: Buffer.alloc(0),
+        }),
+        decodeProbeEntries: (raw) => ({
+          ok: true,
+          entries: Buffer.from(raw)
+            .toString("utf8")
+            .split("\0")
+            .filter(Boolean),
+        }),
+        resolveOriginFile: async () => undefined,
+        formatExecDetail: (_e, fallback) => fallback,
+      });
+      expect(res, relOrigin).toEqual({ ok: true });
+    }
+
+    // 5b. Malicious --separate-git-dir core.worktree = /etc or ../victim-outside -> 403
+    const victimOut = path.join(baseDir, "victim-outside");
+    mkdirSync(victimOut, { recursive: true });
+    writeFileSync(
+      path.join(victimOut, "notes.txt"),
+      "SEP_OUTSIDE_SECRET_3438\n",
+    );
+
+    const malEtc = initSep("mal-etc", { passwd: "placeholder\n" });
+    runSetupGit(malEtc.repoDir, ["config", "core.worktree", "/etc"]);
+    await blockAll(
+      malEtc.repoDir,
+      "passwd",
+      ["root:x:0:0", "/bin/bash", "/bin/sh"],
+      "sep_etc",
+    );
+
+    const malOut = initSep(
+      "",
+      { "notes.txt": "placeholder\n" },
+      "sep-mal-out",
+      "sep-mal-data",
+    );
+    runSetupGit(malOut.repoDir, [
+      "config",
+      "core.worktree",
+      "../victim-outside",
+    ]);
+    await blockAll(
+      malOut.repoDir,
+      "notes.txt",
+      ["SEP_OUTSIDE_SECRET_3438"],
+      "sep_victim_outside",
+    );
+
+    // 5c. Malicious --separate-git-dir config.worktree = /etc -> 403
+    const malWtCfg = initSep("mal-wtcfg", { passwd: "placeholder\n" });
+    runSetupGit(malWtCfg.repoDir, [
+      "config",
+      "extensions.worktreeConfig",
+      "true",
+    ]);
+    writeFileSync(
+      path.join(malWtCfg.gitDataDir, "config.worktree"),
+      "[core]\n\tworktree = /etc\n",
+    );
+    await blockAll(
+      malWtCfg.repoDir,
+      "passwd",
+      ["root:x:0:0", "/bin/bash", "/bin/sh"],
+      "sep_wtcfg_etc",
+    );
+
+    // 5d. External include.path (abs & rel), symlink dir escape, symlink/hardlink config -> 403
+    const extDir = path.join(baseDir, "ext-cfg");
+    mkdirSync(extDir, { recursive: true });
+    const extInc = initSep("ext-inc", { "README.md": "# ext\n" });
+    const extCfg = path.join(extDir, "outside.gitconfig");
+    writeFileSync(extCfg, `[core]\n\tworktree = ${extInc.repoDir}\n`);
+    writeFileSync(
+      path.join(extInc.gitDataDir, "config"),
+      `\n[include]\n\tpath = ${extCfg}\n`,
+      { flag: "a" },
+    );
+    await expectInspect403(extInc.repoDir, "ws_ext_inc");
+
+    const relExtRepo = initRepoWithFiles(baseDir, "ord-rel-ext", {
+      "README.md": "# rel\n",
+    });
+    writeFileSync(
+      path.join(baseDir, "rel-out.gitconfig"),
+      `[core]\n\tworktree = ${relExtRepo}\n`,
+    );
+    writeFileSync(
+      path.join(relExtRepo, ".git/config"),
+      "\n[include]\n\tpath = ../../rel-out.gitconfig\n",
+      { flag: "a" },
+    );
+    await expectInspect403(relExtRepo, "ws_ord_rel_ext");
+
+    const symDirInc = initSep("sym-dir", { "README.md": "# symdir\n" });
+    writeFileSync(
+      path.join(extDir, "symdir.gitconfig"),
+      `[core]\n\tworktree = ${symDirInc.repoDir}\n`,
+    );
+    symlinkSync(extDir, path.join(symDirInc.gitDataDir, "escape-dir"));
+    writeFileSync(
+      path.join(symDirInc.gitDataDir, "config"),
+      "\n[include]\n\tpath = escape-dir/symdir.gitconfig\n",
+      { flag: "a" },
+    );
+    await expectInspect403(symDirInc.repoDir, "ws_symdir");
+
+    const symCfg = initSep("sym-cfg", { "README.md": "# symcfg\n" });
+    const realCfg = path.join(symCfg.gitDataDir, "config.real");
+    writeFileSync(realCfg, `[core]\n\tworktree = ${symCfg.repoDir}\n`);
+    rmSync(path.join(symCfg.gitDataDir, "config"), { force: true });
+    symlinkSync(realCfg, path.join(symCfg.gitDataDir, "config"));
+    await expectInspect403(symCfg.repoDir, "ws_symcfg");
+
+    const hlCfg = initSep("hl-cfg", { "README.md": "# hlcfg\n" });
+    runSetupGit(hlCfg.repoDir, ["config", "core.worktree", hlCfg.repoDir]);
+    linkSync(
+      path.join(hlCfg.gitDataDir, "config"),
+      path.join(baseDir, "hl-cfg-alias"),
+    );
+    await expectInspect403(hlCfg.repoDir, "ws_hlcfg");
   });
 });
