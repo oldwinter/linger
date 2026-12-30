@@ -1,7 +1,7 @@
 //go:build ignore
 
 // Inspired by githubnext/pdd-kit (MIT)
-// EXPECT_GOBRA_ERROR: Postcondition might not hold
+// EXPECT_GOBRA_ERROR: Postcondition might not hold.
 
 package quotamath
 

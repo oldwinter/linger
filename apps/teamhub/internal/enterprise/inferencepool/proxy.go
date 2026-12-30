@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool/quotamath"
 )
 
 const (
@@ -857,7 +859,7 @@ func extractUsageFromJSON(body []byte) TokenUsage {
 	}
 	u := *parsed.Usage
 	if u.TotalTokens == 0 {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		u.TotalTokens = quotamath.EffectiveTokenTotal(u.PromptTokens, u.CompletionTokens, 0)
 	}
 	return u
 }
@@ -880,7 +882,7 @@ func parseSSEUsageLine(line []byte) (TokenUsage, bool) {
 	}
 	u := *parsed.Usage
 	if u.TotalTokens == 0 {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		u.TotalTokens = quotamath.EffectiveTokenTotal(u.PromptTokens, u.CompletionTokens, 0)
 	}
 	if u.EffectiveTotal() <= 0 && u.PromptTokens == 0 && u.CompletionTokens == 0 {
 		return TokenUsage{}, false

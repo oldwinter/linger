@@ -68,6 +68,18 @@ type Counters struct {
 	MonthlyTokens   int64
 }
 
+// PersistedBudgetAdjustment holds the result of subtracting persisted historical
+// usage from an effective quota before delegating to the in-memory store.
+// When Exhausted is true, ExhaustedScope names the first exceeded bucket.
+// When Exhausted is false, every positive limit in the input quota remains
+// strictly positive (>= 1) in Remaining so no positive limit can collapse to
+// 0 (unlimited).
+type PersistedBudgetAdjustment struct {
+	Exhausted      bool
+	ExhaustedScope int
+	Remaining      Effective
+}
+
 // ClampNonNegative returns v when v > 0, or 0 otherwise.
 /*@
 requires v <= MaxInt64
@@ -290,10 +302,10 @@ func ResolveEffective(orgDefault Rule, hasRole bool, roleRule Rule, hasAccount b
 }
 
 // ExceedsRequestLimit reports whether admitting one more request would exceed
-// limit (0 means unlimited) without risking int64 addition overflow on used+1.
+// limit (<= 0 means unlimited) without risking int64 addition overflow on used+1.
 /*@
-requires used >= 0 && used <= MaxInt64 && limit >= 0 && limit <= MaxInt64
-ensures limit == 0 ==> !exceeded
+requires used >= 0 && used <= MaxInt64 && limit <= MaxInt64
+ensures limit <= 0 ==> !exceeded
 ensures limit > 0 ==> exceeded == (used >= limit)
 decreases
 @*/
@@ -305,13 +317,13 @@ func ExceedsRequestLimit(used, limit int64) (exceeded bool) {
 }
 
 // ExceedsTokenLimit reports whether reserving estimated tokens against used
-// would exceed limit (0 means unlimited), using overflow-safe subtraction
+// would exceed limit (<= 0 means unlimited), using overflow-safe subtraction
 // (estimated > limit - used) rather than wrapping used + estimated.
 /*@
 requires used >= 0 && used <= MaxInt64
 requires estimated >= 0 && estimated <= MaxInt64
-requires limit >= 0 && limit <= MaxInt64
-ensures limit == 0 ==> !exceeded
+requires limit <= MaxInt64
+ensures limit <= 0 ==> !exceeded
 ensures limit > 0 ==> exceeded == (used >= limit || (estimated > 0 && estimated > limit - used))
 ensures (limit > 0 && !exceeded) ==> (used < limit && estimated <= limit - used)
 decreases
@@ -332,16 +344,18 @@ func ExceedsTokenLimit(used, estimated, limit int64) (exceeded bool) {
 // CheckAndReserve validates daily and monthly request/token limits in strict
 // order (daily_requests -> monthly_requests -> daily_tokens -> monthly_tokens)
 // and returns the updated counters, clamped reserved tokens, and exceeded scope
-// (LimitScopeNone when permitted). On denial, counters remain unchanged.
+// (LimitScopeNone when permitted). On denial, counters remain unchanged. When
+// any limit is <= 0 (unlimited) and the corresponding counter is already
+// MaxInt64, the counter saturates at MaxInt64 without signed overflow.
 /*@
 requires counters.DailyRequests >= 0 && counters.DailyRequests <= MaxInt64
 requires counters.MonthlyRequests >= 0 && counters.MonthlyRequests <= MaxInt64
 requires counters.DailyTokens >= 0 && counters.DailyTokens <= MaxInt64
 requires counters.MonthlyTokens >= 0 && counters.MonthlyTokens <= MaxInt64
-requires quota.DailyRequestLimit >= 0 && quota.DailyRequestLimit <= MaxInt64
-requires quota.MonthlyRequestLimit >= 0 && quota.MonthlyRequestLimit <= MaxInt64
-requires quota.DailyTokenLimit >= 0 && quota.DailyTokenLimit <= MaxInt64
-requires quota.MonthlyTokenLimit >= 0 && quota.MonthlyTokenLimit <= MaxInt64
+requires quota.DailyRequestLimit <= MaxInt64
+requires quota.MonthlyRequestLimit <= MaxInt64
+requires quota.DailyTokenLimit <= MaxInt64
+requires quota.MonthlyTokenLimit <= MaxInt64
 requires estimatedTokens <= MaxInt64
 ensures next.DailyRequests >= 0 && next.DailyRequests <= MaxInt64
 ensures next.MonthlyRequests >= 0 && next.MonthlyRequests <= MaxInt64
@@ -353,16 +367,21 @@ ensures (exceededScope == LimitScopeDailyRequests) == (quota.DailyRequestLimit >
 ensures (exceededScope == LimitScopeMonthlyRequests) == (!(quota.DailyRequestLimit > 0 && counters.DailyRequests >= quota.DailyRequestLimit) && quota.MonthlyRequestLimit > 0 && counters.MonthlyRequests >= quota.MonthlyRequestLimit)
 ensures (exceededScope == LimitScopeDailyTokens) == (!(quota.DailyRequestLimit > 0 && counters.DailyRequests >= quota.DailyRequestLimit) && !(quota.MonthlyRequestLimit > 0 && counters.MonthlyRequests >= quota.MonthlyRequestLimit) && quota.DailyTokenLimit > 0 && (counters.DailyTokens >= quota.DailyTokenLimit || (estimatedTokens > 0 && estimatedTokens > quota.DailyTokenLimit - counters.DailyTokens)))
 ensures (exceededScope == LimitScopeMonthlyTokens) == (!(quota.DailyRequestLimit > 0 && counters.DailyRequests >= quota.DailyRequestLimit) && !(quota.MonthlyRequestLimit > 0 && counters.MonthlyRequests >= quota.MonthlyRequestLimit) && !(quota.DailyTokenLimit > 0 && (counters.DailyTokens >= quota.DailyTokenLimit || (estimatedTokens > 0 && estimatedTokens > quota.DailyTokenLimit - counters.DailyTokens))) && quota.MonthlyTokenLimit > 0 && (counters.MonthlyTokens >= quota.MonthlyTokenLimit || (estimatedTokens > 0 && estimatedTokens > quota.MonthlyTokenLimit - counters.MonthlyTokens)))
+ensures (quota.DailyRequestLimit <= 0 && quota.MonthlyRequestLimit <= 0 && quota.DailyTokenLimit <= 0 && quota.MonthlyTokenLimit <= 0) ==> exceededScope == LimitScopeNone
 ensures exceededScope != LimitScopeNone ==> (next == counters && reservedTokens == 0)
 ensures exceededScope == LimitScopeNone ==> ((estimatedTokens > 0 ==> reservedTokens == estimatedTokens) && (estimatedTokens <= 0 ==> reservedTokens == 0))
 ensures (exceededScope == LimitScopeNone && counters.DailyRequests < MaxInt64) ==> next.DailyRequests == counters.DailyRequests + 1
 ensures (exceededScope == LimitScopeNone && counters.DailyRequests == MaxInt64) ==> next.DailyRequests == MaxInt64
+ensures (exceededScope == LimitScopeNone && quota.DailyRequestLimit <= 0 && counters.DailyRequests == MaxInt64) ==> next.DailyRequests == MaxInt64
 ensures (exceededScope == LimitScopeNone && counters.MonthlyRequests < MaxInt64) ==> next.MonthlyRequests == counters.MonthlyRequests + 1
 ensures (exceededScope == LimitScopeNone && counters.MonthlyRequests == MaxInt64) ==> next.MonthlyRequests == MaxInt64
+ensures (exceededScope == LimitScopeNone && quota.MonthlyRequestLimit <= 0 && counters.MonthlyRequests == MaxInt64) ==> next.MonthlyRequests == MaxInt64
 ensures (exceededScope == LimitScopeNone && reservedTokens <= MaxInt64 - counters.DailyTokens) ==> next.DailyTokens == counters.DailyTokens + reservedTokens
 ensures (exceededScope == LimitScopeNone && reservedTokens > MaxInt64 - counters.DailyTokens) ==> next.DailyTokens == MaxInt64
+ensures (exceededScope == LimitScopeNone && quota.DailyTokenLimit <= 0 && counters.DailyTokens == MaxInt64) ==> next.DailyTokens == MaxInt64
 ensures (exceededScope == LimitScopeNone && reservedTokens <= MaxInt64 - counters.MonthlyTokens) ==> next.MonthlyTokens == counters.MonthlyTokens + reservedTokens
 ensures (exceededScope == LimitScopeNone && reservedTokens > MaxInt64 - counters.MonthlyTokens) ==> next.MonthlyTokens == MaxInt64
+ensures (exceededScope == LimitScopeNone && quota.MonthlyTokenLimit <= 0 && counters.MonthlyTokens == MaxInt64) ==> next.MonthlyTokens == MaxInt64
 ensures (exceededScope == LimitScopeNone && quota.DailyRequestLimit > 0) ==> next.DailyRequests <= quota.DailyRequestLimit
 ensures (exceededScope == LimitScopeNone && quota.MonthlyRequestLimit > 0) ==> next.MonthlyRequests <= quota.MonthlyRequestLimit
 ensures (exceededScope == LimitScopeNone && quota.DailyTokenLimit > 0) ==> next.DailyTokens <= quota.DailyTokenLimit
@@ -390,6 +409,106 @@ func CheckAndReserve(counters Counters, quota Effective, estimatedTokens int64) 
 		MonthlyTokens:   SaturatingAddNonNegative(counters.MonthlyTokens, est),
 	}
 	return next, est, LimitScopeNone
+}
+
+// AdjustQuotaForPersistedUsage subtracts persisted historical usage from quota
+// without signed overflow or collapsing an exhausted positive limit into 0
+// (unlimited). Exhaustion is checked in exact scope order:
+// daily_requests -> daily_tokens -> monthly_tokens -> monthly_requests.
+/*@
+requires quota.DailyRequestLimit <= MaxInt64 && quota.MonthlyRequestLimit <= MaxInt64
+requires quota.DailyTokenLimit <= MaxInt64 && quota.MonthlyTokenLimit <= MaxInt64
+requires persisted.DailyRequests <= MaxInt64 && persisted.MonthlyRequests <= MaxInt64
+requires persisted.DailyTokens <= MaxInt64 && persisted.MonthlyTokens <= MaxInt64
+ensures adj.Remaining.DailyRequestLimit >= 0 && adj.Remaining.DailyRequestLimit <= MaxInt64
+ensures adj.Remaining.MonthlyRequestLimit >= 0 && adj.Remaining.MonthlyRequestLimit <= MaxInt64
+ensures adj.Remaining.DailyTokenLimit >= 0 && adj.Remaining.DailyTokenLimit <= MaxInt64
+ensures adj.Remaining.MonthlyTokenLimit >= 0 && adj.Remaining.MonthlyTokenLimit <= MaxInt64
+ensures adj.Remaining.MaxConcurrency >= 1
+ensures adj.Remaining.PriorityTier == PriorityHigh || adj.Remaining.PriorityTier == PriorityNormal || adj.Remaining.PriorityTier == PriorityLow
+ensures adj.Exhausted == (adj.ExhaustedScope != LimitScopeNone)
+ensures adj.ExhaustedScope == LimitScopeNone || adj.ExhaustedScope == LimitScopeDailyRequests || adj.ExhaustedScope == LimitScopeDailyTokens || adj.ExhaustedScope == LimitScopeMonthlyTokens || adj.ExhaustedScope == LimitScopeMonthlyRequests
+ensures (adj.ExhaustedScope == LimitScopeDailyRequests) == (quota.DailyRequestLimit > 0 && persisted.DailyRequests >= quota.DailyRequestLimit)
+ensures (adj.ExhaustedScope == LimitScopeDailyTokens) == (!(quota.DailyRequestLimit > 0 && persisted.DailyRequests >= quota.DailyRequestLimit) && quota.DailyTokenLimit > 0 && persisted.DailyTokens >= quota.DailyTokenLimit)
+ensures (adj.ExhaustedScope == LimitScopeMonthlyTokens) == (!(quota.DailyRequestLimit > 0 && persisted.DailyRequests >= quota.DailyRequestLimit) && !(quota.DailyTokenLimit > 0 && persisted.DailyTokens >= quota.DailyTokenLimit) && quota.MonthlyTokenLimit > 0 && persisted.MonthlyTokens >= quota.MonthlyTokenLimit)
+ensures (adj.ExhaustedScope == LimitScopeMonthlyRequests) == (!(quota.DailyRequestLimit > 0 && persisted.DailyRequests >= quota.DailyRequestLimit) && !(quota.DailyTokenLimit > 0 && persisted.DailyTokens >= quota.DailyTokenLimit) && !(quota.MonthlyTokenLimit > 0 && persisted.MonthlyTokens >= quota.MonthlyTokenLimit) && quota.MonthlyRequestLimit > 0 && persisted.MonthlyRequests >= quota.MonthlyRequestLimit)
+ensures (!adj.Exhausted && quota.DailyRequestLimit > 0) ==> (adj.Remaining.DailyRequestLimit >= 1 && adj.Remaining.DailyRequestLimit <= quota.DailyRequestLimit && (persisted.DailyRequests > 0 ==> adj.Remaining.DailyRequestLimit == quota.DailyRequestLimit - persisted.DailyRequests) && (persisted.DailyRequests <= 0 ==> adj.Remaining.DailyRequestLimit == quota.DailyRequestLimit))
+ensures (!adj.Exhausted && quota.DailyRequestLimit <= 0) ==> adj.Remaining.DailyRequestLimit == 0
+ensures (!adj.Exhausted && quota.DailyTokenLimit > 0) ==> (adj.Remaining.DailyTokenLimit >= 1 && adj.Remaining.DailyTokenLimit <= quota.DailyTokenLimit && (persisted.DailyTokens > 0 ==> adj.Remaining.DailyTokenLimit == quota.DailyTokenLimit - persisted.DailyTokens) && (persisted.DailyTokens <= 0 ==> adj.Remaining.DailyTokenLimit == quota.DailyTokenLimit))
+ensures (!adj.Exhausted && quota.DailyTokenLimit <= 0) ==> adj.Remaining.DailyTokenLimit == 0
+ensures (!adj.Exhausted && quota.MonthlyTokenLimit > 0) ==> (adj.Remaining.MonthlyTokenLimit >= 1 && adj.Remaining.MonthlyTokenLimit <= quota.MonthlyTokenLimit && (persisted.MonthlyTokens > 0 ==> adj.Remaining.MonthlyTokenLimit == quota.MonthlyTokenLimit - persisted.MonthlyTokens) && (persisted.MonthlyTokens <= 0 ==> adj.Remaining.MonthlyTokenLimit == quota.MonthlyTokenLimit))
+ensures (!adj.Exhausted && quota.MonthlyTokenLimit <= 0) ==> adj.Remaining.MonthlyTokenLimit == 0
+ensures (!adj.Exhausted && quota.MonthlyRequestLimit > 0) ==> (adj.Remaining.MonthlyRequestLimit >= 1 && adj.Remaining.MonthlyRequestLimit <= quota.MonthlyRequestLimit && (persisted.MonthlyRequests > 0 ==> adj.Remaining.MonthlyRequestLimit == quota.MonthlyRequestLimit - persisted.MonthlyRequests) && (persisted.MonthlyRequests <= 0 ==> adj.Remaining.MonthlyRequestLimit == quota.MonthlyRequestLimit))
+ensures (!adj.Exhausted && quota.MonthlyRequestLimit <= 0) ==> adj.Remaining.MonthlyRequestLimit == 0
+decreases
+@*/
+func AdjustQuotaForPersistedUsage(quota Effective, persisted Counters) (adj PersistedBudgetAdjustment) {
+	dailyReqLimit := ClampNonNegative(quota.DailyRequestLimit)
+	monthlyReqLimit := ClampNonNegative(quota.MonthlyRequestLimit)
+	dailyTokLimit := ClampNonNegative(quota.DailyTokenLimit)
+	monthlyTokLimit := ClampNonNegative(quota.MonthlyTokenLimit)
+
+	baseDailyReq := ClampNonNegative(persisted.DailyRequests)
+	baseMonthlyReq := ClampNonNegative(persisted.MonthlyRequests)
+	baseDailyTok := ClampNonNegative(persisted.DailyTokens)
+	baseMonthlyTok := ClampNonNegative(persisted.MonthlyTokens)
+
+	norm := Effective{
+		DailyRequestLimit:   dailyReqLimit,
+		MonthlyRequestLimit: monthlyReqLimit,
+		DailyTokenLimit:     dailyTokLimit,
+		MonthlyTokenLimit:   monthlyTokLimit,
+		MaxConcurrency:      NormalizeMaxConcurrency(quota.MaxConcurrency),
+		PriorityTier:        NormalizePriority(quota.PriorityTier),
+	}
+
+	if dailyReqLimit > 0 && baseDailyReq >= dailyReqLimit {
+		return PersistedBudgetAdjustment{
+			Exhausted:      true,
+			ExhaustedScope: LimitScopeDailyRequests,
+			Remaining:      norm,
+		}
+	}
+	if dailyTokLimit > 0 && baseDailyTok >= dailyTokLimit {
+		return PersistedBudgetAdjustment{
+			Exhausted:      true,
+			ExhaustedScope: LimitScopeDailyTokens,
+			Remaining:      norm,
+		}
+	}
+	if monthlyTokLimit > 0 && baseMonthlyTok >= monthlyTokLimit {
+		return PersistedBudgetAdjustment{
+			Exhausted:      true,
+			ExhaustedScope: LimitScopeMonthlyTokens,
+			Remaining:      norm,
+		}
+	}
+	if monthlyReqLimit > 0 && baseMonthlyReq >= monthlyReqLimit {
+		return PersistedBudgetAdjustment{
+			Exhausted:      true,
+			ExhaustedScope: LimitScopeMonthlyRequests,
+			Remaining:      norm,
+		}
+	}
+
+	rem := norm
+	if dailyReqLimit > 0 {
+		rem.DailyRequestLimit = dailyReqLimit - baseDailyReq
+	}
+	if monthlyReqLimit > 0 {
+		rem.MonthlyRequestLimit = monthlyReqLimit - baseMonthlyReq
+	}
+	if dailyTokLimit > 0 {
+		rem.DailyTokenLimit = dailyTokLimit - baseDailyTok
+	}
+	if monthlyTokLimit > 0 {
+		rem.MonthlyTokenLimit = monthlyTokLimit - baseMonthlyTok
+	}
+	return PersistedBudgetAdjustment{
+		Exhausted:      false,
+		ExhaustedScope: LimitScopeNone,
+		Remaining:      rem,
+	}
 }
 
 // CommitTokenCounter reconciles one token counter bucket against previously

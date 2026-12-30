@@ -15,6 +15,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/audit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool/quotamath"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 )
@@ -166,12 +167,21 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 			updated := q.entries[accountID]
 			snap := q.mem.GetUsage(fetchCtx, accountID)
 			if needDay && updated.dayKey != dayKey {
-				updated.baseDailyReq = max(dailyTotals.RequestCount-snap.DailyRequests, 0)
-				updated.baseDailyTok = max(dailyTotals.TotalTokens-snap.DailyTokens, 0)
+				updated.baseDailyReq = quotamath.SaturatingSubNonNegative(
+					quotamath.ClampNonNegative(dailyTotals.RequestCount),
+					quotamath.ClampNonNegative(snap.DailyRequests),
+				)
+				updated.baseDailyTok = quotamath.SaturatingSubNonNegative(
+					quotamath.ClampNonNegative(dailyTotals.TotalTokens),
+					quotamath.ClampNonNegative(snap.DailyTokens),
+				)
 				updated.dayKey = dayKey
 			}
 			if needMonth && updated.monthKey != monthKey {
-				updated.baseMonthlyTok = max(monthlyTotals.TotalTokens-snap.MonthlyTokens, 0)
+				updated.baseMonthlyTok = quotamath.SaturatingSubNonNegative(
+					quotamath.ClampNonNegative(monthlyTotals.TotalTokens),
+					quotamath.ClampNonNegative(snap.MonthlyTokens),
+				)
 				updated.monthKey = monthKey
 			}
 			q.entries[accountID] = updated
@@ -197,51 +207,52 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 	}
 	q.mu.Unlock()
 
-	adj := quota
-	if adj.DailyRequestLimit > 0 {
-		remaining := adj.DailyRequestLimit - baseReq
-		if remaining <= 0 {
-			return inferencepool.QuotaReservation{}, &inferencepool.PoolError{
-				Code:       inferencepool.ErrCodeQuotaExceeded,
-				Message:    "daily request quota exceeded",
-				HTTPStatus: http.StatusTooManyRequests,
-				RetryAfter: time.Hour,
-				LimitScope: "daily_requests",
-				Err:        inferencepool.ErrQuotaExceeded,
-			}
-		}
-		adj.DailyRequestLimit = remaining
-	}
-	if adj.DailyTokenLimit > 0 {
-		remaining := adj.DailyTokenLimit - baseTok
-		if remaining <= 0 {
-			return inferencepool.QuotaReservation{}, &inferencepool.PoolError{
-				Code:       inferencepool.ErrCodeQuotaExceeded,
-				Message:    "daily token quota exceeded",
-				HTTPStatus: http.StatusTooManyRequests,
-				RetryAfter: time.Hour,
-				LimitScope: "daily_tokens",
-				Err:        inferencepool.ErrQuotaExceeded,
-			}
-		}
-		adj.DailyTokenLimit = remaining
-	}
-	if adj.MonthlyTokenLimit > 0 {
-		remaining := adj.MonthlyTokenLimit - baseMonTok
-		if remaining <= 0 {
-			return inferencepool.QuotaReservation{}, &inferencepool.PoolError{
-				Code:       inferencepool.ErrCodeQuotaExceeded,
-				Message:    "monthly token quota exceeded",
-				HTTPStatus: http.StatusTooManyRequests,
-				RetryAfter: 24 * time.Hour,
-				LimitScope: "monthly_tokens",
-				Err:        inferencepool.ErrQuotaExceeded,
-			}
-		}
-		adj.MonthlyTokenLimit = remaining
+	adjResult := quotamath.AdjustQuotaForPersistedUsage(
+		quotamath.Effective{
+			DailyRequestLimit:   quota.DailyRequestLimit,
+			MonthlyRequestLimit: quota.MonthlyRequestLimit,
+			DailyTokenLimit:     quota.DailyTokenLimit,
+			MonthlyTokenLimit:   quota.MonthlyTokenLimit,
+			MaxConcurrency:      quota.MaxConcurrency,
+			PriorityTier:        int(quota.PriorityTier),
+		},
+		quotamath.Counters{
+			DailyRequests: baseReq,
+			DailyTokens:   baseTok,
+			MonthlyTokens: baseMonTok,
+		},
+	)
+	if adjResult.Exhausted {
+		return inferencepool.QuotaReservation{}, persistedQuotaExceededError(adjResult.ExhaustedScope)
 	}
 
+	adj := quota
+	adj.DailyRequestLimit = adjResult.Remaining.DailyRequestLimit
+	adj.MonthlyRequestLimit = adjResult.Remaining.MonthlyRequestLimit
+	adj.DailyTokenLimit = adjResult.Remaining.DailyTokenLimit
+	adj.MonthlyTokenLimit = adjResult.Remaining.MonthlyTokenLimit
+
 	return q.mem.CheckAndReserve(ctx, accountID, adj, estimatedTokens)
+}
+
+func persistedQuotaExceededError(scope int) error {
+	msg, limitScope, retryAfter := "monthly request quota exceeded", "monthly_requests", 24*time.Hour
+	switch scope {
+	case quotamath.LimitScopeDailyRequests:
+		msg, limitScope, retryAfter = "daily request quota exceeded", "daily_requests", time.Hour
+	case quotamath.LimitScopeDailyTokens:
+		msg, limitScope, retryAfter = "daily token quota exceeded", "daily_tokens", time.Hour
+	case quotamath.LimitScopeMonthlyTokens:
+		msg, limitScope, retryAfter = "monthly token quota exceeded", "monthly_tokens", 24*time.Hour
+	}
+	return &inferencepool.PoolError{
+		Code:       inferencepool.ErrCodeQuotaExceeded,
+		Message:    msg,
+		HTTPStatus: http.StatusTooManyRequests,
+		RetryAfter: retryAfter,
+		LimitScope: limitScope,
+		Err:        inferencepool.ErrQuotaExceeded,
+	}
 }
 
 func (q *persistedQuotaStore) CommitUsage(ctx context.Context, res inferencepool.QuotaReservation, usage inferencepool.TokenUsage) error {

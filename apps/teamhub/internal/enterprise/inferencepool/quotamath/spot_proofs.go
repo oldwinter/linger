@@ -251,3 +251,70 @@ func SpotDenialScopePrecedence() {
 	//@ assert reserved == 0
 	//@ assert next == c
 }
+
+// SpotUnlimitedMaxInt64Saturates proves that when all limits are <= 0
+// (unlimited) and all counters are already MaxInt64, CheckAndReserve succeeds
+// and saturates every counter at MaxInt64 without signed overflow.
+/*@
+requires est >= 0 && est <= MaxInt64
+decreases
+@*/
+func SpotUnlimitedMaxInt64Saturates(est int64) {
+	initial := Counters{
+		DailyRequests:   MaxInt64,
+		MonthlyRequests: MaxInt64,
+		DailyTokens:     MaxInt64,
+		MonthlyTokens:   MaxInt64,
+	}
+	unlimited := Effective{
+		DailyRequestLimit:   0,
+		MonthlyRequestLimit: -1,
+		DailyTokenLimit:     0,
+		MonthlyTokenLimit:   -5,
+		MaxConcurrency:      DefaultMemberMaxConcurrency,
+		PriorityTier:        PriorityNormal,
+	}
+	next, reserved, scope := CheckAndReserve(initial, unlimited, est)
+	//@ assert scope == LimitScopeNone
+	//@ assert reserved == est
+	//@ assert next == initial
+}
+
+// SpotPersistedBudgetAdjustment proves that AdjustQuotaForPersistedUsage never
+// collapses an exhausted positive limit into 0 (unlimited), enforces
+// daily_requests -> daily_tokens -> monthly_tokens precedence, preserves
+// positive Remaining >= 1 when non-exhausted, and clamps negative persisted
+// bases without signed overflow.
+/*@
+requires limit > 0 && limit <= MaxInt64
+requires negBase <= 0
+decreases
+@*/
+func SpotPersistedBudgetAdjustment(limit, negBase int64) {
+	q := Effective{
+		DailyRequestLimit: limit,
+		DailyTokenLimit:   limit,
+		MonthlyTokenLimit: limit,
+		MaxConcurrency:    DefaultMemberMaxConcurrency,
+		PriorityTier:      PriorityNormal,
+	}
+
+	// Exhausted at exact boundary (base == limit) and MaxInt64.
+	adjExact := AdjustQuotaForPersistedUsage(q, Counters{DailyRequests: limit, DailyTokens: MaxInt64, MonthlyTokens: MaxInt64})
+	//@ assert adjExact.Exhausted
+	//@ assert adjExact.ExhaustedScope == LimitScopeDailyRequests
+
+	// Daily tokens exhausted ahead of monthly tokens when daily requests are below limit.
+	adjTok := AdjustQuotaForPersistedUsage(q, Counters{DailyRequests: 0, DailyTokens: MaxInt64, MonthlyTokens: MaxInt64})
+	//@ assert adjTok.Exhausted
+	//@ assert adjTok.ExhaustedScope == LimitScopeDailyTokens
+
+	// Negative persisted base clamps to 0 without inflating Remaining above limit.
+	adjNeg := AdjustQuotaForPersistedUsage(q, Counters{DailyRequests: negBase, DailyTokens: negBase, MonthlyTokens: negBase})
+	//@ assert !adjNeg.Exhausted
+	//@ assert adjNeg.ExhaustedScope == LimitScopeNone
+	//@ assert adjNeg.Remaining.DailyRequestLimit == limit
+	//@ assert adjNeg.Remaining.DailyTokenLimit == limit
+	//@ assert adjNeg.Remaining.MonthlyTokenLimit == limit
+	//@ assert adjNeg.Remaining.DailyRequestLimit >= 1
+}

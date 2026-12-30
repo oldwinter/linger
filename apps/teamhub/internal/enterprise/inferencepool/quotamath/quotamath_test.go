@@ -309,4 +309,90 @@ func TestQuotaMathRapidProperties(t *testing.T) {
 			t.Fatalf("active==cap (%d) must not be acquirable", eff.MaxConcurrency)
 		}
 	}))
+
+	t.Run("persisted_budget_adjustment_never_collapses_or_overflows", rapid.MakeCheck(func(t *rapid.T) {
+		quota := Effective{
+			DailyRequestLimit:   rapid.Int64Range(-10, MaxInt64).Draw(t, "drl"),
+			MonthlyRequestLimit: rapid.Int64Range(-10, MaxInt64).Draw(t, "mrl"),
+			DailyTokenLimit:     rapid.Int64Range(-10, MaxInt64).Draw(t, "dtl"),
+			MonthlyTokenLimit:   rapid.Int64Range(-10, MaxInt64).Draw(t, "mtl"),
+			MaxConcurrency:      rapid.IntRange(-5, 32).Draw(t, "mc"),
+			PriorityTier:        rapid.IntRange(-2, 6).Draw(t, "pt"),
+		}
+		persisted := Counters{
+			DailyRequests:   rapid.Int64Range(math.MinInt64, MaxInt64).Draw(t, "pdr"),
+			MonthlyRequests: rapid.Int64Range(math.MinInt64, MaxInt64).Draw(t, "pmr"),
+			DailyTokens:     rapid.Int64Range(math.MinInt64, MaxInt64).Draw(t, "pdt"),
+			MonthlyTokens:   rapid.Int64Range(math.MinInt64, MaxInt64).Draw(t, "pmt"),
+		}
+		adj := AdjustQuotaForPersistedUsage(quota, persisted)
+		if adj.Exhausted != (adj.ExhaustedScope != LimitScopeNone) {
+			t.Fatalf("Exhausted/Scope mismatch: %+v", adj)
+		}
+		if adj.Remaining.MaxConcurrency < 1 {
+			t.Fatalf("Remaining.MaxConcurrency < 1: %+v", adj)
+		}
+		if !adj.Exhausted {
+			check := func(name string, lim, base, rem int64) {
+				if lim <= 0 {
+					if rem != 0 {
+						t.Fatalf("%s unlimited collapsed to %d", name, rem)
+					}
+					return
+				}
+				if base >= lim {
+					t.Fatalf("%s should have exhausted: lim=%d base=%d", name, lim, base)
+				}
+				want := lim - ClampNonNegative(base)
+				if rem < 1 || rem > lim || rem != want {
+					t.Fatalf("%s remaining=%d want=%d (lim=%d base=%d)", name, rem, want, lim, base)
+				}
+			}
+			check("daily_req", quota.DailyRequestLimit, persisted.DailyRequests, adj.Remaining.DailyRequestLimit)
+			check("monthly_req", quota.MonthlyRequestLimit, persisted.MonthlyRequests, adj.Remaining.MonthlyRequestLimit)
+			check("daily_tok", quota.DailyTokenLimit, persisted.DailyTokens, adj.Remaining.DailyTokenLimit)
+			check("monthly_tok", quota.MonthlyTokenLimit, persisted.MonthlyTokens, adj.Remaining.MonthlyTokenLimit)
+		}
+	}))
+}
+
+func TestAdjustQuotaForPersistedUsageAndUnlimitedSaturation(t *testing.T) {
+	t.Parallel()
+
+	quota := Effective{
+		DailyRequestLimit: 100,
+		DailyTokenLimit:   5000,
+		MonthlyTokenLimit: 50000,
+		MaxConcurrency:    4,
+		PriorityTier:      PriorityHigh,
+	}
+
+	// Exact boundary (base == limit) must exhaust, never collapse to 0 (unlimited).
+	adjEq := AdjustQuotaForPersistedUsage(quota, Counters{DailyTokens: 5000})
+	if !adjEq.Exhausted || adjEq.ExhaustedScope != LimitScopeDailyTokens {
+		t.Fatalf("base==limit: got %+v, want exhausted daily_tokens", adjEq)
+	}
+
+	// base > limit and MaxInt64 must exhaust with precedence daily_requests -> daily_tokens -> monthly_tokens.
+	adjMax := AdjustQuotaForPersistedUsage(quota, Counters{DailyRequests: MaxInt64, DailyTokens: MaxInt64, MonthlyTokens: MaxInt64})
+	if !adjMax.Exhausted || adjMax.ExhaustedScope != LimitScopeDailyRequests {
+		t.Fatalf("MaxInt64 persisted: got %+v, want exhausted daily_requests", adjMax)
+	}
+
+	// Negative persisted base (including MinInt64) must clamp to 0 without signed overflow or inflating limits.
+	adjNeg := AdjustQuotaForPersistedUsage(
+		Effective{DailyRequestLimit: MaxInt64, DailyTokenLimit: MaxInt64, MonthlyTokenLimit: MaxInt64},
+		Counters{DailyRequests: math.MinInt64, DailyTokens: -100, MonthlyTokens: math.MinInt64},
+	)
+	if adjNeg.Exhausted || adjNeg.Remaining.DailyRequestLimit != MaxInt64 || adjNeg.Remaining.DailyTokenLimit != MaxInt64 || adjNeg.Remaining.MonthlyTokenLimit != MaxInt64 {
+		t.Fatalf("negative persisted base: got %+v", adjNeg)
+	}
+
+	// Unlimited limits (<= 0) with counters already at MaxInt64 saturate without overflow.
+	initial := Counters{DailyRequests: MaxInt64, MonthlyRequests: MaxInt64, DailyTokens: MaxInt64, MonthlyTokens: MaxInt64}
+	unlimited := Effective{DailyRequestLimit: 0, MonthlyRequestLimit: -1, DailyTokenLimit: 0, MonthlyTokenLimit: -5}
+	next, reserved, scope := CheckAndReserve(initial, unlimited, 100)
+	if scope != LimitScopeNone || reserved != 100 || next != initial {
+		t.Fatalf("unlimited MaxInt64 saturation failed: next=%+v reserved=%d scope=%d", next, reserved, scope)
+	}
 }

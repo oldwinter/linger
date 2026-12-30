@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { evaluateGobraStaticSubprocess } from "./gobra-rules.mjs";
 import { spawnFormalProcess } from "./process-spawn.mjs";
 import { normalizeLineEndings } from "./tlc-mutations.mjs";
 
@@ -32,6 +33,10 @@ const MUTATION_KILLED_PATTERN = /^KILLED\s+(\S+)\s+->\s+(\S+)/gm;
 const MUTATION_FAILED_PATTERN = /^FAILED\s+(\S+):\s*(.+)$/gm;
 const MUTATION_SUMMARY_PATTERN = /^Killed\s+([\d,]+)\/([\d,]+)\s+mutations\.$/m;
 const CROSSCHECK_REPORT_PATTERN = /^CROSSCHECK_REPORT\s+(.+)$/m;
+const GOBRA_STATIC_SCRIPT = path.join(
+  ROOT,
+  "scripts/formal/gobra-trust-gate.mjs",
+);
 const TLA_TS_TOOL_PATTERN =
   /TLC2 Version\s+([0-9]+\.[0-9]+\.[0-9]+)\s+\(rev:\s*tla-ts\)/;
 const TLA_TS_STATE_PATTERN =
@@ -706,6 +711,7 @@ export async function runFormalGate({
   reportPath,
   mutateAll = false,
   crosscheck = false,
+  gobraStaticCommand = [process.execPath, GOBRA_STATIC_SCRIPT, "--static-only"],
 } = {}) {
   const startedAt = new Date().toISOString();
   const concurrency = Math.min(3, os.availableParallelism());
@@ -849,9 +855,10 @@ export async function runFormalGate({
     },
   );
 
-  const [tlcJobResults, tlaTsJobResults] = await Promise.all([
+  const [tlcJobResults, tlaTsJobResults, gobraStaticChild] = await Promise.all([
     tlcResultsPromise,
     tlaTsResultsPromise,
+    spawnAsync(gobraStaticCommand),
   ]);
 
   const models = [];
@@ -946,6 +953,22 @@ export async function runFormalGate({
     }
   }
 
+  const gobraStatic = evaluateGobraStaticSubprocess(
+    gobraStaticChild,
+    gobraStaticCommand,
+  );
+  const gobraStaticCheck = gobraStatic.record;
+  if (gobraStaticCheck.errors.length > 0) {
+    hasErrors = true;
+    console.error("FAIL gobra:static");
+    for (const error of gobraStaticCheck.errors) console.error(`  ${error}`);
+    if (gobraStatic.output.trim()) console.error(gobraStatic.output.trim());
+  } else {
+    console.log(
+      `PASS gobra:static files=${gobraStaticCheck.verifiedFiles} functions=${gobraStaticCheck.exportedFunctions} spots=${gobraStaticCheck.spots} refuted_twins=${gobraStaticCheck.refutedTwins} mutants=${gobraStaticCheck.mutants}`,
+    );
+  }
+
   const report = {
     schemaVersion: manifest.schemaVersion,
     startedAt,
@@ -954,6 +977,7 @@ export async function runFormalGate({
     models,
     tlaTsModels,
     mutationChecks,
+    gobraStaticCheck,
   };
   const serialized = JSON.stringify(report);
   console.log(`FORMAL_GATE_REPORT ${serialized}`);

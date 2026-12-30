@@ -155,4 +155,28 @@ func TestMemoryQuotaStoreOverflowProtection(t *testing.T) {
 			t.Fatalf("after release 2: %+v", snap)
 		}
 	})
+
+	t.Run("proxy_usage_extraction_overflow_saturates_without_wraparound", func(t *testing.T) {
+		t.Parallel()
+		jsonBody := []byte(`{"usage":{"prompt_tokens":9223372036854775797,"completion_tokens":100,"total_tokens":0}}`)
+		gotJSON := extractUsageFromJSON(jsonBody)
+		if gotJSON.TotalTokens != math.MaxInt64 {
+			t.Fatalf("extractUsageFromJSON overflow TotalTokens=%d, want MaxInt64", gotJSON.TotalTokens)
+		}
+		if gotJSON.EffectiveTotal() != math.MaxInt64 {
+			t.Fatalf("extractUsageFromJSON overflow EffectiveTotal=%d, want MaxInt64", gotJSON.EffectiveTotal())
+		}
+
+		sseLine := []byte(`data: {"choices":[],"usage":{"prompt_tokens":9223372036854775797,"completion_tokens":100,"total_tokens":0}}`)
+		gotSSE, ok := parseSSEUsageLine(sseLine)
+		if !ok || gotSSE.TotalTokens != math.MaxInt64 || gotSSE.EffectiveTotal() != math.MaxInt64 {
+			t.Fatalf("parseSSEUsageLine overflow=(%+v, %v), want TotalTokens=MaxInt64 ok=true", gotSSE, ok)
+		}
+
+		normalSSE := []byte(`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":30}}`)
+		gotNormal, ok := parseSSEUsageLine(normalSSE)
+		if !ok || gotNormal.TotalTokens != 42 {
+			t.Fatalf("parseSSEUsageLine normal=(%+v, %v), want TotalTokens=42 ok=true", gotNormal, ok)
+		}
+	})
 }

@@ -4,7 +4,7 @@
 // inference pool.
 //
 // All production functions in this package carry in-place Gobra specifications
-// verified with integer overflow checking enabled (--overflow) and zero trusted
+// verified with integer overflow checking enabled (--overflow) and zero unsound
 // escapes.
 //
 // Inspired by githubnext/pdd-kit (MIT)

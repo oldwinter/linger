@@ -156,6 +156,30 @@
           "replace": "ensures (limit > 0 && used >= limit) ==> exceeded"
         }
       ]
+    },
+    {
+      "id": "persisted_exhausted_unlimited_bypass",
+      "description": "Drop the base >= limit exhaustion guard in AdjustQuotaForPersistedUsage so base == limit collapses Remaining to 0 (unlimited).",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\tif dailyTokLimit > 0 && baseDailyTok >= dailyTokLimit {\n\t\treturn PersistedBudgetAdjustment{\n\t\t\tExhausted:      true,\n\t\t\tExhaustedScope: LimitScopeDailyTokens,\n\t\t\tRemaining:      norm,\n\t\t}\n\t}",
+          "replace": "\tif dailyTokLimit > 0 && baseDailyTok > dailyTokLimit {\n\t\treturn PersistedBudgetAdjustment{\n\t\t\tExhausted:      true,\n\t\t\tExhaustedScope: LimitScopeDailyTokens,\n\t\t\tRemaining:      norm,\n\t\t}\n\t}"
+        }
+      ]
+    },
+    {
+      "id": "persisted_negative_base_overflow",
+      "description": "Use raw persisted.DailyTokens without ClampNonNegative in AdjustQuotaForPersistedUsage so negative base overflows int64 subtraction.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Expression may cause integer overflow.",
+      "replacements": [
+        {
+          "find": "\tbaseDailyTok := ClampNonNegative(persisted.DailyTokens)",
+          "replace": "\tbaseDailyTok := persisted.DailyTokens"
+        }
+      ]
     }
   ]
 }
