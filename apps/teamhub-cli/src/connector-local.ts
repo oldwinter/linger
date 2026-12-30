@@ -119,14 +119,38 @@ function extensionWarning(
   return `The file holds ${actual} data but ${named ? `is named .${named}` : "has no extension"}; rename it to end in .${actual} before opening or sharing it.`;
 }
 
+function quoteLocalResumeArg(value: unknown): string {
+  const text = String(value);
+  // Quote arguments containing whitespace with double quotes so cmd.exe,
+  // PowerShell, POSIX shells, fish, and CommandLineToArgvW all keep them as
+  // one literal token. Fall back to single quotes if the value contains `"`,
+  // so sanitizeSuggestedCommand fails closed instead of allowing quote splits.
+  if (/\s/u.test(text) && !text.includes('"')) {
+    return `"${text}"`;
+  }
+  return `'${text.replaceAll("'", "'\\''")}'`;
+}
+
 function localResumeCommand(input: Json, requestId: string): string {
-  const quote = (value: unknown) =>
-    `'${String(value).replaceAll("'", "'\\''")}'`;
   return [
     `teamhub ${input.type as string}-gen --provider local --model ${input.model as string}`,
-    `--job ${quote(requestId)}`,
-    ...(input.output === undefined ? [] : [`--output ${quote(input.output)}`]),
+    `--job ${quoteLocalResumeArg(requestId)}`,
+    ...(input.output === undefined
+      ? []
+      : [`--output ${quoteLocalResumeArg(input.output)}`]),
   ].join(" ");
+}
+
+function safeLocalResumeCommand(
+  input: Json,
+  requestId: string,
+): string | undefined {
+  return (
+    sanitizeSuggestedCommand(localResumeCommand(input, requestId)) ??
+    sanitizeSuggestedCommand(
+      localResumeCommand({ ...input, output: undefined }, requestId),
+    )
+  );
 }
 
 async function readJsonBody(response: Response): Promise<Json> {
@@ -307,7 +331,7 @@ async function formatLocalJobResult(
     error: typeof data.error === "string" ? data.error : undefined,
     files,
     nextCommand: needsFollowUp
-      ? localResumeCommand(input, requestId)
+      ? safeLocalResumeCommand(input, requestId)
       : undefined,
   });
 }
@@ -389,11 +413,7 @@ function resumableVideoError(
   jobId: string,
   message: string,
 ): CliError {
-  const next =
-    sanitizeSuggestedCommand(localResumeCommand(input, jobId)) ??
-    sanitizeSuggestedCommand(
-      localResumeCommand({ ...input, output: undefined }, jobId),
-    );
+  const next = safeLocalResumeCommand(input, jobId);
   return new CliError("connection_failed", message, {
     request_id: jobId,
     next_command: next,

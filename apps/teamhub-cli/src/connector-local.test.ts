@@ -550,7 +550,7 @@ describe("video-gen --provider local", () => {
       details: {
         request_id: job,
         next_command:
-          resume + ` --output '${path.join(f.cwd, "snow fall.mp4")}'`,
+          resume + ` --output "${path.join(f.cwd, "snow fall.mp4")}"`,
       },
     });
     const human = await f.run(poll, false);
@@ -748,14 +748,30 @@ describe("video-gen --provider local", () => {
   );
 
   it.each([
-    "C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-win\\snow.mp4",
-    "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\linger-123\\snow.mp4",
-    "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4",
-    "C:\\PROGRA~1\\App\\out.mp4",
-    "C:\\Users\\Alice Smith\\My Videos\\snow fall.mp4",
+    [
+      "C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-win\\snow.mp4",
+      "'C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-win\\snow.mp4'",
+    ],
+    [
+      "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\linger-123\\snow.mp4",
+      "'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\linger-123\\snow.mp4'",
+    ],
+    [
+      "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4",
+      "'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4'",
+    ],
+    ["C:\\PROGRA~1\\App\\out.mp4", "'C:\\PROGRA~1\\App\\out.mp4'"],
+    [
+      "C:\\Users\\Alice Smith\\My Videos\\snow fall.mp4",
+      '"C:\\Users\\Alice Smith\\My Videos\\snow fall.mp4"',
+    ],
+    [
+      "C:\\Users\\RUNNER~1\\My Videos\\snow.mp4",
+      '"C:\\Users\\RUNNER~1\\My Videos\\snow.mp4"',
+    ],
   ])(
-    "preserves explicit single-quoted Windows output %s in resumableVideoError across platforms",
-    async (winOutput) => {
+    "preserves safe Windows output %s with cross-shell quoting in resumableVideoError across platforms",
+    async (winOutput, expectedQuotedOutput) => {
       for (const failureMode of ["poll-timeout", "artifact-503"] as const) {
         const client = createTeamHubClient(
           {
@@ -812,7 +828,7 @@ describe("video-gen --provider local", () => {
         if (!(caught instanceof CliError)) {
           throw new Error(`Expected CliError for ${failureMode}`);
         }
-        const expectedNext = `${resume} --output '${winOutput}'`;
+        const expectedNext = `${resume} --output ${expectedQuotedOutput}`;
         const formatted = commandErrors.formatCommandError(caught, {
           command: "video-gen",
         });
@@ -850,11 +866,19 @@ describe("video-gen --provider local", () => {
     // PowerShell Unicode smart-quote breakout paths (#3256)
     "C:\\Users\\alice\u2019 --force \u2018tail.mp4",
     "C:\\Users\\alice\u201d --force \u201ctail.mp4",
-    // NTFS ADS and drive-relative colon paths (#3256)
+    // NTFS ADS and drive-relative colon paths (#3256 / #3317)
     "C:\\Users\\alice\\snow.mp4:evil.exe",
+    "C:\\Users\\alice\\notes.txt:evil.exe",
+    "C:\\Users\\Alice Smith\\notes.txt:evil.exe",
     "C:\\Users\\alice\\snow.mp4:Zone.Identifier",
     "C:relative.mp4",
     "a.txt:evil.exe",
+    // cmd.exe UNC smuggling, double-quote breakout, and consecutive \\ (#3317)
+    "C:\\a --output \\\\attacker\\share\\pwn.mp4 x",
+    'C:\\Users\\Alice Smith\\a" --force "b.mp4',
+    "C:\\Users\\Alice Smith\\a'b\\snow.mp4",
+    "C:\\Users\\Alice Smith\\out\\",
+    "C:\\Users\\a\\\\b\\snow.mp4",
     `C:\\Users\\Administrator\\AppData\\Local\\Temp\\${"a".repeat(450)}\\snow.mp4`,
   ])(
     "drops malicious or overlong Windows output %s while preserving the safe job-only resume command",
