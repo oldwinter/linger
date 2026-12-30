@@ -217,7 +217,14 @@ func inspectCandidateWithHook(root, source string, currentUID int, onManifestRea
 			dir, dirErr = openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, currentUID)
 			if dirErr == nil {
 				defer dir.Close()
-				if !dir.hasRegularFile("SKILL.md") && !dir.hasLinkEntry("SKILL.md") {
+				hasManifest, manifestLookupErr := dir.hasRegularOrLinkEntry("SKILL.md")
+				if manifestLookupErr != nil {
+					if isPermissionError(manifestLookupErr) {
+						return candidateInspection{permErr: manifestLookupErr}
+					}
+					return candidateInspection{}
+				}
+				if !hasManifest {
 					return candidateInspection{}
 				}
 				var inspected *InspectedSkill
@@ -248,9 +255,17 @@ func inspectCandidateWithHook(root, source string, currentUID int, onManifestRea
 	}
 	var hasManifest bool
 	if dir != nil {
-		hasManifest = dir.hasRegularFile("SKILL.md") || dir.hasLinkEntry("SKILL.md")
+		var lookupErr error
+		hasManifest, lookupErr = dir.hasRegularOrLinkEntry("SKILL.md")
+		if isPermissionError(lookupErr) && permErr == nil {
+			permErr = lookupErr
+		}
 	} else {
-		hasManifest = containsSkillManifest(source)
+		var lookupErr error
+		hasManifest, lookupErr = containsSkillManifest(source)
+		if pathValidated && isPermissionError(lookupErr) && permErr == nil {
+			permErr = lookupErr
+		}
 	}
 	if !hasManifest {
 		return candidateInspection{permErr: permErr}
@@ -437,8 +452,14 @@ func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]Sk
 		if entry.Type()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0 {
 			return &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
 		}
-		if dir.path == root && entry.Name() == "SKILL.md" && entry.Type() == 0 && dir.hasLinkEntry("SKILL.md") {
-			return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+		if dir.path == root && entry.Name() == "SKILL.md" && entry.Type() == 0 {
+			isLink, linkErr := dir.hasLinkEntryErr("SKILL.md")
+			if linkErr != nil {
+				return linkErr
+			}
+			if isLink {
+				return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+			}
 		}
 		pending = append(pending, pendingEntry{entry: entry, relative: relative, relErr: relErr})
 	}
@@ -837,9 +858,15 @@ func matchesPackageLookupName(root, source, canonicalSource, skillName string) b
 	return err == nil && filepath.Clean(resolvedLookup) == filepath.Clean(canonicalSource)
 }
 
-func containsSkillManifest(source string) bool {
+func containsSkillManifest(source string) (bool, error) {
 	info, err := lstatSkillPath(filepath.Join(source, "SKILL.md"))
-	return err == nil && (info.Mode().IsRegular() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return info.Mode().IsRegular() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0, nil
 }
 
 func readSafeManifestExcerptFromDir(dir *skillDir, currentUID int) string {

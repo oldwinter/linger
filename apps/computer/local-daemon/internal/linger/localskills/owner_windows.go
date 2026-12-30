@@ -324,17 +324,17 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 	return file, info, nil
 }
 
-func (d *skillDir) statChildAttributes(name string) (uint32, bool) {
+func (d *skillDir) statChildAttributes(name string) (uint32, bool, error) {
 	if isUnsafeSkillPathSegment(name) {
-		return 0, false
+		return 0, false, nil
 	}
 	ntName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
 	rawConn, err := d.file.SyscallConn()
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
 	var (
 		handle  windows.Handle
@@ -362,25 +362,53 @@ func (d *skillDir) statChildAttributes(name string) (uint32, bool) {
 			0,
 		)
 		runtime.KeepAlive(ntName)
-	}); controlErr != nil || openErr != nil {
-		return 0, false
+	}); controlErr != nil {
+		return 0, false, controlErr
+	}
+	if openErr != nil {
+		errno := ntErrorToErrno(openErr)
+		if errors.Is(errno, os.ErrNotExist) || os.IsNotExist(errno) ||
+			errors.Is(errno, windows.ERROR_FILE_NOT_FOUND) ||
+			errors.Is(errno, windows.ERROR_PATH_NOT_FOUND) ||
+			errors.Is(errno, windows.ERROR_DIRECTORY) {
+			return 0, false, nil
+		}
+		return 0, false, &os.PathError{Op: "openat", Path: filepath.Join(d.path, name), Err: errno}
 	}
 	defer windows.CloseHandle(handle)
 	var byHandle windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &byHandle); err != nil {
-		return 0, false
+		return 0, false, err
 	}
-	return byHandle.FileAttributes, true
+	return byHandle.FileAttributes, true, nil
 }
 
 func (d *skillDir) hasRegularFile(name string) bool {
-	attrs, ok := d.statChildAttributes(name)
-	return ok && attrs&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0
+	attrs, ok, err := d.statChildAttributes(name)
+	return err == nil && ok && attrs&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0
 }
 
 func (d *skillDir) hasLinkEntry(name string) bool {
-	attrs, ok := d.statChildAttributes(name)
-	return ok && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	attrs, ok, err := d.statChildAttributes(name)
+	return err == nil && ok && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+func (d *skillDir) hasLinkEntryErr(name string) (bool, error) {
+	attrs, ok, err := d.statChildAttributes(name)
+	if err != nil || !ok {
+		return false, err
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
+func (d *skillDir) hasRegularOrLinkEntry(name string) (bool, error) {
+	attrs, ok, err := d.statChildAttributes(name)
+	if err != nil || !ok {
+		return false, err
+	}
+	isRegular := attrs&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0
+	isLink := attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	return isRegular || isLink, nil
 }
 
 func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {

@@ -151,7 +151,14 @@ func (c *Catalog) inspectCrossRootHarnessEntry(entry deferredCrossRootHarnessEnt
 		dir, dirErr = openOwnedAndPrivateSkillDir(entry.owningRoot, entry.canonicalPath, c.currentUID)
 		if dirErr == nil {
 			defer dir.Close()
-			if !dir.hasRegularFile("SKILL.md") && !dir.hasLinkEntry("SKILL.md") {
+			hasManifest, manifestLookupErr := dir.hasRegularOrLinkEntry("SKILL.md")
+			if manifestLookupErr != nil {
+				if isPermissionError(manifestLookupErr) {
+					return Candidate{}, false, false, manifestLookupErr
+				}
+				return Candidate{}, false, false, nil
+			}
+			if !hasManifest {
 				return Candidate{}, false, false, nil
 			}
 			inspected, manifestBytes, inspectErr = inspectSkillDirWithHook(dir, c.currentUID, c.onManifestRead)
@@ -178,11 +185,17 @@ func (c *Catalog) inspectCrossRootHarnessEntry(entry deferredCrossRootHarnessEnt
 	}
 
 	if unsafeErr != nil {
-		var hasManifest bool
+		var (
+			hasManifest bool
+			lookupErr   error
+		)
 		if dir != nil {
-			hasManifest = dir.hasRegularFile("SKILL.md") || dir.hasLinkEntry("SKILL.md")
+			hasManifest, lookupErr = dir.hasRegularOrLinkEntry("SKILL.md")
 		} else {
-			hasManifest = containsSkillManifest(entry.canonicalPath)
+			hasManifest, lookupErr = containsSkillManifest(entry.canonicalPath)
+		}
+		if isPermissionError(lookupErr) {
+			return Candidate{}, false, false, lookupErr
 		}
 		if !hasManifest {
 			return Candidate{}, false, false, nil
@@ -203,7 +216,11 @@ func (c *Catalog) inspectCrossRootHarnessEntry(entry deferredCrossRootHarnessEnt
 		return Candidate{}, false, false, nil
 	}
 	if manifestBytes == nil {
-		if !dir.hasRegularFile("SKILL.md") && !dir.hasLinkEntry("SKILL.md") {
+		hasManifest, lookupErr := dir.hasRegularOrLinkEntry("SKILL.md")
+		if isPermissionError(lookupErr) {
+			return Candidate{}, false, false, lookupErr
+		}
+		if lookupErr != nil || !hasManifest {
 			return Candidate{}, false, false, nil
 		}
 		if c.onManifestRead != nil {
