@@ -901,6 +901,12 @@ ORDER BY hydrated.created_at DESC, r.message_id DESC;
 WITH page AS MATERIALIZED (
     SELECT m.id, m.room_id FROM messages m
     WHERE m.tenant_id=sqlc.arg(tenant_id)::text AND m.id=ANY(sqlc.arg(message_ids)::text[])
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 ), links AS MATERIALIZED (
     SELECT p.id AS message_id, t.id AS thread_id
     FROM page p JOIN rooms t ON t.parent_room_id=p.room_id AND t.root_message_id=p.id

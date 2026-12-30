@@ -98,6 +98,19 @@ WITH accessible_rooms AS (
 
 const visibleMessageCutoff = `(ar.left_at IS NULL OR (ar.left_room_seq IS NOT NULL AND m.room_seq IS NOT NULL AND m.room_seq <= ar.left_room_seq))`
 
+const notWithdrawnMessagePredicate = `NOT EXISTS (
+	SELECT 1 FROM agent_runtime_inputs withdrawn
+	WHERE withdrawn.source_kind = 'inbox'
+	  AND withdrawn.source_message_id = m.id
+	  AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+	  AND NOT EXISTS (
+	      SELECT 1 FROM agent_runtime_inputs remaining
+	      WHERE remaining.source_kind = 'inbox'
+	        AND remaining.source_message_id = withdrawn.source_message_id
+	        AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+	  )
+)`
+
 // visibleAgentPredicate restricts an agent_registrations alias to active agents
 // visible to the calling human actor (own Another Me, workspace-scoped general
 // agents, or sponsor/artifact-owned agents).
@@ -267,7 +280,8 @@ func (r *postgresReader) readInstalledAt(ctx context.Context, tenantID, humanAct
 		WHERE m.message_kind = 'conversation'
 		  AND %s
 		  AND %s
-	`, visibleMessageCutoff, authorVis), tenantID, humanActorID).Scan(&firstMsg)
+		  AND %s
+	`, visibleMessageCutoff, notWithdrawnMessagePredicate, authorVis), tenantID, humanActorID).Scan(&firstMsg)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
@@ -302,8 +316,9 @@ func (r *postgresReader) readAvailableYears(ctx context.Context, tenantID, human
 		WHERE m.message_kind = 'conversation'
 		  AND %s
 		  AND %s
+		  AND %s
 		GROUP BY 1
-	`, localTS, visibleMessageCutoff, authorVis)
+	`, localTS, visibleMessageCutoff, notWithdrawnMessagePredicate, authorVis)
 
 	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, tzArg)
 	if err != nil {
@@ -355,8 +370,9 @@ func (r *postgresReader) readMessageAggregates(
 		  AND m.created_at < $4
 		  AND %s
 		  AND %s
+		  AND %s
 		GROUP BY 1, 2
-	`, localTS, localTS, agentVis, visibleMessageCutoff, authorVis)
+	`, localTS, localTS, agentVis, visibleMessageCutoff, notWithdrawnMessagePredicate, authorVis)
 
 	bucketRows, err := r.pool.Query(ctx, bucketQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, tzArg)
 	if err != nil {
@@ -402,8 +418,9 @@ func (r *postgresReader) readMessageAggregates(
 		  AND m.created_at < $4
 		  AND %s
 		  AND %s
+		  AND %s
 		GROUP BY 1, 2, 3, 4
-	`, visibleMessageCutoff, agentVis)
+	`, visibleMessageCutoff, notWithdrawnMessagePredicate, agentVis)
 	agentRows, err := r.pool.Query(ctx, agentQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -443,8 +460,9 @@ func (r *postgresReader) readMessageAggregates(
 		  AND m.created_at < $4
 		  AND %s
 		  AND %s
+		  AND %s
 		GROUP BY 1, 2
-	`, visibleMessageCutoff, authorVis)
+	`, visibleMessageCutoff, notWithdrawnMessagePredicate, authorVis)
 	roomRows, err := r.pool.Query(ctx, roomQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -486,8 +504,9 @@ func (r *postgresReader) readMessageAggregates(
 		  AND m.created_at < $4
 		  AND %s
 		  AND %s
+		  AND %s
 		GROUP BY 1, 2, 3
-	`, visibleMessageCutoff, agentVis)
+	`, visibleMessageCutoff, notWithdrawnMessagePredicate, agentVis)
 	roomAgentRows, err := r.pool.Query(ctx, roomAgentQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -750,9 +769,10 @@ func (r *postgresReader) readAutomationAggregates(
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
 		  AND %s
+		  AND %s
 		  %s
 		GROUP BY 1, 2
-	`, localMsgTS, localMsgTS, visibleMessageCutoff, dedupeClause)
+	`, localMsgTS, localMsgTS, visibleMessageCutoff, notWithdrawnMessagePredicate, dedupeClause)
 
 	legacyBucketRows, fbErr := r.pool.Query(ctx, legacyBucketQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, msgTzArg)
 	if fbErr != nil {
@@ -791,9 +811,10 @@ func (r *postgresReader) readAutomationAggregates(
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
 		  AND %s
+		  AND %s
 		  %s
 		GROUP BY 1, 2
-	`, visibleMessageCutoff, dedupeClause)
+	`, visibleMessageCutoff, notWithdrawnMessagePredicate, dedupeClause)
 
 	legacyStatRows, fbStatErr := r.pool.Query(ctx, legacyStatsQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if fbStatErr != nil {
@@ -1201,9 +1222,10 @@ func (r *postgresReader) readHighlightRoomDaily(
 		  AND m.created_at < $5
 		  AND %s
 		  AND %s
+		  AND %s
 		GROUP BY 1
 		ORDER BY 1 ASC
-	`, localTS, visibleMessageCutoff, authorVis)
+	`, localTS, visibleMessageCutoff, notWithdrawnMessagePredicate, authorVis)
 
 	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, roomID, bounds.StartUTC, bounds.EndUTC, tzArg)
 	if err != nil {

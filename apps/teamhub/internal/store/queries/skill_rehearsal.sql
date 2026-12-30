@@ -167,7 +167,11 @@ FROM eligible_runs er
 CROSS JOIN LATERAL (
     SELECT DISTINCT m.id AS message_id
     FROM (
-        SELECT DISTINCT raw_msg.message_id
+        SELECT raw_msg.message_id,
+               BOOL_OR(
+                   raw_msg.message_id = inp.source_message_id
+                   AND (inp.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+               ) AS has_non_canceled_inbox_input
         FROM agent_local_run_inputs rel
         JOIN agent_runtime_inputs inp
           ON inp.context_key = rel.context_key
@@ -181,6 +185,7 @@ CROSS JOIN LATERAL (
         WHERE rel.run_id = er.run_id
           AND rel.context_key = er.context_key
           AND raw_msg.message_id IS NOT NULL
+        GROUP BY raw_msg.message_id
     ) cand
     CROSS JOIN LATERAL (
         SELECT m.id
@@ -193,6 +198,15 @@ CROSS JOIN LATERAL (
           AND m.card_context_message_id IS NULL
           AND NOT m.external_trigger
           AND NOT m.external_non_owner
+          AND CASE
+                WHEN cand.has_non_canceled_inbox_input THEN true
+                ELSE NOT EXISTS (
+                    SELECT 1 FROM agent_runtime_inputs withdrawn
+                    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                )
+              END
         LIMIT 1
     ) m
     ORDER BY m.id

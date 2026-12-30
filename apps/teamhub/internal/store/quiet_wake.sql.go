@@ -367,7 +367,15 @@ room_conv AS MATERIALIZED (
   SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id, a.kind AS author_kind
   FROM (
     SELECT r.id, r.created_at, r.author_actor_id, r.local_run_id
-    FROM recent r WHERE r.message_kind='conversation'
+    FROM recent r
+    WHERE r.message_kind='conversation'
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=r.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+        OFFSET 0
+      )
     UNION ALL
     SELECT h.id, h.created_at, h.author_actor_id, h.local_run_id
     FROM history_bounds b
@@ -391,22 +399,59 @@ room_conv AS MATERIALIZED (
 tip AS (
   SELECT newest.created_at, newest.local_run_id, newest.author_actor_id, author.kind AS author_kind
   FROM (
-    (SELECT r.created_at, r.author_actor_id, r.local_run_id
-     FROM recent r WHERE r.message_kind='conversation'
-     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+    (SELECT ordered.created_at, ordered.author_actor_id, ordered.local_run_id
+     FROM (
+       SELECT r.id, r.created_at, r.author_actor_id, r.local_run_id
+       FROM recent r WHERE r.message_kind='conversation'
+       ORDER BY r.created_at DESC, r.id DESC
+       OFFSET 0
+     ) ordered
+     WHERE NOT EXISTS (
+       SELECT 1 FROM agent_runtime_inputs withdrawn
+       WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=ordered.id
+         AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+         AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+       OFFSET 0
+     )
+     LIMIT 1)
     UNION ALL
     (SELECT m.created_at, m.author_actor_id, m.local_run_id
      FROM messages m
      WHERE m.room_id=(SELECT target.id FROM target) AND m.message_kind='conversation'
        AND (m.created_at, m.id) < (SELECT b.created_at, b.id FROM boundary b)
+       AND NOT EXISTS (
+         SELECT 1 FROM agent_runtime_inputs withdrawn
+         WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+           AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+           AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+         OFFSET 0
+       )
        AND (EXISTS (
          SELECT 1 FROM (
-           SELECT old.message_kind FROM messages old
+           SELECT old.id, old.message_kind FROM messages old
            WHERE old.room_id=(SELECT target.id FROM target)
            ORDER BY old.created_at, old.id LIMIT 32
          ) oldest
-         WHERE oldest.message_kind='conversation' OFFSET 1
-       ) OR EXISTS (SELECT 1 FROM room_conv OFFSET 1))
+         WHERE oldest.message_kind='conversation'
+           AND NOT EXISTS (
+             SELECT 1 FROM agent_runtime_inputs withdrawn
+             WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=oldest.id
+               AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+               AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+             OFFSET 0
+           )
+         OFFSET 1
+       ) OR EXISTS (
+         SELECT 1 FROM room_conv c
+         WHERE NOT EXISTS (
+           SELECT 1 FROM agent_runtime_inputs withdrawn
+           WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=c.id
+             AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+             AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+           OFFSET 0
+         )
+         OFFSET 1
+       ))
      ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
     LIMIT 1
   ) newest
@@ -420,6 +465,13 @@ tip_result AS (
       JOIN agent_runtime_inputs human_input ON human_input.context_key=rel.context_key AND human_input.input_id=rel.input_id
       JOIN messages hm ON hm.id=human_input.source_message_id
         AND hm.room_id=$1::text AND hm.message_kind='conversation'
+        AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=hm.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+          OFFSET 0
+        )
       JOIN actors ha ON ha.id=hm.author_actor_id AND ha.kind='human'
       WHERE rel.run_id=tip.local_run_id AND rel.created_at<=tip.created_at
     ) THEN tip.created_at
@@ -441,7 +493,8 @@ resolved_tip AS (
     WHEN EXISTS (
       SELECT 1 FROM (
         SELECT hm.id FROM recent hm JOIN actors ha ON ha.id=hm.author_actor_id
-        WHERE hm.message_kind='conversation' AND ha.kind='human' OFFSET 0
+        WHERE hm.message_kind='conversation' AND ha.kind='human'
+        OFFSET 0
       ) human
       WHERE EXISTS (
         SELECT 1 FROM agent_local_run_inputs rel
@@ -450,18 +503,47 @@ resolved_tip AS (
           AND jsonb_typeof(inp.payload->'invocationMessageIds')='array'
           AND inp.payload->'invocationMessageIds' @> to_jsonb(human.id)
       )
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=human.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+        OFFSET 0
+      )
     ) THEN tip.created_at
   END) AS created_at
   FROM tip_result tip
 ),
+floor_conv AS MATERIALIZED (
+  SELECT ordered.created_at
+  FROM (
+    SELECT h.id, h.created_at
+    FROM room_conv h
+    WHERE h.author_kind='human' OR h.local_run_id IS NULL
+    ORDER BY h.created_at DESC, h.id DESC
+    OFFSET 0
+  ) ordered
+  WHERE NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=ordered.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+    OFFSET 0
+  )
+  LIMIT 1
+),
 candidate_runs AS MATERIALIZED (
   SELECT c.local_run_id, c.author_actor_id, max(c.created_at) AS last_at
   FROM room_conv c
-  WHERE c.created_at > coalesce((
-    SELECT max(h.created_at) FROM room_conv h
-    WHERE h.author_kind='human' OR h.local_run_id IS NULL
-  ), '-infinity'::timestamptz)
+  WHERE c.created_at > coalesce((SELECT created_at FROM floor_conv), '-infinity'::timestamptz)
     AND c.author_kind <> 'human' AND c.local_run_id IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=c.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+      OFFSET 0
+    )
   GROUP BY c.local_run_id, c.author_actor_id
 ),
 inputs AS MATERIALIZED (
@@ -493,11 +575,21 @@ excluded AS (
   SELECT i.local_run_id, i.author_actor_id FROM inputs i
   WHERE NOT EXISTS (SELECT 1 FROM candidate_runs OFFSET 1)
     AND i.initial AND NOT EXISTS (
-      SELECT 1 FROM room_conv h JOIN inputs j ON j.timely
-        AND (j.source_message_id=h.id OR
-             jsonb_typeof(j.payload->'invocationMessageIds')='array'
-             AND j.payload->'invocationMessageIds' @> to_jsonb(h.id))
-      WHERE h.author_kind='human'
+      SELECT 1 FROM (
+        SELECT h.id FROM room_conv h JOIN inputs j ON j.timely
+          AND (j.source_message_id=h.id OR
+               jsonb_typeof(j.payload->'invocationMessageIds')='array'
+               AND j.payload->'invocationMessageIds' @> to_jsonb(h.id))
+        WHERE h.author_kind='human'
+        OFFSET 0
+      ) matched
+      WHERE NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=matched.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+        OFFSET 0
+      )
     )
     AND EXISTS (
       SELECT 1 FROM (
@@ -531,14 +623,28 @@ excluded AS (
        )
      )
    EXCEPT
-   SELECT r.local_run_id, r.author_actor_id FROM refs r
-   JOIN room_conv hm ON hm.id=r.message_id AND hm.author_kind='human'
-   WHERE r.timely AND EXISTS (SELECT 1 FROM candidate_runs OFFSET 1))
+   SELECT matched.local_run_id, matched.author_actor_id
+   FROM (
+     SELECT r.local_run_id, r.author_actor_id, hm.id AS message_id
+     FROM refs r
+     JOIN room_conv hm ON hm.id=r.message_id AND hm.author_kind='human'
+     WHERE r.timely AND EXISTS (SELECT 1 FROM candidate_runs OFFSET 1)
+     OFFSET 0
+   ) matched
+   WHERE NOT EXISTS (
+     SELECT 1 FROM agent_runtime_inputs withdrawn
+     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=matched.message_id
+       AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+       AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE OFFSET 0)
+     OFFSET 0
+   ))
 )
-SELECT coalesce((SELECT created_at FROM resolved_tip), (
-  SELECT max(c.created_at) FROM room_conv c
-  WHERE c.author_kind='human' OR c.local_run_id IS NULL
-    OR (c.local_run_id, c.author_actor_id) NOT IN (SELECT local_run_id, author_actor_id FROM excluded)
+SELECT coalesce((SELECT created_at FROM resolved_tip), greatest(
+  coalesce((SELECT created_at FROM floor_conv), '-infinity'::timestamptz),
+  coalesce((
+    SELECT max(c.last_at) FROM candidate_runs c
+    WHERE (c.local_run_id, c.author_actor_id) NOT IN (SELECT local_run_id, author_actor_id FROM excluded)
+  ), '-infinity'::timestamptz)
 ), '-infinity'::timestamptz)::timestamptz
 `
 
@@ -558,6 +664,8 @@ SELECT coalesce((SELECT created_at FROM resolved_tip), (
 // in timestamp order. Neither sample limits which messages can qualify.
 // Read raw entries before filtering. This proves a pending-only queue is
 // harmless without decoding any JSON. A third entry means more may follow.
+// Find the newest non-withdrawn Human or unattributed conversation message
+// lazily after sorting so historical messages do not each probe inbox inputs.
 // For one Run and author, wake attribution is constant and a Human input
 // remains effective for all later replies. Only the latest reply can win.
 func (q *Queries) GetRoomLastConversationAt(ctx context.Context, roomID string) (pgtype.Timestamptz, error) {

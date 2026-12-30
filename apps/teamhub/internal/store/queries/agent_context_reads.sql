@@ -19,10 +19,34 @@ WITH members AS (
  JOIN actors actor ON actor.id=root.author_actor_id AND actor.tenant_id=thread.tenant_id
  JOIN active_room_members parent_member ON parent_member.room_id=thread.parent_room_id AND parent_member.actor_id=actor.id AND parent_member.tenant_id=thread.tenant_id
  WHERE thread.id=sqlc.arg(room_id)::text AND thread.tenant_id=sqlc.arg(tenant_id)::text
+   AND NOT EXISTS (
+     SELECT 1 FROM agent_runtime_inputs withdrawn
+     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=root.id
+       AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+       AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+   )
  UNION
- SELECT actor.id,actor.kind,actor.display_name FROM thread_room_list_actors listed
- JOIN rooms thread ON thread.id=listed.thread_room_id AND thread.tenant_id=listed.tenant_id
- JOIN actors actor ON actor.id=listed.actor_id AND actor.tenant_id=listed.tenant_id
+ SELECT actor.id,actor.kind,actor.display_name FROM rooms thread
+ JOIN room_member_states opened ON opened.room_id=thread.id AND opened.thread_opened_at IS NOT NULL
+ JOIN actors actor ON actor.id=opened.actor_id AND actor.tenant_id=thread.tenant_id
+ JOIN active_room_members parent_member ON parent_member.room_id=thread.parent_room_id AND parent_member.actor_id=actor.id AND parent_member.tenant_id=thread.tenant_id
+ WHERE thread.id=sqlc.arg(room_id)::text AND thread.tenant_id=sqlc.arg(tenant_id)::text
+ UNION
+ SELECT actor.id,actor.kind,actor.display_name FROM rooms thread
+ JOIN messages thread_msg ON thread_msg.room_id=thread.id AND thread_msg.tenant_id=thread.tenant_id
+   AND thread_msg.message_kind='conversation' AND thread_msg.room_seq IS NOT NULL
+   AND NOT EXISTS (
+     SELECT 1 FROM agent_runtime_inputs withdrawn
+     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=thread_msg.id
+       AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+       AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+   )
+ CROSS JOIN LATERAL (
+   SELECT thread_msg.author_actor_id AS actor_id
+   UNION ALL
+   SELECT unnest(thread_msg.mentioned_actor_ids) AS actor_id
+ ) participant
+ JOIN actors actor ON actor.id=participant.actor_id AND actor.tenant_id=thread.tenant_id
  JOIN active_room_members parent_member ON parent_member.room_id=thread.parent_room_id AND parent_member.actor_id=actor.id AND parent_member.tenant_id=thread.tenant_id
  WHERE thread.id=sqlc.arg(room_id)::text AND thread.tenant_id=sqlc.arg(tenant_id)::text
 )

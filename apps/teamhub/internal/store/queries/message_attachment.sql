@@ -14,6 +14,12 @@ WITH attachment_items AS MATERIALIZED (
     CROSS JOIN LATERAL jsonb_array_elements(message.attachments) WITH ORDINALITY item(value,ordinality)
     WHERE message.id=ANY(sqlc.arg(message_ids)::text[])
       AND message.attachments<>'[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements(message.segments) segment(value)
