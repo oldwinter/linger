@@ -94,11 +94,15 @@ type queuedYieldEvent struct {
 }
 
 type yieldQueue struct {
-	events          []queuedYieldEvent
-	running         bool
-	enqueuedTicket  uint64
-	completedTicket uint64
-	progressCh      chan struct{}
+	events                                             []queuedYieldEvent
+	running, coalescing, enqueuedYield, completedYield bool
+	enqueuedTicket, completedTicket                    uint64
+	progressCh                                         chan struct{}
+}
+
+type yieldFlushWaiter struct {
+	fileTarget, httpTarget   uint64
+	fileDropped, httpDropped bool
 }
 
 // MemoryArbiterYieldPublisher delivers non-blocking, strictly ordered Seam 4B
@@ -120,6 +124,7 @@ type MemoryArbiterYieldPublisher struct {
 	workersDone                            chan struct{}
 	leaseIDSeq, observedEpoch              uint64
 	leases                                 map[uint64]activeYieldLeaseEntry
+	flushWaiters                           map[*yieldFlushWaiter]struct{}
 	effectiveStrategy                      MemoryArbiterYieldStrategy
 	nextEventSeq, lastUpdatedAtMs          int64
 	fileQ, httpQ                           yieldQueue
@@ -165,7 +170,8 @@ func NewMemoryArbiterYieldPublisher(cfg MemoryArbiterYieldPublisherConfig) (*Mem
 		yieldActiveProbe: cfg.YieldActiveProbe, now: nowFn,
 		writeSignalFile: atomicWriteYieldSignalFileContext, httpClient: client,
 		abortCtx: abortCtx, abortCancel: abortCancel,
-		leases: make(map[uint64]activeYieldLeaseEntry), nextEventSeq: 1, monitorWakeCh: make(chan struct{}, 1),
+		leases: make(map[uint64]activeYieldLeaseEntry), flushWaiters: make(map[*yieldFlushWaiter]struct{}),
+		nextEventSeq: 1, monitorWakeCh: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -289,12 +295,13 @@ func (p *MemoryArbiterYieldPublisher) ObserveArbiterYield(strategy MemoryArbiter
 		_, hadPrev := p.leases[arbiterObservedLeaseID]
 		p.leases[arbiterObservedLeaseID] = activeYieldLeaseEntry{strategy: normStrategy, reason: normReason}
 		p.observedEpoch++
-		p.reconcileYieldStateLocked(hadPrev && strings.TrimSpace(reason) != "", "")
+		p.reconcileYieldStateLocked(hadPrev, "")
 	}
 }
 
-// Flush waits until all transitions enqueued prior to Flush have been delivered
-// across both the atomic signal file queue and the loopback HTTP push queue.
+// Flush waits until all transitions enqueued prior to Flush (or the coalesced
+// latest state superseding them on overflow) have been delivered across both
+// the atomic signal file queue and the loopback HTTP push queue.
 func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 	if p == nil {
 		return nil
@@ -303,13 +310,21 @@ func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	p.mu.Lock()
-	fileTarget := p.fileQ.enqueuedTicket
-	httpTarget := p.httpQ.enqueuedTicket
+	waiter := &yieldFlushWaiter{fileTarget: p.fileQ.enqueuedTicket, httpTarget: p.httpQ.enqueuedTicket}
+	if p.flushWaiters == nil {
+		p.flushWaiters = make(map[*yieldFlushWaiter]struct{})
+	}
+	p.flushWaiters[waiter] = struct{}{}
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.flushWaiters, waiter)
+		p.mu.Unlock()
+	}()
 	for {
 		p.mu.Lock()
-		fileDone := p.fileQ.completedTicket >= fileTarget
-		httpDone := p.httpQ.completedTicket >= httpTarget
+		fileDone := isYieldQueueFlushedLocked(&p.fileQ, &waiter.fileTarget, waiter.fileDropped)
+		httpDone := isYieldQueueFlushedLocked(&p.httpQ, &waiter.httpTarget, waiter.httpDropped)
 		aborted := (!fileDone && !p.fileQ.running) || (!httpDone && !p.httpQ.running)
 		var waitCh chan struct{}
 		if !fileDone {
@@ -333,6 +348,17 @@ func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+func isYieldQueueFlushedLocked(q *yieldQueue, target *uint64, dropped bool) bool {
+	if q.completedTicket < *target {
+		return false
+	}
+	if dropped && q.completedYield && !q.enqueuedYield && q.completedTicket < q.enqueuedTicket {
+		*target = q.enqueuedTicket
+		return false
+	}
+	return true
 }
 
 // Close stops background monitoring, emits a clean memory_arbiter_resume event
@@ -406,8 +432,9 @@ func (p *MemoryArbiterYieldPublisher) reconcileYieldStateLocked(forceRefresh boo
 		desiredReason = overrideReason
 	}
 	upgraded := p.effectiveYielded && p.effectiveStrategy != MemoryArbiterStrategyExclusive && desiredStrategy == MemoryArbiterStrategyExclusive
+	p.effectiveStrategy = desiredStrategy
 	if !p.effectiveYielded || upgraded || forceRefresh {
-		p.effectiveYielded, p.effectiveStrategy = true, desiredStrategy
+		p.effectiveYielded = true
 		p.enqueueTransitionLocked(MemoryArbiterEventKindYield, true, p.ttlMs, desiredReason)
 	}
 	_, hasObserved := p.leases[arbiterObservedLeaseID]
@@ -464,12 +491,28 @@ func notifyYieldQueueProgressLocked(q *yieldQueue) {
 
 func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev MemoryArbiterYieldEvent, deliver func([]byte)) {
 	q.enqueuedTicket++
+	q.enqueuedYield = ev.MemoryArbiterYielded
 	item := queuedYieldEvent{ticket: q.enqueuedTicket, event: ev}
-	if len(q.events) >= maxQueuedEvents {
-		copy(q.events, q.events[len(q.events)-(maxQueuedEvents-1):])
-		q.events = q.events[:maxQueuedEvents-1]
+	if q.coalescing || len(q.events) >= maxQueuedEvents {
+		droppedFrom := item.ticket
+		if len(q.events) > 0 {
+			droppedFrom = q.events[0].ticket
+			q.events[0] = item
+			q.events = q.events[:1]
+		} else {
+			q.events = append(q.events, item)
+		}
+		q.coalescing = true
+		for w := range p.flushWaiters {
+			if q == &p.fileQ && w.fileTarget >= droppedFrom && w.fileTarget < item.ticket {
+				w.fileTarget, w.fileDropped = item.ticket, true
+			} else if q == &p.httpQ && w.httpTarget >= droppedFrom && w.httpTarget < item.ticket {
+				w.httpTarget, w.httpDropped = item.ticket, true
+			}
+		}
+	} else {
+		q.events = append(q.events, item)
 	}
-	q.events = append(q.events, item)
 	if q.progressCh == nil {
 		q.progressCh = make(chan struct{})
 	}
@@ -480,61 +523,75 @@ func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev Memor
 	}
 }
 
+func (p *MemoryArbiterYieldPublisher) stopQueueLocked(q *yieldQueue) {
+	q.events, q.running, q.coalescing = nil, false, false
+	notifyYieldQueueProgressLocked(q)
+	p.finishWorkerLocked()
+}
+
 func (p *MemoryArbiterYieldPublisher) runQueue(q *yieldQueue, deliver func([]byte)) {
 	exitedCleanly := false
 	defer func() {
 		if !exitedCleanly {
 			p.mu.Lock()
-			q.events = nil
-			q.running = false
-			notifyYieldQueueProgressLocked(q)
-			p.finishWorkerLocked()
+			p.stopQueueLocked(q)
 			p.mu.Unlock()
 		}
 	}()
 	for {
 		p.mu.Lock()
 		if len(q.events) == 0 || p.abortCtx.Err() != nil {
-			q.events = nil
-			q.running = false
-			notifyYieldQueueProgressLocked(q)
-			p.finishWorkerLocked()
+			p.stopQueueLocked(q)
 			exitedCleanly = true
 			p.mu.Unlock()
 			return
 		}
 		item := q.events[0]
-		q.events = q.events[1:]
+		copy(q.events, q.events[1:])
+		q.events = q.events[:len(q.events)-1]
+		q.coalescing = false
 		p.mu.Unlock()
-		delivered := false
 		if encoded, err := json.Marshal(item.event); err == nil && p.abortCtx.Err() == nil {
 			deliver(encoded)
-			delivered = true
-		}
-		if delivered {
-			p.mu.Lock()
-			if item.ticket > q.completedTicket {
-				q.completedTicket = item.ticket
-				notifyYieldQueueProgressLocked(q)
+			if p.abortCtx.Err() == nil {
+				p.mu.Lock()
+				if item.ticket > q.completedTicket {
+					q.completedTicket, q.completedYield = item.ticket, item.event.MemoryArbiterYielded
+					notifyYieldQueueProgressLocked(q)
+				}
+				p.mu.Unlock()
 			}
-			p.mu.Unlock()
 		}
 	}
 }
 
+func (p *MemoryArbiterYieldPublisher) stopMonitorLocked(exitedCleanly *bool) {
+	p.monitorAlive, *exitedCleanly = false, true
+	p.finishWorkerLocked()
+}
+
 func (p *MemoryArbiterYieldPublisher) runYieldMonitor() {
+	exitedCleanly := false
 	defer func() {
-		p.mu.Lock()
-		p.monitorAlive = false
-		p.finishWorkerLocked()
-		p.mu.Unlock()
+		if !exitedCleanly {
+			p.mu.Lock()
+			_, hasObserved := p.leases[arbiterObservedLeaseID]
+			if !p.closed && hasObserved && p.yieldActiveProbe != nil && p.abortCtx.Err() == nil {
+				go p.runYieldMonitor()
+			} else {
+				p.monitorAlive = false
+				p.finishWorkerLocked()
+			}
+			p.mu.Unlock()
+		}
 	}()
 	ticker := time.NewTicker(p.monitorInterval)
 	defer ticker.Stop()
 	for {
 		p.mu.Lock()
 		_, hasObserved := p.leases[arbiterObservedLeaseID]
-		if p.closed || !hasObserved || p.yieldActiveProbe == nil {
+		if p.closed || !hasObserved || p.yieldActiveProbe == nil || p.abortCtx.Err() != nil {
+			p.stopMonitorLocked(&exitedCleanly)
 			p.mu.Unlock()
 			return
 		}
@@ -542,10 +599,15 @@ func (p *MemoryArbiterYieldPublisher) runYieldMonitor() {
 		p.mu.Unlock()
 		if !p.yieldActiveProbe() {
 			p.mu.Lock()
-			if _, ok := p.leases[arbiterObservedLeaseID]; !p.closed && ok && p.observedEpoch == epoch {
+			if _, ok := p.leases[arbiterObservedLeaseID]; !p.closed && ok && p.yieldActiveProbe != nil && p.abortCtx.Err() == nil {
+				if p.observedEpoch != epoch {
+					p.mu.Unlock()
+					continue
+				}
 				delete(p.leases, arbiterObservedLeaseID)
 				p.reconcileYieldStateLocked(false, reasonLeasesReleased)
 			}
+			p.stopMonitorLocked(&exitedCleanly)
 			p.mu.Unlock()
 			return
 		}
@@ -553,6 +615,9 @@ func (p *MemoryArbiterYieldPublisher) runYieldMonitor() {
 		case <-ticker.C:
 		case <-p.monitorWakeCh:
 		case <-p.abortCtx.Done():
+			p.mu.Lock()
+			p.stopMonitorLocked(&exitedCleanly)
+			p.mu.Unlock()
 			return
 		}
 	}

@@ -641,17 +641,32 @@ func TestMemoryArbiterYieldPublisherFlushDrainsBothQueuesAtWatermark(t *testing.
 	// 1. Enter Flush while BOTH fileQ and httpQ are active, then let fileQ finish mid-Flush while
 	//    httpQ stays in flight. Flush MUST NOT return nil until httpQ also drains.
 	shortErrCh := make(chan error, 1)
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	shortCtx, shortCancel := context.WithCancel(context.Background())
 	defer shortCancel()
+	shortPolls := make(chan int, 4)
+	var shortPollCount atomic.Int32
 	go func() {
-		shortErrCh <- pub.Flush(shortCtx)
+		shortErrCh <- pub.Flush(&flushBarrierContext{
+			Context: shortCtx,
+			onDonePoll: func() {
+				if n := int(shortPollCount.Add(1)); n <= 2 {
+					shortPolls <- n
+				}
+			},
+		})
 	}()
-	time.Sleep(5 * time.Millisecond)
+	if got := <-shortPolls; got != 1 {
+		t.Fatalf("first Flush poll = %d, want 1", got)
+	}
 	close(allowFile1Finish)
 	<-file1Done
+	if got := <-shortPolls; got != 2 {
+		t.Fatalf("second Flush poll after fileQ completion = %d, want 2", got)
+	}
+	shortCancel()
 
-	if err := <-shortErrCh; !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Flush while httpQ still in flight returned %v, want context.DeadlineExceeded", err)
+	if err := <-shortErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Flush while httpQ still in flight returned %v, want context.Canceled", err)
 	}
 	if got := httpDelivered.Load(); got != 0 {
 		t.Fatalf("expected 0 completed HTTP deliveries while seq=1 blocked, got %d", got)
@@ -667,11 +682,16 @@ func TestMemoryArbiterYieldPublisherFlushDrainsBothQueuesAtWatermark(t *testing.
 	flushErrCh := make(chan error, 1)
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer flushCancel()
+	flushArmed := make(chan struct{})
+	var armOnce sync.Once
 	go func() {
-		flushErrCh <- pub.Flush(flushCtx)
+		flushErrCh <- pub.Flush(&flushBarrierContext{
+			Context:    flushCtx,
+			onDonePoll: func() { armOnce.Do(func() { close(flushArmed) }) },
+		})
 	}()
 
-	time.Sleep(10 * time.Millisecond)
+	<-flushArmed
 	rel() // enqueues post-Flush seq=2 while seq=1 is still in flight on httpQ
 	close(allowSeq1Finish)
 	<-seq2Entered
@@ -897,4 +917,341 @@ func TestMemoryArbiterYieldPublisherParentDirSymlinkTOCTOUConfinement(t *testing
 	close(stopCh)
 	writersWG.Wait()
 	assertOutsideClean()
+}
+
+type flushBarrierContext struct {
+	context.Context
+	onDonePoll func()
+}
+
+func (c *flushBarrierContext) Done() <-chan struct{} {
+	if c.onDonePoll != nil {
+		c.onDonePoll()
+	}
+	return c.Context.Done()
+}
+
+func TestMemoryArbiterYieldPublisherOverflowCoalescesTrailingResumeAndPromotesFlushWatermark(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	file1Entered := make(chan struct{})
+	allowFile1Finish := make(chan struct{})
+	http1Entered := make(chan struct{})
+	allowHTTP1Finish := make(chan struct{})
+	http2Entered := make(chan struct{})
+	allowHTTP2Finish := make(chan struct{})
+	allowHTTP3Plus := make(chan struct{})
+	closeIfOpen := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+
+	var (
+		file1Once   sync.Once
+		http1Once   sync.Once
+		http2Once   sync.Once
+		httpCallSeq atomic.Int32
+		httpMu      sync.Mutex
+		httpEvents  []MemoryArbiterYieldEvent
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		ev := assertSeam4BWirePayload(t, body)
+		callNum := httpCallSeq.Add(1)
+		switch callNum {
+		case 1:
+			http1Once.Do(func() { close(http1Entered) })
+			select {
+			case <-allowHTTP1Finish:
+			case <-r.Context().Done():
+				return
+			}
+		case 2:
+			http2Once.Do(func() { close(http2Entered) })
+			select {
+			case <-allowHTTP2Finish:
+			case <-r.Context().Done():
+				return
+			}
+		default:
+			select {
+			case <-allowHTTP3Plus:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		httpMu.Lock()
+		httpEvents = append(httpEvents, ev)
+		httpMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	pub, err := NewMemoryArbiterYieldPublisher(MemoryArbiterYieldPublisherConfig{
+		StateDir:    stateDir,
+		PushURL:     srv.URL,
+		PushTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryArbiterYieldPublisher: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pub.Close(ctx)
+	}()
+	defer func() {
+		closeIfOpen(allowFile1Finish)
+		closeIfOpen(allowHTTP1Finish)
+		closeIfOpen(allowHTTP2Finish)
+		closeIfOpen(allowHTTP3Plus)
+	}()
+
+	pub.writeSignalFile = func(ctx context.Context, dir string, payload []byte) error {
+		file1Once.Do(func() {
+			close(file1Entered)
+			<-allowFile1Finish
+		})
+		return atomicWriteYieldSignalFileContext(ctx, dir, payload)
+	}
+
+	// 1. Pin both fileQ and httpQ in-flight on EventSeq=1 (yield).
+	rel1 := pub.AcquireYield(MemoryArbiterStrategySoftYield, "initial_yield")
+	<-file1Entered
+	<-http1Entered
+
+	// 2. Release lease (enqueues EventSeq=2 resume) and arm Flush targeting that resume watermark.
+	rel1()
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer flushCancel()
+	flushArmed := make(chan struct{})
+	var armOnce sync.Once
+	flushErrCh := make(chan error, 1)
+	go func() {
+		flushErrCh <- pub.Flush(&flushBarrierContext{
+			Context:    flushCtx,
+			onDonePoll: func() { armOnce.Do(func() { close(flushArmed) }) },
+		})
+	}()
+	<-flushArmed
+
+	// 3. Overflow both queues (> maxQueuedEvents) while workers remain busy on EventSeq=1,
+	//    settling with ALL leases released (trailing memory_arbiter_resume).
+	const burstPairs = maxQueuedEvents
+	for range burstPairs {
+		rel := pub.AcquireYield(MemoryArbiterStrategySoftYield, "overflow_burst")
+		rel()
+	}
+	const wantFinalSeq = int64(2 + 2*burstPairs)
+
+	// 4. Unblock EventSeq=1 on fileQ and httpQ. Flush MUST NOT return while post-overflow
+	//    delivery (HTTP call #2) is still in flight.
+	close(allowFile1Finish)
+	close(allowHTTP1Finish)
+	<-http2Entered
+	select {
+	case prematureErr := <-flushErrCh:
+		t.Fatalf("Flush returned %v before coalesced post-overflow state finished HTTP delivery", prematureErr)
+	default:
+	}
+
+	// 5. Release HTTP call #2. Flush must now settle with the latest trailing resume delivered
+	//    on BOTH HTTP and the atomic signal file (never crossing a dropped resume while still yielded).
+	close(allowHTTP2Finish)
+	if flushErr := <-flushErrCh; flushErr != nil {
+		t.Fatalf("Flush after overflow burst: %v", flushErr)
+	}
+
+	httpMu.Lock()
+	gotHTTP := append([]MemoryArbiterYieldEvent(nil), httpEvents...)
+	httpMu.Unlock()
+	if len(gotHTTP) == 0 {
+		t.Fatal("expected HTTP deliveries after Flush")
+	}
+	lastHTTP := gotHTTP[len(gotHTTP)-1]
+	if lastHTTP.Kind != MemoryArbiterEventKindResume || lastHTTP.MemoryArbiterYielded || lastHTTP.EventSeq != wantFinalSeq {
+		t.Fatalf("Flush returned before trailing resume delivered on HTTP: lastHTTP=%+v wantSeq=%d allHTTP=%+v", lastHTTP, wantFinalSeq, gotHTTP)
+	}
+
+	diskRaw, err := os.ReadFile(filepath.Join(stateDir, MemoryArbiterSignalFilename))
+	if err != nil {
+		t.Fatalf("ReadFile signal after overflow Flush: %v", err)
+	}
+	diskEv := assertSeam4BWirePayload(t, diskRaw)
+	if diskEv.Kind != MemoryArbiterEventKindResume || diskEv.MemoryArbiterYielded || diskEv.EventSeq != wantFinalSeq {
+		t.Fatalf("Flush returned before trailing resume delivered on disk: diskEv=%+v wantSeq=%d", diskEv, wantFinalSeq)
+	}
+}
+
+func TestMemoryArbiterYieldPublisherStaleProbeDoesNotStrandNewerObservedLease(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	httpEvents := make(chan MemoryArbiterYieldEvent, 128)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		httpEvents <- assertSeam4BWirePayload(t, body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	var (
+		leaseActive      atomic.Bool
+		trapStaleFalse   atomic.Bool
+		staleReleased    atomic.Bool
+		staleOnce        sync.Once
+		postStaleOnce    sync.Once
+		staleEntered     = make(chan struct{})
+		allowStaleReturn = make(chan struct{})
+		postStaleProbed  = make(chan struct{})
+	)
+	defer func() {
+		select {
+		case <-allowStaleReturn:
+		default:
+			close(allowStaleReturn)
+		}
+	}()
+
+	pub, err := NewMemoryArbiterYieldPublisher(MemoryArbiterYieldPublisherConfig{
+		StateDir:        stateDir,
+		PushURL:         srv.URL,
+		MonitorInterval: 2 * time.Millisecond,
+		YieldActiveProbe: func() bool {
+			active := leaseActive.Load()
+			if !active && trapStaleFalse.Load() {
+				staleOnce.Do(func() {
+					close(staleEntered)
+					<-allowStaleReturn
+					staleReleased.Store(true)
+				})
+				return false
+			}
+			if active && staleReleased.Load() {
+				postStaleOnce.Do(func() { close(postStaleProbed) })
+			}
+			return active
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryArbiterYieldPublisher: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pub.Close(ctx)
+	}()
+
+	waitHTTPEvent := func(wantKind string) MemoryArbiterYieldEvent {
+		t.Helper()
+		select {
+		case ev := <-httpEvents:
+			if ev.Kind != wantKind {
+				t.Fatalf("got HTTP event kind %q (%+v), want %q", ev.Kind, ev, wantKind)
+			}
+			return ev
+		case <-time.After(150 * time.Millisecond):
+			t.Fatalf("timed out waiting for HTTP event kind=%q", wantKind)
+			return MemoryArbiterYieldEvent{}
+		}
+	}
+
+	// 1. Lease 1 starts observed soft yield and attaches monitor.
+	leaseActive.Store(true)
+	pub.ObserveArbiterYield(MemoryArbiterStrategySoftYield, "lease_1_soft")
+	ev1 := waitHTTPEvent(MemoryArbiterEventKindYield)
+	if ev1.EventSeq != 1 {
+		t.Fatalf("ev1.EventSeq = %d, want 1", ev1.EventSeq)
+	}
+
+	// 2. Lease 1 releases; trap the monitor mid-probe right before it returns false.
+	trapStaleFalse.Store(true)
+	leaseActive.Store(false)
+	<-staleEntered
+	trapStaleFalse.Store(false)
+
+	// 3. Before Lease 1's stale false probe returns, Lease 2 acquires an exclusive lease.
+	leaseActive.Store(true)
+	pub.ObserveArbiterYield(MemoryArbiterStrategyExclusive, "lease_2_exclusive")
+	ev2 := waitHTTPEvent(MemoryArbiterEventKindYield)
+	if ev2.EventSeq != 2 || ev2.Reason != "lease_2_exclusive" {
+		t.Fatalf("unexpected Lease 2 yield event: %+v", ev2)
+	}
+
+	// 4. Release Lease 1's stale false probe. It must NOT emit a stale resume AND must NOT
+	//    exit the monitor leaving Lease 2 unmonitored.
+	close(allowStaleReturn)
+	select {
+	case <-postStaleProbed:
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("stale probe exited monitor and stranded Lease 2 without an active YieldActiveProbe monitor")
+	}
+	if err := pub.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush while Lease 2 still active: %v", err)
+	}
+	select {
+	case unexpected := <-httpEvents:
+		t.Fatalf("stale probe emitted unexpected event while Lease 2 active: %+v", unexpected)
+	default:
+	}
+
+	// 5. Release Lease 2; active monitor must promptly emit memory_arbiter_resume.
+	leaseActive.Store(false)
+	ev3 := waitHTTPEvent(MemoryArbiterEventKindResume)
+	if ev3.EventSeq != 3 || ev3.MemoryArbiterYielded {
+		t.Fatalf("unexpected Lease 2 resume event: %+v", ev3)
+	}
+	if err := pub.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush after Lease 2 release: %v", err)
+	}
+	diskRaw, err := os.ReadFile(filepath.Join(stateDir, MemoryArbiterSignalFilename))
+	if err != nil {
+		t.Fatalf("ReadFile after Lease 2 release: %v", err)
+	}
+	diskEv := assertSeam4BWirePayload(t, diskRaw)
+	if diskEv.Kind != MemoryArbiterEventKindResume || diskEv.MemoryArbiterYielded || diskEv.EventSeq != 3 {
+		t.Fatalf("unexpected final signal file after Lease 2 release: %+v", diskEv)
+	}
+
+	// 6. Rapid back-to-back observed lease handovers racing with monitor exit checks must never
+	//    strand the final observed lease without an active monitor.
+	for i := range 24 {
+		leaseActive.Store(true)
+		st := MemoryArbiterStrategySoftYield
+		if i%2 == 1 {
+			st = MemoryArbiterStrategyExclusive
+		}
+		pub.ObserveArbiterYield(st, "handover_storm")
+		runtime.Gosched()
+		leaseActive.Store(false)
+		runtime.Gosched()
+	}
+	leaseActive.Store(true)
+	pub.ObserveArbiterYield(MemoryArbiterStrategyExclusive, "final_observed_lease")
+	if err := pub.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush after final_observed_lease: %v", err)
+	}
+	for len(httpEvents) > 0 {
+		<-httpEvents
+	}
+	leaseActive.Store(false)
+	finalEv := waitHTTPEvent(MemoryArbiterEventKindResume)
+	if finalEv.MemoryArbiterYielded {
+		t.Fatalf("expected final_observed_lease release to emit resume, got %+v", finalEv)
+	}
+	if err := pub.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush after final_observed_lease resume: %v", err)
+	}
 }
