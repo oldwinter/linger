@@ -275,7 +275,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() || (source == "user" && strings.EqualFold(entry.Name(), "synced")) || isUnsafeSkillEntryNameForOS(runtime.GOOS, entry.Name()) {
+			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() || (source == "user" && strings.EqualFold(entry.Name(), "synced")) || !safeSkillDiscoveryComponent(entry.Name()) {
 				continue
 			}
 			entryPath := filepath.Join(root, entry.Name())
@@ -295,7 +295,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 			if isPermissionError(err) {
 				return ErrSkillDirectoryUnreadable
 			}
-			if err != nil || !dirInfo.IsDir() || isExcluded(canonicalDir, dirInfo) || !matchesClaudeRoot(allowedCanonicalRoots, canonicalDir, dirInfo, true, false) {
+			if err != nil || !dirInfo.IsDir() || isExcluded(canonicalDir, dirInfo) || !matchesClaudeRoot(allowedCanonicalRoots, canonicalDir, dirInfo, true, false) || !safeSkillDiscoveryComponent(filepath.Base(canonicalDir)) {
 				continue
 			}
 			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
@@ -306,7 +306,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
-			if !ok || !safeSkillComponent(meta.Name) {
+			if !ok || !safeSkillDiscoveryComponent(meta.Name) {
 				continue
 			}
 			foldKey := foldSkillPathKey(canonicalDir)
@@ -380,7 +380,7 @@ func installedClaudePlugins(configHome string) []installedClaudePlugin {
 		if at := strings.Index(key, "@"); at > 0 {
 			name = key[:at]
 		}
-		if !safeSkillComponent(name) {
+		if !safeSkillDiscoveryComponent(name) {
 			continue
 		}
 		for _, installation := range record.Plugins[key] {
@@ -538,7 +538,7 @@ func syncDiscoveredClaudeSkills(configRoot, platformSkillRoot string, skills []C
 	seenFold := map[string]bool{}
 	for _, skill := range skills {
 		folded := foldSkillNameKey(skill.Name)
-		if !skill.Enabled || !safeSkillComponent(skill.Name) || isPlatformSkill(skill.Name, folded) {
+		if !skill.Enabled || !safeSkillDiscoveryComponent(skill.Name) || isPlatformSkill(skill.Name, folded) {
 			continue
 		}
 		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
@@ -556,7 +556,7 @@ func syncDiscoveredClaudeSkills(configRoot, platformSkillRoot string, skills []C
 	defer skillsRoot.Close()
 	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
-		if !safeSkillComponent(name) {
+		if !safeSkillDiscoveryComponent(name) {
 			// Unsafe entry names (such as trailing spaces/dots or Windows DOS
 			// device names) are never valid projected Skill links and may alias
 			// siblings or fail os.Root lexical checks on Windows. Remove them

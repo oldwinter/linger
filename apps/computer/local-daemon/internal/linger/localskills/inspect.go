@@ -271,7 +271,7 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 }
 
 func inspectSkillDir(dir *skillDir, currentUID int) (*InspectedSkill, error) {
-	if base := filepath.Base(dir.path); hasWin32TrailingSpaceOrDotSegment(base) || isWindowsReservedDeviceName(base) {
+	if base := filepath.Base(dir.path); hasWin32TrailingSpaceOrDotSegment(base) || isWindowsReservedDeviceName(base) || hasWindowsIllegalFilenameChar(base) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	files := make([]SkillFile, 0)
@@ -457,7 +457,7 @@ func openOwnedAndPrivateSkillDir(root, source string, currentUID int) (*skillDir
 	if err != nil {
 		return nil, err
 	}
-	if hasWin32TrailingSpaceOrDotInPath(relative) || hasWindowsReservedDeviceNameInPath(relative) {
+	if hasWin32TrailingSpaceOrDotInPath(relative) || hasWindowsReservedDeviceNameInPath(relative) || hasWindowsIllegalFilenameCharInRelPath(relative) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	dir, err := openSkillDir(root, currentUID)
@@ -532,8 +532,14 @@ func isScriptOrExecutableFile(filePath string, content []byte) bool {
 }
 
 func validateRelativePath(relativePath string) error {
+	unsafe := relativePath == "" ||
+		strings.ContainsAny(relativePath, `<>:"\|?*`) ||
+		norm.NFC.String(relativePath) != relativePath ||
+		len([]byte(relativePath)) > maxPathBytes
 	segments := strings.Split(relativePath, "/")
-	unsafe := relativePath == "" || norm.NFC.String(relativePath) != relativePath || len([]byte(relativePath)) > maxPathBytes || len(segments) > maxDepth
+	if len(segments) > maxDepth {
+		unsafe = true
+	}
 	for index := range len(relativePath) {
 		if relativePath[index] < ' ' || relativePath[index] > '~' {
 			unsafe = true
@@ -541,7 +547,7 @@ func validateRelativePath(relativePath string) error {
 		}
 	}
 	for _, segment := range segments {
-		if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, unicode.IsControl) >= 0 || hasWin32TrailingSpaceOrDotSegment(segment) || isWindowsReservedDeviceName(segment) {
+		if segment == "" || segment == "." || segment == ".." || hasWindowsIllegalFilenameChar(segment) || strings.IndexFunc(segment, unicode.IsControl) >= 0 || hasWin32TrailingSpaceOrDotSegment(segment) || isWindowsReservedDeviceName(segment) {
 			unsafe = true
 		}
 	}

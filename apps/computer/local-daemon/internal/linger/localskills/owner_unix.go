@@ -79,7 +79,7 @@ func (d *skillDir) readDirBounded(maxEntries int) ([]os.DirEntry, error) {
 }
 
 func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, fs.FileInfo, error) {
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
+	if name == "" || name == "." || name == ".." || hasWindowsIllegalFilenameChar(name) || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
 		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	rawConn, err := d.file.SyscallConn()
@@ -138,7 +138,7 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 }
 
 func (d *skillDir) statChild(name string) (unix.Stat_t, bool) {
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
+	if name == "" || name == "." || name == ".." || hasWindowsIllegalFilenameChar(name) || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
 		return unix.Stat_t{}, false
 	}
 	rawConn, err := d.file.SyscallConn()

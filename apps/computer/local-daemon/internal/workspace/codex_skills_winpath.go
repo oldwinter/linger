@@ -4,7 +4,10 @@ import (
 	"errors"
 	"path"
 	"strings"
+	"unicode"
 )
+
+const windowsIllegalSkillFilenameChars = "<>:\"/\\|?*"
 
 func hasWin32DrivePrefix(s string) bool {
 	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
@@ -159,6 +162,30 @@ func isUnsafeSkillEntryNameForOS(goos, name string) bool {
 		return false
 	}
 	return isUnsafeWindowsSkillEntryName(name)
+}
+
+// IsUnsafeWindowsPathSegment reports whether a single path segment is unsafe
+// across platforms due to empty/dot traversal names, Windows-illegal filename
+// characters (< > : " / \ | ? *), control characters, trailing ASCII spaces or
+// dots, or reserved Windows DOS device names.
+func IsUnsafeWindowsPathSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." {
+		return true
+	}
+	if strings.ContainsAny(segment, windowsIllegalSkillFilenameChars) || strings.IndexFunc(segment, unicode.IsControl) >= 0 {
+		return true
+	}
+	return hasWin32TrailingSpaceOrDotSegment(segment) || isWindowsReservedDeviceName(segment)
+}
+
+// safeSkillDiscoveryComponent validates a Skill directory entry or frontmatter
+// name across platforms by enforcing safeSkillComponent plus rejecting hidden
+// dot-prefixed names and all Windows-illegal filename characters.
+func safeSkillDiscoveryComponent(value string) bool {
+	if strings.HasPrefix(value, ".") || strings.ContainsAny(value, windowsIllegalSkillFilenameChars) {
+		return false
+	}
+	return safeSkillComponent(value)
 }
 
 // formatWin32ExtendedPath unconditionally converts any absolute Windows drive

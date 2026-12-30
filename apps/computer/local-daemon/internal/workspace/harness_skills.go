@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 )
@@ -126,7 +125,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") || isUnsafeSkillEntryNameForOS(runtime.GOOS, entry.Name()) {
+			if strings.HasPrefix(entry.Name(), ".") || !safeSkillDiscoveryComponent(entry.Name()) {
 				continue
 			}
 			entryPath := filepath.Join(root, entry.Name())
@@ -152,7 +151,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 				continue
 			}
 			canonicalDir = filepath.Clean(canonicalDir)
-			if !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) {
+			if !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) || !safeSkillDiscoveryComponent(filepath.Base(canonicalDir)) {
 				continue
 			}
 			dirInfo, err := statSkillPath(canonicalDir)
@@ -173,7 +172,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
-			if !ok {
+			if !ok || !safeSkillDiscoveryComponent(meta.Name) {
 				continue
 			}
 			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")

@@ -3,8 +3,32 @@ package localskills
 import (
 	"errors"
 	"path"
+	"path/filepath"
 	"strings"
 )
+
+// windowsIllegalFilenameChars lists the ASCII characters disallowed in Windows
+// filenames and path segments (including NTFS ADS separator ':' and both path
+// separators '/' and '\').
+const windowsIllegalFilenameChars = "<>:\"/\\|?*"
+
+// hasWindowsIllegalFilenameChar reports whether a single path segment contains
+// any character disallowed in Windows filenames (< > : " / \ | ? *).
+func hasWindowsIllegalFilenameChar(seg string) bool {
+	return strings.ContainsAny(seg, windowsIllegalFilenameChars)
+}
+
+// hasWindowsIllegalFilenameCharInRelPath checks every OS-separated segment in a
+// relative path for Windows-illegal filename characters (including literal '\'
+// on Unix and literal '/' on Windows).
+func hasWindowsIllegalFilenameCharInRelPath(rel string) bool {
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if hasWindowsIllegalFilenameChar(seg) {
+			return true
+		}
+	}
+	return false
+}
 
 func hasWin32DrivePrefix(s string) bool {
 	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'

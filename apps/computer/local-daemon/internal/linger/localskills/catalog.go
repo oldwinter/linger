@@ -358,6 +358,9 @@ func isOwnedCrossRootSkillTarget(roots, canonicalRoots []string, currentIdx int,
 }
 
 func archiveInspectedSkillZIP(packageName string, files []SkillFile) ([]byte, error) {
+	if !validPackageName(packageName) {
+		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill name is invalid"}
+	}
 	ordered := append([]SkillFile(nil), files...)
 	sort.Slice(ordered, func(i, j int) bool {
 		return bytes.Compare([]byte(ordered[i].RelativePath), []byte(ordered[j].RelativePath)) < 0
@@ -366,6 +369,10 @@ func archiveInspectedSkillZIP(packageName string, files []SkillFile) ([]byte, er
 	writer := zip.NewWriter(&buffer)
 	fixedTime := time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
 	for _, file := range ordered {
+		if err := validateRelativePath(file.RelativePath); err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
 		header := &zip.FileHeader{
 			Name:     packageName + "/" + file.RelativePath,
 			Method:   zip.Deflate,
@@ -709,7 +716,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		var unsafeRelativeErr *catalogError
 		for _, root := range canonicalRoots {
 			if root != "" && isPathInside(root, skillDirPath) {
-				if rel, relErr := filepath.Rel(root, skillDirPath); relErr == nil && (hasWin32TrailingSpaceOrDotInPath(rel) || hasWindowsReservedDeviceNameInPath(rel)) {
+				if rel, relErr := filepath.Rel(root, skillDirPath); relErr == nil && (hasWin32TrailingSpaceOrDotInPath(rel) || hasWindowsReservedDeviceNameInPath(rel) || hasWindowsIllegalFilenameCharInRelPath(rel)) {
 					unsafeRelativeErr = &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 					break
 				}
