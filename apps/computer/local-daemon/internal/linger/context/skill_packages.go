@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // skillsTargetPath is where a View's Skill packages are projected read-only.
@@ -312,8 +314,7 @@ func skillRootPrefix(entries []*zip.File) (string, error) {
 }
 
 func safeSkillPath(name string) bool {
-	if name == "" || strings.ContainsAny(name, "\x00\\") || strings.HasPrefix(name, "/") ||
-		(len(name) >= 2 && name[1] == ':') {
+	if name == "" || strings.ContainsAny(name, "\x00<>:\"\\|?*") || strings.HasPrefix(name, "/") {
 		return false
 	}
 	trimmed := strings.TrimSuffix(name, "/")
@@ -321,7 +322,7 @@ func safeSkillPath(name string) bool {
 		return false
 	}
 	for _, segment := range strings.Split(trimmed, "/") {
-		if segment == "" || segment == "." || segment == ".." {
+		if workspace.IsUnsafeWindowsPathSegment(segment) {
 			return false
 		}
 	}
