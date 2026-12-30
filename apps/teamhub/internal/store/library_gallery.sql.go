@@ -18,6 +18,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $2::text
       AND actor.tenant_id = $3::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 target_version AS MATERIALIZED (
     SELECT
@@ -225,6 +232,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -505,6 +519,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -742,6 +763,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -1042,10 +1070,21 @@ JOIN active_room_members arm
   ON arm.room_id = COALESCE(r.parent_room_id, r.id)
  AND arm.tenant_id = r.tenant_id
  AND arm.actor_id = $1::text
+JOIN actors actor
+  ON actor.id = arm.actor_id
+ AND actor.tenant_id = arm.tenant_id
+ AND actor.kind = 'human'
 WHERE r.id = $2::text
   AND r.tenant_id = $3::text
   AND r.deletion_started_at IS NULL
   AND r.deleted_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = actor.tenant_id
+        AND em.account_id = actor.account_id
+        AND em.status IN ('suspended', 'offboarded')
+  )
   AND (
       r.parent_room_id IS NULL
       OR (
@@ -1076,6 +1115,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $3::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 target_version AS MATERIALIZED (
     SELECT
@@ -1306,10 +1352,16 @@ func (q *Queries) GetLibraryGalleryItemState(ctx context.Context, arg GetLibrary
 
 const hideLibraryGalleryItem = `-- name: HideLibraryGalleryItem :exec
 INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)
-VALUES (
+SELECT
     $1::text,
     $2::text,
     $3::text
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM enterprise_memberships em
+    WHERE em.tenant_id = $2::text
+      AND em.account_id = $1::text
+      AND em.status IN ('suspended', 'offboarded')
 )
 ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING
 `
@@ -1332,6 +1384,13 @@ SELECT
     $2::text,
     version_id
 FROM unnest($3::text[]) AS version_id
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM enterprise_memberships em
+    WHERE em.tenant_id = $2::text
+      AND em.account_id = $1::text
+      AND em.status IN ('suspended', 'offboarded')
+)
 ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING
 `
 
@@ -1356,6 +1415,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -1644,6 +1710,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $2::text
       AND actor.tenant_id = $3::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -2126,6 +2199,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -2435,6 +2515,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -2686,6 +2773,13 @@ FROM actors actor
 WHERE actor.account_id = $1::text
   AND actor.tenant_id = $2::text
   AND actor.kind = 'human'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = actor.tenant_id
+        AND em.account_id = actor.account_id
+        AND em.status IN ('suspended', 'offboarded')
+  )
 `
 
 type ResolveGalleryHumanActorParams struct {
@@ -2708,6 +2802,13 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = $1::text
       AND actor.tenant_id = $2::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.account_id = actor.account_id
+            AND em.status IN ('suspended', 'offboarded')
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -2955,6 +3056,13 @@ DELETE FROM gallery_hidden_items
 WHERE account_id = $1::text
   AND tenant_id = $2::text
   AND document_version_id = $3::text
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = gallery_hidden_items.tenant_id
+        AND em.account_id = gallery_hidden_items.account_id
+        AND em.status IN ('suspended', 'offboarded')
+  )
 `
 
 type RestoreLibraryGalleryItemParams struct {
@@ -2976,6 +3084,13 @@ DELETE FROM gallery_hidden_items
 WHERE account_id = $1::text
   AND tenant_id = $2::text
   AND document_version_id = ANY($3::text[])
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = gallery_hidden_items.tenant_id
+        AND em.account_id = gallery_hidden_items.account_id
+        AND em.status IN ('suspended', 'offboarded')
+  )
 `
 
 type RestoreLibraryGalleryItemsByIDParams struct {

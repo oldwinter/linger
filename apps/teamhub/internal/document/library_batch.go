@@ -78,7 +78,7 @@ func (s *Service) applyLibrarySelection(ctx context.Context, selection LibrarySe
 }
 
 func (s LibrarySelection) apply(ctx context.Context, tx pgx.Tx, destination *string) error {
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, s.AccountID, s.TenantID)
+	_, actorID, err := personalTreePrincipal(ctx, tx, s.AccountID, s.TenantID)
 	if err != nil {
 		return err
 	}

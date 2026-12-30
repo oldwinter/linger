@@ -75,10 +75,18 @@ type DeleteFolderInput struct {
 }
 
 func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
-	if accountID == "" || tenantID == "" {
+	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
 		return nil, ErrInvalidInput
 	}
-	rows, err := s.pool.Query(ctx, `
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, _, err := personalTreePrincipal(ctx, tx, accountID, tenantID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
 		SELECT placement.id,placement.node_kind,coalesce(placement.name,''),
 		       coalesce(placement.document_id,''),placement.parent_id,placement.sort_key,
 		       placement.created_at,placement.updated_at,
@@ -97,6 +105,12 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 		LEFT JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
 		WHERE placement.scope_kind='personal' AND placement.deleted_at IS NULL
 		  AND (placement.node_kind='folder' OR document.status='active')
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=actor.tenant_id
+		        AND em.account_id=actor.account_id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
 		ORDER BY coalesce(placement.parent_id,''),placement.sort_key,placement.id
 	`, accountID, tenantID)
 	if err != nil {
@@ -128,7 +142,14 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (s *Service) CreateFolder(ctx context.Context, input CreateFolderInput) (Placement, error) {
@@ -355,6 +376,12 @@ func getPersonalPlacement(ctx context.Context, tx pgx.Tx, accountID, placementID
 		  AND ($4='' OR placement.tenant_id=$4)
 		  AND (NOT $3 OR placement.node_kind='folder')
 		  AND (placement.node_kind='folder' OR document.status='active')
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=actor.tenant_id
+		        AND em.account_id=actor.account_id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
 		FOR UPDATE OF placement
 	`, accountID, placementID, requireFolder, tenantID).Scan(
 		&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID,
