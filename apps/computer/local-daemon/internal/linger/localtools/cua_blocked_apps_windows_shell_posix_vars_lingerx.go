@@ -341,52 +341,8 @@ func extractPosixSegmentVarBindings(segArgv []string) (bindings map[string]strin
 			}
 		}
 		return bindings, mutatedHome, true
-	case "printf":
-		if len(segArgv) < 2 {
-			return nil, false, false
-		}
-		t := strings.TrimSpace(segArgv[1])
-		if t == "--" {
-			return nil, false, false
-		}
-		var targetVar string
-		nextIdx := 2
-		if t == "-v" && len(segArgv) >= 3 {
-			targetVar = strings.TrimSpace(segArgv[2])
-			nextIdx = 3
-		} else if strings.HasPrefix(t, "-v") && len(t) > 2 {
-			targetVar = strings.TrimSpace(t[2:])
-		}
-		if targetVar != "" && isValidPosixVarName(targetVar) {
-			if targetVar == "HOME" {
-				mutatedHome = true
-			}
-			bindings = make(map[string]string, 1)
-			if nextIdx < len(segArgv) && strings.TrimSpace(segArgv[nextIdx]) == "--" {
-				nextIdx++
-			}
-			if nextIdx+1 < len(segArgv) {
-				bindings[targetVar] = strings.Join(segArgv[nextIdx+1:], " ")
-			} else if nextIdx < len(segArgv) {
-				bindings[targetVar] = segArgv[nextIdx]
-			}
-			return bindings, mutatedHome, true
-		}
+	case "printf", "read":
 		return nil, false, false
-	case "read":
-		for i := 1; i < len(segArgv); i++ {
-			t := strings.TrimSpace(segArgv[i])
-			if t == "--" {
-				continue
-			}
-			if strings.HasPrefix(t, "-") {
-				continue
-			}
-			if t == "HOME" {
-				mutatedHome = true
-			}
-		}
-		return nil, mutatedHome, mutatedHome
 	}
 	for _, tok := range segArgv {
 		if !isPosixEnvAssignment(tok) {
@@ -430,6 +386,10 @@ func stripPosixGroupingTokens(argv []string, quoted []bool) ([]string, []bool) {
 			continue
 		}
 		if len(t) > 1 && (t[0] == '(' || t[0] == '{') {
+			// Preserve balanced brace-expansion words such as `{1P,}assword`.
+			if t[0] == '{' && strings.Count(t, "{") <= strings.Count(t, "}") {
+				break
+			}
 			outArgv[0] = strings.TrimLeft(t, "({")
 			if outArgv[0] == "" {
 				outArgv = outArgv[1:]

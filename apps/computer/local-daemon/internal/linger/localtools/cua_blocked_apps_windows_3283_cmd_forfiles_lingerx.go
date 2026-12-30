@@ -12,7 +12,7 @@ const windowsForfilesProbeSentinel = "linger_forfiles_probe_target"
 
 var (
 	windowsForfilesFileVarPattern       = regexp.MustCompile(`(?i)@(?:path|file|fname|relpath|ext)`)
-	windowsForfilesQuotedFileVarPattern = regexp.MustCompile(`(?i)"@(?:path|file|fname|relpath|ext)[^"]*"`)
+	windowsForfilesQuotedFileVarPattern = regexp.MustCompile(`(?i)"@(?:path|file|fname|relpath|ext)[^"&|;<>^]*"`)
 	// windowsForfilesHexEscapePattern matches TAB/LF/CR and printable ASCII
 	// 0x20-0x7E escapes decoded by Windows forfiles.exe /c (including 0x40 -> @).
 	windowsForfilesHexEscapePattern = regexp.MustCompile(`(?i)0x(?:09|0[ad]|[2-6][0-9a-f]|7[0-9a-e])`)
@@ -226,6 +226,7 @@ func analyzeWindowsForfilesArgsWithFallback(args []string, depth int, allowTailF
 		probed := substituteWindowsForfilesSentinel(decoded)
 		probeCands := extractWindowsCommandArgCandidatesWithFallback(probed, true, depth, allowTailFallback)
 		out := filterOutSentinelCandidates(probeCands, windowsForfilesProbeSentinel)
+		out = append(out, extractWindowsCommandArgCandidatesWithFallback(decoded, true, depth, allowTailFallback)...)
 		if !candidatesContainSentinel(probeCands, windowsForfilesProbeSentinel) {
 			return out
 		}
@@ -252,6 +253,7 @@ func analyzeWindowsForfilesArgsWithFallback(args []string, depth int, allowTailF
 			probed := substituteWindowsForfilesSentinel(decoded)
 			probeCands := extractWindowsCommandArgCandidatesWithFallback(probed, true, depth, allowTailFallback)
 			out = append(out, filterOutSentinelCandidates(probeCands, windowsForfilesProbeSentinel)...)
+			out = append(out, extractWindowsCommandArgCandidatesWithFallback(decoded, true, depth, allowTailFallback)...)
 			if candidatesContainSentinel(probeCands, windowsForfilesProbeSentinel) {
 				out = append(out, windowsFailClosedBlockedAppDesktop("forfiles dynamic file expansion target"))
 			}
@@ -362,104 +364,11 @@ func isDynamicWindowsCmdExecutableHead(tok string) bool {
 // with usebackq) so subcommands like `for /f %i in ('1Password') do echo %i`
 // are always inspected alongside the `do` body.
 func extractWindowsCmdForFSubcommand(raw string) (string, bool) {
-	s := strings.TrimLeft(strings.TrimSpace(unescapeWindowsCmdCarets(raw)), "@(,;=")
-	low := asciiLowerString(s)
-	// Locate `for /f` (or `for/f`) at start or after `if`/`(` prefixes outside quotes.
-	forStart := -1
-	inDQ := false
-	for i := 0; i+5 <= len(low); i++ {
-		if s[i] == '"' {
-			inDQ = !inDQ
-			continue
-		}
-		if inDQ {
-			continue
-		}
-		if low[i:i+3] == "for" {
-			prevOK := i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '(' || s[i-1] == '@' || s[i-1] == ',' || s[i-1] == ';' || s[i-1] == '='
-			after := low[i+3]
-			nextOK := after == ' ' || after == '\t' || after == '/' || after == ',' || after == '=' || after == ';'
-			if prevOK && nextOK {
-				candRest := strings.TrimLeft(s[i+3:], " \t,=;")
-				candLow := asciiLowerString(candRest)
-				if strings.HasPrefix(candLow, "/f") && (len(candLow) == 2 || !isASCIIIdentChar(candLow[2])) {
-					forStart = i
-					break
-				}
-			}
-		}
-	}
-	if forStart < 0 {
+	subs := extractAllWindowsCmdForFSubcommands(raw)
+	if len(subs) == 0 {
 		return "", false
 	}
-	rest := strings.TrimLeft(s[forStart+3:], " \t,=;")
-	// Locate `in` followed by `(...)` outside double-quoted option blocks.
-	inQuote := false
-	inPos := -1
-	for i := 2; i < len(rest); i++ {
-		if rest[i] == '"' {
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote {
-			continue
-		}
-		if i+2 <= len(rest) && asciiLowerString(rest[i:i+2]) == "in" {
-			prevOK := i == 0 || rest[i-1] == ' ' || rest[i-1] == '\t' || rest[i-1] == ',' || rest[i-1] == ';' || rest[i-1] == '='
-			nextOK := i+2 < len(rest) && (rest[i+2] == ' ' || rest[i+2] == '\t' || rest[i+2] == '(' || rest[i+2] == ',' || rest[i+2] == ';' || rest[i+2] == '=')
-			if prevOK && nextOK {
-				inPos = i + 2
-				break
-			}
-		}
-	}
-	if inPos < 0 {
-		return "", false
-	}
-	parenStart := inPos
-	for parenStart < len(rest) && (rest[parenStart] == ' ' || rest[parenStart] == '\t' || rest[parenStart] == ',' || rest[parenStart] == ';' || rest[parenStart] == '=') {
-		parenStart++
-	}
-	if parenStart >= len(rest) || rest[parenStart] != '(' {
-		return "", false
-	}
-	depth := 0
-	innerQuote := byte(0)
-	parenEnd := -1
-	for i := parenStart; i < len(rest); i++ {
-		ch := rest[i]
-		if innerQuote != 0 {
-			if ch == innerQuote {
-				innerQuote = 0
-			}
-			continue
-		}
-		switch ch {
-		case '\'', '`', '"':
-			innerQuote = ch
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				parenEnd = i
-			}
-		}
-		if parenEnd >= 0 {
-			break
-		}
-	}
-	if parenEnd <= parenStart+1 {
-		return "", false
-	}
-	inner := strings.TrimSpace(rest[parenStart+1 : parenEnd])
-	if len(inner) >= 2 && ((inner[0] == '\'' && inner[len(inner)-1] == '\'') || (inner[0] == '`' && inner[len(inner)-1] == '`')) {
-		sub := strings.TrimSpace(inner[1 : len(inner)-1])
-		if sub != "" {
-			return sub, true
-		}
-	}
-	return "", false
+	return subs[0], true
 }
 
 func isPosixXargsCommand(exe string) bool {
@@ -467,23 +376,7 @@ func isPosixXargsCommand(exe string) bool {
 }
 
 func isPosixStdinReadingShell(argv []string) bool {
-	if len(argv) == 0 {
-		return false
-	}
-	base := normalizeWindowsLauncherBase(argv[0])
-	switch base {
-	case "sh", "bash", "dash", "zsh", "git-bash", "gitbash":
-		_, _, _, ok := unwrapWindowsPosixShellTarget(argv[1:])
-		return !ok
-	case "cmd", "commandprompt":
-		_, _, ok := extractWindowsCmdWrappedRestQuoted(argv[1:], nil)
-		return !ok
-	case "powershell", "pwsh", "windowspowershell":
-		_, unresolved, ok := extractWindowsPowerShellCommandRest(argv[1:])
-		return !ok && !unresolved
-	default:
-		return false
-	}
+	return isStdinExecutingCommand(argv)
 }
 
 func stripPosixXargsExecWrappers(cmdArgv []string) (remaining []string, sawDynamicExec bool) {
@@ -494,23 +387,11 @@ func stripPosixXargsExecWrappers(cmdArgv []string) (remaining []string, sawDynam
 		case "eval":
 			return nil, true
 		case "env":
-			cur = cur[1:]
-			for len(cur) > 0 {
-				t := strings.TrimSpace(cur[0])
-				if t == "--" {
-					cur = cur[1:]
-					break
-				}
-				if (t == "-u" || t == "-C" || t == "-S") && len(cur) > 1 {
-					cur = cur[2:]
-					continue
-				}
-				if strings.HasPrefix(t, "-") || isPosixEnvAssignment(t) {
-					cur = cur[1:]
-					continue
-				}
-				break
+			expanded, dyn := expandPosixEnvArgs(cur[1:])
+			if dyn || len(expanded) == 0 {
+				return nil, true
 			}
+			cur = expanded
 		case "command", "builtin", "nohup":
 			cur = cur[1:]
 			for len(cur) > 0 {
@@ -526,23 +407,8 @@ func stripPosixXargsExecWrappers(cmdArgv []string) (remaining []string, sawDynam
 				break
 			}
 		case "exec":
-			cur = cur[1:]
-			for len(cur) > 0 {
-				t := strings.TrimSpace(cur[0])
-				if t == "--" {
-					cur = cur[1:]
-					break
-				}
-				if t == "-a" && len(cur) > 1 {
-					cur = cur[2:]
-					continue
-				}
-				if strings.HasPrefix(t, "-") {
-					cur = cur[1:]
-					continue
-				}
-				break
-			}
+			next := skipPosixExecPrefix(cur, 0)
+			cur = cur[next:]
 		case "time":
 			cur = cur[1:]
 			if len(cur) > 0 && strings.TrimSpace(cur[0]) == "-p" {
@@ -716,10 +582,13 @@ func analyzePosixXargsSegment(argv []string, prevPipedOut bool, depth int, allow
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs target executable"))
 		return out
 	}
-	isIndirect := windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone ||
+	isIndirect := normalizeWindowsLauncherBase(targetExe) == "forfiles" ||
+		windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone ||
 		windowsWrapperKindForExe(targetExe) != winWrapperNone ||
 		isWindowsIndirectLauncher(targetExe) ||
-		isPosixXargsCommand(targetExe)
+		isPosixXargsCommand(targetExe) ||
+		isPosixScriptInterpreter(targetExe) ||
+		isPosixExternalWrapper(targetExe)
 	if hasInput && isIndirect {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs indirect launcher target"))
 	}

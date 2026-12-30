@@ -329,107 +329,6 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 	return "", "", nil, false
 }
 
-// decodePosixAnsiCQuoted decodes a POSIX ANSI-C $'...' literal starting at
-// raw[start] == '$' followed by a single quote, returning the decoded string
-// and the index of the closing single quote.
-func decodePosixAnsiCQuoted(raw string, start int) (string, int, bool) {
-	if start+2 >= len(raw) || raw[start] != '$' || raw[start+1] != '\'' {
-		return "", start, false
-	}
-	var b strings.Builder
-	for i := start + 2; i < len(raw); i++ {
-		ch := raw[i]
-		if ch == '\'' {
-			return b.String(), i, true
-		}
-		if ch != '\\' || i+1 >= len(raw) {
-			b.WriteByte(ch)
-			continue
-		}
-		i++
-		switch raw[i] {
-		case '\\', '\'', '"', '?':
-			b.WriteByte(raw[i])
-		case 'n':
-			b.WriteByte('\n')
-		case 'r':
-			b.WriteByte('\r')
-		case 't':
-			b.WriteByte('\t')
-		case 'a':
-			b.WriteByte('\a')
-		case 'b':
-			b.WriteByte('\b')
-		case 'f':
-			b.WriteByte('\f')
-		case 'v':
-			b.WriteByte('\v')
-		case 'e', 'E':
-			b.WriteByte(0x1b)
-		case 'x':
-			val := byte(0)
-			digits := 0
-			for digits < 2 && i+1 < len(raw) {
-				d, ok := hexNibble(raw[i+1])
-				if !ok {
-					break
-				}
-				val = val*16 + d
-				i++
-				digits++
-			}
-			if digits > 0 {
-				b.WriteByte(val)
-			}
-		case 'u', 'U':
-			maxD := 4
-			if raw[i] == 'U' {
-				maxD = 8
-			}
-			val := rune(0)
-			digits := 0
-			for digits < maxD && i+1 < len(raw) {
-				d, ok := hexNibble(raw[i+1])
-				if !ok {
-					break
-				}
-				val = val*16 + rune(d)
-				i++
-				digits++
-			}
-			if digits > 0 {
-				b.WriteRune(val)
-			}
-		case '0', '1', '2', '3', '4', '5', '6', '7':
-			val := raw[i] - '0'
-			for digits := 1; digits < 3 && i+1 < len(raw); digits++ {
-				if raw[i+1] < '0' || raw[i+1] > '7' {
-					break
-				}
-				val = val*8 + (raw[i+1] - '0')
-				i++
-			}
-			b.WriteByte(val)
-		default:
-			b.WriteByte(raw[i])
-		}
-	}
-	return "", start, false
-}
-
-func hexNibble(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	default:
-		return 0, false
-	}
-}
-
 type posixShellSegment struct {
 	argv     []string
 	quoted   []bool
@@ -440,39 +339,61 @@ type posixShellSegment struct {
 
 func splitPosixShellSegments(raw string) []posixShellSegment {
 	var (
-		segments  []posixShellSegment
-		argv      []string
-		quoted    []bool
-		cur       strings.Builder
-		hasTok    bool
-		tokQuoted bool
-		segUnsaf  bool
-		inQuote   byte
+		segments     []posixShellSegment
+		allArgv      []string
+		allQuoted    []bool
+		segArgvStart int
+		cur          strings.Builder
+		tokStart     = -1
+		useBuilder   bool
+		hasTok       bool
+		tokQuoted    bool
+		segUnsaf     bool
+		inQuote      byte
 	)
 	segStart := 0
-	flushTok := func() {
+	toBuilder := func(upTo int) {
+		if !useBuilder {
+			if tokStart >= 0 && upTo > tokStart {
+				cur.WriteString(raw[tokStart:upTo])
+			}
+			useBuilder = true
+		}
+	}
+	flushTok := func(endIdx int) {
 		if hasTok {
-			argv = append(argv, cur.String())
-			quoted = append(quoted, tokQuoted)
-			cur.Reset()
+			if !useBuilder && tokStart >= 0 {
+				allArgv = append(allArgv, raw[tokStart:endIdx])
+			} else {
+				allArgv = append(allArgv, cur.String())
+				cur.Reset()
+			}
+			allQuoted = append(allQuoted, tokQuoted)
 			hasTok = false
 			tokQuoted = false
+			tokStart = -1
+			useBuilder = false
 		}
 	}
 	flushSeg := func(endIdx int, pipedOut bool) {
-		flushTok()
+		flushTok(endIdx)
 		rawSeg := strings.TrimSpace(raw[segStart:endIdx])
-		if len(argv) > 0 || rawSeg != "" {
+		var segArgv []string
+		var segQuoted []bool
+		if len(allArgv) > segArgvStart {
+			segArgv = allArgv[segArgvStart:len(allArgv):len(allArgv)]
+			segQuoted = allQuoted[segArgvStart:len(allQuoted):len(allQuoted)]
+			segArgvStart = len(allArgv)
+		}
+		if len(segArgv) > 0 || rawSeg != "" {
 			segments = append(segments, posixShellSegment{
-				argv:     argv,
-				quoted:   quoted,
+				argv:     segArgv,
+				quoted:   segQuoted,
 				rawText:  rawSeg,
 				pipedOut: pipedOut,
 				unsafe:   segUnsaf,
 			})
 		}
-		argv = nil
-		quoted = nil
 		segUnsaf = false
 	}
 
@@ -515,6 +436,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			continue
 		}
 		if ch == '\\' && i+1 < n {
+			toBuilder(i)
 			cur.WriteByte(raw[i+1])
 			hasTok = true
 			i++
@@ -523,6 +445,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 		// Decode POSIX ANSI-C `$'...'` literals (e.g. `$'-D1Password'`).
 		if ch == '$' && i+1 < n && raw[i+1] == '\'' {
 			if decoded, endQ, ok := decodePosixAnsiCQuoted(raw, i); ok {
+				toBuilder(i)
 				cur.WriteString(decoded)
 				hasTok = true
 				i = endQ
@@ -534,29 +457,42 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 		// other parameter expansions (`$1`, `$VAR`, `$@`) mark the segment unsafe.
 		if ch == '$' {
 			if endIdx, ok := isBenignPosixHomeVar(raw, i); ok {
-				cur.WriteString(raw[i : endIdx+1])
+				if useBuilder {
+					cur.WriteString(raw[i : endIdx+1])
+				} else if !hasTok {
+					tokStart = i
+				}
 				hasTok = true
 				i = endIdx
 				continue
 			}
 			segUnsaf = true
-			cur.WriteByte(ch)
+			if useBuilder {
+				cur.WriteByte(ch)
+			} else if !hasTok {
+				tokStart = i
+			}
 			hasTok = true
 			continue
 		}
 		switch ch {
 		case '\'', '"':
+			toBuilder(i)
 			inQuote = ch
 			hasTok = true
 			tokQuoted = true
 		case ' ', '\t':
-			flushTok()
+			flushTok(i)
 		case '\r', '\n', ';':
 			flushSeg(i, false)
 			segStart = i + 1
 		case '&':
-			if cur.Len() > 0 && cur.String()[cur.Len()-1] == '>' && i+1 < n && (raw[i+1] == '1' || raw[i+1] == '2') {
-				cur.WriteByte(ch)
+			curEndsWithGT := (useBuilder && cur.Len() > 0 && cur.String()[cur.Len()-1] == '>') ||
+				(!useBuilder && hasTok && tokStart >= 0 && i > tokStart && raw[i-1] == '>')
+			if curEndsWithGT && i+1 < n && (raw[i+1] == '1' || raw[i+1] == '2') {
+				if useBuilder {
+					cur.WriteByte(ch)
+				}
 				hasTok = true
 				continue
 			}
@@ -575,26 +511,59 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			segStart = i + 1
 		case '<', '>':
 			if ch == '<' && i+2 < n && raw[i+1] == '<' && raw[i+2] == '<' {
-				if cur.Len() > 0 && cur.String() != "0" {
-					flushTok()
+				curIsZero := (useBuilder && cur.String() == "0") || (!useBuilder && hasTok && tokStart >= 0 && raw[tokStart:i] == "0")
+				if hasTok && !curIsZero {
+					flushTok(i)
 				}
+				toBuilder(i)
 				cur.WriteString("<<<")
 				hasTok = true
-				flushTok()
+				flushTok(i + 3)
 				i += 2
+				continue
+			}
+			if ch == '<' && i+1 < n && raw[i+1] == '<' {
+				curIsZero := (useBuilder && cur.String() == "0") || (!useBuilder && hasTok && tokStart >= 0 && raw[tokStart:i] == "0")
+				if hasTok && !curIsZero {
+					flushTok(i)
+				}
+				toBuilder(i)
+				if i+2 < n && raw[i+2] == '-' {
+					cur.WriteString("<<-")
+					hasTok = true
+					flushTok(i + 3)
+					i += 2
+				} else {
+					cur.WriteString("<<")
+					hasTok = true
+					flushTok(i + 2)
+					i++
+				}
 				continue
 			}
 			if i+1 < n && raw[i+1] == '(' {
 				segUnsaf = true
 			}
-			cur.WriteByte(ch)
+			if useBuilder {
+				cur.WriteByte(ch)
+			} else if !hasTok {
+				tokStart = i
+			}
 			hasTok = true
 		case '`', '(', ')', '{', '}':
 			segUnsaf = true
-			cur.WriteByte(ch)
+			if useBuilder {
+				cur.WriteByte(ch)
+			} else if !hasTok {
+				tokStart = i
+			}
 			hasTok = true
 		default:
-			cur.WriteByte(ch)
+			if useBuilder {
+				cur.WriteByte(ch)
+			} else if !hasTok {
+				tokStart = i
+			}
 			hasTok = true
 		}
 	}
@@ -608,6 +577,9 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 // extractPosixCommandSubstitutions extracts balanced `$(...)` and backtick
 // command substitutions outside single quotes (including inside double quotes).
 func extractPosixCommandSubstitutions(raw string) []string {
+	if !strings.ContainsAny(raw, "$`<>") {
+		return nil
+	}
 	var out []string
 	inSingle := false
 	inDouble := false
@@ -720,6 +692,23 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 			continue
 		}
 		low := asciiLowerString(tok)
+		base := normalizeWindowsLauncherBase(tok)
+		if base == "env" {
+			expanded, dyn := expandPosixEnvArgs(argv[idx+1:])
+			if dyn {
+				return append([]string{"$env_split_dynamic"}, expanded...)
+			}
+			argv = expanded
+			idx = 0
+			continue
+		}
+		if base == "nohup" {
+			idx++
+			if idx < len(argv) && strings.TrimSpace(argv[idx]) == "--" {
+				idx++
+			}
+			continue
+		}
 		switch low {
 		case "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done":
 			idx++
@@ -744,25 +733,6 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 				continue
 			}
 			return nil
-		case "env":
-			idx++
-			for idx < len(argv) {
-				t := strings.TrimSpace(argv[idx])
-				if t == "--" {
-					idx++
-					break
-				}
-				if (t == "-u" || t == "-C" || t == "-S") && idx+1 < len(argv) {
-					idx += 2
-					continue
-				}
-				if strings.HasPrefix(t, "-") || isPosixEnvAssignment(t) {
-					idx++
-					continue
-				}
-				break
-			}
-			continue
 		case "command":
 			idx++
 			for idx < len(argv) {
@@ -779,25 +749,9 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 			}
 			continue
 		case "exec":
-			idx++
-			for idx < len(argv) {
-				t := strings.TrimSpace(argv[idx])
-				if t == "--" {
-					idx++
-					break
-				}
-				if t == "-a" && idx+1 < len(argv) {
-					idx += 2
-					continue
-				}
-				if t == "-c" || t == "-l" {
-					idx++
-					continue
-				}
-				break
-			}
+			idx = skipPosixExecPrefix(argv, idx)
 			continue
-		case "builtin", "nohup":
+		case "builtin":
 			idx++
 			if idx < len(argv) && strings.TrimSpace(argv[idx]) == "--" {
 				idx++
@@ -832,19 +786,69 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	if len(segs) == 0 {
 		return out, len(out) > 0
 	}
+	type posixSegDedupKey struct {
+		rawText string
+		flags   uint8
+	}
 	vars := make(map[string]string)
 	homeMutated := false
 	prevPipedOut := false
+	var seenSeg map[posixSegDedupKey]struct{}
+	if len(segs) > 8 {
+		seenSeg = make(map[posixSegDedupKey]struct{}, min(len(segs), 64))
+	}
 	for _, seg := range segs {
 		curPrevPipedOut := prevPipedOut
 		prevPipedOut = seg.pipedOut
+		var dedupKey posixSegDedupKey
+		if seenSeg != nil && seg.rawText != "" {
+			var flags uint8
+			if curPrevPipedOut {
+				flags |= 1
+			}
+			if seg.pipedOut {
+				flags |= 2
+			}
+			if seg.unsafe {
+				flags |= 4
+			}
+			dedupKey = posixSegDedupKey{rawText: seg.rawText, flags: flags}
+			if _, dup := seenSeg[dedupKey]; dup {
+				continue
+			}
+		}
 		groupArgv, groupQuoted := stripPosixGroupingTokens(seg.argv, seg.quoted)
 		if len(groupArgv) == 0 {
 			continue
 		}
+		if tainted, appends, mutHome, isMutOnly := extractPosixVarMutations(groupArgv); isMutOnly {
+			if mutHome {
+				homeMutated = true
+			}
+			for _, k := range tainted {
+				delete(vars, k)
+			}
+			for k, v := range appends {
+				subV, _ := substitutePosixVarsInToken(v, vars)
+				if prev, exists := vars[k]; exists && !strings.ContainsAny(subV, "$`") {
+					vars[k] = prev + subV
+				} else {
+					delete(vars, k)
+				}
+			}
+			if seenSeg != nil {
+				clear(seenSeg)
+			}
+			if seg.unsafe && seg.rawText != "" {
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
+			}
+			continue
+		}
 		segArgv, _ := substitutePosixSegmentVars(groupArgv, groupQuoted, vars)
 		var hereStrings []string
-		segArgv, _, hereStrings = extractPosixHereStrings(segArgv, groupQuoted)
+		segArgv, groupQuoted, hereStrings = extractPosixHereStrings(segArgv, groupQuoted)
+		var hasHereDoc bool
+		segArgv, groupQuoted, hasHereDoc = extractPosixHereDocMarker(segArgv, groupQuoted)
 		if len(segArgv) == 0 {
 			continue
 		}
@@ -853,12 +857,22 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				homeMutated = true
 			}
 			for k, v := range bindings {
-				vars[k] = v
+				if strings.ContainsAny(v, "$`") {
+					delete(vars, k)
+				} else {
+					vars[k] = v
+				}
+			}
+			if seenSeg != nil {
+				clear(seenSeg)
 			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
 			continue
+		}
+		if seenSeg != nil && dedupKey.rawText != "" {
+			seenSeg[dedupKey] = struct{}{}
 		}
 		// Record inline leading `VAR=VAL` bindings for this segment as well.
 		segVars := vars
@@ -904,8 +918,11 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			continue
 		}
 		if isPosixXargsCommand(argv[0]) {
-			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0, depth, allowTailFallback)...)
+			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0 || hasHereDoc, depth, allowTailFallback)...)
 			continue
+		}
+		if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0); len(srcCands) > 0 {
+			out = append(out, srcCands...)
 		}
 		if len(hereStrings) > 0 {
 			out = append(out, analyzePosixHereStringsForCommand(argv, hereStrings, segHomeMutated, depth, allowTailFallback)...)
@@ -913,23 +930,26 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		if curPrevPipedOut && isPosixStdinReadingShell(argv) {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX piped shell stdin execution"))
 		}
-		// Executable-position `$VAR` fails closed; only read-only unmutated
-		// `$HOME` / `${HOME}` in non-command data slots stays benign.
+		// Executable-position `$VAR` or unquoted bash brace expansion fails closed.
 		exeHasDollar := strings.ContainsRune(argv[0], '$')
-		exeUnsafe := seg.unsafe || exeHasDollar || (segHomeMutated && strings.ContainsRune(seg.rawText, '$'))
+		exeHasBrace := tokenHasBraceExpansionSyntax(argv[0]) && rawSegHeadHasUnquotedBraceExpansion(seg.rawText)
+		exeUnsafe := seg.unsafe || exeHasDollar || exeHasBrace || (segHomeMutated && strings.ContainsRune(seg.rawText, '$'))
 		if !exeUnsafe && !seg.pipedOut && (strings.EqualFold(argv[0], "echo") || strings.EqualFold(argv[0], "printf")) {
 			continue
 		}
 		if exeHasDollar {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX shell variable target"))
 		}
+		if exeHasBrace {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX brace expansion command target"))
+		}
 		if windowsStructuredLauncherKindForExe(argv[0]) != winStructuredLauncherNone ||
 			windowsWrapperKindForExe(argv[0]) != winWrapperNone ||
 			isWindowsIndirectLauncher(argv[0]) ||
-			(seg.unsafe && isPosixScriptInterpreter(argv[0])) {
+			(seg.unsafe && (isPosixScriptInterpreter(argv[0]) || isPosixExternalWrapper(argv[0]))) {
 			for _, a := range argv[1:] {
-				if hasUnsafePosixVarInLauncherArg(a, segHomeMutated) {
-					out = append(out, windowsFailClosedBlockedAppDesktop("unresolved POSIX variable in launcher argument"))
+				if hasUnsafePosixVarInLauncherArg(a, segHomeMutated) || tokenHasBraceExpansionSyntax(a) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("unresolved POSIX variable or brace expansion in launcher argument"))
 					break
 				}
 			}

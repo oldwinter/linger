@@ -186,8 +186,23 @@ func computePowerShellBracketMarks(raw string) []uint8 {
 }
 
 func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windowsShellDialect) bool {
+	prevPipedOut := false
 	for _, seg := range segs {
+		curPipedIn := prevPipedOut
+		prevPipedOut = seg.pipedOut
+		if curPipedIn && isPipedStdinExecSegment(seg, dialect) {
+			return true
+		}
+		if dialect == winShellDialectPowerShell && curPipedIn {
+			if _, ok := isPipedPowerShellExecSink(seg); ok {
+				return true
+			}
+		}
 		if dialect == winShellDialectPowerShell {
+			peeled := peelOuterPowerShellGroupWrappers(normalizePowerShellCommandText(seg.rawText))
+			if peeled != seg.rawText {
+				return true
+			}
 			if _, ok := unwrapPowerShellScriptBlock(seg.rawText); ok {
 				return true
 			}
@@ -200,12 +215,13 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 			if strings.ContainsRune(seg.rawText, '`') {
 				return true
 			}
-			if hasPowerShellDotNetProcessStart(seg.rawText) || hasPowerShellWmiClassCreate(seg.rawText) || hasPowerShellDynamicExecPrimitive(seg.rawText) {
+			if hasPowerShellDotNetProcessStart(seg.rawText) || hasPowerShellWmiClassReference(seg.rawText) || hasPowerShellDynamicExecPrimitive(seg.rawText) {
 				return true
 			}
 			if len(extractPowerShellEmbeddedScriptBlocks(seg.rawText)) > 0 ||
 				len(extractPowerShellSubexpressions(seg.rawText)) > 0 ||
-				len(extractPowerShellConditionParens(seg.rawText)) > 0 {
+				len(extractPowerShellConditionParens(seg.rawText)) > 0 ||
+				hasPowerShellInlineCommandParens(seg.rawText) {
 				return true
 			}
 		}
@@ -244,12 +260,17 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 				isWindowsPowerShellIEXCmdlet(headExe) ||
 				isWindowsPowerShellInvokeItemCmdlet(headExe) ||
 				isWindowsPowerShellInvokeCommandCmdlet(headExe) ||
-				isWindowsPowerShellCimWmiCmdlet(headExe)) {
+				isWindowsPowerShellCimWmiCmdlet(headExe) ||
+				isWindowsPowerShellAliasCreationCmdlet(headExe) ||
+				isWindowsPowerShellJobCmdlet(headExe) ||
+				isWindowsPowerShellAddTypeCmdlet(headExe)) {
 			return true
 		}
-		if windowsStructuredLauncherKindForExe(headExe) != winStructuredLauncherNone ||
+		if normalizeWindowsLauncherBase(headExe) == "forfiles" ||
+			windowsStructuredLauncherKindForExe(headExe) != winStructuredLauncherNone ||
 			windowsWrapperKindForExe(headExe) != winWrapperNone ||
-			isPosixScriptInterpreter(headExe) {
+			isPosixScriptInterpreter(headExe) ||
+			isPosixExternalWrapper(headExe) {
 			return true
 		}
 	}
