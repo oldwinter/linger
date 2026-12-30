@@ -590,3 +590,195 @@ VALUES ('run_queued_3321', $1, 'in_qw_sole_w', 'initial', 1, $2)`, fx.ctxA+"_qw_
 		t.Fatalf("ListRoomQueuedMessagesForAccount=%+v err=%v, want empty", queuedRows, err)
 	}
 }
+
+func TestWithdrawnQueuedMessageQuietWakeOver32WithdrawnPostgres(t *testing.T) {
+	t.Parallel()
+	pool := searchPostgresSuite.Pool(t)
+	ctx := t.Context()
+	q := store.New(pool)
+	fx := newWithdrawnLeakFixture(t, ctx, pool)
+
+	t0859 := time.Date(2026, 12, 29, 8, 59, 0, 0, time.UTC)
+	t0900 := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
+	t1000 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	t1030 := time.Date(2026, 12, 29, 10, 30, 0, 0, time.UTC)
+	t1100 := time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC)
+
+	seedWithdrawnTail := func(roomID, ctxKey string, count int, start time.Time) {
+		t.Helper()
+		for i := range count {
+			msgID := fmt.Sprintf("msg_%s_w_%02d", roomID, i)
+			inID := fmt.Sprintf("in_%s_w_%02d", roomID, i)
+			fx.publishMessage(t, ctx, pool, roomID, msgID, fx.actAlice, "withdrawn tail", start.Add(time.Duration(i)*time.Second), []string{fx.actAgA})
+			fx.queueInboxInput(t, ctx, pool, ctxKey, inID, roomID, msgID)
+			fx.withdrawQueuedMessage(t, ctx, pool, q, roomID, msgID)
+		}
+	}
+	seedOlderRuntime := func(roomID string, count int, start time.Time) {
+		t.Helper()
+		fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at)
+SELECT format('msg_%s_rt_%s', $2::text, lpad(i::text, 4, '0')), $1, $2::text, $3, 'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime',
+       $4::timestamptz + (i * interval '1 second')
+FROM generate_series(0, $5::int - 1) i`, fx.tenantID, roomID, fx.actAlice, start, count)
+	}
+	assertLastAt := func(roomID string, want time.Time, wantNegInf bool) {
+		t.Helper()
+		got, err := q.GetRoomLastConversationAt(ctx, roomID)
+		if err != nil {
+			t.Fatalf("GetRoomLastConversationAt(%s): %v", roomID, err)
+		}
+		if wantNegInf {
+			if !got.Valid || got.InfinityModifier != pgtype.NegativeInfinity {
+				t.Fatalf("GetRoomLastConversationAt(%s)=%+v, want -infinity", roomID, got)
+			}
+			return
+		}
+		if !got.Valid || got.InfinityModifier != pgtype.Finite || !got.Time.Equal(want) {
+			t.Fatalf("GetRoomLastConversationAt(%s)=%+v, want %v", roomID, got, want)
+		}
+	}
+
+	// 1a. 1 visible human conversation (10:00Z) + 32 newer withdrawn queued messages (11:00Z..11:31Z).
+	const r1a = "room_w3321_o32_1a"
+	fx.createRoom(t, ctx, pool, r1a, "O32 1a", fx.actAlice, fx.actAgA)
+	fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+r1a, fx.actAgA, r1a, "collaboration")
+	fx.publishMessage(t, ctx, pool, r1a, "msg_o32_1a_vis", fx.actAlice, "visible human", t1000, nil)
+	seedWithdrawnTail(r1a, fx.ctxA+"_"+r1a, 32, t1100)
+	assertLastAt(r1a, t1000, false)
+
+	// 1b. 1 visible non-wake agent conversation (10:00Z, local_run_id set) + 32 newer withdrawn queued messages.
+	const r1b = "room_w3321_o32_1b"
+	fx.createRoom(t, ctx, pool, r1b, "O32 1b", fx.actAlice, fx.actAgA)
+	fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+r1b, fx.actAgA, r1b, "collaboration")
+	fx.exec(t, ctx, pool, `
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+VALUES ('run_o32_1b', $1, 'succeeded', '{"type":"succeeded"}'::jsonb, $2, $2, $2, $2, 1, $3)`, fx.ctxA+"_"+r1b, t1000, r1b)
+	fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_o32_1b_vis', $1, $2, $3, 'non-wake agent', '[{"type":"text","content":"ok"}]'::jsonb, 'conversation', 'run_o32_1b', $4)`,
+		fx.tenantID, r1b, fx.actAgA, t1000)
+	seedWithdrawnTail(r1b, fx.ctxA+"_"+r1b, 32, t1100)
+	assertLastAt(r1b, t1000, false)
+
+	// 1c. Same non-wake agent conversation with an unrelated delivered wake (forces candidate_runs/excluded path).
+	const r1c = "room_w3321_o32_1c"
+	fx.createRoom(t, ctx, pool, r1c, "O32 1c", fx.actAlice, fx.actAgA)
+	fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+r1c, fx.actAgA, r1c, "collaboration")
+	fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at)
+VALUES ('msg_o32_1c_wtrig', $1, $2, $3, 'unrelated wake', '[{"type":"text","content":"w"}]'::jsonb, 'agent_runtime', $4)`,
+		fx.tenantID, r1c, fx.actAlice, t0900)
+	fx.exec(t, ctx, pool, `
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+VALUES ('pw_o32_1c', $1, $2, $3, $4, 'w', 'review', $5, 'msg_o32_1c_wtrig', $5)`,
+		fx.tenantID, r1c, fx.actAlice, fx.actAgA, t0900)
+	fx.exec(t, ctx, pool, `
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+VALUES ('run_o32_1c', $1, 'succeeded', '{"type":"succeeded"}'::jsonb, $2, $2, $2, $2, 1, $3)`, fx.ctxA+"_"+r1c, t1000, r1c)
+	fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_o32_1c_vis', $1, $2, $3, 'non-wake agent', '[{"type":"text","content":"ok"}]'::jsonb, 'conversation', 'run_o32_1c', $4)`,
+		fx.tenantID, r1c, fx.actAgA, t1000)
+	seedWithdrawnTail(r1c, fx.ctxA+"_"+r1c, 32, t1100)
+	assertLastAt(r1c, t1000, false)
+
+	// 2a. 32 older non-conversation messages (09:00Z..09:31Z) + 1 visible human (10:00Z) + 32 newer withdrawn (11:00Z..11:31Z).
+	const r2a = "room_w3321_o32_2a"
+	fx.createRoom(t, ctx, pool, r2a, "O32 2a", fx.actAlice, fx.actAgA)
+	fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+r2a, fx.actAgA, r2a, "collaboration")
+	seedOlderRuntime(r2a, 32, t0900)
+	fx.publishMessage(t, ctx, pool, r2a, "msg_o32_2a_vis", fx.actAlice, "visible human", t1000, nil)
+	seedWithdrawnTail(r2a, fx.ctxA+"_"+r2a, 32, t1100)
+	assertLastAt(r2a, t1000, false)
+
+	// 2b. 32 older non-conversation messages + 1 visible non-wake agent (with unrelated wake) + 32 newer withdrawn.
+	const r2b = "room_w3321_o32_2b"
+	fx.createRoom(t, ctx, pool, r2b, "O32 2b", fx.actAlice, fx.actAgA)
+	fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+r2b, fx.actAgA, r2b, "collaboration")
+	seedOlderRuntime(r2b, 32, t0900)
+	fx.exec(t, ctx, pool, `
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+VALUES ('pw_o32_2b', $1, $2, $3, $4, 'w', 'review', $5, 'msg_room_w3321_o32_2b_rt_0000', $5)`,
+		fx.tenantID, r2b, fx.actAlice, fx.actAgA, t0900)
+	fx.exec(t, ctx, pool, `
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+VALUES ('run_o32_2b', $1, 'succeeded', '{"type":"succeeded"}'::jsonb, $2, $2, $2, $2, 1, $3)`, fx.ctxA+"_"+r2b, t1000, r2b)
+	fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_o32_2b_vis', $1, $2, $3, 'non-wake agent', '[{"type":"text","content":"ok"}]'::jsonb, 'conversation', 'run_o32_2b', $4)`,
+		fx.tenantID, r2b, fx.actAgA, t1000)
+	seedWithdrawnTail(r2b, fx.ctxA+"_"+r2b, 32, t1100)
+	assertLastAt(r2b, t1000, false)
+
+	// 3. 32 older non-conversation messages + 1 visible human (10:00Z) + 1 wake-excluded agent reply (10:30Z) + 32 newer withdrawn.
+	const r3 = "room_w3321_o32_3"
+	fx.createRoom(t, ctx, pool, r3, "O32 3", fx.actAlice, fx.actAgA)
+	fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+r3, fx.actAgA, r3, "collaboration")
+	seedOlderRuntime(r3, 32, t0900)
+	fx.publishMessage(t, ctx, pool, r3, "msg_o32_3_vis", fx.actAlice, "visible human", t1000, nil)
+	fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at)
+VALUES ('msg_o32_3_wtrig', $1, $2, $3, 'wake trig', '[{"type":"text","content":"w"}]'::jsonb, 'agent_runtime', $4)`,
+		fx.tenantID, r3, fx.actAlice, t1030.Add(-5*time.Second))
+	fx.exec(t, ctx, pool, `
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+VALUES ('pw_o32_3', $1, $2, $3, $4, 'w', 'review', $5, 'msg_o32_3_wtrig', $5)`,
+		fx.tenantID, r3, fx.actAlice, fx.actAgA, t1030.Add(-5*time.Second))
+	fx.exec(t, ctx, pool, `
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+VALUES ('run_o32_3', $1, 'succeeded', '{"type":"succeeded"}'::jsonb, $2, $2, $2, $2, 1, $3)`, fx.ctxA+"_"+r3, t1030, r3)
+	fx.queueInboxInput(t, ctx, pool, fx.ctxA+"_"+r3, "in_o32_3_w", r3, "msg_o32_3_wtrig")
+	fx.exec(t, ctx, pool, `
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_o32_3', $1, 'in_o32_3_w', 'initial', 1, $2)`, fx.ctxA+"_"+r3, t1030.Add(-3*time.Second))
+	fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_o32_3_wreply', $1, $2, $3, 'wake reply', '[{"type":"text","content":"reply"}]'::jsonb, 'conversation', 'run_o32_3', $4)`,
+		fx.tenantID, r3, fx.actAgA, t1030)
+	seedWithdrawnTail(r3, fx.ctxA+"_"+r3, 32, t1100)
+	assertLastAt(r3, t1000, false)
+
+	// 4. Planner regression guard: 7,000 interleaved agent_runtime rows + 32 newer withdrawn queued messages
+	//    (with 1 visible human at 08:59Z, and with 0 visible conversations) must avoid backward-scanning all 7,000 runtime rows.
+	const r4One = "room_w3321_o32_7k_1vis"
+	const r4Zero = "room_w3321_o32_7k_0vis"
+	for _, rm := range []string{r4One, r4Zero} {
+		fx.createRoom(t, ctx, pool, rm, rm, fx.actAlice, fx.actAgA)
+		fx.ensureContext(t, ctx, pool, fx.ctxA+"_"+rm, fx.actAgA, rm, "collaboration")
+		if rm == r4One {
+			fx.publishMessage(t, ctx, pool, rm, "msg_"+rm+"_vis", fx.actAlice, "early visible", t0859, nil)
+		}
+		fx.exec(t, ctx, pool, `
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at)
+SELECT format('msg_%s_rt_%s', $2::text, lpad(i::text, 4, '0')), $1, $2::text, $3, 'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime',
+       $4::timestamptz + (((i * 7919) % 7000) * interval '1 second')
+FROM generate_series(1, 7000) i`, fx.tenantID, rm, fx.actAlice, t0900)
+		seedWithdrawnTail(rm, fx.ctxA+"_"+rm, 32, t1100)
+	}
+	fx.exec(t, ctx, pool, `ANALYZE messages, agent_runtime_inputs`)
+	assertLastAt(r4One, t0859, false)
+	assertLastAt(r4Zero, time.Time{}, true)
+
+	spy := &quietWakeSQLSpy{}
+	if _, err := store.New(spy).GetRoomLastConversationAt(ctx, r4One); err != nil {
+		t.Fatalf("spy GetRoomLastConversationAt: %v", err)
+	}
+	for _, rm := range []string{r4One, r4Zero} {
+		var raw string
+		if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+spy.sql, rm).Scan(&raw); err != nil {
+			t.Fatalf("EXPLAIN GetRoomLastConversationAt(%s): %v", rm, err)
+		}
+		var env []struct {
+			Plan quietWakePlanNode `json:"Plan"`
+		}
+		if err := json.Unmarshal([]byte(raw), &env); err != nil || len(env) == 0 {
+			t.Fatalf("unmarshal EXPLAIN(%s): %v", rm, err)
+		}
+		buffers := env[0].Plan.SharedHitBlks + env[0].Plan.SharedReadBlks
+		t.Logf("EXPLAIN GetRoomLastConversationAt(%s): buffers=%d", rm, buffers)
+		if buffers > 1200 {
+			t.Fatalf("GetRoomLastConversationAt(%s) scanned interleaved runtime history: buffers=%d > 1200", rm, buffers)
+		}
+	}
+}
