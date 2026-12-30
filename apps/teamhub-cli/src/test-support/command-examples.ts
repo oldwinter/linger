@@ -2064,6 +2064,7 @@ export async function optionalAgentDomainMockResponse(
   if (endpoint === "/api/agent/v1/library/trash/move") {
     return Response.json({
       succeeded: ["document_one"],
+      already_trashed: [],
       failed: [],
       state_version:
         "ltrashv1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

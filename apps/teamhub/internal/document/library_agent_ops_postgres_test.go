@@ -123,8 +123,16 @@ func TestLibraryAgentOpsTenantPinningIdempotencyAndPurgePostgres(t *testing.T) {
 		DocumentIDs: []string{docA1, docA2Protected}, HasExpectedStateVersion: true, ExpectedStateVersion: movePlan.StateVersion,
 		OperationID: "op_pg_move_1",
 	})
-	if err != nil || len(moveRes.Succeeded) != 2 || len(moveRes.Failed) != 0 {
+	if err != nil || len(moveRes.Succeeded) != 2 || len(moveRes.AlreadyTrashed) != 0 || len(moveRes.Failed) != 0 {
 		t.Fatalf("MoveAgent unexpected: %+v err=%v", moveRes, err)
+	}
+	// Moving already-trashed documents with a fresh op ID records them in AlreadyTrashed (0 newly Succeeded).
+	noopMoveRes, err := svc.MoveAgentLibraryDocumentsToTrash(ctx, MoveAgentLibraryDocumentsToTrashInput{
+		AccountID: accAlice, TenantID: tenantA, AgentActorID: actorAgentA, OwnerActorID: actorAliceA,
+		DocumentIDs: []string{docA1, docA2Protected}, OperationID: "op_pg_move_noop",
+	})
+	if err != nil || len(noopMoveRes.Succeeded) != 0 || len(noopMoveRes.AlreadyTrashed) != 2 || len(noopMoveRes.Failed) != 0 {
+		t.Fatalf("MoveAgent already-trashed no-op unexpected: %+v err=%v", noopMoveRes, err)
 	}
 	if err := svc.Restore(ctx, RestoreDocumentInput{AccountID: accAlice, TenantID: tenantB, DocumentID: docA1}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("wrong-tenant Restore of own trashed doc got %v want ErrNotFound", err)
@@ -201,8 +209,179 @@ func TestLibraryAgentOpsTenantPinningIdempotencyAndPurgePostgres(t *testing.T) {
 	}
 	purgeRes, err := svc.PurgeTrash(ctx, PurgeTrashInput{
 		AccountID: accAlice, TenantID: tenantA, Targets: freshTargets, TargetsPresent: true,
+		ExpectedEligibleDigest: purgePlan2.EligibleDigest,
 	})
 	if err != nil || purgeRes.PurgedDocuments != 1 || purgeRes.SkippedDocuments != 1 || purgeRes.FreedBytes <= 0 {
 		t.Fatalf("PurgeTrash unexpected result: %+v err=%v", purgeRes, err)
+	}
+}
+
+func TestLibraryAgentPurgeEligibilityDriftFailsClosedPostgres(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := setupIsolatedLibraryTrashPool(t)
+
+	objStore, err := artifactstore.NewLocalStore(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	svc := NewWithObjectStore(pool, objStore)
+
+	suffix := fmt.Sprintf("elig_%d", time.Now().UnixNano())
+	tenantID := "ten_el_" + suffix
+	accountID := "acc_el_" + suffix
+	actorID := "act_el_" + suffix
+	docEligible := "doc_elig_" + suffix
+	docProtected := "doc_prot_" + suffix
+	assetID := "ast_lease_" + suffix
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, execErr := pool.Exec(ctx, sql, args...); execErr != nil {
+			t.Fatalf("exec %q: %v", sql, execErr)
+		}
+	}
+
+	mustExec(`INSERT INTO accounts(id,email,password_hash) VALUES($1,$1||'@example.com','x')`, accountID)
+	mustExec(`INSERT INTO actors(id,tenant_id,kind,display_name,account_id,handle) VALUES($1,$2,'human','Alice Elig',$3,NULL)`, actorID, tenantID, accountID)
+
+	insertTrashedDoc := func(docID, title, payload string) {
+		t.Helper()
+		obj, putErr := objStore.Put(ctx, strings.NewReader(payload))
+		if putErr != nil {
+			t.Fatalf("objStore.Put: %v", putErr)
+		}
+		verID := "ver_" + docID
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,$3,'pdf',$4,'human',$4,'human','active')`, docID, tenantID, title, actorID)
+		mustExec(`INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,size_bytes,sha256,content_object_id,source,created_by_actor_id)
+			VALUES($1,$2,$3,1,$4,'pdf','application/pdf',$5,$6,$7,'ordinary_upload',$8)`,
+			verID, tenantID, docID, title, obj.Size, hex.EncodeToString(obj.SHA256[:]), obj.Key, actorID)
+		mustExec(`UPDATE documents SET current_version_id=$1 WHERE id=$2`, verID, docID)
+		if trashErr := svc.Trash(ctx, TrashDocumentInput{AccountID: accountID, TenantID: tenantID, DocumentID: docID}); trashErr != nil {
+			t.Fatalf("Trash(%s): %v", docID, trashErr)
+		}
+	}
+
+	insertTrashedDoc(docEligible, "Eligible Trash Report", "eligible payload bytes")
+	insertTrashedDoc(docProtected, "Protected Upload Lease Doc", "protected payload bytes")
+
+	// Protect docProtected via an active upload lease in document_assets.
+	mustExec(`INSERT INTO document_assets(
+		id, tenant_id, document_id, created_by_actor_id, filename, media_type,
+		sha256, size_bytes, content_object_id, status,
+		upload_attempt_count, upload_attempt_id, upload_lease_token_hash,
+		upload_lease_expires_at, upload_started_at
+	) VALUES (
+		$1, $2, $3, $4, 'lease.bin', 'application/octet-stream',
+		$5, 1024, 'obj_lease_'||$1, 'planned',
+		1, 'att_'||$1, decode(repeat('ab', 32), 'hex'),
+		clock_timestamp() + interval '1 hour', clock_timestamp()
+	)`, assetID, tenantID, docProtected, actorID, strings.Repeat("a", 64))
+
+	// Plan BOTH purge_all and selective modes while docProtected has an active lease.
+	planAll, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+		AccountID: accountID, TenantID: tenantID, PurgeAll: true,
+	})
+	if err != nil {
+		t.Fatalf("PlanPurgeTrash(purge_all): %v", err)
+	}
+	wantDigest := ComputePurgeEligibleDigest([]string{docEligible})
+	if planAll.EligibleCount != 1 || planAll.ProtectedCount != 1 ||
+		planAll.EligibleDigest != wantDigest ||
+		!strings.HasPrefix(planAll.SnapshotToken, "trash_") ||
+		!strings.HasPrefix(planAll.StateVersion, "lpurgeallv1:") {
+		t.Fatalf("unexpected purge_all plan: %+v", planAll)
+	}
+	if len(planAll.Targets) != 1 || planAll.Targets[0].DocumentID != docEligible || !planAll.Targets[0].Eligible {
+		t.Fatalf("purge_all preview targets must contain only eligible docs, got %+v", planAll.Targets)
+	}
+
+	planSel, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+		AccountID: accountID, TenantID: tenantID, DocumentIDs: []string{docEligible, docProtected},
+	})
+	if err != nil {
+		t.Fatalf("PlanPurgeTrash(selective): %v", err)
+	}
+	if planSel.EligibleCount != 1 || planSel.ProtectedCount != 1 ||
+		planSel.EligibleDigest != wantDigest ||
+		!strings.HasPrefix(planSel.StateVersion, "lpurgev1:") {
+		t.Fatalf("unexpected selective plan: %+v", planSel)
+	}
+	frozenTargets := make([]PurgeTrashTarget, 0, len(planSel.Targets))
+	for _, tgt := range planSel.Targets {
+		frozenTargets = append(frozenTargets, PurgeTrashTarget{DocumentID: tgt.DocumentID, ExpectedTrashedAt: tgt.TrashedAt})
+	}
+
+	// Expire the upload lease WITHOUT touching documents.trashed_at -> docProtected flips from protected to eligible!
+	mustExec(`UPDATE document_assets SET upload_lease_expires_at = clock_timestamp() - interval '1 minute' WHERE id = $1`, assetID)
+
+	// Re-planning MUST observe 2 eligible, 0 protected, AND a changed StateVersion & EligibleDigest (TOCTOU catches it).
+	planAllAfter, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+		AccountID: accountID, TenantID: tenantID, PurgeAll: true,
+	})
+	if err != nil || planAllAfter.EligibleCount != 2 || planAllAfter.ProtectedCount != 0 ||
+		planAllAfter.SnapshotToken != planAll.SnapshotToken ||
+		planAllAfter.EligibleDigest == planAll.EligibleDigest ||
+		planAllAfter.StateVersion == planAll.StateVersion {
+		t.Fatalf("purge_all plan after lease expiry did not detect eligibility drift: before=%+v after=%+v err=%v", planAll, planAllAfter, err)
+	}
+	planSelAfter, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{
+		AccountID: accountID, TenantID: tenantID, DocumentIDs: []string{docEligible, docProtected},
+	})
+	if err != nil || planSelAfter.EligibleCount != 2 || planSelAfter.ProtectedCount != 0 ||
+		planSelAfter.EligibleDigest == planSel.EligibleDigest ||
+		planSelAfter.StateVersion == planSel.StateVersion {
+		t.Fatalf("selective plan after lease expiry did not detect eligibility drift: before=%+v after=%+v err=%v", planSel, planSelAfter, err)
+	}
+
+	// Under transaction lock, BOTH purge_all AND selective PurgeTrash with the pre-expiry frozen ExpectedEligibleDigest
+	// MUST fail closed with ErrTrashSnapshotChanged and delete 0 documents!
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID:              accountID,
+		TenantID:               tenantID,
+		PurgeAll:               true,
+		ExpectedSnapshotToken:  planAll.SnapshotToken,
+		ExpectedEligibleDigest: planAll.EligibleDigest,
+	}); !errors.Is(err, ErrTrashSnapshotChanged) {
+		t.Fatalf("purge_all after lease expiry: got %v want ErrTrashSnapshotChanged", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID:              accountID,
+		TenantID:               tenantID,
+		Targets:                frozenTargets,
+		TargetsPresent:         true,
+		ExpectedEligibleDigest: planSel.EligibleDigest,
+	}); !errors.Is(err, ErrTrashSnapshotChanged) {
+		t.Fatalf("selective PurgeTrash after lease expiry: got %v want ErrTrashSnapshotChanged", err)
+	}
+
+	// Verify 0 deletions: BOTH documents remain status='trashed' AND purged_at IS NULL.
+	var survivingTrashed int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM documents
+		WHERE tenant_id=$1 AND id=ANY($2::text[]) AND status='trashed' AND purged_at IS NULL
+	`, tenantID, []string{docEligible, docProtected}).Scan(&survivingTrashed); err != nil {
+		t.Fatalf("query surviving docs: %v", err)
+	}
+	if survivingTrashed != 2 {
+		t.Fatalf("expected 0 deletions (2 surviving trashed docs), got %d", survivingTrashed)
+	}
+
+	// Reverse drift: re-protect docProtected while using planAllAfter (expecting 2 eligible) -> MUST also fail closed with 0 deletions!
+	mustExec(`UPDATE document_assets SET upload_lease_expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, assetID)
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID:              accountID,
+		TenantID:               tenantID,
+		PurgeAll:               true,
+		ExpectedSnapshotToken:  planAllAfter.SnapshotToken,
+		ExpectedEligibleDigest: planAllAfter.EligibleDigest,
+	}); !errors.Is(err, ErrTrashSnapshotChanged) {
+		t.Fatalf("purge_all after reverse protection drift: got %v want ErrTrashSnapshotChanged", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM documents
+		WHERE tenant_id=$1 AND id=ANY($2::text[]) AND status='trashed' AND purged_at IS NULL
+	`, tenantID, []string{docEligible, docProtected}).Scan(&survivingTrashed); err != nil || survivingTrashed != 2 {
+		t.Fatalf("expected 0 deletions after reverse drift, got count=%d err=%v", survivingTrashed, err)
 	}
 }

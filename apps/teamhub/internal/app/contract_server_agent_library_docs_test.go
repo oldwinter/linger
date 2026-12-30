@@ -127,14 +127,19 @@ func (f *fakeAgentLibraryDocsService) snapshotTokenLocked(accountID, tenantID st
 	return "trash_" + hex.EncodeToString(sum[:])
 }
 
-func selectiveTokenFromTargets(targets []document.PurgeTrashPlanTarget) string {
+func selectiveTokenFromTargets(targets []document.PurgeTrashPlanTarget, eligibleDigest string) string {
 	var parts []string
 	for _, t := range targets {
 		u := t.TrashedAt.UTC()
 		parts = append(parts, fmt.Sprintf("%s@%s%06d", t.DocumentID, u.Format("20060102150405"), u.Nanosecond()/1000))
 	}
-	sum := sha256.Sum256([]byte(strings.Join(parts, ",")))
+	sum := sha256.Sum256([]byte("lpurgev1\x00" + strings.Join(parts, ",") + "\x00" + eligibleDigest))
 	return "lpurgev1:" + hex.EncodeToString(sum[:])
+}
+
+func purgeAllTokenFromSnapshot(snapshotToken, eligibleDigest string) string {
+	sum := sha256.Sum256([]byte("lpurgeallv1\x00" + snapshotToken + "\x00" + eligibleDigest))
+	return "lpurgeallv1:" + hex.EncodeToString(sum[:])
 }
 
 func (f *fakeAgentLibraryDocsService) Search(_ context.Context, input document.SearchInput) (document.Page[document.Document], error) {
@@ -319,8 +324,9 @@ func (f *fakeAgentLibraryDocsService) MoveAgentLibraryDocumentsToTrash(_ context
 		return document.MoveAgentLibraryDocumentsToTrashResult{}, &document.VersionConflictError{CurrentStateVersion: curVer}
 	}
 	res := document.MoveAgentLibraryDocumentsToTrashResult{
-		Succeeded: make([]string, 0, accessible),
-		Failed:    make([]document.BatchTrashFailure, 0),
+		Succeeded:      make([]string, 0, accessible),
+		AlreadyTrashed: make([]string, 0),
+		Failed:         make([]document.BatchTrashFailure, 0),
 	}
 	for _, id := range sortedIDs {
 		rec := f.docs[id]
@@ -336,8 +342,10 @@ func (f *fakeAgentLibraryDocsService) MoveAgentLibraryDocumentsToTrash(_ context
 			}
 			rec.updatedAt = next
 			rec.trashedAt = next
+			res.Succeeded = append(res.Succeeded, id)
+			continue
 		}
-		res.Succeeded = append(res.Succeeded, id)
+		res.AlreadyTrashed = append(res.AlreadyTrashed, id)
 	}
 	res.StateVersion = f.moveStateVersionLocked(input.AccountID, input.TenantID, sortedIDs)
 	if input.OperationID != "" {
@@ -418,35 +426,53 @@ func (f *fakeAgentLibraryDocsService) PlanPurgeTrash(_ context.Context, input do
 		Targets:  make([]document.PurgeTrashPlanTarget, 0),
 	}
 	if input.PurgeAll {
+		var eligibleIDs []string
+		var eligibleTargets []document.PurgeTrashPlanTarget
 		for _, rec := range f.docs {
 			if rec.accountID != input.AccountID || rec.tenantID != input.TenantID || rec.status != "trashed" {
 				continue
 			}
 			plan.TotalMatched++
 			plan.LogicalBytes += rec.sizeBytes
-			eligible := !rec.protected
-			if eligible {
+			if !rec.protected {
 				plan.EligibleCount++
 				plan.ReclaimableBytes += rec.sizeBytes
+				eligibleIDs = append(eligibleIDs, rec.id)
+				eligibleTargets = append(eligibleTargets, document.PurgeTrashPlanTarget{
+					DocumentID: rec.id,
+					Title:      rec.title,
+					SizeBytes:  rec.sizeBytes,
+					TrashedAt:  rec.trashedAt.UTC().Truncate(time.Microsecond),
+					Eligible:   true,
+				})
 			} else {
 				plan.ProtectedCount++
 			}
-			plan.Targets = append(plan.Targets, document.PurgeTrashPlanTarget{
-				DocumentID: rec.id,
-				Title:      rec.title,
-				SizeBytes:  rec.sizeBytes,
-				TrashedAt:  rec.trashedAt.UTC().Truncate(time.Microsecond),
-				Eligible:   eligible,
-			})
 		}
-		slices.SortFunc(plan.Targets, func(a, b document.PurgeTrashPlanTarget) int { return strings.Compare(a.DocumentID, b.DocumentID) })
-		plan.StateVersion = f.snapshotTokenLocked(input.AccountID, input.TenantID)
+		slices.Sort(eligibleIDs)
+		slices.SortFunc(eligibleTargets, func(a, b document.PurgeTrashPlanTarget) int {
+			if !a.TrashedAt.Equal(b.TrashedAt) {
+				if a.TrashedAt.After(b.TrashedAt) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.DocumentID, a.DocumentID)
+		})
+		if len(eligibleTargets) > 10 {
+			eligibleTargets = eligibleTargets[:10]
+		}
+		plan.Targets = eligibleTargets
+		plan.SnapshotToken = f.snapshotTokenLocked(input.AccountID, input.TenantID)
+		plan.EligibleDigest = document.ComputePurgeEligibleDigest(eligibleIDs)
+		plan.StateVersion = purgeAllTokenFromSnapshot(plan.SnapshotToken, plan.EligibleDigest)
 		return plan, nil
 	}
 	sortedIDs, err := document.NormalizeUniqueDocumentIDs(input.DocumentIDs)
 	if err != nil {
 		return document.PurgeTrashPlan{}, err
 	}
+	var eligibleIDs []string
 	for _, id := range sortedIDs {
 		rec := f.docs[id]
 		if rec == nil || rec.accountID != input.AccountID || rec.tenantID != input.TenantID || rec.status != "trashed" {
@@ -459,6 +485,7 @@ func (f *fakeAgentLibraryDocsService) PlanPurgeTrash(_ context.Context, input do
 		if eligible {
 			plan.EligibleCount++
 			plan.ReclaimableBytes += rec.sizeBytes
+			eligibleIDs = append(eligibleIDs, rec.id)
 		} else {
 			plan.ProtectedCount++
 		}
@@ -470,7 +497,8 @@ func (f *fakeAgentLibraryDocsService) PlanPurgeTrash(_ context.Context, input do
 			Eligible:   eligible,
 		})
 	}
-	plan.StateVersion = selectiveTokenFromTargets(plan.Targets)
+	plan.EligibleDigest = document.ComputePurgeEligibleDigest(eligibleIDs)
+	plan.StateVersion = selectiveTokenFromTargets(plan.Targets, plan.EligibleDigest)
 	return plan, nil
 }
 
@@ -484,6 +512,8 @@ func (f *fakeAgentLibraryDocsService) PurgeTrash(_ context.Context, input docume
 		if f.snapshotTokenLocked(input.AccountID, input.TenantID) != input.ExpectedSnapshotToken {
 			return document.PurgeTrashResult{}, document.ErrTrashSnapshotChanged
 		}
+		var purgeable []*fakeLibraryDocRecord
+		var purgeableIDs []string
 		for _, rec := range f.docs {
 			if rec.accountID != input.AccountID || rec.tenantID != input.TenantID || rec.status != "trashed" {
 				continue
@@ -492,6 +522,14 @@ func (f *fakeAgentLibraryDocsService) PurgeTrash(_ context.Context, input docume
 				result.SkippedDocuments++
 				continue
 			}
+			purgeable = append(purgeable, rec)
+			purgeableIDs = append(purgeableIDs, rec.id)
+		}
+		slices.Sort(purgeableIDs)
+		if input.ExpectedEligibleDigest != "" && document.ComputePurgeEligibleDigest(purgeableIDs) != input.ExpectedEligibleDigest {
+			return document.PurgeTrashResult{}, document.ErrTrashSnapshotChanged
+		}
+		for _, rec := range purgeable {
 			rec.status = "purged"
 			result.PurgedDocuments++
 			result.FreedBytes += rec.sizeBytes
@@ -507,12 +545,22 @@ func (f *fakeAgentLibraryDocsService) PurgeTrash(_ context.Context, input docume
 			return document.PurgeTrashResult{}, document.ErrTrashSnapshotChanged
 		}
 	}
+	var purgeable []*fakeLibraryDocRecord
+	var purgeableIDs []string
 	for _, target := range input.Targets {
 		rec := f.docs[target.DocumentID]
 		if rec.protected {
 			result.SkippedDocuments++
 			continue
 		}
+		purgeable = append(purgeable, rec)
+		purgeableIDs = append(purgeableIDs, rec.id)
+	}
+	slices.Sort(purgeableIDs)
+	if input.ExpectedEligibleDigest != "" && document.ComputePurgeEligibleDigest(purgeableIDs) != input.ExpectedEligibleDigest {
+		return document.PurgeTrashResult{}, document.ErrTrashSnapshotChanged
+	}
+	for _, rec := range purgeable {
 		rec.status = "purged"
 		result.PurgedDocuments++
 		result.FreedBytes += rec.sizeBytes
@@ -1274,5 +1322,190 @@ func TestAgentLibraryTrashTierBAndTierCLifecycle(t *testing.T) {
 	resAllDrifted, err := handler.Execute(context.Background(), typedcard.ClaimedDecision{TenantID: "tenant_1"}, cardAll.command.CliActionConfirmation.Request)
 	if err != nil || resAllDrifted.Status != "failed" || !strings.Contains(resAllDrifted.Outcome, "state_conflict") {
 		t.Fatalf("purge_all execute after drift must fail state_conflict: res=%+v err=%v", resAllDrifted, err)
+	}
+}
+
+func TestAgentLibraryTrashR1ReviewRegressions(t *testing.T) {
+	t.Parallel()
+
+	// 1. Finding 1 [P1]: Protection expiry without trashed_at change fails closed in CheckTOCTOU AND Execute with 0 deletions for BOTH purge_all and selective modes.
+	svc := newFakeAgentLibraryDocsService(sampleLibraryDocsRecords()...)
+	application, engine, cardStore := newAgentLibraryDocsTestHarness(t, svc, staticLibraryAuthorizer{auth: sampleAnotherMeLibraryAuth()})
+	handler, ok := application.cliActions.Lookup("docs.trash.purge")
+	if !ok {
+		t.Fatalf("docs.trash.purge executor missing")
+	}
+
+	recCardAll := doLibraryReq(engine, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test",
+		`{"purge_all":true,"rationale":"empty trash","operation_id":"op_r1_all"}`, nil)
+	if recCardAll.Code != http.StatusOK {
+		t.Fatalf("purge_all card: status=%d body=%s", recCardAll.Code, recCardAll.Body.String())
+	}
+	recCardSel := doLibraryReq(engine, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test",
+		`{"document_ids":["doc_trashed_1","doc_trashed_protected"],"rationale":"purge sel","operation_id":"op_r1_sel"}`, nil)
+	if recCardSel.Code != http.StatusOK {
+		t.Fatalf("selective card: status=%d body=%s", recCardSel.Code, recCardSel.Body.String())
+	}
+
+	// Expire protection on doc_trashed_protected WITHOUT changing trashed_at!
+	svc.docs["doc_trashed_protected"].protected = false
+	for idx, label := range []string{"purge_all", "selective"} {
+		card := cardStore.cards[idx]
+		if err := handler.CheckTOCTOU(context.Background(), card.command.CliActionConfirmation.Request); !errors.Is(err, ErrCliActionStateConflict) {
+			t.Fatalf("%s CheckTOCTOU after protection expiry: err=%v want ErrCliActionStateConflict", label, err)
+		}
+		execRes, err := handler.Execute(context.Background(), typedcard.ClaimedDecision{TenantID: "tenant_1"}, card.command.CliActionConfirmation.Request)
+		if err != nil || execRes.Status != "failed" || !strings.Contains(execRes.Outcome, "state_conflict") {
+			t.Fatalf("%s Execute after protection expiry: res=%+v err=%v", label, execRes, err)
+		}
+	}
+	if svc.docs["doc_trashed_1"].status != "trashed" || svc.docs["doc_trashed_protected"].status != "trashed" {
+		t.Fatalf("eligibility drift must delete 0 documents: d1=%q dp=%q", svc.docs["doc_trashed_1"].status, svc.docs["doc_trashed_protected"].status)
+	}
+
+	// 2. Finding 2 [P2]: Protected document titles are NEVER included in dry-run or FrozenDiff purged titles,
+	//    and (+N more) reflects exact full plan.EligibleCount even when sample targets are capped at 10.
+	t0 := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	manyRecs := make([]*fakeLibraryDocRecord, 0, 14)
+	for i := 0; i < 12; i++ {
+		manyRecs = append(manyRecs, &fakeLibraryDocRecord{
+			accountID: "acct_owner_1",
+			tenantID:  "tenant_1",
+			id:        fmt.Sprintf("doc_el_%02d", i),
+			title:     fmt.Sprintf("Eligible Doc %02d", i),
+			status:    "trashed",
+			sizeBytes: 1024,
+			updatedAt: t0.Add(time.Duration(i) * time.Minute),
+			trashedAt: t0.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	manyRecs = append(manyRecs, &fakeLibraryDocRecord{
+		accountID: "acct_owner_1",
+		tenantID:  "tenant_1",
+		id:        "doc_prot_top",
+		title:     "Protected Secret DoNotPurge",
+		status:    "trashed",
+		protected: true,
+		sizeBytes: 2048,
+		updatedAt: t0.Add(30 * time.Minute),
+		trashedAt: t0.Add(30 * time.Minute),
+	})
+	svcMany := newFakeAgentLibraryDocsService(manyRecs...)
+	_, engMany, cardsMany := newAgentLibraryDocsTestHarness(t, svcMany, staticLibraryAuthorizer{auth: sampleAnotherMeLibraryAuth()})
+	recDryMany := doLibraryReq(engMany, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test",
+		`{"purge_all":true,"dry_run":true}`, nil)
+	if recDryMany.Code != http.StatusOK {
+		t.Fatalf("dry-run many: status=%d body=%s", recDryMany.Code, recDryMany.Body.String())
+	}
+	if strings.Contains(recDryMany.Body.String(), "Protected Secret DoNotPurge") {
+		t.Fatalf("protected doc title leaked into dry-run purged titles: %s", recDryMany.Body.String())
+	}
+	if !strings.Contains(recDryMany.Body.String(), "(+7 more)") {
+		t.Fatalf("dry-run purged titles must show accurate full count (+7 more for 12 eligible - 5 shown): %s", recDryMany.Body.String())
+	}
+	recCardMany := doLibraryReq(engMany, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test",
+		`{"purge_all":true,"operation_id":"op_many_1"}`, nil)
+	if recCardMany.Code != http.StatusOK || len(cardsMany.cards) != 1 {
+		t.Fatalf("card many: status=%d cards=%d body=%s", recCardMany.Code, len(cardsMany.cards), recCardMany.Body.String())
+	}
+	diffJSON, _ := json.Marshal(cardsMany.cards[0].command.CliActionConfirmation.View.FrozenDiff)
+	if strings.Contains(string(diffJSON), "Protected Secret DoNotPurge") || !strings.Contains(string(diffJSON), "(+7 more)") {
+		t.Fatalf("card FrozenDiff must exclude protected titles and keep full (+7 more) count: %s", string(diffJSON))
+	}
+
+	// 3. Finding 3 [P2]: Zero-eligible --dry-run on docs.trash.purge fails closed with HTTP 409 consistently with apply.
+	svcZero := newFakeAgentLibraryDocsService(
+		&fakeLibraryDocRecord{
+			accountID: "acct_owner_1",
+			tenantID:  "tenant_1",
+			id:        "doc_only_prot",
+			title:     "Only Protected",
+			status:    "trashed",
+			protected: true,
+			sizeBytes: 4096,
+			trashedAt: t0,
+		},
+	)
+	_, engZero, _ := newAgentLibraryDocsTestHarness(t, svcZero, staticLibraryAuthorizer{auth: sampleAnotherMeLibraryAuth()})
+	for _, body := range []string{
+		`{"purge_all":true,"dry_run":true}`,
+		`{"document_ids":["doc_only_prot"],"dry_run":true}`,
+		`{"document_ids":["doc_nonexistent"],"dry_run":true}`,
+	} {
+		r := doLibraryReq(engZero, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test", body, nil)
+		if r.Code != http.StatusConflict {
+			t.Fatalf("zero-eligible dry-run body=%s: status=%d want 409 resp=%s", body, r.Code, r.Body.String())
+		}
+	}
+	svcEmpty := newFakeAgentLibraryDocsService()
+	_, engEmpty, _ := newAgentLibraryDocsTestHarness(t, svcEmpty, staticLibraryAuthorizer{auth: sampleAnotherMeLibraryAuth()})
+	if r := doLibraryReq(engEmpty, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test", `{"purge_all":true,"dry_run":true}`, nil); r.Code != http.StatusConflict {
+		t.Fatalf("empty trash dry-run: status=%d want 409 resp=%s", r.Code, r.Body.String())
+	}
+
+	// 4. Finding 4 [P2]: target_id and target_name are paired from the SAME matched/eligible document.
+	svcPair := newFakeAgentLibraryDocsService(sampleLibraryDocsRecords()...)
+	_, engPair, _ := newAgentLibraryDocsTestHarness(t, svcPair, staticLibraryAuthorizer{auth: sampleAnotherMeLibraryAuth()})
+	recMovePair := doLibraryReq(engPair, http.MethodPost, "/api/agent/v1/library/trash/move", "th_agent_test",
+		`{"document_ids":["doc_000_missing","doc_active_1"],"dry_run":true}`, nil)
+	if recMovePair.Code != http.StatusOK {
+		t.Fatalf("move pair dry-run: status=%d body=%s", recMovePair.Code, recMovePair.Body.String())
+	}
+	var movePairPlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(recMovePair.Body.Bytes(), &movePairPlan); err != nil {
+		t.Fatalf("decode move pair plan: %v", err)
+	}
+	if movePairPlan.FrozenDiff.TargetId != "doc_active_1" || !strings.Contains(derefString(movePairPlan.FrozenDiff.TargetName), "Budget") {
+		t.Fatalf("move dry-run target_id/target_name mismatch: id=%q name=%q", movePairPlan.FrozenDiff.TargetId, derefString(movePairPlan.FrozenDiff.TargetName))
+	}
+
+	recPurgePair := doLibraryReq(engPair, http.MethodPost, "/api/agent/v1/library/trash/purge", "th_agent_test",
+		`{"document_ids":["doc_000_missing","doc_trashed_protected","doc_trashed_1"],"dry_run":true}`, nil)
+	if recPurgePair.Code != http.StatusOK {
+		t.Fatalf("purge pair dry-run: status=%d body=%s", recPurgePair.Code, recPurgePair.Body.String())
+	}
+	var purgePairPlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(recPurgePair.Body.Bytes(), &purgePairPlan); err != nil {
+		t.Fatalf("decode purge pair plan: %v", err)
+	}
+	if purgePairPlan.FrozenDiff.TargetId != "doc_trashed_1" || !strings.Contains(derefString(purgePairPlan.FrozenDiff.TargetName), "Old Draft") {
+		t.Fatalf("purge dry-run target_id/target_name must pair from first eligible doc: id=%q name=%q", purgePairPlan.FrozenDiff.TargetId, derefString(purgePairPlan.FrozenDiff.TargetName))
+	}
+
+	// 5. Finding 5 [P2]: Already-trashed no-ops in docs trash move (--dry-run and execute + replay).
+	recDryNoop := doLibraryReq(engPair, http.MethodPost, "/api/agent/v1/library/trash/move", "th_agent_test",
+		`{"document_ids":["doc_trashed_1"],"dry_run":true}`, nil)
+	if recDryNoop.Code != http.StatusOK {
+		t.Fatalf("move already-trashed dry-run: status=%d body=%s", recDryNoop.Code, recDryNoop.Body.String())
+	}
+	var noopPlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(recDryNoop.Body.Bytes(), &noopPlan); err != nil {
+		t.Fatalf("decode noop plan: %v", err)
+	}
+	if noopPlan.AffectedCount != 0 || len(noopPlan.RiskFlags) != 0 ||
+		derefString(noopPlan.FrozenDiff.StateBefore) != "trashed" || derefString(noopPlan.FrozenDiff.StateAfter) != "trashed" ||
+		len(noopPlan.FrozenDiff.Changes) != 0 || !strings.Contains(noopPlan.FrozenDiff.Summary, "0 active Document(s) to move") {
+		t.Fatalf("already-trashed dry-run must report unchanged trashed no-op: %+v", noopPlan)
+	}
+
+	recExecMixed := doLibraryReq(engPair, http.MethodPost, "/api/agent/v1/library/trash/move", "th_agent_test",
+		`{"document_ids":["doc_active_1","doc_trashed_1","doc_missing_9"],"operation_id":"op_mixed_1"}`, nil)
+	if recExecMixed.Code != http.StatusOK {
+		t.Fatalf("move mixed execute: status=%d body=%s", recExecMixed.Code, recExecMixed.Body.String())
+	}
+	var mixedRes teamhubagentapi.AgentLibraryTrashMoveResult
+	if err := json.Unmarshal(recExecMixed.Body.Bytes(), &mixedRes); err != nil {
+		t.Fatalf("decode mixed move result: %v", err)
+	}
+	if !slices.Equal(mixedRes.Succeeded, []string{"doc_active_1"}) ||
+		!slices.Equal(mixedRes.AlreadyTrashed, []string{"doc_trashed_1"}) ||
+		len(mixedRes.Failed) != 1 || mixedRes.Failed[0].DocumentId != "doc_missing_9" {
+		t.Fatalf("mixed move result must separate newly moved vs already trashed vs failed: %+v", mixedRes)
+	}
+	// Replay must return identical already_trashed + succeeded arrays.
+	recReplayMixed := doLibraryReq(engPair, http.MethodPost, "/api/agent/v1/library/trash/move", "th_agent_test",
+		`{"document_ids":["doc_active_1","doc_trashed_1","doc_missing_9"],"operation_id":"op_mixed_1"}`, nil)
+	if recReplayMixed.Code != http.StatusOK || recReplayMixed.Body.String() != recExecMixed.Body.String() {
+		t.Fatalf("mixed move replay mismatch: got=%s want=%s", recReplayMixed.Body.String(), recExecMixed.Body.String())
 	}
 }

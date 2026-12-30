@@ -290,14 +290,15 @@ type PurgeTrashTarget struct {
 // trash generation targets) or all Trash entries matching ExpectedSnapshotToken
 // to purge permanently.
 type PurgeTrashInput struct {
-	AccountID             string
-	TenantID              string
-	Targets               []PurgeTrashTarget
-	TargetsPresent        bool
-	DocumentIDs           []string
-	DocumentIDsPresent    bool
-	PurgeAll              bool
-	ExpectedSnapshotToken string
+	AccountID              string
+	TenantID               string
+	Targets                []PurgeTrashTarget
+	TargetsPresent         bool
+	DocumentIDs            []string
+	DocumentIDsPresent     bool
+	PurgeAll               bool
+	ExpectedSnapshotToken  string
+	ExpectedEligibleDigest string
 }
 
 // PurgeTrashResult reports how many trashed Documents were purged, skipped, and bytes reclaimed.
@@ -1028,6 +1029,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	if input.AccountID == "" || invalidDocumentText(input.AccountID) || !validOpaqueID(input.TenantID) {
 		return PurgeTrashResult{}, ErrInvalidInput
 	}
+	if input.ExpectedEligibleDigest != "" && !validSnapshotToken(input.ExpectedEligibleDigest) {
+		return PurgeTrashResult{}, ErrInvalidInput
+	}
 	hasTargets := input.TargetsPresent || len(input.Targets) > 0
 	hasDocIDs := input.DocumentIDsPresent || len(input.DocumentIDs) > 0
 	var (
@@ -1159,6 +1163,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		result.SkippedDocuments = len(requestedIDs) - len(candidates)
 	}
 	if len(candidates) == 0 {
+		if !purgeEligibleDigestMatches(nil, input.ExpectedEligibleDigest) {
+			return PurgeTrashResult{}, ErrTrashSnapshotChanged
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return PurgeTrashResult{}, err
 		}
@@ -1182,6 +1189,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	purgeable, protectedCount, err := filterPurgeableDocumentIDs(ctx, tx, tenantID, candidates)
 	if err != nil {
 		return PurgeTrashResult{}, err
+	}
+	if !purgeEligibleDigestMatches(purgeable, input.ExpectedEligibleDigest) {
+		return PurgeTrashResult{}, ErrTrashSnapshotChanged
 	}
 	result.SkippedDocuments += protectedCount
 	if len(purgeable) == 0 {

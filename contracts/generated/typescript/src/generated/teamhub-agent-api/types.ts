@@ -12064,7 +12064,10 @@ export interface components {
       message: string;
     };
     AgentLibraryTrashMoveResult: {
+      /** @description Document IDs newly transitioned from active to trashed by this call. */
       succeeded: components["schemas"]["Id"][];
+      /** @description Document IDs that were already in Library Trash (no-op). */
+      already_trashed: components["schemas"]["Id"][];
       failed: components["schemas"]["AgentLibraryTrashMoveFailure"][];
       state_version: string;
     };
@@ -12087,11 +12090,12 @@ export interface components {
     AgentLibraryTrashRestoreResponse:
       | components["schemas"]["AgentLibraryTrashRestoreResult"]
       | components["schemas"]["AgentDryRunPlan"];
-    AgentLibraryTrashPurgeRequest: {
-      /** @description When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids. */
-      purge_all?: boolean;
-      /** @description Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all. */
-      document_ids?: components["schemas"]["Id"][];
+    AgentLibraryTrashPurgeAllRequest: {
+      /**
+       * @description When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids.
+       * @constant
+       */
+      purge_all: true;
       rationale?: string;
       /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents. */
       dry_run?: boolean;
@@ -12099,6 +12103,20 @@ export interface components {
       expected_state_version?: string;
       operation_id?: string;
     };
+    AgentLibraryTrashPurgeSelectedRequest: {
+      /** @description Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all. */
+      document_ids: components["schemas"]["Id"][];
+      rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    /** @description Request permanent purge of either all eligible trashed Documents in the authenticated Tenant (`purge_all: true`) or 1..200 specific trashed Document IDs (`document_ids`). The two modes are mutually exclusive. */
+    AgentLibraryTrashPurgeRequest:
+      | components["schemas"]["AgentLibraryTrashPurgeAllRequest"]
+      | components["schemas"]["AgentLibraryTrashPurgeSelectedRequest"];
     AgentLibraryTrashPurgeResponse:
       | components["schemas"]["AgentCliPendingConfirmationResponse"]
       | components["schemas"]["AgentDryRunPlan"];

@@ -73,16 +73,35 @@ func TestLibraryAgentOpsValidationAndDeterministicStateVersions(t *testing.T) {
 		t.Fatalf("unexpected restore state versions: v1=%q v2=%q", vRestore1, vRestore2)
 	}
 
+	eligDigest1 := ComputePurgeEligibleDigest([]string{"doc_1"})
+	eligDigest2 := ComputePurgeEligibleDigest([]string{"doc_1", "doc_2"})
+	if !strings.HasPrefix(eligDigest1, "eligv1:") || eligDigest1 == eligDigest2 {
+		t.Fatalf("unexpected eligible digests: d1=%q d2=%q", eligDigest1, eligDigest2)
+	}
+	if !purgeEligibleDigestMatches([]string{"doc_1"}, eligDigest1) || purgeEligibleDigestMatches([]string{"doc_1", "doc_2"}, eligDigest1) {
+		t.Fatalf("purgeEligibleDigestMatches mismatch")
+	}
+
+	vPurgeAll1 := computePurgeAllStateVersion("trash_abc", eligDigest1)
+	vPurgeAllDrift := computePurgeAllStateVersion("trash_abc", eligDigest2)
+	if !strings.HasPrefix(vPurgeAll1, "lpurgeallv1:") || vPurgeAll1 == vPurgeAllDrift {
+		t.Fatalf("purge_all state version must bind eligible digest: v1=%q drift=%q", vPurgeAll1, vPurgeAllDrift)
+	}
+
 	vPurge1 := computeSelectivePurgeStateVersion([]trashSnapshotEntry{
 		{ID: "doc_1", TrashedAt: ts},
 		{ID: "doc_2", TrashedAt: ts.Add(time.Second)},
-	})
+	}, eligDigest1)
 	vPurgeRetrashed := computeSelectivePurgeStateVersion([]trashSnapshotEntry{
 		{ID: "doc_1", TrashedAt: ts.Add(time.Microsecond)},
 		{ID: "doc_2", TrashedAt: ts.Add(time.Second)},
-	})
-	if !strings.HasPrefix(vPurge1, "lpurgev1:") || vPurge1 == vPurgeRetrashed {
-		t.Fatalf("unexpected selective purge state versions: v1=%q retrash=%q", vPurge1, vPurgeRetrashed)
+	}, eligDigest1)
+	vPurgeEligDrift := computeSelectivePurgeStateVersion([]trashSnapshotEntry{
+		{ID: "doc_1", TrashedAt: ts},
+		{ID: "doc_2", TrashedAt: ts.Add(time.Second)},
+	}, eligDigest2)
+	if !strings.HasPrefix(vPurge1, "lpurgev1:") || vPurge1 == vPurgeRetrashed || vPurge1 == vPurgeEligDrift {
+		t.Fatalf("unexpected selective purge state versions: v1=%q retrash=%q eligDrift=%q", vPurge1, vPurgeRetrashed, vPurgeEligDrift)
 	}
 }
 
@@ -115,5 +134,8 @@ func TestDocumentLifecycleTenantIDInputValidation(t *testing.T) {
 	}
 	if _, err := svc.PlanPurgeTrash(ctx, PlanPurgeTrashInput{AccountID: "acct_1", TenantID: "tenant_1", PurgeAll: true, DocumentIDs: []string{"doc_1"}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PlanPurge conflicting modes: got %v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "acct_1", TenantID: "tenant_1", PurgeAll: true, ExpectedSnapshotToken: "trash_abc", ExpectedEligibleDigest: "bad digest"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash invalid ExpectedEligibleDigest: got %v want ErrInvalidInput", err)
 	}
 }

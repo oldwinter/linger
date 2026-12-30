@@ -1,3 +1,5 @@
+import { dryRunInputSchemaProperties } from "./dry-run-contract.js";
+
 const libraryActorOutputSchema = {
   type: "object",
   additionalProperties: false,
@@ -247,9 +249,14 @@ export const libraryTrashListOutputSchema = {
 export const libraryTrashMoveResultOutputSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["succeeded", "failed", "state_version"],
+  required: ["succeeded", "already_trashed", "failed", "state_version"],
   properties: {
     succeeded: {
+      type: "array",
+      maxItems: 200,
+      items: { type: "string", minLength: 1, maxLength: 64 },
+    },
+    already_trashed: {
       type: "array",
       maxItems: 200,
       items: { type: "string", minLength: 1, maxLength: 64 },
@@ -270,6 +277,40 @@ export const libraryTrashMoveResultOutputSchema = {
     },
     state_version: { type: "string", minLength: 1, maxLength: 256 },
   },
+} as const;
+
+export const libraryTrashPurgeInputSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    all: {
+      type: "boolean",
+      const: true,
+      description:
+        "When true, purge all eligible trashed Documents in the authenticated Tenant (mutually exclusive with document_ids).",
+    },
+    document_ids: {
+      type: "array",
+      minItems: 1,
+      maxItems: 200,
+      uniqueItems: true,
+      description:
+        "Specific trashed Document IDs to purge permanently (mutually exclusive with all).",
+      items: { type: "string", minLength: 1, maxLength: 64 },
+    },
+    rationale: { type: "string", minLength: 1, maxLength: 240 },
+    ...dryRunInputSchemaProperties,
+  },
+  oneOf: [
+    {
+      required: ["all"],
+      not: { required: ["document_ids"] },
+    },
+    {
+      required: ["document_ids"],
+      not: { required: ["all"] },
+    },
+  ],
 } as const;
 
 export const libraryTrashRestoreResultOutputSchema = {

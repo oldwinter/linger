@@ -439,12 +439,20 @@ components:
       additionalProperties: false
       required:
         - succeeded
+        - already_trashed
         - failed
         - state_version
       properties:
         succeeded:
           type: array
           maxItems: 200
+          description: Document IDs newly transitioned from active to trashed by this call.
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        already_trashed:
+          type: array
+          maxItems: 200
+          description: Document IDs that were already in Library Trash (no-op).
           items:
             $ref: "./common.yaml#/components/schemas/Id"
         failed:
@@ -505,13 +513,39 @@ components:
         - $ref: "#/components/schemas/AgentLibraryTrashRestoreResult"
         - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
 
-    AgentLibraryTrashPurgeRequest:
+    AgentLibraryTrashPurgeAllRequest:
       type: object
       additionalProperties: false
+      required:
+        - purge_all
       properties:
         purge_all:
           type: boolean
+          const: true
           description: When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids.
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryTrashPurgeSelectedRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_ids
+      properties:
         document_ids:
           type: array
           minItems: 1
@@ -536,6 +570,15 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+
+    AgentLibraryTrashPurgeRequest:
+      description: >-
+        Request permanent purge of either all eligible trashed Documents in the
+        authenticated Tenant (`purge_all: true`) or 1..200 specific trashed
+        Document IDs (`document_ids`). The two modes are mutually exclusive.
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryTrashPurgeAllRequest"
+        - $ref: "#/components/schemas/AgentLibraryTrashPurgeSelectedRequest"
 
     AgentLibraryTrashPurgeResponse:
       oneOf:

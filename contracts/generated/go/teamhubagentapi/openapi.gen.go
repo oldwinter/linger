@@ -9236,16 +9236,17 @@ type AgentLibraryTrashMoveResponse struct {
 
 // AgentLibraryTrashMoveResult defines model for AgentLibraryTrashMoveResult.
 type AgentLibraryTrashMoveResult struct {
-	Failed       []AgentLibraryTrashMoveFailure `json:"failed"`
-	StateVersion string                         `json:"state_version"`
-	Succeeded    []Id                           `json:"succeeded"`
+	// AlreadyTrashed Document IDs that were already in Library Trash (no-op).
+	AlreadyTrashed []Id                           `json:"already_trashed"`
+	Failed         []AgentLibraryTrashMoveFailure `json:"failed"`
+	StateVersion   string                         `json:"state_version"`
+
+	// Succeeded Document IDs newly transitioned from active to trashed by this call.
+	Succeeded []Id `json:"succeeded"`
 }
 
-// AgentLibraryTrashPurgeRequest defines model for AgentLibraryTrashPurgeRequest.
-type AgentLibraryTrashPurgeRequest struct {
-	// DocumentIds Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all.
-	DocumentIds *[]Id `json:"document_ids,omitempty"`
-
+// AgentLibraryTrashPurgeAllRequest defines model for AgentLibraryTrashPurgeAllRequest.
+type AgentLibraryTrashPurgeAllRequest struct {
 	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
 	DryRun *bool `json:"dry_run,omitempty"`
 
@@ -9254,13 +9255,32 @@ type AgentLibraryTrashPurgeRequest struct {
 	OperationId          *string `json:"operation_id,omitempty"`
 
 	// PurgeAll When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids.
-	PurgeAll  *bool   `json:"purge_all,omitempty"`
+	PurgeAll  bool    `json:"purge_all"`
 	Rationale *string `json:"rationale,omitempty"`
+}
+
+// AgentLibraryTrashPurgeRequest Request permanent purge of either all eligible trashed Documents in the authenticated Tenant (`purge_all: true`) or 1..200 specific trashed Document IDs (`document_ids`). The two modes are mutually exclusive.
+type AgentLibraryTrashPurgeRequest struct {
+	union json.RawMessage
 }
 
 // AgentLibraryTrashPurgeResponse defines model for AgentLibraryTrashPurgeResponse.
 type AgentLibraryTrashPurgeResponse struct {
 	union json.RawMessage
+}
+
+// AgentLibraryTrashPurgeSelectedRequest defines model for AgentLibraryTrashPurgeSelectedRequest.
+type AgentLibraryTrashPurgeSelectedRequest struct {
+	// DocumentIds Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all.
+	DocumentIds []Id `json:"document_ids"`
+
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	Rationale            *string `json:"rationale,omitempty"`
 }
 
 // AgentLibraryTrashRestoreRequest defines model for AgentLibraryTrashRestoreRequest.
@@ -17909,6 +17929,68 @@ func (t AgentLibraryTrashMoveResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentLibraryTrashMoveResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryTrashPurgeAllRequest returns the union data inside the AgentLibraryTrashPurgeRequest as a AgentLibraryTrashPurgeAllRequest
+func (t AgentLibraryTrashPurgeRequest) AsAgentLibraryTrashPurgeAllRequest() (AgentLibraryTrashPurgeAllRequest, error) {
+	var body AgentLibraryTrashPurgeAllRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryTrashPurgeAllRequest overwrites any union data inside the AgentLibraryTrashPurgeRequest as the provided AgentLibraryTrashPurgeAllRequest
+func (t *AgentLibraryTrashPurgeRequest) FromAgentLibraryTrashPurgeAllRequest(v AgentLibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryTrashPurgeAllRequest performs a merge with any union data inside the AgentLibraryTrashPurgeRequest, using the provided AgentLibraryTrashPurgeAllRequest
+func (t *AgentLibraryTrashPurgeRequest) MergeAgentLibraryTrashPurgeAllRequest(v AgentLibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentLibraryTrashPurgeSelectedRequest returns the union data inside the AgentLibraryTrashPurgeRequest as a AgentLibraryTrashPurgeSelectedRequest
+func (t AgentLibraryTrashPurgeRequest) AsAgentLibraryTrashPurgeSelectedRequest() (AgentLibraryTrashPurgeSelectedRequest, error) {
+	var body AgentLibraryTrashPurgeSelectedRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryTrashPurgeSelectedRequest overwrites any union data inside the AgentLibraryTrashPurgeRequest as the provided AgentLibraryTrashPurgeSelectedRequest
+func (t *AgentLibraryTrashPurgeRequest) FromAgentLibraryTrashPurgeSelectedRequest(v AgentLibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryTrashPurgeSelectedRequest performs a merge with any union data inside the AgentLibraryTrashPurgeRequest, using the provided AgentLibraryTrashPurgeSelectedRequest
+func (t *AgentLibraryTrashPurgeRequest) MergeAgentLibraryTrashPurgeSelectedRequest(v AgentLibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryTrashPurgeRequest) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryTrashPurgeRequest) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

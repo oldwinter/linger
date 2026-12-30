@@ -407,6 +407,158 @@ describe("Library Search, Storage, and Trash CLI commands (P0-4)", () => {
     ]);
   });
 
+  it("distinguishes empty Library Trash from an empty trailing cursor page in docs trash list", async () => {
+    const emptyTrashRes = await runLibrary(
+      ["docs", "trash", "list"],
+      async ({ request }) => {
+        await validateRequest(request.clone());
+        const resp = Response.json({
+          items: [],
+          total_count: 0,
+          reclaimable_bytes: 0,
+          logical_bytes: 0,
+          snapshot_token: `trash_${"0".repeat(64)}`,
+          has_more: false,
+        });
+        await validateResponse(request.clone(), resp.clone());
+        return resp;
+      },
+    );
+    expect(emptyTrashRes.code).toBe(0);
+    expect(emptyTrashRes.stdout).toContain("Library Trash is empty.");
+
+    const emptyPageRes = await runLibrary(
+      ["docs", "trash", "list", "--cursor", "opaque_page_end"],
+      async ({ request }) => {
+        await validateRequest(request.clone());
+        const resp = Response.json({
+          items: [],
+          total_count: 3,
+          reclaimable_bytes: 8192,
+          logical_bytes: 16384,
+          snapshot_token: `trash_${"1".repeat(64)}`,
+          has_more: false,
+        });
+        await validateResponse(request.clone(), resp.clone());
+        return resp;
+      },
+    );
+    expect(emptyPageRes.code).toBe(0);
+    expect(emptyPageRes.stdout).not.toContain("Library Trash is empty.");
+    expect(emptyPageRes.stdout).toContain(
+      "No trashed Documents on this page (total in Library Trash: 3).",
+    );
+  });
+
+  it("renders newly moved, already-trashed no-op, and mixed docs trash move results accurately", async () => {
+    const noopRes = await runLibrary(
+      ["docs", "trash", "move", "doc_1"],
+      async ({ request }) => {
+        await validateRequest(request.clone());
+        const resp = Response.json({
+          succeeded: [],
+          already_trashed: ["doc_1"],
+          failed: [],
+          state_version: `ltrashv1:${"e".repeat(64)}`,
+        });
+        await validateResponse(request.clone(), resp.clone());
+        return resp;
+      },
+    );
+    expect(noopRes.code).toBe(0);
+    expect(noopRes.stdout).not.toContain("Moved 1 Document(s)");
+    expect(noopRes.stdout).toContain(
+      "No active Documents moved (1 already in Library Trash, 0 failed; no-op).",
+    );
+
+    const mixedRes = await runLibrary(
+      [
+        "docs",
+        "trash",
+        "move",
+        "--document-id",
+        "doc_1",
+        "--document-id",
+        "doc_2",
+      ],
+      async ({ request }) => {
+        await validateRequest(request.clone());
+        const resp = Response.json({
+          succeeded: ["doc_1"],
+          already_trashed: ["doc_2"],
+          failed: [],
+          state_version: `ltrashv1:${"f".repeat(64)}`,
+        });
+        await validateResponse(request.clone(), resp.clone());
+        return resp;
+      },
+    );
+    expect(mixedRes.code).toBe(0);
+    expect(mixedRes.stdout).toContain(
+      "Moved 1 Document(s) to Library Trash (1 already trashed, 0 failed).",
+    );
+  });
+
+  it("enforces strict mutual exclusion and purge_all=true in both CLI inputSchema and OpenAPI AgentLibraryTrashPurgeRequest", async () => {
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const purgeDef = findCommand(["docs", "trash", "purge"]);
+    expect(purgeDef).toBeDefined();
+    const validateInput = ajv.compile(purgeDef!.inputSchema!);
+
+    expect(validateInput({ all: true })).toBe(true);
+    expect(
+      validateInput({ all: true, dry_run: true, rationale: "Reclaim space" }),
+    ).toBe(true);
+    expect(validateInput({ document_ids: ["doc_1"] })).toBe(true);
+    expect(
+      validateInput({
+        document_ids: ["doc_1", "doc_2"],
+        expected_state_version: "lpurgev1:abc",
+      }),
+    ).toBe(true);
+
+    for (const invalidInput of [
+      {},
+      { all: false },
+      { all: true, document_ids: ["doc_1"] },
+      { document_ids: [] },
+      { document_ids: ["doc_1", "doc_1"] },
+      { all: true, unknown_field: 1 },
+    ]) {
+      expect(validateInput(invalidInput), JSON.stringify(invalidInput)).toBe(
+        false,
+      );
+    }
+
+    const mkPurgeReq = (payload: Record<string, unknown>) =>
+      new Request("https://teamhub.test/api/agent/v1/library/trash/purge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+    await expect(
+      validateRequest(mkPurgeReq({ purge_all: true })),
+    ).resolves.toBe("purgeAgentLibraryTrash");
+    await expect(
+      validateRequest(mkPurgeReq({ document_ids: ["doc_1"] })),
+    ).resolves.toBe("purgeAgentLibraryTrash");
+
+    for (const invalidPayload of [
+      {},
+      { purge_all: false },
+      { purge_all: true, document_ids: ["doc_1"] },
+      { document_ids: [] },
+      { document_ids: ["doc_1", "doc_1"] },
+    ]) {
+      await expect(
+        validateRequest(mkPurgeReq(invalidPayload)),
+        JSON.stringify(invalidPayload),
+      ).rejects.toThrow();
+    }
+  });
+
   it("rejects conflicting, duplicate, or invalid local inputs with exit code 2 and 0 HTTP calls", async () => {
     const invalidCases: readonly (readonly string[])[] = [
       ["docs", "search"],

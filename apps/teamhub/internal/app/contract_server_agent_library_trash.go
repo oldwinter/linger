@@ -45,15 +45,26 @@ var (
 	}
 )
 
+type agentLibraryTrashPurgeRequestPayload struct {
+	PurgeAll             *bool     `json:"purge_all"`
+	DocumentIds          *[]string `json:"document_ids"`
+	Rationale            *string   `json:"rationale"`
+	DryRun               *bool     `json:"dry_run"`
+	ExpectedStateVersion *string   `json:"expected_state_version"`
+	OperationId          *string   `json:"operation_id"`
+}
+
 type libraryTrashPurgeFrozenTarget struct {
 	DocumentID        string `json:"document_id"`
 	ExpectedTrashedAt string `json:"expected_trashed_at"`
 }
 
 type libraryTrashPurgeConfirmParams struct {
-	TenantID string                          `json:"tenant_id"`
-	PurgeAll bool                            `json:"purge_all,omitempty"`
-	Targets  []libraryTrashPurgeFrozenTarget `json:"targets,omitempty"`
+	TenantID       string                          `json:"tenant_id"`
+	PurgeAll       bool                            `json:"purge_all,omitempty"`
+	SnapshotToken  string                          `json:"snapshot_token,omitempty"`
+	EligibleDigest string                          `json:"eligible_digest"`
+	Targets        []libraryTrashPurgeFrozenTarget `json:"targets,omitempty"`
 }
 
 type libraryTrashPurgeIdempotencyParams struct {
@@ -131,25 +142,35 @@ func (a *App) moveAgentLibraryDocumentsToTrash(c *gin.Context) {
 			return
 		}
 		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
-		if plan.EligibleCount > 0 {
-			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagArchiveStateChange)
-		}
-		targetID := sortedIDs[0]
-		targetName := formatLibraryTrashMoveTargetName(plan.Targets)
+		targetID, targetName := selectMoveDryRunTarget(plan.Targets, sortedIDs[0])
+		stateBefore := "active"
+		stateAfter := "trashed"
 		summary := fmt.Sprintf("Move %d active Document(s) to Library Trash (%d already trashed, %d unavailable); reversible via docs trash restore", plan.EligibleCount, plan.AlreadyTrashedCount, plan.UnavailableCount)
-		if plan.EligibleCount == 0 {
-			summary = fmt.Sprintf("Selected Library Document(s) are already in Trash (%d already trashed, %d unavailable; no-op)", plan.AlreadyTrashedCount, plan.UnavailableCount)
-		}
-		changes := []teamhubagentapi.AgentDryRunDiffChange{
-			dryRunDiffChange("status", "active", "trashed"),
-			dryRunDiffChange("eligible_count", strconv.Itoa(plan.EligibleCount), "0"),
-			dryRunDiffChange("already_trashed_count", strconv.Itoa(plan.AlreadyTrashedCount), strconv.Itoa(plan.AlreadyTrashedCount+plan.EligibleCount)),
-		}
-		if plan.UnavailableCount > 0 {
-			changes = append(changes, dryRunDiffChange("unavailable_count", strconv.Itoa(plan.UnavailableCount), strconv.Itoa(plan.UnavailableCount)))
-		}
-		if titles := formatSampleDocumentTitles(extractMoveTargetTitles(plan.Targets)); titles != "" {
-			changes = append(changes, dryRunDiffChange("titles", titles, titles))
+		var changes []teamhubagentapi.AgentDryRunDiffChange
+		switch {
+		case plan.EligibleCount > 0:
+			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagArchiveStateChange)
+			changes = []teamhubagentapi.AgentDryRunDiffChange{
+				dryRunDiffChange("status", "active", "trashed"),
+				dryRunDiffChange("eligible_count", strconv.Itoa(plan.EligibleCount), "0"),
+				dryRunDiffChange("already_trashed_count", strconv.Itoa(plan.AlreadyTrashedCount), strconv.Itoa(plan.AlreadyTrashedCount+plan.EligibleCount)),
+			}
+			if plan.UnavailableCount > 0 {
+				changes = append(changes, dryRunDiffChange("unavailable_count", strconv.Itoa(plan.UnavailableCount), strconv.Itoa(plan.UnavailableCount)))
+			}
+			if titles := formatSampleDocumentTitles(extractActiveMoveTargetTitles(plan.Targets), plan.EligibleCount); titles != "" {
+				changes = append(changes, dryRunDiffChange("titles", titles, titles))
+			}
+		case plan.AlreadyTrashedCount > 0:
+			stateBefore = "trashed"
+			stateAfter = "trashed"
+			summary = fmt.Sprintf("0 active Document(s) to move (%d already trashed, %d unavailable; no-op)", plan.AlreadyTrashedCount, plan.UnavailableCount)
+			changes = []teamhubagentapi.AgentDryRunDiffChange{}
+		default:
+			stateBefore = "unavailable"
+			stateAfter = "unavailable"
+			summary = fmt.Sprintf("0 active Document(s) to move (0 already trashed, %d unavailable; no-op)", plan.UnavailableCount)
+			changes = []teamhubagentapi.AgentDryRunDiffChange{}
 		}
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "library_trash_move",
@@ -159,8 +180,8 @@ func (a *App) moveAgentLibraryDocumentsToTrash(c *gin.Context) {
 			ResourceType:         "library_document",
 			TargetID:             targetID,
 			TargetName:           targetName,
-			StateBefore:          "active",
-			StateAfter:           "trashed",
+			StateBefore:          stateBefore,
+			StateAfter:           stateAfter,
 			Summary:              summary,
 			Changes:              changes,
 		})
@@ -192,10 +213,15 @@ func (a *App) moveAgentLibraryDocumentsToTrash(c *gin.Context) {
 	if succeeded == nil {
 		succeeded = []string{}
 	}
+	alreadyTrashed := result.AlreadyTrashed
+	if alreadyTrashed == nil {
+		alreadyTrashed = []string{}
+	}
 	c.JSON(http.StatusOK, teamhubagentapi.AgentLibraryTrashMoveResult{
-		Succeeded:    succeeded,
-		Failed:       failed,
-		StateVersion: result.StateVersion,
+		Succeeded:      succeeded,
+		AlreadyTrashed: alreadyTrashed,
+		Failed:         failed,
+		StateVersion:   result.StateVersion,
 	})
 }
 
@@ -307,7 +333,7 @@ func (a *App) purgeAgentLibraryTrash(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Library Trash purge requires a matching bound Sponsor account")
 		return
 	}
-	var req teamhubagentapi.AgentLibraryTrashPurgeRequest
+	var req agentLibraryTrashPurgeRequestPayload
 	if !a.decodeAgentLibraryJSONObject(c, agentLibraryTrashPurgeAllowedFields, &req) {
 		return
 	}
@@ -434,6 +460,10 @@ func (a *App) purgeAgentLibraryTrash(c *gin.Context) {
 	if !a.verifyAgentLibraryExpectedStateVersion(c, expectedVersion, plan.StateVersion, "Library Trash") {
 		return
 	}
+	if plan.EligibleCount == 0 {
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "No eligible trashed Documents can be permanently purged")
+		return
+	}
 
 	scopeLabel := "all"
 	targetID := auth.TenantID
@@ -441,15 +471,11 @@ func (a *App) purgeAgentLibraryTrash(c *gin.Context) {
 	cmdPreview := "teamhub docs trash purge --all"
 	if !purgeAll {
 		scopeLabel = fmt.Sprintf("selected:%d", len(sortedIDs))
-		targetID = sortedIDs[0]
-		targetName = formatSampleDocumentTitles(extractPurgeTargetTitles(plan.Targets))
-		if targetName == "" {
-			targetName = sortedIDs[0]
-		}
+		targetID, targetName = selectEligiblePurgeDryRunTarget(plan.Targets, sortedIDs[0])
 		cmdPreview = "teamhub docs trash purge --document-ids " + strings.Join(sortedIDs, ",")
 	}
 	summary := formatLibraryTrashPurgeSummary(plan, purgeAll)
-	titlesPreview := formatSampleDocumentTitles(extractPurgeTargetTitles(plan.Targets))
+	titlesPreview := formatSampleDocumentTitles(extractEligiblePurgeTargetTitles(plan.Targets), plan.EligibleCount)
 
 	if derefBool(req.DryRun) {
 		changes := []teamhubagentapi.AgentDryRunDiffChange{
@@ -482,16 +508,14 @@ func (a *App) purgeAgentLibraryTrash(c *gin.Context) {
 		return
 	}
 
-	if plan.EligibleCount == 0 {
-		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "No eligible trashed Documents can be permanently purged")
-		return
-	}
-
 	confirmParams := libraryTrashPurgeConfirmParams{
-		TenantID: auth.TenantID,
-		PurgeAll: purgeAll,
+		TenantID:       auth.TenantID,
+		PurgeAll:       purgeAll,
+		EligibleDigest: plan.EligibleDigest,
 	}
-	if !purgeAll {
+	if purgeAll {
+		confirmParams.SnapshotToken = plan.SnapshotToken
+	} else {
 		frozenTargets := make([]libraryTrashPurgeFrozenTarget, 0, len(plan.Targets))
 		for _, t := range plan.Targets {
 			frozenTargets = append(frozenTargets, libraryTrashPurgeFrozenTarget{
@@ -537,18 +561,41 @@ func (a *App) libraryTrashPurgeExecutor() CliActionHandler {
 	}
 }
 
+func validAgentLibraryStateToken(token string) bool {
+	if len(token) == 0 || len(token) > 128 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && b != '_' && b != '-' && b != ':' {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeLibraryTrashPurgeConfirmParams(raw json.RawMessage) (libraryTrashPurgeConfirmParams, []document.PurgeTrashTarget, []string, error) {
 	var params libraryTrashPurgeConfirmParams
 	if err := json.Unmarshal(raw, &params); err != nil || !validAgentGalleryOpaqueID(params.TenantID) {
 		return libraryTrashPurgeConfirmParams{}, nil, nil, errors.New("invalid library trash purge parameters")
 	}
+	if !validAgentLibraryStateToken(params.EligibleDigest) {
+		return libraryTrashPurgeConfirmParams{}, nil, nil, errors.New("invalid library trash purge eligible digest")
+	}
 	if params.PurgeAll {
-		if len(params.Targets) > 0 {
+		if len(params.Targets) > 0 || !validAgentLibraryStateToken(params.SnapshotToken) {
 			return libraryTrashPurgeConfirmParams{}, nil, nil, errors.New("conflicting library trash purge parameters")
 		}
 		return params, nil, nil, nil
 	}
-	if len(params.Targets) == 0 || len(params.Targets) > document.MaxBatchDocumentIDs {
+	if params.SnapshotToken != "" || len(params.Targets) == 0 || len(params.Targets) > document.MaxBatchDocumentIDs {
 		return libraryTrashPurgeConfirmParams{}, nil, nil, errors.New("invalid library trash purge targets")
 	}
 	targets := make([]document.PurgeTrashTarget, 0, len(params.Targets))
@@ -600,6 +647,12 @@ func (a *App) checkLibraryTrashPurgeTOCTOU(ctx context.Context, req typedcard.Cl
 	if !params.PurgeAll && len(plan.Targets) != len(params.Targets) {
 		return fmt.Errorf("%w: selected trashed documents changed before approval", ErrCliActionStateConflict)
 	}
+	if params.PurgeAll && subtle.ConstantTimeCompare([]byte(plan.SnapshotToken), []byte(params.SnapshotToken)) != 1 {
+		return fmt.Errorf("%w: library trash snapshot changed before approval", ErrCliActionStateConflict)
+	}
+	if subtle.ConstantTimeCompare([]byte(plan.EligibleDigest), []byte(params.EligibleDigest)) != 1 {
+		return fmt.Errorf("%w: library trash eligibility changed before approval", ErrCliActionStateConflict)
+	}
 	if req.ExpectedStateVersion == "" || subtle.ConstantTimeCompare([]byte(plan.StateVersion), []byte(req.ExpectedStateVersion)) != 1 {
 		return fmt.Errorf("%w: library trash changed before approval", ErrCliActionStateConflict)
 	}
@@ -626,12 +679,13 @@ func (a *App) executeLibraryTrashPurge(
 		return cliActionFailed("library document service is unavailable")
 	}
 	purgeInput := document.PurgeTrashInput{
-		AccountID: req.SponsorAccountID,
-		TenantID:  params.TenantID,
+		AccountID:              req.SponsorAccountID,
+		TenantID:               params.TenantID,
+		ExpectedEligibleDigest: params.EligibleDigest,
 	}
 	if params.PurgeAll {
 		purgeInput.PurgeAll = true
-		purgeInput.ExpectedSnapshotToken = req.ExpectedStateVersion
+		purgeInput.ExpectedSnapshotToken = params.SnapshotToken
 	} else {
 		purgeInput.Targets = targets
 		purgeInput.TargetsPresent = true
@@ -673,52 +727,82 @@ func formatLibraryTrashPurgeSummary(plan document.PurgeTrashPlan, purgeAll bool)
 		plan.EligibleCount, scope, plan.ReclaimableBytes, plan.ProtectedCount)
 }
 
-func extractMoveTargetTitles(targets []document.LibraryTrashMovePlanTarget) []string {
+func extractActiveMoveTargetTitles(targets []document.LibraryTrashMovePlanTarget) []string {
 	out := make([]string, 0, len(targets))
 	for _, t := range targets {
-		out = append(out, t.Title)
+		if t.Status == "active" {
+			out = append(out, t.Title)
+		}
 	}
 	return out
 }
 
-func extractPurgeTargetTitles(targets []document.PurgeTrashPlanTarget) []string {
+func extractEligiblePurgeTargetTitles(targets []document.PurgeTrashPlanTarget) []string {
 	out := make([]string, 0, len(targets))
 	for _, t := range targets {
-		out = append(out, t.Title)
+		if t.Eligible {
+			out = append(out, t.Title)
+		}
 	}
 	return out
 }
 
-func formatLibraryTrashMoveTargetName(targets []document.LibraryTrashMovePlanTarget) string {
-	if len(targets) == 1 {
-		return sanitizeAgentLibraryText(targets[0].Title, 200)
+func selectMoveDryRunTarget(targets []document.LibraryTrashMovePlanTarget, fallbackID string) (string, string) {
+	for _, t := range targets {
+		if t.Status == "active" {
+			name := sanitizeAgentLibraryText(t.Title, 200)
+			if name == "" {
+				name = t.DocumentID
+			}
+			return t.DocumentID, name
+		}
 	}
-	if len(targets) == 0 {
-		return "Library Documents"
+	if len(targets) > 0 {
+		name := sanitizeAgentLibraryText(targets[0].Title, 200)
+		if name == "" {
+			name = targets[0].DocumentID
+		}
+		return targets[0].DocumentID, name
 	}
-	return fmt.Sprintf("%d Library Documents", len(targets))
+	return fallbackID, ""
 }
 
-func formatSampleDocumentTitles(titles []string) string {
+func selectEligiblePurgeDryRunTarget(targets []document.PurgeTrashPlanTarget, fallbackID string) (string, string) {
+	for _, t := range targets {
+		if t.Eligible {
+			name := sanitizeAgentLibraryText(t.Title, 200)
+			if name == "" {
+				name = t.DocumentID
+			}
+			return t.DocumentID, name
+		}
+	}
+	return fallbackID, ""
+}
+
+func formatSampleDocumentTitles(titles []string, totalCount int) string {
 	if len(titles) == 0 {
 		return ""
 	}
 	const maxItems = 5
 	cleaned := make([]string, 0, min(len(titles), maxItems))
-	for i, raw := range titles {
-		if i >= maxItems {
+	shown := 0
+	for _, raw := range titles {
+		if shown >= maxItems {
 			break
 		}
 		if s := sanitizeAgentLibraryText(raw, 60); s != "" {
 			cleaned = append(cleaned, s)
+			shown++
 		}
 	}
 	if len(cleaned) == 0 {
 		return ""
 	}
+	effectiveTotal := max(totalCount, len(titles))
 	joined := strings.Join(cleaned, ", ")
-	if len(titles) > maxItems {
-		joined += fmt.Sprintf(" (+%d more)", len(titles)-maxItems)
+	if effectiveTotal > shown {
+		joined += fmt.Sprintf(" (+%d more)", effectiveTotal-shown)
 	}
 	return truncateRunesStr(joined, 220)
 }
