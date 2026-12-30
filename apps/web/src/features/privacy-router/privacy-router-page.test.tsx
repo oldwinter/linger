@@ -690,6 +690,83 @@ describe("PrivacyRouterPage", () => {
     },
   );
 
+  it.each(["en", "zh-CN"] as const)(
+    "keeps paused hot-model badge and neutral volatile notice aligned with off-mode banner when no hot model is loaded (#3062, %s)",
+    async (lang) => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      }
+      const base = makeOverview();
+      const overview: PrivacyRouterOverview = {
+        ...base,
+        policy: { ...base.policy, mode: "off" },
+        classifier_status: {
+          active_engine: "l1_only",
+          hot_llm_available: false,
+        },
+        session_audit: {
+          ...base.session_audit,
+          total_masked: 0,
+          total_rehydrated: 0,
+          entity_counts: {},
+        },
+        pending_decisions: [],
+      };
+      const client: PrivacyRouterClient = {
+        getOverview: vi.fn().mockResolvedValue(overview),
+        updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+        updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+        purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+        submitDecision: vi.fn().mockResolvedValue(undefined),
+        setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+      };
+
+      renderPage(client);
+
+      const expectedPausedHotBadge =
+        lang === "zh-CN"
+          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx.hotLlmPausedBadge
+          : "Protection paused";
+      const unexpectedColdBadge =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.hotLlmColdBadge
+          : "No hot model loaded · L1 rules active";
+      const expectedPausedNotice =
+        lang === "zh-CN"
+          ? privacyPausedBadgeZhCN.privacyPausedBadgeLingerx
+              .shieldVolatileNoticePaused
+          : "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay strictly in volatile local RAM and are never logged or written to disk.";
+      const unexpectedActiveNotice =
+        lang === "zh-CN"
+          ? zhCN.privacyRouter.shieldVolatileNotice
+          : "Raw secrets stay strictly in volatile local RAM and are never logged or written to disk.";
+
+      await waitFor(() => {
+        const badge = document.querySelector(
+          "[data-privacy-hot-llm-toggle] .town-badge",
+        );
+        expect(badge).not.toBeNull();
+        expect(badge).toHaveTextContent(expectedPausedHotBadge);
+      });
+
+      const hotBadge = document.querySelector(
+        "[data-privacy-hot-llm-toggle] .town-badge",
+      ) as HTMLElement;
+      expect(hotBadge).toHaveClass("town-badge-neutral");
+      expect(screen.queryByText(unexpectedColdBadge)).toBeNull();
+
+      const volatileNotice = document.querySelector(
+        '[data-privacy-volatile-notice="paused"]',
+      ) as HTMLElement;
+      expect(volatileNotice).not.toBeNull();
+      expect(volatileNotice).toHaveTextContent(expectedPausedNotice);
+      expect(screen.queryByText(unexpectedActiveNotice)).toBeNull();
+      expect(volatileNotice.querySelector("svg")).not.toHaveClass(
+        "text-app-success",
+      );
+    },
+  );
+
   it("shows only calm Airlock controls and collapses coverage notice in Everyday Mode", async () => {
     const overview = makeOverview();
     const client: PrivacyRouterClient = {

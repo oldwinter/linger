@@ -1,6 +1,7 @@
 import {
   Cancel01Icon,
   Delete02Icon,
+  InformationCircleIcon,
   LockIcon,
   PlusSignIcon,
   ShieldAlertIcon,
@@ -36,7 +37,10 @@ import {
   type PrivacyPolicyState,
   type SessionAuditSummary,
 } from "./api";
-import { privacyRouterStrings as m } from "./privacy-router.messages";
+import {
+  privacyPausedBadgeStrings,
+  privacyRouterStrings as m,
+} from "./privacy-router.messages";
 
 import { categoryMessage } from "./category-message";
 
@@ -271,13 +275,25 @@ export function PrivacyAirlockControls({
 
   return (
     <div className={cn("flex flex-col", compact ? "gap-3.5" : "gap-5")}>
-      <div className="flex items-start gap-2 rounded-lg bg-muted/70 px-3 py-2 text-xs text-muted-foreground">
+      <div
+        className="flex items-start gap-2 rounded-lg bg-muted/70 px-3 py-2 text-xs text-muted-foreground"
+        data-privacy-volatile-notice={
+          policyMode === "off" ? "paused" : "active"
+        }
+      >
         <Icon
-          className="mt-0.5 shrink-0 text-app-success"
-          icon={LockIcon}
+          className={cn(
+            "mt-0.5 shrink-0",
+            policyMode === "off" ? "text-muted-foreground" : "text-app-success",
+          )}
+          icon={policyMode === "off" ? InformationCircleIcon : LockIcon}
           size={14}
         />
-        <span>{t(m.shieldVolatileNotice)}</span>
+        <span>
+          {policyMode === "off"
+            ? t(privacyPausedBadgeStrings.shieldVolatileNoticePaused)
+            : t(m.shieldVolatileNotice)}
+        </span>
       </div>
 
       {decisionNotice ? (
@@ -538,14 +554,20 @@ export function PrivacyAirlockControls({
                 {classifierStatus ? (
                   <StatusPill
                     tone={
-                      classifierStatus.hot_llm_available ? "success" : "neutral"
+                      policyMode === "off"
+                        ? "neutral"
+                        : classifierStatus.hot_llm_available
+                          ? "success"
+                          : "neutral"
                     }
                   >
-                    {classifierStatus.hot_llm_available
-                      ? t(m.hotLlmReadyBadge, {
-                          model: classifierStatus.hot_llm_model || "local",
-                        })
-                      : t(m.hotLlmColdBadge)}
+                    {policyMode === "off"
+                      ? t(privacyPausedBadgeStrings.hotLlmPausedBadge)
+                      : classifierStatus.hot_llm_available
+                        ? t(m.hotLlmReadyBadge, {
+                            model: classifierStatus.hot_llm_model || "local",
+                          })
+                        : t(m.hotLlmColdBadge)}
                   </StatusPill>
                 ) : null}
               </div>
