@@ -98,8 +98,7 @@ export type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_BRANCH_PREFIX = "linger/";
-const GIT_HEAD_REF_RE =
-  /^(?:ref:[ \t]*[^\s\0][^\0]*|[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)$/u;
+const GIT_HEAD_REF_RE = /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 1024 * 1024;
 const PR_TIMEOUT_MS = 3_000;
@@ -1486,30 +1485,34 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         return undefined;
       }
     };
-    const stat = (fp: string, sym = false) =>
+    const isDir = (fp: string, sym = false) =>
+      safe(() => (sym ? statSync(fp) : lstatSync(fp)).isDirectory()) ?? false;
+    const read = (fp: string) =>
       safe(() => {
-        const s = sym ? statSync(fp) : lstatSync(fp);
-        return sym || !s.isSymbolicLink() ? s : undefined;
-      });
-    const read = (fp: string, sym = false) =>
-      safe(() => {
-        const s = stat(fp, sym);
-        return s?.isFile() && s.size > 0 && s.size <= 4096
-          ? readFileSync(fp, "utf8")
+        const s = lstatSync(fp);
+        return s.isFile() && s.size > 0 && s.size <= 4096
+          ? readFileSync(fp, "utf8").replace(/[\r\n]+$/u, "")
           : "";
       }) ?? "";
-    const commonOf = (gd: string) => {
-      const c = read(p.join(gd, "commondir")).trim();
-      return c ? p.resolve(gd, c) : gd;
-    };
+    const commonOf = (gd: string) =>
+      p.resolve(gd, read(p.join(gd, "commondir")) || ".");
     const isGitDir = (gd: string) => {
-      const head = read(p.join(gd, "HEAD"), true).split(/[\r\n]/u, 1)[0] ?? "";
-      if (!GIT_HEAD_REF_RE.test(head)) return "";
-      const cd = commonOf(gd);
-      const hasRefs =
-        stat(p.join(cd, "refs"), true)?.isDirectory() ||
-        stat(p.join(cd, "reftable"), true)?.isDirectory();
-      return stat(p.join(cd, "objects"), true)?.isDirectory() && hasRefs
+      const hp = p.join(gd, "HEAD");
+      const ok = safe(() => {
+        const s = lstatSync(hp);
+        if (s.isSymbolicLink()) return fs.readlinkSync(hp).startsWith("refs/");
+        if (!s.isFile()) return false;
+        const fd = fs.openSync(hp, "r");
+        try {
+          const b = Buffer.alloc(255);
+          const n = readSync(fd, b, 0, 255, 0);
+          return GIT_HEAD_REF_RE.test(b.toString("latin1", 0, n));
+        } finally {
+          closeSync(fd);
+        }
+      });
+      const cd = ok ? commonOf(gd) : "";
+      return cd && ["objects", "refs"].every((n) => isDir(p.join(cd, n), true))
         ? cd
         : "";
     };
@@ -1522,30 +1525,26 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       const dg = p.join(d, ".git");
       const s = safe(() => lstatSync(dg));
       if (s) {
-        if (!s.isSymbolicLink() && s.isDirectory()) common = isGitDir(dg);
-        else if (!s.isSymbolicLink() && s.isFile()) {
+        if (s.isDirectory()) common = isGitDir(dg);
+        else if (s.isFile()) {
           const m = /^gitdir:\s*(.+)$/u.exec(read(dg).trim());
           if (m?.[1]) common = commonOf(p.resolve(d, m[1]));
         }
-        if (common || !s.isDirectory() || s.isSymbolicLink()) break;
+        if (common || !s.isDirectory()) break;
       }
       common = isGitDir(d);
       if (common || p.dirname(d) === d) break;
     }
     const wtDir = common ? p.join(common, "worktrees") : "";
-    if (!wtDir || !stat(wtDir)?.isDirectory()) return false;
+    if (!wtDir || !isDir(wtDir)) return false;
     const entries = safe(() => fs.readdirSync(wtDir, { withFileTypes: true }));
     for (const e of entries ?? []) {
-      try {
-        if (e.isSymbolicLink() || !e.isDirectory()) continue;
-        const raw = read(p.join(wtDir, e.name, "gitdir")).trim();
-        const f = raw ? p.resolve(wtDir, e.name, raw) : "";
-        if (p.basename(f) !== ".git") continue;
-        const dir = tryNativeRealpathSync(p.dirname(f));
-        if (dir && sameCanonicalPath(dir, target, this.#platform)) return true;
-      } catch {
-        continue;
-      }
+      if (e.isSymbolicLink() || !e.isDirectory()) continue;
+      const raw = read(p.join(wtDir, e.name, "gitdir"));
+      const f = raw ? p.resolve(wtDir, e.name, raw) : "";
+      if (p.basename(f) !== ".git") continue;
+      const dir = safe(() => tryNativeRealpathSync(p.dirname(f)));
+      if (dir && sameCanonicalPath(dir, target, this.#platform)) return true;
     }
     return false;
   }

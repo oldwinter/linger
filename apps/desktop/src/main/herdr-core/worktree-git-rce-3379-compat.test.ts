@@ -872,17 +872,14 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
         separate: true,
         coreWorktree: withCoreWorktree,
       });
-      const setupService = newService(m.stateDir);
-      const created = await setupService.createWorktree({
-        repo_path: m.repoDir,
-        branch: "linger/sep-dangling",
-        worktree_root: m.wtRoot,
-      });
-      const siblingWt = await setupService.createWorktree({
-        repo_path: m.repoDir,
-        branch: "linger/sep-sibling",
-        worktree_root: m.wtRoot,
-      });
+      const addWt = (branch: string) =>
+        newService(m.stateDir).createWorktree({
+          repo_path: m.repoDir,
+          branch,
+          worktree_root: m.wtRoot,
+        });
+      const created = await addWt("linger/sep-dangling");
+      const siblingWt = await addWt("linger/sep-sibling");
       expect(created.ok && siblingWt.ok).toBe(true);
       if (!created.ok || !siblingWt.ok) return;
       const wtDir = realpathSync.native(created.data.path);
@@ -924,19 +921,14 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     }
   });
 
-  it("R6: skips unreadable worktrees/aaa/gitdir, unreadable sub/HEAD, and decoy sub/HEAD+objects with 500 GIT_FAILED and 0 git spawns", async () => {
+  it("R6/R7: skips unreadable registry/HEAD and Git-invalid decoy subdirs (ref: main, reftable without refs, symlink HEAD) with 500 GIT_FAILED and 0 git spawns", async () => {
     const baseDir = makeTempDir("linger-git-rce-3379-r6-");
     const canChmod = process.platform !== "win32" && process.getuid?.() !== 0;
     for (const separate of [false, true]) {
       const modeDir = path.join(baseDir, separate ? "sep" : "ord");
       const m = initModeRepo(modeDir, { separate });
-      runSetupGit(m.repoDir, [
-        "worktree",
-        "add",
-        "-b",
-        "linger/aaa-sibling",
-        path.join(m.wtRoot, "aaa"),
-      ]);
+      const aaa = path.join(m.wtRoot, "aaa");
+      runSetupGit(m.repoDir, ["worktree", "add", "-b", "linger/aaa-wt", aaa]);
       const created = await newService(m.stateDir).createWorktree({
         repo_path: m.repoDir,
         branch: "linger/zzz-target",
@@ -950,30 +942,38 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       const shim = maybeAllGitShim(modeDir, "r6-spawns");
       const service = newService(m.stateDir, shim?.env);
 
-      // Decoy subdirs: HEAD="readme"+objects/, valid HEAD+objects/ without refs/, HEAD="readme"+objects/+refs/.
-      const decoySub = path.join(m.repoDir, "sub-decoy");
-      const noRefsSub = path.join(m.repoDir, "sub-no-refs");
-      const badHeadSub = path.join(m.repoDir, "sub-bad-head");
-      mkdirSync(path.join(decoySub, "objects"), { recursive: true });
-      writeFileSync(path.join(decoySub, "HEAD"), "readme\n");
-      mkdirSync(path.join(noRefsSub, "objects"), { recursive: true });
-      writeFileSync(path.join(noRefsSub, "HEAD"), "ref: refs/heads/main\n");
-      mkdirSync(path.join(badHeadSub, "objects"), { recursive: true });
-      mkdirSync(path.join(badHeadSub, "refs"), { recursive: true });
-      writeFileSync(path.join(badHeadSub, "HEAD"), "readme\n");
-      await assertDanglingRemoveFails500(service, [
-        { repo_path: decoySub, path: wtDir, force: false },
-        { repo_path: noRefsSub, path: wtDir, force: false },
-        { repo_path: badHeadSub, path: wtDir, force: false },
-      ]);
+      const refMain = "ref: refs/heads/main\n";
+      const mk = (name: string, dirs: string[], head?: string) => {
+        const dir = path.join(m.repoDir, name);
+        for (const s of dirs) mkdirSync(path.join(dir, s), { recursive: true });
+        if (head !== undefined) writeFileSync(path.join(dir, "HEAD"), head);
+        return dir;
+      };
+      // Decoy subdirs Git 2.54 ascends past: invalid HEAD, missing refs/, ref: main, reftable without refs/, symlink HEAD.
+      const decoyDirs = [
+        mk("sub-decoy", ["objects"], "readme\n"),
+        mk("sub-no-refs", ["objects"], refMain),
+        mk("sub-bad-head", ["objects", "refs"], "readme\n"),
+        mk("sub-short-ref", ["objects", "refs"], "ref: main\n"),
+        mk("sub-reftable", ["objects", "reftable"], refMain),
+      ];
+      if (process.platform !== "win32") {
+        const symSub = mk("sub-sym-head", ["objects", "refs"]);
+        const headTarget = path.join(modeDir, "valid-head-target");
+        writeFileSync(headTarget, refMain);
+        symlinkSync(headTarget, path.join(symSub, "HEAD"));
+        decoyDirs.push(symSub);
+      }
+      await assertDanglingRemoveFails500(
+        service,
+        decoyDirs.map((d) => ({ repo_path: d, path: wtDir, force: false })),
+      );
 
       if (canChmod) {
         const badGitdir = path.join(m.commonDir, "worktrees", "aaa", "gitdir");
         expect(existsSync(badGitdir)).toBe(true);
-        const badSub = path.join(m.repoDir, "sub-unreadable");
+        const badSub = mk("sub-unreadable", [""], refMain);
         const badHead = path.join(badSub, "HEAD");
-        mkdirSync(badSub, { recursive: true });
-        writeFileSync(badHead, "ref: refs/heads/main\n");
         try {
           chmodSync(badGitdir, 0o000);
           chmodSync(badHead, 0o000);
