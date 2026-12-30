@@ -32,8 +32,9 @@ func isLowerCamelPlusAcronym3386(tok string) bool {
 	if i < 2 || i > 16 || i >= n || tok[i] < 'A' || tok[i] > 'Z' {
 		return false
 	}
-	// Pattern 1: [a-z]{2,16}[A-Z]{2,4} with vowel-bearing lowercase stem.
-	if hasStemVowel && n-i >= 2 && n-i <= 4 {
+	// Pattern 1: [a-z]{2,16}[A-Z]{2,4} with vowel-bearing lowercase stem or
+	// short 2..4-char lowercase tech prefix (e.g. httpURL, dbURL, ctxID, srcIP).
+	if (hasStemVowel || (i <= 4 && n <= 8)) && n-i >= 2 && n-i <= 4 {
 		allUpper := true
 		for j := i; j < n; j++ {
 			if tok[j] < 'A' || tok[j] > 'Z' {
@@ -76,7 +77,7 @@ func shouldPrecheckWordOrIdentRun3386(sub []string) bool {
 	if len(sub) < 2 {
 		return false
 	}
-	var upperTokens, digitTokens, shortTokens, titleTokens, lowerTokens int
+	var upperTokens, longUpperTokens, upperTotalBytes, digitTokens, shortTokens, titleTokens, lowerTokens int
 	for _, tok := range sub {
 		n := len(tok)
 		if n == 0 {
@@ -94,6 +95,10 @@ func shouldPrecheckWordOrIdentRun3386(sub []string) bool {
 		case c0 >= 'A' && c0 <= 'Z':
 			if n == 1 || isAllUpperASCIIWord(tok) {
 				upperTokens++
+				upperTotalBytes += n
+				if n >= 8 {
+					longUpperTokens++
+				}
 			} else if isOrdinaryProseWord(tok) {
 				titleTokens++
 			}
@@ -102,6 +107,9 @@ func shouldPrecheckWordOrIdentRun3386(sub []string) bool {
 				lowerTokens++
 			}
 		}
+	}
+	if longUpperTokens >= 2 || (upperTokens >= 2 && upperTotalBytes >= 24) {
+		return true
 	}
 	if upperTokens > 0 && shortTokens > 0 {
 		return true
@@ -652,126 +660,10 @@ func tryEmbeddedBase64Token3386(tok string, nextByte byte, tryCandidate func(str
 	return false
 }
 
-// probeGluedEmbeddedBase643386 splits and probes body-embedded Base64 tokens
-// glued with interior/triple '=' (e.g. x=MTIz..., MTIz...===) or short
-// (<=8-char) '-'/'_' affixes (e.g. a-MTIz..., id_MTIz...=) while skipping
-// benign UUIDs, hex digests, CLI flags, code identifiers, and slugs.
+// probeGluedEmbeddedBase643386 delegates to probeGluedEmbeddedBase643432 for
+// full '=', compound prefix+suffix ('-'/'_'), and >8-char prefix probing.
 func probeGluedEmbeddedBase643386(tok string, nextByte byte, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
-	if len(tok) < 14 || !strings.ContainsAny(tok, "=-_") {
-		return
-	}
-	if isUUIDShape(tok) || isGitSHAShape(tok) || isPureHexString(tok) || isPureHexOrHyphenHex(tok) ||
-		isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) || isBenignCLIFlagToken3366(tok) ||
-		isSafeSnakeCaseCodeIdentifier3305(tok) || isUpperSnakeCaseIdentifier(tok) ||
-		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) ||
-		isBenignTrailingEqToken3386(tok, nextByte) {
-		return
-	}
-
-	probeTrimExcessEq := func(s string) {
-		if !strings.HasSuffix(s, "===") {
-			return
-		}
-		core := strings.TrimRight(s, "=")
-		if len(core) < 12 {
-			return
-		}
-		if isBenignAssignmentLHS3386(core) {
-			if isSyntacticallyDecodableBase643378(core) {
-				if dec, ok := decodeBoundedBase64(core); ok && (hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec)) {
-					tryCandidate(core)
-				}
-			}
-			return
-		}
-		if isSyntacticallyDecodableBase643378(core) {
-			tryCandidate(core)
-		}
-		if (len(core)+1)%4 == 0 && len(core)+1 <= len(s) && isSyntacticallyDecodableBase643378(s[:len(core)+1]) {
-			tryCandidate(s[:len(core)+1])
-		}
-		if (len(core)+2)%4 == 0 && len(core)+2 <= len(s) && isSyntacticallyDecodableBase643378(s[:len(core)+2]) {
-			tryCandidate(s[:len(core)+2])
-		}
-	}
-
-	if strings.IndexByte(tok, '=') >= 0 {
-		probeTrimExcessEq(tok)
-		prevEnd := 0
-		eqRuns := 0
-		for i := 0; i < len(tok); {
-			if tok[i] != '=' {
-				i++
-				continue
-			}
-			eqEnd := i
-			for eqEnd < len(tok) && tok[eqEnd] == '=' {
-				eqEnd++
-			}
-			if eqEnd < len(tok) {
-				eqRuns++
-				if eqRuns > maxInteriorEqGluedTokens3386 {
-					if trusted != nil {
-						trusted(strictOversizedBase64RecordKind, "oversized_base64")
-					}
-					break
-				}
-				core := tok[prevEnd:i]
-				if eqEnd-i <= 2 && eqEnd-prevEnd >= 12 {
-					probeInteriorEqLeft3386(core, tok[prevEnd:eqEnd], tryCandidate)
-				} else if eqEnd-i >= 3 && len(core) >= 12 {
-					probeInteriorEqLeft3386(core, "", tryCandidate)
-				}
-				if tail := tok[eqEnd:]; len(tail) >= 12 && !isBenignCLIFlagToken3366(tail) && !isLowercaseBenignPathSlug(tail) {
-					if isSyntacticallyDecodableBase643378(tail) {
-						tryEmbeddedBase64Token3386(tail, nextByte, tryCandidate)
-					} else {
-						probeTrimExcessEq(tail)
-					}
-				}
-				prevEnd = eqEnd
-			} else if prevEnd > 0 && eqEnd-prevEnd >= 12 {
-				if seg := tok[prevEnd:eqEnd]; isSyntacticallyDecodableBase643378(seg) {
-					tryEmbeddedBase64Token3386(seg, nextByte, tryCandidate)
-				} else {
-					probeTrimExcessEq(seg)
-				}
-			}
-			i = eqEnd
-		}
-	}
-
-	if isKnownProviderIDPrefixToken(tok) {
-		return
-	}
-	// Short (<=8-char) '-' or '_' prefix before >=12-char decodable Base64.
-	maxPrefixSep := min(8, len(tok)-13)
-	for sep := 1; sep <= maxPrefixSep; sep++ {
-		if tok[sep] != '-' && tok[sep] != '_' {
-			continue
-		}
-		suffix := tok[sep+1:]
-		if len(suffix) >= 12 && suffix[0] != '-' && suffix[0] != '_' {
-			if isSyntacticallyDecodableBase643378(suffix) {
-				tryEmbeddedBase64Token3386(suffix, nextByte, tryCandidate)
-			} else if strings.HasSuffix(suffix, "===") {
-				probeTrimExcessEq(suffix)
-			}
-		}
-	}
-	// Short (<=8-char) '-' or '_' suffix after >=12-char decodable Base64.
-	minSuffixSep := max(12, len(tok)-9)
-	for sep := len(tok) - 2; sep >= minSuffixSep; sep-- {
-		if tok[sep] != '-' && tok[sep] != '_' {
-			continue
-		}
-		prefix := tok[:sep]
-		if len(prefix) >= 12 && prefix[len(prefix)-1] != '-' && prefix[len(prefix)-1] != '_' {
-			if isSyntacticallyDecodableBase643378(prefix) {
-				tryCandidate(prefix)
-			}
-		}
-	}
+	probeGluedEmbeddedBase643432(tok, nextByte, tryCandidate, trusted)
 }
 
 // isNarrowBase64Stack3386 extends width 1..8 stacks to uniform width 5..32
@@ -806,11 +698,11 @@ func isNarrowBase64Stack3386(lines []string, totalLen int) bool {
 	if maxLen <= 3 {
 		return true
 	}
-	if maxLen == 4 {
-		return totalLen >= 32
-	}
 	if allSingleCaseWordDigit {
 		return false
+	}
+	if maxLen == 4 {
+		return totalLen >= 32
 	}
 	return uniform && totalLen >= 60
 }
@@ -954,31 +846,8 @@ func shouldTrustShortNonUniformSpaceSplitBinary3386(run []string, decoded []byte
 	return invalidUTF8*4 >= len(decoded)*3 && nonPrintable*5 >= len(decoded)*4
 }
 
-// isBenignSpaceSplitTrailingEqRun3386 reports whether a space- or delimiter-
-// split run ending with a single '=' consists strictly of benign words/idents
-// followed by a benign assignment key (e.g. "python --config-file=./...",
-// "node --cache-dir=$HOME/.cache", "server_host=:8080 max_retries=") without
-// binary file magic or severe NUL/control density.
-func isBenignSpaceSplitTrailingEqRun3386(run []string, decoded []byte) bool {
-	if len(run) < 2 || hasSevereControlOrNullBinary3386(decoded) {
-		return false
-	}
-	last := run[len(run)-1]
-	if len(last) < 3 || !strings.HasSuffix(last, "=") || strings.HasSuffix(last, "==") {
-		return false
-	}
-	if !isBenignTrailingEqLHS3386(last[:len(last)-1], false) {
-		return false
-	}
-	for _, tok := range run[:len(run)-1] {
-		if strings.ContainsAny(tok, "+/=") {
-			return false
-		}
-		if !isSpaceSplitBenignWordOrIdent3366(tok) &&
-			!isBenignStructuredAlphaWord3386(tok) &&
-			!isSimpleStructuredIdentToken3378(tok) {
-			return false
-		}
-	}
-	return true
+// isBenignSpaceSplitTrailingEqRun3386 delegates to
+// isBenignSpaceSplitTrailingEqRun3432 with actual source nextByte context.
+func isBenignSpaceSplitTrailingEqRun3386(run []string, nextByte byte, decoded []byte) bool {
+	return isBenignSpaceSplitTrailingEqRun3432(run, nextByte, decoded)
 }

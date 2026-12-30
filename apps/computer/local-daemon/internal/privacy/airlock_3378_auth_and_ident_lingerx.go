@@ -230,29 +230,9 @@ func isPlausibleLowRatioEmail3378(email string) bool {
 }
 
 func authTokenCheckEmbeddedBase64Stripped3378(candidate, trimmed string, depth int) bool {
-	for i := 0; i < len(candidate); {
-		if !isEmbeddedBase64Byte(candidate[i]) {
-			i++
-			continue
-		}
-		start := i
-		for i < len(candidate) && isEmbeddedBase64Byte(candidate[i]) {
-			i++
-		}
-		tok := candidate[start:i]
-		if len(tok) < 12 || tok == trimmed {
-			continue
-		}
-		if isOrdinaryProseWord(tok) || isUUIDShape(tok) || isGitSHAShape(tok) ||
-			isPureHexString(tok) || isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
-			isCamelCaseCodeIdentifier(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) {
-			continue
-		}
-		if authTokenCheckBase64DeterministicStripped3378(tok, depth) {
-			return true
-		}
-	}
-	return false
+	return authTokenCheckEmbeddedBase643432(candidate, trimmed, func(tok string) bool {
+		return authTokenCheckBase64DeterministicStripped3378(tok, depth)
+	}, false)
 }
 
 func authTokenCheckSpaceSplitBase64Stripped3378(candidate string, depth int) bool {
@@ -264,6 +244,27 @@ func authTokenCheckSpaceSplitBase64Stripped3378(candidate string, depth int) boo
 	totalLen := 0
 	runsChecked := 0
 
+	inspectSlice := func(sub []string, subLen int, runCharged *bool) bool {
+		if len(sub) < 2 || subLen < 12 {
+			return false
+		}
+		if subLen > maxEncoded {
+			return true
+		}
+		if !isDecodableBase64Slices3366(sub, subLen) {
+			return false
+		}
+		if !*runCharged {
+			if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
+				return true
+			}
+			runsChecked++
+			*runCharged = true
+		}
+		joined := strings.Join(sub, "")
+		return authTokenCheckBase64DeterministicStripped3378(joined, depth)
+	}
+
 	flushRun := func() bool {
 		if len(toks) < 2 || totalLen < 12 {
 			toks = toks[:0]
@@ -274,19 +275,10 @@ func authTokenCheckSpaceSplitBase64Stripped3378(candidate string, depth int) boo
 		runLen := totalLen
 		toks = toks[:0]
 		totalLen = 0
-
-		if runLen > maxEncoded {
-			return true
-		}
-		if !isDecodableBase64Slices3366(run, runLen) {
-			return false
-		}
-		if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
-			return true
-		}
-		runsChecked++
-		joined := strings.Join(run, "")
-		return authTokenCheckBase64DeterministicStripped3378(joined, depth)
+		runCharged := false
+		return visitAuthTrimmedSpaceSpans3432(run, runLen, func(sub []string, subLen int) bool {
+			return inspectSlice(sub, subLen, &runCharged)
+		})
 	}
 
 	n := len(candidate)

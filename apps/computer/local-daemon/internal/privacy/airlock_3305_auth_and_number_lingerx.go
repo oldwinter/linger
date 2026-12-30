@@ -198,35 +198,15 @@ func authTokenInspectDecodedText3305(lowerName, text string, depth int) bool {
 }
 
 func authTokenCheckEmbeddedBase64InDecoded3305(lowerName, candidate, trimmed string, depth int) bool {
-	for i := 0; i < len(candidate); {
-		if !isEmbeddedBase64Byte(candidate[i]) {
-			i++
-			continue
-		}
-		start := i
-		for i < len(candidate) && isEmbeddedBase64Byte(candidate[i]) {
-			i++
-		}
-		tok := candidate[start:i]
-		if len(tok) < 12 || tok == trimmed {
-			continue
-		}
-		if isOrdinaryProseWord(tok) || isUUIDShape(tok) || isGitSHAShape(tok) ||
-			isPureHexString(tok) || isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
-			isCamelCaseCodeIdentifier(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) {
-			continue
-		}
-		if authTokenCheckBase64Layers3265(lowerName, tok, false, depth) {
-			return true
-		}
-	}
-	return false
+	return authTokenCheckEmbeddedBase643432(candidate, trimmed, func(tok string) bool {
+		return authTokenCheckBase64Layers3265(lowerName, tok, false, depth)
+	}, true)
 }
 
 // authTokenCheckSpaceSplitBase643305 reassembles contiguous runs of
 // whitespace-separated Base64 chunks (including 2..12-char runs such as
-// "QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=") inside decoded auth/JWT text without
-// false-positiving on ordinary lowercase JSON scope strings ("read write").
+// "QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=" or "Hi QUtJ QTAw ...") inside decoded
+// auth/JWT text without false-positiving on ordinary lowercase JSON scopes.
 func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) bool {
 	if !strings.ContainsAny(candidate, " \t\r\n") {
 		return false
@@ -236,28 +216,27 @@ func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) 
 	totalLen := 0
 	runsChecked := 0
 
-	flushRun := func() bool {
-		if len(toks) < 2 || totalLen < 12 {
-			toks = toks[:0]
-			totalLen = 0
+	inspectSlice := func(sub []string, subLen int, runCharged *bool) bool {
+		if len(sub) < 2 || subLen < 12 {
 			return false
 		}
-		run := toks
-		runLen := totalLen
-		toks = toks[:0]
-		totalLen = 0
-
-		if runLen > maxEncoded {
+		if subLen > maxEncoded {
 			return true
 		}
-		if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
-			return true
+		if !isDecodableBase64Slices3366(sub, subLen) {
+			return false
 		}
-		runsChecked++
+		if !*runCharged {
+			if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
+				return true
+			}
+			runsChecked++
+			*runCharged = true
+		}
 		allOrdinaryProse := true
 		allWordOrSnake := true
 		hasPadOrStdSym := false
-		for _, tok := range run {
+		for _, tok := range sub {
 			if !isOrdinaryProseWord(tok) {
 				allOrdinaryProse = false
 			}
@@ -271,7 +250,7 @@ func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) 
 				hasPadOrStdSym = true
 			}
 		}
-		joined := strings.Join(run, "")
+		joined := strings.Join(sub, "")
 		if depth >= maxBase64DecodeDepth {
 			if !allOrdinaryProse || hasPadOrStdSym {
 				return authTokenCheckBase64AtDepthLimit3290(joined)
@@ -307,10 +286,26 @@ func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) 
 		if hasPadOrStdSym {
 			return isStrictOpaqueBinaryBase64(joined, dec)
 		}
-		if shouldTrustMultilineWrappedBinary3305(run, dec, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) {
+		if shouldTrustMultilineWrappedBinary3305(sub, dec, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) {
 			return isStrictOpaqueBinaryBase64(joined, dec)
 		}
 		return false
+	}
+
+	flushRun := func() bool {
+		if len(toks) < 2 || totalLen < 12 {
+			toks = toks[:0]
+			totalLen = 0
+			return false
+		}
+		run := toks
+		runLen := totalLen
+		toks = toks[:0]
+		totalLen = 0
+		runCharged := false
+		return visitAuthTrimmedSpaceSpans3432(run, runLen, func(sub []string, subLen int) bool {
+			return inspectSlice(sub, subLen, &runCharged)
+		})
 	}
 
 	n := len(candidate)

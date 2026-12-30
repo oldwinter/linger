@@ -211,29 +211,9 @@ func authTokenInspectDecodedTextDeterministic3366(lowerName, text string, depth 
 }
 
 func authTokenCheckEmbeddedBase64Deterministic3366(lowerName, candidate, trimmed string, depth int) bool {
-	for i := 0; i < len(candidate); {
-		if !isEmbeddedBase64Byte(candidate[i]) {
-			i++
-			continue
-		}
-		start := i
-		for i < len(candidate) && isEmbeddedBase64Byte(candidate[i]) {
-			i++
-		}
-		tok := candidate[start:i]
-		if len(tok) < 12 || tok == trimmed {
-			continue
-		}
-		if isOrdinaryProseWord(tok) || isUUIDShape(tok) || isGitSHAShape(tok) ||
-			isPureHexString(tok) || isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
-			isCamelCaseCodeIdentifier(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) {
-			continue
-		}
-		if authTokenCheckBase64Layers3265(lowerName, tok, true, depth) {
-			return true
-		}
-	}
-	return false
+	return authTokenCheckEmbeddedBase643432(candidate, trimmed, func(tok string) bool {
+		return authTokenCheckBase64Layers3265(lowerName, tok, true, depth)
+	}, false)
 }
 
 func authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate string, depth int) bool {
@@ -245,30 +225,26 @@ func authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate string
 	totalLen := 0
 	runsChecked := 0
 
-	flushRun := func() bool {
-		if len(toks) < 2 || totalLen < 12 {
-			toks = toks[:0]
-			totalLen = 0
+	inspectSlice := func(sub []string, subLen int, runCharged *bool) bool {
+		if len(sub) < 2 || subLen < 12 {
 			return false
 		}
-		run := toks
-		runLen := totalLen
-		toks = toks[:0]
-		totalLen = 0
-
-		if runLen > maxEncoded {
+		if subLen > maxEncoded {
 			return true
 		}
-		if !isDecodableBase64Slices3366(run, runLen) {
+		if !isDecodableBase64Slices3366(sub, subLen) {
 			return false
 		}
-		if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
-			return true
+		if !*runCharged {
+			if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
+				return true
+			}
+			runsChecked++
+			*runCharged = true
 		}
-		runsChecked++
 		allOrdinaryProse := true
 		hasPadOrStdSym := false
-		for _, tok := range run {
+		for _, tok := range sub {
 			if !isOrdinaryProseWord(tok) {
 				allOrdinaryProse = false
 			}
@@ -276,7 +252,7 @@ func authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate string
 				hasPadOrStdSym = true
 			}
 		}
-		joined := strings.Join(run, "")
+		joined := strings.Join(sub, "")
 		if depth >= maxBase64DecodeDepth {
 			if !allOrdinaryProse || hasPadOrStdSym {
 				return authTokenCheckBase64AtDepthLimit3290(joined)
@@ -313,6 +289,22 @@ func authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate string
 			return isStrictOpaqueBinaryBase64(joined, dec)
 		}
 		return false
+	}
+
+	flushRun := func() bool {
+		if len(toks) < 2 || totalLen < 12 {
+			toks = toks[:0]
+			totalLen = 0
+			return false
+		}
+		run := toks
+		runLen := totalLen
+		toks = toks[:0]
+		totalLen = 0
+		runCharged := false
+		return visitAuthTrimmedSpaceSpans3432(run, runLen, func(sub []string, subLen int) bool {
+			return inspectSlice(sub, subLen, &runCharged)
+		})
 	}
 
 	n := len(candidate)

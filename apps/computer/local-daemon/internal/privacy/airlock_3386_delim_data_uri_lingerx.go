@@ -3,7 +3,6 @@ package privacy
 import (
 	"mime"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -83,22 +82,26 @@ func inspectSpacedPlainDataURICandidates3386(raw string, depth int, trusted opaq
 			i++
 			continue
 		}
-		wsPos := findFirstASCIIWhitespaceSIMD3338(raw, i+5)
-		if wsPos >= n {
+		commaIdx, hasComma := findDataURIHeaderComma3432(raw, i+5)
+		if !hasComma {
+			wsPos := findFirstASCIIWhitespaceSIMD3338(raw, i+5)
+			if wsPos >= n {
+				break
+			}
+			i = wsPos + 1
+			continue
+		}
+		payloadWS := findFirstASCIIWhitespaceSIMD3338(raw, commaIdx+1)
+		if payloadWS >= n {
 			break
 		}
-		commaRel := strings.IndexByte(raw[i+5:wsPos], ',')
-		if commaRel < 0 {
-			i = wsPos + 1
-			continue
-		}
-		hdr := raw[i+5 : i+5+commaRel]
+		hdr := raw[i+5 : commaIdx]
 		if headerHasBase64Token(hdr) {
-			i = wsPos + 1
+			i = payloadWS + 1
 			continue
 		}
-		spanEnd := findDoubleNewline3386(raw, wsPos)
-		searchPos := wsPos
+		spanEnd := findDoubleNewline3386(raw, payloadWS)
+		searchPos := payloadWS
 		for searchPos < spanEnd {
 			nextURI := findNextDataSchemeASCII3338(raw, searchPos)
 			if nextURI < 0 || nextURI >= spanEnd {
@@ -111,9 +114,10 @@ func inspectSpacedPlainDataURICandidates3386(raw string, depth int, trusted opaq
 			searchPos = nextURI + 1
 		}
 		if i > 0 {
-			closeDelim := matchingClosingWrapper(raw[i-1])
+			openDelim := raw[i-1]
+			closeDelim := matchingClosingWrapper(openDelim)
 			if closeDelim == 0 {
-				switch raw[i-1] {
+				switch openDelim {
 				case '[':
 					closeDelim = ']'
 				case '{':
@@ -121,18 +125,42 @@ func inspectSpacedPlainDataURICandidates3386(raw string, depth int, trusted opaq
 				}
 			}
 			if closeDelim != 0 {
-				if relClose := strings.IndexByte(raw[wsPos:spanEnd], closeDelim); relClose >= 0 {
-					spanEnd = wsPos + relClose
+				nestedDepth := 0
+				for k := i + 5; k < spanEnd; k++ {
+					if openDelim == '(' || openDelim == '[' || openDelim == '{' {
+						if raw[k] == openDelim {
+							nestedDepth++
+							continue
+						}
+						if raw[k] == closeDelim {
+							if nestedDepth > 0 {
+								nestedDepth--
+								continue
+							}
+							spanEnd = k
+							break
+						}
+					} else if raw[k] == closeDelim {
+						if closeDelim == '\'' && !canCloseSingleQuotedCandidate(raw, k, k > commaIdx) {
+							continue
+						}
+						spanEnd = k
+						break
+					}
 				}
 			}
 		}
-		tail := raw[wsPos:spanEnd]
+		if spanEnd <= payloadWS {
+			i = max(spanEnd, payloadWS)
+			continue
+		}
+		tail := raw[payloadWS:spanEnd]
 		if !hasPercentAlnum3386(tail) {
 			i = spanEnd
 			continue
 		}
 		span := strings.TrimRight(raw[i:spanEnd], " \t\r\n")
-		if len(span) <= wsPos-i {
+		if len(span) <= payloadWS-i {
 			i = spanEnd
 			continue
 		}
@@ -219,81 +247,6 @@ func fastAbortLargeMalformedDataURI3386(raw string, trusted opaqueTokenChecker) 
 	return true
 }
 
-// stripSingleMultilinePrefix3386 peels one Markdown, list, checkbox, Unicode
-// bullet, alphabetic list (a) / b. ), SQL/Lua comment (-- ), or code line
-// prefix so layered and mixed multiline prefixes reassemble cleanly.
-func stripSingleMultilinePrefix3386(leftTrimmed string, activeKind uint16) (rest string, kind uint16) {
-	if leftTrimmed == "" {
-		return "", multilinePrefixNone3378
-	}
-	trimmed := strings.TrimRight(leftTrimmed, " \t")
-	// Markdown task-list checkbox prefix: "[ ] ", "[x] ", "[X] ".
-	if len(leftTrimmed) >= 4 && leftTrimmed[0] == '[' && leftTrimmed[2] == ']' &&
-		(leftTrimmed[1] == ' ' || leftTrimmed[1] == 'x' || leftTrimmed[1] == 'X') &&
-		(leftTrimmed[3] == ' ' || leftTrimmed[3] == '\t') {
-		return strings.Trim(leftTrimmed[4:], " \t"), multilinePrefixList3378
-	}
-	// SQL/Lua/Haskell comment prefix: "-- " / "--- " followed by whitespace.
-	if len(leftTrimmed) >= 3 && leftTrimmed[0] == '-' && leftTrimmed[1] == '-' {
-		i := 2
-		for i < len(leftTrimmed) && leftTrimmed[i] == '-' {
-			i++
-		}
-		if i < len(leftTrimmed) && (leftTrimmed[i] == ' ' || leftTrimmed[i] == '\t') {
-			return strings.Trim(leftTrimmed[i:], " \t"), multilinePrefixComment3386
-		}
-	}
-	// Unicode bullet / dash prefixes (U+2022, U+25E6, U+25AA, U+25B8, U+2023, U+2013, U+2014).
-	if leftTrimmed[0] >= 0x80 {
-		r, size := utf8.DecodeRuneInString(leftTrimmed)
-		if r == '\u2022' || r == '\u25e6' || r == '\u25aa' || r == '\u25b8' || r == '\u2023' || r == '\u2013' || r == '\u2014' {
-			if size < len(leftTrimmed) && (leftTrimmed[size] == ' ' || leftTrimmed[size] == '\t') {
-				return strings.Trim(leftTrimmed[size+1:], " \t"), multilinePrefixList3378
-			}
-			if size == len(trimmed) && activeKind == multilinePrefixList3378 {
-				return "", multilinePrefixList3378
-			}
-		}
-	}
-	// Alphabetic list markers: a) , b) , A. , ii)  (1..3 ASCII letters + ')'/'.' + space).
-	c0 := leftTrimmed[0]
-	if (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') {
-		i := 1
-		for i < len(leftTrimmed) && i < 3 && ((leftTrimmed[i] >= 'a' && leftTrimmed[i] <= 'z') || (leftTrimmed[i] >= 'A' && leftTrimmed[i] <= 'Z')) {
-			i++
-		}
-		if i < len(leftTrimmed) && (leftTrimmed[i] == ')' || leftTrimmed[i] == '.') &&
-			i+1 < len(leftTrimmed) && (leftTrimmed[i+1] == ' ' || leftTrimmed[i+1] == '\t') {
-			return strings.Trim(leftTrimmed[i+2:], " \t"), multilinePrefixList3378
-		}
-	}
-	return stripSingleMultilinePrefix3378(leftTrimmed, activeKind)
-}
-
-// stripMultilinePrefix3386 strips up to maxMultilinePrefixRounds3386 layered
-// prefixes and reports whether any prefix was present so alternating prefixes
-// (e.g. "> " and "- ") join seamlessly while unprefixed lines stay separated.
-func stripMultilinePrefix3386(rawLine string, activeHasPrefix bool) (rest string, hasPrefix bool) {
-	cur := strings.TrimLeft(strings.TrimRight(rawLine, "\r"), " \t")
-	if cur == "" {
-		return "", false
-	}
-	activeHint := multilinePrefixNone3378
-	if activeHasPrefix {
-		activeHint = multilinePrefixList3378
-	}
-	for round := 0; round < maxMultilinePrefixRounds3386 && cur != ""; round++ {
-		next, kind := stripSingleMultilinePrefix3386(cur, activeHint)
-		if kind == multilinePrefixNone3378 {
-			break
-		}
-		hasPrefix = true
-		activeHint = kind
-		cur = strings.TrimLeft(next, " \t")
-	}
-	return strings.TrimRight(cur, " \t"), hasPrefix
-}
-
 // stripMultilineLineWrapper3386 unwraps per-line trailing comma/semicolon and
 // matching quote/bracket/markdown wrappers (e.g. "QUtJ",\n"QTAw",\n or
 // QUtJ,\nQTAw,\n) when the unwrapped token is compact Base64.
@@ -355,447 +308,4 @@ func isAllLowerHTMLCloseTag3386(tok string) bool {
 		}
 	}
 	return tok[1] >= 'a' && tok[1] <= 'z'
-}
-
-type singleLineWrapperPair3386 struct {
-	open     string
-	close    string
-	isAngle  bool
-	isSingle bool
-}
-
-var extraSingleLineWrappers3386 = [...]singleLineWrapperPair3386{
-	{open: "(", close: ")"},
-	{open: "[", close: "]"},
-	{open: "{", close: "}"},
-	{open: "<", close: ">", isAngle: true},
-	{open: "**", close: "**"},
-	{open: "*", close: "*", isSingle: true},
-	{open: "~~", close: "~~"},
-	{open: "~", close: "~", isSingle: true},
-	{open: `\"`, close: `\"`},
-	{open: `\'`, close: `\'`},
-	{open: "\u201c", close: "\u201d"},
-	{open: "\u2018", close: "\u2019"},
-}
-
-func scanWrappedRuns3386(raw string, budgetExhausted *bool, flushWithTrim func([]string, int)) {
-	if !strings.ContainsAny(raw, "([<*{|~\\") && !strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018") {
-		return
-	}
-	n := len(raw)
-	for _, pair := range extraSingleLineWrappers3386 {
-		if *budgetExhausted || !strings.Contains(raw, pair.open) {
-			continue
-		}
-		openLen := len(pair.open)
-		closeLen := len(pair.close)
-		var runBacking [16]string
-		run := runBacking[:0]
-		runBytes := 0
-		for i := 0; i < n; {
-			c := raw[i]
-			if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' {
-				i++
-				continue
-			}
-			if i+openLen <= n && raw[i:i+openLen] == pair.open {
-				if pair.isSingle && i+openLen < n && raw[i+openLen] == pair.open[0] {
-					if len(run) > 0 {
-						flushWithTrim(run, runBytes)
-						run = run[:0]
-						runBytes = 0
-					}
-					i += 2
-					continue
-				}
-				start := i + openLen
-				end := start
-				for end < n && raw[end] != '\n' && raw[end] != '\r' {
-					if end+closeLen <= n && raw[end:end+closeLen] == pair.close {
-						break
-					}
-					end++
-				}
-				if end+closeLen <= n && raw[end:end+closeLen] == pair.close {
-					tok := raw[start:end]
-					if isCompactBase64Token(tok) && !isMultilineRuleSeparator3366(tok) &&
-						!isCodeCommentOrOperatorToken3366(tok) &&
-						!(pair.isAngle && isAllLowerHTMLCloseTag3386(tok)) &&
-						!(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-						i = end + closeLen
-						run = append(run, tok)
-						runBytes += len(tok)
-						if strings.HasSuffix(tok, "=") {
-							flushWithTrim(run, runBytes)
-							run = run[:0]
-							runBytes = 0
-						}
-						continue
-					}
-				}
-				i = end
-				if i == start {
-					i++
-				}
-			} else {
-				i++
-			}
-			if len(run) > 0 {
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-			}
-		}
-		if len(run) > 0 {
-			flushWithTrim(run, runBytes)
-		}
-	}
-}
-
-func scanEqualsDelimitedRuns3386(raw string, budgetExhausted *bool, flushWithTrim func([]string, int)) {
-	if *budgetExhausted || strings.IndexByte(raw, '=') < 0 {
-		return
-	}
-	isEqBase64Byte := func(c byte) bool {
-		return c != '=' && isEmbeddedBase64Byte(c)
-	}
-	var runBacking [16]string
-	run := runBacking[:0]
-	runBytes := 0
-	n := len(raw)
-	for i := 0; i < n; {
-		c := raw[i]
-		if c == '\n' || c == '\r' {
-			if len(run) > 0 {
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-			}
-			i++
-			continue
-		}
-		if c == ' ' || c == '\t' {
-			if len(run) > 0 {
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-			}
-			i++
-			continue
-		}
-		if !isEqBase64Byte(c) {
-			if len(run) > 0 {
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-			}
-			i++
-			continue
-		}
-		start := i
-		for i < n && isEqBase64Byte(raw[i]) {
-			i++
-		}
-		tok := raw[start:i]
-		// Check trailing '=': either padding at end of run or single '=' separator.
-		look := i
-		for look < n && (raw[look] == ' ' || raw[look] == '\t') {
-			look++
-		}
-		if look < n && raw[look] == '=' {
-			eqEnd := look
-			for eqEnd < n && raw[eqEnd] == '=' {
-				eqEnd++
-			}
-			afterEq := eqEnd
-			for afterEq < n && (raw[afterEq] == ' ' || raw[afterEq] == '\t') {
-				afterEq++
-			}
-			// Trailing '=' / '==' not followed by another Base64 chunk -> Base64 padding!
-			if eqEnd-look <= 2 && look == i && (afterEq >= n || !isEqBase64Byte(raw[afterEq])) {
-				padded := raw[start:eqEnd]
-				if len(run) > 0 && isCompactBase64Token(padded) &&
-					!(strings.ContainsRune(padded, '/') && (isMediaTypeShape(padded) || looksLikeBenignSlashToken(padded))) {
-					run = append(run, padded)
-					runBytes += len(padded)
-				}
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				i = eqEnd
-				continue
-			}
-			if eqEnd-look == 1 && afterEq < n && isEqBase64Byte(raw[afterEq]) {
-				if isCompactBase64Token(tok) && !isMultilineRuleSeparator3366(tok) &&
-					!isCodeCommentOrOperatorToken3366(tok) &&
-					!(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-					run = append(run, tok)
-					runBytes += len(tok)
-					i = afterEq
-					continue
-				}
-			}
-		}
-		if len(run) > 0 {
-			if isCompactBase64Token(tok) && !isMultilineRuleSeparator3366(tok) &&
-				!isCodeCommentOrOperatorToken3366(tok) &&
-				!(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-				run = append(run, tok)
-				runBytes += len(tok)
-			}
-			flushWithTrim(run, runBytes)
-			run = run[:0]
-			runBytes = 0
-		}
-	}
-	if len(run) > 0 {
-		flushWithTrim(run, runBytes)
-	}
-}
-
-func delimBit3386(c byte) uint8 {
-	switch c {
-	case ',':
-		return 1 << 0
-	case ';':
-		return 1 << 1
-	case '|':
-		return 1 << 2
-	case '.':
-		return 1 << 3
-	case ':':
-		return 1 << 4
-	case '\\':
-		return 1 << 5
-	case '=':
-		return 1 << 6
-	default:
-		return 0
-	}
-}
-
-func scanMixedDelimiterRuns3386(raw string, budgetExhausted *bool, flushWithTrim func([]string, int)) {
-	if *budgetExhausted {
-		return
-	}
-	var presentMask uint8
-	for _, d := range []byte{',', ';', '|', '.', ':', '\\', '='} {
-		if strings.IndexByte(raw, d) >= 0 {
-			presentMask |= delimBit3386(d)
-		}
-	}
-	// Only run mixed-delimiter pass when >= 2 distinct delimiters appear in raw.
-	if presentMask&(presentMask-1) == 0 {
-		return
-	}
-	isMixedTokByte := func(c byte) bool {
-		return c != '=' && isEmbeddedBase64Byte(c)
-	}
-	var runBacking [16]string
-	run := runBacking[:0]
-	runBytes := 0
-	var usedMask uint8
-	needDelim := false
-	flushMixed := func() {
-		if len(run) >= 2 && usedMask&(usedMask-1) != 0 {
-			flushWithTrim(run, runBytes)
-		}
-		run = run[:0]
-		runBytes = 0
-		usedMask = 0
-		needDelim = false
-	}
-
-	n := len(raw)
-	for i := 0; i < n; {
-		c := raw[i]
-		if c == '\n' || c == '\r' {
-			flushMixed()
-			i++
-			continue
-		}
-		if needDelim {
-			look := i
-			for look < n && (raw[look] == ' ' || raw[look] == '\t') {
-				look++
-			}
-			if look < n {
-				bit := delimBit3386(raw[look])
-				if bit != 0 {
-					if raw[look] == '.' && look != i {
-						flushMixed()
-						i = look + 1
-						continue
-					}
-					next := look + 1
-					if raw[look] != '.' {
-						for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-							next++
-						}
-					}
-					usedMask |= bit
-					needDelim = false
-					i = next
-					continue
-				}
-			}
-			flushMixed()
-			i = look
-			if i == n || (i < n && !isMixedTokByte(raw[i])) {
-				i++
-			}
-			continue
-		}
-		if c == ' ' || c == '\t' {
-			i++
-			continue
-		}
-		if !isMixedTokByte(c) {
-			flushMixed()
-			i++
-			continue
-		}
-		start := i
-		for i < n && isMixedTokByte(raw[i]) {
-			i++
-		}
-		tok := raw[start:i]
-		// Attach trailing '=' / '==' Base64 padding when not followed by another Base64 char.
-		hasTrailPad := false
-		if i < n && raw[i] == '=' {
-			eqEnd := i
-			for eqEnd < n && raw[eqEnd] == '=' {
-				eqEnd++
-			}
-			if eqEnd-i <= 2 && (eqEnd >= n || !isMixedTokByte(raw[eqEnd])) {
-				tok = raw[start:eqEnd]
-				i = eqEnd
-				hasTrailPad = true
-			}
-		}
-		if !isCompactBase64Token(tok) || isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok) ||
-			(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-			flushMixed()
-			continue
-		}
-		if len(run) == 0 && !hasTrailPad {
-			look := i
-			for look < n && (raw[look] == ' ' || raw[look] == '\t') {
-				look++
-			}
-			if look >= n || delimBit3386(raw[look]) == 0 || (raw[look] == '.' && look != i) {
-				i = look
-				if i < n && !isMixedTokByte(raw[i]) {
-					i++
-				}
-				continue
-			}
-		}
-		run = append(run, tok)
-		runBytes += len(tok)
-		if hasTrailPad {
-			flushMixed()
-			continue
-		}
-		needDelim = true
-	}
-	flushMixed()
-}
-
-// appendExtraDelimitedAndWrappedBase64Slots3386 scans additional single-line
-// wrappers ((), [], {}, <>, *, **, ~, ~~, curly quotes, escaped quotes),
-// single-line ':' / '\' / '=' delimiters, and mixed-delimiter sequences.
-func appendExtraDelimitedAndWrappedBase64Slots3386(
-	raw string,
-	budgetExhausted *bool,
-	flushWithTrim func([]string, int),
-) {
-	scanWrappedRuns3386(raw, budgetExhausted, flushWithTrim)
-	for _, delim := range []byte{':', '\\'} {
-		if *budgetExhausted || strings.IndexByte(raw, delim) < 0 {
-			continue
-		}
-		var runBacking [16]string
-		run := runBacking[:0]
-		runBytes := 0
-		needDelim := false
-		n := len(raw)
-		for i := 0; i < n; {
-			c := raw[i]
-			if c == '\n' || c == '\r' {
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				needDelim = false
-				i++
-				continue
-			}
-			if needDelim {
-				next, ok := matchSingleLineDelim3378(raw, i, delim, true, false)
-				i = next
-				needDelim = false
-				if ok {
-					continue
-				}
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-				continue
-			}
-			if c == ' ' || c == '\t' {
-				i++
-				continue
-			}
-			if !isEmbeddedBase64Byte(c) {
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				i++
-				continue
-			}
-			start := i
-			for i < n && isEmbeddedBase64Byte(raw[i]) {
-				i++
-			}
-			tok := raw[start:i]
-			if !isCompactBase64Token(tok) || isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok) ||
-				(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				needDelim = false
-				continue
-			}
-			if len(run) == 0 {
-				if next, ok := matchSingleLineDelim3378(raw, i, delim, true, false); !ok {
-					i = next
-					continue
-				}
-			}
-			run = append(run, tok)
-			runBytes += len(tok)
-			if strings.HasSuffix(tok, "=") {
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-				needDelim = false
-				continue
-			}
-			needDelim = true
-		}
-		if len(run) > 0 {
-			flushWithTrim(run, runBytes)
-		}
-	}
-	scanEqualsDelimitedRuns3386(raw, budgetExhausted, flushWithTrim)
-	scanMixedDelimiterRuns3386(raw, budgetExhausted, flushWithTrim)
 }
