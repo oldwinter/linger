@@ -60,6 +60,22 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 			}
 			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
 		}
+		if len(cands) == 1 && !cands[0].oversizedBase64 {
+			if trimmedRaw := strings.TrimSpace(raw); len(trimmedRaw) > len(cands[0].raw) && isDataURI(trimmedRaw) {
+				if hdr, payload, found := strings.Cut(trimmedRaw[5:], ","); found &&
+					!headerHasBase64Token(hdr) && strings.IndexByte(payload, '%') >= 0 {
+					fullCand := inspectionDataURICandidate{raw: trimmedRaw}
+					if trusted != nil && exceedsDoublePercentAmplification3338(fullCand.raw) {
+						trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+						if trusted(strictFastAbortEligibleQueryKind, "") {
+							trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
+						}
+						return
+					}
+					inspectSingleDataURISlotDepth(fullCand, depth, trusted, slots)
+				}
+			}
+		}
 	}
 	if looksLikeStandaloneBase64(raw) {
 		appendStandaloneBase64InspectionSlotsDepth(raw, depth, trusted, slots)
@@ -67,6 +83,7 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
 	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
 	appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots)
+	appendDelimitedOrQuotedBase64Slots3378(raw, depth, trusted, slots)
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -339,29 +356,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 				}
 			}
 		}
-		// Inspect individual '/'-separated segments (e.g. paths/URLs carrying
-		// an embedded base64 segment) and bounded suffixes for slash-containing
-		// base64 payloads preceded by a path prefix.
-		segStart := 0
-		slashProbes := 0
-		for j := 0; j <= len(tok); j++ {
-			if j < len(tok) && tok[j] != '/' {
-				continue
-			}
-			seg := tok[segStart:j]
-			if len(seg) >= 12 && seg != tok {
-				tryCandidate(seg)
-			}
-			if !wholeDecoded && j < len(tok) && slashProbes < 8 {
-				slashProbes++
-				if suffix := tok[j+1:]; len(suffix) >= 12 && suffix != tok && !strings.HasPrefix(suffix, "/") {
-					if tryCandidate(suffix) {
-						wholeDecoded = true
-					}
-				}
-			}
-			segStart = j + 1
-		}
+		probeEmbeddedSlashBase643378(tok, wholeDecoded, tryCandidate, trusted)
 	}
 }
 

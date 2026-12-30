@@ -529,6 +529,7 @@ func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted op
 			appendEmbeddedBase64InspectionSlots(run, depth+1, nestedTrusted, slots)
 		}
 	}
+	appendStrippedPrintableBase64Slot3378(decoded, depth, slots)
 }
 
 func hasZeroWidthFormatRune(s string) bool {

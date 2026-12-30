@@ -596,7 +596,7 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 	if depth >= maxBase64DecodeDepth {
 		if _, pctChanged, _ := lenientPercentDecodeCheckInvalid3338(decodedText); pctChanged && trusted != nil {
 			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		} else if _, uChanged := unescapeJSONUnicodeEscapes(decodedText); uChanged && trusted != nil {
+		} else if _, uChanged := unescapeJSONSlashAndUnicode3305(decodedText); uChanged && trusted != nil {
 			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 		}
 		return
@@ -677,7 +677,7 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 		if trusted != nil {
 			if _, pctChanged, _ := lenientPercentDecodeCheckInvalid3338(rem); pctChanged {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-			} else if _, uChanged := unescapeJSONUnicodeEscapes(rem); uChanged {
+			} else if _, uChanged := unescapeJSONSlashAndUnicode3305(rem); uChanged {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 			}
 		}
@@ -698,12 +698,23 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	cur := decodedText
 	var invalidSample string
+	var intermediates []string
+	decodeSteps := 0
 	for iter := 0; iter < maxDecodedTextFixpointIters3338; iter++ {
 		advanced := false
 		if strings.IndexByte(cur, '\\') >= 0 {
 			if u, changed := unescapeJSONSlashAndUnicode3305(cur); changed && u != cur {
 				cur = u
 				advanced = true
+				decodeSteps++
+				if decodeSteps > 1 {
+					if trusted != nil {
+						trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+						return
+					}
+				} else if trusted == nil {
+					intermediates = append(intermediates, cur)
+				}
 			}
 		}
 		if strings.IndexByte(cur, '%') >= 0 {
@@ -714,6 +725,15 @@ func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted o
 			if pctChanged && dec != cur {
 				cur = dec
 				advanced = true
+				decodeSteps++
+				if decodeSteps > 1 {
+					if trusted != nil {
+						trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+						return
+					}
+				} else if trusted == nil {
+					intermediates = append(intermediates, cur)
+				}
 			}
 		}
 		if !advanced {
@@ -723,8 +743,13 @@ func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted o
 	if trusted != nil {
 		if _, pctChanged, _ := lenientPercentDecodeCheckInvalid3338(cur); pctChanged {
 			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		} else if _, uChanged := unescapeJSONUnicodeEscapes(cur); uChanged {
+		} else if _, uChanged := unescapeJSONSlashAndUnicode3305(cur); uChanged {
 			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+		}
+	}
+	for _, mid := range intermediates {
+		if mid != decodedText && mid != cur {
+			appendReadOnlyTextSlot(mid, true, slots)
 		}
 	}
 	if cur != decodedText {

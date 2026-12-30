@@ -621,7 +621,7 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 	runsChecked := 0
 	bridgedBlank := false
 	sawBlank := false
-	var runPrefix uint8
+	var runPrefix uint16
 
 	flushRun := func() {
 		if len(run) < 2 {
@@ -696,11 +696,10 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		if hadBlank && len(lines) == 2 && !hasPadOrStdSym && isOrdinaryProseWord(lines[1]) {
 			return
 		}
-		runTrusted := opaqueTokenChecker(nil)
-		if shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) {
-			runTrusted = trusted
+		if shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) && trusted != nil {
+			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
 		}
-		inspectDecodedBase64Bytes(joined, decoded, depth, runTrusted, slots)
+		inspectDecodedBase64Bytes(joined, decoded, depth, nil, slots)
 	}
 
 	start := 0
@@ -714,14 +713,14 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			line = raw[start : start+nl]
 			start += nl + 1
 		}
-		activePrefix := uint8(multilinePrefixNone3366)
+		activePrefix := multilinePrefixNone3378
 		if len(run) > 0 {
 			activePrefix = runPrefix
 		}
-		trimmed, prefixKind := stripMultilinePrefix3366(line, activePrefix)
+		trimmed, prefixKind := stripMultilinePrefix3378(line, activePrefix)
 		if trimmed == "" {
 			sawBlank = true
-			if allowBlankLines && len(run) > 0 && (prefixKind == multilinePrefixNone3366 || prefixKind == runPrefix) {
+			if allowBlankLines && len(run) > 0 && (prefixKind == multilinePrefixNone3378 || prefixKind == runPrefix) {
 				bridgedBlank = true
 				continue
 			}

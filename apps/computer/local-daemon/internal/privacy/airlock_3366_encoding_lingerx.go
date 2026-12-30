@@ -10,87 +10,7 @@ import (
 
 const (
 	maxSpaceSplitB64Runs3366 = 64
-	multilinePrefixNone3366  = 0
-	multilinePrefixQuote3366 = 1
-	multilinePrefixDash3366  = 2
-	multilinePrefixStar3366  = 3
-	multilinePrefixSlash3366 = 4
-	multilinePrefixHash3366  = 5
-	multilinePrefixPipe3366  = 6
 )
-
-// stripMultilinePrefix3366 strips common Markdown and code line prefixes
-// (>, - , * , // , #, |) consistently so wrapped Base64 inside quotes, bullet
-// lists, code comments, or single-column Markdown tables is reassembled cleanly
-// without breaking width-1/width-2 Base64 lines ("-", "//"), diff lines
-// ("-oldLine"), or horizontal rules ("---").
-func stripMultilinePrefix3366(rawLine string, activePrefix uint8) (rest string, prefixKind uint8) {
-	leftTrimmed := strings.TrimLeft(strings.TrimRight(rawLine, "\r"), " \t")
-	if leftTrimmed == "" {
-		return "", multilinePrefixNone3366
-	}
-	trimmed := strings.TrimRight(leftTrimmed, " \t")
-	switch leftTrimmed[0] {
-	case '>':
-		i := 0
-		for i < len(trimmed) && (trimmed[i] == '>' || trimmed[i] == ' ' || trimmed[i] == '\t') {
-			i++
-		}
-		return strings.TrimRight(trimmed[i:], " \t"), multilinePrefixQuote3366
-	case '-':
-		if len(leftTrimmed) >= 2 && (leftTrimmed[1] == ' ' || leftTrimmed[1] == '\t') {
-			return strings.Trim(leftTrimmed[2:], " \t"), multilinePrefixDash3366
-		}
-		if trimmed == "-" && activePrefix == multilinePrefixDash3366 {
-			return "", multilinePrefixDash3366
-		}
-		return trimmed, multilinePrefixNone3366
-	case '*':
-		if len(leftTrimmed) >= 2 && (leftTrimmed[1] == ' ' || leftTrimmed[1] == '\t') {
-			return strings.Trim(leftTrimmed[2:], " \t"), multilinePrefixStar3366
-		}
-		if trimmed == "*" {
-			return "", multilinePrefixStar3366
-		}
-		return trimmed, multilinePrefixNone3366
-	case '/':
-		if len(leftTrimmed) >= 2 && leftTrimmed[1] == '/' {
-			i := 2
-			for i < len(leftTrimmed) && leftTrimmed[i] == '/' {
-				i++
-			}
-			if i < len(leftTrimmed) && (leftTrimmed[i] == ' ' || leftTrimmed[i] == '\t') {
-				return strings.Trim(leftTrimmed[i:], " \t"), multilinePrefixSlash3366
-			}
-			if i == len(trimmed) && activePrefix == multilinePrefixSlash3366 {
-				return "", multilinePrefixSlash3366
-			}
-		}
-		return trimmed, multilinePrefixNone3366
-	case '#':
-		i := 1
-		for i < len(trimmed) && trimmed[i] == '#' {
-			i++
-		}
-		for i < len(trimmed) && (trimmed[i] == ' ' || trimmed[i] == '\t') {
-			i++
-		}
-		return strings.TrimRight(trimmed[i:], " \t"), multilinePrefixHash3366
-	case '|':
-		inner := strings.TrimLeft(trimmed[1:], " \t")
-		if strings.HasSuffix(inner, "|") {
-			candidate := strings.TrimRight(inner[:len(inner)-1], " \t")
-			if strings.IndexByte(candidate, '|') < 0 {
-				inner = candidate
-			}
-		} else {
-			inner = strings.TrimRight(inner, " \t")
-		}
-		return inner, multilinePrefixPipe3366
-	default:
-		return trimmed, multilinePrefixNone3366
-	}
-}
 
 // isMultilineRuleSeparator3366 matches Markdown horizontal rules / YAML
 // document dividers (---, ----) so they cleanly flush surrounding multiline
@@ -111,22 +31,7 @@ func isMultilineRuleSeparator3366(s string) bool {
 // stacks (>=8 lines, >=32 chars total) so all-TitleCase 4-char Base64 stacks
 // (such as 20x "Aovz\n") are decoded and evaluated structurally.
 func isNarrowBase64Stack3366(lines []string, totalLen int) bool {
-	if len(lines) < 8 || totalLen < 12 {
-		return false
-	}
-	maxLen := 0
-	for _, ln := range lines {
-		if len(ln) == 0 || len(ln) > 4 {
-			return false
-		}
-		if len(ln) > maxLen {
-			maxLen = len(ln)
-		}
-	}
-	if maxLen == 4 {
-		return totalLen >= 32
-	}
-	return true
+	return isNarrowBase64Stack3378(lines, totalLen)
 }
 
 // shouldTrustNarrowMultilineBinary3366 extends width 1..3 narrow stack binary
@@ -571,7 +476,7 @@ func shouldTrustSpaceSplitBinary3366(
 		return false
 	}
 	if (!allOrdinaryProse || isLikelyHorizontalNarrowBinaryProse3366(run)) &&
-		shouldTrustNarrowMultilineBinary3366(run, decoded) {
+		shouldTrustNarrowMultilineBinary3378(run, decoded) {
 		return true
 	}
 	if allWordOrIdent || allOrdinaryProse {
@@ -596,22 +501,27 @@ func shouldTrustSpaceSplitBinary3366(
 		return false
 	}
 	// Unpadded single-line space-split binary requires uniform chunk widths
-	// (0..len-2 equal width w, last <= w) and high invalid-UTF-8 density so
-	// ordinary code/CLI sentences never false-positive.
+	// below midShortRawURLBinaryAutoBlockBytes (40 B), and relaxes equal-width
+	// for >=40 B non-word/non-ident payloads with >=66.7% invalid UTF-8 and
+	// >=75% non-printable bytes.
 	firstLen := len(run[0])
 	if firstLen == 0 {
 		return false
 	}
+	uniform := true
 	for idx, tok := range run {
 		if isBenignCLIFlagToken3366(tok) {
 			return false
 		}
 		if idx < len(run)-1 && len(tok) != firstLen {
-			return false
+			uniform = false
 		}
 		if idx == len(run)-1 && len(tok) > firstLen {
-			return false
+			uniform = false
 		}
+	}
+	if !uniform && len(decoded) < midShortRawURLBinaryAutoBlockBytes {
+		return false
 	}
 	nonPrintable := 0
 	for _, c := range decoded {
@@ -667,22 +577,28 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		}
 		allOrdinaryProse := true
 		allWordOrIdent := true
+		allWordOrIdentAfterLeadBullet := len(sub) >= 2 && (sub[0] == "-" || sub[0] == "+")
 		hasPadOrStdSym := false
-		for _, tok := range sub {
+		for idx, tok := range sub {
 			if !isOrdinaryProseWord(tok) {
 				allOrdinaryProse = false
 			}
-			if !isSpaceSplitBenignWordOrIdent3366(tok) {
+			wordOrIdent := isSpaceSplitBenignWordOrIdent3366(tok)
+			if !wordOrIdent {
 				allWordOrIdent = false
+				if idx > 0 {
+					allWordOrIdentAfterLeadBullet = false
+				}
 			}
 			if strings.ContainsAny(tok, "+/=") {
 				hasPadOrStdSym = true
 			}
 		}
-		if allOrdinaryProse && !isNarrowBase64Stack3366(sub, subLen) {
+		narrow := isNarrowBase64Stack3366(sub, subLen)
+		if allOrdinaryProse && !narrow {
 			return
 		}
-		if allWordOrIdent && !hasPadOrStdSym && !isNarrowBase64Stack3366(sub, subLen) {
+		if allWordOrIdent && !hasPadOrStdSym && !narrow {
 			return
 		}
 		if subLen > maxEncoded {
@@ -696,7 +612,7 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 			return
 		}
 
-		precheckBenign := allOrdinaryProse || isBenignPlusCodeRun3366(sub)
+		precheckBenign := allOrdinaryProse || isBenignPlusCodeRun3366(sub) || (allWordOrIdentAfterLeadBullet && !narrow)
 		if !precheckBenign {
 			if runsChecked >= maxSpaceSplitB64Runs3366 {
 				budgetExhausted = true
@@ -752,7 +668,9 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		}
 
 		runTrusted := opaqueTokenChecker(nil)
-		if isAuditable || isUTF16 || isUTF32 || trustBin {
+		if trustBin && trusted != nil {
+			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
+		} else if isAuditable || isUTF16 || isUTF32 {
 			runTrusted = trusted
 		}
 		inspectDecodedBase64Bytes(string(rawScratch), decoded, depth, runTrusted, slots)
@@ -775,23 +693,31 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 		// Fast-path skip for pure prose sentences without narrow uniform widths.
 		hasNonProse := false
 		allNarrow4 := len(full) >= 8
-		for _, tok := range full {
+		firstLen := len(full[0])
+		uniformW58 := len(full) >= 8 && fullLen >= 60 && firstLen >= 5 && firstLen <= 8
+		for idx, tok := range full {
 			if len(tok) > 4 {
 				allNarrow4 = false
+			}
+			if uniformW58 && ((idx < len(full)-1 && len(tok) != firstLen) || (idx == len(full)-1 && len(tok) > firstLen)) {
+				uniformW58 = false
 			}
 			if !isOrdinaryProseWord(tok) {
 				hasNonProse = true
 				break
 			}
 		}
-		if !hasNonProse && !allNarrow4 {
+		if !hasNonProse && !allNarrow4 && !uniformW58 {
 			return
 		}
 
 		// Trim leading/trailing ordinary prose words to isolate embedded
-		// space-split Base64 inside sentences (e.g. "Key QUtJ QTAw ... OTk=").
+		// space-split Base64 inside sentences (e.g. "Key QUtJ QTAw ... OTk="),
+		// while always preserving inspection of untrimmed full runs (and
+		// short-prefix/unpadded-tail slices) when decodable as Base64.
 		trimStart := 0
-		for trimStart < len(full) && isSpaceSplitBenignWordOrIdent3366(full[trimStart]) && !strings.ContainsAny(full[trimStart], "+/=") {
+		for trimStart < len(full) && ((isSpaceSplitBenignWordOrIdent3366(full[trimStart]) && !strings.ContainsAny(full[trimStart], "+/=")) ||
+			(trimStart == 0 && (full[0] == "-" || full[0] == "+"))) {
 			trimStart++
 		}
 		trimEnd := len(full)
@@ -808,7 +734,21 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 				}
 				inspectCandidateSlice(full[trimStart:trimEnd], subLen)
 			}
-			if !hasNonProse {
+			if trimStart > 0 && trimEnd < len(full) && len(full)-trimStart >= 2 {
+				subLen := 0
+				for _, tok := range full[trimStart:] {
+					subLen += len(tok)
+				}
+				inspectCandidateSlice(full[trimStart:], subLen)
+			}
+			if trimStart > 0 && trimEnd-trimStart >= 1 && len(full[trimStart-1]) <= 3 && !(trimStart == 1 && trimEnd == len(full)) {
+				subLen := 0
+				for _, tok := range full[trimStart-1 : trimEnd] {
+					subLen += len(tok)
+				}
+				inspectCandidateSlice(full[trimStart-1:trimEnd], subLen)
+			}
+			if isDecodableBase64Slices3366(full, fullLen) {
 				inspectCandidateSlice(full, fullLen)
 			}
 			return

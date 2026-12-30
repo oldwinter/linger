@@ -403,7 +403,7 @@ func registerJSONEncodedStringSlots(
 				propagateCanonical,
 			)
 		case json.Number:
-			appendJSONNumberInspectionSlot(segVal, slots)
+			appendJSONNumberInspectionSlotWithTracker(segVal, trusted, slots)
 		case map[string]any, []any:
 			var subSlots []textSlot
 			collectPromptAllStrings(segVal, depth+1, &subSlots, propagateCanonical, trusted)
@@ -524,7 +524,7 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 	case string:
 		appendScalarInspectionSlots(typed, depth, trusted, slots)
 	case json.Number:
-		appendJSONNumberInspectionSlot(typed, slots)
+		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {

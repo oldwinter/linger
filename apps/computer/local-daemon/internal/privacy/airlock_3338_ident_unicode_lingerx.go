@@ -34,11 +34,14 @@ func isCamelSecretBoundaryRight3338(s string, pos int) bool {
 	}
 	if c >= '0' && c <= '9' {
 		d := pos
-		limit := min(len(s), pos+4)
+		limit := min(len(s), pos+6)
 		for d < limit && s[d] >= '0' && s[d] <= '9' {
 			d++
 		}
-		if d < len(s) && s[d] >= 'A' && s[d] <= 'Z' {
+		if d == len(s) {
+			return true
+		}
+		if d-pos <= 4 && d < len(s) && s[d] >= 'A' && s[d] <= 'Z' {
 			return isCamelUpperRightBoundary3338(s, d)
 		}
 		return false
@@ -63,8 +66,8 @@ func isCamelUpperRightBoundary3338(s string, pos int) bool {
 		for k < limit && s[k] >= 'A' && s[k] <= 'Z' {
 			k++
 		}
-		// Uppercase acronym at end of atom (e.g. ...9999ID, ...9999API).
-		if k == len(s) && k-pos >= 2 && k-pos <= 6 {
+		// Uppercase acronym/suffix at end of atom (e.g. ...9999ID, ...9999API, ...9999ABCDEFG).
+		if k == len(s) && k-pos >= 2 && k-pos <= 9 {
 			return true
 		}
 		if k < len(s) && ((s[k] >= 'a' && s[k] <= 'z') || (s[k] >= '0' && s[k] <= '9')) {
@@ -87,7 +90,7 @@ func hasUpperSnakeExplicitBinary3338(decoded []byte) bool {
 // auto-blocking while preserving benign vertical lists of numbers, US state
 // codes, lowercase short words, or month/day abbreviations.
 func shouldTrustNarrowMultilineBinary3338(lines []string, decoded []byte) bool {
-	return shouldTrustNarrowMultilineBinary3366(lines, decoded)
+	return shouldTrustNarrowMultilineBinary3378(lines, decoded)
 }
 
 // hasProviderIDExplicitBinarySuffix3338 iterates over EVERY '_' and '-'

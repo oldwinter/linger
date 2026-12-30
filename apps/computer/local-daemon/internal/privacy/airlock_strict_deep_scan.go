@@ -146,12 +146,14 @@ func collectCompactTopLevelIDValue(raw string, allowSlash bool, trusted opaqueTo
 	if !isCompactTopLevelIDToken(raw, allowSlash) {
 		if len(raw) <= 4096 {
 			appendCompactTokenSubScans(raw, trusted, slots)
+			appendCompactShiftedBase64Slots3378(raw, slots)
 		}
 		appendScalarInspectionSlots(raw, 0, trusted, slots)
 		return
 	}
 	appendReadOnlyTextSlot(raw, true, slots)
 	appendCompactTokenSubScans(raw, trusted, slots)
+	appendCompactShiftedBase64Slots3378(raw, slots)
 	appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 }
 
@@ -361,10 +363,13 @@ func isKnownTopLevelProtocolKeyName(key string) bool {
 	}
 }
 
-func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
-	emitJSONNumberInspectionStrings3290(num.String(), func(s string) {
+func appendJSONNumberInspectionSlotWithTracker(num json.Number, trusted opaqueTokenChecker, slots *[]textSlot) {
+	overflow := emitJSONNumberInspectionStringsWithOverflow3378(num.String(), func(s string) {
 		appendReadOnlyTextSlot(s, true, slots)
 	})
+	if overflow && trusted != nil {
+		trusted(strictOversizedBase64RecordKind, "oversized_base64")
+	}
 }
 
 // collectDeepPromptStrings recursively collects text slots across arbitrary
@@ -379,7 +384,7 @@ func collectDeepPromptStrings(v any, depth int, trusted opaqueTokenChecker, slot
 	case string:
 		appendScalarInspectionSlots(typed, 0, trusted, slots)
 	case json.Number:
-		appendJSONNumberInspectionSlot(typed, slots)
+		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {

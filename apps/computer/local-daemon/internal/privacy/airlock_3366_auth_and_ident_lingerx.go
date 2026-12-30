@@ -9,114 +9,6 @@ import (
 
 const maxSpaceSplitB64AuthRuns3366 = 64
 
-// authTokenInspectDeterministicEscapes3366 runs a bounded 4-iteration escape
-// fixpoint loop (percent, JSON \uXXXX/\/\b/\f/\n/\r/\t, and invisible/C0
-// normalization) using deterministic secret/PII detectors ONLY (no high-entropy
-// heuristic) so mid-ratio (50%..75%) printable projections and shifted JWT
-// signature probes catch interleaved secrets without false-positiving on random
-// provider credentials or cryptographic signatures.
-func authTokenInspectDeterministicEscapes3366(text string) bool {
-	if text == "" {
-		return false
-	}
-	seen := make(map[string]struct{}, 8)
-	frontier := []string{text}
-	stateOverflow := false
-
-	inspectOne := func(cand string) bool {
-		if containsDataSchemeASCII(cand) || authTokenHasDirectUnexemptedSecretOrPII3305(cand) {
-			return true
-		}
-		if wsNorm, changed := authTokenNormalizeWhitespaceToSpace3338(cand); changed &&
-			authTokenHasDirectUnexemptedSecretOrPII3305(wsNorm) {
-			return true
-		}
-		return false
-	}
-
-	for iter := 0; iter < authInnerFixpointMaxIters3305 && len(frontier) > 0; iter++ {
-		nextFrontier := make([]string, 0, len(frontier))
-		queuedNext := make(map[string]struct{}, len(frontier))
-		enqueue := func(s string) {
-			if s == "" {
-				return
-			}
-			if _, ok := seen[s]; ok {
-				return
-			}
-			if _, ok := queuedNext[s]; ok {
-				return
-			}
-			if len(seen)+len(queuedNext) >= authInnerFixpointMaxStates3305 {
-				stateOverflow = true
-				return
-			}
-			queuedNext[s] = struct{}{}
-			nextFrontier = append(nextFrontier, s)
-		}
-
-		for _, cand := range frontier {
-			if _, dup := seen[cand]; dup {
-				continue
-			}
-			seen[cand] = struct{}{}
-			if inspectOne(cand) {
-				return true
-			}
-			if needsInvisibleOrFullwidthNormalize(cand) {
-				if norm := normalizeInvisibleAndFullwidth(cand); norm != "" && norm != cand {
-					enqueue(norm)
-				}
-			}
-			if unescaped, changed := unescapeJSONStringEscapes3338(cand); changed && unescaped != cand {
-				enqueue(unescaped)
-			}
-			if strings.IndexByte(cand, '%') >= 0 {
-				emitInvalidPercentBreakVariants3290(cand, false, func(broken string) {
-					if broken != cand {
-						enqueue(broken)
-					}
-				})
-				if dec, pctChanged, _ := lenientPercentDecode(cand, false); pctChanged && dec != cand {
-					enqueue(dec)
-				}
-			}
-			if stateOverflow {
-				return true
-			}
-		}
-		frontier = nextFrontier
-	}
-
-	for _, rem := range frontier {
-		if _, dup := seen[rem]; dup {
-			continue
-		}
-		seen[rem] = struct{}{}
-		if inspectOne(rem) {
-			return true
-		}
-		if strings.IndexByte(rem, '%') >= 0 {
-			hit := false
-			emitInvalidPercentBreakVariants3290(rem, false, func(broken string) {
-				if !hit && broken != rem && inspectOne(broken) {
-					hit = true
-				}
-			})
-			if hit {
-				return true
-			}
-			if _, pctChanged, _ := lenientPercentDecode(rem, false); pctChanged {
-				return true
-			}
-		}
-		if _, changed := unescapeJSONUnicodeEscapes(rem); changed {
-			return true
-		}
-	}
-	return false
-}
-
 // authTokenInspectJWTSignature3366 validates RFC 7515 RawURL Base64 JWT
 // signatures at offset 0 and additionally scans 1..3-byte modulo-4 shifts
 // (trimming len%4==1 tails) with deterministic secret/PII, file-magic, and
@@ -164,50 +56,34 @@ func authTokenInspectJWTSignature3366(lowerName, sig string) bool {
 			return true
 		}
 		if isValidAuditableTextBytes(sdec) {
-			return authTokenInspectJWTSigShiftedText3366(string(sdec), 0)
+			return authTokenInspectStrippedTextDeterministic3378(string(sdec), 0)
 		}
-		if utf16Text, ok16 := decodeUTF16TextIfLikely(sdec); ok16 && authTokenInspectJWTSigShiftedText3366(utf16Text, 0) {
+		if utf16Text, ok16 := decodeUTF16TextIfLikely(sdec); ok16 && authTokenInspectStrippedTextDeterministic3378(utf16Text, 0) {
 			return true
 		}
-		if utf32Text, ok32 := decodeUTF32TextIfLikely(sdec); ok32 && authTokenInspectJWTSigShiftedText3366(utf32Text, 0) {
+		if utf32Text, ok32 := decodeUTF32TextIfLikely(sdec); ok32 && authTokenInspectStrippedTextDeterministic3378(utf32Text, 0) {
 			return true
 		}
 		for _, run := range extractPrintableTextRuns(sdec) {
-			if authTokenInspectJWTSigShiftedText3366(run, 0) {
+			if authTokenInspectStrippedTextDeterministic3378(run, 0) {
 				return true
 			}
 		}
-		if len(sdec) >= 11 && len(sdec) <= maxPrintableRunTotalBytes {
-			printableCount := 0
-			for _, c := range sdec {
-				if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-					printableCount++
-				}
-			}
-			if printableCount >= 11 && printableCount != len(sdec) && printableCount*2 >= len(sdec) {
-				var b strings.Builder
-				b.Grow(printableCount)
-				for _, c := range sdec {
-					if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-						b.WriteByte(c)
-					}
-				}
-				if authTokenInspectJWTSigShiftedText3366(b.String(), 0) {
-					return true
-				}
-			}
-		}
-		return false
+		return authTokenInspectStrippedPrintableOnly3378(sdec, 0)
 	}
 
 	n := len(sig)
 	for offset := 1; offset <= 3 && n-offset >= 12; offset++ {
 		sub := sig[offset:]
 		if len(sub)%4 == 1 {
-			if len(sub) >= 13 {
-				if inspectShiftedBytes(sub[:len(sub)-1]) {
-					return true
-				}
+			if len(sub) >= 13 && inspectShiftedBytes(sub[:len(sub)-1]) {
+				return true
+			}
+			if len(sub) >= 14 && inspectShiftedBytes(sub[:len(sub)-2]) {
+				return true
+			}
+			if len(sub) >= 15 && inspectShiftedBytes(sub[:len(sub)-3]) {
+				return true
 			}
 			continue
 		}
@@ -218,25 +94,12 @@ func authTokenInspectJWTSignature3366(lowerName, sig string) bool {
 			if inspectShiftedBytes(sub[:len(sub)-1]) {
 				return true
 			}
+			if inspectShiftedBytes(sub[:len(sub)-2]) {
+				return true
+			}
 		}
-	}
-	return false
-}
-
-func authTokenInspectJWTSigShiftedText3366(text string, depth int) bool {
-	if text == "" {
-		return false
-	}
-	if authTokenInspectDeterministicEscapes3366(text) {
-		return true
-	}
-	if depth >= maxBase64DecodeDepth-1 {
-		return false
-	}
-	trimmed := strings.TrimSpace(text)
-	if len(trimmed) >= 12 && looksLikeStandaloneBase64(trimmed) {
-		if dec, ok := decodeBoundedBase64(trimmed); ok && isValidAuditableTextBytes(dec) {
-			if authTokenInspectJWTSigShiftedText3366(string(dec), depth+1) {
+		if len(sub) >= 15 && len(sub)%4 == 2 {
+			if inspectShiftedBytes(sub[:len(sub)-3]) {
 				return true
 			}
 		}
@@ -253,35 +116,11 @@ func authTokenInspectPrintableBytesDeterministic3366(lowerName string, decoded [
 			return true
 		}
 	}
-	return authTokenInspectStrippedPrintableDeterministic3366(decoded)
+	return authTokenInspectStrippedPrintableOnly3378(decoded, depth)
 }
 
 func authTokenInspectStrippedPrintableDeterministic3366(decoded []byte) bool {
-	if len(decoded) < 8 || len(decoded) > maxPrintableRunTotalBytes {
-		return false
-	}
-	printableCount := 0
-	for _, c := range decoded {
-		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-			printableCount++
-		}
-	}
-	if printableCount < 8 || printableCount == len(decoded) {
-		return false
-	}
-	highRatio := printableCount*4 >= len(decoded)*3
-	midRatio := printableCount >= 11 && printableCount*2 >= len(decoded)
-	if !highRatio && !midRatio {
-		return false
-	}
-	var b strings.Builder
-	b.Grow(printableCount)
-	for _, c := range decoded {
-		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-			b.WriteByte(c)
-		}
-	}
-	return authTokenInspectJWTSigShiftedText3366(b.String(), 0)
+	return authTokenInspectStrippedPrintableOnly3378(decoded, 0)
 }
 
 // authTokenInspectDecodedTextDeterministic3366 runs the bounded escape fixpoint
@@ -659,14 +498,32 @@ func visitProviderIDShiftedCandidates3366(tok string, visit func(cand string, of
 						visit(trimmed, offset)
 					}
 				}
+				if len(sub) >= 14 {
+					trimmed2 := sub[:len(sub)-2]
+					if last := trimmed2[len(trimmed2)-1]; last != '-' && last != '_' {
+						visit(trimmed2, offset)
+					}
+				}
 				continue
 			}
 			visit(sub, offset)
+			if len(sub) >= 16 && len(sub)%4 == 0 {
+				trimmed := sub[:len(sub)-1]
+				if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
+					visit(trimmed, offset)
+				}
+			}
 		}
 		if m >= 13 && m%4 == 1 {
 			trimmed := seg[:m-1]
 			if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
 				visit(trimmed, 0)
+			}
+		}
+		if m >= 14 && m%4 == 1 {
+			trimmed2 := seg[:m-2]
+			if last := trimmed2[len(trimmed2)-1]; last != '-' && last != '_' {
+				visit(trimmed2, 0)
 			}
 		}
 	}
@@ -742,6 +599,7 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 		alphaSegsGE3         int
 		vowelSegsGE3         int
 		singleCharSegs       int
+		mixedAlphaDigitSegs  int
 		curDigitRun          int
 		maxDigitRun          int
 		hasAnyVowel          bool
@@ -808,6 +666,9 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 				vowelSegsGE3++
 			}
 		}
+		if segAlpha > 0 && segHasDigit {
+			mixedAlphaDigitSegs++
+		}
 		if len(seg) >= 16 && segAlpha > 0 && segHasDigit {
 			return false
 		}
@@ -831,6 +692,9 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 		return false
 	}
 	if singleCharSegs*2 > segCount {
+		return false
+	}
+	if segCount >= 6 && mixedAlphaDigitSegs*2 >= segCount {
 		return false
 	}
 	if cn >= 24 && segCount >= 6 && maxSameSeg*2 >= segCount {

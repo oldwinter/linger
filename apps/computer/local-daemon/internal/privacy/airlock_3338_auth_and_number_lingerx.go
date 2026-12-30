@@ -11,7 +11,7 @@ const (
 	maxAuthSubCandidateProbes3338      = 256
 	maxAuthNonStandardSegments3338     = 64
 	maxAuthNonStandardInspectBytes3338 = 8192
-	maxJSONNumberTrailingZeroProbe3338 = 6
+	maxJSONNumberTrailingZeroProbe3338 = 12
 )
 
 // authTokenInspectSubCandidates3338 extends authTokenInspectSubCandidates3305
@@ -57,6 +57,14 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 				if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
 					if checkSub(trimmed, segAllowOpaque) {
 						return true
+					}
+				}
+				if len(sub) >= 14 {
+					trimmed2 := sub[:len(sub)-2]
+					if last := trimmed2[len(trimmed2)-1]; last != '-' && last != '_' {
+						if checkSub(trimmed2, segAllowOpaque) {
+							return true
+						}
 					}
 				}
 			}
@@ -390,12 +398,12 @@ func authTokenInspectJSONValue3338(lowerName string, v any, depth int) bool {
 		return authTokenInspectDecodedText3305(lowerName, typed, 1)
 	case json.Number:
 		hit := false
-		emitJSONNumberInspectionStrings3338(typed.String(), func(s string) {
+		overflow := emitJSONNumberInspectionStringsWithOverflow3378(typed.String(), func(s string) {
 			if !hit && authTokenHasInnerDisallowedSecretOrPII3290(s) {
 				hit = true
 			}
 		})
-		return hit
+		return hit || overflow
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -557,8 +565,12 @@ func authTokenNormalizeWhitespaceToSpace3338(s string) (string, bool) {
 // numbers, CN mobile numbers, and CN resident IDs ending in '0' (or '00'..'0000')
 // are never truncated while maintaining O(N) time and O(1) extra memory.
 func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
+	emitJSONNumberInspectionStringsWithOverflow3378(raw, emit)
+}
+
+func emitJSONNumberInspectionStringsWithOverflow3378(raw string, emit func(string)) (piiCapExceeded bool) {
 	if raw == "" {
-		return
+		return false
 	}
 	seen := make(map[string]struct{}, 8)
 	distinctEmitted := 0
@@ -577,10 +589,11 @@ func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
 	}
 
 	emitPII := func(s string) {
-		if piiEmitted >= jsonNumberMaxStreamingPII3305 {
+		if _, dup := seen[s]; dup {
 			return
 		}
-		if _, dup := seen[s]; dup {
+		if piiEmitted >= jsonNumberMaxStreamingPII3305 {
+			piiCapExceeded = true
 			return
 		}
 		seen[s] = struct{}{}
@@ -596,7 +609,7 @@ func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
 			emitUnique(s)
 			return
 		}
-		if piiEmitted < jsonNumberMaxStreamingPII3305 && isPureDigitsNumericPII3305(s) {
+		if isPureDigitsNumericPII3305(s) {
 			emitPII(s)
 		}
 	}
@@ -607,7 +620,7 @@ func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
 
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return
+		return piiCapExceeded
 	}
 	if s[0] == '-' || s[0] == '+' {
 		s = s[1:]
@@ -630,7 +643,7 @@ func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
 	}
 	intPart, fracPart, hasDot := strings.Cut(mantissa, ".")
 	if len(raw) <= maxRawJSONNumberScanLen && !hasDot && !hasExp {
-		return
+		return piiCapExceeded
 	}
 
 	streamZeroSeparatedSinglePart3338(intPart, emitStreamChunk, emitPII)
@@ -643,6 +656,7 @@ func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
 	if hasExp && len(expPart) >= jsonNumberMinChunkDigits {
 		streamZeroSeparatedSinglePart3338(expPart, emitStreamChunk, emitPII)
 	}
+	return piiCapExceeded
 }
 
 func streamZeroSeparatedSinglePart3338(part string, emit func(string), emitPII func(string)) {
@@ -680,15 +694,23 @@ func streamZeroSeparatedSinglePart3338(part string, emit func(string), emitPII f
 		// Only probe zero-extended spans when terminated by a >=6-zero
 		// padding/separator run, while never slicing 11-digit CN mobiles out
 		// of finite 13/16/19-digit Unix epoch timestamps.
-		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 7 && baseLen < 19 {
+		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 4 && baseLen < 19 {
 			isUnixTS := baseLen >= 2 && isUnixTimestampIntShape3366(part[start], part[start+1], start, endBase, trailingZeros, atEOF)
+			maxCNMobileZeros := 0
+			if !isUnixTS {
+				if start > 0 || !atEOF {
+					maxCNMobileZeros = 7
+				} else {
+					maxCNMobileZeros = 4
+				}
+			}
 			maxZ := min(trailingZeros, maxJSONNumberTrailingZeroProbe3338)
 			if maxZ > 19-baseLen {
 				maxZ = 19 - baseLen
 			}
 			for z := 1; z <= maxZ; z++ {
 				cand := part[start : endBase+z]
-				if isTrailingZeroExtendedNumericPII3338(cand, z, !isUnixTS) {
+				if isTrailingZeroExtendedNumericPII3338(cand, z, maxCNMobileZeros) {
 					emitPII(cand)
 				}
 			}
@@ -770,15 +792,23 @@ func streamZeroSeparatedDigitChunks3338(partA, partB string, emit func(string), 
 				emit(sliceSpan(emitEnd-jsonNumberMaxChunkLen, emitEnd))
 			}
 		}
-		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 7 && baseLen < 19 {
+		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 4 && baseLen < 19 {
 			isUnixTS := baseLen >= 2 && isUnixTimestampIntShape3366(byteAt(start), byteAt(start+1), start, endBase, trailingZeros, atEOF)
+			maxCNMobileZeros := 0
+			if !isUnixTS {
+				if start > 0 || !atEOF {
+					maxCNMobileZeros = 7
+				} else {
+					maxCNMobileZeros = 4
+				}
+			}
 			maxZ := min(trailingZeros, maxJSONNumberTrailingZeroProbe3338)
 			if maxZ > 19-baseLen {
 				maxZ = 19 - baseLen
 			}
 			for z := 1; z <= maxZ; z++ {
 				cand := sliceSpan(start, endBase+z)
-				if isTrailingZeroExtendedNumericPII3338(cand, z, !isUnixTS) {
+				if isTrailingZeroExtendedNumericPII3338(cand, z, maxCNMobileZeros) {
 					emitPII(cand)
 				}
 			}
@@ -817,7 +847,7 @@ func streamZeroSeparatedDigitChunks3338(partA, partB string, emit func(string), 
 	}
 }
 
-func isTrailingZeroExtendedNumericPII3338(chunk string, addedZeros int, allowCNMobile bool) bool {
+func isTrailingZeroExtendedNumericPII3338(chunk string, addedZeros int, maxCNMobileZeros int) bool {
 	n := len(chunk)
 	if n < 11 || n > 19 {
 		return false
@@ -828,7 +858,7 @@ func isTrailingZeroExtendedNumericPII3338(chunk string, addedZeros int, allowCNM
 	if n >= 13 && isValidPaymentCardIIN(chunk) && passesLuhn(chunk) {
 		return true
 	}
-	if allowCNMobile && addedZeros <= 4 {
+	if maxCNMobileZeros > 0 && addedZeros <= maxCNMobileZeros {
 		if n == 11 && chunk[0] == '1' && chunk[1] >= '3' && chunk[1] <= '9' {
 			return true
 		}
