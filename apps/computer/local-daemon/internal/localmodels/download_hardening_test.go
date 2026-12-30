@@ -1672,3 +1672,355 @@ func TestDownloadHardeningSingleURL416AutoRetryResumeReset(t *testing.T) {
 		}
 	})
 }
+
+func TestDownloadHardeningENOSPCRestartPreflightAndDelayedReadDiskErrors(t *testing.T) {
+	withAirgapRestored(t)
+	_, _ = airgap.SetEnabled(false, "test-enospc-restart-preflight-and-read-disk-errors", false)
+
+	t.Run("restart_preflight_enospc_and_unrecoverable_shortfall_fail_closed_without_mirror_retry", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
+			t.Fatal(err)
+		}
+		arch := buildRunnableKitArchive(t, "0.1.0.dev160", strings.Repeat("a", 40), fakeKitPythonConfig{})
+		half := len(arch.archiveBytes) / 2
+		target := CurrentKitTarget()
+		cnMirror := "https://registry.npmmirror.com/@simplexai/localmodels-" + target + "/-/localmodels-" + target + "-" + arch.npmVersion + ".tgz"
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 160, arch, []string{cnMirror}, nil)
+
+		stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+		if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var mirror1Hits, mirror2Hits atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case r.Host == "registry.npmmirror.com":
+				mirror1Hits.Add(1)
+				// Mirror 1 ignores Range and responds 200 OK, triggering restart preflight.
+				w.Header().Set("Content-Length", strconv.Itoa(len(arch.archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(arch.archiveBytes)
+			case r.Host == "releases.heylinger.com" && strings.HasSuffix(r.URL.Path, ".tgz"):
+				mirror2Hits.Add(1)
+				tail := arch.archiveBytes[half:]
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", half, len(arch.archiveBytes)-1, len(arch.archiveBytes)))
+				w.Header().Set("Content-Length", strconv.Itoa(len(tail)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(tail)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		headroom := uint64(4096)
+		plenty := uint64(len(arch.archiveBytes))*4 + headroom
+		remaining := uint64(len(arch.archiveBytes) - half)
+		var freeCalls atomic.Int32
+		var mode atomic.Int32 // 0 = injected ENOSPC on restart preflight, 1 = delayed unrecoverable shortfall on restart preflight
+
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+			DiskHeadroomBytes:  &headroom,
+			FreeSpace: func(dir string) (uint64, error) {
+				call := freeCalls.Add(1)
+				if mode.Load() == 0 {
+					if call == 2 {
+						return 0, &os.PathError{Op: "statfs", Path: dir, Err: syscall.ENOSPC}
+					}
+					return plenty, nil
+				}
+				if call == 1 {
+					return remaining + headroom, nil
+				}
+				if call == 2 {
+					// Below remaining+headroom: even deleting .part does not recover the shortfall.
+					return remaining + headroom - 1, nil
+				}
+				return plenty, nil
+			},
+		})
+		defer updater.Close()
+
+		// 1. Injected restart-preflight ENOSPC must never be reclassified as recoverable across mirrors.
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err == nil || st.ErrorCode != "disk_insufficient" || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected fail-closed disk_insufficient wrapping ENOSPC on restart preflight, got st=%+v err=%v", st, err)
+		}
+		if mirror1Hits.Load() != 1 || mirror2Hits.Load() != 0 {
+			t.Fatalf("restart-preflight ENOSPC must not retry mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+		if freeCalls.Load() != 2 {
+			t.Fatalf("restart preflight must sample FreeSpace once (2 total calls), got %d", freeCalls.Load())
+		}
+		if preserved, readErr := os.ReadFile(partPath); readErr != nil || !bytes.Equal(preserved, arch.archiveBytes[:half]) {
+			t.Fatalf("valid .part must remain intact after restart-preflight ENOSPC (len=%d err=%v)", len(preserved), readErr)
+		}
+
+		// 2. Delayed byte shortfall on restart preflight that deleting .part cannot recover must also fail closed.
+		mode.Store(1)
+		freeCalls.Store(0)
+		mirror1Hits.Store(0)
+		mirror2Hits.Store(0)
+		st2, err2 := updater.Apply(context.Background(), KitApplyOptions{ForceRetry: true})
+		if err2 == nil || st2.ErrorCode != "disk_insufficient" {
+			t.Fatalf("expected unrecoverable restart-preflight shortfall to fail closed with disk_insufficient, got st=%+v err=%v", st2, err2)
+		}
+		if mirror1Hits.Load() != 1 || mirror2Hits.Load() != 0 {
+			t.Fatalf("unrecoverable restart-preflight shortfall must not retry mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+		if freeCalls.Load() != 2 {
+			t.Fatalf("restart preflight must evaluate single FreeSpace sample (2 total calls), got %d", freeCalls.Load())
+		}
+	})
+
+	t.Run("restart_preflight_freespace_read_error_fails_closed_without_mirror_retry_or_masking", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
+			t.Fatal(err)
+		}
+		arch := buildRunnableKitArchive(t, "0.1.0.dev161", strings.Repeat("b", 40), fakeKitPythonConfig{})
+		half := len(arch.archiveBytes) / 2
+		target := CurrentKitTarget()
+		cnMirror := "https://registry.npmmirror.com/@simplexai/localmodels-" + target + "/-/localmodels-" + target + "-" + arch.npmVersion + ".tgz"
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 161, arch, []string{cnMirror}, nil)
+
+		stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+		if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var mirror1Hits, mirror2Hits, freeCalls atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case r.Host == "registry.npmmirror.com":
+				mirror1Hits.Add(1)
+				w.Header().Set("Content-Length", strconv.Itoa(len(arch.archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(arch.archiveBytes)
+			case r.Host == "releases.heylinger.com" && strings.HasSuffix(r.URL.Path, ".tgz"):
+				mirror2Hits.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("mirror 2 unavailable"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         newRoutedTLSClient(ts),
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+			FreeSpace: func(dir string) (uint64, error) {
+				if freeCalls.Add(1) == 2 {
+					return 0, &os.PathError{Op: "statfs", Path: dir, Err: syscall.EIO}
+				}
+				return uint64(len(arch.archiveBytes))*4 + (64 << 20), nil
+			},
+		})
+		defer updater.Close()
+
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err == nil || st.ErrorCode != "staging_failed" || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected staging_failed wrapping EIO without 503 masking, got st=%+v err=%v", st, err)
+		}
+		if mirror1Hits.Load() != 1 || mirror2Hits.Load() != 0 {
+			t.Fatalf("restart-preflight FreeSpace read failure must not retry mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+	})
+
+	t.Run("delayed_disk_error_on_body_and_prefix_reads_preserves_disk_error_without_mirror_retry_or_masking", func(t *testing.T) {
+		env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+		if _, err := SetDownloadSourcePreference(nil, InstallerRegionFile(env.stateDir), LegacyRuntimeRegionFile(env.stateDir), "cn"); err != nil {
+			t.Fatal(err)
+		}
+		arch := buildRunnableKitArchive(t, "0.1.0.dev162", strings.Repeat("c", 40), fakeKitPythonConfig{})
+		half := len(arch.archiveBytes) / 2
+		quarter := len(arch.archiveBytes) / 4
+		target := CurrentKitTarget()
+		cnMirror := "https://registry.npmmirror.com/@simplexai/localmodels-" + target + "/-/localmodels-" + target + "-" + arch.npmVersion + ".tgz"
+		rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 162, arch, []string{cnMirror}, nil)
+
+		var mirror1Hits, mirror2Hits atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_, _ = w.Write(rawManifest)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json.sig"):
+				_, _ = w.Write([]byte(sig))
+			case r.Host == "registry.npmmirror.com":
+				mirror1Hits.Add(1)
+				w.Header().Set("Content-Length", strconv.Itoa(len(arch.archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(arch.archiveBytes)
+			case r.Host == "releases.heylinger.com" && strings.HasSuffix(r.URL.Path, ".tgz"):
+				mirror2Hits.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("mirror 2 unavailable"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		var injectBodyReadENOSPC atomic.Bool
+		injectBodyReadENOSPC.Store(true)
+		baseClient := newRoutedTLSClient(ts)
+		baseTransport := baseClient.Transport
+		bodyErrClient := *baseClient
+		bodyErrClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := baseTransport.RoundTrip(req)
+			if err != nil || !injectBodyReadENOSPC.Load() || req.URL.Host != "registry.npmmirror.com" {
+				return resp, err
+			}
+			origBody := resp.Body
+			var served int
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: readerFunc(func(p []byte) (int, error) {
+					if served >= quarter {
+						return 0, &os.PathError{Op: "read", Path: "stream", Err: syscall.ENOSPC}
+					}
+					if rem := quarter - served; len(p) > rem {
+						p = p[:rem]
+					}
+					n, rErr := origBody.Read(p)
+					served += n
+					return n, rErr
+				}),
+				Closer: origBody,
+			}
+			return resp, nil
+		})
+
+		updater := NewKitUpdater(KitUpdaterOptions{
+			ToolHandle:         env.handle,
+			BundledTool:        env.bundled,
+			ToolsRoot:          env.toolsRoot,
+			StateDirectory:     env.stateDir,
+			BaseDirectory:      env.baseDir,
+			UpdateChannel:      KitChannelNext,
+			PublicKeys:         env.signer.publicKeys(),
+			HTTPClient:         &bodyErrClient,
+			DisableNpmFallback: true,
+			DisableAutoCheck:   true,
+		})
+		defer updater.Close()
+
+		// 1. Delayed ENOSPC returned during body Read must preserve disk_insufficient without retrying mirror 2.
+		st, err := updater.Apply(context.Background(), KitApplyOptions{})
+		if err == nil || st.ErrorCode != "disk_insufficient" || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected delayed body-read ENOSPC to preserve disk_insufficient, got st=%+v err=%v", st, err)
+		}
+		if mirror1Hits.Load() != 1 || mirror2Hits.Load() != 0 {
+			t.Fatalf("delayed body-read ENOSPC must not retry mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+
+		// 2. Local .part prefix read failure (EIO) must fail closed with staging_failed without retrying mirror 2 or masking with 503.
+		injectBodyReadENOSPC.Store(false)
+		mirror1Hits.Store(0)
+		mirror2Hits.Store(0)
+		stagingRoot := filepath.Join(env.toolsRoot, kitStagingDirName)
+		partPath := filepath.Join(stagingRoot, arch.sha256+".tgz.part")
+		if err := os.WriteFile(partPath, arch.archiveBytes[:half], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		updater.wrapPartPrefixReader = func(_ io.Reader) io.Reader {
+			return readerFunc(func([]byte) (int, error) {
+				return 0, &os.PathError{Op: "read", Path: partPath, Err: syscall.EIO}
+			})
+		}
+
+		st2, err2 := updater.Apply(context.Background(), KitApplyOptions{ForceRetry: true})
+		if err2 == nil || st2.ErrorCode != "staging_failed" || !errors.Is(err2, syscall.EIO) {
+			t.Fatalf("expected prefix-read EIO to preserve staging_failed without 503 masking, got st=%+v err=%v", st2, err2)
+		}
+		if mirror1Hits.Load() != 0 || mirror2Hits.Load() != 0 {
+			t.Fatalf("prefix-read EIO before HTTP GET must not hit mirror 1 or mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+
+		// 3. Delayed writeback ENOSPC on Sync during midstream read failure must preserve disk_insufficient without mirror 2 retry.
+		updater.wrapPartPrefixReader = nil
+		var injectBodyReadDrop atomic.Bool
+		injectBodyReadDrop.Store(true)
+		bodyErrClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := baseTransport.RoundTrip(req)
+			if err != nil || !injectBodyReadDrop.Load() || req.URL.Host != "registry.npmmirror.com" {
+				return resp, err
+			}
+			origBody := resp.Body
+			var served int
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: readerFunc(func(p []byte) (int, error) {
+					if served >= quarter {
+						return 0, io.ErrUnexpectedEOF
+					}
+					if rem := quarter - served; len(p) > rem {
+						p = p[:rem]
+					}
+					n, rErr := origBody.Read(p)
+					served += n
+					return n, rErr
+				}),
+				Closer: origBody,
+			}
+			return resp, nil
+		})
+		updater.syncPartFileFn = func(*os.File) error {
+			return &os.PathError{Op: "sync", Path: partPath, Err: syscall.ENOSPC}
+		}
+		mirror1Hits.Store(0)
+		mirror2Hits.Store(0)
+
+		st3, err3 := updater.Apply(context.Background(), KitApplyOptions{ForceRetry: true})
+		if err3 == nil || st3.ErrorCode != "disk_insufficient" || !errors.Is(err3, syscall.ENOSPC) {
+			t.Fatalf("expected delayed Sync ENOSPC on read failure to preserve disk_insufficient, got st=%+v err=%v", st3, err3)
+		}
+		if mirror1Hits.Load() != 1 || mirror2Hits.Load() != 0 {
+			t.Fatalf("delayed Sync ENOSPC on read failure must not retry mirror 2, got mirror1=%d mirror2=%d", mirror1Hits.Load(), mirror2Hits.Load())
+		}
+		if _, statErr := os.Lstat(partPath); !os.IsNotExist(statErr) {
+			t.Fatalf("unflushed .part must be removed after delayed Sync ENOSPC, statErr=%v", statErr)
+		}
+	})
+}

@@ -358,6 +358,7 @@ type KitUpdater struct {
 	diskHeadroomBytes         *uint64
 	wrapPartPrefixReader      func(io.Reader) io.Reader
 	writePartChunkFn          func(io.Writer, []byte) (int, error)
+	syncPartFileFn            func(*os.File) error
 	now                       func() time.Time
 	lookupDNS                 func(ctx context.Context, host string) (cname string, addrs []string, err error)
 	logger                    *slog.Logger
@@ -2768,6 +2769,12 @@ func (u *KitUpdater) downloadVerifiedArchive(
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
+		}
+		if isLocalStagingError(dlErr) {
+			if rangeDiskErr != nil {
+				return rangeDiskErr
+			}
+			return dlErr
 		}
 		if isInsufficientDiskSpaceError(dlErr) {
 			if !isRangeFallbackDiskInsufficientError(dlErr) {

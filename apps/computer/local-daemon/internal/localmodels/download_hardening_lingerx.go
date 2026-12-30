@@ -199,27 +199,19 @@ func inspectExistingPartFile(partPath string, expectedBytes int64, expectedSHA25
 		return 0, false
 	}
 	info, statErr := f.Stat()
-	if statErr != nil || !isOwnedSingleRegularFile(info) {
-		_ = f.Close()
+	_ = f.Close()
+	if statErr != nil || !isOwnedSingleRegularFile(info) || info.Size() <= 0 || info.Size() > expectedBytes {
 		_ = os.Remove(partPath)
 		return 0, false
 	}
-	size := info.Size()
-	if size <= 0 || size > expectedBytes {
-		_ = f.Close()
-		_ = os.Remove(partPath)
-		return 0, false
-	}
-	if size == expectedBytes {
-		_ = f.Close()
+	if info.Size() == expectedBytes {
 		if sha, shaErr := verifyStagedPartDigest(partPath, expectedBytes); shaErr == nil && sha == expectedSHA256 {
 			return expectedBytes, true
 		}
 		_ = os.Remove(partPath)
 		return 0, false
 	}
-	_ = f.Close()
-	return size, false
+	return info.Size(), false
 }
 
 func verifyStagedPartDigest(partPath string, expectedBytes int64) (string, error) {
@@ -317,7 +309,12 @@ func isInsufficientDiskSpaceErrorForGOOS(err error, goos string) bool {
 
 func isRangeFallbackDiskInsufficientError(err error) bool {
 	var ke *kitUpdaterError
-	return errors.As(err, &ke) && ke.code == "disk_insufficient" && ke.reason == diskInsufficientRangeFallbackReason
+	return errors.As(err, &ke) && ke.code == "disk_insufficient" && ke.reason == diskInsufficientRangeFallbackReason && ke.err == nil
+}
+
+func isLocalStagingError(err error) bool {
+	var ke *kitUpdaterError
+	return errors.As(err, &ke) && ke.code == "staging_failed"
 }
 
 func newStagingOrDiskError(err error, fallbackCode string) *kitUpdaterError {
@@ -340,6 +337,10 @@ func (u *KitUpdater) effectiveDiskHeadroomBytes() uint64 {
 }
 
 func (u *KitUpdater) checkArchiveDiskPreflight(stagingDir string, expectedBytes, existingValidPartBytes int64) error {
+	return u.checkArchiveDiskPreflightWithFallback(stagingDir, expectedBytes, existingValidPartBytes, 0)
+}
+
+func (u *KitUpdater) checkArchiveDiskPreflightWithFallback(stagingDir string, expectedBytes, existingValidPartBytes, fallbackResumeBytes int64) error {
 	freeFn := diskFreeBytesForDir
 	if u != nil && u.freeSpaceFn != nil {
 		freeFn = u.freeSpaceFn
@@ -354,15 +355,27 @@ func (u *KitUpdater) checkArchiveDiskPreflight(stagingDir string, expectedBytes,
 		}
 		return nil
 	}
-	needBytes := RequiredDownloadDiskBytes(expectedBytes, existingValidPartBytes, u.effectiveDiskHeadroomBytes())
-	if freeBytes < needBytes {
-		return &kitUpdaterError{
-			code:    "disk_insufficient",
-			message: fmt.Sprintf("insufficient free disk space for download: have %d bytes, need %d bytes", freeBytes, needBytes),
-			reason:  "preflight_disk_insufficient",
+	headroom := u.effectiveDiskHeadroomBytes()
+	needBytes := RequiredDownloadDiskBytes(expectedBytes, existingValidPartBytes, headroom)
+	validPart := existingValidPartBytes
+	if validPart < 0 || validPart > expectedBytes {
+		validPart = 0
+	}
+	if uint64(expectedBytes-validPart) <= math.MaxUint64-headroom && freeBytes >= needBytes {
+		return nil
+	}
+	reason := "preflight_disk_insufficient"
+	if existingValidPartBytes == 0 && fallbackResumeBytes > 0 && fallbackResumeBytes < expectedBytes {
+		rem := uint64(expectedBytes - fallbackResumeBytes)
+		if rem <= math.MaxUint64-headroom && freeBytes >= rem+headroom {
+			reason = diskInsufficientRangeFallbackReason
 		}
 	}
-	return nil
+	return &kitUpdaterError{
+		code:    "disk_insufficient",
+		message: fmt.Sprintf("insufficient free disk space for download: have %d bytes, need %d bytes", freeBytes, needBytes),
+		reason:  reason,
+	}
 }
 
 func (u *KitUpdater) copyPartPrefix(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
@@ -408,6 +421,9 @@ func classifyDownloadTransportError(ctx context.Context, err error, watchdog *st
 	if isKitAirgapError(err) {
 		return &kitUpdaterError{code: "airgap_blocked", message: "Air-Gapped Mode blocked download", err: airgap.ErrBlocked}
 	}
+	if isInsufficientDiskSpaceError(err) {
+		return newStagingOrDiskError(err, "download_failed")
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 	}
@@ -435,20 +451,26 @@ func (u *KitUpdater) prepareResumedPartPrefix(ctx context.Context, partPath, sta
 		return nil, 0, err
 	}
 	if info, statErr := f.Stat(); statErr != nil || info.Size() != resumeFrom {
+		if statErr != nil {
+			return discard(newStagingOrDiskError(statErr, "staging_failed"))
+		}
 		return discard(&kitUpdaterError{code: "staging_failed", message: "staged partial file changed before resume"})
 	}
 	copiedPrefix, hashErr := u.copyPartPrefix(ctx, hasher, io.LimitReader(f, resumeFrom+1))
+	if isInsufficientDiskSpaceError(hashErr) {
+		return discard(newStagingOrDiskError(hashErr, "staging_failed"))
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = f.Close()
 		return nil, 0, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 	}
 	if hashErr != nil || copiedPrefix != resumeFrom {
-		if isInsufficientDiskSpaceError(hashErr) {
-			return discard(newStagingOrDiskError(hashErr, "staging_failed"))
-		}
-		return discard(&kitUpdaterError{code: "staging_failed", message: "failed hashing resumed partial prefix"})
+		return discard(&kitUpdaterError{code: "staging_failed", message: "failed hashing resumed partial prefix", err: hashErr})
 	}
 	if off, seekErr := f.Seek(resumeFrom, io.SeekStart); seekErr != nil || off != resumeFrom {
+		if seekErr != nil {
+			return discard(newStagingOrDiskError(seekErr, "staging_failed"))
+		}
 		return discard(&kitUpdaterError{code: "staging_failed", message: "failed seeking staged partial file"})
 	}
 	return f, resumeFrom, nil
@@ -551,11 +573,7 @@ func (u *KitUpdater) downloadVerifiedArchiveAttempt(ctx context.Context, rawURL 
 			return false, &kitUpdaterError{code: "size_mismatch", message: fmt.Sprintf("expected %d bytes, server reported %d", expectedBytes, resp.ContentLength)}
 		}
 		if resumeFrom > 0 {
-			if err := u.checkArchiveDiskPreflight(stagingDir, expectedBytes, 0); err != nil {
-				var ke *kitUpdaterError
-				if errors.As(err, &ke) && ke.code == "disk_insufficient" && u.checkArchiveDiskPreflight(stagingDir, expectedBytes, resumeFrom) == nil {
-					ke.reason = diskInsufficientRangeFallbackReason
-				}
+			if err := u.checkArchiveDiskPreflightWithFallback(stagingDir, expectedBytes, 0, resumeFrom); err != nil {
 				return false, err
 			}
 			resumeFrom = 0
@@ -630,22 +648,18 @@ func (u *KitUpdater) downloadVerifiedArchiveAttempt(ctx context.Context, rawURL 
 		}
 		if readErr != nil {
 			totalHave := resumeFrom + sessionBytes
-			if totalHave > 0 {
-				_ = out.Sync()
+			flushErr := u.syncAndClosePartFile(out, totalHave > 0)
+			if !isInsufficientDiskSpaceError(readErr) && flushErr != nil {
+				_ = os.Remove(partPath)
+				return false, newStagingOrDiskError(flushErr, "staging_failed")
 			}
-			_ = out.Close()
-			if totalHave <= 0 {
+			if flushErr != nil || totalHave <= 0 {
 				_ = os.Remove(partPath)
 			}
 			return false, classifyDownloadTransportError(ctx, readErr, watchdog, "download stalled from "+hostLabel)
 		}
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(partPath)
-		return false, newStagingOrDiskError(err, "staging_failed")
-	}
-	if err := out.Close(); err != nil {
+	if err := u.syncAndClosePartFile(out, true); err != nil {
 		_ = os.Remove(partPath)
 		return false, newStagingOrDiskError(err, "staging_failed")
 	}
@@ -662,6 +676,9 @@ func (u *KitUpdater) downloadVerifiedArchiveAttempt(ctx context.Context, rawURL 
 	diskSHA, verifyErr := verifyStagedPartDigest(partPath, expectedBytes)
 	if verifyErr != nil || streamSHA != expectedSHA256 || diskSHA != expectedSHA256 {
 		_ = os.Remove(partPath)
+		if isInsufficientDiskSpaceError(verifyErr) {
+			return false, newStagingOrDiskError(verifyErr, "staging_failed")
+		}
 		if diskSHA == "" {
 			diskSHA = streamSHA
 		}
@@ -674,6 +691,21 @@ func (u *KitUpdater) downloadVerifiedArchiveAttempt(ctx context.Context, rawURL 
 	}
 	u.emitDownloadProgress(progressOffset+expectedBytes, totalBytes, finalSpeed)
 	return false, nil
+}
+
+func (u *KitUpdater) syncAndClosePartFile(out *os.File, syncData bool) error {
+	var syncErr error
+	if syncData {
+		if u != nil && u.syncPartFileFn != nil {
+			syncErr = u.syncPartFileFn(out)
+		} else {
+			syncErr = out.Sync()
+		}
+	}
+	if closeErr := out.Close(); syncErr == nil || (!isInsufficientDiskSpaceError(syncErr) && isInsufficientDiskSpaceError(closeErr)) {
+		syncErr = closeErr
+	}
+	return syncErr
 }
 
 func (u *KitUpdater) writePartChunk(out *os.File, chunk []byte) error {
