@@ -579,13 +579,64 @@ func isSimpleStructuredIdentToken3378(tok string) bool {
 	return digits >= 1 && digits <= 4 && allASCIIBase10(tok[i:])
 }
 
+// matchSingleLineDelim3378 matches one delimiter occurrence at pos for
+// appendDelimitedOrQuotedBase64Slots3378. When symWS is true (used for single
+// quote), it requires symmetric spacing around delim (adjacent or spaced on
+// both sides) so quoted spans and plural possessives never cross-join.
+func matchSingleLineDelim3378(raw string, pos int, delim byte, allowWS, symWS bool) (int, bool) {
+	n := len(raw)
+	if pos >= n {
+		return pos, false
+	}
+	if symWS {
+		if raw[pos] == delim {
+			if pos+1 < n && isEmbeddedBase64Byte(raw[pos+1]) {
+				return pos + 1, true
+			}
+			return pos, false
+		}
+		if raw[pos] != ' ' && raw[pos] != '\t' {
+			return pos, false
+		}
+		look := pos
+		for look < n && (raw[look] == ' ' || raw[look] == '\t') {
+			look++
+		}
+		if look < n && raw[look] == delim && look+1 < n && (raw[look+1] == ' ' || raw[look+1] == '\t') {
+			next := look + 1
+			for next < n && (raw[next] == ' ' || raw[next] == '\t') {
+				next++
+			}
+			return next, true
+		}
+		return look, false
+	}
+	look := pos
+	if allowWS {
+		for look < n && (raw[look] == ' ' || raw[look] == '\t') {
+			look++
+		}
+	}
+	if look >= n || raw[look] != delim {
+		return look, false
+	}
+	next := look + 1
+	if allowWS {
+		for next < n && (raw[next] == ' ' || raw[next] == '\t') {
+			next++
+		}
+	}
+	return next, true
+}
+
 // appendDelimitedOrQuotedBase64Slots3378 reassembles single-line Base64
-// sequences separated by ',', ';', '|', or '.' OR wrapped in matching backticks
-// (`...`) or double quotes ("..."), keeping ordinary CSV, code, URLs, Markdown
-// tables, and inline code zero-FP and incurring zero allocations when none of
+// sequences separated by comma, semicolon, pipe, dot, or single quote OR
+// wrapped in matching backticks, double quotes, or single quotes, keeping
+// ordinary CSV, code, URLs, Markdown tables, inline code, and English
+// contractions/possessives zero-FP and incurring zero allocations when none of
 // those delimiters appear.
 func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || !strings.ContainsAny(raw, ",;|.`\"") {
+	if len(raw) < 13 || !strings.ContainsAny(raw, ",;|.`\"'") {
 		return
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
@@ -794,9 +845,10 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		inspectRun(full, fullLen)
 	}
 
-	// 1. Backtick (`...`) and double-quote ("...") wrapped Base64 chunks.
-	if strings.ContainsAny(raw, "`\"") {
-		for _, quote := range []byte{'`', '"'} {
+	// 1. Backtick (`...`), double-quote ("..."), and single-quote ('...')
+	// wrapped Base64 chunks.
+	if strings.ContainsAny(raw, "`\"'") {
+		for _, quote := range []byte{'`', '"', '\''} {
 			if strings.IndexByte(raw, quote) < 0 || budgetExhausted {
 				continue
 			}
@@ -818,9 +870,9 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 					}
 					if end < n && raw[end] == quote {
 						tok := raw[start:end]
-						i = end + 1
 						if isCompactBase64Token(tok) && !isMultilineRuleSeparator3366(tok) && !isCodeCommentOrOperatorToken3366(tok) &&
 							!(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
+							i = end + 1
 							run = append(run, tok)
 							runBytes += len(tok)
 							if strings.HasSuffix(tok, "=") {
@@ -830,9 +882,10 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 							}
 							continue
 						}
-					} else {
-						i++
 					}
+					// Keep raw[end] unconsumed on non-Base64 spans or EOL so an
+					// earlier unpaired apostrophe/quote cannot shift parity.
+					i = end
 				} else {
 					i++
 				}
@@ -848,12 +901,15 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 	}
 
-	// 2. Single-delimiter ',', ';', '|', '.' separated Base64 sequences.
-	for _, delim := range []byte{',', ';', '|', '.'} {
+	// 2. Single-delimiter ',', ';', '|', '.', '\'' separated Base64 sequences.
+	// For '\'', require symmetric spacing (either adjacent tok1'tok2 or spaced
+	// tok1 ' tok2) so quoted spans and plural possessives never cross-join.
+	for _, delim := range []byte{',', ';', '|', '.', '\''} {
 		if strings.IndexByte(raw, delim) < 0 || budgetExhausted {
 			continue
 		}
-		allowWS := delim != '.'
+		allowWS := delim != '.' && delim != '\''
+		symWS := delim == '\''
 		var runBacking [16]string
 		run := runBacking[:0]
 		runBytes := 0
@@ -872,24 +928,15 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				continue
 			}
 			if needDelim {
-				if allowWS && (c == ' ' || c == '\t') {
-					i++
-					continue
-				}
-				if c == delim {
-					needDelim = false
-					i++
-					if allowWS {
-						for i < n && (raw[i] == ' ' || raw[i] == '\t') {
-							i++
-						}
-					}
+				next, ok := matchSingleLineDelim3378(raw, i, delim, allowWS, symWS)
+				i = next
+				needDelim = false
+				if ok {
 					continue
 				}
 				flushWithTrim(run, runBytes)
 				run = run[:0]
 				runBytes = 0
-				needDelim = false
 				continue
 			}
 			if allowWS && (c == ' ' || c == '\t') {
@@ -923,13 +970,8 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			// Only start collecting when this token is followed by delim (or
 			// already continuing an active delimited run).
 			if len(run) == 0 {
-				look := i
-				if allowWS {
-					for look < n && (raw[look] == ' ' || raw[look] == '\t') {
-						look++
-					}
-				}
-				if look >= n || raw[look] != delim {
+				if next, ok := matchSingleLineDelim3378(raw, i, delim, allowWS, symWS); !ok {
+					i = next
 					continue
 				}
 			}

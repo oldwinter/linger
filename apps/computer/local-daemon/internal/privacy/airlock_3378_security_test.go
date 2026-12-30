@@ -581,3 +581,89 @@ func TestAirlockIssue3378BenignCompatibilityR2(t *testing.T) {
 		})
 	}
 }
+
+func TestAirlockIssue3378SingleQuoteParityR3(t *testing.T) {
+	t.Parallel()
+
+	awsKey := test3236SyntheticAWSKey()
+	cnMobile := "13812345678"
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+
+	var (
+		squoteQuoted100, squoteQuoted101          strings.Builder
+		squoteAdjQuoted100, squoteAdjQuoted101    strings.Builder
+		squoteDelim100, squoteDelim101            strings.Builder
+		squoteCSV101, proseContractions100        strings.Builder
+		proseContractions101, proseMixedSquote101 strings.Builder
+	)
+	for i := 1; i <= 101; i++ {
+		quotedRow := fmt.Sprintf("'SKU%03d' 'Widget' 'InStock'\n", i)
+		adjQuotedRow := fmt.Sprintf("'SKU%03d''Widget''InStock'\n", i)
+		delimRow := fmt.Sprintf("SKU%03d'Widget'InStock\n", i)
+		proseRow := fmt.Sprintf("Row %03d: we don't think it's ready, can't confirm we're done, and haven't checked user's token or organization's developers' notes.\n", i)
+		squoteQuoted101.WriteString(quotedRow)
+		squoteAdjQuoted101.WriteString(adjQuotedRow)
+		squoteDelim101.WriteString(delimRow)
+		fmt.Fprintf(&squoteCSV101, "'SKU%03d', 'Widget', 'InStock'\n", i)
+		proseContractions101.WriteString(proseRow)
+		fmt.Fprintf(&proseMixedSquote101, "It's clear 'SKU%03d' 'Widget' 'InStock' won't change.\n", i)
+		if i <= 100 {
+			squoteQuoted100.WriteString(quotedRow)
+			squoteAdjQuoted100.WriteString(adjQuotedRow)
+			squoteDelim100.WriteString(delimRow)
+			proseContractions100.WriteString(proseRow)
+		}
+	}
+
+	benign := []struct {
+		name, content string
+	}{
+		{"squote_quoted_101_rows", squoteQuoted101.String()},
+		{"squote_adjacent_quoted_101_rows", squoteAdjQuoted101.String()},
+		{"squote_delimited_101_rows", squoteDelim101.String()},
+		{"squote_csv_101_rows", squoteCSV101.String()},
+		{"english_prose_contractions_101_rows", proseContractions101.String()},
+		{"prose_contractions_and_squote_ident_101_rows", proseMixedSquote101.String()},
+		{"squote_quoted_33_decoys_under_cap", strings.Repeat("'Abc123' 'Def456' 'Ghi789'\n", 33)},
+		{"squote_delimited_33_decoys_under_cap", strings.Repeat("Abc123'Def456'Ghi789\n", 33)},
+	}
+	for _, tc := range benign {
+		t.Run("benign/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusOK, 1)
+		})
+	}
+
+	blocked := []struct {
+		name, content, leak string
+	}{
+		{"squote_direct_quoted_b64_aws", "'QUtJ' 'QTAw' 'MDBU' 'RVNU' 'RkFL' 'RTk5' 'OTk='", awsKey},
+		{"squote_direct_adjacent_quoted_b64_aws", "'QUtJ''QTAw''MDBU''RVNU''RkFL''RTk5''OTk='", awsKey},
+		{"squote_direct_delimited_b64_aws", "QUtJ'QTAw'MDBU'RVNU'RkFL'RTk5'OTk=", awsKey},
+		{"squote_direct_spaced_delim_b64_aws", "QUtJ ' QTAw ' MDBU ' RVNU ' RkFL ' RTk5 ' OTk=", awsKey},
+		{"squote_after_contraction_b64_aws", "Don't leak 'QUtJ' 'QTAw' 'MDBU' 'RVNU' 'RkFL' 'RTk5' 'OTk='", awsKey},
+		{"squote_quoted_100_then_row101_aws", squoteQuoted100.String() + "'QUtJ' 'QTAw' 'MDBU' 'RVNU' 'RkFL' 'RTk5' 'OTk='", awsKey},
+		{"squote_adjacent_quoted_100_then_row101_aws", squoteAdjQuoted100.String() + "'QUtJ''QTAw''MDBU''RVNU''RkFL''RTk5''OTk='", awsKey},
+		{"squote_delimited_100_then_row101_aws", squoteDelim100.String() + "QUtJ'QTAw'MDBU'RVNU'RkFL'RTk5'OTk=", awsKey},
+		{"squote_quoted_100_then_row101_embedded_aws", squoteQuoted100.String() + "'SKU101' 'Widget' 'InStock' 'QUtJ' 'QTAw' 'MDBU' 'RVNU' 'RkFL' 'RTk5' 'OTk='", awsKey},
+		{"squote_quoted_100_then_row101_embedded_cn_mobile", squoteQuoted100.String() + "'SKU101' 'Widget' 'InStock' 'MTM4' 'MTIz' 'NDU2' 'Nzg='", cnMobile},
+		{"squote_delimited_100_then_row101_embedded_aws", squoteDelim100.String() + "SKU101'Widget'InStock'QUtJ'QTAw'MDBU'RVNU'RkFL'RTk5'OTk=", awsKey},
+		{"squote_delimited_100_then_row101_embedded_cn_mobile", squoteDelim100.String() + "SKU101'Widget'InStock'MTM4'MTIz'NDU2'Nzg=", cnMobile},
+		{"squote_prose_contractions_100_then_row101_aws", proseContractions100.String() + "It's urgent: 'QUtJ' 'QTAw' 'MDBU' 'RVNU' 'RkFL' 'RTk5' 'OTk='", awsKey},
+		{"squote_65_quoted_decoys_failclosed", strings.Repeat("'Abc123' 'Def456'\n", 65), ""},
+		{"squote_65_adjacent_quoted_decoys_failclosed", strings.Repeat("'Abc123''Def456''Ghi789'\n", 65), ""},
+		{"squote_65_delimited_decoys_failclosed", strings.Repeat("Abc123'Def456'Ghi789\n", 65), ""},
+		{"squote_65_delimited_2tok_decoys_failclosed", strings.Repeat("Abc123'Def456\n", 65), ""},
+		{"squote_65_spaced_delim_decoys_failclosed", strings.Repeat("Abc123 ' Def456 ' Ghi789\n", 65), ""},
+		{"squote_64_quoted_decoys_plus_run65_aws", strings.Repeat("'Abc123' 'Def456'\n", 64) + "'QUtJ' 'QTAw' 'MDBU' 'RVNU' 'RkFL' 'RTk5' 'OTk='", awsKey},
+		{"squote_64_delimited_decoys_plus_run65_aws", strings.Repeat("Abc123'Def456'Ghi789\n", 64) + "QUtJ'QTAw'MDBU'RVNU'RkFL'RTk5'OTk=", awsKey},
+	}
+	for _, tc := range blocked {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak)
+		})
+	}
+}
