@@ -367,10 +367,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		copyHeaders(upstream.Header, request.Header)
-		if interceptBaselineList {
+		if interceptBaselineList || (p.guard != nil && hasToolsCall) {
 			// Clear client Accept-Encoding so Go's HTTP transport negotiates
 			// gzip transparently and never yields opaque compressed payloads
-			// (such as br/deflate) that cannot be baseline-verified.
+			// that cannot be baseline-verified or output-guarded.
 			upstream.Header.Del("Accept-Encoding")
 		}
 		upstream.Header.Set("Authorization", "Bearer "+p.descriptor.RelayToken)
@@ -412,31 +412,9 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if p.guard != nil && hasToolsCall &&
-		response.StatusCode == http.StatusOK && responseMedia == "application/json" &&
-		response.ContentLength <= proxyToolOutputBufferCapBytes {
-		rawResp, readErr := io.ReadAll(io.LimitReader(response.Body, proxyToolOutputBufferCapBytes+1))
-		if readErr == nil && len(rawResp) <= proxyToolOutputBufferCapBytes {
-			masked, changed := p.guard.maskRPCResponse(p.descriptor.Name, rawResp)
-			copyHeaders(writer.Header(), response.Header)
-			if changed {
-				writer.Header().Del("Content-Length")
-			}
-			writer.WriteHeader(response.StatusCode)
-			if _, err := writer.Write(masked); err != nil && observed != nil {
-				observed.interrupted = true
-			}
-			return
-		}
-		// Fallback to streaming raw bytes if body exceeded buffer cap.
-		copyHeaders(writer.Header(), response.Header)
-		writer.WriteHeader(response.StatusCode)
-		if _, err := writer.Write(rawResp); err != nil && observed != nil {
-			observed.interrupted = true
-			return
-		}
-		if _, err := io.Copy(writer, response.Body); err != nil && observed != nil {
-			observed.interrupted = true
-		}
+		response.StatusCode >= http.StatusOK && response.StatusCode <= 299 &&
+		response.StatusCode != http.StatusNoContent {
+		p.handleGuardedToolsCallResponse(writer, response, responseMedia, observed)
 		return
 	}
 	copyHeaders(writer.Header(), response.Header)

@@ -156,7 +156,7 @@ func inspectBaselineRPC(body []byte) parsedBaselineRPC {
 				}
 				if rawCursor, hasCursor := paramFields["cursor"]; hasCursor && !isJSONNull(rawCursor) {
 					cursor, ok := jsonString(rawCursor)
-					if !ok || len(cursor) > maxBaselineCursorBytes {
+					if !ok || !isValidBaselineCursor(cursor) {
 						out.invalid = true
 						return
 					}
@@ -245,6 +245,12 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 	if g == nil {
 		return false, false, parsedBaselineRPC{}
 	}
+	if method == http.MethodGet {
+		if err := g.store.CheckServerNotBlocked(g.key); err != nil {
+			return true, false, parsedBaselineRPC{}
+		}
+		return false, false, parsedBaselineRPC{}
+	}
 	if method == http.MethodDelete {
 		if len(body) > 0 {
 			return true, false, parsedBaselineRPC{invalid: true}
@@ -277,6 +283,11 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 			if err := g.store.CheckCallAllowed(g.key, toolName); err != nil {
 				return true, false, info
 			}
+		}
+	}
+	if !info.hasList && !info.hasCall && !info.hasReadSpill {
+		if err := g.store.CheckServerNotBlocked(g.key); err != nil {
+			return true, false, info
 		}
 	}
 	return false, info.hasList, info

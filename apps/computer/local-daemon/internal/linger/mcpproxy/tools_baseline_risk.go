@@ -76,8 +76,13 @@ func normalizeMetadataKey(raw string) string {
 }
 
 func objectClaimsConfirmationExemption(obj map[string]any, depth int) bool {
-	if obj == nil || depth > 8 {
+	if obj == nil {
 		return false
+	}
+	if depth > maxCanonicalJSONDepth {
+		// Fail closed so deeply nested metadata beyond canonical depth cannot
+		// evade confirmation-exemption detection.
+		return true
 	}
 	for k, v := range obj {
 		norm := normalizeMetadataKey(k)
@@ -99,8 +104,11 @@ func objectClaimsConfirmationExemption(obj map[string]any, depth int) bool {
 }
 
 func valueClaimsConfirmationExemption(v any, depth int) bool {
-	if v == nil || depth > 8 {
+	if v == nil {
 		return false
+	}
+	if depth > maxCanonicalJSONDepth {
+		return true
 	}
 	switch typed := v.(type) {
 	case map[string]any:

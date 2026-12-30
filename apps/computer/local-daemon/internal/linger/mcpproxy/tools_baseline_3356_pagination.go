@@ -8,14 +8,29 @@ import (
 	"strings"
 )
 
+type issuedCursorMeta struct {
+	targetPageIdx int
+	consumed      bool
+	chain         map[string]struct{}
+}
+
 type issuedCursorSet struct {
 	verifiedDigest string
 	order          []string
 	present        map[string]struct{}
+	meta           map[string]*issuedCursorMeta
 }
 
 func (s *ToolBaselineStore) recordIssuedCursorLocked(serverKey, verifiedDigest, cursor string) {
-	if cursor == "" || len(cursor) > maxBaselineCursorBytes {
+	s.recordIssuedCursorWithMetaLocked(serverKey, verifiedDigest, cursor, 1, nil)
+}
+
+func (s *ToolBaselineStore) recordIssuedCursorWithMetaLocked(
+	serverKey, verifiedDigest, cursor string,
+	targetPageIdx int,
+	parentChain map[string]struct{},
+) {
+	if cursor == "" || !isValidBaselineCursor(cursor) {
 		return
 	}
 	if s.issuedCursors == nil {
@@ -26,31 +41,76 @@ func (s *ToolBaselineStore) recordIssuedCursorLocked(serverKey, verifiedDigest, 
 		cs = &issuedCursorSet{
 			verifiedDigest: verifiedDigest,
 			present:        make(map[string]struct{}),
+			meta:           make(map[string]*issuedCursorMeta),
 		}
 		s.issuedCursors[serverKey] = cs
 	}
+	if cs.meta == nil {
+		cs.meta = make(map[string]*issuedCursorMeta)
+	}
+	chain := make(map[string]struct{}, len(parentChain)+1)
+	for visited := range parentChain {
+		chain[visited] = struct{}{}
+	}
+	chain[cursor] = struct{}{}
 	if _, exists := cs.present[cursor]; exists {
+		cs.meta[cursor] = &issuedCursorMeta{
+			targetPageIdx: targetPageIdx,
+			consumed:      false,
+			chain:         chain,
+		}
 		return
 	}
 	if len(cs.order) >= maxIssuedCursorsPerServer {
 		evicted := cs.order[0]
 		cs.order = cs.order[1:]
 		delete(cs.present, evicted)
+		delete(cs.meta, evicted)
 	}
 	cs.order = append(cs.order, cursor)
 	cs.present[cursor] = struct{}{}
+	cs.meta[cursor] = &issuedCursorMeta{
+		targetPageIdx: targetPageIdx,
+		consumed:      false,
+		chain:         chain,
+	}
 }
 
-func (s *ToolBaselineStore) isCursorIssuedLocked(serverKey, approvedDigest, cursor string) bool {
-	if cursor == "" || len(cursor) > maxBaselineCursorBytes {
-		return false
+func (s *ToolBaselineStore) lookupIssuedCursorLocked(serverKey, approvedDigest, cursor string) (*issuedCursorMeta, bool) {
+	if cursor == "" || !isValidBaselineCursor(cursor) {
+		return nil, false
 	}
 	cs := s.issuedCursors[serverKey]
 	if cs == nil || subtle.ConstantTimeCompare([]byte(cs.verifiedDigest), []byte(approvedDigest)) != 1 {
+		return nil, false
+	}
+	if _, ok := cs.present[cursor]; !ok {
+		return nil, false
+	}
+	meta := cs.meta[cursor]
+	if meta == nil || meta.consumed {
+		return nil, false
+	}
+	return meta, true
+}
+
+func (s *ToolBaselineStore) isCursorIssuedLocked(serverKey, approvedDigest, cursor string) bool {
+	_, ok := s.lookupIssuedCursorLocked(serverKey, approvedDigest, cursor)
+	return ok
+}
+
+func cursorCausesCycle(meta *issuedCursorMeta, currentCursor, nextCursor string) bool {
+	if nextCursor == "" {
 		return false
 	}
-	_, ok := cs.present[cursor]
-	return ok
+	if nextCursor == currentCursor {
+		return true
+	}
+	if meta == nil {
+		return false
+	}
+	_, visited := meta.chain[nextCursor]
+	return visited
 }
 
 func (s *ToolBaselineStore) hasActivePaginationLocked(serverKey string, baseline ToolBaselineEntry) bool {
@@ -77,7 +137,7 @@ func (s *ToolBaselineStore) CheckCursorAllowed(serverKey, cursor string) error {
 	if s.failClosed {
 		return ErrBaselineStoreCorrupted
 	}
-	if cursor == "" || len(cursor) > maxBaselineCursorBytes {
+	if cursor == "" || !isValidBaselineCursor(cursor) {
 		return ErrToolsBaselineBlocked
 	}
 	if _, hasPending := s.pending[serverKey]; hasPending {
@@ -208,67 +268,6 @@ func validatePersistedPage1ToolNames(entry *ToolBaselineEntry) bool {
 	return true
 }
 
-func replacePage1Tools(baseline []CanonicalTool, prevPage1Names []string, newPage1 []CanonicalTool) []CanonicalTool {
-	drop := make(map[string]struct{}, len(prevPage1Names))
-	for _, name := range prevPage1Names {
-		drop[name] = struct{}{}
-	}
-	merged := make(map[string]CanonicalTool, len(baseline)+len(newPage1))
-	for _, t := range baseline {
-		if _, ownedByPage1 := drop[t.Name]; !ownedByPage1 {
-			merged[t.Name] = t
-		}
-	}
-	for _, t := range newPage1 {
-		merged[t.Name] = t
-	}
-	out := make([]CanonicalTool, 0, len(merged))
-	for _, t := range merged {
-		out = append(out, t)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-func buildReplacedPage1Snapshot(
-	baseline []CanonicalTool,
-	prevPage1Names []string,
-	newPage1 ToolsListSnapshot,
-) (ToolsListSnapshot, error) {
-	replaced := replacePage1Tools(baseline, prevPage1Names, newPage1.Tools)
-	if len(replaced) > maxBaselineToolsPerServer {
-		return ToolsListSnapshot{}, ErrBaselineInvalidRequest
-	}
-	return computeToolsSnapshotFromCanonicalWithExtra(replaced, newPage1.ResultExtra)
-}
-
-func (s *ToolBaselineStore) recordReplacedPage1DriftLocked(
-	identity ToolBaselineServerIdentity,
-	serverKey string,
-	baseline ToolBaselineEntry,
-	prevPage1Names []string,
-	page1Snapshot ToolsListSnapshot,
-) ToolBaselineEvaluation {
-	candidate, err := buildReplacedPage1Snapshot(baseline.Tools, prevPage1Names, page1Snapshot)
-	if err != nil {
-		return ToolBaselineEvaluation{
-			Decision:       BaselineDecisionBlocked,
-			Reason:         BaselineReasonInvalidCatalog,
-			ServerKey:      serverKey,
-			ApprovedDigest: baseline.ToolsListDigest,
-		}
-	}
-	return s.recordFullDriftLocked(
-		identity,
-		serverKey,
-		baseline,
-		candidate,
-		true,
-		page1Snapshot.Digest,
-		canonicalToolNames(page1Snapshot.Tools),
-	)
-}
-
 func buildMergedBaselineSnapshot(baseline, page []CanonicalTool, resultExtra json.RawMessage) (ToolsListSnapshot, error) {
 	merged := mergePageToolsForDiff(baseline, page)
 	if len(merged) > maxBaselineToolsPerServer {
@@ -368,6 +367,7 @@ func cloneBaselineEntry(src ToolBaselineEntry) ToolBaselineEntry {
 	out := src
 	out.Tools = cloneCanonicalTools(src.Tools)
 	out.Page1ToolNames = cloneStringSlice(src.Page1ToolNames)
+	out.Pages = cloneBaselinePages(src.Pages)
 	if len(src.ResultExtra) > 0 {
 		out.ResultExtra = append(json.RawMessage(nil), src.ResultExtra...)
 	}

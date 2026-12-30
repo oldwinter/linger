@@ -12,9 +12,9 @@ import (
 	"unicode/utf8"
 )
 
-// validateStrictJSON validates UTF-8 encoding, JSON syntax, bounded nesting
-// depth, duplicate object keys at every depth, and rejects any trailing
-// non-whitespace bytes after the root JSON value.
+// validateStrictJSON validates UTF-8 encoding, unpaired UTF-16 surrogate
+// escapes, JSON syntax, bounded nesting depth, duplicate object keys at every
+// depth, and rejects any trailing non-whitespace bytes after the root value.
 func validateStrictJSON(raw []byte, maxDepth int) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -22,6 +22,9 @@ func validateStrictJSON(raw []byte, maxDepth int) error {
 	}
 	if !utf8.Valid(trimmed) {
 		return errors.New("invalid UTF-8 in JSON payload")
+	}
+	if err := validateNoUnpairedUTF16Surrogates(trimmed); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -32,6 +35,81 @@ func validateStrictJSON(raw []byte, maxDepth int) error {
 		return errors.New("unexpected trailing JSON content")
 	}
 	return nil
+}
+
+// validateNoUnpairedUTF16Surrogates rejects lone UTF-16 high or low surrogate
+// escape sequences inside JSON strings so distinct unpaired surrogates cannot
+// silently coerce to U+FFFD and collide onto identical canonical digests.
+func validateNoUnpairedUTF16Surrogates(raw []byte) error {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+			continue
+		}
+		if b == '"' {
+			inString = false
+			continue
+		}
+		if b != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return errors.New("unterminated JSON escape sequence")
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		codeUnit, ok := parseHex4(raw, i+2)
+		if !ok {
+			return errors.New("invalid unicode escape sequence in JSON string")
+		}
+		i += 5
+		if codeUnit >= 0xDC00 && codeUnit <= 0xDFFF {
+			return errors.New("unpaired UTF-16 low surrogate in JSON string")
+		}
+		if codeUnit >= 0xD800 && codeUnit <= 0xDBFF {
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return errors.New("unpaired UTF-16 high surrogate in JSON string")
+			}
+			lowUnit, ok := parseHex4(raw, i+3)
+			if !ok || lowUnit < 0xDC00 || lowUnit > 0xDFFF {
+				return errors.New("unpaired UTF-16 high surrogate in JSON string")
+			}
+			i += 6
+		}
+	}
+	if inString {
+		return errors.New("unterminated JSON string")
+	}
+	return nil
+}
+
+func parseHex4(raw []byte, start int) (uint16, bool) {
+	if start+4 > len(raw) {
+		return 0, false
+	}
+	var out uint16
+	for idx := range 4 {
+		c := raw[start+idx]
+		var digit uint16
+		switch {
+		case c >= '0' && c <= '9':
+			digit = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			digit = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			digit = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		out = (out << 4) | digit
+	}
+	return out, true
 }
 
 func validateStrictJSONValue(dec *json.Decoder, depth, maxDepth int) error {
@@ -224,12 +302,18 @@ func mapHasWrongCaseKey(obj map[string]any, canonicalKeys ...string) bool {
 }
 
 // canonicalizeStrictJSON recursively decodes raw JSON while rejecting duplicate
-// object keys at every nesting level, normalizing JSON numbers, and emitting
-// compact deterministic JSON with lexicographically sorted keys.
+// and case-colliding object keys at every nesting level, unpaired UTF-16
+// surrogates, normalizing JSON numbers, and emitting compact deterministic JSON.
 func canonicalizeStrictJSON(raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty JSON value")
+	}
+	if !utf8.Valid(trimmed) {
+		return nil, errors.New("invalid UTF-8 in JSON value")
+	}
+	if err := validateNoUnpairedUTF16Surrogates(trimmed); err != nil {
+		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -251,6 +335,12 @@ func canonicalizeStrictJSONObject(raw json.RawMessage) (json.RawMessage, map[str
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, nil, errors.New("empty JSON object")
+	}
+	if !utf8.Valid(trimmed) {
+		return nil, nil, errors.New("invalid UTF-8 in JSON object")
+	}
+	if err := validateNoUnpairedUTF16Surrogates(trimmed); err != nil {
+		return nil, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -285,6 +375,7 @@ func decodeStrictCanonicalValue(dec *json.Decoder, depth int) (any, error) {
 		switch v {
 		case '{':
 			obj := make(map[string]any)
+			foldedKeys := make(map[string]struct{})
 			for dec.More() {
 				keyTok, err := dec.Token()
 				if err != nil {
@@ -297,6 +388,11 @@ func decodeStrictCanonicalValue(dec *json.Decoder, depth int) (any, error) {
 				if _, dup := obj[key]; dup {
 					return nil, fmt.Errorf("duplicate JSON key %q", key)
 				}
+				folded := canonicalFoldKey(key)
+				if _, dupFold := foldedKeys[folded]; dupFold {
+					return nil, fmt.Errorf("case-colliding JSON key %q", key)
+				}
+				foldedKeys[folded] = struct{}{}
 				elem, err := decodeStrictCanonicalValue(dec, depth+1)
 				if err != nil {
 					return nil, err

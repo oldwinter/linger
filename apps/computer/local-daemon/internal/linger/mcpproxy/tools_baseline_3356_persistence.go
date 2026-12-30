@@ -42,6 +42,7 @@ func (s *ToolBaselineStore) loadFromDiskLocked() {
 	s.updatedAt = parsed.UpdatedAt
 	s.approved = parsed.Servers
 	s.rejectedDigests = parsed.RejectedDigests
+	s.seedRejectedPendingLocked()
 	s.lastFileDigest = sha256.Sum256(raw)
 	s.hasLoadedFile = true
 }
@@ -82,6 +83,7 @@ func (s *ToolBaselineStore) verifyBackingFileLocked() {
 	s.updatedAt = parsed.UpdatedAt
 	s.approved = parsed.Servers
 	s.rejectedDigests = parsed.RejectedDigests
+	s.seedRejectedPendingLocked()
 	for key, verifiedDigest := range s.verifiedDigests {
 		entry, ok := s.approved[key]
 		if !ok || s.rejectedDigests[key] != "" || subtle.ConstantTimeCompare([]byte(entry.ToolsListDigest), []byte(verifiedDigest)) != 1 {
@@ -96,6 +98,12 @@ func (s *ToolBaselineStore) verifyBackingFileLocked() {
 func parseAndValidateBaselineFile(raw []byte) (storedToolsBaselineFile, string, bool) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return storedToolsBaselineFile{}, "baseline_file_empty", false
+	}
+	if err := validateStrictJSON(raw, maxBaselineRPCJSONDepth); err != nil {
+		return storedToolsBaselineFile{}, "baseline_file_corrupted", false
+	}
+	if !validateBaselineFileTopLevelKeys(raw) {
+		return storedToolsBaselineFile{}, "baseline_file_corrupted", false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -118,32 +126,9 @@ func parseAndValidateBaselineFile(raw []byte) (storedToolsBaselineFile, string, 
 		if !baselineServerKeyPattern.MatchString(key) || entry.ServerKey != key {
 			return storedToolsBaselineFile{}, "baseline_server_key_invalid", false
 		}
-		if !sha256DigestPattern.MatchString(entry.ToolsListDigest) {
-			return storedToolsBaselineFile{}, "baseline_digest_invalid", false
+		if reason, ok := validateBaselineEntry(&entry); !ok {
+			return storedToolsBaselineFile{}, reason, false
 		}
-		if entry.Paginated {
-			if !sha256DigestPattern.MatchString(entry.Page1Digest) {
-				return storedToolsBaselineFile{}, "baseline_pagination_invalid", false
-			}
-		} else if entry.Page1Digest != "" || len(entry.Page1ToolNames) > 0 {
-			return storedToolsBaselineFile{}, "baseline_pagination_invalid", false
-		}
-		if len(entry.Tools) > maxBaselineToolsPerServer {
-			return storedToolsBaselineFile{}, "baseline_tool_limit_exceeded", false
-		}
-		recomputed, err := computeToolsSnapshotFromCanonicalWithExtra(entry.Tools, entry.ResultExtra)
-		if err != nil || subtle.ConstantTimeCompare([]byte(recomputed.Digest), []byte(entry.ToolsListDigest)) != 1 {
-			return storedToolsBaselineFile{}, "baseline_integrity_mismatch", false
-		}
-		entry.Tools = recomputed.Tools
-		entry.ResultExtra = recomputed.ResultExtra
-		entry.ToolCount = len(recomputed.Tools)
-		if entry.Paginated && !validatePersistedPage1ToolNames(&entry) {
-			return storedToolsBaselineFile{}, "baseline_pagination_invalid", false
-		}
-		entry.ServerID = SanitizeServerID(entry.ServerID)
-		entry.DisplayName = SanitizeDisplayName(entry.DisplayName, entry.ServerID)
-		entry.Transport = normalizeBaselineTransport(entry.Transport)
 		validated[key] = entry
 	}
 	if len(doc.RejectedDigests) > maxBaselineServers {
@@ -179,6 +164,15 @@ func (s *ToolBaselineStore) persistLocked() error {
 		s.failClosedReason = "baseline_file_symlink_rejected"
 		return ErrBaselineStoreCorrupted
 	}
+	for key, entry := range s.approved {
+		checkEntry := cloneBaselineEntry(entry)
+		if entry.ServerKey != key {
+			return errors.New("MCP tools baseline pre-write key mismatch")
+		}
+		if reason, ok := validateBaselineEntry(&checkEntry); !ok {
+			return errors.New("MCP tools baseline pre-write validation failed: " + reason)
+		}
+	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	doc := storedToolsBaselineFile{
 		Version:         ToolsBaselineSchemaVersion,
@@ -193,6 +187,9 @@ func (s *ToolBaselineStore) persistLocked() error {
 	encoded = append(encoded, '\n')
 	if int64(len(encoded)) > maxBaselineFileBytes {
 		return errors.New("MCP tools baseline file exceeds size limit")
+	}
+	if _, reason, ok := parseAndValidateBaselineFile(encoded); !ok {
+		return errors.New("MCP tools baseline self-validation failed: " + reason)
 	}
 	if err := privatefs.WriteFile(s.filePath, encoded, false); err != nil {
 		return err

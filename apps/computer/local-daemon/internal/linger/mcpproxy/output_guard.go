@@ -359,6 +359,47 @@ func (g *proxyOutputGuard) writeSpill(serverName, content string) string {
 	return path
 }
 
+func (g *proxyOutputGuard) currentLimit() int {
+	if g == nil {
+		return proxyToolOutputMaxBytes
+	}
+	g.mu.Lock()
+	limit := g.maxBytes
+	if g.cumulativeBytes >= g.cumulativeLimit {
+		limit = g.tightMaxBytes
+	}
+	g.mu.Unlock()
+	return limit
+}
+
+func (g *proxyOutputGuard) maskRawTextResponse(serverName string, body []byte) ([]byte, bool) {
+	if g == nil || len(body) == 0 {
+		return body, false
+	}
+	limit := g.currentLimit()
+	if len(body) <= limit {
+		g.mu.Lock()
+		g.cumulativeBytes += len(body)
+		g.mu.Unlock()
+		return body, false
+	}
+	rawText := string(body)
+	spillPath := g.writeSpill(serverName, rawText)
+	kept, headBytes := HeadTailExcerptWithHeadBytes(rawText, limit)
+	notice := FormatMaskedOutputNoticeWithCursor(
+		len(kept),
+		headBytes,
+		len(rawText),
+		spillPath,
+		SpillFileBytes(spillPath, len(rawText)),
+		"Narrow your tool query.",
+	)
+	g.mu.Lock()
+	g.cumulativeBytes += len(kept)
+	g.mu.Unlock()
+	return []byte(kept + notice), true
+}
+
 // ReadSpill reads one bounded continuation slice from this operation's spill.
 // The operation-scoped directory and scope token prevent cross-operation reads.
 func (g *proxyOutputGuard) ReadSpill(spillID string, offset, maxBytes int) (SpillChunk, error) {
