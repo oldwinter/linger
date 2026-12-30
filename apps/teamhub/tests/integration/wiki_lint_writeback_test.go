@@ -27,7 +27,7 @@ func TestPersonalWikiLintWarningsWritebackPersistenceAndGuards(t *testing.T) {
 	original := []byte("---\n{\n  \"type\": \"Project\",\n  \"title\": \"Alpha\",\n  \"publish\": false,\n  \"generated\": {\n    \"by\": \"linger-llm-wiki/1\",\n    \"model\": \"claude-sonnet-4-6\"\n  }\n}\n---\n\n# Alpha\n\nShips May 1 and July 9.\n")
 	origDigest := sha256.Sum256(original)
 	origSHA := hex.EncodeToString(origDigest[:])
-	origObjectKey := "object_wikilint000000000000000000000001"
+	origObjectKey := "object_00000000000000000000000000000001"
 	if _, _, err := objects.PutIfAbsent(ctx, origObjectKey, bytes.NewReader(original), int64(len(original)), origDigest); err != nil {
 		t.Fatal(err)
 	}
