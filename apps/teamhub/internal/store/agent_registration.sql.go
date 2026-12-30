@@ -538,7 +538,7 @@ func (q *Queries) GetActiveAgentRegistrationByExternalID(ctx context.Context, ag
 const getActiveAgentRegistrationForAdmission = `-- name: GetActiveAgentRegistrationForAdmission :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at
+       created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,visibility_scope,agent_type,created_at,updated_at
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2 AND status='active'
 FOR SHARE
@@ -550,24 +550,26 @@ type GetActiveAgentRegistrationForAdmissionParams struct {
 }
 
 type GetActiveAgentRegistrationForAdmissionRow struct {
-	ActorID                string             `json:"actor_id"`
-	TenantID               string             `json:"tenant_id"`
-	AgentManagementID      pgtype.Text        `json:"agent_management_id"`
-	Status                 string             `json:"status"`
-	Description            string             `json:"description"`
-	AvatarKey              pgtype.Text        `json:"avatar_key"`
-	ConfigurationRevision  int64              `json:"configuration_revision"`
-	Instructions           string             `json:"instructions"`
-	RuntimeModel           string             `json:"runtime_model"`
-	RuntimeReasoningEffort pgtype.Text        `json:"runtime_reasoning_effort"`
-	ComputerID             pgtype.Text        `json:"computer_id"`
-	LocalRuntimeType       pgtype.Text        `json:"local_runtime_type"`
-	WorkspaceGrantID       pgtype.Text        `json:"workspace_grant_id"`
-	CreatedByActorID       string             `json:"created_by_actor_id"`
-	VisibilityScope        string             `json:"visibility_scope"`
-	AgentType              string             `json:"agent_type"`
-	CreatedAt              pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	ActorID                  string             `json:"actor_id"`
+	TenantID                 string             `json:"tenant_id"`
+	AgentManagementID        pgtype.Text        `json:"agent_management_id"`
+	Status                   string             `json:"status"`
+	Description              string             `json:"description"`
+	AvatarKey                pgtype.Text        `json:"avatar_key"`
+	ConfigurationRevision    int64              `json:"configuration_revision"`
+	Instructions             string             `json:"instructions"`
+	RuntimeModel             string             `json:"runtime_model"`
+	RuntimeReasoningEffort   pgtype.Text        `json:"runtime_reasoning_effort"`
+	ComputerID               pgtype.Text        `json:"computer_id"`
+	LocalRuntimeType         pgtype.Text        `json:"local_runtime_type"`
+	WorkspaceGrantID         pgtype.Text        `json:"workspace_grant_id"`
+	CreatedByActorID         string             `json:"created_by_actor_id"`
+	RepresentedHumanActorID  pgtype.Text        `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID pgtype.Text        `json:"user_artifact_owner_actor_id"`
+	VisibilityScope          string             `json:"visibility_scope"`
+	AgentType                string             `json:"agent_type"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) GetActiveAgentRegistrationForAdmission(ctx context.Context, arg GetActiveAgentRegistrationForAdmissionParams) (GetActiveAgentRegistrationForAdmissionRow, error) {
@@ -588,6 +590,8 @@ func (q *Queries) GetActiveAgentRegistrationForAdmission(ctx context.Context, ar
 		&i.LocalRuntimeType,
 		&i.WorkspaceGrantID,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.VisibilityScope,
 		&i.AgentType,
 		&i.CreatedAt,

@@ -33,11 +33,13 @@ func (s *Service) RoomCompactionTarget(ctx context.Context, accountID, roomID, a
 	if err != nil {
 		return target, err
 	}
-	reg, err := s.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{ActorID: actorID, TenantID: room.TenantID})
+	reg, err := s.queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{ActorID: actorID, TenantID: room.TenantID})
 	if err != nil {
 		return target, err
 	}
-	if reg.Status != "active" || reg.CreatedByActorID != human.ID || reg.AgentManagementID.String == "" {
+	if reg.Status != "active" ||
+		store.EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != human.ID ||
+		reg.AgentManagementID.String == "" {
 		return target, pgx.ErrNoRows
 	}
 	// Use the same model resolution as the gauge, including the latest

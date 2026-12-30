@@ -366,13 +366,29 @@ func ValidateMountRoot(rawPath string, opts ...MountValidationOptions) (string, 
 	if !filepath.IsAbs(rawPath) {
 		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be an absolute directory path.", http.StatusBadRequest)
 	}
-	if err := checkPolicyPath(rawPath, opt); err != nil {
+	cleanedRaw := filepath.Clean(rawPath)
+	if err := checkPolicyPath(cleanedRaw, opt); err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(rawPath)
+	linfo, lerr := os.Lstat(cleanedRaw)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return "", newVaultError(ErrCodeInvalidPath, "Vault directory does not exist.", http.StatusBadRequest)
+		}
+		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(lerr, "Cannot inspect vault directory"), http.StatusBadRequest)
+	}
+	directLink := isMountEntryLinkOrReparse(cleanedRaw, linfo)
+	if !directLink && !linfo.IsDir() {
+		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be a directory.", http.StatusBadRequest)
+	}
+
+	resolved, err := filepath.EvalSymlinks(cleanedRaw)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", newVaultError(ErrCodeInvalidPath, "Vault directory does not exist.", http.StatusBadRequest)
+		}
+		if directLink && errors.Is(err, os.ErrPermission) {
+			return "", newVaultError(ErrCodeSensitivePath, "Refusing to mount a symlink, junction, or reparse point directory as a vault.", http.StatusForbidden)
 		}
 		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot resolve vault directory"), http.StatusBadRequest)
 	}
@@ -380,12 +396,47 @@ func ValidateMountRoot(rawPath string, opts ...MountValidationOptions) (string, 
 	if err := checkPolicyPath(resolved, opt); err != nil {
 		return "", err
 	}
-	info, err := os.Stat(resolved)
+
+	finalPath, finalErr := resolveFinalMountRootPath(cleanedRaw)
+	if finalErr != nil {
+		if directLink {
+			return "", newVaultError(ErrCodeSensitivePath, "Refusing to mount a symlink, junction, or reparse point directory as a vault.", http.StatusForbidden)
+		}
+		if errors.Is(finalErr, os.ErrNotExist) {
+			return "", newVaultError(ErrCodeInvalidPath, "Vault directory does not exist.", http.StatusBadRequest)
+		}
+		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(finalErr, "Cannot resolve vault directory"), http.StatusBadRequest)
+	}
+	if finalPath != "" {
+		if strings.HasPrefix(finalPath, `\\`) || strings.HasPrefix(finalPath, "//") {
+			return "", newVaultError(ErrCodeInvalidPath, "Network UNC paths are not allowed for local vaults.", http.StatusBadRequest)
+		}
+		finalPath = filepath.Clean(finalPath)
+		if err := checkPolicyPath(finalPath, opt); err != nil {
+			return "", err
+		}
+		resolved = finalPath
+	}
+
+	if directLink {
+		return "", newVaultError(ErrCodeSensitivePath, "Refusing to mount a symlink, junction, or reparse point directory as a vault.", http.StatusForbidden)
+	}
+	if err := rejectMountAncestorsLinkOrReparse(cleanedRaw); err != nil {
+		return "", err
+	}
+
+	info, err := os.Lstat(resolved)
 	if err != nil {
 		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot inspect vault directory"), http.StatusBadRequest)
 	}
+	if isMountEntryLinkOrReparse(resolved, info) {
+		return "", newVaultError(ErrCodeSensitivePath, "Refusing to mount a symlink, junction, or reparse point directory as a vault.", http.StatusForbidden)
+	}
 	if !info.IsDir() {
 		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be a directory.", http.StatusBadRequest)
+	}
+	if _, err := captureVerifiedRootIdentity(resolved, opt); err != nil {
+		return "", err
 	}
 	return resolved, nil
 }
@@ -580,8 +631,8 @@ func ValidateWritableSubpath(rootReal, rawSubpath string) (string, error) {
 		if lerr != nil {
 			return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(lerr, "Cannot inspect writable subpath"), http.StatusBadRequest)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", newVaultError(ErrCodeSymlinkEscape, "Writable inbox subpath must not contain symlinks.", http.StatusForbidden)
+		if isMountEntryLinkOrReparse(cur, info) {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Writable inbox subpath must not contain symlinks or reparse points.", http.StatusForbidden)
 		}
 		if !info.IsDir() {
 			return "", newVaultError(ErrCodeInvalidPath, "Writable inbox subpath must be a directory.", http.StatusBadRequest)
@@ -597,140 +648,200 @@ func DetectObsidianVault(rootReal string) (bool, string) {
 	if vaultName == "" || vaultName == "." || vaultName == string(filepath.Separator) {
 		vaultName = "Vault"
 	}
-	info, err := os.Lstat(filepath.Join(rootReal, ".obsidian"))
+	obsidianPath := filepath.Join(rootReal, ".obsidian")
+	info, err := os.Lstat(obsidianPath)
 	if err != nil {
 		return false, vaultName
 	}
-	return info.IsDir() && info.Mode()&os.ModeSymlink == 0, vaultName
+	return info.IsDir() && !isMountEntryLinkOrReparse(obsidianPath, info), vaultName
 }
 
 func excludedPathError() error {
 	return newVaultError(ErrCodeSensitivePath, "This vault path is excluded.", http.StatusForbidden)
 }
 
-// SafeResolveFile verifies that relPath refers to an existing regular Markdown
-// file strictly inside rootReal without following any symlink outside rootReal.
-func SafeResolveFile(rootReal, relPath string, exclude ...string) (string, string, error) {
-	normRel, err := ValidateRelativePath(relPath)
+func safeOpenFileInVerifiedRoot(
+	rootReal string,
+	expectedID rootDirIdentity,
+	policyOpt *MountValidationOptions,
+	relPath string,
+	exclude []string,
+) (root *os.Root, f *os.File, finfo os.FileInfo, normRel, realTarget string, err error) {
+	normRel, err = ValidateRelativePath(relPath)
 	if err != nil {
-		return "", "", err
+		return nil, nil, nil, "", "", err
 	}
 	if excluded(normRel, exclude) {
-		return "", "", excludedPathError()
+		return nil, nil, nil, "", "", excludedPathError()
 	}
 	if !IsMarkdownFile(path.Base(normRel)) {
-		return "", "", newVaultError(ErrCodeInvalidPath, "Only Markdown (.md / .markdown) files are accessible.", http.StatusBadRequest)
+		return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, "Only Markdown (.md / .markdown) files are accessible.", http.StatusBadRequest)
 	}
-	// Walk every path component under rootReal using Lstat to block symlink hops.
-	cur := rootReal
+	if policyOpt == nil {
+		defaultOpt := MountValidationOptions{}
+		policyOpt = &defaultOpt
+	}
+	expectedCanon := ""
+	if expectedID.valid {
+		expectedCanon = filepath.Clean(rootReal)
+	}
+	root, canonicalRoot, _, err := openVerifiedVaultRoot(rootReal, rootVerifyConfig{
+		expectedCanonical: expectedCanon,
+		expectedID:        expectedID,
+		policyOpt:         policyOpt,
+	})
+	if err != nil {
+		return nil, nil, nil, "", "", err
+	}
+	closeRoot := func() {
+		_ = root.Close()
+	}
+
+	// Walk every path component strictly inside the verified opened *os.Root handle.
+	var prefix string
 	var lastInfo os.FileInfo
-	for _, seg := range strings.Split(normRel, "/") {
-		cur = filepath.Join(cur, seg)
-		info, lerr := os.Lstat(cur)
+	segs := strings.Split(normRel, "/")
+	for i, seg := range segs {
+		prefix = path.Join(prefix, seg)
+		info, lerr := root.Lstat(prefix)
 		if errors.Is(lerr, os.ErrNotExist) {
-			return "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
+			closeRoot()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
 		}
 		if lerr != nil {
-			return "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(lerr, "Cannot inspect vault note"), http.StatusBadRequest)
+			closeRoot()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(lerr, "Cannot inspect vault note"), http.StatusBadRequest)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", "", newVaultError(ErrCodeSymlinkEscape, "Symlinks inside local vaults are blocked.", http.StatusForbidden)
+		if isFileInfoLinkOrReparse(info) {
+			closeRoot()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, "Symlinks and reparse points inside local vaults are blocked.", http.StatusForbidden)
+		}
+		if i < len(segs)-1 && !info.IsDir() {
+			closeRoot()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, "Vault path prefix must be a directory.", http.StatusBadRequest)
 		}
 		lastInfo = info
 	}
 	if lastInfo == nil || !lastInfo.Mode().IsRegular() {
-		return "", "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
+		closeRoot()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
 	}
-	realTarget, err := filepath.EvalSymlinks(cur)
+
+	f, err = root.Open(normRel)
 	if err != nil {
-		return "", "", newVaultError(ErrCodeSymlinkEscape, "Cannot verify canonical path of vault note.", http.StatusForbidden)
+		closeRoot()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil, "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
+		}
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Refused to open vault note"), http.StatusForbidden)
+	}
+	closeAll := func() {
+		_ = f.Close()
+		_ = root.Close()
+	}
+
+	finfo, err = f.Stat()
+	if err != nil {
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot stat vault note"), http.StatusBadRequest)
+	}
+	if !finfo.Mode().IsRegular() {
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
+	}
+	if !singleLinkFile(f) {
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, "Hard-linked files inside local vaults are blocked.", http.StatusForbidden)
+	}
+	if err := verifyOpenedFileFinalPath(f, canonicalRoot); err != nil {
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, "Resolved file path escapes mounted vault root.", http.StatusForbidden)
+	}
+
+	targetPath := filepath.Join(canonicalRoot, filepath.FromSlash(normRel))
+	realTarget, err = filepath.EvalSymlinks(targetPath)
+	if err != nil {
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, "Cannot verify canonical path of vault note.", http.StatusForbidden)
 	}
 	realTarget = filepath.Clean(realTarget)
-	canonRel, ok := relativePathWithinRootFold(rootReal, realTarget, isCaseInsensitiveHostOS())
+	canonRel, ok := relativePathWithinRootFold(canonicalRoot, realTarget, isCaseInsensitiveHostOS())
 	if !ok {
-		return "", "", newVaultError(ErrCodeSymlinkEscape, "Resolved file path escapes mounted vault root.", http.StatusForbidden)
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, "Resolved file path escapes mounted vault root.", http.StatusForbidden)
 	}
 	if excluded(canonRel, exclude) {
-		return "", "", excludedPathError()
+		closeAll()
+		return nil, nil, nil, "", "", excludedPathError()
 	}
 	if isSensitiveVaultPath(canonRel) {
-		return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
 	}
 	for _, seg := range strings.Split(canonRel, "/") {
 		trimmed := strings.TrimSpace(seg)
 		winTrimmed := strings.TrimRight(trimmed, ". ")
 		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
-			return "", "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
+			closeAll()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
 		}
 		if isWindowsReservedDeviceName(seg) {
-			return "", "", newVaultError(ErrCodeInvalidPath, "Reserved Windows device names are not allowed in vault paths.", http.StatusBadRequest)
+			closeAll()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeInvalidPath, "Reserved Windows device names are not allowed in vault paths.", http.StatusBadRequest)
 		}
 		if isSensitiveVaultPath(seg) || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
-			return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
+			closeAll()
+			return nil, nil, nil, "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
 		}
 	}
-	root, err := os.OpenRoot(rootReal)
-	if err != nil {
-		return "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
+	if statTarget, serr := os.Lstat(realTarget); serr != nil || isMountEntryLinkOrReparse(realTarget, statTarget) || !os.SameFile(finfo, statTarget) {
+		closeAll()
+		return nil, nil, nil, "", "", newVaultError(ErrCodeSymlinkEscape, "Vault target changed while resolving.", http.StatusForbidden)
 	}
-	defer root.Close()
-	f, err := root.Open(normRel)
+	return root, f, finfo, normRel, realTarget, nil
+}
+
+func safeResolveFileVerified(
+	rootReal string,
+	expectedID rootDirIdentity,
+	policyOpt *MountValidationOptions,
+	relPath string,
+	exclude ...string,
+) (string, string, error) {
+	root, f, _, normRel, realTarget, err := safeOpenFileInVerifiedRoot(rootReal, expectedID, policyOpt, relPath, exclude)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
-		}
-		return "", "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Refused to open vault note"), http.StatusForbidden)
+		return "", "", err
 	}
-	finfo, ferr := f.Stat()
-	singleLink := ferr == nil && finfo.Mode().IsRegular() && openedFileSingleLink(f, finfo)
 	_ = f.Close()
-	if ferr != nil {
-		return "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(ferr, "Cannot stat vault note"), http.StatusBadRequest)
-	}
-	if !finfo.Mode().IsRegular() {
-		return "", "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
-	}
-	if !singleLink {
-		return "", "", newVaultError(ErrCodeSymlinkEscape, "Hard links inside local vaults are blocked.", http.StatusForbidden)
-	}
+	_ = root.Close()
 	return normRel, realTarget, nil
 }
 
-// SafeReadFile reads a bounded UTF-8 Markdown file strictly inside rootReal
-// using Go's kernel-confined os.OpenRoot.
-func SafeReadFile(rootReal, relPath string, maxBytes int64, exclude ...string) ([]byte, string, error) {
+// SafeResolveFile verifies that relPath refers to an existing regular single-link
+// Markdown file strictly inside a verified opened rootReal handle without
+// following any symlink, junction, or reparse point.
+func SafeResolveFile(rootReal, relPath string, exclude ...string) (string, string, error) {
+	return safeResolveFileVerified(rootReal, rootDirIdentity{}, nil, relPath, exclude...)
+}
+
+func safeReadFileVerified(
+	rootReal string,
+	expectedID rootDirIdentity,
+	policyOpt *MountValidationOptions,
+	relPath string,
+	maxBytes int64,
+	exclude ...string,
+) ([]byte, string, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxNoteFileBytes
 	}
-	normRel, _, err := SafeResolveFile(rootReal, relPath, exclude...)
+	root, f, info, normRel, _, err := safeOpenFileInVerifiedRoot(rootReal, expectedID, policyOpt, relPath, exclude)
 	if err != nil {
 		return nil, "", err
 	}
-	root, err := os.OpenRoot(rootReal)
-	if err != nil {
-		return nil, "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
-	}
 	defer root.Close()
-
-	f, err := root.Open(normRel)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
-		}
-		return nil, "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Refused to open vault note"), http.StatusForbidden)
-	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		return nil, "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot stat vault note"), http.StatusBadRequest)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
-	}
-	if !openedFileSingleLink(f, info) {
-		return nil, "", newVaultError(ErrCodeSymlinkEscape, "Hard links inside local vaults are blocked.", http.StatusForbidden)
-	}
 	if info.Size() > maxBytes {
 		return nil, "", newVaultError(ErrCodeFileTooLarge, fmt.Sprintf("Vault note exceeds %d bytes.", maxBytes), http.StatusRequestEntityTooLarge)
 	}
@@ -745,4 +856,10 @@ func SafeReadFile(rootReal, relPath string, maxBytes int64, exclude ...string) (
 		return nil, "", newVaultError(ErrCodeBinaryFile, "Binary or non-UTF-8 files are not readable as vault notes.", http.StatusUnsupportedMediaType)
 	}
 	return data, normRel, nil
+}
+
+// SafeReadFile reads a bounded UTF-8 Markdown file strictly inside a verified
+// opened os.Root handle with single-link enforcement and zero path reopen TOCTOU.
+func SafeReadFile(rootReal, relPath string, maxBytes int64, exclude ...string) ([]byte, string, error) {
+	return safeReadFileVerified(rootReal, rootDirIdentity{}, nil, relPath, maxBytes, exclude...)
 }

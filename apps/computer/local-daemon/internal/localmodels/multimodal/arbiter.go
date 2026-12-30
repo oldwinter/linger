@@ -456,6 +456,8 @@ func (c *OMLXLLMController) LoadedModels(ctx context.Context) ([]LoadedModelInfo
 		}
 	}
 	if embProv, ok := c.backend.(omlxEmbeddingModelsProvider); ok {
+		auxServedPinned, _ := c.backend.(interface{ IsAuxiliaryServedModelPinned(string) bool })
+		auxPinnedBackend, _ := c.backend.(localmodels.AuxiliaryPinnedModelBackend)
 		for _, em := range embProv.EmbeddingModels() {
 			state := strings.TrimSpace(em.State)
 			if state != "" && state != "loaded" {
@@ -472,16 +474,18 @@ func (c *OMLXLLMController) LoadedModels(ctx context.Context) ([]LoadedModelInfo
 				continue
 			}
 			seen[id] = struct{}{}
-			memBytes := localmodels.EstimateEmbeddingMemoryBytes(em)
-			if memBytes == 0 && len(searchDirs) > 0 {
-				memBytes = localmodels.EstimateLocalModelDiskBytes(searchDirs, localmodels.DiskFootprintCandidateNames(em.ServedModel, id)...)
-			}
-			if memBytes == 0 {
-				memBytes = localmodels.DefaultAuxiliaryModelFallbackBytes
-			}
+			memBytes := localmodels.EstimateAuxiliaryModelFootprint(c.backend, em, searchDirs, true)
 			_, isPinned := c.pinnedIDs[id]
-			if !isPinned && pinnedBackend != nil {
-				isPinned = pinnedBackend.IsModelPinned(id) || (strings.TrimSpace(em.ServedModel) != "" && pinnedBackend.IsModelPinned(em.ServedModel))
+			if !isPinned {
+				served := strings.TrimSpace(em.ServedModel)
+				switch {
+				case auxServedPinned != nil && served != "":
+					isPinned = auxServedPinned.IsAuxiliaryServedModelPinned(served)
+				case auxPinnedBackend != nil:
+					isPinned = (served != "" && auxPinnedBackend.IsAuxiliaryModelPinned(served)) || auxPinnedBackend.IsAuxiliaryModelPinned(id)
+				case pinnedBackend != nil:
+					isPinned = pinnedBackend.IsModelPinned(id) || (served != "" && pinnedBackend.IsModelPinned(served))
+				}
 			}
 			out = append(out, LoadedModelInfo{
 				ID:          id,
@@ -613,9 +617,6 @@ func (c *SnapshotLLMController) LoadedModels(_ context.Context) ([]LoadedModelIn
 			isPinned := aux.Pinned
 			if !isPinned {
 				_, isPinned = c.pinnedIDs[id]
-			}
-			if !isPinned && c.pinnedFn != nil && id != "" {
-				isPinned = c.pinnedFn(id)
 			}
 			out = append(out, LoadedModelInfo{
 				ID:          id,
@@ -1542,8 +1543,12 @@ func normalizeLeaseKeys(keys []string) []string {
 		out = append(out, k)
 	}
 	for _, raw := range keys {
-		addKey(raw)
-		if norm := localmodels.NormalizeOMLXModelID(raw); norm != "" {
+		trimmed := strings.TrimSpace(raw)
+		addKey(trimmed)
+		if localmodels.IsRoleQualifiedLeaseKey(trimmed) {
+			continue
+		}
+		if norm := localmodels.NormalizeOMLXModelID(trimmed); norm != "" {
 			addKey(norm)
 		}
 	}

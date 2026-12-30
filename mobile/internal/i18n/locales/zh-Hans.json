@@ -2802,5 +2802,9 @@
   "companion.status.plan": "当前方案",
   "companion.status.last_synced": "最近同步时间",
   "companion.status.cloud_snapshots": "云端快照数",
-  "companion.status.route_diagnostics": "中继路由诊断"
+  "companion.status.route_diagnostics": "中继路由诊断",
+  "state.err.target_computer_offline": "所选电脑当前离线，草稿已保留。可等待重连或手动改选目标电脑。",
+  "state.err.target_computer_unavailable": "这台电脑已取消配对或无权访问。草稿已保留，请改选电脑。",
+  "state.err.target_computer_mismatch": "当前助手在另一台电脑上运行。请选择助手所在的电脑后再发送。",
+  "state.toast.target_computer_outbox_paused": "所选电脑不可用，待发送消息已暂停并保留草稿，请确认目标电脑后再试。"
 }

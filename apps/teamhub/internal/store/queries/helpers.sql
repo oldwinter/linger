@@ -434,7 +434,7 @@ LEFT JOIN rooms direct_room
  AND direct_room.deletion_started_at IS NULL
  AND direct_room.deleted_at IS NULL
 WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
-  AND registration.created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type = 'general'
   AND registration.actor_id <> sqlc.arg(exclude_actor_id)::text
@@ -692,7 +692,7 @@ LEFT JOIN rooms direct_room
  AND direct_room.deletion_started_at IS NULL
  AND direct_room.deleted_at IS NULL
 WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
-  AND registration.created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type = 'general'
 ORDER BY registration.updated_at DESC, registration.actor_id ASC
@@ -753,7 +753,7 @@ SELECT computer_id,
        runtime_reasoning_effort
 FROM agent_registrations
 WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND agent_type = 'anotherme'
   AND status = 'active'
 LIMIT 1;

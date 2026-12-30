@@ -339,7 +339,7 @@ WHERE registration.tenant_id=$1::text
   AND agent.kind='agent'
   AND (
     registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=$3::text OR
+    COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=$3::text OR
     EXISTS (
       SELECT 1
       FROM active_room_members human_membership

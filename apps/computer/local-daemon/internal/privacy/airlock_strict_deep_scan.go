@@ -349,16 +349,9 @@ func isKnownTopLevelProtocolKeyName(key string) bool {
 }
 
 func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
-	raw := num.String()
-	if len(raw) >= 8 && len(raw) <= maxRawJSONNumberScanLen {
-		appendReadOnlyTextSlot(raw, true, slots)
-	}
-	if normalized, ok := normalizeJSONNumberForInspection(raw); ok {
-		appendReadOnlyTextSlot(normalized, true, slots)
-	}
-	if sigFrac, ok := extractSignificantFractionalTail3265(raw); ok {
-		appendReadOnlyTextSlot(sigFrac, true, slots)
-	}
+	emitJSONNumberInspectionStrings3290(num.String(), func(s string) {
+		appendReadOnlyTextSlot(s, true, slots)
+	})
 }
 
 // collectDeepPromptStrings recursively collects text slots across arbitrary
@@ -557,10 +550,12 @@ func collectMediaTypeParametersResilient(raw string, trusted opaqueTokenChecker,
 			appendReadOnlyTextSlot(unescaped, false, slots)
 			appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 		}
-		if broken, changed := lenientPercentDecodeBreakInvalid(valNorm, false); changed && broken != valNorm {
-			appendReadOnlyTextSlot(broken, false, slots)
-			appendDecodedInspectionSlot(broken, true, trusted, slots)
-		}
+		emitInvalidPercentBreakVariants3290(valNorm, false, func(broken string) {
+			if broken != valNorm {
+				appendReadOnlyTextSlot(broken, false, slots)
+				appendDecodedInspectionSlot(broken, true, trusted, slots)
+			}
+		})
 	}
 
 	if _, params, err := mime.ParseMediaType(trimmed); err == nil && len(params) > 0 {
@@ -627,6 +622,12 @@ func collectDataURIParameterSlots(raw string, trusted opaqueTokenChecker, slots 
 				appendReadOnlyTextSlot(unescaped, false, slots)
 				appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 			}
+			emitInvalidPercentBreakVariants3290(valNorm, false, func(broken string) {
+				if broken != valNorm {
+					appendReadOnlyTextSlot(broken, false, slots)
+					appendDecodedInspectionSlot(broken, true, trusted, slots)
+				}
+			})
 		} else {
 			appendReadOnlyTextSlot(tok, false, slots)
 			appendDecodedInspectionSlot(tok, true, trusted, slots)

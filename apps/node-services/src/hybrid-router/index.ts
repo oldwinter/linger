@@ -1,4 +1,32 @@
 export {
+  watchAvailabilityEventFile,
+  type AvailabilityEventFileWatcherHandle,
+  type AvailabilityEventFileWatcherOptions,
+} from "./availability-event-watcher.js";
+export {
+  authorizeAvailabilityEventRequest,
+  AVAILABILITY_EVENT_KINDS,
+  AvailabilityOrderingGuard,
+  DEFAULT_YIELD_LEASE_TTL_MS,
+  isAvailabilityEventKind,
+  isPrivacyAirlockRoutingMode,
+  MAX_AVAILABILITY_EVENT_BODY_BYTES,
+  MAX_YIELD_LEASE_TTL_MS,
+  MIN_YIELD_LEASE_TTL_MS,
+  parseAvailabilityPushEvent,
+  PRIVACY_AIRLOCK_ROUTING_MODES,
+  type AvailabilityEventApplyResult,
+  type AvailabilityEventAuthOptions,
+  type AvailabilityEventKind,
+  type AvailabilityEventListener,
+  type AvailabilityEventSource,
+  type AvailabilityOrderingSnapshot,
+  type AvailabilityPushEventInput,
+  type AvailabilityStaleReason,
+  type PrivacyAirlockRoutingMode,
+  type ValidatedAvailabilityPushEvent,
+} from "./availability-events.js";
+export {
   createHybridRouterApp,
   type HybridRouterRouteServices,
 } from "./routes.js";
@@ -17,6 +45,8 @@ export {
   type HybridRouterRuntimeBridgeOptions,
   type LocalRuntimeAvailabilityPatch,
   type LocalRuntimeAvailabilitySnapshot,
+  type LocalRuntimePrivacyPosture,
+  type ReconcilePolledAvailabilityParams,
   type RunOperationUsageInput,
 } from "./runtime-bridge.js";
 export {
@@ -31,6 +61,28 @@ export {
   type ResolvedCloudPricingRate,
   type SavingsLedgerOptions,
 } from "./savings-ledger.js";
+export {
+  classifyTaskTier,
+  evaluateTaskTierPolicy,
+  isRoutableTaskKind,
+  isTaskCallerPolicy,
+  MAX_TASK_TIER_DECIDE_BODY_BYTES,
+  parseTaskTierDecisionRequest,
+  ROUTABLE_TASK_KINDS,
+  TASK_CALLER_POLICIES,
+  TASK_TIERS,
+  TRIVIAL_BACKGROUND_TASKS,
+  type RoutableTaskKind,
+  type TaskCallerPolicy,
+  type TaskTier,
+  type TaskTierClassificationInput,
+  type TaskTierDecisionReason,
+  type TaskTierExecutionTarget,
+  type TaskTierPolicyInput,
+  type TaskTierPolicyRequestInput,
+  type TaskTierRoutingDecision,
+  type TrivialBackgroundTaskKind,
+} from "./task-tier-policy.js";
 export {
   buildTokenSavingPresetPayload,
   HYBRID_TASK_KINDS,

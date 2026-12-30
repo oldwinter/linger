@@ -233,6 +233,7 @@ type AppStore struct {
 	testBeforeSupersededErrLock func()
 	testBeforeCacheUpsert       func(roomID string)
 	testBeforeOnlineMessagePost func(roomID string)
+	testUpdateOutboxPayloadHook func(ctx context.Context, cs *cache.Store, id int64, payload any) error
 	roomCatchupRetryBaseDelay   time.Duration
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
@@ -295,6 +296,8 @@ type AppStore struct {
 	pocketNotes          []api.PocketNote
 	documents            []api.Document
 	computers            []api.LocalComputer
+	computersLoaded      bool
+	pausedTargetOutbox   map[int64]pausedOutboxMarker
 	localModels          *api.LocalModelsView
 	cacheStats           cache.CacheStats
 	offlineViewingCache  bool

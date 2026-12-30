@@ -13,10 +13,14 @@ WHERE work_item_acceptance.reviewer_actor_id=EXCLUDED.reviewer_actor_id
 
 -- name: IsAcceptanceSponsor :one
 SELECT EXISTS (SELECT 1 FROM agent_registrations
- WHERE tenant_id=$1 AND actor_id=$2 AND created_by_actor_id=$3 AND status='active');
+ WHERE tenant_id=$1 AND actor_id=$2
+   AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)=sqlc.arg(sponsor_actor_id)::text
+   AND status='active');
 
 -- name: ListAcceptanceAgents :many
-SELECT actor.id, actor.display_name, registration.created_by_actor_id, registration.status
+SELECT actor.id, actor.display_name,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS effective_owner_actor_id,
+       registration.status
 FROM work_item_assignments assignment
 JOIN actors actor ON actor.id=assignment.actor_id AND actor.tenant_id=assignment.tenant_id
 JOIN agent_registrations registration ON registration.actor_id=actor.id AND registration.tenant_id=actor.tenant_id

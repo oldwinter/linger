@@ -250,19 +250,13 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, authCt
 		}
 	}
 
-	encoded, err := json.Marshal(chatPayload)
-	if err != nil {
-		msg := "Failed to encode upstream request."
-		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIResponses, http.StatusInternalServerError, "api_error", "encode_failed", msg)
-		} else {
-			writeSSEErrorEvent(cw, protoOpenAIResponses, http.StatusInternalServerError, "api_error", "encode_failed", msg)
-		}
-		s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusInternalServerError, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+	upCtx, resp, offload, headerTimedOut, handled, err := s.forwardChatOrMeshOffload(
+		upCtx, r.Context(), cancelUpstream, cw, protoOpenAIResponses, sseHeadersSent,
+		prepared, chatPayload, req.Stream, started, "responses", boundary, int64(len(rawBody)),
+	)
+	if handled {
 		return
 	}
-
-	resp, headerTimedOut, err := forwardUpstreamChatRequestWithTimeout(upCtx, cancelUpstream, s.httpClient, model, encoded, s.upstreamIdleTimeout)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
@@ -288,6 +282,9 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, authCt
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if offload != nil {
+		defer offload.Close()
+	}
 	omlxAbort := newOMLXStreamAbort(upCtx, s.httpClient, model, resp)
 	defer omlxAbort.Disarm()
 
@@ -1441,6 +1438,7 @@ func (s *Service) streamResponsesFromChatSSE(
 
 	// Check failure BEFORE finalizing open/partial items so truncated tool calls
 	// or mid-stream upstream errors are NEVER announced as completed!
+	offload := activeMeshOffloadFromContext(upCtx)
 	if streamErr != nil {
 		state := "failed"
 		status := http.StatusBadGateway
@@ -1452,6 +1450,10 @@ func (s *Service) streamResponsesFromChatSSE(
 		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
+		}
+		if offload != nil {
+			s.finishOffloadedStreamError(clientCtx, offload, cw, started, "responses", modelID, boundary, status, firstTokenAt, promptTok, compTok, reqBytes)
+			return
 		}
 		if state != "cancelled" {
 			sort.Slice(completedItems, func(i, j int) bool {
@@ -1475,6 +1477,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		s.recordRequestMetric(started, "responses", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
 		return
 	}
+	offload.RecordSuccess(s.now())
 
 	// Clean [DONE] completion: flush remaining <think> buffer & close open items.
 	finalItemStatus := "completed"

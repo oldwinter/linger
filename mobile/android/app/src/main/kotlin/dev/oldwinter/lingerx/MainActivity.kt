@@ -2750,6 +2750,8 @@ private fun RenderRoomChatDestination(
             onConfirmDirectReply = { replyId -> viewModel.confirmSendPendingDirectReply(replyId) },
             onDiscardDirectReply = { replyId -> viewModel.discardPendingDirectReply(replyId) },
             replyTarget = if (writable) state.replyTargetsByRoom[roomId] else null,
+            hasActiveInlineQuotes = writable && roomId in state.roomsWithInlineQuotes,
+            workspaceScopeKey = state.identityKey().toString(),
             retractedNotice = state.retractedNoticesByRoom[roomId],
             onQuoteReplyMessage = if (writable) {
                 { msg -> viewModel.stageReplyQuote(roomId, msg) }
@@ -2758,6 +2760,15 @@ private fun RenderRoomChatDestination(
             },
             onClearReplyTarget = { viewModel.clearReplyQuote(roomId) },
             onDismissRetractedNotice = { viewModel.dismissRetractedQuoteNotice(roomId) },
+            targetComputers = state.targetComputers,
+            targetComputersLoaded = state.targetComputersLoaded,
+            selectedTargetComputerId = if (writable) state.targetComputerByRoom[roomId] ?: detail.draftTargetComputerId.takeIf(String::isNotBlank) else null,
+            targetComputerErrorCode = state.targetComputerErrorByRoom[roomId],
+            targetComputerNoticeDismissed = roomId in state.targetComputerNoticeDismissedByRoom,
+            onSelectTargetComputer = { computerId -> viewModel.selectTargetComputer(roomId, computerId) },
+            onDismissTargetComputerNotice = { viewModel.dismissTargetComputerNotice(roomId) },
+            onRefreshTargetComputers = { viewModel.refreshTargetComputers() },
+            onRetryTargetComputer = { viewModel.revalidateTargetComputerOutbox(roomId) },
             onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,

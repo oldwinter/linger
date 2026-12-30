@@ -2802,5 +2802,9 @@
   "companion.status.plan": "Plan",
   "companion.status.last_synced": "Last synced",
   "companion.status.cloud_snapshots": "Cloud snapshots",
-  "companion.status.route_diagnostics": "Relay & Route Diagnostics"
+  "companion.status.route_diagnostics": "Relay & Route Diagnostics",
+  "state.err.target_computer_offline": "The selected computer is offline. Your draft is saved. Wait for it to reconnect or choose another computer.",
+  "state.err.target_computer_unavailable": "This computer is no longer paired or accessible. Your draft is safe. Choose another computer.",
+  "state.err.target_computer_mismatch": "This Agent runs on a different computer. Choose its computer to send this draft.",
+  "state.toast.target_computer_outbox_paused": "Queued message paused because the selected computer is unavailable. Review your draft before retrying."
 }

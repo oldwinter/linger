@@ -953,6 +953,8 @@ func presetUnsupportedFieldMatchesAttempted(existing, attempted ModelPreset, fie
 		return existing.LoRAAdapter == attempted.LoRAAdapter
 	case "moe_offload_enabled":
 		return equalBoolPtr(existing.MoEOffloadEnabled, attempted.MoEOffloadEnabled)
+	case "idle_ttl_seconds":
+		return equalInt64Ptr(existing.IdleTTLSeconds, attempted.IdleTTLSeconds)
 	case "additional_aliases":
 		return equalStringSlices(existing.AdditionalAliases, attempted.AdditionalAliases)
 	default:

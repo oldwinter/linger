@@ -173,6 +173,8 @@ var mobileRoutes = []struct {
 	{"PUT", "/v0/web-search/local-search"},
 	{"GET", "/v0/web-search/site-authorizations"},
 	{"DELETE", "/v0/web-search/site-authorizations/:"},
+	// Read-only paired-computer roster (display metadata, status, and redacted
+	// inventory only; enrollment, credential exchange, and removal stay blocked).
 	{"GET", "/v0/tenants/:/local-computers"},
 	// Tasks and Work Items: in-chat background tasks, task execution and
 	// conversation, and the personal Tasks list, detail and comments.

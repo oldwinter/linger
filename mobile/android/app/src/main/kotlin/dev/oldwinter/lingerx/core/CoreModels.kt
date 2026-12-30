@@ -681,6 +681,7 @@ data class MessageDto(
     @SerialName("card_kind") val cardKind: String? = null,
     val reactions: List<MessageReactionDto> = emptyList(),
     @SerialName("reply_to_message_id") val replyToMessageId: String? = null,
+    @SerialName("target_computer_id") val targetComputerId: String = "",
     val thread: MessageThreadSummaryDto? = null,
     @SerialName("created_at") val createdAt: String = "",
 )
@@ -738,6 +739,7 @@ data class RoomDetailScopeDto(
     @SerialName("has_more") val hasMore: Boolean = false,
     val draft: String = "",
     @SerialName("draft_reply_to_id") val draftReplyToId: String = "",
+    @SerialName("draft_target_computer_id") val draftTargetComputerId: String = "",
     @SerialName("retracted_message_ids") val retractedMessageIds: List<String> = emptyList(),
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
     @SerialName("run_statuses") val runStatuses: List<RoomRunStatusDto> = emptyList(),

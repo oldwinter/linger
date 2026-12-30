@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 // OperationSpillDir computes a deterministic private spill directory under a
@@ -32,6 +34,9 @@ func WriteSpillFile(dir, prefix, label string, seq int, content string, maxBytes
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return ""
 	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
 	var b strings.Builder
 	for _, r := range strings.ToLower(strings.TrimSpace(label)) {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
@@ -52,7 +57,14 @@ func WriteSpillFile(dir, prefix, label string, seq int, content string, maxBytes
 	if maxBytes > 0 && len(capped) > maxBytes {
 		capped = proxyTruncateHead(capped, maxBytes)
 	}
-	if err := os.WriteFile(path, []byte(capped), 0o600); err != nil {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ""
+	}
+	_, writeErr := file.Write([]byte(capped))
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(path)
 		return ""
 	}
 	return path
@@ -61,17 +73,45 @@ func WriteSpillFile(dir, prefix, label string, seq int, content string, maxBytes
 // FormatMaskedOutputNotice produces a deterministic masking notice appended to
 // bounded tool responses across all native runtimes.
 func FormatMaskedOutputNotice(keptBytes, originalBytes int, spillPath, fallbackHint string) string {
+	return FormatMaskedOutputNoticeWithSpill(keptBytes, originalBytes, spillPath, originalBytes, fallbackHint)
+}
+
+// FormatMaskedOutputNoticeWithSpill includes the bounded continuation cursor
+// while retaining the legacy human-readable spill path for existing clients.
+func FormatMaskedOutputNoticeWithSpill(keptBytes, originalBytes int, spillPath string, spillBytes int, fallbackHint string) string {
+	return FormatMaskedOutputNoticeWithCursor(keptBytes, keptBytes, originalBytes, spillPath, spillBytes, fallbackHint)
+}
+
+// FormatMaskedOutputNoticeWithCursor formats a bounded output notice with a continuation offset.
+func FormatMaskedOutputNoticeWithCursor(keptBytes, headBytes, originalBytes int, spillPath string, spillBytes int, fallbackHint string) string {
 	savedTokens := max(1, max(0, originalBytes-keptBytes)/4)
 	if spillPath != "" {
+		if spillBytes < 0 {
+			spillBytes = 0
+		}
+		spillID := spillIDFromPath(spillPath)
+		headBytes = max(0, min(headBytes, spillBytes))
 		return fmt.Sprintf(
-			"\n\n[Output masked by Linger guard: kept %d of %d bytes (~%d tokens saved). Full output saved to: %s]",
-			keptBytes, originalBytes, savedTokens, spillPath,
+			"\n\n[Output masked by Linger guard: kept %d of %d bytes (~%d tokens saved). Full output saved to: %s. Continuation spill_id=%s total_bytes=%d shown_bytes=%d next_offset=%d. Use tools/read_spill with this spill_id and offset to continue.]",
+			keptBytes, originalBytes, savedTokens, spillPath, spillID, spillBytes, keptBytes, headBytes,
 		)
 	}
 	return fmt.Sprintf(
 		"\n\n[Output masked by Linger guard: kept %d of %d bytes (~%d tokens saved). %s]",
 		keptBytes, originalBytes, savedTokens, fallbackHint,
 	)
+}
+
+// SpillFileBytes returns the actual persisted size, which may be lower than
+// the source size when the 4 MiB spill ceiling protects disk usage.
+func SpillFileBytes(path string, fallback int) int {
+	if path == "" {
+		return fallback
+	}
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() >= 0 {
+		return int(info.Size())
+	}
+	return fallback
 }
 
 // HeadTailExcerpt preserves a 70/30 UTF-8-safe head and tail excerpt bounded
@@ -100,14 +140,23 @@ type proxyOutputGuard struct {
 	spillCreated    bool
 	cumulativeBytes int
 	spillSeq        int
+	contextWindow   int
+	spillScope      string
+	ownedSpills     map[string]struct{}
 }
 
 func newProxyOutputGuard(spillDir string) *proxyOutputGuard {
+	return newProxyOutputGuardForContext(spillDir, 0, "")
+}
+
+func newProxyOutputGuardForContext(spillDir string, contextWindow int, scope string) *proxyOutputGuard {
 	return &proxyOutputGuard{
-		maxBytes:        proxyToolOutputMaxBytes,
-		tightMaxBytes:   proxyToolOutputTightMaxBytes,
+		maxBytes:        native.ToolOutputByteLimit(contextWindow),
+		tightMaxBytes:   max(proxyToolOutputTightMaxBytes, native.ToolOutputByteLimit(contextWindow)/2),
 		cumulativeLimit: proxyToolOutputCumulativeCap,
 		spillDir:        strings.TrimSpace(spillDir),
+		contextWindow:   contextWindow,
+		spillScope:      scope,
 	}
 }
 
@@ -118,10 +167,18 @@ func (g *proxyOutputGuard) close() {
 	g.mu.Lock()
 	dir := g.spillDir
 	created := g.spillCreated
+	owned := make([]string, 0, len(g.ownedSpills))
+	for path := range g.ownedSpills {
+		owned = append(owned, path)
+	}
+	g.ownedSpills = nil
 	g.spillCreated = false
 	g.mu.Unlock()
 	if created && dir != "" {
 		_ = os.RemoveAll(dir)
+	}
+	for _, path := range owned {
+		UnregisterSpillOwner(path)
 	}
 }
 
@@ -183,6 +240,8 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 	copy(maskedItems, items)
 	remaining := limit
 	keptTotal := 0
+	headTotal := 0
+	seenTruncation := false
 	lastIdx := textIndices[len(textIndices)-1]
 	for pos, idx := range textIndices {
 		orig := items[idx].(map[string]any)
@@ -191,13 +250,23 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 			cloned[k] = v
 		}
 		text := orig["text"].(string)
+		if !seenTruncation && pos > 0 {
+			headTotal += 2
+		}
 		share := remaining / (len(textIndices) - pos)
 		if share < 256 && remaining > 0 {
 			share = remaining
 		}
 		kept := text
 		if len(text) > share {
-			kept = HeadTailExcerpt(text, share)
+			var headBytes int
+			kept, headBytes = HeadTailExcerptWithHeadBytes(text, share)
+			if !seenTruncation {
+				headTotal += headBytes
+				seenTruncation = true
+			}
+		} else if !seenTruncation {
+			headTotal += len(kept)
 		}
 		remaining -= len(kept)
 		if remaining < 0 {
@@ -205,7 +274,7 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 		}
 		keptTotal += len(kept)
 		if idx == lastIdx {
-			kept += FormatMaskedOutputNotice(keptTotal, totalTextBytes, spillPath, "Narrow your tool query.")
+			kept += FormatMaskedOutputNoticeWithCursor(keptTotal, headTotal, totalTextBytes, spillPath, SpillFileBytes(spillPath, totalTextBytes), "Narrow your tool query.")
 		}
 		cloned["text"] = kept
 		maskedItems[idx] = cloned
@@ -235,28 +304,51 @@ func (g *proxyOutputGuard) writeSpill(serverName, content string) string {
 
 	path := WriteSpillFile(dir, "mcp", serverName, seq, content, proxyToolOutputSpillMaxBytes)
 	if path != "" {
+		RegisterSpillOwner(path, g.spillScope)
 		g.mu.Lock()
 		g.spillCreated = true
+		if g.ownedSpills == nil {
+			g.ownedSpills = make(map[string]struct{})
+		}
+		g.ownedSpills[path] = struct{}{}
 		g.mu.Unlock()
 	}
 	return path
 }
 
+// ReadSpill reads one bounded continuation slice from this operation's spill.
+// The operation-scoped directory and scope token prevent cross-operation reads.
+func (g *proxyOutputGuard) ReadSpill(spillID string, offset, maxBytes int) (SpillChunk, error) {
+	if g == nil {
+		return SpillChunk{}, ErrSpillUnavailable
+	}
+	return ReadSpillChunk(g.spillDir, g.spillScope, spillID, offset, maxBytes, g.maxBytes)
+}
+
 func proxyHeadTailExcerpt(text string, limit int) string {
+	excerpt, _ := HeadTailExcerptWithHeadBytes(text, limit)
+	return excerpt
+}
+
+// HeadTailExcerptWithHeadBytes returns the excerpt and the exact contiguous
+// head bytes represented before the omitted middle.
+func HeadTailExcerptWithHeadBytes(text string, limit int) (string, int) {
 	if limit <= 0 {
-		return ""
+		return "", 0
 	}
 	if len(text) <= limit {
-		return text
+		return text, len(text)
 	}
 	const sep = "\n... [middle omitted] ...\n"
 	if limit <= len(sep)+32 {
-		return proxyTruncateHead(text, limit)
+		head := proxyTruncateHead(text, limit)
+		return head, len(head)
 	}
 	usable := limit - len(sep)
 	headLimit := usable * 7 / 10
 	tailLimit := usable - headLimit
-	return proxyTruncateHead(text, headLimit) + sep + proxyTruncateTail(text, tailLimit)
+	head := proxyTruncateHead(text, headLimit)
+	return head + sep + proxyTruncateTail(text, tailLimit), len(head)
 }
 
 func proxyTruncateHead(input string, maxBytes int) string {

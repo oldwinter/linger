@@ -317,7 +317,7 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 	var proxies *mcpproxy.Set
 	if err == nil {
 		proxies, err = d.openOperationMCP(ctx, spec, mcpproxy.OperationIdentity{
-			OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider,
+			OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider, ContextWindow: spec.ContextWindow,
 			BeforeRequest: func(requestCtx context.Context) error {
 				if d.Reconciled() {
 					return requestCtx.Err()

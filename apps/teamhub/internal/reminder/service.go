@@ -1483,10 +1483,10 @@ func authorizeProtectedRoutineUpdateTx(
 		return err
 	}
 	if current.TemplateRoutineKey.Valid && current.TemplateAgentActorID.Valid {
-		if reg, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+		if reg, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
 			ActorID: current.TemplateAgentActorID.String, TenantID: authority.TenantID,
 		}); err == nil {
-			actorCtx.templateSponsor = reg.CreatedByActorID
+			actorCtx.templateSponsor = store.EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID)
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}

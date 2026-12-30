@@ -36,21 +36,25 @@ public struct PersistedDraftQuoteMeta: Codable, Sendable, Equatable {
     public let replyTarget: MessageDTO?
     public let replyToId: String
     public let inlineQuotes: [InlineQuoteProvenance]
+    public let targetComputerId: String
 
     enum CodingKeys: String, CodingKey {
         case replyTarget = "reply_target"
         case replyToId = "reply_to_id"
         case inlineQuotes = "inline_quotes"
+        case targetComputerId = "target_computer_id"
     }
 
     public init(
         replyTarget: MessageDTO? = nil,
         replyToId: String = "",
-        inlineQuotes: [InlineQuoteProvenance] = []
+        inlineQuotes: [InlineQuoteProvenance] = [],
+        targetComputerId: String = ""
     ) {
         self.replyTarget = replyTarget
         self.replyToId = replyToId
         self.inlineQuotes = inlineQuotes
+        self.targetComputerId = targetComputerId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -58,12 +62,14 @@ public struct PersistedDraftQuoteMeta: Codable, Sendable, Equatable {
         self.replyTarget = try? c.decodeIfPresent(MessageDTO.self, forKey: .replyTarget)
         self.replyToId = (try? c.decode(String.self, forKey: .replyToId)) ?? ""
         self.inlineQuotes = (try? c.decode([InlineQuoteProvenance].self, forKey: .inlineQuotes)) ?? []
+        self.targetComputerId = (try? c.decode(String.self, forKey: .targetComputerId)) ?? ""
     }
 
     public var isEmpty: Bool {
         replyTarget == nil
             && replyToId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && inlineQuotes.isEmpty
+            && targetComputerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var effectiveReplyToId: String {

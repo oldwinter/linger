@@ -36,9 +36,10 @@ type inFlightSend struct {
 }
 
 type persistedRoomDraftRecord struct {
-	Text         string        `json:"text,omitempty"`
-	ReplyToID    string        `json:"reply_to_id,omitempty"`
-	InlineQuotes []InlineQuote `json:"inline_quotes,omitempty"`
+	Text             string        `json:"text,omitempty"`
+	ReplyToID        string        `json:"reply_to_id,omitempty"`
+	InlineQuotes     []InlineQuote `json:"inline_quotes,omitempty"`
+	TargetComputerID string        `json:"target_computer_id,omitempty"`
 }
 
 // InlineQuote records composer provenance for an inline quote prefix inserted
@@ -52,11 +53,12 @@ type InlineQuote struct {
 	SourceText string `json:"source_text,omitempty"`
 }
 
-// RoomDraftMeta holds workspace-scoped reply/quote provenance accompanying a
-// room draft in AppStore.
+// RoomDraftMeta holds workspace-scoped reply/quote provenance and optional
+// pinned target computer accompanying a room draft in AppStore.
 type RoomDraftMeta struct {
-	ReplyToID    string        `json:"reply_to_id,omitempty"`
-	InlineQuotes []InlineQuote `json:"inline_quotes,omitempty"`
+	ReplyToID        string        `json:"reply_to_id,omitempty"`
+	InlineQuotes     []InlineQuote `json:"inline_quotes,omitempty"`
+	TargetComputerID string        `json:"target_computer_id,omitempty"`
 }
 
 // RetractedMessageEvent describes a synchronous state scrub triggered when one
@@ -438,8 +440,9 @@ func CleanDraftForRetracted(body string, meta RoomDraftMeta, withdrawn map[strin
 		}
 	}
 	return nextBody, RoomDraftMeta{
-		ReplyToID:    replyID,
-		InlineQuotes: keptQuotes,
+		ReplyToID:        replyID,
+		InlineQuotes:     keptQuotes,
+		TargetComputerID: meta.TargetComputerID,
 	}, bodyChanged, replyCleared
 }
 
@@ -608,8 +611,9 @@ func cloneDraftMetaMap(src map[string]RoomDraftMeta) map[string]RoomDraftMeta {
 	out := make(map[string]RoomDraftMeta, len(src))
 	for roomID, meta := range src {
 		out[roomID] = RoomDraftMeta{
-			ReplyToID:    meta.ReplyToID,
-			InlineQuotes: append([]InlineQuote(nil), meta.InlineQuotes...),
+			ReplyToID:        meta.ReplyToID,
+			InlineQuotes:     append([]InlineQuote(nil), meta.InlineQuotes...),
+			TargetComputerID: meta.TargetComputerID,
 		}
 	}
 	return out
@@ -649,8 +653,9 @@ func (s *AppStore) GetDraftMeta(roomID string) RoomDraftMeta {
 	}
 	meta := s.roomDraftMeta[roomID]
 	return RoomDraftMeta{
-		ReplyToID:    meta.ReplyToID,
-		InlineQuotes: append([]InlineQuote(nil), meta.InlineQuotes...),
+		ReplyToID:        meta.ReplyToID,
+		InlineQuotes:     append([]InlineQuote(nil), meta.InlineQuotes...),
+		TargetComputerID: meta.TargetComputerID,
 	}
 }
 
@@ -680,8 +685,9 @@ func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string)
 			continue
 		}
 		meta := RoomDraftMeta{
-			ReplyToID:    strings.TrimSpace(rec.ReplyToID),
-			InlineQuotes: FilterActiveInlineQuotes(rec.Text, rec.InlineQuotes),
+			ReplyToID:        strings.TrimSpace(rec.ReplyToID),
+			InlineQuotes:     FilterActiveInlineQuotes(rec.Text, rec.InlineQuotes),
+			TargetComputerID: strings.TrimSpace(rec.TargetComputerID),
 		}
 		text := rec.Text
 		if tombstones := s.retractedSetForRoomLocked(rid); len(tombstones) > 0 {
@@ -690,7 +696,7 @@ func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string)
 		if text != "" {
 			s.roomDrafts[rid] = text
 		}
-		if meta.ReplyToID != "" || len(meta.InlineQuotes) > 0 {
+		if meta.ReplyToID != "" || len(meta.InlineQuotes) > 0 || meta.TargetComputerID != "" {
 			s.roomDraftMeta[rid] = meta
 		}
 	}
@@ -710,8 +716,9 @@ func (s *AppStore) SetDraftWithMetaFor(ctx context.Context, roomID, text, replyT
 		return
 	}
 	meta := RoomDraftMeta{
-		ReplyToID:    strings.TrimSpace(replyToID),
-		InlineQuotes: FilterActiveInlineQuotes(text, inlineQuotes),
+		ReplyToID:        strings.TrimSpace(replyToID),
+		InlineQuotes:     FilterActiveInlineQuotes(text, inlineQuotes),
+		TargetComputerID: strings.TrimSpace(s.roomDraftMeta[roomID].TargetComputerID),
 	}
 	if tombstones := s.retractedSetForRoomLocked(roomID); len(tombstones) > 0 {
 		text, meta, _, _ = CleanDraftForRetracted(text, meta, tombstones)
@@ -721,7 +728,7 @@ func (s *AppStore) SetDraftWithMetaFor(ctx context.Context, roomID, text, replyT
 	} else {
 		s.roomDrafts[roomID] = text
 	}
-	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 {
+	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
 		delete(s.roomDraftMeta, roomID)
 	} else {
 		if s.roomDraftMeta == nil {

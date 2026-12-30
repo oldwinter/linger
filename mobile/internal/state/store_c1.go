@@ -70,7 +70,7 @@ func (s *AppStore) SetDraftFor(ctx context.Context, roomID, text string) {
 		delete(s.roomDrafts, roomID)
 		if meta, ok := s.roomDraftMeta[roomID]; ok {
 			meta.InlineQuotes = nil
-			if meta.ReplyToID == "" {
+			if meta.ReplyToID == "" && meta.TargetComputerID == "" {
 				delete(s.roomDraftMeta, roomID)
 			} else {
 				s.roomDraftMeta[roomID] = meta
@@ -80,7 +80,7 @@ func (s *AppStore) SetDraftFor(ctx context.Context, roomID, text string) {
 		s.roomDrafts[roomID] = text
 		if meta, ok := s.roomDraftMeta[roomID]; ok && len(meta.InlineQuotes) > 0 {
 			meta.InlineQuotes = FilterActiveInlineQuotes(text, meta.InlineQuotes)
-			if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 {
+			if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
 				delete(s.roomDraftMeta, roomID)
 			} else {
 				s.roomDraftMeta[roomID] = meta
@@ -311,11 +311,14 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 }
 
 // SendMessageOptions configures optional draft-preservation, inline-quote
-// provenance, and stable idempotency behavior for SendMessageWithOptions.
+// provenance, explicit paired-computer targeting, and stable idempotency
+// behavior for SendMessageWithOptions.
 type SendMessageOptions struct {
-	PreserveDraft   bool
-	ClientMessageID string
-	InlineQuotes    []InlineQuote
+	PreserveDraft       bool
+	ClientMessageID     string
+	InlineQuotes        []InlineQuote
+	TargetComputerID    string
+	ClearTargetComputer bool
 }
 
 // IsValidClientMessageID reports whether raw is a safe ASCII token (1..128 chars,
@@ -378,7 +381,13 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 	archived := s.isRoomOrHelperArchivedLocked(roomID, helperID)
 	tombstones := s.retractedSetForRoomLocked(roomID)
 	draftQuotes := append([]InlineQuote(nil), s.roomDraftMeta[roomID].InlineQuotes...)
+	draftTargetComputerID := strings.TrimSpace(s.roomDraftMeta[roomID].TargetComputerID)
 	s.mu.RUnlock()
+
+	targetComputerID := strings.TrimSpace(opts.TargetComputerID)
+	if targetComputerID == "" && !opts.PreserveDraft && !opts.ClearTargetComputer {
+		targetComputerID = draftTargetComputerID
+	}
 
 	effectiveQuotes := FilterActiveInlineQuotes(rawText, opts.InlineQuotes)
 	if len(effectiveQuotes) == 0 && !opts.PreserveDraft && len(draftQuotes) > 0 {
@@ -460,11 +469,18 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 		Segments:            segments,
 		ContextMessageIDs:   contextMsgIDs,
 		AttachmentUploadIDs: uploadIDs,
+		TargetComputerID:    targetComputerID,
 	}
 
 	if archived {
 		s.SetTransientError(helpers.ErrHelperArchived.Error())
 		return api.Message{}, helpers.ErrHelperArchived
+	}
+
+	if targetComputerID != "" {
+		if tcErr := s.preflightTargetComputer(ctx, session, roomID, targetComputerID, opts.PreserveDraft); tcErr != nil {
+			return api.Message{}, tcErr
+		}
 	}
 
 	if client == nil || !online {
@@ -577,6 +593,9 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 		return api.Message{}, ErrQuotedMessageWithdrawn
 	}
 	if err != nil {
+		if code, ok := api.ClassifyTargetComputerError(err); ok {
+			return api.Message{}, s.handleTargetComputerSendRejection(ctx, session, roomID, targetComputerID, code, err, opts.PreserveDraft)
+		}
 		if isArchived, reason := helpers.ClassifyArchivedRejection(err, false); isArchived {
 			s.quarantineDraft(ctx, session, tenantID, helperID, roomID, ikey, text, reason)
 		}
@@ -659,7 +678,8 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		}
 		return true
 	}
-	sent, err := session.Cache.DrainOutboxFiltered(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
+	var firstTargetErr error
+	sent, err := session.Cache.DrainOutboxFilteredWithAck(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		var pl messageOutboxPayload
 		uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl)
 		roomID := item.TargetID
@@ -823,6 +843,12 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 			}
 		}
 
+		if strings.TrimSpace(pl.TargetComputerID) != "" {
+			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr); skipErr != nil {
+				return skipErr
+			}
+		}
+
 		postRefs := collectAllPayloadRefIDs(pl.ContextMessageIDs, pl.InlineQuotes)
 		msg, sendErr := session.Client.CreateMessage(sendCtx, roomID, pl.CreateMessageRequest, item.IdempotencyKey)
 		if sendEntry != nil && sendEntry.retracted.Load() || s.hasAnyRetractedRef(roomID, postRefs) {
@@ -848,6 +874,11 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 			return cache.ErrStopOutboxDrain
 		}
 		if sendErr != nil {
+			if strings.TrimSpace(pl.TargetComputerID) != "" {
+				if code, ok := api.ClassifyTargetComputerError(sendErr); ok {
+					return s.pauseTargetComputerOutboxItem(dCtx, session, item, roomID, pl, code, sendErr, &firstTargetErr)
+				}
+			}
 			if isArchived, reason := helpers.ClassifyArchivedRejection(sendErr, false); isArchived {
 				if !s.quarantineDraft(dCtx, session, session.TenantID, pl.HelperID, roomID, item.IdempotencyKey, pl.RawMessage, reason) {
 					return cache.ErrStopOutboxDrain
@@ -865,7 +896,12 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		s.mu.Unlock()
 		_ = s.writeRoomMessagesToCache(dCtx, session, session.Cache, roomID, []api.Message{msg})
 		return nil
+	}, func(item cache.OutboxItem) {
+		s.clearPausedTargetOutboxItem(item.ID)
 	})
+	if err == nil && firstTargetErr != nil {
+		err = firstTargetErr
+	}
 	if sent > 0 || err != nil {
 		s.RefreshCacheStats(ctx, session)
 		s.notify()

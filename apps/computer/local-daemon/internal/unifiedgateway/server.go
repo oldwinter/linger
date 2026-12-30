@@ -69,6 +69,11 @@ type Options struct {
 	ResponsesTTL           time.Duration
 	ResponsesMaxChainDepth int
 	ImageGenerationTimeout time.Duration
+	MeshOffload            MeshOffloadRouter
+	MeshHTTPClient         *http.Client
+	MeshHeaderTimeout      time.Duration
+	GameMode               GameModeStatusProvider
+	LocalContentionCheck   func(ctx context.Context, modelID string) error
 	Now                    func() time.Time
 }
 
@@ -258,6 +263,7 @@ type Service struct {
 	refreshWG      sync.WaitGroup
 	activeRequests atomic.Int64
 	activityHook   atomic.Pointer[func()]
+	meshOffload    meshOffloadState
 
 	metricsMu       sync.Mutex
 	totalRequests   int64
@@ -382,6 +388,7 @@ func NewService(opts Options) (*Service, error) {
 		airgapActive:           airgapFn(),
 		retiredAirgapEpochs:    make(map[string]struct{}),
 	}
+	s.initMeshOffload(opts)
 	s.handler = s.buildGatewayHandler()
 	if opts.AirgapEnabled == nil {
 		s.unsubAirgap = airgap.OnChange(func(enabled bool) {
@@ -814,6 +821,7 @@ func (s *Service) Close(ctx context.Context) {
 	s.lanEffective = false
 	s.airgapMu.Unlock()
 	closeBoundServersImmediately(immediateLAN)
+	s.cancelActiveMeshOffloadsOnAirgap()
 
 	// 2. Mark closed and preempt any in-flight drain (UpdateConfig or Stop).
 	s.mu.Lock()
@@ -881,6 +889,7 @@ func (s *Service) GracefulClose(ctx context.Context) {
 	}
 	s.airgapMu.Unlock()
 	closeBoundServersImmediately(immediateLAN)
+	s.cancelActiveMeshOffloadsOnAirgap()
 
 	s.mu.Lock()
 	if s.closed {
@@ -1390,6 +1399,7 @@ func (s *Service) SetAirgapEnabledVersioned(enabled bool, epoch string, version 
 
 		// Immediately cancel BaseContext and close all running + draining LAN sockets.
 		closeBoundServersImmediately(toKill)
+		s.cancelActiveMeshOffloadsOnAirgap()
 		return
 	}
 

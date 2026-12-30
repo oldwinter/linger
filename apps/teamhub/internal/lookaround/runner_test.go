@@ -15,6 +15,7 @@ import (
 
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 func TestBuildSweepPromptIncludesScopeDismissedKeysBudgetAndCLIInstructions(t *testing.T) {
@@ -424,5 +425,45 @@ func TestNewLiveRunnerDefaultHTTPClientHasNoHardTimeoutAndFollowsMaxDurationSec(
 	}
 	if redirectTargetHit.Load() {
 		t.Fatal("default LiveRunner httpClient followed redirect and contacted redirect target")
+	}
+}
+
+func TestLiveRunnerDefaultTransportBlocksExternalUnderAirgap(t *testing.T) {
+	airgap.SetStateFilePath("")
+	_, _ = airgap.SetEnabled(false, "test", false)
+	t.Cleanup(func() {
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(false, "test", false)
+	})
+	if _, err := airgap.SetEnabled(true, "test-lookaround-airgap", false); err != nil {
+		t.Fatalf("SetEnabled(true): %v", err)
+	}
+
+	runner := NewLiveRunner(nil, "http://192.0.2.1:18080", "internal-secret", nil, nil)
+	runner.resolveTarget = func(context.Context, SweepDispatchRequest) (liveDispatchTarget, error) {
+		return liveDispatchTarget{
+			agentID:          "agt_test_1",
+			runtimeType:      "codex",
+			modelID:          "gpt-5",
+			workspaceGrantID: "wg_test_1",
+			ownerActorID:     "actor_owner_1",
+			computerID:       "comp_test_1",
+		}, nil
+	}
+
+	start := time.Now()
+	err := runner.Run(t.Context(), SweepDispatchRequest{
+		RunID:          "run_airgap_blocked",
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_1",
+		PolicyMode:     PolicyModeReadOnlySweep,
+		MaxDurationSec: 60,
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("LiveRunner.Run err = %v, want wrapping airgap.ErrBlocked", err)
+	}
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("LiveRunner.Run airgap refusal took %s, want < 100ms", elapsed)
 	}
 }

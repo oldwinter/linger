@@ -458,9 +458,12 @@ type MeshRouter struct {
 	cfg RouterConfig
 	now func() time.Time
 
-	mu           sync.RWMutex
-	peers        map[string]*peerRecord
-	nextProbeGen uint64
+	mu            sync.RWMutex
+	peers         map[string]*peerRecord
+	peerTokens    map[string]string
+	tokenResolver func(peerID string) string
+	nextProbeGen  uint64
+	offloadStats  offloadTelemetryCounters
 }
 
 // NewMeshRouter builds a MeshRouter with sensible failover defaults.
@@ -713,6 +716,7 @@ func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) bool {
 	}
 	if victimID != "" {
 		delete(r.peers, victimID)
+		delete(r.peerTokens, victimID)
 		return true
 	}
 	return false
@@ -728,6 +732,7 @@ func (r *MeshRouter) RemovePeer(peerID string) {
 	}
 	r.reconcileAnchorsAndExpiryLocked(r.nowWall())
 	delete(r.peers, id)
+	delete(r.peerTokens, id)
 }
 
 // UpdateTelemetry refreshes a peer's live telemetry snapshot, active-endpoint RTT,

@@ -89,6 +89,21 @@ func validateParentWorkItemInTx(
 	if len(ancestors) >= maxParentHierarchyDepth {
 		return ErrConflict
 	}
+	if selfID != "" {
+		subtreeDepth, err := queries.GetWorkItemSubtreeMaxDepth(ctx, store.GetWorkItemSubtreeMaxDepthParams{
+			RootID:   selfID,
+			TenantID: caller.TenantID,
+		})
+		if err != nil {
+			return err
+		}
+		if subtreeDepth < 1 {
+			subtreeDepth = 1
+		}
+		if len(ancestors)+int(subtreeDepth) > maxParentHierarchyDepth {
+			return ErrConflict
+		}
+	}
 	return nil
 }
 
@@ -118,6 +133,7 @@ func loadHierarchySummaries(
 	tenantID string,
 	records []store.WorkItem,
 	workItemIDs []string,
+	viewerActorID string,
 	agentViewerActorID string,
 ) (map[string]*HierarchyRef, map[string][]HierarchyRef, error) {
 	parentIDSet := map[string]struct{}{}
@@ -132,7 +148,8 @@ func loadHierarchySummaries(
 		for id := range parentIDSet {
 			parentIDs = append(parentIDs, id)
 		}
-		if agentViewerActorID != "" {
+		switch {
+		case agentViewerActorID != "":
 			rows, err := queries.ListVisibleWorkItemSummariesByIDsForAgent(ctx, store.ListVisibleWorkItemSummariesByIDsForAgentParams{
 				TenantID:     tenantID,
 				WorkItemIds:  parentIDs,
@@ -145,7 +162,20 @@ func loadHierarchySummaries(
 				ref := hierarchyRefFromRow(row.ID, row.Number, row.Title, row.State, row.Resolution)
 				parentRefs[row.ID] = &ref
 			}
-		} else {
+		case viewerActorID != "":
+			rows, err := queries.ListVisibleWorkItemSummariesByIDsForHuman(ctx, store.ListVisibleWorkItemSummariesByIDsForHumanParams{
+				TenantID:     tenantID,
+				WorkItemIds:  parentIDs,
+				HumanActorID: viewerActorID,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, row := range rows {
+				ref := hierarchyRefFromRow(row.ID, row.Number, row.Title, row.State, row.Resolution)
+				parentRefs[row.ID] = &ref
+			}
+		default:
 			rows, err := queries.ListWorkItemSummariesByIDs(ctx, store.ListWorkItemSummariesByIDsParams{
 				TenantID:    tenantID,
 				WorkItemIds: parentIDs,
@@ -160,7 +190,8 @@ func loadHierarchySummaries(
 		}
 	}
 	childMap := make(map[string][]HierarchyRef, len(records))
-	if agentViewerActorID != "" {
+	switch {
+	case agentViewerActorID != "":
 		childRows, err := queries.ListVisibleChildWorkItemSummariesByParentsForAgent(ctx, store.ListVisibleChildWorkItemSummariesByParentsForAgentParams{
 			TenantID:     tenantID,
 			ParentIds:    workItemIDs,
@@ -173,18 +204,31 @@ func loadHierarchySummaries(
 			ref := hierarchyRefFromRow(row.ID, row.Number, row.Title, row.State, row.Resolution)
 			childMap[row.ParentWorkItemID] = append(childMap[row.ParentWorkItemID], ref)
 		}
-		return parentRefs, childMap, nil
-	}
-	childRows, err := queries.ListChildWorkItemSummariesByParents(ctx, store.ListChildWorkItemSummariesByParentsParams{
-		TenantID:  tenantID,
-		ParentIds: workItemIDs,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, row := range childRows {
-		ref := hierarchyRefFromRow(row.ID, row.Number, row.Title, row.State, row.Resolution)
-		childMap[row.ParentWorkItemID] = append(childMap[row.ParentWorkItemID], ref)
+	case viewerActorID != "":
+		childRows, err := queries.ListVisibleChildWorkItemSummariesByParentsForHuman(ctx, store.ListVisibleChildWorkItemSummariesByParentsForHumanParams{
+			TenantID:     tenantID,
+			ParentIds:    workItemIDs,
+			HumanActorID: viewerActorID,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, row := range childRows {
+			ref := hierarchyRefFromRow(row.ID, row.Number, row.Title, row.State, row.Resolution)
+			childMap[row.ParentWorkItemID] = append(childMap[row.ParentWorkItemID], ref)
+		}
+	default:
+		childRows, err := queries.ListChildWorkItemSummariesByParents(ctx, store.ListChildWorkItemSummariesByParentsParams{
+			TenantID:  tenantID,
+			ParentIds: workItemIDs,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, row := range childRows {
+			ref := hierarchyRefFromRow(row.ID, row.Number, row.Title, row.State, row.Resolution)
+			childMap[row.ParentWorkItemID] = append(childMap[row.ParentWorkItemID], ref)
+		}
 	}
 	return parentRefs, childMap, nil
 }

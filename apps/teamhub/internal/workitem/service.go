@@ -126,6 +126,7 @@ func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, 
 	return page, nil
 }
 
+// GetForHuman returns a single Work Item visible to the signed-in Human.
 func (s *Service) GetForHuman(ctx context.Context, accountID, workItemID string) (Item, error) {
 	if containsInvalidText(workItemID) {
 		return Item{}, ErrInvalid
@@ -138,15 +139,11 @@ func (s *Service) GetForHuman(ctx context.Context, accountID, workItemID string)
 	if err != nil {
 		return Item{}, err
 	}
-	return loadItemForViewer(ctx, queries, record, viewerIDForHuman(ctx, queries, accountID, record.TenantID))
-}
-
-func viewerIDForHuman(ctx context.Context, queries *store.Queries, accountID, tenantID string) string {
-	actor, err := humanActor(ctx, queries, accountID, tenantID)
+	actor, err := humanActor(ctx, queries, accountID, record.TenantID)
 	if err != nil {
-		return ""
+		return Item{}, err
 	}
-	return actor.ID
+	return loadItemForViewer(ctx, queries, record, actor.ID)
 }
 
 func validateGoalForOwner(ctx context.Context, queries *store.Queries, tenantID, ownerActorID, goalID string) error {

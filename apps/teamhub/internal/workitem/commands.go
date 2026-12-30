@@ -166,7 +166,7 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if hasArchivedAgent {
 		return Result[Item]{}, ErrConflict
 	}
-	closeBlockers, err := guardOrdinaryTransitionInTx(ctx, command.queries, command.item, command.actor.ID, normalized, true)
+	closeBlockers, err := guardOrdinaryTransitionInTx(ctx, command.queries, command.item, command.actor, normalized, true)
 	if err != nil {
 		return Result[Item]{}, err
 	}

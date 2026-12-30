@@ -204,16 +204,17 @@ type RoomsScopeDTO struct {
 
 // RoomDetailScopeDTO is returned for scope "room:<id>" or "room".
 type RoomDetailScopeDTO struct {
-	RoomID              string                    `json:"room_id"`
-	Room                *api.RoomListItem         `json:"room,omitempty"`
-	Messages            []api.Message             `json:"messages"`
-	HasMore             bool                      `json:"has_more"`
-	Draft               string                    `json:"draft"`
-	DraftReplyToID      string                    `json:"draft_reply_to_id,omitempty"`
-	RetractedMessageIDs []string                  `json:"retracted_message_ids,omitempty"`
-	RunStatuses         []api.RoomRunStatus       `json:"run_statuses,omitempty"`
-	RunningTasks        []api.TenantRunningTask   `json:"running_tasks,omitempty"`
-	ActorAvatars        map[string]ResolvedAvatar `json:"actor_avatars"`
+	RoomID                string                    `json:"room_id"`
+	Room                  *api.RoomListItem         `json:"room,omitempty"`
+	Messages              []api.Message             `json:"messages"`
+	HasMore               bool                      `json:"has_more"`
+	Draft                 string                    `json:"draft"`
+	DraftReplyToID        string                    `json:"draft_reply_to_id,omitempty"`
+	DraftTargetComputerID string                    `json:"draft_target_computer_id,omitempty"`
+	RetractedMessageIDs   []string                  `json:"retracted_message_ids,omitempty"`
+	RunStatuses           []api.RoomRunStatus       `json:"run_statuses,omitempty"`
+	RunningTasks          []api.TenantRunningTask   `json:"running_tasks,omitempty"`
+	ActorAvatars          map[string]ResolvedAvatar `json:"actor_avatars"`
 }
 
 // RetractedMessageEventDTO is emitted via EventEnvelope ("message.retracted")

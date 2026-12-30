@@ -133,6 +133,11 @@ public final class LingerAppStore {
     public var inlineQuotesByRoom: [String: [InlineQuoteProvenance]] = [:]
     public var retractedNoticesByRoom: [String: RetractedQuoteNoticeState] = [:]
     public var retractedMessageIdsByRoom: [String: Set<String>] = [:]
+    public var targetComputers: [TargetComputerOptionDTO] = []
+    public var targetComputersLoaded: Bool = false
+    public var targetComputerByRoom: [String: String] = [:]
+    public var targetComputerErrorByRoom: [String: String] = [:]
+    public var targetComputerNoticeDismissedByRoom: Set<String> = []
     var newSessionActorID: String?
     public var roomDetailsById: [String: RoomDetailScopeDTO] = [:] {
         didSet {

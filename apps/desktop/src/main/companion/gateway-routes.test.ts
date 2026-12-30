@@ -225,3 +225,75 @@ it("allows Personal Vocabulary & Languages routes and rejects PUT, mutations on 
     ).toBe(false);
   }
 });
+
+it("allows strictly read-only GET /v0/tenants/:tenantId/local-computers and proves schema carries zero secret fields", () => {
+  expect(isAllowedV0Route("GET", "/v0/tenants/ten_1/local-computers")).toBe(
+    true,
+  );
+
+  const deniedCases: readonly (readonly [string, string])[] = [
+    ["POST", "/v0/tenants/ten_1/local-computers"],
+    ["PUT", "/v0/tenants/ten_1/local-computers"],
+    ["PATCH", "/v0/tenants/ten_1/local-computers"],
+    ["DELETE", "/v0/tenants/ten_1/local-computers"],
+    ["GET", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["POST", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["PUT", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["PATCH", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["POST", "/v0/tenants/ten_1/local-computer-enrollments"],
+    ["GET", "/v0/tenants/ten_1/local-computers/"],
+    ["GET", "/v0/tenants//local-computers"],
+    ["GET", "/v0/tenants/../local-computers"],
+    ["GET", "/v0/tenants/%2e%2e/local-computers"],
+    ["GET", "/v0/tenants/ten_1%2fadmin/local-computers"],
+    ["GET", "/v0/tenants/ten_1%5cadmin/local-computers"],
+    ["GET", "/v0/local-computers"],
+  ];
+  for (const [method, routePath] of deniedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be rejected`,
+    ).toBe(false);
+  }
+
+  // Audit the OpenAPI LocalComputer response schema directly to prove no secret,
+  // credential, token, authorization_code, or private-key fields are returned.
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(testDir, "../../../../..");
+  const domainYaml = readFileSync(
+    path.join(repoRoot, "contracts/openapi/components/domain.yaml"),
+    "utf8",
+  );
+  const schemaMatch = domainYaml.match(
+    /^ {4}LocalComputer:\n([\s\S]*?)^ {4}LocalComputerPage:/m,
+  );
+  expect(schemaMatch).not.toBeNull();
+  const propertiesSection = schemaMatch![1]!;
+  const topLevelProps = [
+    ...propertiesSection.matchAll(/^ {8}([a-z][a-z0-9_]*):/gm),
+  ].map((m) => m[1]!);
+  expect(topLevelProps).toEqual([
+    "platform",
+    "computer_id",
+    "display_name",
+    "status",
+    "upgrade_required",
+    "daemon_version",
+    "recommended_version",
+    "last_seen_at",
+    "active_operations",
+    "runtimes",
+    "local_plugins",
+    "allow_unverified_plugins",
+    "workspace_grants",
+  ]);
+  const forbiddenFieldPattern =
+    /(?:token|secret|password|credential|private_key|authorization_code|code_verifier|cookie|api_key)/i;
+  for (const prop of topLevelProps) {
+    expect(
+      forbiddenFieldPattern.test(prop),
+      `LocalComputer schema property ${prop} must not expose credentials or secrets`,
+    ).toBe(false);
+  }
+});

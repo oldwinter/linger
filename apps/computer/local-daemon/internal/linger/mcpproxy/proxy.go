@@ -37,6 +37,7 @@ type OperationIdentity struct {
 	OperationID      string
 	ExecutionLeaseID string
 	RuntimeType      string
+	ContextWindow    int
 	OutputSpillDir   string
 	BaselineStore    *ToolBaselineStore
 	OnBaselineDrift  func(ToolBaselineDrift)
@@ -202,7 +203,7 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 		},
 		ctx: proxyCtx, cancel: cancel, slots: make(chan struct{}, maxActiveRequests),
 		catalog:  newCatalogState(),
-		guard:    newProxyOutputGuard(operation.OutputSpillDir),
+		guard:    newProxyOutputGuardForContext(operation.OutputSpillDir, operation.ContextWindow, operation.OperationID+"\x00"+operation.ExecutionLeaseID),
 		baseline: newProxyBaselineGuard(descriptor, operation),
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -256,7 +257,11 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	body, err := readBodyWithContext(p.ctx, request)
+	readContext := p.ctx
+	if p.ctx.Err() != nil && request.Method == http.MethodPost && request.ContentLength > 0 && mediaType(request.Header.Get("Content-Type")) == "application/json" {
+		readContext = request.Context()
+	}
+	body, err := readBodyWithContext(readContext, request)
 	if err != nil {
 		if errors.Is(err, errBodyLimit) {
 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -283,12 +288,40 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	// tools/read_spill is a LingerX runtime local-control RPC dispatched by the
+	// agent tool layer. It intentionally stays out of upstream tools/list and
+	// shares the tools/call BeforeRequest and BeforeToolCall boundary.
+	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
+		readCtx, cancel := context.WithCancel(request.Context())
+		stopOnClose := context.AfterFunc(p.ctx, cancel)
+		defer func() { stopOnClose(); cancel() }()
+		if p.ctx.Err() != nil || readCtx.Err() != nil {
+			writeRPCError(writer, rpc.ID, "Operation is no longer active")
+			return
+		}
+		if p.operation.BeforeToolCall != nil {
+			if err := p.operation.BeforeToolCall(); err != nil {
+				writeRPCError(writer, rpc.ID, err.Error())
+				return
+			}
+		}
+		if p.operation.BeforeRequest != nil {
+			if err := p.operation.BeforeRequest(readCtx); err != nil {
+				writeRPCError(writer, rpc.ID, err.Error())
+				return
+			}
+		}
+	}
 	blockBaseline, interceptBaselineList, baselineRPC := p.baseline.shouldInterceptRequest(request.Method, body)
 	if blockBaseline {
 		if baselineRPC.hasList {
 			p.catalog.finish(ErrToolsBaselineBlocked)
 		}
 		p.baseline.writeBlockedRPC(writer, baselineRPC.singleRPCID)
+		return
+	}
+	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
+		p.writeSpillChunk(writer, rpc)
 		return
 	}
 	deadline := time.Now().Add(reconnectGrace)
@@ -393,6 +426,49 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 	if _, err := io.Copy(downstream, response.Body); err != nil && observed != nil {
 		observed.interrupted = true
 	}
+}
+
+func (p *proxy) writeSpillChunk(writer http.ResponseWriter, request rpcRequest) {
+	var params struct {
+		SpillID  string `json:"spill_id"`
+		Offset   int    `json:"offset"`
+		MaxBytes *int   `json:"max_bytes"`
+	}
+	if json.Unmarshal(request.Params, &params) != nil || p.guard == nil {
+		writeRPCError(writer, request.ID, "Invalid spill continuation request")
+		return
+	}
+	maxBytes := p.guard.maxBytes
+	if params.MaxBytes != nil {
+		maxBytes = *params.MaxBytes
+	}
+	chunk, err := p.guard.ReadSpill(params.SpillID, params.Offset, maxBytes)
+	if err != nil {
+		writeRPCError(writer, request.ID, "Spill continuation is unavailable")
+		return
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": request.ID,
+		"result": map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": string(chunk.Data)}},
+			"structuredContent": map[string]any{
+				"spill_id": chunk.SpillID, "offset": chunk.Offset, "next_offset": chunk.NextOffset,
+				"total_bytes": chunk.TotalBytes, "shown_bytes": len(chunk.Data), "eof": chunk.EOF,
+			},
+		},
+	})
+	if err != nil {
+		writeRPCError(writer, request.ID, "Spill continuation encoding failed")
+		return
+	}
+	writer.Header().Set("Content-Type", "application/json")
+	_, _ = writer.Write(encoded)
+}
+
+func writeRPCError(writer http.ResponseWriter, id json.RawMessage, message string) {
+	writer.Header().Set("Content-Type", "application/json")
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32001, "message": message}})
+	_, _ = writer.Write(body)
 }
 
 type sseResponseWriter struct {

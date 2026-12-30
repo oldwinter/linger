@@ -572,10 +572,7 @@ SELECT (
               ON reg.actor_id = ctx.agent_actor_id
              AND reg.tenant_id = sqlc.arg(tenant_id)::text
              AND reg.status = 'active'
-             AND (
-                 reg.created_by_actor_id = sqlc.arg(caller_actor_id)::text
-                 OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(caller_actor_id)::text)
-             )
+             AND COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id) = sqlc.arg(caller_actor_id)::text
         )
         AND NOT EXISTS (
             SELECT 1

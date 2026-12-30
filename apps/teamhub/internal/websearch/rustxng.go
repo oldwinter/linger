@@ -18,6 +18,8 @@ import (
 	"unicode"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -160,7 +162,7 @@ func newRustXNGClient(baseURL string, customClient *http.Client, logger *slog.Lo
 	}
 	client := customClient
 	if client == nil {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport := airgap.CloneDefaultTransport()
 		transport.MaxIdleConns = 128
 		transport.MaxIdleConnsPerHost = 64
 		transport.MaxConnsPerHost = 64

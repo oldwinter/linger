@@ -132,6 +132,8 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["PUT", "/v0/external-connections/:/agent-grants/:"],
   ["PUT", "/v0/external-connections/:/auto-reminders"],
   ["POST", "/v0/external-connections/:/disconnects"],
+  // Read-only paired-computer roster (display metadata, status, and redacted
+  // inventory only; enrollment, credential exchange, and removal stay blocked).
   ["GET", "/v0/tenants/:/local-computers"],
   ["POST", "/v0/tenants/:/agents"],
   ["POST", "/v0/tenants/:/direct-rooms"],

@@ -78,6 +78,7 @@ func (s *Set) WaitReady(ctx context.Context) error {
 type rpcRequest struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
 }
 
 func parseRPCRequest(body []byte) rpcRequest {

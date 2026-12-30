@@ -186,7 +186,7 @@ WHERE target.tenant_id=$1 AND target.id=$2
         AND registration.status='active'
         AND (
           registration.visibility_scope='workspace' OR
-          registration.created_by_actor_id=caller.id OR
+          COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
           EXISTS (
             SELECT 1
             FROM active_room_members caller_membership
@@ -331,7 +331,7 @@ WHERE target.tenant_id = $2::text
         AND registration.status='active'
         AND (
           registration.visibility_scope='workspace' OR
-          registration.created_by_actor_id=caller.id OR
+          COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
           EXISTS (
             SELECT 1
             FROM active_room_members caller_membership

@@ -14,7 +14,7 @@ func guardOrdinaryTransitionInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	item store.WorkItem,
-	actorID string,
+	actor store.Actor,
 	input TransitionInput,
 	allowManagedHumanTransition bool,
 ) (*OpenWorkError, error) {
@@ -27,7 +27,7 @@ func guardOrdinaryTransitionInTx(
 			return nil, ErrAcceptanceRequired
 		}
 	}
-	return enforceTransitionCloseGuardInTx(ctx, queries, item, actorID, input, allowManagedHumanTransition)
+	return enforceTransitionCloseGuardInTx(ctx, queries, item, actor, input, allowManagedHumanTransition)
 }
 
 func (cmd humanItemCommand) acceptDelivery(ctx context.Context) error {
@@ -42,7 +42,7 @@ func (cmd humanItemCommand) acceptDelivery(ctx context.Context) error {
 	}
 	completed := "completed"
 	input := TransitionInput{ExpectedVersion: cmd.item.Version, State: "resolved", Resolution: &completed}
-	blockers, err := enforceTransitionCloseGuardInTx(ctx, cmd.queries, cmd.item, cmd.actor.ID, input, true)
+	blockers, err := enforceTransitionCloseGuardInTx(ctx, cmd.queries, cmd.item, cmd.actor, input, true)
 	if err != nil {
 		return err
 	}

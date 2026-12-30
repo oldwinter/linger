@@ -2,6 +2,7 @@ package reminder
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ const (
 	maxGitControlWalkDepth   = 32
 	maxGitControlWalkDirs    = 16384
 	maxGitControlWalkEntries = 262144
+	maxGitOutsideSymlinkDirs = 64
 )
 
 var gitWorkingTreeControlFiles = []string{
@@ -76,14 +78,7 @@ func verifyConfinedGitControlFileOnDisk(fullPath string) bool {
 	if err != nil {
 		return false
 	}
-	if info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(fullPath, info) || !info.Mode().IsRegular() {
-		return false
-	}
-	links, lerr := precheckFileLinkCount(fullPath, info)
-	if errors.Is(lerr, os.ErrNotExist) {
-		return true
-	}
-	return lerr == nil && links == 1
+	return precheckVerifyRegularSingleLinkControlFile(fullPath, info)
 }
 
 func verifyConfinedGitControlFilesInDir(dir string) bool {
@@ -137,17 +132,20 @@ func verifyConfinedGitAncestorControlDirs(topLevel, relSlash string, checkedDirs
 }
 
 // verifyConfinedGitControlFiles audits working-tree Git control files
-// (.gitattributes, .mailmap, .gitignore, .gitmodules) against symlinks and
-// multi-link hardlinks across the repository root, all ancestors of the
-// effective -C directory and path operands, and (for status/ls-files) bounded
-// untracked subdirectories. It returns the verified repository topLevel so
-// callers do not re-resolve it.
+// (.gitattributes, .mailmap, .gitignore, .gitmodules) against symlinks,
+// special files (including FIFOs), reparse points, and multi-link hardlinks
+// across the repository root, all ancestors of the effective -C directory and
+// path operands, and all bounded working-tree subdirectories (including
+// untracked and deleted-from-HEAD directories) for every allowed Git
+// subcommand. It returns the verified repository topLevel and any working-tree
+// symlinked directories whose target escapes topLevel or enters a protected
+// directory so callers can verify they never appear in repository history.
 func verifyConfinedGitControlFiles(
 	inv parsedReadOnlyGitInvocation,
 	workDir, resolvedRoot string,
-) (topLevel string, ok bool) {
+) (topLevel string, outsideSymlinkDirs []string, ok bool) {
 	if resolvedRoot == "" {
-		return "", false
+		return "", nil, false
 	}
 	effectiveDir := workDir
 	for _, cDir := range inv.globalCDirs {
@@ -155,14 +153,14 @@ func verifyConfinedGitControlFiles(
 	}
 	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	topLevel, _, err = findConfinedGitRepoRoot(resolvedRoot, resolvedEff)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	if !verifyConfinedGitControlFilesInDir(topLevel) {
-		return "", false
+		return "", nil, false
 	}
 
 	checkedDirs := make(map[string]uint8, 16)
@@ -190,46 +188,73 @@ func verifyConfinedGitControlFiles(
 	}
 
 	if !auditTargetDir(resolvedEff) {
-		return "", false
+		return "", nil, false
 	}
 	for _, p := range inv.flagPathArgs {
 		if !auditOperandPath(p) {
-			return "", false
+			return "", nil, false
 		}
 	}
 	for _, spec := range inv.lineRangeSpecs {
 		if filePath, parsed := extractGitLineRangeFilePath(spec); parsed {
 			if !auditOperandPath(filePath) {
-				return "", false
+				return "", nil, false
 			}
 		}
 	}
 	for _, arg := range inv.positionalArgs {
 		if _, pathPart, _, isRevPath := splitGitRevPathSpec(arg); isRevPath {
 			if !auditOperandPath(pathPart) {
-				return "", false
+				return "", nil, false
 			}
 			continue
 		}
 		if !auditOperandPath(arg) {
-			return "", false
+			return "", nil, false
 		}
 	}
 
-	if inv.subcommand == "status" || inv.subcommand == "ls-files" {
-		if !verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel) {
-			return "", false
-		}
+	outsideSymlinkDirs, walkOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel)
+	if !walkOK {
+		return "", nil, false
 	}
-	return topLevel, true
+	return topLevel, outsideSymlinkDirs, true
 }
 
-func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) bool {
-	type walkNode struct {
-		dir   string
-		depth int
+func inspectConfinedGitSymlinkDirEntry(topLevel, childPath string) (isOutsideDir, ok bool) {
+	sinfo, serr := os.Stat(childPath)
+	if errors.Is(serr, os.ErrNotExist) {
+		return false, true
 	}
-	stack := []walkNode{{dir: topLevel, depth: 0}}
+	if serr != nil {
+		return false, false
+	}
+	if !sinfo.IsDir() {
+		return false, true
+	}
+	resolvedTarget, rerr := filepath.EvalSymlinks(childPath)
+	if rerr != nil {
+		return false, false
+	}
+	relTarget, relErr := filepath.Rel(topLevel, filepath.Clean(resolvedTarget))
+	if relErr == nil && isWithinPrecheckRel(relTarget) && (relTarget == "." || !isProtectedPrecheckPath(relTarget)) {
+		return false, true
+	}
+	for _, ctrlName := range gitWorkingTreeControlFiles {
+		if _, cerr := os.Lstat(filepath.Join(childPath, ctrlName)); !errors.Is(cerr, os.ErrNotExist) {
+			return false, false
+		}
+	}
+	return true, true
+}
+
+func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideSymlinkDirs []string, ok bool) {
+	type walkNode struct {
+		dir      string
+		relSlash string
+		depth    int
+	}
+	stack := []walkNode{{dir: topLevel, relSlash: "", depth: 0}}
 	dirsVisited := 0
 	entriesVisited := 0
 
@@ -238,7 +263,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) bool {
 		stack = stack[:len(stack)-1]
 		dirsVisited++
 		if dirsVisited > maxGitControlWalkDirs {
-			return false
+			return nil, false
 		}
 
 		f, err := os.Open(cur.dir)
@@ -246,7 +271,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) bool {
 			continue
 		}
 		if err != nil {
-			return false
+			return nil, false
 		}
 		dirOK := func() bool {
 			defer func() { _ = f.Close() }()
@@ -269,10 +294,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) bool {
 						continue
 					}
 					typ := de.Type()
-					if typ&os.ModeSymlink != 0 {
-						continue
-					}
-					if !typ.IsDir() {
+					if typ == 0 || (typ&(os.ModeSymlink|os.ModeIrregular) == 0 && !typ.IsDir()) {
 						continue
 					}
 					linfo, lerr := os.Lstat(childPath)
@@ -282,13 +304,30 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) bool {
 					if lerr != nil {
 						return false
 					}
-					if linfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(childPath, linfo) || !linfo.IsDir() {
+					childRel := name
+					if cur.relSlash != "" {
+						childRel = cur.relSlash + "/" + name
+					}
+					if linfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(childPath, linfo) {
+						isOutsideDir, symOK := inspectConfinedGitSymlinkDirEntry(topLevel, childPath)
+						if !symOK {
+							return false
+						}
+						if isOutsideDir {
+							if len(outsideSymlinkDirs) >= maxGitOutsideSymlinkDirs {
+								return false
+							}
+							outsideSymlinkDirs = append(outsideSymlinkDirs, childRel)
+						}
+						continue
+					}
+					if !linfo.IsDir() {
 						continue
 					}
 					if cur.depth+1 > maxGitControlWalkDepth {
 						return false
 					}
-					stack = append(stack, walkNode{dir: childPath, depth: cur.depth + 1})
+					stack = append(stack, walkNode{dir: childPath, relSlash: childRel, depth: cur.depth + 1})
 				}
 				if errors.Is(rerr, io.EOF) {
 					return true
@@ -299,8 +338,82 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) bool {
 			}
 		}()
 		if !dirOK {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return outsideSymlinkDirs, true
+}
+
+func collectGitHistoryRevCandidates(inv parsedReadOnlyGitInvocation) []string {
+	seen := make(map[string]struct{}, len(inv.preDoubleDashArgs)+1)
+	var out []string
+	add := func(cand string) {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(cand, "^"))
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsRune(trimmed, ':') || strings.ContainsRune(trimmed, '\x00') {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	add("HEAD")
+	for _, arg := range inv.preDoubleDashArgs {
+		if rev, _, isIndexStage, isRevPath := splitGitRevPathSpec(arg); isRevPath {
+			if !isIndexStage {
+				add(rev)
+			}
+			continue
+		}
+		if left, right, hasThree := strings.Cut(arg, "..."); hasThree {
+			add(left)
+			add(right)
+			continue
+		}
+		if left, right, hasTwo := strings.Cut(arg, ".."); hasTwo {
+			add(left)
+			add(right)
+			continue
+		}
+		add(arg)
+	}
+	return out
+}
+
+func verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
+	runCtx, parentCtx context.Context,
+	execPath string,
+	inv parsedReadOnlyGitInvocation,
+	env []string,
+	topLevel string,
+	outsideSymlinkDirs []string,
+) (allowed, timedOut, canceled bool) {
+	if len(outsideSymlinkDirs) == 0 {
+		return true, false, false
+	}
+	probeArgs := []string{"rev-list", "--all", "--full-history", "--max-count=1"}
+	for _, cand := range collectGitHistoryRevCandidates(inv) {
+		valid, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, cand)
+		if to || canc {
+			return false, to, canc
+		}
+		if valid {
+			probeArgs = append(probeArgs, cand)
+		}
+	}
+	probeArgs = append(probeArgs, "--")
+	probeArgs = append(probeArgs, outsideSymlinkDirs...)
+
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+	cmd.Dir, cmd.Env = topLevel, env
+	out := &limitedPrecheckBuffer{limit: 128}
+	code, to, canc, err := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+	if to || canc {
+		return false, to, canc
+	}
+	if err != nil || code != 0 || out.Truncated() {
+		return false, false, false
+	}
+	return len(bytes.TrimSpace(out.Bytes())) == 0, false, false
 }

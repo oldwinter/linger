@@ -76,6 +76,11 @@ extension LingerAppStore {
         inlineQuotesByRoom.removeAll()
         retractedNoticesByRoom.removeAll()
         retractedMessageIdsByRoom.removeAll()
+        targetComputers.removeAll()
+        targetComputersLoaded = false
+        targetComputerByRoom.removeAll()
+        targetComputerErrorByRoom.removeAll()
+        targetComputerNoticeDismissedByRoom.removeAll()
         newSessionActorID = nil
         roomsInitialSearchQuery = ""
         showRoomCreateSheet = false
@@ -289,6 +294,9 @@ extension LingerAppStore {
             _ = focusCoordinator.requestFocus(roomId: roomId, messageId: focusMessageId)
         }
         hydratePersistedRoomQuoteMetaIfNeeded(roomId: roomId)
+        if let activeWorkspace = currentWorkspace {
+            Task { await refreshTargetComputers(workspace: activeWorkspace) }
+        }
         let loadError = await refreshRoomDetail(roomId: roomId, loadFromServer: true)
         guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
         if let focusMessageId, !focusMessageId.isEmpty,
@@ -596,10 +604,31 @@ extension LingerAppStore {
             draftRevision &+= 1
             return
         }
+        let selectedTargetComputerId = selectedTargetComputerId(for: roomId)
+        if let selectedTargetComputerId, !selectedTargetComputerId.isEmpty {
+            let problem = TargetComputerGuard.evaluateTargetProblem(
+                targetComputerId: selectedTargetComputerId,
+                computers: targetComputers,
+                computersLoaded: targetComputersLoaded,
+                serverErrorCode: targetComputerErrorByRoom[roomId]
+            )
+            if let problem {
+                let errCode = TargetComputerGuard.errorCode(for: problem)
+                targetComputerByRoom[roomId] = selectedTargetComputerId
+                targetComputerErrorByRoom[roomId] = errCode
+                targetComputerNoticeDismissedByRoom.remove(roomId)
+                draftRevision &+= 1
+                Task { await refreshTargetComputers(workspace: workspace) }
+                return
+            }
+        }
         guard isComposerSendEnabled(draft: trimmed, uploads: currentUploads) else { return }
         inlineQuotesByRoom.removeValue(forKey: roomId)
         draftReplies.removeValue(forKey: roomId)
         retractedNoticesByRoom.removeValue(forKey: roomId)
+        targetComputerByRoom.removeValue(forKey: roomId)
+        targetComputerErrorByRoom.removeValue(forKey: roomId)
+        targetComputerNoticeDismissedByRoom.remove(roomId)
         isolation.scopedDrafts.setQuoteMeta(key: draftStorageKey(for: roomId), meta: nil)
 
         let readyUploads = currentUploads.filter { $0.status == .uploaded && !($0.uploadId?.isEmpty ?? true) }
@@ -639,6 +668,7 @@ extension LingerAppStore {
                 rawMessage: trimmed,
                 attachments: attachments,
                 replyToMessageId: effectiveReplyId,
+                targetComputerId: selectedTargetComputerId ?? "",
                 createdAt: ISO8601DateFormatter().string(from: Date())
             )
             demoLocalSentMessagesByRoom[roomId, default: []].append(sent)
@@ -656,6 +686,9 @@ extension LingerAppStore {
         ]
         if let effectiveReplyId, !effectiveReplyId.isEmpty {
             payload["reply_to_id"] = .string(effectiveReplyId)
+        }
+        if let selectedTargetComputerId, !selectedTargetComputerId.isEmpty {
+            payload["target_computer_id"] = .string(selectedTargetComputerId)
         }
         if !activeQuotes.isEmpty {
             payload["inline_quotes"] = .array(activeQuotes.map { q in
@@ -695,6 +728,28 @@ extension LingerAppStore {
                 retractedMessageIds: retractedMessageIdsByRoom[roomId] ?? []
             )
             draftRevision &+= 1
+        } else if TargetComputerGuard.isTargetComputerErrorCode(resp.code),
+                  let selectedTargetComputerId,
+                  !selectedTargetComputerId.isEmpty
+        {
+            finishSend(false)
+            if let stagedReply {
+                draftReplies[roomId] = stagedReply
+            }
+            if !activeQuotes.isEmpty {
+                inlineQuotesByRoom[roomId] = activeQuotes
+            }
+            targetComputerByRoom[roomId] = selectedTargetComputerId
+            targetComputerErrorByRoom[roomId] = resp.code ?? TargetComputerGuard.codeUnavailable
+            targetComputerNoticeDismissedByRoom.remove(roomId)
+            persistRoomQuoteMeta(
+                roomId: roomId,
+                replyTarget: stagedReply,
+                inlineQuotes: activeQuotes,
+                targetComputerId: selectedTargetComputerId
+            )
+            draftRevision &+= 1
+            Task { await refreshTargetComputers(workspace: workspace) }
         } else {
             finishSend(false)
             let author = ActorRefDTO(

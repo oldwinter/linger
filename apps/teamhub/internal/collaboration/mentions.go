@@ -110,7 +110,8 @@ func resolveAndAdmitMessageMentions(ctx context.Context, queries *store.Queries,
 			if registrationErr != nil {
 				return nil, registrationErr
 			}
-			if registration.VisibilityScope != "workspace" && registration.CreatedByActorID != caller.ID {
+			if registration.VisibilityScope != "workspace" &&
+				store.EffectiveRegistrationOwner(registration.UserArtifactOwnerActorID, registration.RepresentedHumanActorID, registration.CreatedByActorID) != caller.ID {
 				return nil, ErrInvalidMention
 			}
 		}

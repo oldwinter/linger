@@ -57,8 +57,10 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
     // In an authenticated offline partition the core exposes its cache, never
     // a client. SendMessage can enqueue locally only for this exact generation.
     return when (type) {
-        "snapshot", "rooms.loadMessages", "rooms.setDraft", "rooms.sendMessage",
-        "rooms.retractMessage", "search.query", "media.fetch", "decisions.screenshot" -> true
+        "snapshot", "rooms.loadMessages", "rooms.setDraft", "rooms.setDraftMeta",
+        "rooms.getDraftMeta", "rooms.sendMessage", "rooms.retractMessage",
+        "computers.list", "computers.revalidateOutbox", "search.query", "media.fetch",
+        "decisions.screenshot" -> true
         else -> false
     }
 }

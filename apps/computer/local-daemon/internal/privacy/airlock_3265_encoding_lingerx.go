@@ -12,92 +12,37 @@ const (
 	maxCamelCaseCodeIdentifierLen    = 256
 )
 
-// lenientPercentDecodeBreakInvalid decodes every valid %HH octet while
-// replacing malformed percent sequences (such as %ZZ, %Z0, %2G, or %Z before
-// another %) with an ASCII space separator so invalid prefixes cannot glue
-// alphanumeric characters onto an adjacent secret/PII token and destroy word
-// boundaries.
-func lenientPercentDecodeBreakInvalid(s string, plusAsSpace bool) (string, bool) {
-	if strings.IndexByte(s, '%') < 0 {
-		return s, false
-	}
-	var b strings.Builder
-	changed := false
-	for i := 0; i < len(s); {
-		c := s[i]
-		if plusAsSpace && c == '+' {
-			if !changed {
-				b.Grow(len(s))
-				b.WriteString(s[:i])
-				changed = true
-			}
-			b.WriteByte(' ')
-			i++
-			continue
-		}
-		if c == '%' {
-			if oct, ok := decodePercentOctet(s, i); ok {
-				if !changed {
-					b.Grow(len(s))
-					b.WriteString(s[:i])
-					changed = true
-				}
-				b.WriteByte(oct)
-				i += 3
-				continue
-			}
-			if i+1 < len(s) && isAlphaNum(s[i+1]) {
-				if !changed {
-					b.Grow(len(s))
-					b.WriteString(s[:i])
-					changed = true
-				}
-				b.WriteByte(' ')
-				if i+2 < len(s) && isAlphaNum(s[i+2]) {
-					i += 3
-				} else {
-					i += 2
-				}
-				continue
-			}
-		}
-		if changed {
-			b.WriteByte(c)
-		}
-		i++
-	}
-	if !changed {
-		return s, false
-	}
-	return b.String(), true
-}
-
-// isZeroWidthFormatRune3265 extends zero-width/invisible format detection to
-// include Hangul invisible fillers (U+115F, U+1160, U+3164, U+FFA0) and
-// Unicode combining diacritical marks (U+0300..U+036F) with a zero-allocation
-// ASCII fast path.
+// isZeroWidthFormatRune3265 matches every Unicode non-spacing combining mark
+// (unicode.Mn), Unicode format control (unicode.Cf), Hangul invisible fillers
+// (U+115F, U+1160, U+3164, U+FFA0), Khmer inherent vowels (U+17B4, U+17B5),
+// Mongolian variation selectors/vowel separator (U+180B..U+180F), variation
+// selectors, and the Unicode Tag block with a zero-allocation ASCII fast path.
 func isZeroWidthFormatRune3265(r rune) bool {
 	if r < 0x80 {
 		return false
 	}
 	return r == 0x00AD ||
-		(r >= 0x0300 && r <= 0x036F) ||
 		r == 0x115F ||
 		r == 0x1160 ||
-		r == 0x180E ||
+		r == 0x17B4 ||
+		r == 0x17B5 ||
+		(r >= 0x180B && r <= 0x180F) ||
 		r == 0x3164 ||
 		r == 0xFFA0 ||
 		(r >= 0xFE00 && r <= 0xFE0F) ||
 		(r >= 0xE0000 && r <= 0xE007F) ||
 		(r >= 0xE0100 && r <= 0xE01EF) ||
+		unicode.Is(unicode.Mn, r) ||
+		unicode.Is(unicode.Me, r) ||
 		unicode.Is(unicode.Cf, r)
 }
 
 // normalizeConfusableASCIIRune3265 maps fullwidth ASCII (U+FF01..U+FF5E),
-// every non-ASCII Unicode Zs space separator (U+00A0, U+1680, U+2000..U+200A,
-// U+202F, U+205F, U+3000, etc.), and Unicode hyphens/dashes (U+2010..U+2015,
-// U+2212) to their canonical ASCII equivalents while leaving benign CJK
-// punctuation outside those ranges intact.
+// every non-ASCII Unicode Zs space separator plus Braille Pattern Blank
+// (U+2800), and every Unicode Dash_Punctuation (unicode.Pd, including U+058A,
+// U+2010..U+2015, U+FE58, U+FE63) plus minus sign (U+2212) to their canonical
+// ASCII equivalents while leaving benign CJK punctuation outside those ranges
+// intact.
 func normalizeConfusableASCIIRune3265(r rune) (rune, bool) {
 	if r < 0x80 {
 		return r, false
@@ -105,10 +50,10 @@ func normalizeConfusableASCIIRune3265(r rune) (rune, bool) {
 	if r >= 0xFF01 && r <= 0xFF5E {
 		return r - 0xFEE0, true
 	}
-	if (r >= 0x2010 && r <= 0x2015) || r == 0x2212 {
+	if r == 0x2212 || unicode.Is(unicode.Pd, r) {
 		return '-', true
 	}
-	if unicode.Is(unicode.Zs, r) {
+	if r == 0x2800 || unicode.Is(unicode.Zs, r) {
 		return ' ', true
 	}
 	return r, false
@@ -263,223 +208,10 @@ func isStrictOpaqueShortRawURLBinary3265(compact string, decoded []byte) bool {
 		(!utf8Valid && (hasNul || controlNonWhitespace >= 2 || nonPrintable*5 >= len(decoded)*2))
 }
 
-// hasProviderIDExplicitBinarySuffix3265 reports whether compact starts with a
-// known provider ID prefix (e.g. call_, resp_, chatcmpl-) whose suffix decodes
-// directly to explicit NUL-heavy/control binary (such as call_AAECAwQFBgcICQoLDA0ODw),
-// while returning false for real random alphanumeric provider IDs.
-func hasProviderIDExplicitBinarySuffix3265(compact string) bool {
-	if !isKnownProviderIDPrefixToken(compact) {
-		return false
-	}
-	sep := strings.IndexAny(compact, "_-")
-	if sep < 0 || sep+12 > len(compact) {
-		return false
-	}
-	suffix := compact[sep+1:]
-	if len(suffix) < 12 || isPureHexString(suffix) || isPureHexOrHyphenHex(suffix) {
-		return false
-	}
-	dec, ok := decodeBoundedBase64(suffix)
-	if !ok {
-		return false
-	}
-	return hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec)
-}
-
-type identCharRun3265 struct {
-	kind byte // 'U', 'L', or 'D'
-	n    int
-}
-
-// isCamelCaseCodeIdentifier3265 structurally recognizes ASCII camelCase and
-// PascalCase code/test identifiers (including multi-digit test names like
-// TestAirlockIssue3236P01PercentZZTailPoisoning, acronym+digit identifiers
-// like HTTP2TLS13CipherSuiteAES256GCM, and >=86-char pure-letter PascalCase
-// class names up to 256 bytes) with zero word lists, while rejecting random
-// high-entropy secrets and opaque base64 blobs.
 func isCamelCaseCodeIdentifier3265(s string) bool {
-	n := len(s)
-	if n < 8 || n > maxCamelCaseCodeIdentifierLen {
-		return false
-	}
-	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
-		return false
-	}
-
-	var runsBuf [64]identCharRun3265
-	runs := runsBuf[:0]
-	for i := 0; i < n; {
-		c := s[i]
-		var kind byte
-		j := i + 1
-		switch {
-		case c >= 'a' && c <= 'z':
-			kind = 'L'
-			for j < n && s[j] >= 'a' && s[j] <= 'z' {
-				j++
-			}
-		case c >= 'A' && c <= 'Z':
-			kind = 'U'
-			for j < n && s[j] >= 'A' && s[j] <= 'Z' {
-				j++
-			}
-		case c >= '0' && c <= '9':
-			kind = 'D'
-			for j < n && s[j] >= '0' && s[j] <= '9' {
-				j++
-			}
-		default:
-			return false
-		}
-		runs = append(runs, identCharRun3265{kind: kind, n: j - i})
-		i = j
-	}
-
-	var (
-		hasUpper, hasLower     bool
-		lowerTotal             int
-		lowerRunCount          int
-		digitTotal             int
-		word3Count, word3Chars int
-		word2Count, word2Chars int
-		maxLowerRun            int
-		short1Lower            int
-		consecShort1Lower      int
-		maxConsecShort1Lower   int
-		upperMultiToShortLower int
-		upperMultiCount        int
-		lowerToDigit           int
-	)
-
-	for idx, run := range runs {
-		var prevKind, nextKind byte
-		var prevLen, nextLen int
-		if idx > 0 {
-			prevKind, prevLen = runs[idx-1].kind, runs[idx-1].n
-		}
-		if idx+1 < len(runs) {
-			nextKind, nextLen = runs[idx+1].kind, runs[idx+1].n
-		}
-
-		switch run.kind {
-		case 'L':
-			hasLower = true
-			lowerTotal += run.n
-			lowerRunCount++
-			if run.n > maxLowerRun {
-				maxLowerRun = run.n
-			}
-			if prevKind == 'D' {
-				return false
-			}
-			if prevKind == 'U' && prevLen >= 2 && run.n <= 2 {
-				upperMultiToShortLower++
-				if run.n == 2 && nextKind == 'D' {
-					return false
-				}
-			}
-			wlen := run.n
-			if prevKind == 'U' {
-				wlen++
-			}
-			if run.n >= 3 {
-				word3Count++
-				word3Chars += wlen
-				word2Count++
-				word2Chars += wlen
-				consecShort1Lower = 0
-			} else if run.n == 2 {
-				word2Count++
-				word2Chars += wlen
-				consecShort1Lower = 0
-			} else {
-				short1Lower++
-				consecShort1Lower++
-				if consecShort1Lower > maxConsecShort1Lower {
-					maxConsecShort1Lower = consecShort1Lower
-				}
-				if idx == 0 && (nextKind == 'D' || (nextKind == 'U' && nextLen >= 2)) {
-					return false
-				}
-				if idx == len(runs)-1 && prevKind == 'U' && prevLen >= 2 {
-					return false
-				}
-			}
-		case 'U':
-			hasUpper = true
-			if run.n >= 2 {
-				upperMultiCount++
-				if run.n > 9 {
-					return false
-				}
-			}
-		case 'D':
-			digitTotal += run.n
-			if run.n > 6 {
-				return false
-			}
-			if prevKind == 'L' {
-				lowerToDigit++
-				allowIPVersion := prevLen == 1 && idx >= 2 && runs[idx-2].kind == 'U' && runs[idx-2].n >= 2 && run.n == 1
-				if prevLen < 3 && !allowIPVersion {
-					return false
-				}
-			}
-		}
-	}
-
-	if !hasUpper || !hasLower {
-		return false
-	}
-	if maxConsecShort1Lower >= 3 {
-		return false
-	}
-	if short1Lower > 2 || short1Lower > word2Count {
-		return false
-	}
-	if upperMultiToShortLower > 2 {
-		return false
-	}
-	if digitTotal*10 > n*3 {
-		return false
-	}
-	if lowerTotal < lowerRunCount*3 {
-		if !((word3Count >= 3 && lowerTotal*2 >= lowerRunCount*5) || (n <= 12 && word2Count >= 2)) {
-			return false
-		}
-	}
-	if word3Count < 2 {
-		shortSingleWordOK := word3Count == 1 &&
-			((maxLowerRun >= 4 && word2Count >= 2) || maxLowerRun >= 7 || (n <= 12 && word2Count >= 3)) &&
-			n <= 24 && word2Chars*2 >= n
-		if !shortSingleWordOK {
-			return false
-		}
-	}
-	if digitTotal == 0 && n >= 40 {
-		return lowerTotal*5 >= n*3 && word3Chars*5 >= n*3 && upperMultiCount <= 3
-	}
-	if n >= 40 {
-		return lowerTotal*2 >= n && word3Chars*2 >= n
-	}
-	if lowerTotal*2 < n {
-		if word3Chars*20 < n*7 || short1Lower > 1 || upperMultiToShortLower > 1 || lowerToDigit > 1 {
-			return false
-		}
-		return lowerTotal*2 >= lowerRunCount*7
-	}
-	if upperMultiCount >= 3 && digitTotal > 0 && word3Chars*5 < n*3 {
-		return false
-	}
-	return true
+	return isCamelCaseCodeIdentifier3290(s)
 }
 
-// isValidUnwrappedBase64RunContinuation3265 extends unwrapped data:;base64,
-// lookahead so 1-character split Base64 runs (e.g. "QUtJ Q T A w M D B ...")
-// are recognized structurally as non-prose once 4+ single-char tokens appear,
-// preventing 1-char tokens from exhausting lookahead via isOrdinaryProseWord
-// while preserving trailing prose such as "is a greeting" or "JSON is...".
 func isValidUnwrappedBase64RunContinuation3265(
 	s string,
 	tokEnd, limit int,
@@ -487,62 +219,5 @@ func isValidUnwrappedBase64RunContinuation3265(
 	firstUnesc string,
 	firstWasOrdinaryProse bool,
 ) bool {
-	var joined strings.Builder
-	joined.WriteString(firstUnesc)
-	hasNonProse := !firstWasOrdinaryProse
-	singleCharCount := 0
-	if len(firstUnesc) == 1 {
-		singleCharCount = 1
-	}
-	pos := tokEnd
-
-	for step := 1; step < maxLenientUnwrappedLookaheadTokens; step++ {
-		tok, nextPos, trimmedRight, ok := peekUnwrappedBase64RunToken(s, pos, limit, prev)
-		if !ok {
-			return false
-		}
-		unesc := unescapePercentIfNeeded(tok)
-		if unesc == "" || joined.Len()+len(unesc) > maxLenientUnwrappedLookaheadBytes {
-			return false
-		}
-		if len(unesc) == 1 {
-			singleCharCount++
-			if singleCharCount >= 4 {
-				hasNonProse = true
-			}
-		}
-		if !isOrdinaryProseWord(unesc) {
-			hasNonProse = true
-		}
-		joined.WriteString(unesc)
-		cand := joined.String()
-
-		if strings.ContainsRune(unesc, '=') {
-			if hasValidTrailingBase64Pad(cand) {
-				if _, decOK := decodeBoundedBase64(cand); decOK {
-					return true
-				}
-			}
-			if unesc == "=" && len(cand)%4 == 3 && !trimmedRight {
-				pos = nextPos
-				continue
-			}
-			return false
-		}
-		if len(cand)%4 == 0 && hasNonProse {
-			if dec, decOK := decodeBoundedBase64(cand); decOK {
-				if isValidAuditableTextBytes(dec) {
-					return true
-				}
-				if singleCharCount >= 4 && isShortLineBinaryContinuation(cand, dec) {
-					return true
-				}
-			}
-		}
-		if trimmedRight {
-			return false
-		}
-		pos = nextPos
-	}
-	return false
+	return isValidUnwrappedBase64RunContinuation3290(s, tokEnd, limit, prev, firstUnesc, firstWasOrdinaryProse)
 }
