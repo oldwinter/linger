@@ -225,67 +225,33 @@ func isCompleteValidMP4(data []byte) bool {
 		return false
 	}
 	ftypSize := uint64(binary.BigEndian.Uint32(data[0:4]))
-	if ftypSize < 16 || ftypSize%4 != 0 || ftypSize > total {
+	if ftypSize < 16 || ftypSize%4 != 0 || ftypSize > total || string(data[4:8]) != "ftyp" || !isPrintableFourCC(data[8:12]) {
 		return false
 	}
-	if string(data[4:8]) != "ftyp" || !isPrintableFourCC(data[8:12]) {
-		return false
-	}
-
-	pos := uint64(0)
-	sawMeta := false
-	sawMdat := false
+	pos, sawMeta, sawMdat := uint64(0), false, false
 	for pos < total {
-		if total-pos < 8 {
+		if total-pos < 8 || !isPrintableFourCC(data[pos+4:pos+8]) {
 			return false
 		}
-		size32 := binary.BigEndian.Uint32(data[pos : pos+4])
-		typeBytes := data[pos+4 : pos+8]
-		if !isPrintableFourCC(typeBytes) {
-			return false
-		}
-		boxType := string(typeBytes)
-		var boxSize uint64
-		var headerSize uint64
+		size32, boxType := binary.BigEndian.Uint32(data[pos:pos+4]), string(data[pos+4:pos+8])
+		headerSize, boxSize := uint64(8), uint64(size32)
 		switch size32 {
 		case 0:
-			headerSize = 8
 			boxSize = total - pos
-			if boxSize <= headerSize {
-				return false
-			}
 		case 1:
 			if total-pos < 16 {
 				return false
 			}
-			headerSize = 16
-			boxSize = binary.BigEndian.Uint64(data[pos+8 : pos+16])
-			if boxSize < 16 || boxSize > total-pos {
-				return false
-			}
-		default:
-			if size32 < 8 {
-				return false
-			}
-			headerSize = 8
-			boxSize = uint64(size32)
-			if boxSize > total-pos {
-				return false
-			}
+			headerSize, boxSize = 16, binary.BigEndian.Uint64(data[pos+8:pos+16])
 		}
-
-		switch boxType {
-		case "moov", "moof":
-			if boxSize <= headerSize {
-				return false
-			}
-			sawMeta = true
-		case "mdat":
-			if boxSize <= headerSize {
-				return false
-			}
-			sawMdat = true
+		if boxSize < headerSize || boxSize > total-pos || (size32 == 0 && boxSize <= headerSize) {
+			return false
 		}
+		if (boxType == "moov" || boxType == "moof" || boxType == "mdat") && boxSize <= headerSize {
+			return false
+		}
+		sawMeta = sawMeta || boxType == "moov" || boxType == "moof"
+		sawMdat = sawMdat || boxType == "mdat"
 		pos += boxSize
 	}
 	return pos == total && sawMeta && sawMdat
@@ -306,53 +272,40 @@ func isCanonicalEBMLVintID(id uint32, width int) bool {
 	}
 }
 
-func readEBMLVintID(buf []byte) (id uint32, length int, ok bool) {
+func readEBMLVintID(buf []byte) (uint32, int, bool) {
 	if len(buf) == 0 || buf[0] == 0 {
 		return 0, 0, false
 	}
-	first := buf[0]
-	for width := 1; width <= 4; width++ {
-		mask := byte(1 << (8 - width))
-		if first&mask != 0 {
-			if len(buf) < width {
-				return 0, 0, false
-			}
-			var val uint32
-			for i := 0; i < width; i++ {
-				val = (val << 8) | uint32(buf[i])
-			}
-			if !isCanonicalEBMLVintID(val, width) {
-				return 0, 0, false
-			}
-			return val, width, true
-		}
+	width := bits.LeadingZeros8(buf[0]) + 1
+	if width > 4 || len(buf) < width {
+		return 0, 0, false
 	}
-	return 0, 0, false
+	var val uint32
+	for i := 0; i < width; i++ {
+		val = (val << 8) | uint32(buf[i])
+	}
+	if !isCanonicalEBMLVintID(val, width) {
+		return 0, 0, false
+	}
+	return val, width, true
 }
 
-func readEBMLVintSize(buf []byte) (size uint64, unknown bool, length int, ok bool) {
+func readEBMLVintSize(buf []byte) (uint64, bool, int, bool) {
 	if len(buf) == 0 || buf[0] == 0 {
 		return 0, false, 0, false
 	}
-	first := buf[0]
-	for width := 1; width <= 8; width++ {
-		mask := byte(1 << (8 - width))
-		if first&mask != 0 {
-			if len(buf) < width {
-				return 0, false, 0, false
-			}
-			val := uint64(first & (mask - 1))
-			allOnes := (first & (mask - 1)) == (mask - 1)
-			for i := 1; i < width; i++ {
-				val = (val << 8) | uint64(buf[i])
-				if buf[i] != 0xFF {
-					allOnes = false
-				}
-			}
-			return val, allOnes, width, true
-		}
+	width := bits.LeadingZeros8(buf[0]) + 1
+	if len(buf) < width {
+		return 0, false, 0, false
 	}
-	return 0, false, 0, false
+	mask := byte(1 << (8 - width))
+	val := uint64(buf[0] & (mask - 1))
+	allOnes := val == uint64(mask-1)
+	for i := 1; i < width; i++ {
+		val = (val << 8) | uint64(buf[i])
+		allOnes = allOnes && buf[i] == 0xFF
+	}
+	return val, allOnes, width, true
 }
 
 func isCompleteValidWebM(data []byte) bool {
@@ -361,46 +314,30 @@ func isCompleteValidWebM(data []byte) bool {
 		return false
 	}
 	hdrSize, hdrUnknown, hdrLen, ok := readEBMLVintSize(data[4:])
-	if !ok || hdrUnknown || hdrSize < 4 {
-		return false
-	}
 	hdrStart := uint64(4 + hdrLen)
-	if hdrStart > total || hdrSize > total-hdrStart {
+	if !ok || hdrUnknown || hdrSize < 4 || hdrStart > total || hdrSize > total-hdrStart {
 		return false
 	}
 	hdrEnd := hdrStart + hdrSize
 
-	// Parse EBML Header children and verify DocType (0x4282) == "webm".
-	sawWebMDocType := false
-	pos := hdrStart
+	sawWebMDocType, pos := false, hdrStart
 	for pos < hdrEnd {
-		elemID, idLen, idOK := readEBMLVintID(data[pos:hdrEnd])
-		if !idOK {
-			return false
-		}
-		pos += uint64(idLen)
-		elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(data[pos:hdrEnd])
-		if !sizeOK || elemUnknown {
-			return false
-		}
-		pos += uint64(sizeLen)
-		if elemSize > hdrEnd-pos {
+		elemID, payload, nextPos, childOK := readKnownEBMLChild(data, pos, hdrEnd)
+		if !childOK {
 			return false
 		}
 		if elemID == 0x4282 {
-			docType := strings.TrimRight(string(data[pos:pos+elemSize]), "\x00")
-			if docType != "webm" {
+			if strings.TrimRight(string(payload), "\x00") != "webm" {
 				return false
 			}
 			sawWebMDocType = true
 		}
-		pos += elemSize
+		pos = nextPos
 	}
 	if !sawWebMDocType || pos != hdrEnd {
 		return false
 	}
 
-	// Skip optional Void (0xEC) / CRC-32 (0xBF) elements before Matroska Segment (0x18538067).
 	for pos < total {
 		elemID, idLen, idOK := readEBMLVintID(data[pos:])
 		if !idOK {
@@ -425,98 +362,212 @@ func isCompleteValidWebM(data []byte) bool {
 		if segUnknown {
 			return isValidWebMSegmentPayload(data[pos:total])
 		}
-		if segSize == 0 || segSize > total-pos {
+		if segSize == 0 || segSize > total-pos || !isValidWebMSegmentPayload(data[pos:pos+segSize]) {
 			return false
 		}
-		if !isValidWebMSegmentPayload(data[pos : pos+segSize]) {
-			return false
-		}
-		pos += segSize
-		return hasOnlyTrailingEBMLGlobalPadding(data[pos:total])
+		return hasOnlyTrailingEBMLGlobalPadding(data[pos+segSize : total])
 	}
 	return false
 }
 
-func isWebMSegmentMasterID(id uint32) bool {
-	switch id {
-	case 0x114D9B74, // SeekHead
-		0x1549A966, // Info
-		0x1654AE6B, // Tracks
-		0x1043A770, // Chapters
-		0x1F43B675, // Cluster
-		0x1C53BB6B, // Cues
-		0x1941A469, // Attachments
-		0x1254C367: // Tags
-		return true
-	default:
-		return false
+func readKnownEBMLChild(buf []byte, pos, total uint64) (uint32, []byte, uint64, bool) {
+	elemID, idLen, idOK := readEBMLVintID(buf[pos:total])
+	if !idOK {
+		return 0, nil, 0, false
 	}
+	pos += uint64(idLen)
+	elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(buf[pos:total])
+	if !sizeOK || elemUnknown {
+		return 0, nil, 0, false
+	}
+	pos += uint64(sizeLen)
+	if elemSize > total-pos {
+		return 0, nil, 0, false
+	}
+	return elemID, buf[pos : pos+elemSize], pos + elemSize, true
 }
 
-func hasValidKnownSizeEBMLChildren(buf []byte) bool {
+func isWebMSegmentMasterID(id uint32) bool {
+	return id == 0x114D9B74 || id == 0x1549A966 || id == 0x1654AE6B || id == 0x1043A770 ||
+		id == 0x1F43B675 || id == 0x1C53BB6B || id == 0x1941A469 || id == 0x1254C367
+}
+
+func isWebMLevel2MasterID(id uint32) bool {
+	return id == 0x4DBB || id == 0xAE || id == 0x45B9 || id == 0xBB || id == 0x61A7 || id == 0x7373
+}
+
+func hasValidKnownSizeEBMLChildren(buf []byte, checkNestedMasters bool) bool {
 	total := uint64(len(buf))
-	if total == 0 {
-		return false
-	}
-	pos := uint64(0)
-	nonPaddingCount := 0
+	pos, nonPaddingCount := uint64(0), 0
 	for pos < total {
-		elemID, idLen, idOK := readEBMLVintID(buf[pos:total])
-		if !idOK {
-			return false
-		}
-		pos += uint64(idLen)
-		elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(buf[pos:total])
-		if !sizeOK || elemUnknown {
-			return false
-		}
-		pos += uint64(sizeLen)
-		if elemSize > total-pos {
+		elemID, payload, nextPos, ok := readKnownEBMLChild(buf, pos, total)
+		if !ok || elemID == 0x18538067 || elemID == 0x1A45DFA3 || isWebMSegmentMasterID(elemID) ||
+			elemID == 0xA0 || elemID == 0xA1 || elemID == 0xA3 {
 			return false
 		}
 		if elemID != 0xEC && elemID != 0xBF {
-			nonPaddingCount++
+			if checkNestedMasters && isWebMLevel2MasterID(elemID) {
+				if !hasValidKnownSizeEBMLChildren(payload, false) {
+					return false
+				}
+				nonPaddingCount++
+			} else if len(payload) > 0 {
+				nonPaddingCount++
+			}
 		}
-		pos += elemSize
+		pos = nextPos
 	}
-	return pos == total && nonPaddingCount > 0
+	return total > 0 && pos == total && nonPaddingCount > 0
 }
 
-func consumeUnknownSizeWebMCluster(seg []byte, start, total uint64) (uint64, bool) {
-	pos := start
-	sawChild := false
-	for pos < total {
-		childID, idLen, idOK := readEBMLVintID(seg[pos:total])
-		if !idOK {
-			return 0, false
-		}
-		if isWebMSegmentMasterID(childID) || childID == 0x18538067 {
-			return pos, sawChild
-		}
-		pos += uint64(idLen)
-		childSize, childUnknown, sizeLen, sizeOK := readEBMLVintSize(seg[pos:total])
-		if !sizeOK || childUnknown {
-			return 0, false
-		}
-		pos += uint64(sizeLen)
-		if childSize > total-pos {
-			return 0, false
-		}
-		if childID != 0xEC && childID != 0xBF && childSize > 0 {
-			sawChild = true
-		}
-		pos += childSize
+func hasValidXiphLacedFrames(frameData []byte) bool {
+	if len(frameData) < 2 {
+		return false
 	}
-	return pos, sawChild
+	numLaces, pos := int(frameData[0]), 1
+	var sum uint64
+	for i := 0; i < numLaces; i++ {
+		var frameSize uint64
+		for {
+			if pos >= len(frameData) {
+				return false
+			}
+			b := frameData[pos]
+			pos++
+			frameSize += uint64(b)
+			if b < 0xFF {
+				break
+			}
+		}
+		rem := uint64(len(frameData) - pos)
+		if frameSize == 0 || sum >= rem || frameSize >= rem-sum {
+			return false
+		}
+		sum += frameSize
+	}
+	return uint64(len(frameData)-pos) > sum
+}
+
+func stepEBMLLaceSize(prevSize, rawDelta, bias, rem, sum uint64) (uint64, bool) {
+	if sum >= rem {
+		return 0, false
+	}
+	if rawDelta >= bias {
+		if rawDelta-bias >= rem-prevSize {
+			return 0, false
+		}
+		cur := prevSize + (rawDelta - bias)
+		return cur, cur < rem-sum
+	}
+	if bias-rawDelta >= prevSize {
+		return 0, false
+	}
+	cur := prevSize - (bias - rawDelta)
+	return cur, cur < rem-sum
+}
+
+func hasValidEBMLLacedFrames(frameData []byte) bool {
+	if len(frameData) < 2 {
+		return false
+	}
+	numLaces := int(frameData[0])
+	if numLaces == 0 {
+		return true
+	}
+	prevSize, unknown, pos, ok := readEBMLVintSize(frameData[1:])
+	pos++
+	if !ok || unknown || prevSize == 0 || pos >= len(frameData) || prevSize >= uint64(len(frameData)-pos) {
+		return false
+	}
+	sum := prevSize
+	for i := 1; i < numLaces; i++ {
+		rawDelta, deltaUnknown, w, deltaOK := readEBMLVintSize(frameData[pos:])
+		pos += w
+		if !deltaOK || deltaUnknown || pos >= len(frameData) {
+			return false
+		}
+		bias := (uint64(1) << (7*uint(w) - 1)) - 1
+		var stepOK bool
+		if prevSize, stepOK = stepEBMLLaceSize(prevSize, rawDelta, bias, uint64(len(frameData)-pos), sum); !stepOK {
+			return false
+		}
+		sum += prevSize
+	}
+	return uint64(len(frameData)-pos) > sum
+}
+
+func isValidWebMBlockPayload(buf []byte) bool {
+	trackNum, trackUnknown, trackLen, ok := readEBMLVintSize(buf)
+	if !ok || trackUnknown || trackNum == 0 || len(buf) <= trackLen+3 {
+		return false
+	}
+	frameData := buf[trackLen+3:]
+	switch (buf[trackLen+2] >> 1) & 0x03 {
+	case 0x00:
+		return len(frameData) > 0
+	case 0x01:
+		return hasValidXiphLacedFrames(frameData)
+	case 0x02:
+		if len(frameData) < 2 {
+			return false
+		}
+		numFrames, payloadLen := int(frameData[0])+1, len(frameData)-1
+		return payloadLen >= numFrames && payloadLen%numFrames == 0
+	default:
+		return hasValidEBMLLacedFrames(frameData)
+	}
+}
+
+func isValidWebMBlockGroup(buf []byte) bool {
+	total := uint64(len(buf))
+	pos, sawBlock := uint64(0), false
+	for pos < total {
+		elemID, payload, nextPos, ok := readKnownEBMLChild(buf, pos, total)
+		if !ok || elemID == 0x18538067 || elemID == 0x1A45DFA3 || isWebMSegmentMasterID(elemID) ||
+			elemID == 0xA0 || elemID == 0xA3 {
+			return false
+		}
+		if elemID == 0xA1 {
+			if sawBlock || !isValidWebMBlockPayload(payload) {
+				return false
+			}
+			sawBlock = true
+		}
+		pos = nextPos
+	}
+	return total > 0 && pos == total && sawBlock
+}
+
+func consumeWebMCluster(buf []byte, start, total uint64, stopAtSegmentMaster bool) (uint64, bool) {
+	pos, sawMediaBlock := start, false
+	for pos < total {
+		childID, _, idOK := readEBMLVintID(buf[pos:total])
+		if !idOK || childID == 0x18538067 || childID == 0x1A45DFA3 {
+			return 0, false
+		}
+		if isWebMSegmentMasterID(childID) {
+			if !stopAtSegmentMaster {
+				return 0, false
+			}
+			return pos, sawMediaBlock
+		}
+		_, payload, nextPos, childOK := readKnownEBMLChild(buf, pos, total)
+		if !childOK || childID == 0xA1 ||
+			(childID == 0xA3 && !isValidWebMBlockPayload(payload)) ||
+			(childID == 0xA0 && !isValidWebMBlockGroup(payload)) {
+			return 0, false
+		}
+		if childID == 0xA3 || childID == 0xA0 {
+			sawMediaBlock = true
+		}
+		pos = nextPos
+	}
+	return pos, sawMediaBlock
 }
 
 func isValidWebMSegmentPayload(seg []byte) bool {
 	total := uint64(len(seg))
-	if total == 0 {
-		return false
-	}
-	pos := uint64(0)
-	sawContent := false
+	pos, sawContent := uint64(0), false
 	for pos < total {
 		elemID, idLen, idOK := readEBMLVintID(seg[pos:total])
 		if !idOK {
@@ -540,46 +591,46 @@ func isValidWebMSegmentPayload(seg []byte) bool {
 			if elemID != 0x1F43B675 {
 				return false
 			}
-			nextPos, clusterOK := consumeUnknownSizeWebMCluster(seg, pos, total)
+			nextPos, clusterOK := consumeWebMCluster(seg, pos, total, true)
 			if !clusterOK {
 				return false
 			}
-			pos = nextPos
-			sawContent = true
+			pos, sawContent = nextPos, true
 			continue
 		}
 		if elemSize > total-pos {
 			return false
 		}
-		if isWebMSegmentMasterID(elemID) {
-			if !hasValidKnownSizeEBMLChildren(seg[pos : pos+elemSize]) {
+		switch elemID {
+		case 0x1A45DFA3, 0x18538067, 0xA0, 0xA1, 0xA3:
+			return false
+		case 0x1F43B675:
+			clusterBuf := seg[pos : pos+elemSize]
+			if endPos, ok := consumeWebMCluster(clusterBuf, 0, uint64(len(clusterBuf)), false); !ok || endPos != uint64(len(clusterBuf)) {
 				return false
 			}
 			sawContent = true
+		default:
+			if isWebMSegmentMasterID(elemID) {
+				if !hasValidKnownSizeEBMLChildren(seg[pos:pos+elemSize], true) {
+					return false
+				}
+				sawContent = true
+			}
 		}
 		pos += elemSize
 	}
-	return pos == total && sawContent
+	return total > 0 && pos == total && sawContent
 }
 
 func hasOnlyTrailingEBMLGlobalPadding(buf []byte) bool {
 	total := uint64(len(buf))
-	pos := uint64(0)
-	for pos < total {
-		elemID, idLen, idOK := readEBMLVintID(buf[pos:total])
-		if !idOK || (elemID != 0xEC && elemID != 0xBF) {
+	for pos := uint64(0); pos < total; {
+		elemID, _, nextPos, ok := readKnownEBMLChild(buf, pos, total)
+		if !ok || (elemID != 0xEC && elemID != 0xBF) {
 			return false
 		}
-		pos += uint64(idLen)
-		elemSize, elemUnknown, sizeLen, sizeOK := readEBMLVintSize(buf[pos:total])
-		if !sizeOK || elemUnknown {
-			return false
-		}
-		pos += uint64(sizeLen)
-		if elemSize > total-pos {
-			return false
-		}
-		pos += elemSize
+		pos = nextPos
 	}
-	return pos == total
+	return true
 }

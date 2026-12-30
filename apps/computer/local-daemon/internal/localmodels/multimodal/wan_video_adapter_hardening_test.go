@@ -783,15 +783,15 @@ func TestWanHardening_R2_MP4AndWebMContainerCompleteness(t *testing.T) {
 		0xAE, 0x83, 0xD7, 0x81, 0x01, // TrackEntry { TrackNumber = 1 }
 	}
 	clusterKnownElem := []byte{
-		0x1F, 0x43, 0xB6, 0x75, 0x89, // Cluster (size 9)
+		0x1F, 0x43, 0xB6, 0x75, 0x8A, // Cluster (size 10)
 		0xE7, 0x81, 0x00, // Timestamp = 0
-		0xA3, 0x84, 0x81, 0x00, 0x00, 0x80, // SimpleBlock
+		0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x01, // SimpleBlock (header + 1 frame byte)
 	}
 	clusterUnknownElem := []byte{
 		0x1F, 0x43, 0xB6, 0x75,
 		0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Cluster (unknown size)
 		0xE7, 0x81, 0x00, // Timestamp = 0
-		0xA3, 0x84, 0x81, 0x00, 0x00, 0x80, // SimpleBlock
+		0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x01, // SimpleBlock (header + 1 frame byte)
 	}
 
 	rejectedCases := []struct {
@@ -897,6 +897,187 @@ func TestWanHardening_R2_MP4AndWebMContainerCompleteness(t *testing.T) {
 			})
 			if genErr != nil || res.ContentType != tc.wantMime || res.SizeBytes != len(tc.raw) {
 				t.Fatalf("Generate(%s) = (%+v, %v), want %s len=%d", tc.name, res, genErr, tc.wantMime, len(tc.raw))
+			}
+		})
+	}
+}
+
+// R3 RED->GREEN: WebM Clusters (both known-size and unknown-size) must carry at
+// least one valid non-empty media block (SimpleBlock 0xA3 or BlockGroup 0xA0
+// containing a valid Block 0xA1 with non-empty frame payload), and known-size
+// Segment/Level-2 masters must reject zero-byte-only child elements.
+func TestWanHardening_R3_WebMClusterBlockPayloadCompleteness(t *testing.T) {
+	t.Parallel()
+
+	concat := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+
+	ebmlWebMHeader := []byte{
+		0x1A, 0x45, 0xDF, 0xA3, 0x87,
+		0x42, 0x82, 0x84, 'w', 'e', 'b', 'm',
+	}
+	segUnknownHdr := []byte{
+		0x18, 0x53, 0x80, 0x67,
+		0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	}
+	clusterUnknownHdr := []byte{
+		0x1F, 0x43, 0xB6, 0x75,
+		0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	}
+	knownSegment := func(children ...[]byte) []byte {
+		payload := concat(children...)
+		return concat(ebmlWebMHeader, []byte{0x18, 0x53, 0x80, 0x67, byte(0x80 | len(payload))}, payload)
+	}
+	unknownSegment := func(children ...[]byte) []byte {
+		return concat(append([][]byte{ebmlWebMHeader, segUnknownHdr}, children...)...)
+	}
+	knownCluster := func(children ...[]byte) []byte {
+		payload := concat(children...)
+		return concat([]byte{0x1F, 0x43, 0xB6, 0x75, byte(0x80 | len(payload))}, payload)
+	}
+	unknownCluster := func(children ...[]byte) []byte {
+		return concat(append([][]byte{clusterUnknownHdr}, children...)...)
+	}
+
+	infoElem := []byte{
+		0x15, 0x49, 0xA9, 0x66, 0x87,
+		0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40,
+	}
+	tracksElem := []byte{
+		0x16, 0x54, 0xAE, 0x6B, 0x85,
+		0xAE, 0x83, 0xD7, 0x81, 0x01,
+	}
+	timestampZero1B := []byte{0xE7, 0x81, 0x00}
+	timestampZero0B := []byte{0xE7, 0x80}
+
+	// Exact 31-byte Codex R2 residual PoC: 12B EBML header + 12B unknown Segment +
+	// 5B known Cluster (size 2) + 2B empty SimpleBlock (0xA3 0x80).
+	poc31EmptySimpleBlock := unknownSegment(knownCluster([]byte{0xA3, 0x80}))
+	if len(poc31EmptySimpleBlock) != 31 {
+		t.Fatalf("poc31EmptySimpleBlock len = %d, want 31", len(poc31EmptySimpleBlock))
+	}
+
+	rejectedCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "poc_31byte_unknown_segment_known_cluster_empty_simpleblock", raw: poc31EmptySimpleBlock},
+		{name: "known_segment_known_cluster_empty_simpleblock", raw: knownSegment(knownCluster([]byte{0xA3, 0x80}))},
+		{name: "unknown_segment_unknown_cluster_empty_simpleblock", raw: unknownSegment(unknownCluster([]byte{0xA3, 0x80}))},
+		{name: "unknown_segment_unknown_cluster_timestamp_and_empty_simpleblock", raw: unknownSegment(unknownCluster(timestampZero1B, []byte{0xA3, 0x80}))},
+		{name: "unknown_segment_known_cluster_timestamp_and_empty_simpleblock", raw: unknownSegment(knownCluster(timestampZero1B, []byte{0xA3, 0x80}))},
+		{name: "unknown_segment_known_cluster_empty_0byte", raw: unknownSegment([]byte{0x1F, 0x43, 0xB6, 0x75, 0x80})},
+		{name: "unknown_segment_known_cluster_void_only", raw: unknownSegment(knownCluster([]byte{0xEC, 0x82, 0x00, 0x00}))},
+		{name: "unknown_segment_known_cluster_timestamp_only_no_blocks", raw: unknownSegment(knownCluster(timestampZero1B))},
+		{name: "unknown_segment_unknown_cluster_timestamp_only_no_blocks", raw: unknownSegment(unknownCluster(timestampZero1B))},
+		{name: "known_cluster_truncated_3byte_simpleblock_header", raw: unknownSegment(knownCluster([]byte{0xA3, 0x83, 0x81, 0x00, 0x00}))},
+		{name: "unknown_cluster_truncated_3byte_simpleblock_header", raw: unknownSegment(unknownCluster([]byte{0xA3, 0x83, 0x81, 0x00, 0x00}))},
+		{name: "known_cluster_header_only_4byte_simpleblock_zero_frame_bytes", raw: unknownSegment(knownCluster(timestampZero1B, []byte{0xA3, 0x84, 0x81, 0x00, 0x00, 0x80}))},
+		{name: "unknown_cluster_header_only_4byte_simpleblock_zero_frame_bytes", raw: unknownSegment(unknownCluster(timestampZero1B, []byte{0xA3, 0x84, 0x81, 0x00, 0x00, 0x80}))},
+		{name: "known_cluster_simpleblock_track_zero", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0x80, 0x00, 0x00, 0x80, 0x01}))},
+		{name: "known_cluster_simpleblock_track_unknown_all_ones", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0xFF, 0x00, 0x00, 0x80, 0x01}))},
+		{name: "known_cluster_simpleblock_xiph_lace_zero_frame_bytes", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0x81, 0x00, 0x00, 0x82, 0x00}))},
+		{name: "known_cluster_simpleblock_fixed_lace_mismatch", raw: unknownSegment(knownCluster([]byte{0xA3, 0x88, 0x81, 0x00, 0x00, 0x84, 0x01, 0xAA, 0xBB, 0xCC}))},
+		{name: "known_cluster_simpleblock_ebml_lace_truncated", raw: unknownSegment(knownCluster([]byte{0xA3, 0x86, 0x81, 0x00, 0x00, 0x86, 0x01, 0x82}))},
+		{name: "known_cluster_valid_simpleblock_followed_by_empty_simpleblock", raw: unknownSegment(knownCluster([]byte{0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xAA}, []byte{0xA3, 0x80}))},
+		{name: "known_cluster_empty_blockgroup", raw: unknownSegment(knownCluster([]byte{0xA0, 0x80}))},
+		{name: "unknown_cluster_empty_blockgroup", raw: unknownSegment(unknownCluster([]byte{0xA0, 0x80}))},
+		{name: "known_cluster_blockgroup_duration_only_without_block", raw: unknownSegment(knownCluster([]byte{0xA0, 0x83, 0x9B, 0x81, 0x10}))},
+		{name: "unknown_cluster_blockgroup_duration_only_without_block", raw: unknownSegment(unknownCluster([]byte{0xA0, 0x83, 0x9B, 0x81, 0x10}))},
+		{name: "known_cluster_blockgroup_with_empty_block", raw: unknownSegment(knownCluster([]byte{0xA0, 0x82, 0xA1, 0x80}))},
+		{name: "unknown_cluster_blockgroup_with_empty_block", raw: unknownSegment(unknownCluster([]byte{0xA0, 0x82, 0xA1, 0x80}))},
+		{name: "known_cluster_blockgroup_with_header_only_4byte_block", raw: unknownSegment(knownCluster([]byte{0xA0, 0x86, 0xA1, 0x84, 0x81, 0x00, 0x00, 0x00}))},
+		{name: "unknown_cluster_blockgroup_with_header_only_4byte_block", raw: unknownSegment(unknownCluster([]byte{0xA0, 0x86, 0xA1, 0x84, 0x81, 0x00, 0x00, 0x00}))},
+		{name: "known_cluster_misplaced_direct_block_without_blockgroup", raw: unknownSegment(knownCluster([]byte{0xA1, 0x85, 0x81, 0x00, 0x00, 0x00, 0x01}))},
+		{name: "unknown_cluster_misplaced_direct_block_without_blockgroup", raw: unknownSegment(unknownCluster([]byte{0xA1, 0x85, 0x81, 0x00, 0x00, 0x00, 0x01}))},
+		{name: "info_tracks_followed_by_empty_simpleblock_known_cluster", raw: unknownSegment(infoElem, tracksElem, knownCluster([]byte{0xA3, 0x80}))},
+		{name: "info_with_zero_size_timestampscale_only", raw: unknownSegment([]byte{0x15, 0x49, 0xA9, 0x66, 0x84, 0x2A, 0xD7, 0xB1, 0x80})},
+		{name: "tracks_with_empty_trackentry_only", raw: unknownSegment([]byte{0x16, 0x54, 0xAE, 0x6B, 0x82, 0xAE, 0x80})},
+		{name: "tracks_with_zero_size_tracknumber_only", raw: unknownSegment([]byte{0x16, 0x54, 0xAE, 0x6B, 0x84, 0xAE, 0x82, 0xD7, 0x80})},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); ok {
+				t.Fatalf("DetectVideoMimeType(%s) falsely accepted empty/malformed WebM block container as %q", tc.name, mime)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/webm")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			if _, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "r3 reject test",
+			}); !errors.Is(genErr, ErrWanWorkerFailed) {
+				t.Fatalf("Generate(%s) error = %v, want ErrWanWorkerFailed", tc.name, genErr)
+			}
+		})
+	}
+
+	validSimpleBlock := []byte{0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xAA}
+	validBlockGroup := []byte{
+		0xA0, 0x8A, // BlockGroup (size 10)
+		0x9B, 0x81, 0x20, // BlockDuration = 32
+		0xA1, 0x85, 0x81, 0x00, 0x00, 0x00, 0xBB, // Block (4-byte header + 1 frame byte)
+	}
+	validXiphSimpleBlock := []byte{0xA3, 0x88, 0x81, 0x00, 0x00, 0x82, 0x01, 0x01, 0xAA, 0xBB}
+	validFixedSimpleBlock := []byte{0xA3, 0x87, 0x81, 0x00, 0x00, 0x84, 0x01, 0xAA, 0xBB}
+	validEBMLSimpleBlock := []byte{0xA3, 0x89, 0x81, 0x00, 0x00, 0x86, 0x01, 0x81, 0xAA, 0xBB, 0xCC}
+	validEBML3FrameSimpleBlock := []byte{0xA3, 0x8C, 0x81, 0x00, 0x00, 0x86, 0x02, 0x82, 0xBE, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE}
+
+	acceptedCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "known_segment_known_cluster_valid_simpleblock", raw: knownSegment(infoElem, tracksElem, knownCluster(timestampZero1B, validSimpleBlock))},
+		{name: "unknown_segment_known_cluster_zero_len_timestamp_and_valid_simpleblock", raw: unknownSegment(infoElem, tracksElem, knownCluster(timestampZero0B, validSimpleBlock))},
+		{name: "unknown_segment_unknown_cluster_valid_simpleblock", raw: unknownSegment(infoElem, tracksElem, unknownCluster(timestampZero1B, validSimpleBlock))},
+		{name: "known_segment_known_cluster_valid_blockgroup", raw: knownSegment(infoElem, tracksElem, knownCluster(timestampZero1B, validBlockGroup))},
+		{name: "unknown_segment_unknown_cluster_valid_blockgroup", raw: unknownSegment(infoElem, tracksElem, unknownCluster(timestampZero1B, validBlockGroup))},
+		{name: "known_cluster_valid_xiph_laced_simpleblock", raw: unknownSegment(knownCluster(timestampZero1B, validXiphSimpleBlock))},
+		{name: "known_cluster_valid_fixed_laced_simpleblock", raw: unknownSegment(knownCluster(timestampZero1B, validFixedSimpleBlock))},
+		{name: "known_cluster_valid_ebml_laced_simpleblock", raw: unknownSegment(knownCluster(timestampZero1B, validEBMLSimpleBlock))},
+		{name: "known_cluster_valid_ebml_3frame_delta_laced_simpleblock", raw: unknownSegment(knownCluster(timestampZero1B, validEBML3FrameSimpleBlock))},
+	}
+
+	for _, tc := range acceptedCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); !ok || mime != "video/webm" {
+				t.Fatalf("DetectVideoMimeType(%s) = (%q, %v), want (video/webm, true)", tc.name, mime, ok)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/webm")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			res, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "r3 positive control",
+			})
+			if genErr != nil || res.ContentType != "video/webm" || res.SizeBytes != len(tc.raw) {
+				t.Fatalf("Generate(%s) = (%+v, %v), want video/webm len=%d", tc.name, res, genErr, len(tc.raw))
 			}
 		})
 	}
