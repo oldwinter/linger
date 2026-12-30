@@ -69,6 +69,15 @@ const MODEL_VALUE_FLAGS = new Set([
   "--local-model-id",
   "--default-model-id",
 ]);
+const MODEL_FLAG_SINGLE_COMMANDS = new Set([
+  "video-gen",
+  "image-gen",
+  "audio-gen",
+  "tts",
+  "stt",
+  "transcribe",
+  "ocr",
+]);
 const MODEL_POSITIONAL_GROUPS = new Set(["models", "local-models"]);
 const MODEL_POSITIONAL_ACTIONS = new Set([
   "load",
@@ -80,6 +89,18 @@ const MODEL_POSITIONAL_ACTIONS = new Set([
   "show",
   "info",
 ]);
+const MODELS_FLAG_ALLOWED_SUBCOMMANDS = new Set([
+  ...MODEL_POSITIONAL_ACTIONS,
+  "list",
+  "status",
+  "switch",
+  "routes",
+  "preset",
+  "health",
+  "hub-search",
+  "multimodal",
+]);
+const AUTOMATION_MODEL_ACTIONS = new Set(["create", "update", "watch-pr"]);
 const PROSE_VALUE_FLAGS = new Set([
   "--display-name",
   "--rationale",
@@ -105,6 +126,7 @@ interface TokenValidationContext {
   readonly quote: "'" | '"' | null;
   readonly isPathValue: boolean;
   readonly allowSafeUri: boolean;
+  readonly allowModelFlags: boolean;
   readonly isModelValue: boolean;
   readonly isProseValue: boolean;
 }
@@ -144,11 +166,65 @@ function isProseValueFlag(flag: string): boolean {
 
 type KnownValueFlagKind = "path" | "uri_path" | "model" | "prose" | null;
 
-function classifyKnownFlag(flag: string): KnownValueFlagKind {
+function bareTokenValue(
+  token: SuggestedCommandToken | undefined,
+): string | undefined {
+  return token !== undefined && token.prefix === "" && token.quote === null
+    ? token.value
+    : undefined;
+}
+
+/**
+ * Returns true strictly for explicitly allowlisted model-capable CLI command
+ * paths where `--model` / `--model-id` / `--local-model-id` /
+ * `--default-model-id` accept colon-tagged model identifiers. Explicitly
+ * excludes `connector`, `docs`, `files`, `models custom *`, `local-models
+ * custom *`, global-flag-prefixed invocations, and unknown commands.
+ */
+function isModelFlagAllowedCommand(
+  tokens: readonly SuggestedCommandToken[],
+): boolean {
+  const cmd1 = bareTokenValue(tokens[1]);
+  if (cmd1 === undefined) return false;
+  if (MODEL_FLAG_SINGLE_COMMANDS.has(cmd1)) return true;
+
+  const cmd2 = bareTokenValue(tokens[2]);
+  if (cmd2 === undefined) return false;
+  const cmd3 = bareTokenValue(tokens[3]);
+
+  if (MODEL_POSITIONAL_GROUPS.has(cmd1)) {
+    if (MODELS_FLAG_ALLOWED_SUBCOMMANDS.has(cmd2)) return true;
+    if (cmd2 === "byok" && cmd3 === "test") return true;
+    if (cmd2 === "magpie" && cmd3 === "takeover") return true;
+    return false;
+  }
+  if (cmd1 === "briefing") {
+    return (
+      (cmd2 === "asr" && cmd3 === "action") ||
+      (cmd2 === "tts" && (cmd3 === "action" || cmd3 === "speak"))
+    );
+  }
+  if (cmd1 === "jury" && cmd2 === "run") return true;
+  if (
+    (cmd1 === "automation" || cmd1 === "routine") &&
+    AUTOMATION_MODEL_ACTIONS.has(cmd2)
+  ) {
+    return true;
+  }
+  if (cmd1 === "agent") {
+    return cmd2 === "create" || (cmd2 === "package" && cmd3 === "import");
+  }
+  return false;
+}
+
+function classifyKnownFlag(
+  flag: string,
+  allowModelFlags: boolean,
+): KnownValueFlagKind {
   if (isPathValueFlag(flag)) {
     return isUriCapablePathFlag(flag) ? "uri_path" : "path";
   }
-  if (isModelValueFlag(flag)) return "model";
+  if (allowModelFlags && isModelValueFlag(flag)) return "model";
   if (isProseValueFlag(flag)) return "prose";
   return null;
 }
@@ -380,7 +456,9 @@ function hasUnsafeTokenValue(
         isPathValue: childIsPathValue,
         allowSafeUri:
           ctx.allowSafeUri && (!keyIsPathFlag || isUriCapablePathFlag(key)),
-        isModelValue: !childIsPathValue && isModelValueFlag(key),
+        allowModelFlags: ctx.allowModelFlags,
+        isModelValue:
+          ctx.allowModelFlags && !childIsPathValue && isModelValueFlag(key),
         isProseValue: false,
       };
       return rest.includes(":") && !isAllowedColonToken(rest, childCtx);
@@ -512,17 +590,14 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   const tokens = parseSuggestedCommandTokens(trimmed);
   if (!tokens) return undefined;
 
-  const groupToken = tokens[1];
-  const actionToken = tokens[2];
+  const groupValue = bareTokenValue(tokens[1]);
+  const actionValue = bareTokenValue(tokens[2]);
   const isModelPositionalCommand =
-    groupToken !== undefined &&
-    groupToken.prefix === "" &&
-    groupToken.quote === null &&
-    MODEL_POSITIONAL_GROUPS.has(groupToken.value) &&
-    actionToken !== undefined &&
-    actionToken.prefix === "" &&
-    actionToken.quote === null &&
-    MODEL_POSITIONAL_ACTIONS.has(actionToken.value);
+    groupValue !== undefined &&
+    MODEL_POSITIONAL_GROUPS.has(groupValue) &&
+    actionValue !== undefined &&
+    MODEL_POSITIONAL_ACTIONS.has(actionValue);
+  const allowModelFlags = isModelFlagAllowedCommand(tokens);
 
   let prevFlagKind: KnownValueFlagKind = null;
 
@@ -598,6 +673,7 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
         quote: token.quote,
         isPathValue,
         allowSafeUri,
+        allowModelFlags,
         isModelValue,
         isProseValue,
       })
@@ -607,7 +683,7 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
 
     prevFlagKind =
       prevFlagKind === null && token.prefix === "" && token.quote === null
-        ? classifyKnownFlag(token.value)
+        ? classifyKnownFlag(token.value, allowModelFlags)
         : null;
   }
 
