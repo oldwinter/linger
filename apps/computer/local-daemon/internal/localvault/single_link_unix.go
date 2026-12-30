@@ -60,6 +60,44 @@ func resolveFinalMountRootPath(_ string) (string, error) {
 	return "", nil
 }
 
+func isNonSymlinkReparsePoint(_ string, info os.FileInfo) bool {
+	return info != nil && info.Mode()&os.ModeIrregular != 0
+}
+
+func dirIdentityFromFileInfo(info os.FileInfo) (rootDirIdentity, bool) {
+	if info == nil || !info.IsDir() || isModeLinkOrIrregular(info.Mode()) {
+		return rootDirIdentity{}, false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat == nil {
+		return rootDirIdentity{}, false
+	}
+	return rootDirIdentity{
+		valid:       true,
+		volumeOrDev: toUint64ID(stat.Dev),
+		indexLow:    toUint64ID(stat.Ino),
+	}, true
+}
+
+func inspectOpenedRootDirHandle(dirFile *os.File) (rootDirIdentity, string, os.FileInfo, error) {
+	if dirFile == nil {
+		return rootDirIdentity{}, "", nil, errors.New("nil directory handle")
+	}
+	info, err := dirFile.Stat()
+	if err != nil {
+		return rootDirIdentity{}, "", nil, err
+	}
+	id, ok := dirIdentityFromFileInfo(info)
+	if !ok {
+		return rootDirIdentity{}, "", nil, errors.New("unix root directory identity unavailable")
+	}
+	return id, "", info, nil
+}
+
+func verifyOpenedFileFinalPath(_ *os.File, _ string) error {
+	return nil
+}
+
 // isAllowedMountAncestorSymlink permits only top-level OS-managed root symlinks
 // (such as macOS /var -> /private/var and /tmp -> /private/tmp, or a top-level
 // root symlink prefixing os.TempDir / os.UserHomeDir) so legitimate user vaults

@@ -574,4 +574,248 @@ func Test3255WindowsClassificationAndFinalPathLogic(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("windows_opened_root_handle_classifier", func(t *testing.T) {
+		id, err := classifyWindowsOpenedRootHandle(winFileTypeDisk, winFileAttrDirectory, 0x11223344, 0x55, 0x66)
+		if err != nil || !id.valid || id.volumeOrDev != 0x11223344 || id.indexHigh != 0x55 || id.indexLow != 0x66 {
+			t.Fatalf("valid disk dir handle = (%+v, %v)", id, err)
+		}
+		badCases := []struct {
+			name     string
+			fileType uint32
+			attrs    uint32
+		}{
+			{"reparse_dir", winFileTypeDisk, winFileAttrDirectory | winFileAttrReparsePoint},
+			{"device_dir", winFileTypeDisk, winFileAttrDirectory | winFileAttrDevice},
+			{"non_directory_file", winFileTypeDisk, 0x20},
+			{"non_disk_pipe", 3, winFileAttrDirectory},
+			{"non_disk_unknown", 0, winFileAttrDirectory},
+		}
+		for _, tc := range badCases {
+			if got, err := classifyWindowsOpenedRootHandle(tc.fileType, tc.attrs, 1, 2, 3); err == nil || got.valid {
+				t.Errorf("%s unexpectedly accepted: id=%+v err=%v", tc.name, got, err)
+			}
+		}
+	})
+}
+
+func Test3255RootReplacementTOCTOUAndIdentitySwapFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("mounted_root_replaced_with_symlink_fails_closed", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink root replacement covered on Unix; Windows uses real mklink /J in localvault_3255_windows_test.go")
+		}
+		vaultDir := createTestVault(t, true)
+		if err := os.MkdirAll(filepath.Join(vaultDir, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "note.md"), []byte("# Original\n\nOriginalNoteBody101\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "Inbox", "inbox.md"), []byte("# Inbox\n\nOriginalInbox101\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		outsideDir := filepath.Join(t.TempDir(), "OutsideVault")
+		if err := os.MkdirAll(filepath.Join(outsideDir, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "note.md"), []byte("# Outside\n\nOutsideReplacementSecret999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const outsideInboxOrig = "# Outside Inbox\n\nUntouchedOutsideInbox999\n"
+		outsideInboxPath := filepath.Join(outsideDir, "Inbox", "inbox.md")
+		if err := os.WriteFile(outsideInboxPath, []byte(outsideInboxOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Close()
+
+		st, err := svc.Mount(ctx, MountRequest{
+			RootPath:        vaultDir,
+			AccessMode:      AccessAppendInbox,
+			WritableSubpath: "Inbox",
+		})
+		if err != nil {
+			t.Fatalf("Mount: %v", err)
+		}
+		if readRes, rerr := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "note.md"}, nil); rerr != nil || !strings.Contains(readRes.Content, "OriginalNoteBody101") {
+			t.Fatalf("baseline Read failed: %+v err=%v", readRes, rerr)
+		}
+
+		// Replace the mounted vault root directory with a symlink to outsideDir.
+		backupDir := st.RootPath + "-orig-backup"
+		if err := os.Rename(st.RootPath, backupDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, st.RootPath); err != nil {
+			t.Fatal(err)
+		}
+
+		if readRes, rerr := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "note.md"}, nil); rerr == nil || readRes.Content != "" {
+			t.Fatalf("Service.Read succeeded after symlink root replacement: %+v", readRes)
+		} else {
+			assertVaultErrCode(t, rerr, ErrCodeSymlinkEscape)
+		}
+		if _, ferr := svc.ResolveFile(ctx, st.VaultID, "note.md"); ferr == nil {
+			t.Fatal("Service.ResolveFile succeeded after symlink root replacement")
+		} else {
+			assertVaultErrCode(t, ferr, ErrCodeSymlinkEscape)
+		}
+		if _, aerr := svc.AppendInbox(ctx, AppendInboxRequest{Vault: st.VaultID, RelativePath: "inbox.md", Content: "injected"}, nil); aerr == nil {
+			t.Fatal("Service.AppendInbox succeeded after symlink root replacement")
+		} else {
+			assertVaultErrCode(t, aerr, ErrCodeSymlinkEscape)
+		}
+		for _, mode := range []string{"filename", "content", "all"} {
+			if _, serr := svc.Search(ctx, SearchRequest{Vault: st.VaultID, Mode: mode, Query: "note"}, nil); serr == nil {
+				t.Fatalf("Service.Search(mode=%q) succeeded after symlink root replacement", mode)
+			}
+		}
+		if _, rerr := svc.Reindex(ctx, st.VaultID, false); rerr == nil {
+			t.Fatal("Service.Reindex succeeded after symlink root replacement")
+		}
+		if _, oerr := svc.Outline(ctx, OutlineRequest{Vault: st.VaultID}, nil); oerr == nil {
+			t.Fatal("Service.Outline succeeded after symlink root replacement")
+		}
+		if _, berr := svc.Backlinks(ctx, BacklinksRequest{Vault: st.VaultID, Path: "note.md"}, nil); berr == nil {
+			t.Fatal("Service.Backlinks succeeded after symlink root replacement")
+		}
+		if curStatus, serr := svc.Status(ctx, st.VaultID, false); serr != nil || curStatus.Status != "missing" {
+			t.Fatalf("Service.Status after symlink root replacement = %+v err=%v, want missing", curStatus, serr)
+		}
+
+		// Standalone SafeReadFile, SafeResolveFile, and unlocked inbox append must also reject symlink root.
+		if data, _, rerr := SafeReadFile(st.RootPath, "note.md", 0); rerr == nil || len(data) != 0 {
+			t.Fatalf("SafeReadFile succeeded on symlink root: len=%d err=%v", len(data), rerr)
+		} else {
+			assertVaultErrCode(t, rerr, ErrCodeSymlinkEscape)
+		}
+		if _, _, ferr := SafeResolveFile(st.RootPath, "note.md"); ferr == nil {
+			t.Fatal("SafeResolveFile succeeded on symlink root")
+		} else {
+			assertVaultErrCode(t, ferr, ErrCodeSymlinkEscape)
+		}
+		if _, _, _, uerr := safeAppendInboxUnlocked(st.RootPath, "Inbox", "inbox.md", "Inbox/inbox.md", "injected", "append", ""); uerr == nil {
+			t.Fatal("safeAppendInboxUnlocked succeeded on symlink root")
+		} else {
+			assertVaultErrCode(t, uerr, ErrCodeSymlinkEscape)
+		}
+		if gotOutside, err := os.ReadFile(outsideInboxPath); err != nil || string(gotOutside) != outsideInboxOrig {
+			t.Fatalf("outside inbox file was mutated through symlink root: %q err=%v", string(gotOutside), err)
+		}
+
+		// Standalone SafeAppendInboxFile targeting a symlink to a sensitive system directory must also fail closed.
+		if _, statErr := os.Stat("/etc"); statErr == nil {
+			etcLink := filepath.Join(t.TempDir(), "etc-link")
+			if err := os.Symlink("/etc", etcLink); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, aerr := SafeAppendInboxFile(etcLink, "Inbox", "pwn.md", "bad", "append", ""); aerr == nil {
+				t.Fatal("SafeAppendInboxFile unexpectedly accepted symlink to /etc")
+			} else {
+				assertVaultErrCode(t, aerr, ErrCodeSensitivePath)
+			}
+		}
+	})
+
+	t.Run("mounted_root_swapped_with_different_real_dir_inode_fails_closed", func(t *testing.T) {
+		vaultDir := createTestVault(t, true)
+		if err := os.MkdirAll(filepath.Join(vaultDir, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "note.md"), []byte("# Original\n\nOriginalInodeBody202\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "Inbox", "inbox.md"), []byte("# Inbox\n\nOriginalInodeInbox202\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Close()
+
+		st, err := svc.Mount(ctx, MountRequest{
+			RootPath:        vaultDir,
+			AccessMode:      AccessAppendInbox,
+			WritableSubpath: "Inbox",
+		})
+		if err != nil {
+			t.Fatalf("Mount: %v", err)
+		}
+		origRootID := svc.vaults[st.VaultID].rootID
+		if !origRootID.valid {
+			t.Fatal("expected valid recorded mount-time root identity")
+		}
+
+		// Rename the mounted directory aside and create a brand-new real directory at the same path.
+		backupDir := st.RootPath + "-inode-backup"
+		if err := os.Rename(st.RootPath, backupDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(st.RootPath, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(st.RootPath, "note.md"), []byte("# Swapped\n\nSwappedDirSecret888\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const swappedInboxOrig = "# Swapped Inbox\n\nUntouchedSwappedInbox888\n"
+		swappedInboxPath := filepath.Join(st.RootPath, "Inbox", "inbox.md")
+		if err := os.WriteFile(swappedInboxPath, []byte(swappedInboxOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if readRes, rerr := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "note.md"}, nil); rerr == nil || readRes.Content != "" {
+			t.Fatalf("Service.Read succeeded after directory inode swap: %+v", readRes)
+		} else {
+			assertVaultErrCode(t, rerr, ErrCodeSymlinkEscape)
+		}
+		if _, ferr := svc.ResolveFile(ctx, st.VaultID, "note.md"); ferr == nil {
+			t.Fatal("Service.ResolveFile succeeded after directory inode swap")
+		} else {
+			assertVaultErrCode(t, ferr, ErrCodeSymlinkEscape)
+		}
+		if _, aerr := svc.AppendInbox(ctx, AppendInboxRequest{Vault: st.VaultID, RelativePath: "inbox.md", Content: "injected"}, nil); aerr == nil {
+			t.Fatal("Service.AppendInbox succeeded after directory inode swap")
+		} else {
+			assertVaultErrCode(t, aerr, ErrCodeSymlinkEscape)
+		}
+		for _, mode := range []string{"filename", "content", "all"} {
+			if _, serr := svc.Search(ctx, SearchRequest{Vault: st.VaultID, Mode: mode, Query: "note"}, nil); serr == nil {
+				t.Fatalf("Service.Search(mode=%q) succeeded after directory inode swap", mode)
+			}
+		}
+		if _, rerr := svc.Reindex(ctx, st.VaultID, false); rerr == nil {
+			t.Fatal("Service.Reindex succeeded after directory inode swap")
+		}
+		if _, oerr := svc.Outline(ctx, OutlineRequest{Vault: st.VaultID}, nil); oerr == nil {
+			t.Fatal("Service.Outline succeeded after directory inode swap")
+		}
+		if _, berr := svc.Backlinks(ctx, BacklinksRequest{Vault: st.VaultID, Path: "note.md"}, nil); berr == nil {
+			t.Fatal("Service.Backlinks succeeded after directory inode swap")
+		}
+		if curStatus, serr := svc.Status(ctx, st.VaultID, false); serr != nil || curStatus.Status != "missing" {
+			t.Fatalf("Service.Status after directory inode swap = %+v err=%v, want missing", curStatus, serr)
+		}
+		if _, merr := svc.Mount(ctx, MountRequest{RootPath: st.RootPath}); merr == nil {
+			t.Fatal("Service.Mount idempotent remount succeeded after directory inode swap")
+		} else {
+			assertVaultErrCode(t, merr, ErrCodeSymlinkEscape)
+		}
+		if _, _, _, uerr := safeAppendInboxUnlockedVerified(st.RootPath, origRootID, &MountValidationOptions{}, "Inbox", "inbox.md", "Inbox/inbox.md", "injected", "append", ""); uerr == nil {
+			t.Fatal("safeAppendInboxUnlockedVerified succeeded with stale root identity")
+		} else {
+			assertVaultErrCode(t, uerr, ErrCodeSymlinkEscape)
+		}
+		if gotSwapped, err := os.ReadFile(swappedInboxPath); err != nil || string(gotSwapped) != swappedInboxOrig {
+			t.Fatalf("swapped inbox file was mutated after identity mismatch: %q err=%v", string(gotSwapped), err)
+		}
+	})
 }

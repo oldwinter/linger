@@ -295,3 +295,165 @@ func Test3255WindowsHandleLinkQueryErrorMatrix(t *testing.T) {
 		}
 	}
 }
+
+func Test3255WindowsRootReplacementJunctionAndFileIndexSwapFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("mounted_root_replaced_with_ntfs_junction_fails_closed", func(t *testing.T) {
+		vaultDir := createTestVault(t, true)
+		if err := os.MkdirAll(filepath.Join(vaultDir, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "note.md"), []byte("# WinOriginal\n\nWinOrigToken101\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "Inbox", "inbox.md"), []byte("# WinInbox\n\nWinOrigInbox101\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		outsideDir := filepath.Join(t.TempDir(), "WinOutsideVault")
+		if err := os.MkdirAll(filepath.Join(outsideDir, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "note.md"), []byte("# WinOutside\n\nWinOutsideSecret999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const outsideInboxOrig = "# WinOutsideInbox\n\nWinUntouchedInbox999\n"
+		outsideInboxPath := filepath.Join(outsideDir, "Inbox", "inbox.md")
+		if err := os.WriteFile(outsideInboxPath, []byte(outsideInboxOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Close()
+
+		st, err := svc.Mount(ctx, MountRequest{
+			RootPath:        vaultDir,
+			AccessMode:      AccessAppendInbox,
+			WritableSubpath: "Inbox",
+		})
+		if err != nil {
+			t.Fatalf("Mount: %v", err)
+		}
+
+		backupDir := st.RootPath + "-win-backup"
+		if err := os.Rename(st.RootPath, backupDir); err != nil {
+			t.Fatal(err)
+		}
+		createWindowsJunction(t, st.RootPath, outsideDir)
+
+		if readRes, rerr := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "note.md"}, nil); rerr == nil || readRes.Content != "" {
+			t.Fatalf("Windows Service.Read succeeded after junction root replacement: %+v", readRes)
+		} else {
+			assertVaultErrCode(t, rerr, ErrCodeSymlinkEscape)
+		}
+		if _, ferr := svc.ResolveFile(ctx, st.VaultID, "note.md"); ferr == nil {
+			t.Fatal("Windows Service.ResolveFile succeeded after junction root replacement")
+		} else {
+			assertVaultErrCode(t, ferr, ErrCodeSymlinkEscape)
+		}
+		if _, aerr := svc.AppendInbox(ctx, AppendInboxRequest{Vault: st.VaultID, RelativePath: "inbox.md", Content: "injected"}, nil); aerr == nil {
+			t.Fatal("Windows Service.AppendInbox succeeded after junction root replacement")
+		} else {
+			assertVaultErrCode(t, aerr, ErrCodeSymlinkEscape)
+		}
+		for _, mode := range []string{"filename", "content", "all"} {
+			if _, serr := svc.Search(ctx, SearchRequest{Vault: st.VaultID, Mode: mode, Query: "note"}, nil); serr == nil {
+				t.Fatalf("Windows Service.Search(mode=%q) succeeded after junction root replacement", mode)
+			}
+		}
+		if _, rerr := svc.Reindex(ctx, st.VaultID, false); rerr == nil {
+			t.Fatal("Windows Service.Reindex succeeded after junction root replacement")
+		}
+		if data, _, rerr := SafeReadFile(st.RootPath, "note.md", 0); rerr == nil || len(data) != 0 {
+			t.Fatalf("Windows SafeReadFile succeeded on junction root: len=%d err=%v", len(data), rerr)
+		} else {
+			assertVaultErrCode(t, rerr, ErrCodeSymlinkEscape)
+		}
+		if _, _, ferr := SafeResolveFile(st.RootPath, "note.md"); ferr == nil {
+			t.Fatal("Windows SafeResolveFile succeeded on junction root")
+		} else {
+			assertVaultErrCode(t, ferr, ErrCodeSymlinkEscape)
+		}
+		if _, _, _, aerr := SafeAppendInboxFile(st.RootPath, "Inbox", "inbox.md", "injected", "append", ""); aerr == nil {
+			t.Fatal("Windows SafeAppendInboxFile succeeded on junction root")
+		} else {
+			assertVaultErrCode(t, aerr, ErrCodeSymlinkEscape)
+		}
+		if gotOutside, err := os.ReadFile(outsideInboxPath); err != nil || string(gotOutside) != outsideInboxOrig {
+			t.Fatalf("Windows outside inbox mutated through junction root: %q err=%v", string(gotOutside), err)
+		}
+	})
+
+	t.Run("mounted_root_swapped_with_new_ntfs_dir_file_index_fails_closed", func(t *testing.T) {
+		vaultDir := createTestVault(t, true)
+		if err := os.MkdirAll(filepath.Join(vaultDir, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "note.md"), []byte("# WinOrig\n\nWinOrigIndex202\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vaultDir, "Inbox", "inbox.md"), []byte("# WinInbox\n\nWinOrigInbox202\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Close()
+
+		st, err := svc.Mount(ctx, MountRequest{
+			RootPath:        vaultDir,
+			AccessMode:      AccessAppendInbox,
+			WritableSubpath: "Inbox",
+		})
+		if err != nil {
+			t.Fatalf("Mount: %v", err)
+		}
+
+		backupDir := st.RootPath + "-win-index-backup"
+		if err := os.Rename(st.RootPath, backupDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(st.RootPath, "Inbox"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(st.RootPath, "note.md"), []byte("# Swapped\n\nWinSwappedSecret888\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const swappedInboxOrig = "# WinSwappedInbox\n\nWinUntouchedSwapped888\n"
+		swappedInboxPath := filepath.Join(st.RootPath, "Inbox", "inbox.md")
+		if err := os.WriteFile(swappedInboxPath, []byte(swappedInboxOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if readRes, rerr := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "note.md"}, nil); rerr == nil || readRes.Content != "" {
+			t.Fatalf("Windows Service.Read succeeded after file-index swap: %+v", readRes)
+		} else {
+			assertVaultErrCode(t, rerr, ErrCodeSymlinkEscape)
+		}
+		if _, ferr := svc.ResolveFile(ctx, st.VaultID, "note.md"); ferr == nil {
+			t.Fatal("Windows Service.ResolveFile succeeded after file-index swap")
+		} else {
+			assertVaultErrCode(t, ferr, ErrCodeSymlinkEscape)
+		}
+		if _, aerr := svc.AppendInbox(ctx, AppendInboxRequest{Vault: st.VaultID, RelativePath: "inbox.md", Content: "injected"}, nil); aerr == nil {
+			t.Fatal("Windows Service.AppendInbox succeeded after file-index swap")
+		} else {
+			assertVaultErrCode(t, aerr, ErrCodeSymlinkEscape)
+		}
+		if _, serr := svc.Search(ctx, SearchRequest{Vault: st.VaultID, Mode: "all", Query: "note"}, nil); serr == nil {
+			t.Fatal("Windows Service.Search succeeded after file-index swap")
+		}
+		if curStatus, serr := svc.Status(ctx, st.VaultID, false); serr != nil || curStatus.Status != "missing" {
+			t.Fatalf("Windows Service.Status after file-index swap = %+v err=%v, want missing", curStatus, serr)
+		}
+		if gotSwapped, err := os.ReadFile(swappedInboxPath); err != nil || string(gotSwapped) != swappedInboxOrig {
+			t.Fatalf("Windows swapped inbox mutated: %q err=%v", string(gotSwapped), err)
+		}
+	})
+}

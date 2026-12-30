@@ -154,6 +154,48 @@ func isRootDirEntryReparse(root *os.Root, relPath string, d fs.DirEntry) bool {
 	return false
 }
 
+func finalPathFromWindowsHandle(handle windows.Handle) (string, error) {
+	if handle == 0 || handle == windows.InvalidHandle {
+		return "", windows.ERROR_INVALID_HANDLE
+	}
+	fileType, err := windows.GetFileType(handle)
+	if err != nil {
+		return "", err
+	}
+	if fileType != windows.FILE_TYPE_DISK {
+		return "", errors.New("resolved windows handle is not a disk file or directory")
+	}
+
+	const maxPathUTF16 = 32768
+	buf := make([]uint16, 1024)
+	for range 3 {
+		// 0 = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
+		n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if n == 0 {
+			return "", errors.New("resolved windows final path is empty")
+		}
+		if n < uint32(len(buf)) {
+			normalized, normErr := normalizeWindowsFinalPath(windows.UTF16ToString(buf[:n]))
+			if normErr != nil {
+				return "", normErr
+			}
+			return filepath.Clean(normalized), nil
+		}
+		if n > maxPathUTF16 {
+			return "", errors.New("resolved windows final path is too long")
+		}
+		nextSize := int(n)
+		if nextSize <= len(buf) {
+			nextSize = min(len(buf)*2, maxPathUTF16)
+		}
+		buf = make([]uint16, nextSize)
+	}
+	return "", errors.New("resolved windows final path exceeded retry limit")
+}
+
 func resolveFinalMountRootPath(target string) (string, error) {
 	if target == "" {
 		return "", os.ErrNotExist
@@ -179,43 +221,109 @@ func resolveFinalMountRootPath(target string) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(handle)
+	return finalPathFromWindowsHandle(handle)
+}
 
-	fileType, err := windows.GetFileType(handle)
+func isNonSymlinkReparsePoint(target string, info os.FileInfo) bool {
+	return isPathReparsePoint(target, info)
+}
+
+func dirIdentityFromFileInfo(info os.FileInfo) (rootDirIdentity, bool) {
+	if info == nil || !info.IsDir() || isFileInfoLinkOrReparse(info) {
+		return rootDirIdentity{}, false
+	}
+	if byHandle, ok := info.Sys().(*windows.ByHandleFileInformation); ok && byHandle != nil {
+		id, err := classifyWindowsOpenedRootHandle(
+			windows.FILE_TYPE_DISK,
+			byHandle.FileAttributes,
+			byHandle.VolumeSerialNumber,
+			byHandle.FileIndexHigh,
+			byHandle.FileIndexLow,
+		)
+		if err == nil {
+			return id, true
+		}
+	}
+	return rootDirIdentity{}, false
+}
+
+func inspectOpenedRootDirHandle(dirFile *os.File) (rootDirIdentity, string, os.FileInfo, error) {
+	if dirFile == nil {
+		return rootDirIdentity{}, "", nil, errors.New("nil directory handle")
+	}
+	info, err := dirFile.Stat()
 	if err != nil {
-		return "", err
+		return rootDirIdentity{}, "", nil, err
 	}
-	if fileType != windows.FILE_TYPE_DISK {
-		return "", errors.New("resolved Windows mount handle is not a disk directory")
+	rawConn, err := dirFile.SyscallConn()
+	if err != nil {
+		return rootDirIdentity{}, "", nil, err
 	}
+	var (
+		id        rootDirIdentity
+		finalPath string
+		queryErr  error
+	)
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		handle := windows.Handle(fd)
+		if handle == 0 || handle == windows.InvalidHandle {
+			queryErr = windows.ERROR_INVALID_HANDLE
+			return
+		}
+		fileType, typeErr := windows.GetFileType(handle)
+		if typeErr != nil {
+			queryErr = typeErr
+			return
+		}
+		var bhfi windows.ByHandleFileInformation
+		if infoErr := windows.GetFileInformationByHandle(handle, &bhfi); infoErr != nil {
+			queryErr = infoErr
+			return
+		}
+		id, queryErr = classifyWindowsOpenedRootHandle(
+			fileType,
+			bhfi.FileAttributes,
+			bhfi.VolumeSerialNumber,
+			bhfi.FileIndexHigh,
+			bhfi.FileIndexLow,
+		)
+		if queryErr != nil {
+			return
+		}
+		finalPath, queryErr = finalPathFromWindowsHandle(handle)
+	}); ctrlErr != nil {
+		return rootDirIdentity{}, "", nil, ctrlErr
+	}
+	if queryErr != nil {
+		return rootDirIdentity{}, "", nil, queryErr
+	}
+	return id, finalPath, info, nil
+}
 
-	const maxPathUTF16 = 32768
-	buf := make([]uint16, 1024)
-	for range 3 {
-		// 0 = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
-		n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
-		if err != nil {
-			return "", err
-		}
-		if n == 0 {
-			return "", errors.New("resolved Windows final path is empty")
-		}
-		if n < uint32(len(buf)) {
-			normalized, normErr := normalizeWindowsFinalPath(windows.UTF16ToString(buf[:n]))
-			if normErr != nil {
-				return "", normErr
-			}
-			return filepath.Clean(normalized), nil
-		}
-		if n > maxPathUTF16 {
-			return "", errors.New("resolved Windows final path is too long")
-		}
-		nextSize := int(n)
-		if nextSize <= len(buf) {
-			nextSize = min(len(buf)*2, maxPathUTF16)
-		}
-		buf = make([]uint16, nextSize)
+func verifyOpenedFileFinalPath(file *os.File, canonicalRoot string) error {
+	if file == nil {
+		return errors.New("nil file handle")
 	}
-	return "", errors.New("resolved Windows final path exceeded retry limit")
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var (
+		finalPath string
+		queryErr  error
+	)
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		finalPath, queryErr = finalPathFromWindowsHandle(windows.Handle(fd))
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	if queryErr != nil {
+		return queryErr
+	}
+	if _, ok := relativePathWithinRootFold(canonicalRoot, finalPath, true); !ok {
+		return errors.New("opened file final path escapes vault root")
+	}
+	return nil
 }
 
 func isAllowedMountAncestorSymlink(_ string) bool {

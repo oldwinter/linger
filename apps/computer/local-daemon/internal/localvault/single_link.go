@@ -134,15 +134,6 @@ func verifySingleLinkHandleInRoot(root *os.Root, relPath string) error {
 	return nil
 }
 
-func verifySingleLinkAtRootPath(rootReal, normRel string) error {
-	root, err := os.OpenRoot(rootReal)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return verifySingleLinkHandleInRoot(root, normRel)
-}
-
 func splitAbsoluteAncestors(cleaned string) []string {
 	var rev []string
 	cur := cleaned

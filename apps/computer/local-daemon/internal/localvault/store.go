@@ -94,6 +94,8 @@ CREATE INDEX IF NOT EXISTS vault_links_target_idx ON vault_links(raw_target);
 // directory. It never writes inside the user's vault directory.
 type VaultStore struct {
 	mountedRoot         string
+	mountedRootID       rootDirIdentity
+	validation          *MountValidationOptions
 	disableContentIndex bool
 	exclude             []string
 	syncMu              sync.Mutex

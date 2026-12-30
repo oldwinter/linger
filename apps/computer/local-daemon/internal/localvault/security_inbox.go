@@ -298,9 +298,36 @@ func openRealDirStepByStep(base *os.Root, relDir string) (*os.Root, error) {
 }
 
 // SafeAppendInboxFile writes or appends Markdown content strictly inside
-// <rootReal>/<writableSubpath>/ using kernel-confined os.OpenRoot.
+// <rootReal>/<writableSubpath>/ using a verified opened os.Root handle.
+// Standalone callers may pass a POSIX vault-root alias for canonical lock-key
+// deduplication (still enforcing policy checks, rejecting Windows reparse/junction
+// roots, and pinning the opened directory handle identity with allowRootSymlink=false
+// under the write lock); mounted Service.AppendInbox enforces allowRootSymlink=false
+// and mount-time root identity end to end.
 func SafeAppendInboxFile(
 	rootReal, writableSubpath, rawRelPath, content, mode, heading string, exclude ...string,
+) (finalRelPath string, bytesWritten int, created bool, err error) {
+	return safeAppendInboxFileVerified(
+		rootReal,
+		rootDirIdentity{},
+		&MountValidationOptions{},
+		true,
+		writableSubpath,
+		rawRelPath,
+		content,
+		mode,
+		heading,
+		exclude...,
+	)
+}
+
+func safeAppendInboxFileVerified(
+	rootReal string,
+	expectedID rootDirIdentity,
+	policyOpt *MountValidationOptions,
+	allowRootSymlink bool,
+	writableSubpath, rawRelPath, content, mode, heading string,
+	exclude ...string,
 ) (finalRelPath string, bytesWritten int, created bool, err error) {
 	if writableSubpath == "" {
 		return "", 0, false, newVaultError(ErrCodeReadOnly, "This vault does not have an authorized writable inbox directory.", http.StatusForbidden)
@@ -324,10 +351,25 @@ func SafeAppendInboxFile(
 		}
 	}
 
-	canonicalRoot, err := resolveCanonicalVaultRoot(rootReal)
+	if policyOpt == nil {
+		defaultOpt := MountValidationOptions{}
+		policyOpt = &defaultOpt
+	}
+	expectedCanon := ""
+	if expectedID.valid {
+		expectedCanon = filepath.Clean(rootReal)
+	}
+	preRoot, canonicalRoot, verifiedID, err := openVerifiedVaultRoot(rootReal, rootVerifyConfig{
+		expectedCanonical: expectedCanon,
+		expectedID:        expectedID,
+		policyOpt:         policyOpt,
+		allowRootSymlink:  allowRootSymlink,
+	})
 	if err != nil {
 		return "", 0, false, err
 	}
+	_ = preRoot.Close()
+
 	normSub, err := ValidateWritableSubpath(canonicalRoot, writableSubpath)
 	if err != nil {
 		return "", 0, false, err
@@ -361,26 +403,54 @@ func SafeAppendInboxFile(
 	unlock := inboxWriteLocks.lock(lockKey)
 	defer unlock()
 
-	return safeAppendInboxUnlocked(canonicalRoot, normSub, normTarget, finalRelPath, content, mode, trimmedHeading)
+	return safeAppendInboxUnlockedVerified(canonicalRoot, verifiedID, policyOpt, normSub, normTarget, finalRelPath, content, mode, trimmedHeading)
 }
 
 func safeAppendInboxUnlocked(
 	rootReal, normSub, normTarget, finalRelPath, content, mode, trimmedHeading string,
 ) (string, int, bool, error) {
-	canonicalRoot, err := resolveCanonicalVaultRoot(rootReal)
+	return safeAppendInboxUnlockedVerified(
+		rootReal,
+		rootDirIdentity{},
+		&MountValidationOptions{},
+		normSub,
+		normTarget,
+		finalRelPath,
+		content,
+		mode,
+		trimmedHeading,
+	)
+}
+
+func safeAppendInboxUnlockedVerified(
+	rootReal string,
+	expectedID rootDirIdentity,
+	policyOpt *MountValidationOptions,
+	normSub, normTarget, finalRelPath, content, mode, trimmedHeading string,
+) (string, int, bool, error) {
+	if policyOpt == nil {
+		defaultOpt := MountValidationOptions{}
+		policyOpt = &defaultOpt
+	}
+	expectedCanon := ""
+	if expectedID.valid {
+		expectedCanon = filepath.Clean(rootReal)
+	}
+	root, canonicalRoot, _, err := openVerifiedVaultRoot(rootReal, rootVerifyConfig{
+		expectedCanonical: expectedCanon,
+		expectedID:        expectedID,
+		policyOpt:         policyOpt,
+		allowRootSymlink:  false,
+	})
 	if err != nil {
 		return "", 0, false, err
 	}
+	defer root.Close()
+
 	// Re-verify all intermediate directory prefixes and existing leaf target after acquiring the lock.
 	if _, err := verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath); err != nil {
 		return "", 0, false, err
 	}
-
-	root, err := os.OpenRoot(canonicalRoot)
-	if err != nil {
-		return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
-	}
-	defer root.Close()
 
 	targetDirRoot, err := openRealDirStepByStep(root, path.Dir(finalRelPath))
 	if err != nil {

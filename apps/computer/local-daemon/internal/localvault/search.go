@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -36,44 +35,21 @@ func excluded(rel string, patterns []string) bool {
 	return false
 }
 
-// A mount stores the canonical path. Reject replacement of the root itself
-// or an ancestor with a symlink or junction before traversing the directory handle.
+// A mount stores the canonical path and root directory identity. Verify the
+// opened root directory handle itself (non-reparse, canonical path, policy, and
+// recorded inode/file-index) to prevent root replacement TOCTOU.
 func (s *VaultStore) openVaultRoot(dir string) (*os.Root, error) {
-	cleanDir := filepath.Clean(dir)
-	if s.mountedRoot == "" {
-		current, err := os.Lstat(cleanDir)
-		if err != nil || isMountEntryLinkOrReparse(cleanDir, current) || !current.IsDir() {
-			return nil, errors.New("vault directory is missing")
-		}
-		return os.OpenRoot(cleanDir)
+	policyOpt := s.validation
+	if policyOpt == nil {
+		defaultOpt := MountValidationOptions{}
+		policyOpt = &defaultOpt
 	}
-	linfo, lerr := os.Lstat(cleanDir)
-	if lerr != nil || isMountEntryLinkOrReparse(cleanDir, linfo) || !linfo.IsDir() {
-		return nil, errors.New("vault root changed")
-	}
-	canonical, err := filepath.EvalSymlinks(cleanDir)
-	if err != nil || !sameHostPath(canonical, s.mountedRoot) {
-		return nil, errors.New("vault root changed")
-	}
-	if finalPath, finalErr := resolveFinalMountRootPath(cleanDir); finalErr != nil {
-		return nil, errors.New("vault root changed")
-	} else if finalPath != "" && !sameHostPath(finalPath, s.mountedRoot) {
-		return nil, errors.New("vault root changed")
-	}
-	current, err := os.Lstat(canonical)
-	if err != nil || isMountEntryLinkOrReparse(canonical, current) || !current.IsDir() {
-		return nil, errors.New("vault directory is missing")
-	}
-	root, err := os.OpenRoot(canonical)
-	if err != nil {
-		return nil, err
-	}
-	opened, openErr := root.Stat(".")
-	if openErr != nil || !os.SameFile(current, opened) {
-		_ = root.Close()
-		return nil, errors.New("vault root changed")
-	}
-	return root, nil
+	root, _, _, err := openVerifiedVaultRoot(dir, rootVerifyConfig{
+		expectedCanonical: s.mountedRoot,
+		expectedID:        s.mountedRootID,
+		policyOpt:         policyOpt,
+	})
+	return root, err
 }
 
 func (s *VaultStore) openLiveRoot(rootPath string) (*os.Root, error) {

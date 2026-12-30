@@ -33,6 +33,7 @@ type persistedRegistry struct {
 
 type mountedVault struct {
 	record  VaultRecord
+	rootID  rootDirIdentity
 	store   *VaultStore
 	watcher *debouncedWatcher
 }
@@ -41,6 +42,7 @@ type mountedVault struct {
 // so concurrent UpdateAccess mutations never race with readers or background syncs.
 type mountedVaultSnapshot struct {
 	record  VaultRecord
+	rootID  rootDirIdentity
 	store   *VaultStore
 	watcher *debouncedWatcher
 }
@@ -48,6 +50,7 @@ type mountedVaultSnapshot struct {
 func (mv *mountedVault) snapshotLocked() mountedVaultSnapshot {
 	return mountedVaultSnapshot{
 		record:  mv.record,
+		rootID:  mv.rootID,
 		store:   mv.store,
 		watcher: mv.watcher,
 	}
@@ -156,7 +159,7 @@ func (s *Service) loadRegistry() error {
 			rec.AccessMode = AccessReadOnly
 			rec.WritableSubpath = ""
 		}
-		mv, err := s.openMountedVault(rec)
+		mv, err := s.openMountedVault(rec, rootDirIdentity{})
 		if err != nil {
 			slog.Warn("localvault.open_persisted_failed", "vault_id", rec.VaultID, "error", sanitizeLogError(err, "Failed to open persisted local vault index"))
 			continue
@@ -224,17 +227,26 @@ func (s *Service) indexPath(vaultID string) string {
 	return filepath.Join(s.indexesDir, vaultID+".sqlite")
 }
 
-func (s *Service) openMountedVault(rec VaultRecord) (*mountedVault, error) {
+func (s *Service) openMountedVault(rec VaultRecord, rootID rootDirIdentity) (*mountedVault, error) {
 	store, err := OpenVaultStore(s.indexPath(rec.VaultID), s.now)
 	if err != nil {
 		return nil, err
 	}
+	if !rootID.valid {
+		if captured, capErr := captureVerifiedRootIdentity(rec.RootPath, s.validation); capErr == nil {
+			rootID = captured
+		}
+	}
+	valCopy := s.validation
 	store.mountedRoot = rec.RootPath
+	store.mountedRootID = rootID
+	store.validation = &valCopy
 	store.disableContentIndex = rec.DisableContentIndex
 	store.exclude = rec.Exclude
 	store.refreshLegacyIndex(rec)
 	mv := &mountedVault{
 		record: rec,
+		rootID: rootID,
 		store:  store,
 	}
 	if !s.disableWatcher && !rec.DisableContentIndex {
@@ -264,6 +276,10 @@ func (s *Service) syncMountedQuietly(ctx context.Context, vaultID string) {
 // runs an initial zero-copy index build into LingerX's private cache directory.
 func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, error) {
 	realRoot, err := ValidateMountRoot(req.RootPath, s.validation)
+	if err != nil {
+		return VaultStatus{}, err
+	}
+	rootID, err := captureVerifiedRootIdentity(realRoot, s.validation)
 	if err != nil {
 		return VaultStatus{}, err
 	}
@@ -305,6 +321,10 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	}
 	for _, existing := range s.vaults {
 		if sameHostPath(existing.record.RootPath, realRoot) {
+			if existing.rootID.valid && existing.rootID != rootID {
+				s.mu.Unlock()
+				return VaultStatus{}, newVaultError(ErrCodeSymlinkEscape, "Mounted vault root identity changed; unmount before remounting.", http.StatusForbidden)
+			}
 			if req.DisableContentIndex != existing.record.DisableContentIndex || len(req.Exclude) > 0 && !slices.Equal(req.Exclude, existing.record.Exclude) {
 				s.mu.Unlock()
 				return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "Unmount before changing vault indexing or exclusions.", http.StatusBadRequest)
@@ -333,7 +353,7 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 		CreatedAt:           nowStr,
 		UpdatedAt:           nowStr,
 	}
-	mv, err := s.openMountedVault(rec)
+	mv, err := s.openMountedVault(rec, rootID)
 	if err != nil {
 		s.mu.Unlock()
 		slog.Warn("localvault.open_store_failed", "vault_id", rec.VaultID, "error", sanitizeLogError(err, "Failed to initialize local vault index"))
@@ -405,6 +425,16 @@ func (s *Service) UpdateAccess(ctx context.Context, req AccessUpdateRequest) (Va
 	}
 	writableSubpath := ""
 	if req.AccessMode == AccessAppendInbox {
+		verifiedRoot, _, _, verr := openVerifiedVaultRoot(mv.record.RootPath, rootVerifyConfig{
+			expectedCanonical: mv.record.RootPath,
+			expectedID:        mv.rootID,
+			policyOpt:         &s.validation,
+		})
+		if verr != nil {
+			s.mu.Unlock()
+			return VaultStatus{}, verr
+		}
+		_ = verifiedRoot.Close()
 		writableSubpath, err = ValidateWritableSubpath(mv.record.RootPath, req.WritableSubpath)
 		if err != nil {
 			s.mu.Unlock()
@@ -608,7 +638,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 	if excluded(normRel, mv.record.Exclude) {
 		return ReadResponse{}, excludedPathError()
 	}
-	data, verifiedRel, err := SafeReadFile(mv.record.RootPath, normRel, MaxNoteFileBytes, mv.record.Exclude...)
+	data, verifiedRel, err := safeReadFileVerified(mv.record.RootPath, mv.rootID, &s.validation, normRel, MaxNoteFileBytes, mv.record.Exclude...)
 	if err != nil {
 		return ReadResponse{}, sanitizeServiceError(err, "Failed to read local vault note")
 	}
@@ -745,8 +775,8 @@ func (s *Service) AppendInbox(ctx context.Context, req AppendInboxRequest, allow
 			http.StatusForbidden,
 		)
 	}
-	finalRel, written, created, err := SafeAppendInboxFile(
-		rec.RootPath, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading, rec.Exclude...,
+	finalRel, written, created, err := safeAppendInboxFileVerified(
+		rec.RootPath, snap.rootID, &s.validation, false, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading, rec.Exclude...,
 	)
 	if err != nil {
 		return AppendInboxResponse{}, err
@@ -779,7 +809,7 @@ func (s *Service) ResolveFile(ctx context.Context, vaultSelector, relPath string
 	if err != nil {
 		return ResolvedFileResult{}, err
 	}
-	normRel, realTarget, err := SafeResolveFile(snap.record.RootPath, relPath, snap.record.Exclude...)
+	normRel, realTarget, err := safeResolveFileVerified(snap.record.RootPath, snap.rootID, &s.validation, relPath, snap.record.Exclude...)
 	if err != nil {
 		return ResolvedFileResult{}, err
 	}
@@ -865,17 +895,24 @@ func (s *Service) statusFor(ctx context.Context, snap mountedVaultSnapshot, incl
 	rec := snap.record
 	notes, chunks, links, tags, idxBytes, indexedAt, lastErr := snap.store.Stats(ctx)
 	status := "ready"
-	if linfo, serr := os.Lstat(rec.RootPath); serr != nil || isMountEntryLinkOrReparse(rec.RootPath, linfo) || !linfo.IsDir() {
+	if root, _, _, serr := openVerifiedVaultRoot(rec.RootPath, rootVerifyConfig{
+		expectedCanonical: rec.RootPath,
+		expectedID:        snap.rootID,
+		policyOpt:         &s.validation,
+	}); serr != nil {
 		status = "missing"
-		if includeRootPath && serr != nil {
+		if includeRootPath {
 			lastErr = serr.Error()
 		} else {
 			lastErr = "Mounted vault directory is missing or inaccessible on this Computer."
 		}
-	} else if lastErr != "" {
-		status = "error"
-		if !includeRootPath {
-			lastErr = sanitizeVaultPublicError(lastErr, rec.RootPath)
+	} else {
+		_ = root.Close()
+		if lastErr != "" {
+			status = "error"
+			if !includeRootPath {
+				lastErr = sanitizeVaultPublicError(lastErr, rec.RootPath)
+			}
 		}
 	}
 	watcherMode := "adaptive_stat"
