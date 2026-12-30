@@ -11296,6 +11296,136 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
         expect(err5?.structuredContent?.occluder?.role).toBe("alertdialog");
       }
     }
+
+    // 6. Browser/context/page close triggered by a JS dialog callback during
+    //    Phase 1 or Phase 2 (for both before-Tab and after-Tab dialog listener
+    //    orders, plus synchronous page.close() _closeWasCalled) must fail
+    //    closed with BROWSER_DISCONNECTED rather than COMPUTER_TARGET_OCCLUDED
+    //    (alertdialog), while a live open page still preempts with alertdialog.
+    const { EventEmitter } = await import("node:events");
+    for (const scenario of [
+      { phase: "phase2-title", order: "before-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "page" },
+      { phase: "phase1-probe", order: "before-tab", closeKind: "context" },
+      { phase: "phase1-probe", order: "after-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "none" },
+    ] as const) {
+      let disposed6 = 0;
+      let ctxClosed6 = false;
+      const pageEmitter = new EventEmitter();
+      const tab6 = Object.assign(
+        Object.create(tools.Tab.prototype),
+        new EventEmitter(),
+      ) as PatchedTabLike & {
+        _modalStates: unknown[];
+        _dialogShown: (dialog: {
+          type: () => string;
+          message: () => string;
+        }) => void;
+      };
+      tab6._modalStates = [];
+      tab6.context = { redactSecrets: (text) => text };
+      tab6._initializedPromise = Promise.resolve();
+      const fakePage = Object.assign(pageEmitter, {
+        _closeWasCalled: false,
+        isClosed: () => false,
+        context: () => ({ isClosed: () => ctxClosed6 }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => {
+          if (scenario.phase === "phase2-title") {
+            pageEmitter.emit("dialog", {
+              type: () => "alert",
+              message: () => "boom",
+            });
+            return await new Promise<string>(() => {});
+          }
+          return "Occluded Long Page";
+        },
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            browserContext: { isClosingOrClosed: () => ctxClosed6 },
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: { parentFrame: () => null },
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    disposed6 += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        }),
+      });
+      const onUserDialog = () => {
+        if (scenario.closeKind === "context") {
+          ctxClosed6 = true;
+        } else if (scenario.closeKind === "page") {
+          fakePage._closeWasCalled = true;
+        }
+      };
+      const onTabDialog = (dialog: {
+        type: () => string;
+        message: () => string;
+      }) => {
+        tab6._dialogShown(dialog);
+      };
+      if (scenario.order === "before-tab") {
+        pageEmitter.on("dialog", onUserDialog);
+        pageEmitter.on("dialog", onTabDialog);
+      } else {
+        pageEmitter.on("dialog", onTabDialog);
+        pageEmitter.on("dialog", onUserDialog);
+      }
+      tab6.page = fakePage;
+      tab6.inspectFrameChainOcclusion = async (progress) => {
+        if (scenario.phase === "phase1-probe") {
+          pageEmitter.emit("dialog", {
+            type: () => "alert",
+            message: () => "boom",
+          });
+          return await (
+            progress as { race: <T>(p: Promise<T>) => Promise<T> }
+          ).race(new Promise<Record<string, unknown>>(() => {}));
+        }
+        return {
+          status: "occluded",
+          reason: "occluded",
+          occluder: { role: "dialog", name: "Blocking Notice" },
+        };
+      };
+
+      const label = `${scenario.phase}:${scenario.order}:${scenario.closeKind}`;
+      const run6 = tab6.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      const err6 = await run6;
+      expect(disposed6, label).toBe(1);
+      if (scenario.closeKind === "none") {
+        expect(err6?.structuredContent?.outcome, label).toBe("not_dispatched");
+        expect(err6?.structuredContent?.code, label).toBe(
+          "COMPUTER_TARGET_OCCLUDED",
+        );
+        expect(err6?.structuredContent?.occluder?.role, label).toBe(
+          "alertdialog",
+        );
+      } else {
+        expect(err6?.structuredContent, label).toEqual({
+          outcome: "not_dispatched",
+          code: "BROWSER_DISCONNECTED",
+        });
+      }
+    }
   } finally {
     vi.useRealTimers();
   }
