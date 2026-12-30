@@ -256,6 +256,7 @@ func isGitLogNonPathValueFlag(arg string) bool {
 		"--date", "--encoding", "--diff-filter",
 		"--ignore-matching-lines", "--anchored", "--word-diff-regex",
 		"--decorate-refs", "--decorate-refs-exclude", "--glob",
+		"--exclude", "--exclude-hidden",
 		"--diff-algorithm", "--ws-error-highlight", "--inter-hunk-context",
 		"--src-prefix", "--dst-prefix", "--line-prefix",
 		"--stat-width", "--stat-name-width", "--stat-count", "--stat-graph-width",

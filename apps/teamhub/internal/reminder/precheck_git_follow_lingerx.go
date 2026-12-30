@@ -471,7 +471,8 @@ func isGitFollowCommitFilterSeparateValueFlag(arg string) bool {
 	switch arg {
 	case "--author", "--committer", "--grep", "--grep-reflog",
 		"--since", "--after", "--until", "--before", "--since-as-filter",
-		"--max-age", "--min-age":
+		"--max-age", "--min-age",
+		"--exclude", "--exclude-hidden":
 		return true
 	default:
 		return false
@@ -484,7 +485,7 @@ func isGitFollowCommitFilterEqFlag(name string) bool {
 		"--since", "--after", "--until", "--before", "--since-as-filter",
 		"--max-age", "--min-age",
 		"--min-parents", "--max-parents",
-		"--exclude", "--ancestry-path", "--no-walk":
+		"--exclude", "--exclude-hidden", "--ancestry-path", "--no-walk":
 		return true
 	default:
 		return false
@@ -523,6 +524,9 @@ func collectGitFollowProbeFlags(subcommand string, subArgs []string) []string {
 		if isGitFollowCommitFilterSeparateValueFlag(arg) {
 			if i+1 < len(subArgs) {
 				flags = append(flags, arg, subArgs[i+1])
+				if arg == "--exclude" || arg == "--exclude-hidden" {
+					addedAll = false
+				}
 				i++
 			}
 			continue
@@ -546,6 +550,9 @@ func collectGitFollowProbeFlags(subcommand string, subArgs []string) []string {
 			}
 		case hasEq && isGitFollowCommitFilterEqFlag(name):
 			flags = append(flags, arg)
+			if name == "--exclude" || name == "--exclude-hidden" {
+				addedAll = false
+			}
 		case !hasEq && isGitFollowCommitFilterBoolFlag(name):
 			flags = append(flags, arg)
 		case subcommand != "blame" && (arg == "-i" || arg == "-E" || arg == "-F" || arg == "-P"):

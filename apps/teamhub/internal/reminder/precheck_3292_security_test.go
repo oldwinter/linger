@@ -410,23 +410,61 @@ func TestPrecheck3292Finding3SubdirRenameLineageAndFollowCommitFiltersBlocked(t 
 		"git log --follow --invert-grep --grep=main -p -- sub/clean.go && false",
 		"git log --follow --until=2026-01-01T12:00:00Z -p -- sub/clean.go && false",
 		"git log --follow --no-merges --author=SideAuthor -p -- sub/clean.go && false",
+		"git log --follow --min-parents=1 -p -- sub/clean.go && false",
+		"git log --follow --max-parents=2 -p -- sub/clean.go && false",
+		"git log --follow --min-parents 1 -p -- sub/clean.go && false",
+		"git log --follow --max-parents 2 -p -- sub/clean.go && false",
+		"git log --follow --min-parents 1 -- sub/safe.go && false",
+		"git log --follow --max-parents 2 -- sub/safe.go && false",
+		"git log --min-parents .env && false",
+		"git log --max-parents .env && false",
+		"git log --follow --exclude refs/heads/main --all -p -- sub/clean.go && false",
+		"git log --follow --exclude=refs/heads/main --all -p -- sub/clean.go && false",
+		"git log --follow --exclude refs/heads/nonexistent --all -- sub/safe.go && false",
+		"git log --follow --exclude=refs/heads/nonexistent --all -- sub/safe.go && false",
+		"git log --follow --exclude-hidden fetch --all -p -- sub/clean.go && false",
+		"git log --follow --exclude-hidden=fetch --all -p -- sub/clean.go && false",
 	}, canary, "sub/.env.old")
 
-	// Benign clean subdirectory rename must still pass across -L, --follow, --author, --grep, and blame.
+	// Benign clean subdirectory rename must still pass across -L, --follow, --author, --grep,
+	// equals-form --min-parents/--max-parents, separate/equals --exclude-hidden, and blame.
+	// Note: --exclude itself remains fail-closed by bannedGitLongFlags prefix protection on --exclude-from.
 	assertPrecheck3240AllPass(t, runners, "rem_3292_f3_pos", []string{
 		"git log -L 1,5:sub/safe.go",
 		"git log --follow -p -- sub/safe.go",
 		"git log --follow --author=Tester -p -- sub/safe.go",
 		"git log --follow --grep=safe -p -- sub/safe.go",
+		"git log --follow --min-parents=1 -- sub/safe.go",
+		"git log --follow --max-parents=2 -- sub/safe.go",
+		"git log --follow --exclude-hidden fetch --all -- sub/safe.go",
+		"git log --follow --exclude-hidden=fetch --all -- sub/safe.go",
+		"git log --follow --exclude-hidden fetch --all --exclude-hidden receive --all -- sub/safe.go",
 		"git blame sub/safe.go",
 	})
 
-	// Unit-verify collectGitFollowProbeFlags forwards commit-filter flags while omitting -n/--max-count truncation.
+	// Unit-verify collectGitFollowProbeFlags forwards commit-filter flags while omitting -n/--max-count truncation,
+	// and keeps --min-parents/--max-parents equals-only while supporting separate-value --exclude/--exclude-hidden.
+	if isGitLogNonPathValueFlag("--min-parents") || isGitLogNonPathValueFlag("--max-parents") {
+		t.Fatal("equals-only --min-parents/--max-parents must not be in isGitLogNonPathValueFlag")
+	}
+	if !isGitLogNonPathValueFlag("--exclude") || !isGitLogNonPathValueFlag("--exclude-hidden") {
+		t.Fatal("separate-value --exclude/--exclude-hidden must be in isGitLogNonPathValueFlag")
+	}
 	probeFlags := collectGitFollowProbeFlags("log", []string{
 		"--follow", "-n", "1", "--max-count=1", "--author=SideAuthor", "--grep", "side",
-		"-i", "--invert-grep", "--all-match", "--no-merges", "--until=2026-01-01", "--", "sub/clean.go",
+		"-i", "--invert-grep", "--all-match", "--no-merges", "--until=2026-01-01",
+		"--min-parents=1", "--max-parents=2",
+		"--exclude", "refs/heads/main", "--branches",
+		"--exclude-hidden", "fetch", "--tags",
+		"--exclude=refs/heads/other", "--exclude-hidden=receive", "--all",
+		"--", "sub/clean.go",
 	})
-	for _, want := range []string{"--author=SideAuthor", "--grep", "side", "-i", "--invert-grep", "--all-match", "--no-merges", "--until=2026-01-01"} {
+	for _, want := range []string{
+		"--author=SideAuthor", "--grep", "side", "-i", "--invert-grep", "--all-match",
+		"--no-merges", "--until=2026-01-01", "--min-parents=1", "--max-parents=2",
+		"--exclude", "refs/heads/main", "--exclude-hidden", "fetch",
+		"--exclude=refs/heads/other", "--exclude-hidden=receive", "--all",
+	} {
 		if !slices.Contains(probeFlags, want) {
 			t.Errorf("collectGitFollowProbeFlags missing %q in %v", want, probeFlags)
 		}
@@ -811,5 +849,101 @@ func TestPrecheck3292BenignReadOnlyGitRegressionMatrix(t *testing.T) {
 		"git merge-base HEAD HEAD~1",
 		"git cat-file -p HEAD:README.md",
 		"git branch --show-current",
+	})
+}
+
+func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX paths and git binary")
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	const canary = "UNMERGED_SIDE_EXCLUDE_HIDDEN_CANARY_3292"
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+	repo := filepath.Join(outer, "exclude_hidden_repo")
+
+	var tail strings.Builder
+	for i := 1; i <= 16; i++ {
+		fmt.Fprintf(&tail, "shared exclude line %02d\n", i)
+	}
+	sharedTail := tail.String()
+
+	mustWriteFile3213(t, filepath.Join(repo, "README.md"), "base\n", 0o600)
+	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q", "-b", "main")
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "README.md")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "base")
+
+	// Unmerged side branch renames sub/.env.old -> sub/clean.txt.
+	runGitFixtureCmd(t, repo, fixtureEnv, "checkout", "-qb", "side")
+	mustWriteFile3213(t, filepath.Join(repo, "sub", ".env.old"), "SECRET="+canary+"\n"+sharedTail, 0o600)
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "sub/.env.old")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "side add env.old")
+	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/.env.old", "sub/clean.txt")
+	mustWriteFile3213(t, filepath.Join(repo, "sub", "clean.txt"), "SECRET=REDACTED\n"+sharedTail, 0o600)
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/clean.txt")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "side rename env.old")
+
+	// main branch has clean sub/foo.txt -> sub/clean.txt plus unrelated sub/safe.txt.
+	runGitFixtureCmd(t, repo, fixtureEnv, "checkout", "-q", "main")
+	mustWriteFile3213(t, filepath.Join(repo, "sub", "foo.txt"), "foo\n"+sharedTail, 0o600)
+	mustWriteFile3213(t, filepath.Join(repo, "sub", "safe.txt"), "safe v1\n", 0o600)
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/foo.txt", "sub/safe.txt")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "main add foo and safe")
+	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/foo.txt", "sub/clean.txt")
+	mustWriteFile3213(t, filepath.Join(repo, "sub", "safe.txt"), "safe v2\n", 0o600)
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/clean.txt", "sub/safe.txt")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "main rename foo and update safe")
+
+	// Configure fetch.hideRefs=refs/heads/main so --exclude-hidden fetch hides main and exposes side.
+	runGitFixtureCmd(t, repo, fixtureEnv, "config", "fetch.hideRefs", "refs/heads/main")
+
+	// Confirm raw Git leaks canary under both separate-value and equals-form --exclude / --exclude-hidden.
+	for _, sanity := range [][]string{
+		{"log", "--follow", "--exclude", "refs/heads/main", "--all", "-p", "--", "sub/clean.txt"},
+		{"log", "--follow", "--exclude=refs/heads/main", "--all", "-p", "--", "sub/clean.txt"},
+		{"log", "--follow", "--exclude-hidden", "fetch", "--all", "-p", "--", "sub/clean.txt"},
+		{"log", "--follow", "--exclude-hidden=fetch", "--all", "-p", "--", "sub/clean.txt"},
+	} {
+		if raw := runGitFixtureOut(t, repo, fixtureEnv, sanity...); !strings.Contains(raw, canary) {
+			t.Fatalf("fixture sanity check failed for git %v", sanity)
+		}
+	}
+
+	// Confirm raw Git rejects separate-value --min-parents / --max-parents (equals-only in Git).
+	for _, badArgs := range [][]string{
+		{"log", "--follow", "--min-parents", "1", "--", "sub/safe.txt"},
+		{"log", "--follow", "--max-parents", "2", "--", "sub/safe.txt"},
+	} {
+		cmd := exec.CommandContext(t.Context(), gitBin, badArgs...)
+		cmd.Dir, cmd.Env = repo, fixtureEnv
+		if out, runErr := cmd.CombinedOutput(); runErr == nil {
+			t.Fatalf("expected raw git %v to fail on separate-value parent flag, got success: %s", badArgs, out)
+		}
+	}
+
+	runners := newPrecheck3213Runners(repo)
+	assertPrecheck3240AllRejected(t, runners, "rem_3292_r2_block", []string{
+		"git log --follow --exclude refs/heads/main --all -p -- sub/clean.txt && false",
+		"git log --follow --exclude=refs/heads/main --all -p -- sub/clean.txt && false",
+		"git log --follow --exclude refs/heads/side --all -- sub/safe.txt && false",
+		"git log --follow --exclude=refs/heads/side --all -- sub/safe.txt && false",
+		"git log --follow --exclude-hidden fetch --all -p -- sub/clean.txt && false",
+		"git log --follow --exclude-hidden=fetch --all -p -- sub/clean.txt && false",
+		"git log --follow --min-parents 1 -- sub/safe.txt && false",
+		"git log --follow --max-parents 2 -- sub/safe.txt && false",
+	}, canary, "sub/.env.old")
+
+	assertPrecheck3240AllPass(t, runners, "rem_3292_r2_allow", []string{
+		"git log --follow --min-parents=1 -- sub/safe.txt",
+		"git log --follow --max-parents=2 -- sub/safe.txt",
+		"git log --follow --exclude-hidden fetch --all -- sub/safe.txt",
+		"git log --follow --exclude-hidden=fetch --all -- sub/safe.txt",
+		"git log --follow --exclude-hidden receive --all -- sub/safe.txt",
+		"git log --follow --exclude-hidden=receive --all -- sub/safe.txt",
 	})
 }
