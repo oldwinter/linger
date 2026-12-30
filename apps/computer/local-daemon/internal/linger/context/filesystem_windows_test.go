@@ -27,11 +27,52 @@ func TestWindowsContextRejectsFilenameAliasesBeforePublication(t *testing.T) {
 			t.Fatalf("published unsafe Windows paths: %+v", mappings)
 		}
 	}
-	for _, path := range []string{"notes/a:stream", "notes/CON.txt", "notes/file.", "notes/file ", "notes/AUX", "notes/a?b", "notes/..", "notes/COM¹.log", "notes/LPT².txt", "notes/COM³", "notes/LPT³"} {
+	for _, path := range []string{
+		"notes/a:stream",
+		"notes/CON.txt",
+		"notes/con .txt",
+		"notes/nul .txt",
+		"notes/aux .txt",
+		"notes/prn .txt",
+		"notes/com0 .txt",
+		"notes/com1 .txt",
+		"notes/lpt0 .txt",
+		"notes/lpt1 .txt",
+		"notes/CONIN",
+		"notes/CONOUT",
+		"notes/CONIN$",
+		"notes/CONOUT$",
+		"notes/conin .txt",
+		"notes/conout .txt",
+		"notes/COM0",
+		"notes/LPT0",
+		"notes/con ",
+		"notes/foo.",
+		"notes/file.",
+		"notes/file ",
+		"notes/AUX",
+		"notes/a?b",
+		"notes/..",
+		"notes/COM\u00b9.log",
+		"notes/COM\u00b9 .txt",
+		"notes/LPT\u00b2.txt",
+		"notes/COM\u00b3",
+		"notes/LPT\u00b3",
+		"notes/LPT\u00b3 .txt",
+	} {
 		reject([]Mapping{{TargetPath: path, Access: "read_only"}})
 	}
-	if err := validatePlatformRelativePath("Données/normal file.md"); err != nil {
-		t.Fatal(err)
+	for _, allowed := range []string{
+		"Donn\u00e9es/normal file.md",
+		"notes/console.txt",
+		"notes/config.yaml",
+		"notes/community.md",
+		"notes/aux_notes.txt",
+		"notes/normal.txt",
+	} {
+		if err := validatePlatformRelativePath(allowed); err != nil {
+			t.Fatalf("validatePlatformRelativePath(%q) = %v, want nil", allowed, err)
+		}
 	}
 	for _, names := range [][2]string{{"File.md", "file.md"}, {"σ.md", "ς.md"}} {
 		mappings := []Mapping{{TargetPath: "docs", Files: []FileInput{{RelativePath: names[0]}, {RelativePath: names[1]}}}}

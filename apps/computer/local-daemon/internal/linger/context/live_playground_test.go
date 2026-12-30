@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 )
 
@@ -555,5 +557,266 @@ func TestSingleLinkFileAndPlaygroundRejectHardLinks(t *testing.T) {
 	}
 	if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, "hard-secret.txt", 0, 64); !errors.Is(err, ErrPlaygroundNotFile) {
 		t.Fatalf("ReadPlayground(re-linked hard-secret.txt) = %v, want ErrPlaygroundNotFile", err)
+	}
+}
+
+func assertPlaygroundListMatches(t *testing.T, listed map[string]any, wantTotal int, wantFiles map[string]struct {
+	dir  bool
+	size int64
+}) {
+	t.Helper()
+	gotTotal, ok := listed["total"].(int)
+	if !ok || gotTotal != wantTotal {
+		t.Fatalf("list total = %v (%T), want %d (full=%v)", listed["total"], listed["total"], wantTotal, listed)
+	}
+	files, ok := listed["files"].([]map[string]any)
+	if !ok {
+		t.Fatalf("list files has unexpected type %T", listed["files"])
+	}
+	if len(files) != len(wantFiles) {
+		t.Fatalf("list files = %v (len %d), want %d entries", files, len(files), len(wantFiles))
+	}
+	seen := make(map[string]bool, len(files))
+	for _, item := range files {
+		name, _ := item["name"].(string)
+		want, expected := wantFiles[name]
+		if !expected {
+			t.Fatalf("unexpected entry %q exposed in ListPlayground: %v", name, item)
+		}
+		if seen[name] {
+			t.Fatalf("duplicate entry %q in ListPlayground", name)
+		}
+		seen[name] = true
+		gotDir, _ := item["directory"].(bool)
+		if gotDir != want.dir {
+			t.Fatalf("entry %q directory = %v, want %v", name, gotDir, want.dir)
+		}
+		modNS, _ := item["modified_ns"].(string)
+		if _, err := strconv.ParseInt(modNS, 10, 64); err != nil {
+			t.Fatalf("entry %q modified_ns = %q, parse err = %v", name, modNS, err)
+		}
+		if want.dir {
+			if _, hasSize := item["size"]; hasSize {
+				t.Fatalf("directory entry %q unexpectedly included size: %v", name, item)
+			}
+		} else {
+			gotSize, ok := item["size"].(int64)
+			if !ok || gotSize != want.size {
+				t.Fatalf("file entry %q size = %v (%T), want %d", name, item["size"], item["size"], want.size)
+			}
+		}
+	}
+}
+
+func TestListPlaygroundOmitsHardLinksAndLeaksZeroFDs(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-list-hardlink", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+	if err := os.MkdirAll(filepath.Join(roomDir, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alter := applyScoped(t, fixture.store, scopedView("alter-list-hardlink", testAlterKey, alterScope("task-1", "room-1")))
+	taskDir := filepath.Join(alter.WorkspacePath, "playground", "task-1")
+
+	outsideSecret := filepath.Join(t.TempDir(), "outside-secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("top-secret-metadata-oracle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	roomNormal := filepath.Join(roomDir, "normal.txt")
+	nestedNormal := filepath.Join(roomDir, "nested", "child.txt")
+	taskNormal := filepath.Join(taskDir, "task-normal.txt")
+	for path, body := range map[string]string{
+		roomNormal:   "room-normal",
+		nestedNormal: "nested-normal",
+		taskNormal:   "task-normal-body",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	roomHard := filepath.Join(roomDir, "hard-secret.txt")
+	nestedHard := filepath.Join(roomDir, "nested", "hard-child.txt")
+	taskHard := filepath.Join(taskDir, "task-hard-secret.txt")
+	for _, dst := range []string{roomHard, nestedHard, taskHard} {
+		if err := os.Link(outsideSecret, dst); err != nil {
+			t.Fatalf("os.Link(%s, %s): %v", outsideSecret, dst, err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outsideSecret, filepath.Join(roomDir, "sym-secret.txt")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	roomFolder := PlaygroundFolder{RoomID: "room-1"}
+	taskFolder := PlaygroundFolder{TaskID: "task-1", OriginRoomID: "room-1"}
+
+	// Root room listing omits hardlink and symlink from both files and total.
+	listedRoot, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "")
+	if err != nil {
+		t.Fatalf("ListPlayground(room root): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedRoot, 2, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"normal.txt": {dir: false, size: int64(len("room-normal"))},
+		"nested":     {dir: true},
+	})
+
+	// Nested listing omits nested hardlink from both files and total.
+	listedNested, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "nested")
+	if err != nil {
+		t.Fatalf("ListPlayground(nested): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedNested, 1, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"child.txt": {dir: false, size: int64(len("nested-normal"))},
+	})
+
+	// Task folder listing omits task hardlink from both files and total.
+	listedTask, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", taskFolder, "")
+	if err != nil {
+		t.Fatalf("ListPlayground(task root): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedTask, 1, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"task-normal.txt": {dir: false, size: int64(len("task-normal-body"))},
+	})
+
+	// Removing all other links restores Nlink == 1 so the remaining file appears;
+	// adding a second link hides it again immediately.
+	if err := os.Remove(outsideSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(nestedHard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(taskHard); err != nil {
+		t.Fatal(err)
+	}
+	listedAfterUnlink, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "")
+	if err != nil {
+		t.Fatalf("ListPlayground(after unlink): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedAfterUnlink, 3, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"normal.txt":      {dir: false, size: int64(len("room-normal"))},
+		"hard-secret.txt": {dir: false, size: int64(len("top-secret-metadata-oracle"))},
+		"nested":          {dir: true},
+	})
+	if err := os.Link(roomHard, outsideSecret); err != nil {
+		t.Fatal(err)
+	}
+	listedAfterRelink, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "")
+	if err != nil {
+		t.Fatalf("ListPlayground(after relink): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedAfterRelink, 2, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"normal.txt": {dir: false, size: int64(len("room-normal"))},
+		"nested":     {dir: true},
+	})
+
+	// Hardlinks past the 100-entry pagination cap must not leak into total either.
+	cappedDir := filepath.Join(roomDir, "capped")
+	if err := os.MkdirAll(cappedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const wantCappedNormals = maxPlaygroundEntries + 5
+	for i := 0; i < wantCappedNormals; i++ {
+		name := fmt.Sprintf("file-%03d.txt", i)
+		if err := os.WriteFile(filepath.Join(cappedDir, name), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("zzz-hard-%02d.txt", i)
+		if err := os.Link(outsideSecret, filepath.Join(cappedDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listedCapped, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "capped")
+	if err != nil {
+		t.Fatalf("ListPlayground(capped): %v", err)
+	}
+	if gotTotal := listedCapped["total"].(int); gotTotal != wantCappedNormals {
+		t.Fatalf("capped total = %d, want %d (hardlinks leaked into total)", gotTotal, wantCappedNormals)
+	}
+	if gotFiles := listedCapped["files"].([]map[string]any); len(gotFiles) != maxPlaygroundEntries {
+		t.Fatalf("capped files len = %d, want %d", len(gotFiles), maxPlaygroundEntries)
+	}
+
+	// Stop ViewStore background discovery before checking process FD delta so
+	// only inspectPlaygroundListEntry opens/closes descriptors during the loop.
+	if err := fixture.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 0 FD leaks across repeated inspectPlaygroundListEntry calls in an
+	// isolated directory (no ViewStore background goroutines).
+	isolatedDir := t.TempDir()
+	isoNormal := filepath.Join(isolatedDir, "ok.txt")
+	isoHard := filepath.Join(isolatedDir, "hard.txt")
+	isoSub := filepath.Join(isolatedDir, "sub")
+	if err := os.Mkdir(isoSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(isoNormal, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outsideSecret, isoHard); err != nil {
+		t.Fatal(err)
+	}
+
+	countOpenFDs := func() (int, bool) {
+		switch runtime.GOOS {
+		case "darwin":
+			entries, err := os.ReadDir("/dev/fd")
+			return len(entries), err == nil
+		case "linux":
+			entries, err := os.ReadDir("/proc/self/fd")
+			return len(entries), err == nil
+		default:
+			return 0, false
+		}
+	}
+
+	beforeFDs, checkFDs := countOpenFDs()
+	const iterations = 256
+	for i := 0; i < iterations; i++ {
+		if info, ok := inspectPlaygroundListEntry(isolatedDir, "", "ok.txt"); !ok || info.Size() != 2 {
+			t.Fatalf("iter %d: inspectPlaygroundListEntry(ok.txt) = (%v, %v), want size 2", i, info, ok)
+		}
+		if info, ok := inspectPlaygroundListEntry(isolatedDir, "", "hard.txt"); ok {
+			t.Fatalf("iter %d: inspectPlaygroundListEntry(hard.txt) = (%v, true), want false", i, info)
+		}
+		if info, ok := inspectPlaygroundListEntry(isolatedDir, "", "sub"); !ok || !info.IsDir() {
+			t.Fatalf("iter %d: inspectPlaygroundListEntry(sub) = (%v, %v), want dir", i, info, ok)
+		}
+	}
+	if checkFDs {
+		afterFDs, ok := countOpenFDs()
+		if !ok {
+			t.Fatal("failed to read open FDs after inspectPlaygroundListEntry loop")
+		}
+		if afterFDs > beforeFDs+4 {
+			t.Fatalf("FD leak detected in inspectPlaygroundListEntry: before=%d after=%d over %d iterations", beforeFDs, afterFDs, iterations)
+		}
+	}
+	for _, removable := range []string{isoHard, isoNormal, isoSub} {
+		if err := os.Remove(removable); err != nil {
+			t.Fatalf("os.Remove(%s) after inspect loop failed (possible handle leak): %v", removable, err)
+		}
 	}
 }
