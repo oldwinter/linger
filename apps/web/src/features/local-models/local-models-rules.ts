@@ -645,9 +645,16 @@ function assignRecommendations(
   return result;
 }
 
+function modelRecord(entry: unknown): entry is LocalModelView {
+  const model = (entry as { model?: unknown } | null)?.model;
+  return Boolean(model) && typeof model === "object" && !Array.isArray(model);
+}
+
 /** The library as one list: by status, then memory-aware recommendation / best_for_host, then featured, then fit. */
 export function modelEntries(view: LocalModelsView): ModelEntry[] {
-  const models = Array.isArray(view?.models) ? view.models : [];
+  const models = (Array.isArray(view?.models) ? view.models : []).filter(
+    (item): item is LocalModelView => modelRecord(item) !== null,
+  );
   const baseEntries: ModelEntry[] = models.map((item) => ({
     ...item,
     status: modelStatus(item.model),
@@ -882,7 +889,9 @@ const hostBlockerPriority = [
  * unsupported GPU). Null once any model is downloadable or active.
  */
 export function hostBlocker(view: LocalModelsView): HostBlockerReason | null {
-  const models = Array.isArray(view?.models) ? view.models : [];
+  const models = (Array.isArray(view?.models) ? view.models : []).filter(
+    modelRecord,
+  );
   if (!view.available || !models.length) return null;
   const hasDownloadableOrActive = models.some(({ model }) => {
     const status = modelStatus(model);

@@ -1,9 +1,20 @@
 import { ArrowUp01Icon } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
+
+const RUNTIME_ERROR_NAMES = new Set([
+  "Error",
+  "EvalError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "TypeError",
+  "URIError",
+]);
 
 import type { ActiveRunVoiceDraft } from "./active-run-voice-steer.types";
 import { activeRunVoiceSteerMessages as m } from "./active-run-voice-steer.messages";
@@ -24,16 +35,33 @@ export function ActiveRunVoiceSteer({
   const t = useT();
   const [sending, setSending] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string>();
+  const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const send = async () => {
-    if (sending || disabled || !draft.body.trim()) return;
+    if (sendingRef.current || sending || disabled || !draft.body.trim()) return;
+    sendingRef.current = true;
     setSending(true);
     setErrorMessage(undefined);
     try {
-      if (!(await onSend())) setErrorMessage(t(m.sendFailed));
+      if (!(await onSend())) {
+        if (mountedRef.current) setErrorMessage(t(m.sendFailed));
+      }
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : t(m.sendFailed));
+      if (!mountedRef.current) return;
+      const runtime =
+        error instanceof Error && RUNTIME_ERROR_NAMES.has(error.name);
+      setErrorMessage(
+        runtime || !(error instanceof Error) ? t(m.sendFailed) : error.message,
+      );
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (mountedRef.current) setSending(false);
     }
   };
   return (
@@ -55,6 +83,13 @@ export function ActiveRunVoiceSteer({
         className="min-h-16 w-full resize-y rounded-md border border-app-border bg-app-surface px-2 py-1.5 text-sm outline-none focus:ring-1 focus:ring-app-warning"
         disabled={disabled || sending}
         onKeyDown={(event) => {
+          if (
+            isImeComposition(event) ||
+            event.key === "Process" ||
+            event.nativeEvent.key === "Process"
+          ) {
+            return;
+          }
           if (event.key === "Escape") {
             event.preventDefault();
             onCancel();

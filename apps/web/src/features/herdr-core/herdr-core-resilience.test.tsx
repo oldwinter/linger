@@ -397,7 +397,8 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
 
     expect(screen.getByText("1 live")).toBeVisible();
     expect(screen.getByText("2/2 machines")).toBeVisible();
-    expect(screen.getByText("valid-agent")).toBeVisible();
+    expect(screen.getByText("vps")).toBeVisible();
+    expect(screen.queryByText("null")).toBeNull();
   });
 
   it("renders a valid computer when the computer list contains a null entry", async () => {
@@ -405,6 +406,7 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
     const page =
       await runtime.client.listTenantLocalComputers("tenant-northstar");
     const valid = page.items[0]!;
+    runtime.server.allowUnhandledRoutes();
     vi.spyOn(runtime.client, "listTenantLocalComputers").mockResolvedValue({
       ...page,
       items: [
@@ -430,6 +432,9 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
     );
 
     expect(await screen.findByText("Valid Computer")).toBeVisible();
-    expect(screen.getByText(/Second Computer/)).toBeVisible();
+    fireEvent.click(screen.getByRole("combobox", { name: "Select computer" }));
+    expect(
+      await screen.findByRole("option", { name: /Second Computer/ }),
+    ).toBeVisible();
   });
 });

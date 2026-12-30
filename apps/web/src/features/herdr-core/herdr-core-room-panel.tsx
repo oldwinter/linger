@@ -80,7 +80,12 @@ export function HerdrCoreRoomPanel({
     enabled: !hidden,
   });
 
-  const computers = computersQuery.data?.items ?? [];
+  const computers = (computersQuery.data?.items ?? []).filter(
+    (computer) =>
+      Boolean(computer) &&
+      typeof computer === "object" &&
+      typeof computer.computer_id === "string",
+  );
   const desktopComputerId = desktop?.status?.computerId;
   const preferredComputer = target?.computerId
     ? computers.find((c) => c.computer_id === target.computerId)
