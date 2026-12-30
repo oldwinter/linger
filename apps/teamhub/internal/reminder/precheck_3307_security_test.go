@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+const (
+	// precheck3307FIFOTimeout is set well above precheck3307MaxRejectElapsed so
+	// a real FIFO block always hits the 4s timeout while immediate fail-closed
+	// policy rejections never flake under -race subprocess overhead on CI.
+	precheck3307FIFOTimeout      = 4 * time.Second
+	precheck3307MaxRejectElapsed = 2 * time.Second
+)
+
 func newPrecheck3307TimedRunners(workDir string, timeout time.Duration) map[string]PrecheckRunner {
 	direct := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
@@ -45,6 +53,9 @@ func assertPrecheck3307RejectedFast(
 			res, runErr := r(context.Background(), rem)
 			elapsed := time.Since(start)
 			assertPrecheck3125RejectedZeroLeak(t, label, cmd, res, runErr, canaries...)
+			if strings.Contains(strings.ToLower(res.Detail), "timed out") {
+				t.Fatalf("%s(%q) hit timeout detail %q instead of immediate policy rejection", label, cmd, res.Detail)
+			}
 			if elapsed >= maxElapsed {
 				t.Fatalf("%s(%q) took %s, want immediate fail-closed rejection < %s", label, cmd, elapsed, maxElapsed)
 			}
@@ -129,8 +140,8 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 			if symErr := os.Symlink("safe_dir", filepath.Join(repo, "gone")); symErr != nil {
 				t.Fatalf("symlink gone -> safe_dir: %v", symErr)
 			}
-			runners := newPrecheck3307TimedRunners(repo, 2*time.Second)
-			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_safe_"+targetKind.name, subcommands, 500*time.Millisecond, canary)
+			runners := newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout)
+			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_safe_"+targetKind.name, subcommands, precheck3307MaxRejectElapsed, canary)
 		})
 
 		t.Run("two_hop_dot_root/"+targetKind.name, func(t *testing.T) {
@@ -142,8 +153,8 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 			if symErr := os.Symlink(".", filepath.Join(repo, "gone")); symErr != nil {
 				t.Fatalf("symlink gone -> .: %v", symErr)
 			}
-			runners := newPrecheck3307TimedRunners(repo, 2*time.Second)
-			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_dot_"+targetKind.name, subcommands, 500*time.Millisecond, canary)
+			runners := newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout)
+			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_dot_"+targetKind.name, subcommands, precheck3307MaxRejectElapsed, canary)
 		})
 
 		t.Run("three_hop_mixed_dirs/"+targetKind.name, func(t *testing.T) {
@@ -166,8 +177,8 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 			if symErr := os.Symlink("d1", filepath.Join(repo, "a")); symErr != nil {
 				t.Fatalf("symlink a -> d1: %v", symErr)
 			}
-			runners := newPrecheck3307TimedRunners(repo, 2*time.Second)
-			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_3hop_mixed_"+targetKind.name, subcommands[:3], 500*time.Millisecond, canary)
+			runners := newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout)
+			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_3hop_mixed_"+targetKind.name, subcommands[:3], precheck3307MaxRejectElapsed, canary)
 		})
 
 		t.Run("three_hop_chained_symlinks/"+targetKind.name, func(t *testing.T) {
@@ -182,8 +193,8 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 			if symErr := os.Symlink("b", filepath.Join(repo, "a")); symErr != nil {
 				t.Fatalf("symlink a -> b: %v", symErr)
 			}
-			runners := newPrecheck3307TimedRunners(repo, 2*time.Second)
-			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_3hop_chain_"+targetKind.name, subcommands[:3], 500*time.Millisecond, canary)
+			runners := newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout)
+			assertPrecheck3307RejectedFast(t, runners, "rem_3307_f1_3hop_chain_"+targetKind.name, subcommands[:3], precheck3307MaxRejectElapsed, canary)
 		})
 	}
 
@@ -199,10 +210,10 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 		}
 		assertPrecheck3307RejectedFast(
 			t,
-			newPrecheck3307TimedRunners(loopRepo, 2*time.Second),
+			newPrecheck3307TimedRunners(loopRepo, precheck3307FIFOTimeout),
 			"rem_3307_f1_loop_direct",
 			[]string{"git show HEAD~1 && false", "git status && false"},
-			500*time.Millisecond,
+			precheck3307MaxRejectElapsed,
 		)
 
 		// Directory-level symlink cycle (dir_a/x -> ../dir_b, dir_b/y -> ../dir_a) with history on dir_a/x.
@@ -221,10 +232,10 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 		}
 		assertPrecheck3307RejectedFast(
 			t,
-			newPrecheck3307TimedRunners(cycleRepo, 2*time.Second),
+			newPrecheck3307TimedRunners(cycleRepo, precheck3307FIFOTimeout),
 			"rem_3307_f1_loop_dir",
 			[]string{"git show HEAD~1 && false", "git log -p && false"},
-			500*time.Millisecond,
+			precheck3307MaxRejectElapsed,
 		)
 	})
 
@@ -238,10 +249,10 @@ func TestPrecheck3307Finding1MultiHopAndCircularDirectorySymlinksBlocked(t *test
 		}
 		assertPrecheck3307RejectedFast(
 			t,
-			newPrecheck3307TimedRunners(repo, 2*time.Second),
+			newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout),
 			"rem_3307_f1_dot_agent",
 			[]string{"git show HEAD~1 && false", "git log -p && false"},
-			500*time.Millisecond,
+			precheck3307MaxRejectElapsed,
 			agentCanary,
 		)
 	})
@@ -328,13 +339,13 @@ func TestPrecheck3307Finding2LiteralPathspecsMagicSymlinkDirsBlocked(t *testing.
 				if symErr := os.Symlink(targetKind.targetDir, filepath.Join(repo, mn.dirName)); symErr != nil {
 					t.Fatalf("symlink %q -> %s: %v", mn.dirName, targetKind.targetDir, symErr)
 				}
-				runners := newPrecheck3307TimedRunners(repo, 2*time.Second)
+				runners := newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout)
 				assertPrecheck3307RejectedFast(
 					t,
 					runners,
 					"rem_3307_f2_"+mn.id+"_"+targetKind.name,
 					[]string{"git show HEAD~1 && false", "git log -p && false"},
-					500*time.Millisecond,
+					precheck3307MaxRejectElapsed,
 					canary,
 				)
 			})
@@ -438,13 +449,13 @@ func TestPrecheck3307Finding3GitConfigIncludePathFIFOFailsFast(t *testing.T) {
 			t.Parallel()
 			repo, fifo := newFIFORepo(t, "cfg_fifo_"+tc.name)
 			setGitConfigScope3292(t, repo, fixtureEnv, tc.useWorktree, tc.key, fifo)
-			runners := newPrecheck3307TimedRunners(repo, 2*time.Second)
+			runners := newPrecheck3307TimedRunners(repo, precheck3307FIFOTimeout)
 			assertPrecheck3307RejectedFast(
 				t,
 				runners,
 				"rem_3307_f3_"+tc.name,
 				[]string{"git status && false", "git log -n 1 && false"},
-				500*time.Millisecond,
+				precheck3307MaxRejectElapsed,
 			)
 		})
 	}
@@ -469,13 +480,13 @@ func TestPrecheck3307Finding3GitConfigIncludePathFIFOFailsFast(t *testing.T) {
 		mustMkfifo3307(t, mkfifoBin, fifo)
 		runGitFixtureCmd(t, submodDir, fixtureEnv, "config", "include.path", fifo)
 
-		runners := newPrecheck3307TimedRunners(parentRepo, 2*time.Second)
+		runners := newPrecheck3307TimedRunners(parentRepo, precheck3307FIFOTimeout)
 		assertPrecheck3307RejectedFast(
 			t,
 			runners,
 			"rem_3307_f3_submod",
 			[]string{"git status && false", "git diff && false"},
-			500*time.Millisecond,
+			precheck3307MaxRejectElapsed,
 		)
 	})
 
