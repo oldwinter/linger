@@ -13,6 +13,17 @@ import (
 	"strings"
 )
 
+func writeBufferedOMLXWave2ControlOK(w http.ResponseWriter, data any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(map[string]any{"ok": true, "data": data}); err != nil {
+		writeLocalModelsControlError(w, http.StatusInternalServerError, "response_encode_failed", "Failed to encode local oMLX control response.")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
 func handleOMLXWave2PR4Routes(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) bool {
 	switch r.URL.Path {
 	case "/v1/local-models/omlx/bench/start":
@@ -139,7 +150,7 @@ func handleOMLXBenchStart(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		return
 	}
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
-		writeLocalModelsControlOK(w, OMLXBenchResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXBenchResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonUnsupportedPlatform,
 			ModelID:   normReq.ModelID,
@@ -151,7 +162,7 @@ func handleOMLXBenchStart(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		if unavailableReason == "" {
 			unavailableReason = OMLXDegradeReasonNotRunning
 		}
-		writeLocalModelsControlOK(w, OMLXBenchResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXBenchResult{
 			Supported: false,
 			Reason:    unavailableReason,
 			ModelID:   normReq.ModelID,
@@ -267,7 +278,7 @@ func handleOMLXBenchStart(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		"prefill_tok_s", res.PrefillTokS,
 		"decode_tok_s", res.DecodeTokS,
 	)
-	writeLocalModelsControlOK(w, res)
+	writeBufferedOMLXWave2ControlOK(w, res)
 }
 
 func handleOMLXBenchCancel(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
@@ -281,7 +292,7 @@ func handleOMLXBenchCancel(w http.ResponseWriter, r *http.Request, opts OMLXWave
 		return
 	}
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
-		writeLocalModelsControlOK(w, OMLXBenchCancelResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXBenchCancelResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonUnsupportedPlatform,
 			Status:    "idle",
@@ -290,7 +301,7 @@ func handleOMLXBenchCancel(w http.ResponseWriter, r *http.Request, opts OMLXWave
 	}
 	backend := resolveOMLXWave2HostBackend(opts)
 	if backend == nil || strings.TrimSpace(backend.BaseURL()) == "" {
-		writeLocalModelsControlOK(w, OMLXBenchCancelResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXBenchCancelResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonNotRunning,
 			Status:    "idle",
@@ -318,7 +329,7 @@ func handleOMLXBenchCancel(w http.ResponseWriter, r *http.Request, opts OMLXWave
 		}
 		return
 	}
-	writeLocalModelsControlOK(w, res)
+	writeBufferedOMLXWave2ControlOK(w, res)
 }
 
 func handleOMLXUsage(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
@@ -332,7 +343,7 @@ func handleOMLXUsage(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPO
 		return
 	}
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
-		writeLocalModelsControlOK(w, OMLXUsageResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXUsageResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonUnsupportedPlatform,
 			Window:    query.Window,
@@ -358,7 +369,7 @@ func handleOMLXUsage(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPO
 		if unavailableReason == "" {
 			unavailableReason = OMLXDegradeReasonNotRunning
 		}
-		writeLocalModelsControlOK(w, OMLXUsageResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXUsageResult{
 			Supported: false,
 			Reason:    unavailableReason,
 			Window:    query.Window,
@@ -373,7 +384,7 @@ func handleOMLXUsage(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPO
 			writeLocalModelsControlError(w, http.StatusBadGateway, "upstream_redirect_blocked", "Refused upstream redirect from oMLX endpoint.")
 			return
 		}
-		writeLocalModelsControlOK(w, OMLXUsageResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXUsageResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonNotRunning,
 			Window:    query.Window,
@@ -389,7 +400,7 @@ func handleOMLXUsage(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPO
 		"total_requests", res.TotalRequests,
 		"buckets", len(res.Buckets),
 	)
-	writeLocalModelsControlOK(w, res)
+	writeBufferedOMLXWave2ControlOK(w, res)
 }
 
 func handleOMLXAliasModelAction(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions, action string) {
@@ -407,7 +418,7 @@ func handleOMLXAliasModelAction(w http.ResponseWriter, r *http.Request, opts OML
 		return
 	}
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
-		writeLocalModelsControlOK(w, OMLXAliasModelActionResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXAliasModelActionResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonUnsupportedPlatform,
 			Action:    action,
@@ -417,7 +428,7 @@ func handleOMLXAliasModelAction(w http.ResponseWriter, r *http.Request, opts OML
 	}
 	backend := resolveOMLXWave2HostBackend(opts)
 	if backend == nil || strings.TrimSpace(backend.BaseURL()) == "" {
-		writeLocalModelsControlOK(w, OMLXAliasModelActionResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXAliasModelActionResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonNotRunning,
 			Action:    action,
@@ -458,7 +469,7 @@ func handleOMLXAliasModelAction(w http.ResponseWriter, r *http.Request, opts OML
 		}
 		return
 	}
-	writeLocalModelsControlOK(w, res)
+	writeBufferedOMLXWave2ControlOK(w, res)
 }
 
 func handleOMLXEmbeddingCapabilities(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
@@ -468,7 +479,7 @@ func handleOMLXEmbeddingCapabilities(w http.ResponseWriter, r *http.Request, opt
 		return
 	}
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
-		writeLocalModelsControlOK(w, OMLXEmbeddingCapabilitiesResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXEmbeddingCapabilitiesResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonUnsupportedPlatform,
 			Models:    []OMLXEmbeddingCapability{},
@@ -492,7 +503,7 @@ func handleOMLXEmbeddingCapabilities(w http.ResponseWriter, r *http.Request, opt
 		if unavailableReason == "" {
 			unavailableReason = OMLXDegradeReasonNotRunning
 		}
-		writeLocalModelsControlOK(w, OMLXEmbeddingCapabilitiesResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXEmbeddingCapabilitiesResult{
 			Supported: false,
 			Reason:    unavailableReason,
 			Models:    []OMLXEmbeddingCapability{},
@@ -505,12 +516,12 @@ func handleOMLXEmbeddingCapabilities(w http.ResponseWriter, r *http.Request, opt
 			writeLocalModelsControlError(w, http.StatusBadGateway, "upstream_redirect_blocked", "Refused upstream redirect from oMLX endpoint.")
 			return
 		}
-		writeLocalModelsControlOK(w, OMLXEmbeddingCapabilitiesResult{
+		writeBufferedOMLXWave2ControlOK(w, OMLXEmbeddingCapabilitiesResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonNotRunning,
 			Models:    []OMLXEmbeddingCapability{},
 		})
 		return
 	}
-	writeLocalModelsControlOK(w, res)
+	writeBufferedOMLXWave2ControlOK(w, res)
 }

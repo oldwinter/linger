@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -694,6 +695,213 @@ func TestOM6R3N1SupplementalForegroundChatBarrierAndIdempotentRelease(t *testing
 		}
 		if backend.HasActiveBench() {
 			t.Fatal("exclusive bench slot must be released after in-flight preemption")
+		}
+	})
+}
+
+func TestRound2OverflowNaNAndNormalPrecision(t *testing.T) {
+	normalCases := []struct {
+		in   float64
+		want float64
+	}{
+		{0, 0},
+		{0.004, 0},
+		{0.005, 0.01},
+		{12.345, 12.35},
+		{64.25, 64.25},
+		{715.2, 715.2},
+		{912.5, 912.5},
+		{1e12, 1e12},
+	}
+	for _, tc := range normalCases {
+		if got := round2(tc.in); got != tc.want {
+			t.Fatalf("round2(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	sanitizedZeroCases := []float64{
+		math.Copysign(0, -1),
+		-0.01,
+		-42.5,
+		math.NaN(),
+		math.Inf(1),
+		math.Inf(-1),
+		math.MaxFloat64 / 100,
+		math.MaxFloat64 / 10,
+		1e308,
+		math.MaxFloat64,
+	}
+	for _, in := range sanitizedZeroCases {
+		got := round2(in)
+		if math.IsNaN(got) || math.IsInf(got, 0) || got != 0 || math.Signbit(got) {
+			t.Fatalf("round2(%v) = %v (signbit=%v), want +0", in, got, math.Signbit(got))
+		}
+		if _, err := json.Marshal(got); err != nil {
+			t.Fatalf("json.Marshal(round2(%v)) failed: %v", in, err)
+		}
+	}
+}
+
+func TestParseOMLXBenchAndUsageExtremeFloatsAndNegativeRuns(t *testing.T) {
+	t.Run("usage_1e308_returns_valid_non_empty_json_http_200", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/admin/api/usage" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"window": "24h",
+				"total_requests": 7,
+				"total_prompt_tokens": 512,
+				"total_completion_tokens": 128,
+				"avg_prefill_tok_s": 1e308,
+				"avg_decode_tok_s": 61.25,
+				"avg_ttft_ms": 1e308,
+				"models": [
+					{"model_id":"qwen3-8b:4bit","requests":7,"prompt_tokens":512,"completion_tokens":128,"avg_prefill_tok_s":1e308,"avg_decode_tok_s":61.25,"avg_ttft_ms":1e308}
+				],
+				"buckets": [
+					{"timestamp":"2026-12-30T00:00:00Z","model_id":"qwen3-8b:4bit","requests":7,"prompt_tokens":512,"completion_tokens":128,"avg_prefill_tok_s":1e308,"avg_decode_tok_s":61.25,"avg_ttft_ms":1e308}
+				]
+			}`))
+		}))
+		defer srv.Close()
+
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			StandaloneBackend: newReadOnlyAttachedTestOMLXBackend(t, srv),
+			HostPlatform:      "darwin",
+			HostArch:          "arm64",
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/usage?window=24h", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%q, want 200", rec.Code, rec.Body.String())
+		}
+		if rec.Body.Len() == 0 {
+			t.Fatal("handleOMLXUsage wrote 0-byte HTTP 200 body on 1e308 metric")
+		}
+		var env struct {
+			OK   bool            `json:"ok"`
+			Data OMLXUsageResult `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode usage JSON %q: %v", rec.Body.String(), err)
+		}
+		if !env.OK || !env.Data.Supported || env.Data.TotalRequests != 7 || env.Data.AvgDecodeTokS != 61.25 {
+			t.Fatalf("unexpected usage envelope: %+v", env)
+		}
+		if env.Data.AvgPrefillTokS != 0 || env.Data.AvgTTFTMs != 0 {
+			t.Fatalf("expected overflowed usage metrics sanitized to 0, got prefill=%v ttft=%v", env.Data.AvgPrefillTokS, env.Data.AvgTTFTMs)
+		}
+
+		// Direct defense-in-depth proof: buffered control response encoder never
+		// commits HTTP 200 headers when JSON marshaling fails.
+		badRec := httptest.NewRecorder()
+		writeBufferedOMLXWave2ControlOK(badRec, map[string]any{"bad": math.Inf(1)})
+		if badRec.Code != http.StatusInternalServerError || badRec.Body.Len() == 0 {
+			t.Fatalf("expected 500 non-empty JSON error on unmarshalable payload, got status=%d body=%q", badRec.Code, badRec.Body.String())
+		}
+	})
+
+	t.Run("bench_sse_ttft_s_1e304_encodes_cleanly_with_zero_cancels", func(t *testing.T) {
+		var cancelHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
+			case "/admin/api/bench/start":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				flusher, _ := w.(http.Flusher)
+				_, _ = fmt.Fprint(w, `data: {"phase":"prefill","progress":0.5,"run":-3,"total_runs":-1,"ttft_s":1e304,"prefill_tok_s":1e308,"status":"running"}`+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				_, _ = fmt.Fprint(w, `data: {"phase":"completed","progress":1.0,"run":2,"total_runs":2,"ttft_s":1e304,"decode_tok_s":68.4,"status":"completed"}`+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			case "/admin/api/bench/cancel":
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancelHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"cancelled":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		backend := newManagedTestOMLXBackend(t, srv)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			StandaloneBackend: backend,
+			HostPlatform:      "darwin",
+			HostArch:          "arm64",
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/bench/start", strings.NewReader(`{"model_id":"qwen3-8b:4bit","runs":2}`))
+		req.Header.Set("Accept", "text/event-stream")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s, want 200", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "bench_stream_error") || strings.Contains(body, "event: error") {
+			t.Fatalf("unexpected bench_stream_error on ttft_s=1e304 SSE: %s", body)
+		}
+		if !strings.Contains(body, "event: progress") || !strings.Contains(body, "event: done") {
+			t.Fatalf("expected progress and done SSE frames, got: %s", body)
+		}
+		if got := cancelHits.Load(); got != 0 {
+			t.Fatalf("cancelHits = %d, want 0", got)
+		}
+
+		var decodedEvents []OMLXBenchEvent
+		for _, line := range strings.Split(body, "\n") {
+			if after, ok := strings.CutPrefix(line, "data: "); ok {
+				var ev OMLXBenchEvent
+				if err := json.Unmarshal([]byte(after), &ev); err != nil {
+					t.Fatalf("unmarshal SSE data frame %q: %v", after, err)
+				}
+				decodedEvents = append(decodedEvents, ev)
+			}
+		}
+		if len(decodedEvents) != 2 {
+			t.Fatalf("decoded SSE events = %d, want 2 (%+v)", len(decodedEvents), decodedEvents)
+		}
+		if decodedEvents[0].Run != 0 || decodedEvents[0].TotalRuns != 0 || decodedEvents[0].TTFTMs != 0 || decodedEvents[0].PrefillTokS != 0 {
+			t.Fatalf("first event not sanitized: %+v", decodedEvents[0])
+		}
+		if decodedEvents[1].Status != "completed" || decodedEvents[1].DecodeTokS != 68.4 || decodedEvents[1].TTFTMs != 0 {
+			t.Fatalf("second event unexpected: %+v", decodedEvents[1])
+		}
+	})
+
+	t.Run("negative_run_and_total_runs_clamp_to_zero", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+		for _, payload := range []string{
+			`{"phase":"prefill","run":-3,"total_runs":-1,"status":"running"}`,
+			`{"phase":"prefill","run":-3,"current_run":-2,"total_runs":-1,"runs":-4,"prompt_tokens":-16,"output_tokens":-8,"status":"running"}`,
+		} {
+			ev, err := ParseOMLXBenchEventPayload([]byte(payload), "bench-neg", OMLXBenchStartRequest{
+				ModelID:      "qwen3-8b:4bit",
+				PromptTokens: -32,
+				OutputTokens: -16,
+				Runs:         3,
+			}, now)
+			if err != nil {
+				t.Fatalf("ParseOMLXBenchEventPayload(%s): %v", payload, err)
+			}
+			if ev.Run != 0 || ev.TotalRuns != 0 || ev.PromptTokens != 0 || ev.OutputTokens != 0 {
+				t.Fatalf("negative counters leaked for %s: %+v", payload, ev)
+			}
 		}
 	})
 }

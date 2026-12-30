@@ -750,4 +750,217 @@ describe("oMLX Wave 2 PR-OM4 Desktop IPC, Zod, SSE Bridge & Preload", () => {
       requestSpy.mockRestore();
     }
   });
+
+  it("aborts and fails closed when multi-line SSE data: frames exceed 64 KiB without a blank separator", async () => {
+    if (process.platform === "win32") return;
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omlx-sse-cap-"));
+    const socketPath = resolveDaemonControlSocketPath(stateDir);
+    await fs.mkdir(path.dirname(socketPath), { recursive: true });
+
+    const chunkLine = `data: ${"x".repeat(1024)}\n`;
+    const server = http.createServer((req, res) => {
+      if (
+        req.method === "POST" &&
+        req.url === "/v1/local-models/omlx/bench/start"
+      ) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+        });
+        for (let i = 0; i < 500; i += 1) {
+          if (res.destroyed) break;
+          res.write(chunkLine);
+        }
+        if (!res.destroyed) {
+          res.end();
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const requestDaemon: DaemonControlRequester = vi.fn(async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }));
+      const bridge = new OmlxWave2Pr4Bridge({
+        requestDaemon,
+        resolveStateDirectory: () => stateDir,
+      });
+      const received: OmlxBenchEvent[] = [];
+      const unsub = bridge.onOmlxBenchEvent((ev) => received.push(ev));
+
+      const res = await bridge.startOmlxBench({ modelId: "qwen3-8b:4bit" });
+      expect(res).toEqual({
+        ok: false,
+        code: "bench_stream_overflow",
+        message: "Benchmark progress event exceeded buffer limit.",
+      });
+      expect(received).toHaveLength(0);
+      unsub();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves final SSE data: frame without trailing newline on EOF", async () => {
+    if (process.platform === "win32") return;
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omlx-sse-eof-"));
+    const socketPath = resolveDaemonControlSocketPath(stateDir);
+    await fs.mkdir(path.dirname(socketPath), { recursive: true });
+
+    const server = http.createServer((req, res) => {
+      if (
+        req.method === "POST" &&
+        req.url === "/v1/local-models/omlx/bench/start"
+      ) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+        });
+        res.end('data: {"status":"completed","tps":42,"decode_tok_s":42}');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const requestDaemon: DaemonControlRequester = vi.fn(async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }));
+      const bridge = new OmlxWave2Pr4Bridge({
+        requestDaemon,
+        resolveStateDirectory: () => stateDir,
+      });
+      const received: OmlxBenchEvent[] = [];
+      const unsub = bridge.onOmlxBenchEvent((ev) => received.push(ev));
+
+      const res = await bridge.startOmlxBench({ modelId: "qwen3-8b:4bit" });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.data.status).toBe("completed");
+        expect(res.data.decodeTokS).toBe(42);
+        expect(res.data.events).toHaveLength(1);
+      }
+      expect(received).toHaveLength(1);
+      expect(received[0]?.status).toBe("completed");
+      unsub();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on empty or premature running-only SSE EOF while preserving terminal statuses", async () => {
+    if (process.platform === "win32") return;
+    const stateDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "omlx-sse-premature-"),
+    );
+    const socketPath = resolveDaemonControlSocketPath(stateDir);
+    await fs.mkdir(path.dirname(socketPath), { recursive: true });
+
+    let mode: "empty" | "running" | "canceled_us" | "error_alias" | "failed" =
+      "empty";
+    const server = http.createServer((req, res) => {
+      if (
+        req.method === "POST" &&
+        req.url === "/v1/local-models/omlx/bench/start"
+      ) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+        });
+        if (mode === "empty") {
+          res.end();
+          return;
+        }
+        if (mode === "running") {
+          res.end('data: {"status":"running","progress":0.25}\n\n');
+          return;
+        }
+        if (mode === "canceled_us") {
+          res.end(
+            'data: {"status":"canceled","error_code":"bench_cancelled"}\n\n',
+          );
+          return;
+        }
+        if (mode === "error_alias") {
+          res.end(
+            'data: {"status":"error","error_code":"bench_stream_error"}\n\n',
+          );
+          return;
+        }
+        res.end('data: {"status":"failed","error_code":"bench_timeout"}\n\n');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const requestDaemon: DaemonControlRequester = vi.fn(async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }));
+      const bridge = new OmlxWave2Pr4Bridge({
+        requestDaemon,
+        resolveStateDirectory: () => stateDir,
+      });
+      const unsub = bridge.onOmlxBenchEvent(() => {});
+
+      const emptyRes = await bridge.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+      expect(emptyRes.ok).toBe(false);
+      if (!emptyRes.ok) {
+        expect(emptyRes.code).toBe("bench_stream_incomplete");
+      }
+
+      mode = "running";
+      const prematureRes = await bridge.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+      expect(prematureRes.ok).toBe(false);
+      if (!prematureRes.ok) {
+        expect(prematureRes.code).toBe("bench_stream_incomplete");
+      }
+
+      mode = "canceled_us";
+      const canceledRes = await bridge.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+      expect(canceledRes).toMatchObject({
+        ok: true,
+        data: { status: "cancelled", errorCode: "bench_cancelled" },
+      });
+
+      mode = "error_alias";
+      const errAliasRes = await bridge.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+      expect(errAliasRes).toMatchObject({
+        ok: true,
+        data: { status: "failed", errorCode: "bench_stream_error" },
+      });
+
+      mode = "failed";
+      const failedRes = await bridge.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+      expect(failedRes).toMatchObject({
+        ok: true,
+        data: { status: "failed", errorCode: "bench_timeout" },
+      });
+
+      unsub();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(stateDir, { recursive: true, force: true });
+    }
+  });
 });

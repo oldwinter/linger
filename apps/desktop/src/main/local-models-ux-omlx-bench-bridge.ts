@@ -8,6 +8,7 @@ import type {
   OmlxBenchEvent,
   OmlxBenchStartData,
   OmlxBenchStartRequest,
+  OmlxBenchStatus,
   OmlxEmbeddingCapabilitiesData,
   OmlxEmbeddingCapabilitiesRequest,
   OmlxUsageData,
@@ -30,6 +31,32 @@ import {
 const BENCH_SSE_MAX_BUFFER_BYTES = 64 * 1024;
 const BENCH_SSE_MAX_EVENTS = 4_096;
 const BENCH_STREAM_TIMEOUT_MS = 310_000;
+
+const TERMINAL_BENCH_STATUSES = new Set<OmlxBenchStatus>([
+  "completed",
+  "cancelled",
+  "failed",
+  "rejected",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeRawBenchEventPayload(
+  raw: unknown,
+): Record<string, unknown> | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  if (raw.status === "canceled") {
+    return { ...raw, status: "cancelled" };
+  }
+  if (raw.status === "error") {
+    return { ...raw, status: "failed" };
+  }
+  return raw;
+}
 
 interface ControlEnvelope<T = unknown> {
   readonly ok?: boolean;
@@ -316,25 +343,41 @@ export class OmlxWave2Pr4Bridge {
 
           let buffer = "";
           let dataLines: string[] = [];
+          let dataLinesBytes = 0;
           res.setEncoding("utf8");
+
+          const abortBufferOverflow = (): void => {
+            finish({
+              ok: false,
+              code: "bench_stream_overflow",
+              message: "Benchmark progress event exceeded buffer limit.",
+            });
+            res.destroy();
+            req.destroy();
+          };
 
           const flushEvent = (): boolean => {
             if (dataLines.length === 0) return true;
             const joined = dataLines.join("\n").trim();
             dataLines = [];
+            dataLinesBytes = 0;
             if (!joined || joined === "[DONE]") return true;
             if (events.length >= BENCH_SSE_MAX_EVENTS) {
-              req.destroy();
               finish({
                 ok: false,
                 code: "bench_stream_overflow",
                 message: "Benchmark progress stream exceeded event limit.",
               });
+              res.destroy();
+              req.destroy();
               return false;
             }
             try {
-              const parsed = JSON.parse(joined) as unknown;
-              const mapped = mapOmlxBenchEvent(parsed, modelId);
+              const parsed: unknown = JSON.parse(joined);
+              const normalized = normalizeRawBenchEventPayload(parsed);
+              const mapped = normalized
+                ? mapOmlxBenchEvent(normalized, modelId)
+                : undefined;
               if (mapped) {
                 events.push(mapped);
                 this.#emitBenchEvent(mapped);
@@ -345,73 +388,136 @@ export class OmlxWave2Pr4Bridge {
             return true;
           };
 
+          const processSseLine = (rawLine: string): boolean => {
+            const line = rawLine.replace(/\r$/, "");
+            if (line === "") {
+              return flushEvent();
+            }
+            if (line.startsWith(":")) {
+              return true;
+            }
+            if (line.startsWith("data:")) {
+              const payload = line.slice(5).trim();
+              const separatorBytes = dataLines.length > 0 ? 1 : 0;
+              dataLinesBytes +=
+                separatorBytes + Buffer.byteLength(payload, "utf8");
+              if (dataLinesBytes > BENCH_SSE_MAX_BUFFER_BYTES) {
+                abortBufferOverflow();
+                return false;
+              }
+              dataLines.push(payload);
+            }
+            return true;
+          };
+
           res.on("data", (chunk: string) => {
             if (settled) return;
-            buffer += chunk;
-            if (buffer.length > BENCH_SSE_MAX_BUFFER_BYTES) {
-              req.destroy();
-              finish({
-                ok: false,
-                code: "bench_stream_overflow",
-                message: "Benchmark progress event exceeded buffer limit.",
-              });
-              return;
-            }
-            let newlineIdx = buffer.indexOf("\n");
-            while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
-              buffer = buffer.slice(newlineIdx + 1);
-              if (line === "") {
-                if (!flushEvent()) return;
-              } else if (line.startsWith("data:")) {
-                dataLines.push(line.slice(5).trim());
+            let cursor = 0;
+            while (cursor < chunk.length) {
+              const newlineIdx = chunk.indexOf("\n", cursor);
+              if (newlineIdx === -1) {
+                buffer += chunk.slice(cursor);
+                if (
+                  dataLinesBytes + Buffer.byteLength(buffer, "utf8") >
+                  BENCH_SSE_MAX_BUFFER_BYTES
+                ) {
+                  abortBufferOverflow();
+                }
+                return;
               }
-              newlineIdx = buffer.indexOf("\n");
+              const segment = chunk.slice(cursor, newlineIdx);
+              if (
+                dataLinesBytes +
+                  Buffer.byteLength(buffer, "utf8") +
+                  Buffer.byteLength(segment, "utf8") >
+                BENCH_SSE_MAX_BUFFER_BYTES
+              ) {
+                abortBufferOverflow();
+                return;
+              }
+              const fullLine = buffer ? buffer + segment : segment;
+              buffer = "";
+              cursor = newlineIdx + 1;
+              if (!processSseLine(fullLine)) return;
             }
           });
 
-          res.on("error", () => {
-            const last = events[events.length - 1];
+          res.on("error", (err) => {
+            if (this.#benchStopGeneration !== startStopGeneration) {
+              const last = events[events.length - 1];
+              finish({
+                ok: true,
+                data: {
+                  supported: true,
+                  ...(last?.benchId ? { benchId: last.benchId } : {}),
+                  modelId,
+                  status: "cancelled",
+                  errorCode: last?.errorCode ?? "bench_cancelled",
+                  ...(last?.prefillTokS !== undefined
+                    ? { prefillTokS: last.prefillTokS }
+                    : {}),
+                  ...(last?.decodeTokS !== undefined
+                    ? { decodeTokS: last.decodeTokS }
+                    : {}),
+                  ...(last?.ttftMs !== undefined
+                    ? { ttftMs: last.ttftMs }
+                    : {}),
+                  events,
+                },
+              });
+              return;
+            }
             finish({
-              ok: true,
-              data: {
-                supported: true,
-                ...(last?.benchId ? { benchId: last.benchId } : {}),
-                modelId,
-                status: last?.status ?? "cancelled",
-                ...(last?.errorCode ? { errorCode: last.errorCode } : {}),
-                ...(last?.prefillTokS !== undefined
-                  ? { prefillTokS: last.prefillTokS }
-                  : {}),
-                ...(last?.decodeTokS !== undefined
-                  ? { decodeTokS: last.decodeTokS }
-                  : {}),
-                ...(last?.ttftMs !== undefined ? { ttftMs: last.ttftMs } : {}),
-                events,
-              },
+              ok: false,
+              code: "bench_stream_error",
+              message:
+                err.message ||
+                "Benchmark progress stream failed before completion.",
             });
           });
 
           res.on("end", () => {
+            if (settled) return;
+            if (buffer.length > 0) {
+              if (
+                dataLinesBytes + Buffer.byteLength(buffer, "utf8") >
+                BENCH_SSE_MAX_BUFFER_BYTES
+              ) {
+                abortBufferOverflow();
+                return;
+              }
+              const trailingLine = buffer;
+              buffer = "";
+              if (!processSseLine(trailingLine)) return;
+            }
             if (!flushEvent()) return;
             const last = events[events.length - 1];
+            if (!last || !TERMINAL_BENCH_STATUSES.has(last.status)) {
+              finish({
+                ok: false,
+                code: "bench_stream_incomplete",
+                message:
+                  "Benchmark progress stream ended before reaching a terminal status.",
+              });
+              return;
+            }
             finish({
               ok: true,
               data: {
                 supported: true,
-                ...(last?.benchId ? { benchId: last.benchId } : {}),
+                ...(last.benchId ? { benchId: last.benchId } : {}),
                 modelId,
-                status: last?.status ?? "completed",
-                ...(last?.errorCode ? { errorCode: last.errorCode } : {}),
-                ...(last?.prefillTokS !== undefined
+                status: last.status,
+                ...(last.errorCode ? { errorCode: last.errorCode } : {}),
+                ...(last.prefillTokS !== undefined
                   ? { prefillTokS: last.prefillTokS }
                   : {}),
-                ...(last?.decodeTokS !== undefined
+                ...(last.decodeTokS !== undefined
                   ? { decodeTokS: last.decodeTokS }
                   : {}),
-                ...(last?.ttftMs !== undefined ? { ttftMs: last.ttftMs } : {}),
+                ...(last.ttftMs !== undefined ? { ttftMs: last.ttftMs } : {}),
                 events,
-                ...(last?.observedAt ? { observedAt: last.observedAt } : {}),
+                ...(last.observedAt ? { observedAt: last.observedAt } : {}),
               },
             });
           });

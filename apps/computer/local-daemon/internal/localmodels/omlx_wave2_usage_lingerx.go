@@ -351,7 +351,7 @@ func ParseOMLXUsage(body []byte, query OMLXUsageQuery, now time.Time) (OMLXUsage
 	}
 	firstPosFloat := func(vals ...float64) float64 {
 		for _, v := range vals {
-			if clean := sanitizeFiniteNonNegative(v); clean > 0 {
+			if clean := round2(v); clean > 0 {
 				return clean
 			}
 		}

@@ -10,6 +10,14 @@ import (
 	"testing"
 )
 
+const piOMLXModuleFileURLHelperJS = `
+import { pathToFileURL } from "node:url";
+const toModuleFileURL = (modulePath) =>
+  pathToFileURL(modulePath, {
+    windows: process.platform === "win32" || /^[a-zA-Z]:[\\/]/.test(modulePath),
+  }).href;
+`
+
 func TestPiOMLXPerRequestLoRAValidationAndPassthrough(t *testing.T) {
 	if (PiRequestOptions{}).NeedsExtension() {
 		t.Fatal("empty PiRequestOptions must not need extension")
@@ -66,8 +74,8 @@ func TestPiOMLXPerRequestLoRAValidationAndPassthrough(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WritePiRequestOptionsExtension: %v", err)
 	}
-	harness := `
-import register from ` + mustJSON(t, extPath) + `;
+	harness := piOMLXModuleFileURLHelperJS + `
+const { default: register } = await import(toModuleFileURL(process.env.PI_OMLX_TEST_EXT_PATH));
 const handlers = new Map();
 register({ on(ev, fn) { handlers.set(ev, fn); } });
 const hook = handlers.get("before_provider_request");
@@ -82,6 +90,7 @@ const cloudOut = hook(
 console.log(JSON.stringify({ localLora: localOut?.lora_adapter ?? null, cloudLora: cloudOut?.lora_adapter ?? null }));
 `
 	cmd := exec.Command(nodeBin, "--input-type=module", "-e", harness)
+	cmd.Env = append(os.Environ(), "PI_OMLX_TEST_EXT_PATH="+extPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node harness failed: %v\n%s", err, out)
@@ -98,5 +107,68 @@ console.log(JSON.stringify({ localLora: localOut?.lora_adapter ?? null, cloudLor
 	}
 	if parsed.CloudLora != nil {
 		t.Fatalf("cloud target must NOT receive lora_adapter, got %q", *parsed.CloudLora)
+	}
+}
+
+func TestPiOMLXPerRequestLoRAPathToFileURLWindowsDrivePaths(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{
+			input: `C:\Users\runner\AppData\Local\Temp\TestPiOMLX\pi_structured_output.mjs`,
+			want:  "file:///C:/Users/runner/AppData/Local/Temp/TestPiOMLX/pi_structured_output.mjs",
+		},
+		{
+			input: `D:\Temp\pi dir #1\pi_structured_output.mjs`,
+			want:  "file:///D:/Temp/pi%20dir%20%231/pi_structured_output.mjs",
+		},
+		{
+			input: `c:/Users/oldwinter/AppData/Local/Temp/pi_structured_output.mjs`,
+			want:  "file:///c:/Users/oldwinter/AppData/Local/Temp/pi_structured_output.mjs",
+		},
+	}
+	inputs := make([]string, 0, len(cases))
+	for _, tc := range cases {
+		inputs = append(inputs, tc.input)
+	}
+	inputsJSON, err := json.Marshal(inputs)
+	if err != nil {
+		t.Fatalf("marshal inputs: %v", err)
+	}
+
+	script := piOMLXModuleFileURLHelperJS + `
+const rawInputs = JSON.parse(process.env.PI_OMLX_TEST_PATHS_JSON);
+const converted = rawInputs.map((item) => {
+  const href = toModuleFileURL(item);
+  const parsed = new URL(href);
+  return { href, protocol: parsed.protocol };
+});
+console.log(JSON.stringify(converted));
+`
+	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script)
+	cmd.Env = append(os.Environ(), "PI_OMLX_TEST_PATHS_JSON="+string(inputsJSON))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node pathToFileURL check failed: %v\n%s", err, out)
+	}
+	var got []struct {
+		Href     string `json:"href"`
+		Protocol string `json:"protocol"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &got); err != nil {
+		t.Fatalf("decode node output %q: %v", out, err)
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("got %d results, want %d", len(got), len(cases))
+	}
+	for i, tc := range cases {
+		if got[i].Protocol != "file:" || got[i].Href != tc.want {
+			t.Fatalf("path %q -> (%q, %q), want (file:, %q)", tc.input, got[i].Protocol, got[i].Href, tc.want)
+		}
 	}
 }
