@@ -37,11 +37,14 @@ type workspaceTeardown struct {
 }
 
 type pendingSecretOp struct {
-	hostID    string
-	addedAt   time.Time
-	connGen   uint64
-	secret    string
-	noisePriv []byte
+	hostID           string
+	addedAt          time.Time
+	connGen          uint64
+	hostOpGen        uint64
+	secret           string
+	noisePriv        []byte
+	verifiedHost     *config.HostProfile
+	prevWorkspaceKey config.CredentialBinding
 }
 
 func (t workspaceTeardown) hasWork() bool {
@@ -417,53 +420,194 @@ func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, s
 	return true
 }
 
-func (s *AppStore) applyRenewedSecretProofLocked(hostID string, addedAt time.Time, connGen uint64, nextKey config.CredentialBinding) (needPrefsFlush bool) {
-	if s.cfg == nil {
+func (s *AppStore) markConnGenRevokedLocked(gen uint64) {
+	if gen == 0 {
+		return
+	}
+	if s.revokedConnGens == nil {
+		s.revokedConnGens = map[uint64]struct{}{}
+	}
+	s.revokedConnGens[gen] = struct{}{}
+	if len(s.revokedConnGens) > 64 {
+		for g := range s.revokedConnGens {
+			if g+64 < s.connGen {
+				delete(s.revokedConnGens, g)
+			}
+		}
+	}
+}
+
+func (s *AppStore) isConnGenRevokedLocked(gen uint64) bool {
+	if gen == 0 {
+		return false
+	}
+	_, ok := s.revokedConnGens[gen]
+	return ok
+}
+
+func (s *AppStore) setConnProofKeyLocked(gen uint64, key config.CredentialBinding) {
+	if gen == 0 || key == (config.CredentialBinding{}) {
+		return
+	}
+	if s.connProofKey == nil {
+		s.connProofKey = map[uint64]config.CredentialBinding{}
+	}
+	s.connProofKey[gen] = key
+	if len(s.connProofKey) > 64 {
+		for g := range s.connProofKey {
+			if g+64 < s.connGen {
+				delete(s.connProofKey, g)
+			}
+		}
+	}
+}
+
+func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey config.CredentialBinding) (needPrefsFlush bool) {
+	if s.cfg == nil || s.isConnGenRevokedLocked(op.connGen) {
+		return false
+	}
+	if s.cfg.HostOpGen(op.hostID) != op.hostOpGen {
 		return false
 	}
 	if !s.closed {
 		active, activeOK := s.cfg.ActiveHost()
-		if activeOK && active.ID == hostID &&
-			(addedAt.IsZero() || active.AddedAt.Equal(addedAt)) &&
-			s.connGen == connGen && s.identityHostID == hostID &&
+		if activeOK && active.ID == op.hostID &&
+			(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
+			s.connGen == op.connGen && s.identityHostID == op.hostID &&
 			s.phase != PhaseExpired {
 			s.workspaceKey = nextKey
 			if s.outboxSessionLocked().Verified {
 				s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+				s.setConnProofKeyLocked(op.connGen, nextKey)
 				return true
 			}
+			// Benign SetOnline(false) paused the workspace without revoking
+			// auth or changing accounts: advance the previously verified proof.
+			if op.verifiedHost != nil {
+				prevKey := op.prevWorkspaceKey
+				if advanced, ok := s.connProofKey[op.connGen]; ok && advanced != (config.CredentialBinding{}) {
+					prevKey = advanced
+				}
+				if s.cfg.RememberWorkspaceIfPreviousMatches(*op.verifiedHost, prevKey, nextKey) {
+					s.setConnProofKeyLocked(op.connGen, nextKey)
+					return true
+				}
+			}
+			return false
 		}
+	}
+	var target *config.HostProfile
+	prevKey := op.prevWorkspaceKey
+	if op.verifiedHost != nil {
+		target = op.verifiedHost
+	} else if s.closed && s.closedWhileVerifiedHost != nil &&
+		s.closedWhileVerifiedConnGen == op.connGen &&
+		s.closedWhileVerifiedHost.ID == op.hostID &&
+		(op.addedAt.IsZero() || s.closedWhileVerifiedHost.AddedAt.Equal(op.addedAt)) {
+		target = s.closedWhileVerifiedHost
+		prevKey = s.closedWhileVerifiedKey
+	}
+	if target == nil {
 		return false
 	}
-	ch := s.closedWhileVerifiedHost
-	if ch == nil || ch.ID != hostID ||
-		(!addedAt.IsZero() && !ch.AddedAt.Equal(addedAt)) ||
-		s.closedWhileVerifiedConnGen != connGen {
-		return false
+	if advanced, ok := s.connProofKey[op.connGen]; ok && advanced != (config.CredentialBinding{}) {
+		prevKey = advanced
 	}
-	if s.cfg.RememberWorkspaceIfPreviousMatches(ch.ID, ch.AddedAt, s.closedWhileVerifiedKey, nextKey) {
-		s.closedWhileVerifiedKey = nextKey
+	if s.cfg.RememberWorkspaceIfPreviousMatches(*target, prevKey, nextKey) {
+		s.setConnProofKeyLocked(op.connGen, nextKey)
+		if s.closed && s.closedWhileVerifiedConnGen == op.connGen {
+			s.closedWhileVerifiedKey = nextKey
+		}
 		return true
 	}
 	return false
 }
 
-func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp) (needPrefsFlush bool) {
-	if s.cfg == nil || len(ops) == 0 {
-		return false
+func (s *AppStore) popPendingSecretOpOrClearActive() (pendingSecretOp, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deferHostIOActiveLocked() || len(s.pendingPostDrainSecrets) == 0 {
+		s.secretFlushActive = false
+		return pendingSecretOp{}, false
 	}
-	for _, op := range ops {
-		if s.cfg.SaveSecretIfAddedAt(op.hostID, op.addedAt, op.secret) != nil {
-			continue
-		}
-		nextKey := config.BindCredentials(op.secret, op.noisePriv)
-		s.mu.Lock()
-		if s.applyRenewedSecretProofLocked(op.hostID, op.addedAt, op.connGen, nextKey) {
-			needPrefsFlush = true
-		}
+	op := s.pendingPostDrainSecrets[0]
+	s.pendingPostDrainSecrets[0] = pendingSecretOp{}
+	s.pendingPostDrainSecrets = s.pendingPostDrainSecrets[1:]
+	if len(s.pendingPostDrainSecrets) == 0 {
+		s.pendingPostDrainSecrets = nil
+	}
+	return op, true
+}
+
+func (s *AppStore) executePendingSecretOp(op pendingSecretOp) {
+	if s.cfg == nil {
+		return
+	}
+	if s.cfg.SaveSecretIfAddedAt(op.hostID, op.addedAt, op.secret) != nil {
+		return
+	}
+	nextKey := config.BindCredentials(op.secret, op.noisePriv)
+	s.mu.Lock()
+	needFlush := s.applyRenewedSecretProofLocked(op, nextKey)
+	s.mu.Unlock()
+	if needFlush {
+		_ = s.cfg.FlushPrefs()
+	}
+}
+
+func (s *AppStore) executePendingSecretOpSafe(op pendingSecretOp) {
+	defer func() {
+		_ = recover()
+	}()
+	s.executePendingSecretOp(op)
+}
+
+// drainPendingSecretOps drains pendingPostDrainSecrets strictly in FIFO order
+// under a single-drainer active latch (secretFlushActive) with zero AppStore
+// locks held across SecretsBackend/PreferencesBackend I/O. If another goroutine
+// is already actively draining (including when AppStore.Close is called from
+// inside a SecretsBackend.Set hook), this call returns immediately so the
+// active drainer owns persisting queued renewals without deadlocking on
+// secretsIOMu.
+func (s *AppStore) drainPendingSecretOps() {
+	s.mu.Lock()
+	if s.secretFlushActive || s.deferHostIOActiveLocked() || len(s.pendingPostDrainSecrets) == 0 {
 		s.mu.Unlock()
+		return
 	}
-	return needPrefsFlush
+	s.secretFlushActive = true
+	s.mu.Unlock()
+
+	active := true
+	defer func() {
+		if active {
+			s.mu.Lock()
+			s.secretFlushActive = false
+			s.mu.Unlock()
+		}
+	}()
+	defer func() {
+		if !active {
+			return
+		}
+		for {
+			op, ok := s.popPendingSecretOpOrClearActive()
+			if !ok {
+				active = false
+				return
+			}
+			s.executePendingSecretOpSafe(op)
+		}
+	}()
+
+	for {
+		op, ok := s.popPendingSecretOpOrClearActive()
+		if !ok {
+			active = false
+			return
+		}
+		s.executePendingSecretOp(op)
+	}
 }
 
 func (s *AppStore) flushPostDrainEffects() {
@@ -474,8 +618,6 @@ func (s *AppStore) flushPostDrainEffects() {
 	}
 	teardowns := s.pendingPostDrainTeardowns
 	s.pendingPostDrainTeardowns = nil
-	secrets := s.pendingPostDrainSecrets
-	s.pendingPostDrainSecrets = nil
 	needFlush := s.pendingPostDrainPrefsFlush
 	needNotify := s.pendingPostDrainNotify
 	s.pendingPostDrainPrefsFlush = false
@@ -493,9 +635,7 @@ func (s *AppStore) flushPostDrainEffects() {
 			needFlush = true
 		}
 	}
-	if len(secrets) > 0 && s.flushPendingSecretOps(secrets) {
-		needFlush = true
-	}
+	s.drainPendingSecretOps()
 	if needFlush && s.cfg != nil {
 		_ = s.cfg.FlushPrefs()
 	}
@@ -508,8 +648,6 @@ func (s *AppStore) flushPostDrainEffectsForClose() {
 	s.mu.Lock()
 	teardowns := s.pendingPostDrainTeardowns
 	s.pendingPostDrainTeardowns = nil
-	secrets := s.pendingPostDrainSecrets
-	s.pendingPostDrainSecrets = nil
 	s.pendingPostDrainPrefsFlush = false
 	s.pendingPostDrainNotify = false
 	s.mu.Unlock()
@@ -517,9 +655,7 @@ func (s *AppStore) flushPostDrainEffectsForClose() {
 	for _, td := range teardowns {
 		_ = s.finishWorkspaceTeardownSync(td)
 	}
-	if len(secrets) > 0 {
-		s.flushPendingSecretOps(secrets)
-	}
+	s.drainPendingSecretOps()
 	s.waitAllClosingWorkspaceScopes()
 }
 
@@ -596,6 +732,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 		runNow       bool
 	)
 	s.mu.Lock()
+	s.markConnGenRevokedLocked(gen)
 	if s.connGen != gen {
 		// Even after teardown (Close/Disconnect) or a connGen bump, purge the
 		// persisted workspace proof if s.cfg still holds the exact revoked

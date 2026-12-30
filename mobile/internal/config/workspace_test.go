@@ -1117,3 +1117,224 @@ func TestV2R8_5LegacyDeleteFailureDoesNotRollBackPersistedActiveHostSelection(t 
 		t.Fatalf("R8 #5 regression: reopened ActiveHostID = %q, want %q", got, host2.ID)
 	}
 }
+
+func TestV2R9_2RemoveHostIfOpGenTargetedRollbackPreservesUnrelatedHostBMutations(t *testing.T) {
+	t.Parallel()
+
+	t.Run("concurrent_set_room_sidebar_organization_on_host_b", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		hostA := HostProfile{
+			ID:         "host_r9_2a_a",
+			Mode:       HostModeDirect,
+			AccountID:  "acct_r9_2a",
+			TenantID:   "ten_r9_2a",
+			PrimaryURL: "https://a.r9-2a.invalid",
+			AddedAt:    time.Unix(1700005000, 0).UTC(),
+		}
+		hostB := HostProfile{
+			ID:         "host_r9_2a_b",
+			Mode:       HostModeDirect,
+			AccountID:  "acct_r9_2b",
+			TenantID:   "ten_r9_2b",
+			PrimaryURL: "https://b.r9-2a.invalid",
+			AddedAt:    time.Unix(1700005001, 0).UTC(),
+		}
+		if err := s.UpsertHost(hostA); err != nil {
+			t.Fatalf("UpsertHost A: %v", err)
+		}
+		if err := s.UpsertHost(hostB); err != nil {
+			t.Fatalf("UpsertHost B: %v", err)
+		}
+		scopeA := RoomOrganizationScopeKey(hostA.ID, hostA.AccountID)
+		scopeB := RoomOrganizationScopeKey(hostB.ID, hostB.AccountID)
+		wantOrgA := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+			PinnedOrder: []string{"room_a1", "room_a2"},
+		})
+		wantOrgB := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+			PinnedOrder: []string{"room_b1", "room_b2"},
+		})
+		if err := s.SetRoomSidebarOrganization(scopeA, wantOrgA); err != nil {
+			t.Fatalf("SetRoomSidebarOrganization A: %v", err)
+		}
+		if err := s.SetActiveHost(hostB.ID); err != nil {
+			t.Fatalf("SetActiveHost B: %v", err)
+		}
+
+		setEntered := make(chan struct{})
+		releaseSet := make(chan struct{})
+		failErr := errors.New("simulated hosts Set failure during RemoveHostIfOpGen(A)")
+		var blockOnce atomic.Bool
+		blockOnce.Store(true)
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if key == prefsHostsKey && blockOnce.CompareAndSwap(true, false) {
+				close(setEntered)
+				<-releaseSet
+				return failErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		opGenA := s.BeginHostOp(hostA.ID)
+		remDone := make(chan error, 1)
+		go func() {
+			remDone <- s.RemoveHostIfOpGen(hostA.ID, opGenA)
+		}()
+
+		select {
+		case <-setEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RemoveHostIfOpGen(A) hosts Set")
+		}
+
+		// Stage unrelated host B sidebar organization while A's hosts Set is paused.
+		if err := s.SetRoomSidebarOrganizationInMemory(scopeB, wantOrgB); err != nil {
+			t.Fatalf("SetRoomSidebarOrganizationInMemory B: %v", err)
+		}
+
+		close(releaseSet)
+		if err := <-remDone; !errors.Is(err, failErr) {
+			t.Fatalf("RemoveHostIfOpGen(A) err = %v, want %v", err, failErr)
+		}
+		if err := s.FlushPrefs(); err != nil {
+			t.Fatalf("FlushPrefs: %v", err)
+		}
+
+		if _, ok := s.Host(hostA.ID); !ok {
+			t.Fatal("R9 #2 variant 1 regression: live store lost host A")
+		}
+		if _, ok := s.Host(hostB.ID); !ok {
+			t.Fatal("R9 #2 variant 1 regression: live store lost host B")
+		}
+		if liveOrgA, ok := s.RoomSidebarOrganization(scopeA); !ok || !slices.Equal(liveOrgA.PinnedOrder, wantOrgA.PinnedOrder) {
+			t.Fatalf("R9 #2 variant 1 regression: live store lost host A roomOrgs: ok=%v got=%+v want=%+v", ok, liveOrgA, wantOrgA)
+		}
+		if liveOrgB, ok := s.RoomSidebarOrganization(scopeB); !ok || !slices.Equal(liveOrgB.PinnedOrder, wantOrgB.PinnedOrder) {
+			t.Fatalf("R9 #2 variant 1 regression: live store lost host B roomOrgs: ok=%v got=%+v want=%+v", ok, liveOrgB, wantOrgB)
+		}
+
+		reopened := NewStore(prefs.inner, secrets)
+		if _, ok := reopened.Host(hostA.ID); !ok {
+			t.Fatal("R9 #2 variant 1 regression: reopened store lost host A")
+		}
+		if _, ok := reopened.Host(hostB.ID); !ok {
+			t.Fatal("R9 #2 variant 1 regression: reopened store lost host B")
+		}
+		if diskOrgA, ok := reopened.RoomSidebarOrganization(scopeA); !ok || !slices.Equal(diskOrgA.PinnedOrder, wantOrgA.PinnedOrder) {
+			t.Fatalf("R9 #2 variant 1 regression: reopened store lost host A roomOrgs: ok=%v got=%+v want=%+v", ok, diskOrgA, wantOrgA)
+		}
+		if diskOrgB, ok := reopened.RoomSidebarOrganization(scopeB); !ok || !slices.Equal(diskOrgB.PinnedOrder, wantOrgB.PinnedOrder) {
+			t.Fatalf("R9 #2 variant 1 regression: reopened store lost host B roomOrgs: ok=%v got=%+v want=%+v", ok, diskOrgB, wantOrgB)
+		}
+	})
+
+	t.Run("concurrent_record_host_connection_on_host_b", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		hostA := HostProfile{
+			ID:         "host_r9_2b_a",
+			Mode:       HostModeDirect,
+			AccountID:  "acct_r9_2b_a",
+			TenantID:   "ten_r9_2b_a",
+			PrimaryURL: "https://a.r9-2b.invalid",
+			AddedAt:    time.Unix(1700005100, 0).UTC(),
+		}
+		hostB := HostProfile{
+			ID:         "host_r9_2b_b",
+			Mode:       HostModeDirect,
+			AccountID:  "acct_r9_2b_b",
+			TenantID:   "ten_r9_2b_b",
+			PrimaryURL: "https://b.r9-2b.invalid",
+			LastRTTMs:  12,
+			AddedAt:    time.Unix(1700005101, 0).UTC(),
+		}
+		if err := s.UpsertHost(hostA); err != nil {
+			t.Fatalf("UpsertHost A: %v", err)
+		}
+		if err := s.UpsertHost(hostB); err != nil {
+			t.Fatalf("UpsertHost B: %v", err)
+		}
+		scopeA := RoomOrganizationScopeKey(hostA.ID, hostA.AccountID)
+		wantOrgA := NormalizeRoomSidebarOrganization(RoomSidebarOrganization{
+			PinnedOrder: []string{"room_a3", "room_a4"},
+		})
+		if err := s.SetRoomSidebarOrganization(scopeA, wantOrgA); err != nil {
+			t.Fatalf("SetRoomSidebarOrganization A: %v", err)
+		}
+		if err := s.SetActiveHost(hostB.ID); err != nil {
+			t.Fatalf("SetActiveHost B: %v", err)
+		}
+
+		setEntered := make(chan struct{})
+		releaseSet := make(chan struct{})
+		failErr := errors.New("simulated hosts Set failure during RemoveHostIfOpGen(A)")
+		var blockOnce atomic.Bool
+		blockOnce.Store(true)
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if key == prefsHostsKey && blockOnce.CompareAndSwap(true, false) {
+				close(setEntered)
+				<-releaseSet
+				return failErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		opGenA := s.BeginHostOp(hostA.ID)
+		remDone := make(chan error, 1)
+		go func() {
+			remDone <- s.RemoveHostIfOpGen(hostA.ID, opGenA)
+		}()
+
+		select {
+		case <-setEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RemoveHostIfOpGen(A) hosts Set")
+		}
+
+		// Stage unrelated host B connection metadata while A's hosts Set is paused.
+		if !s.RecordHostConnectionInMemory(hostB.ID, 80) {
+			t.Fatal("precondition: expected RecordHostConnectionInMemory(B, 80) to succeed")
+		}
+
+		close(releaseSet)
+		if err := <-remDone; !errors.Is(err, failErr) {
+			t.Fatalf("RemoveHostIfOpGen(A) err = %v, want %v", err, failErr)
+		}
+		if err := s.FlushPrefs(); err != nil {
+			t.Fatalf("FlushPrefs: %v", err)
+		}
+
+		if _, ok := s.Host(hostA.ID); !ok {
+			t.Fatal("R9 #2 variant 2 regression: live store lost host A")
+		}
+		if liveB, ok := s.Host(hostB.ID); !ok || liveB.LastRTTMs != 80 || liveB.LastConnectedAt.IsZero() {
+			t.Fatalf("R9 #2 variant 2 regression: live store lost host B connection record: ok=%v host=%+v", ok, liveB)
+		}
+		if liveOrgA, ok := s.RoomSidebarOrganization(scopeA); !ok || !slices.Equal(liveOrgA.PinnedOrder, wantOrgA.PinnedOrder) {
+			t.Fatalf("R9 #2 variant 2 regression: live store lost host A roomOrgs: ok=%v got=%+v want=%+v", ok, liveOrgA, wantOrgA)
+		}
+
+		reopened := NewStore(prefs.inner, secrets)
+		if _, ok := reopened.Host(hostA.ID); !ok {
+			t.Fatal("R9 #2 variant 2 regression: reopened store lost host A")
+		}
+		if diskB, ok := reopened.Host(hostB.ID); !ok || diskB.LastRTTMs != 80 || diskB.LastConnectedAt.IsZero() {
+			t.Fatalf("R9 #2 variant 2 regression: reopened store lost host B connection record: ok=%v host=%+v", ok, diskB)
+		}
+		if diskOrgA, ok := reopened.RoomSidebarOrganization(scopeA); !ok || !slices.Equal(diskOrgA.PinnedOrder, wantOrgA.PinnedOrder) {
+			t.Fatalf("R9 #2 variant 2 regression: reopened store lost host A roomOrgs: ok=%v got=%+v want=%+v", ok, diskOrgA, wantOrgA)
+		}
+	})
+}

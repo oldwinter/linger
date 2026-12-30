@@ -492,7 +492,9 @@ func (s *AppStore) closeContext() context.Context {
 //     NOT synchronously block waiting for AppStore.Close() to return from
 //     inside a prefs.Set call or a bgWG-owned background goroutine.
 //  3. Manual caller-goroutine DrainMessageOutbox still releases
-//     closingWorkspaceScopes strictly before invoking flushPendingSecretOps.
+//     closingWorkspaceScopes strictly before invoking drainPendingSecretOps,
+//     and Close never blocks on secretsIOMu if an active secret drainer owns
+//     flushing queued renewals (secretFlushActive == true).
 func (s *AppStore) Close() {
 	s.mu.Lock()
 	wasClosed := s.closed
@@ -505,8 +507,6 @@ func (s *AppStore) Close() {
 	s.pendingPostDrainTeardowns = nil
 	s.pendingPostDrainPrefsFlush = false
 	s.pendingPostDrainNotify = false
-	stolenSecrets := s.pendingPostDrainSecrets
-	s.pendingPostDrainSecrets = nil
 	if !wasClosed && s.cfg != nil {
 		if active, activeOK := s.cfg.ActiveHost(); activeOK &&
 			s.phase != PhaseExpired && s.outboxSessionLocked().Verified &&
@@ -532,9 +532,7 @@ func (s *AppStore) Close() {
 	for _, td := range stolenTeardowns {
 		_ = s.finishWorkspaceTeardownSync(td)
 	}
-	if len(stolenSecrets) > 0 {
-		s.flushPendingSecretOps(stolenSecrets)
-	}
+	s.drainPendingSecretOps()
 	s.waitAllClosingWorkspaceScopes()
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()

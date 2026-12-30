@@ -687,6 +687,7 @@ func (s *AppStore) refreshCacheStatsForCache(ctx context.Context, cs *cache.Stor
 
 func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
 	prevGen := s.workspaceGen
+	s.markConnGenRevokedLocked(s.connGen)
 	s.phase = PhaseExpired
 	s.observedAccountID = ""
 	td := s.clearWorkspaceDeferredLocked()

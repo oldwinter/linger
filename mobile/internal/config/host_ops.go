@@ -182,12 +182,31 @@ func (s *Store) removeHostPrefsPhase(id string, opGen uint64) error {
 		s.mu.Unlock()
 		return context.Canceled
 	}
-	snap := s.captureHostRollbackLocked()
+	snap := removeHostRollbackSnapshot{
+		hostID:            id,
+		opGen:             opGen,
+		prevHostsDirty:    s.hostsDirty,
+		prevRoomOrgsDirty: s.roomOrgsDirty,
+	}
 	filtered := make([]HostProfile, 0, len(s.hosts))
-	for _, h := range s.hosts {
-		if h.ID != id {
-			filtered = append(filtered, h)
+	for i, h := range s.hosts {
+		if h.ID == id {
+			if !snap.hadHost {
+				snap.hadHost = true
+				snap.removedHost = cloneHostProfile(h)
+				snap.removedIdx = i
+			}
+			continue
 		}
+		filtered = append(filtered, h)
+	}
+	if p, ok := s.workspaceProofs[id]; ok {
+		snap.hadProof = true
+		snap.removedProof = append([]byte(nil), p...)
+	}
+	if m, ok := s.workspaceProofMigrated[id]; ok {
+		snap.hadMigrated = true
+		snap.removedMigrated = m
 	}
 	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 	delete(nextProofs, id)
@@ -201,30 +220,22 @@ func (s *Store) removeHostPrefsPhase(id string, opGen uint64) error {
 	s.legacyWorkspaceProofs = nextLegacy
 	s.hostsDirty = true
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
-	var prevRoomOrgs map[string]RoomSidebarOrganization
-	prevRoomOrgsDirty := s.roomOrgsDirty
-	removedRoomOrgs := false
-	for key := range s.roomOrgs {
+	for key, org := range s.roomOrgs {
 		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
-			if !removedRoomOrgs {
-				prevRoomOrgs = cloneRoomOrgsMap(s.roomOrgs)
-				removedRoomOrgs = true
+			if snap.removedRoomOrgs == nil {
+				snap.removedRoomOrgs = map[string]RoomSidebarOrganization{}
 			}
+			snap.removedRoomOrgs[key] = CloneRoomSidebarOrganization(org)
 			delete(s.roomOrgs, key)
 			s.roomOrgsDirty = true
 			s.roomOrgsRev++
 		}
 	}
-	if removedRoomOrgs {
-		snap.hasRoomOrgs = true
-		snap.roomOrgs = prevRoomOrgs
-		snap.prevRoomOrgsDirty = prevRoomOrgsDirty
-		snap.myRoomOrgsRev = s.roomOrgsRev
-	}
+	snap.myRoomOrgsRev = s.roomOrgsRev
 	s.hostsRev++
-	snap.myRev = s.hostsRev
+	snap.myHostsRev = s.hostsRev
 	s.mu.Unlock()
-	return s.flushHostRollbackUnderIOMu(snap)
+	return s.flushRemoveHostRollbackUnderIOMu(snap)
 }
 
 // SaveSecretIfOpGen stores or deletes the auth secret for hostID under
@@ -302,10 +313,11 @@ func (s *Store) SaveNoisePrivateKeyIfOpGen(hostID string, opGen uint64, privateK
 }
 
 // RememberWorkspaceIfPreviousMatches atomically replaces an existing verified
-// workspace proof in RAM only when the stored host profile matches addedAt and
-// still validates prevKey (preventing revoked sessions from re-arming proof).
-func (s *Store) RememberWorkspaceIfPreviousMatches(hostID string, addedAt time.Time, prevKey, nextKey CredentialBinding) bool {
-	id := strings.TrimSpace(hostID)
+// workspace proof in RAM only when the stored host profile matches expected's
+// incarnation, account, and tenant and still validates prevKey (preventing
+// revoked sessions or switched accounts from re-arming proof).
+func (s *Store) RememberWorkspaceIfPreviousMatches(expected HostProfile, prevKey, nextKey CredentialBinding) bool {
+	id := strings.TrimSpace(expected.ID)
 	if id == "" {
 		return false
 	}
@@ -322,7 +334,10 @@ func (s *Store) RememberWorkspaceIfPreviousMatches(hostID string, addedAt time.T
 			break
 		}
 	}
-	if !found || (!addedAt.IsZero() && !host.AddedAt.Equal(addedAt)) {
+	if !found ||
+		(!expected.AddedAt.IsZero() && !host.AddedAt.Equal(expected.AddedAt)) ||
+		host.AccountID != expected.AccountID ||
+		host.TenantID != expected.TenantID {
 		return false
 	}
 	wantPrev := prevKey.proof(host)

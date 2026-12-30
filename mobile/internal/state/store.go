@@ -204,6 +204,9 @@ type AppStore struct {
 	closedWhileVerifiedHost         *config.HostProfile
 	closedWhileVerifiedConnGen      uint64
 	closedWhileVerifiedKey          config.CredentialBinding
+	secretFlushActive               bool
+	revokedConnGens                 map[uint64]struct{}
+	connProofKey                    map[uint64]config.CredentialBinding
 	drainDepth                      int
 	deferHostIODepth                int
 	pendingPostDrainTeardowns       []workspaceTeardown
@@ -912,7 +915,10 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 			return
 		}
 		s.cacheStatsMu.Lock()
-		st, _ := cs.Stats(ctx)
+		st, stErr := cs.Stats(ctx)
+		if stErr != nil {
+			st, stErr = cs.Stats(ctx)
+		}
 		s.mu.Lock()
 		if s.cacheStore == cs && s.routineSession == session {
 			if session != nil {
@@ -920,7 +926,14 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 				session.retry = nil
 			}
 			s.routines = nil
-			s.cacheStats = st
+			if stErr == nil {
+				s.cacheStats = st
+			} else {
+				// cs.Clear() deletes every cached table except outbox_queue;
+				// preserve the known Outbox count instead of publishing zero
+				// when cs.Stats() fails.
+				s.cacheStats = cache.CacheStats{Outbox: s.cacheStats.Outbox}
+			}
 		}
 		s.mu.Unlock()
 		s.cacheStatsMu.Unlock()
@@ -1695,38 +1708,24 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.mu.Unlock()
 				return
 			}
-			if s.deferHostIOActiveLocked() {
-				// Defer SecretsBackend.Set, workspaceKey rotation, and workspace
-				// proof persistence past messageDrainMu, routineSession.mu, and
-				// SetOnline's rechecking ready barrier so host secret/prefs
-				// bridges can safely re-enter DrainMessageOutbox, ClearCache,
-				// ReplaySession, and Snapshot without deadlock.
-				s.pendingPostDrainSecrets = append(s.pendingPostDrainSecrets, pendingSecretOp{
-					hostID:    hostID,
-					addedAt:   profile.AddedAt,
-					connGen:   myGen,
-					secret:    newToken,
-					noisePriv: append([]byte(nil), noisePriv...),
-				})
-				s.mu.Unlock()
-				return
+			op := pendingSecretOp{
+				hostID:    hostID,
+				addedAt:   profile.AddedAt,
+				connGen:   myGen,
+				hostOpGen: s.cfg.HostOpGen(hostID),
+				secret:    newToken,
+				noisePriv: append([]byte(nil), noisePriv...),
 			}
+			if s.phase != PhaseExpired && !s.isConnGenRevokedLocked(myGen) && s.outboxSessionLocked().Verified {
+				hCopy := active
+				op.verifiedHost = &hCopy
+				op.prevWorkspaceKey = s.workspaceKey
+			}
+			s.pendingPostDrainSecrets = append(s.pendingPostDrainSecrets, op)
+			deferNow := s.deferHostIOActiveLocked()
 			s.mu.Unlock()
-			if s.cfg.SaveSecretIfAddedAt(hostID, profile.AddedAt, newToken) != nil {
-				return
-			}
-			needFlush := false
-			s.mu.Lock()
-			if s.applyRenewedSecretProofLocked(hostID, profile.AddedAt, myGen, config.BindCredentials(newToken, noisePriv)) {
-				if s.deferHostIOActiveLocked() {
-					s.pendingPostDrainPrefsFlush = true
-				} else {
-					needFlush = true
-				}
-			}
-			s.mu.Unlock()
-			if needFlush {
-				_ = s.cfg.FlushPrefs()
+			if !deferNow {
+				s.drainPendingSecretOps()
 			}
 		},
 		OnRouteChanged: func(via, ep string) {

@@ -123,15 +123,28 @@ func (s *Store) endInFlightPrefsOp() {
 }
 
 type hostMutationSnapshot struct {
-	hosts             []HostProfile
-	proofs            map[string][]byte
-	migrated          map[string]bool
-	legacyProofs      map[string][]byte
-	prevDirty         bool
-	myRev             uint64
-	addedDeletes      []string
-	hasRoomOrgs       bool
-	roomOrgs          map[string]RoomSidebarOrganization
+	hosts        []HostProfile
+	proofs       map[string][]byte
+	migrated     map[string]bool
+	legacyProofs map[string][]byte
+	prevDirty    bool
+	myRev        uint64
+	addedDeletes []string
+}
+
+type removeHostRollbackSnapshot struct {
+	hostID            string
+	opGen             uint64
+	hadHost           bool
+	removedHost       HostProfile
+	removedIdx        int
+	hadProof          bool
+	removedProof      []byte
+	hadMigrated       bool
+	removedMigrated   bool
+	prevHostsDirty    bool
+	myHostsRev        uint64
+	removedRoomOrgs   map[string]RoomSidebarOrganization
 	prevRoomOrgsDirty bool
 	myRoomOrgsRev     uint64
 }
@@ -189,12 +202,79 @@ func (s *Store) flushHostRollbackUnderIOMu(snap hostMutationSnapshot) error {
 			for _, k := range snap.addedDeletes {
 				s.removePendingPrefDeleteLocked(k)
 			}
-			if snap.hasRoomOrgs && !res.roomOrgsPersisted && s.roomOrgsRev == snap.myRoomOrgsRev {
-				s.roomOrgs = snap.roomOrgs
-				s.roomOrgsDirty = snap.prevRoomOrgsDirty
-				s.roomOrgsRev++
-			}
 			s.hostsRev++
+		}
+		s.mu.Unlock()
+	}
+	return res.err
+}
+
+// flushRemoveHostRollbackUnderIOMu performs targeted per-host and per-scope
+// restoration if RemoveHostIfOpGen fails before linger.hosts.v1 persists,
+// preserving concurrent mutations to unrelated hosts and room organization
+// scopes.
+func (s *Store) flushRemoveHostRollbackUnderIOMu(snap removeHostRollbackSnapshot) error {
+	res := s.flushPrefsDetailedUnderIOMu()
+	if res.err != nil && !res.hostsPersisted {
+		s.mu.Lock()
+		if s.hostOpCurrentLocked(snap.hostID, snap.opGen) {
+			if snap.hadHost {
+				present := false
+				for _, h := range s.hosts {
+					if h.ID == snap.hostID {
+						present = true
+						break
+					}
+				}
+				if !present {
+					insertAt := snap.removedIdx
+					if insertAt < 0 {
+						insertAt = 0
+					}
+					if insertAt > len(s.hosts) {
+						insertAt = len(s.hosts)
+					}
+					s.hosts = slices.Insert(s.hosts, insertAt, cloneHostProfile(snap.removedHost))
+					if snap.hadProof {
+						if s.workspaceProofs == nil {
+							s.workspaceProofs = map[string][]byte{}
+						}
+						s.workspaceProofs[snap.hostID] = append([]byte(nil), snap.removedProof...)
+					}
+					if snap.hadMigrated {
+						if s.workspaceProofMigrated == nil {
+							s.workspaceProofMigrated = map[string]bool{}
+						}
+						s.workspaceProofMigrated[snap.hostID] = snap.removedMigrated
+					}
+					if !snap.prevHostsDirty && s.hostsRev == snap.myHostsRev {
+						s.hostsDirty = false
+					} else {
+						s.hostsDirty = true
+					}
+					s.hostsRev++
+				}
+			}
+			if len(snap.removedRoomOrgs) > 0 && !res.roomOrgsPersisted {
+				if s.roomOrgs == nil {
+					s.roomOrgs = map[string]RoomSidebarOrganization{}
+				}
+				restoredAny := false
+				for key, org := range snap.removedRoomOrgs {
+					if _, exists := s.roomOrgs[key]; !exists {
+						s.roomOrgs[key] = CloneRoomSidebarOrganization(org)
+						restoredAny = true
+					}
+				}
+				if restoredAny {
+					if !snap.prevRoomOrgsDirty && s.roomOrgsRev == snap.myRoomOrgsRev {
+						s.roomOrgsDirty = false
+					} else {
+						s.roomOrgsDirty = true
+					}
+					s.roomOrgsRev++
+				}
+			}
 		}
 		s.mu.Unlock()
 	}
