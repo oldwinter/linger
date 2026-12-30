@@ -1477,15 +1477,19 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
 
   #isRegisteredLinkedWorktree(repoHint: string, target: string): boolean {
     const p = this.#platform === "win32" ? path.win32 : path.posix;
-    const read = (fp: string): string => {
+    const stat = (fp: string): fs.Stats | undefined => {
       try {
         const s = lstatSync(fp);
-        return !s.isSymbolicLink() && s.isFile() && s.size > 0 && s.size <= 4096
-          ? readFileSync(fp, "utf8").trim()
-          : "";
+        return s.isSymbolicLink() ? undefined : s;
       } catch {
-        return "";
+        return undefined;
       }
+    };
+    const read = (fp: string): string => {
+      const s = stat(fp);
+      return s?.isFile() && s.size > 0 && s.size <= 4096
+        ? readFileSync(fp, "utf8").trim()
+        : "";
     };
     let common = "";
     for (
@@ -1494,37 +1498,40 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       d = p.dirname(d)
     ) {
       const dg = p.join(d, ".git");
-      const raw = read(dg);
-      if (raw) {
-        const t = raw.startsWith("gitdir:") ? raw.slice(7).trim() : "";
-        const gd = t ? p.resolve(d, t) : "";
-        const c = gd ? read(p.join(gd, "commondir")) : "";
-        common = c ? p.resolve(gd, c) : gd;
-        break;
-      }
       try {
         const s = lstatSync(dg);
         if (!s.isSymbolicLink() && s.isDirectory()) common = dg;
+        else if (!s.isSymbolicLink() && s.isFile()) {
+          const t = read(dg).match(/^gitdir:\s*(.+)$/u)?.[1] ?? "";
+          const gd = t ? p.resolve(d, t) : "";
+          const c = gd ? read(p.join(gd, "commondir")) : "";
+          common = c ? p.resolve(gd, c) : gd;
+        }
         break;
-      } catch {
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
+          break;
+        if (read(p.join(d, "HEAD"))) {
+          const c = read(p.join(d, "commondir"));
+          const hasWt = stat(p.join(d, "worktrees"))?.isDirectory();
+          if (c || hasWt || stat(p.join(d, "objects"))?.isDirectory()) {
+            common = c ? p.resolve(d, c) : d;
+            break;
+          }
+        }
         if (p.dirname(d) === d) break;
       }
     }
+    const wtDir = common ? p.join(common, "worktrees") : "";
+    if (!wtDir || !stat(wtDir)?.isDirectory()) return false;
     try {
-      const wtDir = common ? p.join(common, "worktrees") : "";
-      if (!wtDir || lstatSync(wtDir).isSymbolicLink()) return false;
       return fs.readdirSync(wtDir, { withFileTypes: true }).some((e) => {
         if (e.isSymbolicLink() || !e.isDirectory()) return false;
         const raw = read(p.join(wtDir, e.name, "gitdir"));
         const f = raw ? p.resolve(wtDir, e.name, raw) : "";
-        return (
-          p.basename(f) === ".git" &&
-          sameCanonicalPath(
-            tryNativeRealpathSync(p.dirname(f)),
-            target,
-            this.#platform,
-          )
-        );
+        const dir =
+          p.basename(f) === ".git" ? tryNativeRealpathSync(p.dirname(f)) : "";
+        return !!dir && sameCanonicalPath(dir, target, this.#platform);
       });
     } catch {
       return false;

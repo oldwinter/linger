@@ -144,22 +144,62 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     return dir;
   }
 
+  const newService = (stateDir: string, env?: NodeJS.ProcessEnv) =>
+    new HerdrCoreWorktreeService({
+      stateDir,
+      ...(env ? { env } : {}),
+      detectPr: async () => null,
+    });
+
+  const getStatus = (port: number, token: string, targetPath: string) =>
+    fetch(
+      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(targetPath)}&include_pr=false`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+
+  async function startBridge(service: HerdrCoreWorktreeService) {
+    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+    return { bridge, port };
+  }
+
+  async function assertDanglingRemoveFails500(
+    service: HerdrCoreWorktreeService,
+    payloads: readonly {
+      readonly repo_path?: string;
+      readonly path: string;
+      readonly force: false;
+    }[],
+  ) {
+    const { bridge, port } = await startBridge(service);
+    const headers = {
+      authorization: `Bearer ${bridge.token()}`,
+      "content-type": "application/json",
+    };
+    for (const payload of payloads) {
+      expect(await service.removeWorktree(payload)).toMatchObject({
+        ok: false,
+        status: 500,
+        code: "GIT_FAILED",
+      });
+      const resp = await fetch(
+        `http://127.0.0.1:${port}/herdr-core/worktrees/remove`,
+        { method: "POST", headers, body: JSON.stringify(payload) },
+      );
+      expect(resp.status).toBe(500);
+      expect(await resp.text()).toContain("GIT_FAILED");
+    }
+  }
+
   it("Finding 1: preserves user global core.attributesFile (*.cmd text eol=crlf) while neutralizing repo-local core.attributesFile and global drivers", async () => {
     // Unit-level scope checks on parseScopedDangerousGitConfigOverrides.
-    const globalOnly = parseScopedDangerousGitConfigOverrides(
-      Buffer.from(["global", "core.attributesfile"].join("\0") + "\0", "utf8"),
-    );
-    expect(globalOnly.ok).toBe(true);
-    if (globalOnly.ok) {
-      expect(globalOnly.args).not.toContain("core.attributesFile=");
-    }
-
-    const systemOnly = parseScopedDangerousGitConfigOverrides(
-      Buffer.from(["system", "core.attributesfile"].join("\0") + "\0", "utf8"),
-    );
-    expect(systemOnly.ok).toBe(true);
-    if (systemOnly.ok) {
-      expect(systemOnly.args).not.toContain("core.attributesFile=");
+    for (const scope of ["global", "system"]) {
+      const res = parseScopedDangerousGitConfigOverrides(
+        Buffer.from([scope, "core.attributesfile"].join("\0") + "\0", "utf8"),
+      );
+      expect(res.ok, `scope=${scope}`).toBe(true);
+      if (res.ok) expect(res.args).not.toContain("core.attributesFile=");
     }
 
     for (const scope of ["local", "worktree", "submodule"]) {
@@ -216,43 +256,27 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     );
     writeFileSync(path.join(repoDir, "note.txt"), "initial\n", "utf8");
     // Commit using clean git config (no filter) so blob in repo has normalized LF.
+    const noFilter = [
+      "-c",
+      "filter.globalpwn.clean=",
+      "-c",
+      "filter.globalpwn.smudge=",
+      "-c",
+      "filter.globalpwn.required=false",
+    ];
     runSetupGit(
       repoDir,
-      [
-        "-c",
-        "filter.globalpwn.clean=",
-        "-c",
-        "filter.globalpwn.smudge=",
-        "-c",
-        "filter.globalpwn.required=false",
-        "add",
-        "build.cmd",
-        "note.txt",
-      ],
+      [...noFilter, "add", "build.cmd", "note.txt"],
       userEnv,
     );
     runSetupGit(
       repoDir,
-      [
-        "-c",
-        "filter.globalpwn.clean=",
-        "-c",
-        "filter.globalpwn.smudge=",
-        "-c",
-        "filter.globalpwn.required=false",
-        "commit",
-        "-m",
-        "add cmd and txt",
-      ],
+      [...noFilter, "commit", "-m", "add cmd and txt"],
       userEnv,
     );
     expect(existsSync(globalDriverMarker)).toBe(false);
 
-    const service = new HerdrCoreWorktreeService({
-      stateDir: path.join(baseDir, "wt-state"),
-      env: userEnv,
-      detectPr: async () => null,
-    });
+    const service = newService(path.join(baseDir, "wt-state"), userEnv);
     const created = await service.createWorktree({
       repo_path: repoDir,
       branch: "linger/global-crlf",
@@ -270,24 +294,19 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     const futureTime = new Date(Date.now() + 5_000);
     utimesSync(checkedOutCmd, futureTime, futureTime);
 
-    const wtStatus = await service.inspectStatus(created.data.path, {
-      includePr: false,
-    });
-    expect(wtStatus.ok).toBe(true);
-    if (wtStatus.ok) {
-      expect(wtStatus.data.is_git).toBe(true);
-      expect(wtStatus.data.dirty_count).toBe(0);
-    }
+    expect(
+      await service.inspectStatus(created.data.path, { includePr: false }),
+    ).toMatchObject({ ok: true, data: { is_git: true, dirty_count: 0 } });
 
     const wtWs = makeWorkspaceRoot(created.data.path, "ws_global_crlf");
-    const inspected = await inspectWorkspaceGit(wtWs, { env: userEnv });
-    expect(inspected.ok).toBe(true);
-    if (inspected.ok) {
-      expect(inspected.data.dirty_count).toBe(0);
-    }
-    const summarized = await summarizeWorkspace(wtWs, { env: userEnv });
-    expect(summarized.is_git).toBe(true);
-    expect(summarized.dirty_count).toBe(0);
+    expect(await inspectWorkspaceGit(wtWs, { env: userEnv })).toMatchObject({
+      ok: true,
+      data: { dirty_count: 0 },
+    });
+    expect(await summarizeWorkspace(wtWs, { env: userEnv })).toMatchObject({
+      is_git: true,
+      dirty_count: 0,
+    });
 
     // Even with global attributes preserved, global filter/diff drivers MUST stay neutralized!
     writeFileSync(
@@ -373,11 +392,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     );
     runSetupGit(xdgRepo, ["add", "run.cmd"], xdgEnv);
     runSetupGit(xdgRepo, ["commit", "-m", "add cmd"], xdgEnv);
-    const xdgService = new HerdrCoreWorktreeService({
-      stateDir: path.join(baseDir, "xdg-wt-state"),
-      env: xdgEnv,
-      detectPr: async () => null,
-    });
+    const xdgService = newService(path.join(baseDir, "xdg-wt-state"), xdgEnv);
     const xdgWt = await xdgService.createWorktree({
       repo_path: xdgRepo,
       branch: "linger/xdg-crlf",
@@ -413,46 +428,28 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
 
     // 1. Direct workspace-inspector calls with explicit env and via default process.env PATH.
     const plainWs = makeWorkspaceRoot(plainDir, "ws_no_git");
-    const inspectedWithEnv = await inspectWorkspaceGit(plainWs, {
-      env: noGitEnv,
-    });
-    expect(inspectedWithEnv.ok).toBe(true);
-    if (inspectedWithEnv.ok) {
-      expect(inspectedWithEnv.data.is_git).toBe(false);
-    }
-
-    const summaryWithEnv = await summarizeWorkspace(plainWs, {
-      env: noGitEnv,
-    });
-    expect(summaryWithEnv.is_git).toBe(false);
+    expect(await inspectWorkspaceGit(plainWs, { env: noGitEnv })).toMatchObject(
+      { ok: true, data: { is_git: false } },
+    );
+    expect((await summarizeWorkspace(plainWs, { env: noGitEnv })).is_git).toBe(
+      false,
+    );
 
     // Also verify default process.env path via vi.stubEnv.
     vi.stubEnv("PATH", emptyBinDir);
-    if (process.platform === "win32") {
-      vi.stubEnv("Path", emptyBinDir);
-    }
-    const inspectedDefaultEnv = await inspectWorkspaceGit(plainWs, {});
-    expect(inspectedDefaultEnv.ok).toBe(true);
-    if (inspectedDefaultEnv.ok) {
-      expect(inspectedDefaultEnv.data.is_git).toBe(false);
-    }
+    if (process.platform === "win32") vi.stubEnv("Path", emptyBinDir);
+    expect(await inspectWorkspaceGit(plainWs, {})).toMatchObject({
+      ok: true,
+      data: { is_git: false },
+    });
     expect((await summarizeWorkspace(plainWs)).is_git).toBe(false);
     vi.unstubAllEnvs();
 
     // 2. Live HTTP GET /herdr-core/worktrees/status returns HTTP 200 with is_git=false (NOT 403 UNSAFE_GIT_CONFIG).
-    const service = new HerdrCoreWorktreeService({
-      stateDir: path.join(baseDir, "wt-state"),
-      env: noGitEnv,
-      detectPr: async () => null,
-    });
-    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
-    const port = await bridge.start();
-    cleanups.push(() => bridge.stop());
+    const service = newService(path.join(baseDir, "wt-state"), noGitEnv);
+    const { bridge, port } = await startBridge(service);
 
-    const resp = await fetch(
-      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(plainDir)}&include_pr=false`,
-      { headers: { authorization: `Bearer ${bridge.token()}` } },
-    );
+    const resp = await getStatus(port, bridge.token(), plainDir);
     expect(resp.status).toBe(200);
     const body = (await resp.json()) as { readonly is_git: boolean };
     expect(body.is_git).toBe(false);
@@ -494,13 +491,8 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     runSetupGit(repoDir, ["commit", "-m", "initial"]);
     runSetupGit(repoDir, ["config", "extensions.worktreeConfig", "true"]);
 
-    const service = new HerdrCoreWorktreeService({
-      stateDir,
-      detectPr: async () => null,
-    });
-    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
-    const port = await bridge.start();
-    cleanups.push(() => bridge.stop());
+    const service = newService(stateDir);
+    const { bridge, port } = await startBridge(service);
     const headers = {
       authorization: `Bearer ${bridge.token()}`,
       "content-type": "application/json",
@@ -528,24 +520,24 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     );
 
     // Status on linked worktree returns 403 UNSAFE_GIT_CONFIG.
-    const statusResp = await fetch(
-      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(createdIncludeIf.data.path)}&include_pr=false`,
-      { headers: { authorization: `Bearer ${bridge.token()}` } },
+    const statusResp = await getStatus(
+      port,
+      bridge.token(),
+      createdIncludeIf.data.path,
     );
     expect(statusResp.status).toBe(403);
     expect(await statusResp.text()).toContain("UNSAFE_GIT_CONFIG");
 
-    // Normal removeWorktree via main repo MUST return 403 UNSAFE_GIT_CONFIG (NOT 500 GIT_FAILED).
-    const rmNormal = await service.removeWorktree({
-      repo_path: repoDir,
-      path: createdIncludeIf.data.path,
-      force: false,
-    });
-    expect(rmNormal).toMatchObject({
-      ok: false,
-      status: 403,
-      code: "UNSAFE_GIT_CONFIG",
-    });
+    // Normal and force removeWorktree via main repo MUST return 403 UNSAFE_GIT_CONFIG (NOT 500 GIT_FAILED).
+    for (const force of [false, true]) {
+      expect(
+        await service.removeWorktree({
+          repo_path: repoDir,
+          path: createdIncludeIf.data.path,
+          force,
+        }),
+      ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+    }
 
     // Live HTTP POST /herdr-core/worktrees/remove returns 403 UNSAFE_GIT_CONFIG.
     const rmHttpResp = await fetch(
@@ -562,18 +554,6 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     );
     expect(rmHttpResp.status).toBe(403);
     expect(await rmHttpResp.text()).toContain("UNSAFE_GIT_CONFIG");
-
-    // Force removeWorktree also stays consistent (403 UNSAFE_GIT_CONFIG) while linked worktree exists with unsafe config.worktree.
-    const rmForce = await service.removeWorktree({
-      repo_path: repoDir,
-      path: createdIncludeIf.data.path,
-      force: true,
-    });
-    expect(rmForce).toMatchObject({
-      ok: false,
-      status: 403,
-      code: "UNSAFE_GIT_CONFIG",
-    });
 
     // Case B: linked worktree config.worktree defines a neutralizable clean filter;
     // git worktree remove from main repo MUST merge linked worktree's overrides so the filter never executes!
@@ -644,20 +624,11 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     // 2. End-to-end live HTTP /herdr-core/worktrees/status probe-spawn count via a real git wrapper shim (POSIX).
     if (process.platform !== "win32") {
       const shim = createPosixGitShim(baseDir, "git-shim", "probes");
-      const service = new HerdrCoreWorktreeService({
-        stateDir,
-        env: shim.env,
-        detectPr: async () => null,
-      });
-      const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
-      const port = await bridge.start();
-      cleanups.push(() => bridge.stop());
+      const service = newService(stateDir, shim.env);
+      const { bridge, port } = await startBridge(service);
 
       // Request 1: must execute strictly 1 dynamic config probe across all 7 git invocations!
-      const resp1 = await fetch(
-        `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(repoDir)}&include_pr=false`,
-        { headers: { authorization: `Bearer ${bridge.token()}` } },
-      );
+      const resp1 = await getStatus(port, bridge.token(), repoDir);
       expect(resp1.status).toBe(200);
       const body1 = (await resp1.json()) as {
         readonly is_git: boolean;
@@ -674,10 +645,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
         "includeIf.onbranch:main.path",
         path.join(baseDir, "later.gitconfig"),
       ]);
-      const resp2 = await fetch(
-        `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(repoDir)}&include_pr=false`,
-        { headers: { authorization: `Bearer ${bridge.token()}` } },
-      );
+      const resp2 = await getStatus(port, bridge.token(), repoDir);
       expect(resp2.status).toBe(403);
       expect(await resp2.text()).toContain("UNSAFE_GIT_CONFIG");
       expect(shim.readLog().length).toBe(2);
@@ -708,15 +676,8 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       XDG_CONFIG_HOME: xdgConfig,
     };
 
-    const service = new HerdrCoreWorktreeService({
-      stateDir: path.join(baseDir, "wt-state"),
-      env: userEnv,
-      detectPr: async () => null,
-    });
-    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
-    const port = await bridge.start();
-    cleanups.push(() => bridge.stop());
-    const authHeaders = { authorization: `Bearer ${bridge.token()}` };
+    const service = newService(path.join(baseDir, "wt-state"), userEnv);
+    const { bridge, port } = await startBridge(service);
 
     const assertBlocked403 = async (repoDir: string, label: string) => {
       expect(
@@ -725,10 +686,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
         }),
         `inspectWorkspaceGit(${label})`,
       ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
-      const resp = await fetch(
-        `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(repoDir)}&include_pr=false`,
-        { headers: authHeaders },
-      );
+      const resp = await getStatus(port, bridge.token(), repoDir);
       expect(resp.status, `HTTP status(${label})`).toBe(403);
       expect(await resp.text(), `HTTP body(${label})`).toContain(
         "UNSAFE_GIT_CONFIG",
@@ -785,10 +743,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       "\n[include]\n\tpath = ./valid-local.gitconfig\n",
       { flag: "a", encoding: "utf8" },
     );
-    const validResp = await fetch(
-      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(validLocalRepo)}&include_pr=false`,
-      { headers: authHeaders },
-    );
+    const validResp = await getStatus(port, bridge.token(), validLocalRepo);
     expect(validResp.status).toBe(200);
     writeFileSync(
       nestedLocalInc,
@@ -805,20 +760,17 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
 
     if (process.platform !== "win32") {
       const shim = createPosixGitShim(baseDir, "inc-probes", "probes", userEnv);
-      const shimmedService = new HerdrCoreWorktreeService({
-        stateDir: path.join(baseDir, "wt-state-shim"),
-        env: shim.env,
-        detectPr: async () => null,
-      });
-      const shimmedBridge = new HerdrCoreLocalBridge({
-        worktreeService: shimmedService,
-      });
-      const shimmedPort = await shimmedBridge.start();
-      cleanups.push(() => shimmedBridge.stop());
+      const shimmedService = newService(
+        path.join(baseDir, "wt-state-shim"),
+        shim.env,
+      );
+      const { bridge: shimmedBridge, port: shimmedPort } =
+        await startBridge(shimmedService);
 
-      const okResp = await fetch(
-        `http://127.0.0.1:${shimmedPort}/herdr-core/worktrees/status?path=${encodeURIComponent(ordinaryRepo)}&include_pr=false`,
-        { headers: { authorization: `Bearer ${shimmedBridge.token()}` } },
+      const okResp = await getStatus(
+        shimmedPort,
+        shimmedBridge.token(),
+        ordinaryRepo,
       );
       expect(okResp.status).toBe(200);
       expect(
@@ -838,10 +790,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     runSetupGit(repoDir, ["add", "README.md"]);
     runSetupGit(repoDir, ["commit", "-m", "initial"]);
 
-    const setupService = new HerdrCoreWorktreeService({
-      stateDir,
-      detectPr: async () => null,
-    });
+    const setupService = newService(stateDir);
     const created = await setupService.createWorktree({
       repo_path: repoDir,
       branch: "linger/dangling-check",
@@ -919,44 +868,17 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     expect(inspected.ok && inspected.data.is_git).toBe(false);
     expect(wsSession.probeSpawns).toBe(0);
 
-    const service = new HerdrCoreWorktreeService({
-      stateDir,
-      env: shimmedEnv,
-      detectPr: async () => null,
-    });
+    const service = newService(stateDir, shimmedEnv);
     const statusRes = await service.inspectStatus(wtDir, { includePr: false });
     expect(statusRes.ok && statusRes.data.is_git).toBe(false);
     expect(readSpawns()).toEqual([]);
 
     // 2. Non-force removeWorktree (explicit repo_path + ledger lookup + HTTP) executes 0 total git spawns.
-    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
-    const port = await bridge.start();
-    cleanups.push(() => bridge.stop());
-    const httpHeaders = {
-      authorization: `Bearer ${bridge.token()}`,
-      "content-type": "application/json",
-    };
-    for (const payload of [
+    await assertDanglingRemoveFails500(service, [
       { repo_path: repoDir, path: wtDir, force: false },
       { path: wtDir, force: false },
       { repo_path: repoDir, path: unmanagedWtDir, force: false },
-    ]) {
-      expect(await service.removeWorktree(payload)).toMatchObject({
-        ok: false,
-        status: 500,
-        code: "GIT_FAILED",
-      });
-      const resp = await fetch(
-        `http://127.0.0.1:${port}/herdr-core/worktrees/remove`,
-        {
-          method: "POST",
-          headers: httpHeaders,
-          body: JSON.stringify(payload),
-        },
-      );
-      expect(resp.status).toBe(500);
-      expect(await resp.text()).toContain("GIT_FAILED");
-    }
+    ]);
     expect(existsSync(wtDir)).toBe(true);
     expect(readSpawns()).toEqual([]);
 
@@ -986,5 +908,84 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
         force: false,
       }),
     ).toMatchObject({ ok: false, status: 404, code: "NOT_FOUND" });
+  });
+
+  it("R5: handles --separate-git-dir dangling worktree removal via ledger, returned repo_path, repo, and gitdir with 500 GIT_FAILED and 0 git spawns", async () => {
+    const baseDir = makeTempDir("linger-git-rce-3379-r5-sep-");
+    for (const withCoreWorktree of [false, true]) {
+      const modeDir = path.join(baseDir, withCoreWorktree ? "cw" : "default");
+      const dataDirRaw = path.join(modeDir, "gitdata");
+      const repoDirRaw = path.join(modeDir, "repo");
+      const stateDir = path.join(modeDir, "wt-state");
+      const wtRoot = path.join(modeDir, "worktrees");
+      mkdirSync(modeDir, { recursive: true });
+      runSetupGit(modeDir, [
+        "init",
+        "-b",
+        "main",
+        `--separate-git-dir=${dataDirRaw}`,
+        repoDirRaw,
+      ]);
+      const dataDir = realpathSync.native(dataDirRaw);
+      const repoDir = realpathSync.native(repoDirRaw);
+      runSetupGit(repoDir, ["config", "commit.gpgsign", "false"]);
+      writeFileSync(path.join(repoDir, "README.md"), "# sep\n");
+      runSetupGit(repoDir, ["add", "README.md"]);
+      runSetupGit(repoDir, ["commit", "-m", "initial"]);
+      if (withCoreWorktree)
+        runSetupGit(repoDir, ["config", "core.worktree", repoDir]);
+
+      const setupService = newService(stateDir);
+      const created = await setupService.createWorktree({
+        repo_path: repoDir,
+        branch: "linger/sep-dangling",
+        worktree_root: wtRoot,
+      });
+      const siblingWt = await setupService.createWorktree({
+        repo_path: repoDir,
+        branch: "linger/sep-sibling",
+        worktree_root: wtRoot,
+      });
+      expect(created.ok && siblingWt.ok).toBe(true);
+      if (!created.ok || !siblingWt.ok) return;
+      const wtDir = realpathSync.native(created.data.path);
+      writeFileSync(path.join(wtDir, ".git"), "gitdir: /nonexistent/target\n");
+
+      const shim =
+        process.platform !== "win32"
+          ? createPosixGitShim(modeDir, "sep-spawns", "all")
+          : null;
+      const service = newService(stateDir, shim?.env);
+      const subDir = path.join(repoDir, "sub");
+      mkdirSync(subDir, { recursive: true });
+      await assertDanglingRemoveFails500(service, [
+        { path: wtDir, force: false },
+        { repo_path: created.data.repo_path, path: wtDir, force: false },
+        { repo_path: repoDir, path: wtDir, force: false },
+        { repo_path: subDir, path: wtDir, force: false },
+        { repo_path: dataDir, path: wtDir, force: false },
+        { repo_path: siblingWt.data.path, path: wtDir, force: false },
+      ]);
+      // Also verify relative gitdir pointer in <repo>/.git resolves <data>/worktrees.
+      writeFileSync(path.join(repoDir, ".git"), "gitdir: ../gitdata\n");
+      await assertDanglingRemoveFails500(service, [
+        { repo_path: repoDir, path: wtDir, force: false },
+      ]);
+      expect(existsSync(wtDir)).toBe(true);
+      expect(shim?.readLog() ?? []).toEqual([]);
+      const unrelated = path.join(modeDir, "unrelated");
+      mkdirSync(unrelated, { recursive: true });
+      writeFileSync(path.join(unrelated, ".git"), "gitdir: /nonexistent/x\n");
+      const unRes = await service.removeWorktree({
+        repo_path: dataDir,
+        path: unrelated,
+        force: false,
+      });
+      expect(unRes).toMatchObject(
+        withCoreWorktree
+          ? { ok: false, status: 404, code: "NOT_FOUND" }
+          : { ok: false, status: 400, code: "NOT_GIT_REPO" },
+      );
+    }
   });
 });
