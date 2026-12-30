@@ -133,6 +133,7 @@ func authTokenInspectCandidate3265(lowerName, cand string) bool {
 	// decodeBoundedBase64 strips whitespace and would re-glue benign hyphenated
 	// slugs (e.g. magpie-lingerx-dsh-3265-verify) into false-positive RawURL
 	// binary blobs.
+	allowOpaque := isAllowedOpaqueProviderAuthToken3265(lowerName, cand)
 	var subSlots []textSlot
 	appendCompactTokenSubScans(cand, nil, &subSlots)
 	for _, sl := range subSlots {
@@ -144,26 +145,28 @@ func authTokenInspectCandidate3265(lowerName, cand string) bool {
 			return true
 		}
 		if !strings.ContainsAny(sub, " \t\r\n") && len(sub) >= 12 &&
-			authTokenCheckBase64Layers3265(lowerName, sub, false, 0) {
+			authTokenCheckBase64Layers3265(lowerName, sub, allowOpaque, 0) {
 			return true
 		}
 	}
 
-	// Scan embedded contiguous Base64/RawURL runs across any non-Base64
-	// punctuation (such as ~, !, $, %, *, ^, |, ?, #) so punctuation prefixes
-	// cannot hide encoded secrets or opaque binary.
-	if authTokenScanEmbeddedBase64Runs3290(lowerName, cand) {
+	// Scan delimiter-prefixed, multi-'=', single-delimiter-preserving, and
+	// modulo-4-shifted Base64/secret sub-candidates across all RFC-6750 and
+	// non-Base64 punctuation boundaries.
+	if authTokenInspectSubCandidates3305(lowerName, cand, allowOpaque) {
 		return true
 	}
 
 	// Explicitly inspect suffixes after provider key prefixes (sk-, sk-proj-,
 	// sk-ant-, pk-, rk-) even when the suffix contains RawURL '-' or '_'.
-	allowOpaque := isAllowedOpaqueProviderAuthToken3265(lowerName, cand)
 	if suffix, hasPrefix := stripAuthProviderKeyPrefix3265(cand); hasPrefix && len(suffix) >= 8 {
 		if authTokenHasDirectDisallowedSecretOrPII3265(lowerName, suffix) {
 			return true
 		}
 		if authTokenCheckBase64Layers3265(lowerName, suffix, allowOpaque, 0) {
+			return true
+		}
+		if authTokenInspectProviderSuffixShifts3305(lowerName, suffix, allowOpaque) {
 			return true
 		}
 	}
@@ -201,55 +204,7 @@ func stripAuthProviderKeyPrefix3265(tok string) (string, bool) {
 }
 
 func authTokenInspectJWT3265(lowerName, tok string) bool {
-	parts := strings.Split(tok, ".")
-	if len(parts) != 3 {
-		return true
-	}
-	// Header and payload MUST decode to valid auditable JSON object text
-	// free of PII, secrets, internal IPs, PEM keys, and nested covert payloads.
-	for i := range 2 {
-		seg := parts[i]
-		if seg == "" || strings.ContainsAny(seg, "+/") {
-			return true
-		}
-		dec, ok := decodeBoundedBase64(seg)
-		if !ok || !isValidAuditableTextBytes(dec) {
-			return true
-		}
-		trimmed := strings.TrimSpace(string(dec))
-		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-			return true
-		}
-		if authTokenInspectDecodedText3265(lowerName, trimmed, 1) {
-			return true
-		}
-	}
-	// Signature segment is cryptographic bytes in benign JWTs; reject file
-	// magic, non-URL-safe base64 symbols, or decoded text smuggling secrets/PII.
-	sig := parts[2]
-	if sig == "" || strings.ContainsAny(sig, "+/") {
-		return true
-	}
-	if dec, ok := decodeBoundedBase64(sig); ok {
-		if hasBinaryFileMagic(dec) {
-			return true
-		}
-		if isValidAuditableTextBytes(dec) && authTokenInspectDecodedText3265(lowerName, string(dec), 1) {
-			return true
-		}
-		if utf16Text, ok16 := decodeUTF16TextIfLikely(dec); ok16 && authTokenInspectDecodedText3265(lowerName, utf16Text, 1) {
-			return true
-		}
-		if utf32Text, ok32 := decodeUTF32TextIfLikely(dec); ok32 && authTokenInspectDecodedText3265(lowerName, utf32Text, 1) {
-			return true
-		}
-		for _, run := range extractPrintableTextRuns(dec) {
-			if authTokenInspectDecodedText3265(lowerName, run, 1) {
-				return true
-			}
-		}
-	}
-	return false
+	return authTokenInspectJWT3305(lowerName, tok)
 }
 
 func authTokenHasDirectDisallowedSecretOrPII3265(lowerName, s string) bool {

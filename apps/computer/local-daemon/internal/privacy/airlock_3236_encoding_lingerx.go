@@ -222,97 +222,24 @@ func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *
 	}
 }
 
-// isZeroWidthFormatRuneExpanded matches every Unicode format control (Cf),
-// soft hyphen, combining diacritical marks (U+0300..U+036F), Hangul invisible
-// fillers (U+115F, U+1160, U+3164, U+FFA0), MVS, variation selectors, and the
-// Unicode Tag block with a zero-allocation ASCII fast path.
-func isZeroWidthFormatRuneExpanded(r rune) bool {
-	return isZeroWidthFormatRune3265(r)
-}
-
-func normalizeFullwidthASCIIRune(r rune) (rune, bool) {
-	return normalizeConfusableASCIIRune3265(r)
-}
-
 // needsInvisibleOrFullwidthNormalize returns false with zero allocations for
 // all pure-ASCII strings and for non-ASCII strings without invisible format
-// runes or fullwidth ASCII characters.
+// runes, confusables, or ASCII-adjacent spacing combining marks.
 func needsInvisibleOrFullwidthNormalize(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {
-			return needsInvisibleOrFullwidthNormalizeSlow(s[i:])
-		}
-	}
-	return false
-}
-
-func needsInvisibleOrFullwidthNormalizeSlow(s string) bool {
-	for _, r := range s {
-		if r < 0x80 {
-			continue
-		}
-		if isZeroWidthFormatRuneExpanded(r) {
-			return true
-		}
-		if _, ok := normalizeFullwidthASCIIRune(r); ok {
-			return true
+			return needsInvisibleOrFullwidthNormalizeSlow3305(s, i)
 		}
 	}
 	return false
 }
 
 func normalizeInvisibleAndFullwidth(s string) string {
-	if !needsInvisibleOrFullwidthNormalize(s) {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if isZeroWidthFormatRuneExpanded(r) {
-			continue
-		}
-		if mapped, ok := normalizeFullwidthASCIIRune(r); ok {
-			b.WriteByte(byte(mapped))
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return normalizeInvisibleAndFullwidth3305(s)
 }
 
 func normalizeInvisibleAndFullwidthWithMap(s string) (normalized string, origStart []int, origEnd []int) {
-	var b strings.Builder
-	b.Grow(len(s))
-	origStart = make([]int, 0, len(s))
-	origEnd = make([]int, 0, len(s))
-	for i := 0; i < len(s); {
-		if s[i] < 0x80 {
-			b.WriteByte(s[i])
-			origStart = append(origStart, i)
-			origEnd = append(origEnd, i+1)
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if isZeroWidthFormatRuneExpanded(r) {
-			i += size
-			continue
-		}
-		if mapped, ok := normalizeFullwidthASCIIRune(r); ok {
-			b.WriteByte(byte(mapped))
-			origStart = append(origStart, i)
-			origEnd = append(origEnd, i+size)
-			i += size
-			continue
-		}
-		for k := 0; k < size; k++ {
-			b.WriteByte(s[i+k])
-			origStart = append(origStart, i+k)
-			origEnd = append(origEnd, i+k+1)
-		}
-		i += size
-	}
-	return b.String(), origStart, origEnd
+	return normalizeInvisibleAndFullwidthWithMap3305(s)
 }
 
 func isRFCSanitizePrefixBeforeDataURI(prev byte) bool {
@@ -322,49 +249,6 @@ func isRFCSanitizePrefixBeforeDataURI(prev byte) bool {
 	default:
 		return false
 	}
-}
-
-func peekUnwrappedBase64RunToken(s string, pos, limit int, prev byte) (tok string, nextPos int, trimmedRight bool, ok bool) {
-	wsEnd := pos
-	newlines := 0
-	for wsEnd < limit && isASCIIWhitespace(s[wsEnd]) {
-		if s[wsEnd] == '\n' {
-			newlines++
-		} else if s[wsEnd] == '\r' && (wsEnd+1 >= limit || s[wsEnd+1] != '\n') {
-			newlines++
-		}
-		wsEnd++
-	}
-	if wsEnd == pos || newlines >= 2 || wsEnd >= limit {
-		return "", pos, false, false
-	}
-	tokEnd := wsEnd
-	for tokEnd < limit && !isASCIIWhitespace(s[tokEnd]) {
-		if prev == '=' && (s[tokEnd] == ']' || s[tokEnd] == ')' || s[tokEnd] == '>' || s[tokEnd] == '}' || s[tokEnd] == '"' || s[tokEnd] == '\'') {
-			break
-		}
-		tokEnd++
-	}
-	rawTok := s[wsEnd:tokEnd]
-	clean := trimRightDataURIWrapperRunes3290(rawTok, true)
-	if clean == "" || !isBase64OrPercentToken(clean) {
-		return "", pos, false, false
-	}
-	return clean, tokEnd, len(clean) < len(rawTok), true
-}
-
-// isValidUnwrappedBase64RunContinuation looks ahead across a small bounded run
-// of consecutive whitespace-separated base64 chunks (including 1-char and
-// 3-char splits) and reports whether joining 2..K chunks yields padded or
-// auditable base64.
-func isValidUnwrappedBase64RunContinuation(
-	s string,
-	tokEnd, limit int,
-	prev byte,
-	firstUnesc string,
-	firstWasOrdinaryProse bool,
-) bool {
-	return isValidUnwrappedBase64RunContinuation3265(s, tokEnd, limit, prev, firstUnesc, firstWasOrdinaryProse)
 }
 
 // isShortLineBinaryContinuation detects short-line (<32 char) unpadded binary
@@ -628,6 +512,8 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	}
 	nonWS := 0
 	lineCount := 0
+	firstLineLen := 0
+	uniformNarrow := true
 	allOrdinaryProse := true
 	allWordOrIdent := true
 	hasPadOrStdSym := false
@@ -654,6 +540,14 @@ func looksLikeStandaloneBase643236(raw string) bool {
 		}
 		if sawPad {
 			return false
+		}
+		if lineCount == 0 {
+			firstLineLen = len(line)
+			if firstLineLen != 1 && firstLineLen != 2 {
+				uniformNarrow = false
+			}
+		} else if uniformNarrow && len(line) != firstLineLen && (start <= len(trimmed) || len(line) > firstLineLen) {
+			uniformNarrow = false
 		}
 		padInLine := 0
 		for i := 0; i < len(line); i++ {
@@ -698,7 +592,8 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	if nonWS < 12 {
 		return false
 	}
-	if lineCount > 1 && (!hasMixedSignal || allOrdinaryProse || (allWordOrIdent && !hasPadOrStdSym)) {
+	narrowStack := uniformNarrow && ((firstLineLen == 1 && lineCount >= 12) || (firstLineLen == 2 && lineCount >= 8))
+	if lineCount > 1 && !narrowStack && (!hasMixedSignal || allOrdinaryProse || (allWordOrIdent && !hasPadOrStdSym)) {
 		return false
 	}
 	return true
@@ -744,7 +639,7 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 				hasPadOrStdSym = true
 			}
 		}
-		if allOrdinaryProse {
+		if allOrdinaryProse && !isNarrowUniformBase64Stack3305(lines) {
 			return
 		}
 		if totalLen > maxEncoded {

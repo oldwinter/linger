@@ -116,6 +116,13 @@ func recordStrictOpaqueDataURIs(slots []textSlot, trusted opaqueTokenChecker) {
 	if trusted == nil {
 		return
 	}
+	if trusted(strictDataURIQueryKind, "") ||
+		trusted(strictOversizedBase64QueryKind, "") ||
+		trusted(strictNestedDepthQueryKind, "") ||
+		trusted(strictEncodingDepthQueryKind, "") ||
+		trusted(strictBinaryBase64QueryKind, "") {
+		return
+	}
 	for _, slot := range slots {
 		text := slot.get()
 		if stringHasStrictOpaqueDataURI(text) {

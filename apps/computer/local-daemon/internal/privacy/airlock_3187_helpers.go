@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"context"
-	"encoding/base64"
 	"mime"
 	"net/http"
 	"net/url"
@@ -229,99 +228,8 @@ func normalizeJSONNumberForInspection(raw string) (string, bool) {
 	return normalizeJSONNumber3236(raw)
 }
 
-func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, prev byte) int {
-	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
-	j := payloadStart
-	lineStart := payloadStart
-	lineContiguous := true
-	accB64Len := 0
-	sawPad := false
-	prefixNonText := false
-	for j < limit {
-		if closeDelim != 0 && s[j] == closeDelim {
-			break
-		}
-		if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
-			break
-		}
-		if !isASCIIWhitespace(s[j]) {
-			if isEmbeddedBase64Byte(s[j]) {
-				accB64Len++
-				if s[j] == '=' {
-					sawPad = true
-				}
-			}
-			j++
-			continue
-		}
-		if sawPad || accB64Len >= maxEncoded {
-			break
-		}
-		wsEnd := j
-		newlines := 0
-		hasLineBreak := false
-		for wsEnd < limit && isASCIIWhitespace(s[wsEnd]) {
-			if s[wsEnd] == '\n' {
-				newlines++
-				hasLineBreak = true
-			} else if s[wsEnd] == '\r' {
-				if wsEnd+1 >= limit || s[wsEnd+1] != '\n' {
-					newlines++
-				}
-				hasLineBreak = true
-			}
-			wsEnd++
-		}
-		if newlines >= 2 || wsEnd >= limit {
-			break
-		}
-		if closeDelim != 0 && s[wsEnd] == closeDelim {
-			break
-		}
-		tokEnd := wsEnd
-		for tokEnd < limit && !isASCIIWhitespace(s[tokEnd]) {
-			if closeDelim != 0 && s[tokEnd] == closeDelim {
-				break
-			}
-			if prev == '=' && (s[tokEnd] == ']' || s[tokEnd] == ')' || s[tokEnd] == '>' || s[tokEnd] == '}' || s[tokEnd] == '"' || s[tokEnd] == '\'') {
-				break
-			}
-			tokEnd++
-		}
-		rawNextTok := s[wsEnd:tokEnd]
-		nextTok := rawNextTok
-		if closeDelim == 0 {
-			nextTok = trimRightDataURIWrapperRunes3290(nextTok, true)
-		}
-		if nextTok == "" || !isBase64OrPercentToken(nextTok) {
-			break
-		}
-		if closeDelim == 0 && accB64Len > 0 && accB64Len%4 == 0 {
-			if isOrdinaryProseWord(nextTok) {
-				nextUnesc := unescapePercentIfNeeded(nextTok)
-				if nextUnesc == "" || len(nextTok) != len(rawNextTok) ||
-					!isValidUnwrappedBase64RunContinuation(s, tokEnd, limit, prev, nextUnesc, true) {
-					break
-				}
-			} else if shouldStopUnwrappedBase64Continuation(
-				s, payloadStart, lineStart, j, wsEnd, tokEnd, limit, prev,
-				lineContiguous, rawNextTok, nextTok, hasLineBreak, &prefixNonText,
-			) {
-				break
-			}
-		}
-		if closeDelim == 0 && len(nextTok) < len(rawNextTok) {
-			return wsEnd + len(nextTok)
-		}
-		if hasLineBreak {
-			lineStart = wsEnd
-			lineContiguous = true
-		} else {
-			lineContiguous = false
-		}
-		j = wsEnd
-	}
-	return j
+func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, prev byte) (int, bool) {
+	return scanBase64DataURIPayloadEnd3305(s, payloadStart, limit, closeDelim, prev)
 }
 
 type mimeLineTermination uint8
@@ -480,59 +388,6 @@ func unescapePercentIfNeeded(raw string) string {
 		return ""
 	}
 	return u
-}
-
-func decodeDataURIBase64Chunk(raw string) ([]byte, bool) {
-	unescaped := unescapePercentIfNeeded(raw)
-	if unescaped == "" {
-		return nil, false
-	}
-	return decodeBoundedBase64(unescaped)
-}
-
-func shouldStopUnwrappedBase64Continuation(
-	s string,
-	payloadStart, lineStart, j, wsEnd, tokEnd, limit int,
-	prev byte,
-	lineContiguous bool,
-	rawNextTok, nextTok string,
-	hasLineBreak bool,
-	prefixNonText *bool,
-) bool {
-	if *prefixNonText || j-payloadStart > 4096 {
-		return false
-	}
-	nextUnesc := unescapePercentIfNeeded(nextTok)
-	if nextUnesc == "" {
-		return false
-	}
-	allUpper := isAllUpperASCIIWord(nextUnesc)
-	hasPad := strings.ContainsRune(nextUnesc, '=')
-	nextDec, nextDecOK := decodeBoundedBase64(nextUnesc)
-	nextAuditable := nextDecOK && isValidAuditableTextBytes(nextDec)
-
-	if nextAuditable && (len(nextUnesc)%4 == 0 || hasPad || !allUpper) {
-		return false
-	}
-	if len(nextTok) == len(rawNextTok) &&
-		isValidUnwrappedBase64RunContinuation(s, tokEnd, limit, prev, nextUnesc, false) {
-		return false
-	}
-	if hasLineBreak && isStructuralMIMEWrappedContinuation(
-		s, lineStart, j, wsEnd, limit, prev, lineContiguous,
-		nextTok, nextUnesc, nextDec, nextDecOK,
-	) {
-		return false
-	}
-
-	prefixDec, prefixOK := decodeDataURIBase64Chunk(s[payloadStart:j])
-	if !prefixOK || !isValidAuditableTextBytes(prefixDec) {
-		if prefixOK && hasIrreversibleNonTextByte(prefixDec) {
-			*prefixNonText = true
-		}
-		return false
-	}
-	return true
 }
 
 func isBase64OrPercentToken(s string) bool {
