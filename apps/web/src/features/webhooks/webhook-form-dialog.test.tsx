@@ -4,10 +4,11 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 import AutomationsWebhooksTab from "@/features/routines/automations-webhooks-tab";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -16,6 +17,7 @@ import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { WebhookFormDialog } from "./webhook-form-dialog";
 import type { WebhookEndpoint } from "./webhook-queries";
 
 afterEach(() => {
@@ -85,4 +87,56 @@ it("names the Connectors destination and distinguishes edit and create switches 
   expect(
     create.getByRole("switch", { name: m.enabledFieldLabel }),
   ).toBeChecked();
+});
+
+it("renders WebhookFormDialog cleanly when room members, rooms, or agents contain null or malformed entries", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  let membersCalls = 0;
+
+  runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => {
+    membersCalls += 1;
+    return {
+      items: [
+        null,
+        undefined,
+        {},
+        { actor: null },
+        { actor: { kind: "agent" } },
+        { actor: { kind: "human", id: "human-1", display_name: "Alice" } },
+        { actor: { kind: "agent", id: "ag-1", display_name: "Ops Bot" } },
+        { actor: { kind: "agent", id: "ag-2", handle: "ops-handle" } },
+      ],
+    };
+  });
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <WebhookFormDialog
+        agents={[null as never, { displayName: "Fallback Agent", id: "ag-fb" }]}
+        api={runtime.client.api}
+        onClose={vi.fn()}
+        onCreate={vi.fn()}
+        rooms={[null as never, { id: "room-ops", name: "Ops Room" }]}
+        tenantId={tenantId}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Create inbound webhook" }),
+  );
+  fireEvent.click(dialog.getByLabelText("Target Room (optional)"));
+  fireEvent.click(await screen.findByRole("option", { name: "Ops Room" }));
+
+  await waitFor(() => expect(membersCalls).toBe(1));
+
+  fireEvent.click(dialog.getByLabelText("Target Agent (optional)"));
+  expect(await screen.findByRole("option", { name: "Ops Bot" })).toBeVisible();
+  expect(screen.getByRole("option", { name: "ops-handle" })).toBeVisible();
+  expect(screen.queryByRole("option", { name: "Alice" })).toBeNull();
 });

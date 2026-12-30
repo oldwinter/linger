@@ -8,12 +8,16 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DesktopCredentialVaultBridge } from "@/features/credential-vault/desktop-bridge";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { SecureFormDecision } from "./decision-secure-form-view";
 import type { DecisionMessageCard } from "./room-message-card-contract";
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 const owner = {
@@ -519,9 +523,12 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
       expect(bridge.submitSecureForm).toHaveBeenCalledTimes(1),
     );
 
-    // On bridge failure, secret MUST be wiped from DOM input
+    // On bridge failure, secret MUST be wiped from DOM input and raw bridge prose sanitized
     rejectFill(new Error("DOM injection failed"));
-    expect(await screen.findByText("DOM injection failed")).toBeTruthy();
+    expect(
+      await screen.findByText("Secure form fill could not complete"),
+    ).toBeTruthy();
+    expect(screen.queryByText("DOM injection failed")).toBeNull();
     expect(pinInput.value).toBe("");
 
     // Same-tick double-click quick-pick vault entry fires once
@@ -553,5 +560,183 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
     declineBtn.click();
     await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
     resolveDecline();
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes Electron IPC wrapper and Unix socket / Windows pipe paths on submitSecureForm rejection in %s",
+    async (language) => {
+      await setLanguage(language);
+      const offlineText =
+        language === "zh-CN"
+          ? zhCN.credentialVault.serviceUnavailable
+          : "Cannot reach the local service. Make sure it is running and try again.";
+      const bridge = makeMockBridge({
+        submitSecureForm: vi
+          .fn()
+          .mockRejectedValueOnce(
+            new Error(
+              "Error invoking remote method 'credential-vault.submitSecureForm': DaemonControlRequestError: connect ENOENT /synthetic/qa-host/local-service.sock",
+            ),
+          )
+          .mockRejectedValueOnce(
+            new Error(
+              "Error invoking remote method 'credential-vault.submitSecureForm': connect EPIPE \\\\.\\pipe\\linger-local-service",
+            ),
+          ),
+      });
+      const onDecision = vi.fn(async () => {});
+
+      render(
+        <SecureFormDecision
+          bridgeOverride={bridge}
+          card={makeSecureFormCard()}
+          currentActorId={owner.id}
+          messageId="msg_ipc_err"
+          onDecision={onDecision}
+        />,
+      );
+
+      const submitBtn = screen.getByRole("button", {
+        name:
+          language === "zh-CN"
+            ? zhCN.secureForm.submitAction.replace("{domain}", "erp.acme.com")
+            : "Fill directly into erp.acme.com",
+      });
+
+      for (const attempt of [1, 2]) {
+        const userInput = screen.getByLabelText<HTMLInputElement>(/Username/);
+        const passInput = screen.getByLabelText<HTMLInputElement>(/Password/);
+        fireEvent.change(userInput, { target: { value: "alice@acme.com" } });
+        fireEvent.change(passInput, { target: { value: "TopSecret!123" } });
+        fireEvent.click(submitBtn);
+
+        const alert = await screen.findByRole("alert");
+        expect(bridge.submitSecureForm).toHaveBeenCalledTimes(attempt);
+        expect(alert.textContent).toBe(offlineText);
+        expect(alert.textContent).not.toMatch(
+          /Error invoking remote method|credential-vault|DaemonControlRequestError|ENOENT|EPIPE|\/synthetic|\.sock|pipe\\/i,
+        );
+        expect(userInput.value).toBe("");
+        expect(passInput.value).toBe("");
+      }
+      expect(onDecision).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards null and malformed submitSecureForm results without raw TypeError in %s",
+    async (language) => {
+      await setLanguage(language);
+      const fallbackText =
+        language === "zh-CN"
+          ? zhCN.secureForm.failedReceipt
+          : "Secure form fill could not complete";
+      const offlineText =
+        language === "zh-CN"
+          ? zhCN.credentialVault.serviceUnavailable
+          : "Cannot reach the local service. Make sure it is running and try again.";
+      const bridge = makeMockBridge({
+        submitSecureForm: vi
+          .fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ status: "unexpected" })
+          .mockResolvedValueOnce({
+            status: "error",
+            reason: "connect ENOENT /synthetic/qa-host/local-service.sock",
+          }),
+      });
+      const onDecision = vi.fn(async () => {});
+
+      render(
+        <SecureFormDecision
+          bridgeOverride={bridge}
+          card={makeSecureFormCard()}
+          currentActorId={owner.id}
+          messageId="msg_null_res"
+          onDecision={onDecision}
+        />,
+      );
+
+      const submitBtn = screen.getByRole("button", {
+        name:
+          language === "zh-CN"
+            ? zhCN.secureForm.submitAction.replace("{domain}", "erp.acme.com")
+            : "Fill directly into erp.acme.com",
+      });
+
+      for (const expected of [fallbackText, fallbackText, offlineText]) {
+        const userInput = screen.getByLabelText<HTMLInputElement>(/Username/);
+        const passInput = screen.getByLabelText<HTMLInputElement>(/Password/);
+        fireEvent.change(userInput, { target: { value: "alice@acme.com" } });
+        fireEvent.change(passInput, { target: { value: "Secret!456" } });
+        fireEvent.click(submitBtn);
+
+        const alert = await screen.findByRole("alert");
+        expect(alert.textContent).toBe(expected);
+        expect(alert.textContent).not.toMatch(
+          /Cannot read propert|TypeError|ENOENT|\.sock|\/synthetic/i,
+        );
+        expect(userInput.value).toBe("");
+        expect(passInput.value).toBe("");
+      }
+      expect(onDecision).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves legitimate localized TeamHubError on Decline while sanitizing raw IPC or TypeError failures", async () => {
+    const onDecision = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new TeamHubError({
+          code: "CONFLICT",
+          message: "Decision already expired.",
+          status: 409,
+        }),
+      )
+      .mockRejectedValueOnce(
+        new Error(
+          "Error invoking remote method 'credential-vault.decline': connect ENOENT /synthetic/qa-host/local-service.sock",
+        ),
+      )
+      .mockRejectedValueOnce(
+        new TypeError("Cannot read properties of null (reading 'status')"),
+      );
+
+    render(
+      <SecureFormDecision
+        bridgeOverride={makeMockBridge()}
+        card={makeSecureFormCard()}
+        currentActorId={owner.id}
+        messageId="msg_decline_err"
+        onDecision={onDecision}
+      />,
+    );
+
+    const declineBtn = screen.getByRole("button", { name: "Decline" });
+
+    fireEvent.click(declineBtn);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Decision already expired.",
+    );
+
+    fireEvent.click(declineBtn);
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Cannot reach the local service. Make sure it is running and try again.",
+      ),
+    );
+    expect(screen.getByRole("alert").textContent).not.toMatch(
+      /Error invoking remote method|ENOENT|\/synthetic|\.sock/,
+    );
+
+    fireEvent.click(declineBtn);
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Secure form fill could not complete",
+      ),
+    );
+    expect(screen.getByRole("alert").textContent).not.toMatch(
+      /Cannot read properties|TypeError/,
+    );
   });
 });

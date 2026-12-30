@@ -88,10 +88,18 @@ export function useRoomQueuedMessages({
   }, [canQuery, queryClient, roomId, runStatusesSignature, tenantId]);
 
   const activeRoomRef = useRef(roomId);
+  const pendingIdsRef = useRef<Set<string>>(new Set());
   const [pendingActionByMessageId, setPendingActionByMessageId] = useState<
     Readonly<Record<string, QueuedMessagePendingAction>>
   >({});
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const pendingIds = pendingIdsRef.current;
+    return () => {
+      pendingIds.clear();
+    };
+  }, []);
 
   useEffect(() => {
     activeRoomRef.current = roomId;
@@ -138,6 +146,9 @@ export function useRoomQueuedMessages({
     async (messageId: string) => {
       const targetRoomId = roomId;
       if (!targetRoomId) return;
+      const lockKey = `${targetRoomId}:${messageId}`;
+      if (pendingIdsRef.current.has(lockKey)) return;
+      pendingIdsRef.current.add(lockKey);
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -171,6 +182,7 @@ export function useRoomQueuedMessages({
           );
         }
       } finally {
+        pendingIdsRef.current.delete(lockKey);
         if (activeRoomRef.current === targetRoomId) {
           setPendingActionByMessageId((prev) => {
             if (!(messageId in prev)) return prev;
@@ -188,6 +200,9 @@ export function useRoomQueuedMessages({
     async (messageId: string): Promise<QueuedMessageCancelOutcome> => {
       const targetRoomId = roomId;
       if (!targetRoomId) return "failed";
+      const lockKey = `${targetRoomId}:${messageId}`;
+      if (pendingIdsRef.current.has(lockKey)) return "failed";
+      pendingIdsRef.current.add(lockKey);
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -239,6 +254,7 @@ export function useRoomQueuedMessages({
         );
         return "failed";
       } finally {
+        pendingIdsRef.current.delete(lockKey);
         if (activeRoomRef.current === targetRoomId) {
           setPendingActionByMessageId((prev) => {
             if (!(messageId in prev)) return prev;

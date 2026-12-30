@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   useIsMutating,
   useMutation,
@@ -83,6 +83,20 @@ function CompactionControls({
       : undefined;
   const room = sideChatId ?? roomId;
   const agent = entry.agent_actor_id;
+  const scopeKey = `${tenantId}:${room}:${agent}`;
+  const inFlightScopesRef = useRef<Set<string>>(new Set());
+  const activeLockScopeRef = useRef<string | null>(null);
+  const lockTokenRef = useRef(0);
+  useEffect(() => {
+    const inFlightScopes = inFlightScopesRef.current;
+    return () => {
+      lockTokenRef.current += 1;
+      inFlightScopes.delete(scopeKey);
+      if (activeLockScopeRef.current === scopeKey) {
+        activeLockScopeRef.current = null;
+      }
+    };
+  }, [scopeKey]);
   const runtime = entry.runtime_type;
   const pi = runtime === "pi";
   const available = supported.has(runtime ?? "");
@@ -140,11 +154,45 @@ function CompactionControls({
           : []),
       ]);
     },
+    onSettled: () => {
+      if (activeLockScopeRef.current) {
+        inFlightScopesRef.current.delete(activeLockScopeRef.current);
+        activeLockScopeRef.current = null;
+      }
+    },
   });
   const status = update.data?.status;
   const paused = pi && until > expired && until > Date.now();
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
+  function triggerUpdate(target: Preset | "compact") {
+    if (disabled || inFlightScopesRef.current.has(scopeKey)) return;
+    if (
+      target !== "compact" &&
+      (!canSet || inspectingThreshold || selected === target)
+    ) {
+      return;
+    }
+    const lockedScope = scopeKey;
+    const token = lockTokenRef.current + 1;
+    lockTokenRef.current = token;
+    inFlightScopesRef.current.add(lockedScope);
+    activeLockScopeRef.current = lockedScope;
+    const release = () => {
+      if (lockTokenRef.current === token) {
+        inFlightScopesRef.current.delete(lockedScope);
+        if (activeLockScopeRef.current === lockedScope) {
+          activeLockScopeRef.current = null;
+        }
+      }
+    };
+    try {
+      update.mutate(target, { onSettled: release });
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
   function feedback() {
     if (!available) return t(m.unsupported);
     if (status === "unsupported")
@@ -199,9 +247,7 @@ function CompactionControls({
                     : "text-muted-foreground enabled:hover:text-foreground",
                 )}
                 disabled={disabled || !canSet || inspectingThreshold}
-                onClick={() => {
-                  if (!disabled && selected !== value) update.mutate(value);
-                }}
+                onClick={() => triggerUpdate(value)}
               >
                 {value ? t(m.percent, { value }) : t(m.automatic)}
               </button>
@@ -223,9 +269,7 @@ function CompactionControls({
         type="button"
         disabled={disabled}
         className="h-8 w-full rounded-lg bg-foreground px-3 text-xs font-medium text-background enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-        onClick={() => {
-          if (!disabled) update.mutate("compact");
-        }}
+        onClick={() => triggerUpdate("compact")}
       >
         {pending
           ? t(update.variables === "compact" ? m.compacting : m.saving)

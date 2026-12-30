@@ -22,20 +22,54 @@ function isNonArrayObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function finiteNonNegativeCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
 /** Filters malformed/null entries from Local Vault list payloads. */
 export function filterLocalVaultStatuses(
-  items: readonly unknown[] | null | undefined,
+  items: unknown,
 ): readonly LocalVaultStatus[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is LocalVaultStatus =>
-      isNonArrayObject(item) && typeof item.vault_id === "string",
-  );
+  return items
+    .filter(
+      (item): item is LocalVaultStatus =>
+        isNonArrayObject(item) &&
+        typeof item.vault_id === "string" &&
+        item.vault_id.trim().length > 0,
+    )
+    .map((item) => ({
+      ...item,
+      label: typeof item.label === "string" ? item.label : "",
+      vault_name: typeof item.vault_name === "string" ? item.vault_name : "",
+      note_count: finiteNonNegativeCount(item.note_count),
+      chunk_count: finiteNonNegativeCount(item.chunk_count),
+      link_count: finiteNonNegativeCount(item.link_count),
+      tag_count: finiteNonNegativeCount(item.tag_count),
+      index_size_bytes: finiteNonNegativeCount(item.index_size_bytes),
+    }));
+}
+
+function normalizeLocalVaultSearchResult(
+  raw: unknown,
+  fallbackQuery: string,
+): LocalVaultSearchResult {
+  const record = isNonArrayObject(raw) ? raw : null;
+  const hits = filterLocalVaultSearchHits(record?.hits);
+  return {
+    ...(record as Partial<LocalVaultSearchResult>),
+    query: typeof record?.query === "string" ? record.query : fallbackQuery,
+    total_hits: finiteNonNegativeCount(record?.total_hits),
+    duration_ms: finiteNonNegativeCount(record?.duration_ms),
+    hits,
+  };
 }
 
 /** Filters malformed/null entries from Local Vault search hit payloads. */
 export function filterLocalVaultSearchHits(
-  hits: readonly unknown[] | null | undefined,
+  hits: unknown,
 ): readonly LocalVaultSearchHit[] {
   if (!Array.isArray(hits)) return [];
   return hits.filter(
@@ -45,7 +79,7 @@ export function filterLocalVaultSearchHits(
 }
 
 function filterLocalVaultReindexItems(
-  items: readonly unknown[] | null | undefined,
+  items: unknown,
 ): readonly LocalVaultReindexItem[] {
   if (!Array.isArray(items)) return [];
   return items.filter(
@@ -55,7 +89,7 @@ function filterLocalVaultReindexItems(
 }
 
 function filterHelperKnowledgeSources(
-  items: readonly unknown[] | null | undefined,
+  items: unknown,
 ): readonly HelperKnowledgeSourceEntry[] {
   if (!Array.isArray(items)) return [];
   return items.filter(
@@ -122,11 +156,12 @@ export async function listMountedLocalVaults(params: {
       },
     ),
   );
+  const record = isNonArrayObject(view) ? view : null;
   return {
     source: "remote",
-    online: view.online,
-    supported: view.supported ?? true,
-    items: filterLocalVaultStatuses(view?.items),
+    online: Boolean(record?.online),
+    supported: typeof record?.supported === "boolean" ? record.supported : true,
+    items: filterLocalVaultStatuses(record?.items),
   };
 }
 
@@ -150,10 +185,7 @@ export async function searchMountedLocalVaults(params: {
       ...(params.tags && params.tags.length > 0 ? { tags: params.tags } : {}),
       ...(params.limit ? { limit: params.limit } : {}),
     });
-    return {
-      ...res,
-      hits: filterLocalVaultSearchHits(res?.hits),
-    };
+    return normalizeLocalVaultSearchResult(res, params.query);
   }
   if (!params.computerId) {
     return { query: params.query, total_hits: 0, duration_ms: 0, hits: [] };
@@ -180,10 +212,7 @@ export async function searchMountedLocalVaults(params: {
       },
     ),
   );
-  return {
-    ...res,
-    hits: filterLocalVaultSearchHits(res?.hits),
-  };
+  return normalizeLocalVaultSearchResult(res, params.query);
 }
 
 export async function reindexMountedLocalVault(params: {
@@ -220,7 +249,8 @@ export async function reindexMountedLocalVault(params: {
       },
     ),
   );
-  return filterLocalVaultReindexItems(res?.results);
+  const record = isNonArrayObject(res) ? res : null;
+  return filterLocalVaultReindexItems(record?.results);
 }
 
 export async function updateMountedLocalVaultAccess(params: {
@@ -290,7 +320,8 @@ export async function listHelperKnowledgeSources(params: {
       },
     ),
   );
-  return filterHelperKnowledgeSources(res?.items);
+  const record = isNonArrayObject(res) ? res : null;
+  return filterHelperKnowledgeSources(record?.items);
 }
 
 export async function attachLocalVaultToHelper(params: {
@@ -329,7 +360,7 @@ export async function attachLocalVaultToHelper(params: {
             ...(params.vault.writable_subpath
               ? { writable_subpath: params.vault.writable_subpath }
               : {}),
-            note_count: params.vault.note_count,
+            note_count: finiteNonNegativeCount(params.vault.note_count),
             ...(params.vault.indexed_at
               ? { indexed_at: params.vault.indexed_at }
               : {}),

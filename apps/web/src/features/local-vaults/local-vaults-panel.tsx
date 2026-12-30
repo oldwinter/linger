@@ -49,6 +49,12 @@ import {
 export const localVaultsQueryKey = (tenantId: string, computerId?: string) =>
   ["local-vaults", tenantId, computerId ?? "desktop"] as const;
 
+function safeVaultStatCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
 function indexInstant(value: string | undefined) {
   if (typeof value !== "string") return null;
   const date =
@@ -228,8 +234,13 @@ function LocalVaultsPanelBody({
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
-      const res = await desktop.unmount(vaultId);
-      if (!res.ok) {
+      const res: unknown = await desktop.unmount(vaultId);
+      if (
+        !res ||
+        typeof res !== "object" ||
+        Array.isArray(res) ||
+        !(res as { readonly ok?: unknown }).ok
+      ) {
         if (!mountedRef.current) return;
         setActionError(formatActionError(res, t, t(m.unmountFailed)));
       } else {
@@ -448,7 +459,7 @@ function LocalVaultsPanelBody({
       ) : (
         <div className="space-y-3" data-local-vault-cards="true">
           {vaults.map((vault) => {
-            const vaultName = vault.label || vault.vault_name;
+            const vaultName = vault.label || vault.vault_name || vault.vault_id;
             const isHighlighted = highlightedVaultId === vault.vault_id;
             const indexedAt = indexInstant(vault.indexed_at);
             const isBusy = busyVaultId === vault.vault_id;
@@ -543,13 +554,19 @@ function LocalVaultsPanelBody({
 
                     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
                       <span>
-                        {t(m.noteCountLabel, { count: vault.note_count })}
+                        {t(m.noteCountLabel, {
+                          count: safeVaultStatCount(vault.note_count),
+                        })}
                       </span>
                       <span>
-                        {t(m.wikilinkCountLabel, { count: vault.link_count })}
+                        {t(m.wikilinkCountLabel, {
+                          count: safeVaultStatCount(vault.link_count),
+                        })}
                       </span>
                       <span>
-                        {t(m.tagCountLabel, { count: vault.tag_count })}
+                        {t(m.tagCountLabel, {
+                          count: safeVaultStatCount(vault.tag_count),
+                        })}
                       </span>
                       {indexedAt ? (
                         <time

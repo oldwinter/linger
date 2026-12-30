@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
 import uxA11yW2ZhCN from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
+import uxResilienceSecurityZhCN from "@/i18n/locales/lingerx/ux-resilience-security.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type {
@@ -592,4 +593,156 @@ describe("LocalCredentialVaultSection", () => {
       expect(blankCancel.getAttribute("aria-label")).toBeNull();
     },
   );
+
+  it.each(["en", "zh-CN"] as const)(
+    "handles null and malformed bridge.save() results inside try without crashing Settings in %s",
+    async (language) => {
+      await setLanguage(language);
+      const expectedError =
+        language === "zh-CN"
+          ? uxResilienceSecurityZhCN.uxResilienceSecurity
+              .vaultSaveFailedFallback
+          : "Could not save this entry. Your typed values were kept so you can try again.";
+      const bridge = makeBridge();
+      vi.mocked(bridge.save)
+        .mockResolvedValueOnce(null as never)
+        .mockResolvedValueOnce({ vault_ref: "   " } as never);
+
+      render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+      expect(await screen.findByText("ERP Production")).toBeVisible();
+
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "zh-CN" ? zhCN.credentialVault.addEntry : "Add entry",
+        }),
+      );
+      const dialog = within(screen.getByRole("dialog"));
+      fireEvent.change(
+        dialog.getByLabelText(
+          language === "zh-CN" ? zhCN.credentialVault.labelTitle : "Entry name",
+        ),
+        { target: { value: "Null Return Entry" } },
+      );
+      fireEvent.change(
+        dialog.getByLabelText(
+          language === "zh-CN"
+            ? new RegExp(`^${zhCN.credentialVault.labelDomains}`)
+            : /^Bound site domains/,
+        ),
+        { target: { value: "null-return.example.com" } },
+      );
+      const passwordInput = dialog.getByLabelText<HTMLInputElement>(
+        language === "zh-CN" ? zhCN.credentialVault.labelPassword : "Password",
+      );
+      fireEvent.change(passwordInput, { target: { value: "KeepMeSafe!99" } });
+
+      const saveBtn = dialog.getByRole("button", {
+        name:
+          language === "zh-CN"
+            ? zhCN.credentialVault.saveAction
+            : "Save encrypted",
+      });
+
+      for (const attempt of [1, 2]) {
+        fireEvent.click(saveBtn);
+        const alert = await dialog.findByRole("alert");
+        expect(bridge.save).toHaveBeenCalledTimes(attempt);
+        expect(alert.textContent).toBe(expectedError);
+        expect(alert.textContent).not.toMatch(/Cannot read propert|TypeError/i);
+        expect(passwordInput.value).toBe("KeepMeSafe!99");
+      }
+      expect(screen.getByText("ERP Production")).toBeVisible();
+    },
+  );
+
+  it("deduplicates same-tick double-click on Retry via synchronous useRef lock and unlocks cleanly after settlement", async () => {
+    const bridge = makeBridge();
+    let resolveStatus!: (v: Awaited<ReturnType<typeof bridge.status>>) => void;
+    let resolveList!: (v: Awaited<ReturnType<typeof bridge.list>>) => void;
+
+    vi.mocked(bridge.list).mockRejectedValueOnce(
+      new Error("connect ENOENT /synthetic/qa-host/local-service.sock"),
+    );
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByRole("alert");
+    const statusBefore = vi.mocked(bridge.status).mock.calls.length;
+    const listBefore = vi.mocked(bridge.list).mock.calls.length;
+
+    vi.mocked(bridge.status).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+    );
+    vi.mocked(bridge.list).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+
+    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    retryBtn.click();
+    retryBtn.click();
+
+    await waitFor(() => {
+      expect(vi.mocked(bridge.status).mock.calls.length - statusBefore).toBe(1);
+      expect(vi.mocked(bridge.list).mock.calls.length - listBefore).toBe(1);
+    });
+
+    resolveStatus({
+      available: true,
+      storageBackend: "safe_storage",
+      locked: false,
+      entryCount: 3,
+    });
+    resolveList(makeEntries());
+
+    expect(await screen.findByText("ERP Production")).toBeVisible();
+    expect(vi.mocked(bridge.status).mock.calls.length - statusBefore).toBe(1);
+    expect(vi.mocked(bridge.list).mock.calls.length - listBefore).toBe(1);
+  });
+
+  it("tolerates null or refused status, reveal, delete, and clearAll bridge responses without crashing", async () => {
+    const bridge = makeBridge();
+    vi.mocked(bridge.status).mockResolvedValueOnce(null as never);
+    vi.mocked(bridge.reveal).mockResolvedValueOnce(null as never);
+    vi.mocked(bridge.delete).mockResolvedValueOnce({ ok: false });
+    vi.mocked(bridge.clearAll).mockResolvedValueOnce({
+      ok: false,
+      removedCount: 0,
+    });
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    expect(await screen.findByText("ERP Production")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not complete the vault action. Please try again.",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete ERP Production" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm delete ERP Production" }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not complete the vault action. Please try again.",
+    );
+    expect(screen.getByText("ERP Production")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear vault" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete everything" }));
+    expect(
+      await screen.findByText(
+        "Could not complete the vault action. Please try again.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("ERP Production")).toBeVisible();
+  });
 });

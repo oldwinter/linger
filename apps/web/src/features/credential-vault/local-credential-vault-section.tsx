@@ -39,32 +39,16 @@ import {
   type CredentialVaultStatus,
   type DesktopCredentialVaultBridge,
 } from "./desktop-bridge";
+import { vaultErrorMessage } from "./vault-error";
+import {
+  isBridgeActionRefused,
+  isValidSavedVaultEntry,
+  normalizeRevealedSecret,
+  normalizeVaultEntries,
+  normalizeVaultStatus,
+} from "./vault-normalize";
 
 const AUTO_HIDE_REVEALED_MS = 30_000;
-
-function vaultErrorMessage(
-  cause: unknown,
-  fallback: Message<string> = m.actionError,
-) {
-  const detail = cause && typeof cause === "object" ? cause : null;
-  if (detail && "kind" in detail && detail.kind === "daemon_offline") {
-    return m.serviceUnavailable;
-  }
-  // Electron may preserve only the errno in the wrapped message. Never
-  // display bridge text itself: even an unknown failure can contain paths.
-  const values = [
-    detail && "code" in detail && detail.code,
-    detail && "errnoCode" in detail && detail.errnoCode,
-    detail && "message" in detail ? detail.message : cause,
-  ];
-  return values.some(
-    (value) =>
-      typeof value === "string" &&
-      /\b(?:ENOENT|ECONNREFUSED|ENOTSOCK)\b/u.test(value),
-  )
-    ? m.serviceUnavailable
-    : fallback;
-}
 
 export interface LocalCredentialVaultSectionProps {
   /** Optional injected bridge for unit tests. */
@@ -131,30 +115,6 @@ function contactFieldLabel(key: string, t: ReturnType<typeof useT>): string {
   return key;
 }
 
-function normalizeVaultEntries(
-  raw: unknown,
-): readonly CredentialVaultEntrySummary[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter(
-      (entry): entry is CredentialVaultEntrySummary =>
-        Boolean(entry) &&
-        typeof entry === "object" &&
-        typeof (entry as Partial<CredentialVaultEntrySummary>).vault_ref ===
-          "string",
-    )
-    .map((entry) => ({
-      ...entry,
-      title: typeof entry.title === "string" ? entry.title : "",
-      domains: Array.isArray(entry.domains)
-        ? entry.domains.filter((d): d is string => typeof d === "string")
-        : [],
-      tags: Array.isArray(entry.tags)
-        ? entry.tags.filter((tag): tag is string => typeof tag === "string")
-        : undefined,
-    }));
-}
-
 export function LocalCredentialVaultSection({
   bridgeOverride,
   highlight = false,
@@ -198,30 +158,56 @@ export function LocalCredentialVaultSection({
   const [confirmDeleteRef, setConfirmDeleteRef] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [mutating, setMutating] = useState(false);
+  const mountedRef = useRef(true);
+  const loadingRef = useRef(false);
+  const loadSeqRef = useRef(0);
   const revealingIdsRef = useRef<Set<string>>(new Set());
   const openingEditRef = useRef(false);
   const mutatingRef = useRef(false);
+  const inFlightSaveRef = useRef<Promise<CredentialVaultEntrySummary> | null>(
+    null,
+  );
 
-  const loadVault = useCallback(async () => {
-    if (!bridge) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const [st, list] = await Promise.all([bridge.status(), bridge.list()]);
-      setStatus(st ?? null);
-      setEntries(normalizeVaultEntries(list));
-    } catch (cause) {
-      setError(vaultErrorMessage(cause, m.loadError));
-    } finally {
-      setLoading(false);
-    }
-  }, [bridge]);
+  const loadVault = useCallback(
+    async (options?: { readonly force?: boolean }) => {
+      if (!bridge) {
+        loadSeqRef.current += 1;
+        loadingRef.current = false;
+        setLoading(false);
+        return;
+      }
+      if (loadingRef.current && !options?.force) return;
+      loadingRef.current = true;
+      const seq = loadSeqRef.current + 1;
+      loadSeqRef.current = seq;
+      setLoading(true);
+      setError(null);
+      try {
+        const [st, list] = await Promise.all([bridge.status(), bridge.list()]);
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setStatus(normalizeVaultStatus(st));
+        setEntries(normalizeVaultEntries(list));
+      } catch (cause) {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setError(vaultErrorMessage(cause, m.loadError));
+      } finally {
+        if (loadSeqRef.current === seq) {
+          loadingRef.current = false;
+        }
+        setLoading(loadingRef.current);
+      }
+    },
+    [bridge],
+  );
 
   useEffect(() => {
-    void loadVault();
+    mountedRef.current = true;
+    void loadVault({ force: true });
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      loadingRef.current = false;
+    };
   }, [loadVault]);
 
   useEffect(() => {
@@ -295,20 +281,28 @@ export function LocalCredentialVaultSection({
     setRevealingRef(vaultRef);
     setError(null);
     try {
-      const secret = await bridge.reveal(vaultRef);
-      if (secret && typeof secret === "object") {
+      const rawSecret: unknown = await bridge.reveal(vaultRef);
+      if (!mountedRef.current) return;
+      const secret = normalizeRevealedSecret(rawSecret);
+      if (secret) {
         const revealedAt = Date.now();
         setTotpNowMs(revealedAt);
         setRevealed((prev) => ({
           ...prev,
           [vaultRef]: { secret, revealedAt },
         }));
+      } else {
+        setError(vaultErrorMessage(rawSecret, m.actionError));
       }
     } catch (cause) {
-      setError(vaultErrorMessage(cause));
+      if (mountedRef.current) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       revealingIdsRef.current.delete(vaultRef);
-      setRevealingRef((current) => (current === vaultRef ? null : current));
+      if (mountedRef.current) {
+        setRevealingRef((current) => (current === vaultRef ? null : current));
+      }
     }
   }
 
@@ -317,12 +311,15 @@ export function LocalCredentialVaultSection({
     openingEditRef.current = true;
     setError(null);
     try {
-      const secret = await bridge.reveal(entry.vault_ref);
-      setEditingSecret(secret ?? null);
+      const rawSecret: unknown = await bridge.reveal(entry.vault_ref);
+      if (!mountedRef.current) return;
+      setEditingSecret(normalizeRevealedSecret(rawSecret));
       setEditingEntry(entry);
       setDialogOpen(true);
     } catch (cause) {
-      setError(vaultErrorMessage(cause));
+      if (mountedRef.current) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       openingEditRef.current = false;
     }
@@ -330,25 +327,45 @@ export function LocalCredentialVaultSection({
 
   async function handleSaveEntry(input: CredentialVaultSaveInput) {
     if (!bridge) throw new Error(t(m.serviceUnavailable));
-    let saved: CredentialVaultEntrySummary;
+    if (inFlightSaveRef.current) return inFlightSaveRef.current;
+    const task = (async () => {
+      let saved: CredentialVaultEntrySummary;
+      try {
+        const candidate: unknown = await bridge.save(input);
+        if (!isValidSavedVaultEntry(candidate)) {
+          throw new Error(
+            t(vaultErrorMessage(candidate, uxr.vaultSaveFailedFallback)),
+          );
+        }
+        saved = candidate;
+      } catch (cause) {
+        throw new Error(
+          t(vaultErrorMessage(cause, uxr.vaultSaveFailedFallback)),
+          {
+            cause,
+          },
+        );
+      }
+      const savedRef = saved.vault_ref;
+      if (mountedRef.current) {
+        setRevealed((prev) => {
+          if (!prev[savedRef]) return prev;
+          const next = { ...prev };
+          delete next[savedRef];
+          return next;
+        });
+      }
+      await loadVault({ force: true });
+      return saved;
+    })();
+    inFlightSaveRef.current = task;
     try {
-      saved = await bridge.save(input);
-    } catch (cause) {
-      throw new Error(
-        t(vaultErrorMessage(cause, uxr.vaultSaveFailedFallback)),
-        {
-          cause,
-        },
-      );
+      return await task;
+    } finally {
+      if (inFlightSaveRef.current === task) {
+        inFlightSaveRef.current = null;
+      }
     }
-    setRevealed((prev) => {
-      if (!prev[saved.vault_ref]) return prev;
-      const next = { ...prev };
-      delete next[saved.vault_ref];
-      return next;
-    });
-    await loadVault();
-    return saved;
   }
 
   async function handleDelete(vaultRef: string) {
@@ -357,19 +374,28 @@ export function LocalCredentialVaultSection({
     setMutating(true);
     setError(null);
     try {
-      await bridge.delete(vaultRef);
+      const result: unknown = await bridge.delete(vaultRef);
+      if (!mountedRef.current) return;
+      if (isBridgeActionRefused(result)) {
+        setError(vaultErrorMessage(result, m.actionError));
+        return;
+      }
       setConfirmDeleteRef(null);
       setRevealed((prev) => {
         const next = { ...prev };
         delete next[vaultRef];
         return next;
       });
-      await loadVault();
+      await loadVault({ force: true });
     } catch (cause) {
-      setError(vaultErrorMessage(cause));
+      if (mountedRef.current) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       mutatingRef.current = false;
-      setMutating(false);
+      if (mountedRef.current) {
+        setMutating(false);
+      }
     }
   }
 
@@ -379,15 +405,24 @@ export function LocalCredentialVaultSection({
     setMutating(true);
     setError(null);
     try {
-      await bridge.clearAll();
+      const result: unknown = await bridge.clearAll();
+      if (!mountedRef.current) return;
+      if (isBridgeActionRefused(result)) {
+        setError(vaultErrorMessage(result, m.actionError));
+        return;
+      }
       setConfirmClearAll(false);
       setRevealed({});
-      await loadVault();
+      await loadVault({ force: true });
     } catch (cause) {
-      setError(vaultErrorMessage(cause));
+      if (mountedRef.current) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       mutatingRef.current = false;
-      setMutating(false);
+      if (mountedRef.current) {
+        setMutating(false);
+      }
     }
   }
 
@@ -499,6 +534,7 @@ export function LocalCredentialVaultSection({
             <div className="flex items-center justify-between gap-2">
               <FormFeedback tone="danger">{t(error)}</FormFeedback>
               <Button
+                disabled={loading}
                 onClick={() => void loadVault()}
                 size="compact"
                 tone="secondary"

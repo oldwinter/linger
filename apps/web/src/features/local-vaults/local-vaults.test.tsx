@@ -19,6 +19,12 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
+import {
+  listHelperKnowledgeSources,
+  listMountedLocalVaults,
+  reindexMountedLocalVault,
+  searchMountedLocalVaults,
+} from "./api";
 import { DeepLinkAskBanner } from "./deep-link-ask-banner";
 import { DeepLinkShellBridge } from "./deep-link-bridge";
 import {
@@ -1564,5 +1570,165 @@ describe("Local vault search scope", () => {
     );
     expect(screen.getByRole("article")).toHaveTextContent(hit.rel_path);
     expect(screen.queryByText(zhCN.localVaults.searchEmpty)).toBeNull();
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "defaults omitted, null, NaN, and negative vault stats to 0 without leaking literal {count} in %s",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const fakeApi = {
+        GET: vi.fn().mockResolvedValue({
+          data: {
+            online: true,
+            supported: true,
+            items: [
+              {
+                vault_id: "lvlt_omitted_stats",
+                label: "Sparse Vault",
+                vault_name: "Sparse Vault",
+                is_obsidian_vault: true,
+                access_mode: "read_only",
+                status: "ready",
+                note_count: undefined,
+                link_count: null,
+                tag_count: Number.NaN,
+              },
+            ],
+          },
+          response: new Response(null, { status: 200 }),
+        }),
+        POST: vi.fn(),
+        PATCH: vi.fn(),
+        DELETE: vi.fn(),
+      };
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider
+            runtime={
+              {
+                client: { api: fakeApi },
+                events: { subscribe: vi.fn(() => () => undefined) },
+                runStatuses: { subscribe: vi.fn(() => () => undefined) },
+              } as never
+            }
+          >
+            <LocalVaultsPanel computerId="comp-1" tenantId="ten_1" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const card = await screen.findByRole("article", { name: "Sparse Vault" });
+      expect(card.textContent).not.toContain("{count}");
+      expect(card.textContent).toContain(
+        zh
+          ? zhCN.localVaults.noteCountLabel.other.replace("{count}", "0")
+          : "0 notes",
+      );
+      expect(card.textContent).toContain(
+        zh
+          ? zhCN.localVaults.wikilinkCountLabel.other.replace("{count}", "0")
+          : "0 wikilinks",
+      );
+      expect(card.textContent).toContain(
+        zh
+          ? zhCN.localVaults.tagCountLabel.other.replace("{count}", "0")
+          : "0 tags",
+      );
+    },
+  );
+
+  it("handles 200 OK JSON null across LocalVaultsPanel and local-vaults api helpers without raw TypeError", async () => {
+    const nullApi = {
+      GET: vi.fn().mockResolvedValue({
+        data: null,
+        response: new Response("null", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      }),
+      POST: vi.fn().mockResolvedValue({
+        data: null,
+        response: new Response("null", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      }),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    const listResult = await listMountedLocalVaults({
+      client: nullApi as never,
+      computerId: "comp-1",
+      tenantId: "ten_1",
+    });
+    expect(listResult).toEqual({
+      items: [],
+      online: false,
+      source: "remote",
+      supported: true,
+    });
+
+    const searchResult = await searchMountedLocalVaults({
+      client: nullApi as never,
+      computerId: "comp-1",
+      query: "architecture",
+      tenantId: "ten_1",
+    });
+    expect(searchResult).toEqual({
+      duration_ms: 0,
+      hits: [],
+      query: "architecture",
+      total_hits: 0,
+    });
+
+    expect(
+      await reindexMountedLocalVault({
+        client: nullApi as never,
+        computerId: "comp-1",
+        tenantId: "ten_1",
+      }),
+    ).toEqual([]);
+    expect(
+      await listHelperKnowledgeSources({
+        agentId: "ag-1",
+        client: nullApi as never,
+        tenantId: "ten_1",
+      }),
+    ).toEqual([]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider
+          runtime={
+            {
+              client: { api: nullApi },
+              events: { subscribe: vi.fn(() => () => undefined) },
+              runStatuses: { subscribe: vi.fn(() => () => undefined) },
+            } as never
+          }
+        >
+          <LocalVaultsPanel computerId="comp-1" tenantId="ten_1" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-local-vaults-offline="true"]'),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByText(/Cannot read properties of null/i)).toBeNull();
+    expect(
+      document.querySelector('[data-local-vaults-error="true"]'),
+    ).toBeNull();
   });
 });

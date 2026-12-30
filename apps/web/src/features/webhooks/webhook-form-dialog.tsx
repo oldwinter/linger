@@ -94,15 +94,19 @@ export function WebhookFormDialog({
   const subjectFromId = useId();
   const containsId = useId();
 
-  const [name, setName] = useState(editing?.name ?? "");
+  const [name, setName] = useState(
+    typeof editing?.name === "string" ? editing.name : "",
+  );
   const [adapter, setAdapter] = useState<WebhookAdapter>(
-    editing?.adapter ?? "github",
+    editing?.adapter && WEBHOOK_ADAPTERS.includes(editing.adapter)
+      ? editing.adapter
+      : "github",
   );
   const [targetRoomId, setTargetRoomId] = useState(
-    editing?.target_room_id ?? "",
+    typeof editing?.target_room_id === "string" ? editing.target_room_id : "",
   );
   const [targetAgentId, setTargetAgentId] = useState(
-    editing?.target_agent_id ?? "",
+    typeof editing?.target_agent_id === "string" ? editing.target_agent_id : "",
   );
   const [rateLimitText, setRateLimitText] = useState(
     String(editing?.rate_limit_per_hour ?? DEFAULT_RATE_LIMIT_PER_HOUR),
@@ -115,19 +119,71 @@ export function WebhookFormDialog({
         : undefined,
     ),
   );
-  const [pickText, setPickText] = useState(
-    () =>
-      (Array.isArray(editing?.filters?.pick)
-        ? editing.filters.pick.join(", ")
-        : "") ?? "",
+  const [pickText, setPickText] = useState(() =>
+    Array.isArray(editing?.filters?.pick)
+      ? editing.filters.pick
+          .filter((entry): entry is string => typeof entry === "string")
+          .join(", ")
+      : "",
   );
   const [subjectFrom, setSubjectFrom] = useState(
-    editing?.filters?.subject_from ?? "",
+    typeof editing?.filters?.subject_from === "string"
+      ? editing.filters.subject_from
+      : "",
   );
   const [containsText, setContainsText] = useState(
-    editing?.filters?.contains ?? "",
+    typeof editing?.filters?.contains === "string"
+      ? editing.filters.contains
+      : "",
   );
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const safeRooms = useMemo<readonly WebhookRoomOption[]>(() => {
+    if (!Array.isArray(rooms)) return [];
+    const normalized: WebhookRoomOption[] = [];
+    for (const room of rooms) {
+      if (
+        !room ||
+        typeof room !== "object" ||
+        typeof room.id !== "string" ||
+        room.id.trim().length === 0
+      ) {
+        continue;
+      }
+      normalized.push({
+        id: room.id,
+        name:
+          typeof room.name === "string" && room.name.trim().length > 0
+            ? room.name
+            : room.id,
+      });
+    }
+    return normalized;
+  }, [rooms]);
+
+  const safeAgents = useMemo<readonly WebhookAgentOption[]>(() => {
+    if (!Array.isArray(agents)) return [];
+    const normalized: WebhookAgentOption[] = [];
+    for (const agent of agents) {
+      if (
+        !agent ||
+        typeof agent !== "object" ||
+        typeof agent.id !== "string" ||
+        agent.id.trim().length === 0
+      ) {
+        continue;
+      }
+      normalized.push({
+        displayName:
+          typeof agent.displayName === "string" &&
+          agent.displayName.trim().length > 0
+            ? agent.displayName
+            : agent.id,
+        id: agent.id,
+      });
+    }
+    return normalized;
+  }, [agents]);
 
   const roomMembersQuery = useQuery({
     enabled: targetRoomId.length > 0,
@@ -143,24 +199,48 @@ export function WebhookFormDialog({
   });
 
   const selectableAgents = useMemo<readonly WebhookAgentOption[]>(() => {
-    if (!targetRoomId) return agents;
+    if (!targetRoomId) return safeAgents;
     const members = roomMembersQuery.data?.items;
-    if (!Array.isArray(members)) return agents;
-    const roomAgents = members
-      .filter((member) => member.actor.kind === "agent")
-      .map((member) => ({
-        displayName: member.actor.display_name,
-        id: member.actor.id,
-      }));
+    if (!Array.isArray(members)) return safeAgents;
+    const roomAgents: WebhookAgentOption[] = [];
+    for (const member of members) {
+      if (
+        !member ||
+        typeof member !== "object" ||
+        !member.actor ||
+        typeof member.actor !== "object" ||
+        member.actor.kind !== "agent" ||
+        typeof member.actor.id !== "string" ||
+        member.actor.id.trim().length === 0
+      ) {
+        continue;
+      }
+      const actor = member.actor as {
+        readonly id: string;
+        readonly display_name?: unknown;
+        readonly handle?: unknown;
+      };
+      const displayName =
+        typeof actor.display_name === "string" &&
+        actor.display_name.trim().length > 0
+          ? actor.display_name
+          : typeof actor.handle === "string" && actor.handle.trim().length > 0
+            ? actor.handle
+            : actor.id;
+      roomAgents.push({
+        displayName,
+        id: actor.id,
+      });
+    }
     if (
       targetAgentId &&
       !roomAgents.some((agent) => agent.id === targetAgentId)
     ) {
-      const existing = agents.find((agent) => agent.id === targetAgentId);
+      const existing = safeAgents.find((agent) => agent.id === targetAgentId);
       if (existing) return [...roomAgents, existing];
     }
     return roomAgents;
-  }, [agents, roomMembersQuery.data?.items, targetAgentId, targetRoomId]);
+  }, [roomMembersQuery.data?.items, safeAgents, targetAgentId, targetRoomId]);
 
   function addWhereRule() {
     nextRuleCounter.current += 1;
@@ -451,7 +531,7 @@ export function WebhookFormDialog({
                 <SelectItem value={NONE_VALUE}>
                   {t(m.targetRoomNone)}
                 </SelectItem>
-                {rooms.map((room) => (
+                {safeRooms.map((room) => (
                   <SelectItem key={room.id} value={room.id}>
                     {room.name}
                   </SelectItem>
