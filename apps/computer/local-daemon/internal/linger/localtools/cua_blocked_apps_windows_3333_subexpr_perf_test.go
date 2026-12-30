@@ -212,3 +212,157 @@ func TestWindowsBlockedAppsIssue3333R2PowerShellSubexprLinearEdgeCases(t *testin
 		assertWindowsCallAllowed(t, opEmpty, "launch_app", payload)
 	})
 }
+
+func TestUnescapePowerShellObfuscationBackticks(t *testing.T) {
+	escaped32 := `Write-Output "` + strings.Repeat("`$(1 + ", 32) + "1" + strings.Repeat(")", 32) + `"`
+	escaped64 := `Write-Output "` + strings.Repeat("`$(1 + ", 64) + "1" + strings.Repeat(")", 64) + `"`
+	escapedParen64 := `Write-Output "` + strings.Repeat("$`(1 + ", 64) + "1" + strings.Repeat(")", 64) + `"`
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "32 backtick-escaped subexpr literals stay unchanged",
+			raw:  escaped32,
+			want: escaped32,
+		},
+		{
+			name: "64 backtick-escaped subexpr literals stay unchanged",
+			raw:  escaped64,
+			want: escaped64,
+		},
+		{
+			name: "64 dollar-backtick-paren literals stay unchanged",
+			raw:  escapedParen64,
+			want: escapedParen64,
+		},
+		{
+			name: "obfuscated command stripped while preserving escaped subexpr literal",
+			raw:  "Write-Out`put \"" + strings.Repeat("`$(1 + ", 64) + "1" + strings.Repeat(")", 64) + "\"",
+			want: escaped64,
+		},
+		{
+			name: "obfuscated Start-Process flags and cmdlet stripped",
+			raw:  "Start-Pro`cess -File`Path sftp -Arg`umentList '-D1Password'",
+			want: "Start-Process -FilePath sftp -ArgumentList '-D1Password'",
+		},
+		{
+			name: "uppercase backtick obfuscated Start-Process stripped",
+			raw:  "S`T`A`R`T`-P`R`O`C`E`S`S ('1Pass'+'word')",
+			want: "START-PROCESS ('1Pass'+'word')",
+		},
+		{
+			name: "even backticks keep active subexpr while stripping inner obfuscation",
+			raw:  "Write-Output \"``$(Start-Pro`cess 1Password)\"",
+			want: "Write-Output \"``$(Start-Process 1Password)\"",
+		},
+		{
+			name: "odd backticks keep escaped subexpr literal",
+			raw:  "Write-Output \"```$(1 + 1)\"",
+			want: "Write-Output \"```$(1 + 1)\"",
+		},
+		{
+			name: "double-quoted apostrophe does not swallow subexpr obfuscation",
+			raw:  "Write-Output \"don't $(Start-Pro`cess 'a`b')\"",
+			want: "Write-Output \"don't $(Start-Process 'a`b')\"",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unescapePowerShellObfuscationBackticks(tc.raw); got != tc.want {
+				t.Fatalf("unescapePowerShellObfuscationBackticks(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWindowsBlockedAppsIssue3333R3EscapedPowerShellSubexprLiterals(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+
+	mustMarshalPS := func(cmd string) string {
+		raw, err := json.Marshal(map[string]any{
+			"name":                 "powershell.exe",
+			"additional_arguments": []string{"-c", cmd},
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return string(raw)
+	}
+
+	t.Run("exact R2 repro 32 backtick-escaped subexpr literals allowed", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("`$(1 + ", 32) + "1" + strings.Repeat(")", 32) + `"`
+		assertWindowsCallAllowed(t, op, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("64 backtick-escaped subexpr literals allowed", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("`$(1 + ", 64) + "1" + strings.Repeat(")", 64) + `"`
+		assertWindowsCallAllowed(t, op, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("64 backtick-escaped subexpr literals with obfuscated Write-Output allowed", func(t *testing.T) {
+		cmd := "Write-Out`put \"" + strings.Repeat("`$(1 + ", 64) + "1" + strings.Repeat(")", 64) + `"`
+		assertWindowsCallAllowed(t, op, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("64 dollar-backtick-paren literals allowed", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("$`(1 + ", 64) + "1" + strings.Repeat(")", 64) + `"`
+		assertWindowsCallAllowed(t, op, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("64 triple-backtick-escaped subexpr literals allowed", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("```$(1 + ", 64) + "1" + strings.Repeat(")", 64) + `"`
+		assertWindowsCallAllowed(t, op, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("32 genuine unescaped subexpr layers in Write-Output allowed", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("$(1 + ", 32) + "1" + strings.Repeat(")", 32) + `"`
+		assertWindowsCallAllowed(t, op, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("33 genuine unescaped subexpr layers in Write-Output blocked", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("$(1 + ", 33) + "1" + strings.Repeat(")", 33) + `"`
+		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("backtick-escaped dollar followed by genuine unescaped Start-Process blocked", func(t *testing.T) {
+		cmd := `Write-Output "` + strings.Repeat("`$(1 + ", 64) + "1" + strings.Repeat(")", 64) + ` $(Start-Process 1Password)"`
+		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("backtick-escaped dollar followed by genuine unescaped obfuscated Start-Process blocked", func(t *testing.T) {
+		cmd := "Write-Output \"`$(1 + 1) $(Start-Pro`cess ('1Pass'+'word'))\""
+		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("even backticks before active subexpr blocked", func(t *testing.T) {
+		cmd := "Write-Output \"``$(Start-Process ('1Pass'+'word'))\""
+		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", mustMarshalPS(cmd))
+	})
+
+	t.Run("obfuscated backtick command names remain blocked", func(t *testing.T) {
+		blockedCmds := []string{
+			"S`t`a`r`t`-P`r`o`c`e`s`s 1Password",
+			"S`T`A`R`T`-P`R`O`C`E`S`S ('1Pass'+'word')",
+			"Start-Pro`cess -File`Path ('1Pass'+'word')",
+			"i`e`x \"`$(Start-Process ('1Pass'+'word'))\"",
+		}
+		for _, cmd := range blockedCmds {
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", mustMarshalPS(cmd))
+		}
+	})
+
+	t.Run("genuine 500-layer unescaped subexpr blocked in under 15ms", func(t *testing.T) {
+		cmd := strings.Repeat("$(1 + ", 500) + "1" + strings.Repeat(")", 500)
+		payload := mustMarshalPS(cmd)
+		t0 := time.Now()
+		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", payload)
+		elapsed := time.Since(t0)
+		t.Logf("R3 genuine 500-layer unescaped $(1 + ...) elapsed=%v", elapsed)
+		if elapsed > 15*time.Millisecond {
+			t.Fatalf("500-layer unescaped $(1 + ...) took %v (> 15ms)", elapsed)
+		}
+	})
+}
