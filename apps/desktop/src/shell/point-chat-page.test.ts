@@ -740,6 +740,159 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(button.closest("[hidden]")).toBeTruthy();
   });
 
+  it("deduplicates rapid recapture/discard double-clicks and cross-clicks before busy arrives and recovers cleanly", async () => {
+    let update!: (state: object) => void;
+    const deferred = () => {
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const recaptureQueue: ReturnType<typeof deferred>[] = [];
+    const discardQueue: ReturnType<typeof deferred>[] = [];
+    const repointQueue: ReturnType<typeof deferred>[] = [];
+    const recaptureRegion = vi.fn(() => {
+      const next = deferred();
+      recaptureQueue.push(next);
+      return next.promise;
+    });
+    const discardRecapture = vi.fn(() => {
+      const next = deferred();
+      discardQueue.push(next);
+      return next.promise;
+    });
+    const repoint = vi.fn(() => {
+      const next = deferred();
+      repointQueue.push(next);
+      return next.promise;
+    });
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: () => () => undefined,
+      },
+    });
+    mountShellHtml(rawCard);
+
+    const previewSection = document.getElementById("region-preview")!;
+    const recaptureBtn =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discardBtn =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const guardBanner = document.getElementById("guard-banner")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    const readyState = {
+      stage: "composer",
+      connected: true,
+      signedIn: true,
+      pendingTurnCapture: true,
+      capture: { captureId: "cap-1", mode: "region", screenshotDataUrl },
+      regionPreview: { busy: false, beforeDataUrl },
+    };
+    update(readyState);
+
+    // Rapid double-click and cross-click on #region-recapture before main pushes busy: true.
+    recaptureBtn.click();
+    recaptureBtn.click();
+    discardBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(discardRecapture).not.toHaveBeenCalled();
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(discardBtn.disabled).toBe(true);
+    expect(previewSection.getAttribute("aria-busy")).toBe("true");
+
+    // Unrelated streaming update with busy: false while IPC is still in flight must not unlock early.
+    update({ messages: [], regionPreview: { busy: false, beforeDataUrl } });
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(recaptureBtn.disabled).toBe(true);
+
+    // Resolving without ever receiving busy: true unlocks cleanly.
+    recaptureQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+    expect(previewSection.getAttribute("aria-busy")).toBe("false");
+
+    // Rapid double-click and cross-click on #region-discard before busy arrives.
+    discardBtn.click();
+    discardBtn.click();
+    recaptureBtn.click();
+    expect(discardRecapture).toHaveBeenCalledTimes(1);
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(discardBtn.disabled).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+
+    // Rejection surfaces the error banner and unlocks cleanly.
+    discardQueue.shift()!.reject(new Error("ipc_failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(discardBtn.disabled).toBe(false);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(guardBanner.hidden).toBe(false);
+
+    // Synchronous throw releases the lock immediately.
+    recaptureRegion.mockImplementationOnce(() => {
+      throw new Error("sync_ipc_throw");
+    });
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(2);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+
+    // Busy true -> false cycle unlocks even before an orphaned promise settles,
+    // and the stale promise settling later cannot clear a subsequent lock.
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(3);
+    const stalePending = recaptureQueue.shift()!;
+    update({ regionPreview: { busy: true, beforeDataUrl } });
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(recaptureBtn.disabled).toBe(false);
+
+    discardBtn.click();
+    expect(discardRecapture).toHaveBeenCalledTimes(2);
+    expect(discardBtn.disabled).toBe(true);
+    stalePending.reject(new Error("stale_failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(discardBtn.disabled).toBe(true);
+
+    // Card reset / hide / reopen clears the lock cleanly.
+    update({ stage: "idle", regionPreview: null });
+    update({
+      ...readyState,
+      capture: { captureId: "cap-2", mode: "region", screenshotDataUrl },
+      regionPreview: { busy: false, error: "displayChanged" },
+    });
+    expect(recaptureBtn.disabled).toBe(false);
+    recaptureBtn.click();
+    recaptureBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(1);
+    expect(recaptureBtn.disabled).toBe(true);
+
+    // pagehide also clears any in-flight lock.
+    window.dispatchEvent(new Event("pagehide"));
+    update({
+      ...readyState,
+      capture: { captureId: "cap-3", mode: "region", screenshotDataUrl },
+    });
+    expect(recaptureBtn.disabled).toBe(false);
+    discardQueue.shift()?.resolve();
+    repointQueue.shift()?.resolve();
+  });
+
   it("handles Stage 1 composer guards, Stage 2 safe Markdown + privacy badges, and 16kHz PCM16 WAV voice capture", async () => {
     let stateCb: ((next: unknown) => void) | undefined;
     const selectAgent = vi.fn();

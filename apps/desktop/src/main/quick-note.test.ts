@@ -1091,10 +1091,15 @@ describe("QuickNoteModule", () => {
       new URL("../shell/quick-note.html", import.meta.url),
       "utf8",
     );
-    expect(rawHtml).toContain(
-      "#status:not(:empty) + .hint {\n        display: none;",
-    );
-    expect(rawHtml).toContain("overflow-wrap: anywhere;");
+    const normalizeEol = (html: string) => html.replace(/\r\n/gu, "\n");
+    const normalized = normalizeEol(rawHtml);
+    const crlfNormalized = normalizeEol(normalized.replace(/\n/gu, "\r\n"));
+    for (const html of [normalized, crlfNormalized]) {
+      expect(html).toContain(
+        "#status:not(:empty) + .hint {\n        display: none;",
+      );
+      expect(html).toContain("overflow-wrap: anywhere;");
+    }
   });
 
   it("does not arm a delayed close timer when an in-flight submit settles after stop", async () => {

@@ -252,6 +252,61 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     );
   });
 
+  it("reserves 104px in #display-menu max-height so the footer actions stay clear", () => {
+    const normalized = rawPage.replace(/\r\n/gu, "\n");
+    const displayMenuRule = /#display-menu\s*\{[\s\S]*?\}/u.exec(
+      normalized,
+    )?.[0];
+    expect(displayMenuRule).toBeDefined();
+    expect(displayMenuRule).toContain("top: 46px;");
+    expect(displayMenuRule).toContain("max-height: calc(100% - 104px);");
+  });
+
+  it("handles null or malformed displays without throwing and recovers on valid placement pushes", () => {
+    const f = mountQuickNote();
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+
+    expect(() =>
+      f.pushPlacement(null as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(trigger.hidden).toBe(true);
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "cursor",
+        displays: null,
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(trigger.hidden).toBe(false);
+    expect(menu.querySelectorAll('[role="menuitemradio"]')).toHaveLength(2);
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "focused",
+        displays: "invalid",
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(menu.querySelectorAll('[role="menuitemradio"]')).toHaveLength(2);
+
+    expect(() =>
+      f.pushPlacement({
+        choice: 42,
+        displays: [
+          null,
+          { id: 42, label: "Studio", width: 1440, height: 900, primary: true },
+        ],
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    const items = menu.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitemradio"]',
+    );
+    expect(items).toHaveLength(3);
+    expect(items[2]!.textContent).toContain("Studio");
+    expect(items[2]!.textContent).toContain("1440 × 900");
+    expect(trigger.title).toContain(`${placementLabels.en.display} 1`);
+  });
+
   it("shows OS-aware shortcut hints, persists drafts across Esc/Cancel, and allows clearing restored drafts", () => {
     const first = mountQuickNote({ platform: "darwin" });
     expect(document.getElementById("shortcut-hint")?.textContent).toBe(
