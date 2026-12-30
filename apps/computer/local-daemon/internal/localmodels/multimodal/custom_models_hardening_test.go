@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -458,8 +459,20 @@ func TestHardeningCustomD6MemoryFitOverflowHugeProbeSizesAndHFEndpointValidation
 				halfBudgetPeak, hugeBudget, got, localmodels.HubFitFitsComfortably)
 		}
 
-		// 2. Remote probe emitting > MaxInt64 byte sizes or disk=20GiB with peak=0 must parse cleanly,
-		// saturate to MaxInt64 / derived peak without overflow, and grade exceeds_budget on 24 GiB host.
+		// 2. Production default budget lookup preserves unknown (0) on hosts where unified memory is
+		// unavailable (!darwin), while matching ComputeSafeMultimodalBudget when unified RAM is known.
+		hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+		var wantDefaultBudget uint64
+		if hostTotal > 0 {
+			wantDefaultBudget = ComputeSafeMultimodalBudget(hostTotal, hostMetal)
+		}
+		if gotDefault := defaultCustomProbeSafeMemoryBudget(); gotDefault != wantDefaultBudget {
+			t.Fatalf("defaultCustomProbeSafeMemoryBudget() = %d, want %d", gotDefault, wantDefaultBudget)
+		}
+
+		// 3. Remote probe emitting > MaxInt64 byte sizes, disk-only sizes, or tight/comfortable footprints
+		// must parse cleanly without overflow and grade deterministically across macOS, Linux, and Windows
+		// under both an injected 24 GiB host budget (safeBudget > 0) and an unknown host budget (safeBudget == 0).
 		modeFile := filepath.Join(t.TempDir(), "probe_mode.txt")
 		script := "import pathlib, sys\n" +
 			"mode = pathlib.Path(" + strconv.Quote(modeFile) + ").read_text().strip()\n" +
@@ -467,6 +480,10 @@ func TestHardeningCustomD6MemoryFitOverflowHugeProbeSizesAndHFEndpointValidation
 			"    sys.stdout.write('{\"event\":\"result\",\"ok\":true,\"probe\":{\"repo_id\":\"org/huge\",\"source\":\"huggingface\",\"suggested_id\":\"custom-huge-123456\",\"suggested_name\":\"huge\",\"detected_format\":\"safetensors\",\"suggested_category\":\"llm\",\"suggested_engine\":\"omlx\",\"estimated_disk_bytes\":10000000000000000000,\"estimated_peak_bytes\":12000000000000000000,\"file_count\":4,\"weight_file_count\":2,\"has_weights\":true}}\\n')\n" +
 			"elif mode == 'disk_only_20gib':\n" +
 			"    sys.stdout.write('{\"event\":\"result\",\"ok\":true,\"probe\":{\"repo_id\":\"org/disk20\",\"source\":\"huggingface\",\"suggested_id\":\"custom-disk20-123456\",\"suggested_name\":\"disk20\",\"detected_format\":\"onnx\",\"suggested_category\":\"embedding\",\"suggested_engine\":\"onnx-runtime\",\"estimated_disk_bytes\":21474836480,\"estimated_peak_bytes\":0,\"file_count\":2,\"weight_file_count\":1,\"has_weights\":true}}\\n')\n" +
+			"elif mode == 'tight_15gib':\n" +
+			"    sys.stdout.write('{\"event\":\"result\",\"ok\":true,\"probe\":{\"repo_id\":\"org/tight15\",\"source\":\"huggingface\",\"suggested_id\":\"custom-tight15-123456\",\"suggested_name\":\"tight15\",\"detected_format\":\"safetensors\",\"suggested_category\":\"llm\",\"suggested_engine\":\"omlx\",\"estimated_disk_bytes\":12884901888,\"estimated_peak_bytes\":16106127360,\"file_count\":2,\"weight_file_count\":1,\"has_weights\":true}}\\n')\n" +
+			"elif mode == 'comfortable_2gib':\n" +
+			"    sys.stdout.write('{\"event\":\"result\",\"ok\":true,\"probe\":{\"repo_id\":\"org/fit2\",\"source\":\"huggingface\",\"suggested_id\":\"custom-fit2-123456\",\"suggested_name\":\"fit2\",\"detected_format\":\"onnx\",\"suggested_category\":\"embedding\",\"suggested_engine\":\"onnx-runtime\",\"estimated_disk_bytes\":2147483648,\"estimated_peak_bytes\":0,\"file_count\":2,\"weight_file_count\":1,\"has_weights\":true}}\\n')\n" +
 			"elif mode == 'negative_bytes':\n" +
 			"    sys.stdout.write('{\"event\":\"result\",\"ok\":true,\"probe\":{\"repo_id\":\"org/neg\",\"source\":\"huggingface\",\"suggested_id\":\"custom-neg-123456\",\"suggested_name\":\"neg\",\"detected_format\":\"onnx\",\"suggested_category\":\"embedding\",\"suggested_engine\":\"onnx-runtime\",\"estimated_disk_bytes\":-1024,\"estimated_peak_bytes\":-2048,\"file_count\":1,\"weight_file_count\":1,\"has_weights\":true}}\\n')\n" +
 			"sys.stdout.flush()\n" +
@@ -483,26 +500,60 @@ func TestHardeningCustomD6MemoryFitOverflowHugeProbeSizesAndHFEndpointValidation
 		}
 		t.Cleanup(func() { _ = mgr.Close(context.Background()) })
 
-		if err := os.WriteFile(modeFile, []byte("huge_uint64"), 0o600); err != nil {
-			t.Fatalf("write modeFile: %v", err)
-		}
-		hugeRes, err := mgr.ProbeCustomModel(context.Background(), CustomModelProbeRequest{RepoID: "org/huge", Source: "huggingface"})
-		if err != nil {
-			t.Fatalf("ProbeCustomModel(huge_uint64) failed instead of saturating: %v", err)
-		}
-		if hugeRes.EstimatedDiskBytes != math.MaxInt64 || hugeRes.EstimatedPeakBytes != math.MaxInt64 || hugeRes.Fit != localmodels.HubFitExceedsBudget {
-			t.Fatalf("unexpected huge_uint64 probe result: %+v", hugeRes)
+		var injectedBudget atomic.Uint64
+		injectedBudget.Store(ComputeSafeMultimodalBudget(24<<30, 0))
+		mgr.safeMemoryBudgetFn = injectedBudget.Load
+
+		runProbeMode := func(mode, repo string) CustomModelProbeResult {
+			t.Helper()
+			if err := os.WriteFile(modeFile, []byte(mode), 0o600); err != nil {
+				t.Fatalf("write modeFile(%s): %v", mode, err)
+			}
+			res, pErr := mgr.ProbeCustomModel(context.Background(), CustomModelProbeRequest{RepoID: repo, Source: "huggingface"})
+			if pErr != nil {
+				t.Fatalf("ProbeCustomModel(%s): %v", mode, pErr)
+			}
+			return res
 		}
 
-		if err := os.WriteFile(modeFile, []byte("disk_only_20gib"), 0o600); err != nil {
-			t.Fatalf("write modeFile: %v", err)
+		hugeRes := runProbeMode("huge_uint64", "org/huge")
+		if hugeRes.EstimatedDiskBytes != math.MaxInt64 || hugeRes.EstimatedPeakBytes != math.MaxInt64 || hugeRes.Fit != localmodels.HubFitExceedsBudget {
+			t.Fatalf("unexpected huge_uint64 probe result under 24GiB budget: %+v", hugeRes)
 		}
-		diskOnlyRes, err := mgr.ProbeCustomModel(context.Background(), CustomModelProbeRequest{RepoID: "org/disk20", Source: "huggingface"})
-		if err != nil {
-			t.Fatalf("ProbeCustomModel(disk_only_20gib): %v", err)
+
+		diskOnlyRes := runProbeMode("disk_only_20gib", "org/disk20")
+		if diskOnlyRes.EstimatedPeakBytes < diskOnlyRes.EstimatedDiskBytes || diskOnlyRes.Fit != localmodels.HubFitExceedsBudget {
+			t.Fatalf("expected derived peak >= disk and exceeds_budget Fit for 20GiB model on 24GiB budget, got %+v", diskOnlyRes)
 		}
-		if diskOnlyRes.EstimatedPeakBytes < diskOnlyRes.EstimatedDiskBytes || diskOnlyRes.Fit == localmodels.HubFitUnknown {
-			t.Fatalf("expected derived peak >= disk and non-unknown Fit for 20GiB model, got %+v", diskOnlyRes)
+
+		tightRes := runProbeMode("tight_15gib", "org/tight15")
+		if tightRes.Fit != localmodels.HubFitTightFit {
+			t.Fatalf("expected tight_fit for 15GiB peak under 24GiB budget, got %+v", tightRes)
+		}
+
+		fitRes := runProbeMode("comfortable_2gib", "org/fit2")
+		if fitRes.EstimatedPeakBytes < fitRes.EstimatedDiskBytes || fitRes.Fit != localmodels.HubFitFitsComfortably {
+			t.Fatalf("expected derived peak >= disk and fits_comfortably for 2GiB model under 24GiB budget, got %+v", fitRes)
+		}
+
+		// When host safe budget is unknown (safeBudget == 0, matching non-Apple-Silicon hosts),
+		// ProbeCustomModel must still saturate/derive sizes cleanly and report Fit="unknown".
+		injectedBudget.Store(0)
+		for _, tc := range []struct {
+			mode     string
+			repo     string
+			wantDisk int64
+			wantPeak int64
+		}{
+			{mode: "huge_uint64", repo: "org/huge", wantDisk: math.MaxInt64, wantPeak: math.MaxInt64},
+			{mode: "disk_only_20gib", repo: "org/disk20", wantDisk: 20 << 30, wantPeak: deriveSafePeakBytesFromDisk(20 << 30)},
+			{mode: "comfortable_2gib", repo: "org/fit2", wantDisk: 2 << 30, wantPeak: deriveSafePeakBytesFromDisk(2 << 30)},
+		} {
+			res := runProbeMode(tc.mode, tc.repo)
+			if res.EstimatedDiskBytes != tc.wantDisk || res.EstimatedPeakBytes != tc.wantPeak || res.Fit != localmodels.HubFitUnknown {
+				t.Fatalf("safeBudget=0 mode=%s: got %+v, want disk=%d peak=%d fit=%q",
+					tc.mode, res, tc.wantDisk, tc.wantPeak, localmodels.HubFitUnknown)
+			}
 		}
 
 		if err := os.WriteFile(modeFile, []byte("negative_bytes"), 0o600); err != nil {

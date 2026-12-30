@@ -302,6 +302,34 @@ func deriveSafePeakBytesFromDisk(diskBytes int64) int64 {
 	return diskBytes + overhead
 }
 
+func defaultCustomProbeSafeMemoryBudget() uint64 {
+	totalBytes, metalBytes := localmodels.DetectHostUnifiedMemory()
+	if totalBytes == 0 {
+		return 0
+	}
+	return ComputeSafeMultimodalBudget(totalBytes, metalBytes)
+}
+
+func (m *Manager) customProbeSafeMemoryBudget() uint64 {
+	if m != nil {
+		m.mu.Lock()
+		fn := m.safeMemoryBudgetFn
+		m.mu.Unlock()
+		if fn != nil {
+			return fn()
+		}
+	}
+	return defaultCustomProbeSafeMemoryBudget()
+}
+
+func (m *Manager) gradeCustomProbeMemoryFit(estimatedPeakBytes, estimatedDiskBytes int64) string {
+	return gradeCustomProbeMemoryFitForBudget(
+		estimatedPeakBytes,
+		estimatedDiskBytes,
+		m.customProbeSafeMemoryBudget(),
+	)
+}
+
 func gradeCustomProbeMemoryFitForBudget(estimatedPeakBytes, estimatedDiskBytes int64, safeBudget uint64) string {
 	if safeBudget == 0 {
 		return localmodels.HubFitUnknown

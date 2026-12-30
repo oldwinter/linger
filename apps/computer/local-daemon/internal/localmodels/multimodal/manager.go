@@ -217,6 +217,7 @@ type Manager struct {
 	customSem            chan struct{}
 	unsubAirgap          func()
 	onAsyncActionSettled func(req ManagerActionRequest, err error)
+	safeMemoryBudgetFn   func() uint64
 }
 
 // SetOnAsyncActionSettled registers a callback fired after any background

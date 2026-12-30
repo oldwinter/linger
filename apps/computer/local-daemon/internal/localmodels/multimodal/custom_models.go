@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -613,7 +612,7 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 		return CustomModelProbeResult{}, &ManagerActionError{Code: errCode, Message: errMessage}
 	}
 	if hasResult && waitErr == nil {
-		resultDoc.Fit = gradeCustomProbeMemoryFit(resultDoc.EstimatedPeakBytes, resultDoc.EstimatedDiskBytes)
+		resultDoc.Fit = m.gradeCustomProbeMemoryFit(resultDoc.EstimatedPeakBytes, resultDoc.EstimatedDiskBytes)
 		return resultDoc, nil
 	}
 	if waitErr != nil {
@@ -626,15 +625,6 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 		Code:    "PROBE_FAILED",
 		Message: "Unexpected custom repository probe response.",
 	}
-}
-
-func gradeCustomProbeMemoryFit(estimatedPeakBytes, estimatedDiskBytes int64) string {
-	totalBytes, metalBytes := localmodels.DetectHostUnifiedMemory()
-	if totalBytes == 0 {
-		return localmodels.HubFitUnknown
-	}
-	safeBudget := ComputeSafeMultimodalBudget(totalBytes, metalBytes)
-	return gradeCustomProbeMemoryFitForBudget(estimatedPeakBytes, estimatedDiskBytes, safeBudget)
 }
 
 // InstallCustomModel either registers an existing local directory in read-only
