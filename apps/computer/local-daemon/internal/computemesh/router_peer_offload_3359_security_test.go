@@ -605,3 +605,166 @@ func TestLocalInterfaceAddrsError_3359_FailsClosedEndToEndAndDoesNotCache(t *tes
 			tgt.BaseURL, ok, err)
 	}
 }
+
+func TestUpsertAndSelectOffloadPeer_3359_RejectsWhitespaceEndpointsBeforeTrim(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 30, 15, 10, 0, 0, time.UTC)
+	whitespaceCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "trailing_space", raw: "http://192.168.1.50:80 "},
+		{name: "trailing_tab", raw: "http://192.168.1.50:80\t"},
+		{name: "trailing_newline", raw: "http://192.168.1.50:80\n"},
+		{name: "trailing_cr", raw: "http://192.168.1.50:80\r"},
+		{name: "leading_space", raw: " http://192.168.1.50:8080"},
+		{name: "leading_tab", raw: "\thttp://192.168.1.50:8080"},
+		{name: "trailing_unicode_nbsp", raw: "http://192.168.1.50:80\u00a0"},
+		{name: "trailing_unicode_ideographic_space", raw: "http://192.168.1.50:80\u3000"},
+		{name: "embedded_port_space", raw: "http://192.168.1.50: 80"},
+	}
+
+	// 1. Primary endpoint with any whitespace must fail closed at UpsertPeer and SelectOffloadPeer
+	// with zero stored peers and zero tokenResolver invocations.
+	for _, tc := range whitespaceCases {
+		t.Run("primary_"+tc.name, func(t *testing.T) {
+			if isValidEndpointURL(tc.raw) {
+				t.Fatalf("isValidEndpointURL(%q) = true, want false", tc.raw)
+			}
+			var resolverCalls atomic.Int64
+			router := NewMeshRouter(RouterConfig{
+				PeerStaleTTL: 60 * time.Second,
+				Now:          func() time.Time { return now },
+			})
+			router.SetPeerTokenResolver(func(string) string {
+				resolverCalls.Add(1)
+				return "sk-lx-must-not-resolve"
+			})
+			upErr := router.UpsertPeer(PeerNode{
+				PeerID:          "peer-ws-" + tc.name,
+				Online:          true,
+				DiscoverySource: DiscoverySourceMDNS,
+				EndpointURL:     tc.raw,
+				RTTMs:           0.5,
+				LastSeenAt:      now,
+				LoadedModels:    []string{"qwen3-8b"},
+				Telemetry:       healthyOffloadTelemetry(64, 128, 0, 0),
+			})
+			if !errors.Is(upErr, ErrInvalidPeer) {
+				t.Fatalf("UpsertPeer(%q) err = %v, want ErrInvalidPeer", tc.raw, upErr)
+			}
+			if snaps := router.SnapshotPeers(); len(snaps) != 0 {
+				t.Fatalf("UpsertPeer(%q) stored %d peers, want 0", tc.raw, len(snaps))
+			}
+			tgt, ok, selErr := router.SelectOffloadPeer(context.Background(), OffloadRequest{
+				ModelID:       "qwen3-8b",
+				AllowColdLoad: true,
+				SelfEndpoints: []string{"127.0.0.1:18080"},
+			})
+			if selErr != nil || ok || tgt.AuthToken != "" {
+				t.Fatalf("SelectOffloadPeer(%q) = (ok=%t base=%q token=%t err=%v), want none",
+					tc.raw, ok, tgt.BaseURL, tgt.AuthToken != "", selErr)
+			}
+			if resolverCalls.Load() != 0 {
+				t.Fatalf("tokenResolver calls = %d for rejected %q, want 0", resolverCalls.Load(), tc.raw)
+			}
+		})
+	}
+
+	// 2. Faster whitespace-padded alternate endpoint must never be trimmed, stored, or selected
+	// over a slower clean primary endpoint.
+	for _, tc := range whitespaceCases {
+		t.Run("alt_"+tc.name, func(t *testing.T) {
+			router := NewMeshRouter(RouterConfig{
+				PeerStaleTTL: 60 * time.Second,
+				Now:          func() time.Time { return now },
+			})
+			if err := router.UpsertPeer(PeerNode{
+				PeerID:          "peer-alt-ws",
+				Online:          true,
+				DiscoverySource: DiscoverySourceMDNS,
+				EndpointURL:     "http://192.168.1.51:8080",
+				RTTMs:           12.0,
+				AltEndpoints: []PeerEndpoint{
+					{Source: DiscoverySourceMDNS, URL: tc.raw, RTTMs: 0.2},
+				},
+				LastSeenAt:   now,
+				LoadedModels: []string{"qwen3-8b"},
+				Telemetry:    healthyOffloadTelemetry(64, 128, 0, 0),
+			}); err != nil {
+				t.Fatalf("UpsertPeer clean primary + ws alt(%q): %v", tc.raw, err)
+			}
+			snaps := router.SnapshotPeers()
+			if len(snaps) != 1 || snaps[0].EndpointURL != "http://192.168.1.51:8080" || len(snaps[0].AltEndpoints) != 0 {
+				t.Fatalf("whitespace alt(%q) leaked into stored endpoints: %+v", tc.raw, snaps)
+			}
+			tgt, ok, selErr := router.SelectOffloadPeer(context.Background(), OffloadRequest{
+				ModelID:       "qwen3-8b",
+				SelfEndpoints: []string{"127.0.0.1:18080"},
+			})
+			if selErr != nil || !ok || tgt.BaseURL != "http://192.168.1.51:8080" {
+				t.Fatalf("SelectOffloadPeer alt(%q) = (base=%q ok=%t err=%v), want http://192.168.1.51:8080",
+					tc.raw, tgt.BaseURL, ok, selErr)
+			}
+		})
+	}
+
+	// 3. Whitespace-padded primary paired with a clean alternate must discard the padded primary
+	// and retain only the clean alternate.
+	routerFallback := NewMeshRouter(RouterConfig{
+		PeerStaleTTL: 60 * time.Second,
+		Now:          func() time.Time { return now },
+	})
+	if err := routerFallback.UpsertPeer(PeerNode{
+		PeerID:          "peer-ws-primary-clean-alt",
+		Online:          true,
+		DiscoverySource: DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.1.50:80 ",
+		RTTMs:           0.2,
+		AltEndpoints: []PeerEndpoint{
+			{Source: DiscoverySourceMDNS, URL: "http://192.168.1.51:8080", RTTMs: 8.0},
+		},
+		LastSeenAt:   now,
+		LoadedModels: []string{"qwen3-8b"},
+		Telemetry:    healthyOffloadTelemetry(64, 128, 0, 0),
+	}); err != nil {
+		t.Fatalf("UpsertPeer ws primary + clean alt: %v", err)
+	}
+	tgt, ok, err := routerFallback.SelectOffloadPeer(context.Background(), OffloadRequest{
+		ModelID:       "qwen3-8b",
+		SelfEndpoints: []string{"127.0.0.1:18080"},
+	})
+	if err != nil || !ok || tgt.BaseURL != "http://192.168.1.51:8080" {
+		t.Fatalf("SelectOffloadPeer ws primary + clean alt = (base=%q ok=%t err=%v), want http://192.168.1.51:8080",
+			tgt.BaseURL, ok, err)
+	}
+
+	// 4. Benign clean endpoints continue to upsert and select cleanly.
+	for _, cleanURL := range []string{
+		"http://192.168.1.50:8080",
+		"http://10.0.0.5:9400/v1",
+		"http://[fd00::5]:18080",
+	} {
+		r := NewMeshRouter(RouterConfig{PeerStaleTTL: 60 * time.Second, Now: func() time.Time { return now }})
+		if err := r.UpsertPeer(PeerNode{
+			PeerID:          "peer-clean",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     cleanURL,
+			RTTMs:           2.0,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       healthyOffloadTelemetry(64, 128, 0, 0),
+		}); err != nil {
+			t.Fatalf("UpsertPeer(%q): %v", cleanURL, err)
+		}
+		got, selOK, selErr := r.SelectOffloadPeer(context.Background(), OffloadRequest{
+			ModelID:       "qwen3-8b",
+			SelfEndpoints: []string{"127.0.0.1:18080"},
+		})
+		if selErr != nil || !selOK || got.BaseURL != cleanURL {
+			t.Fatalf("SelectOffloadPeer(%q) = (base=%q ok=%t err=%v), want %q", cleanURL, got.BaseURL, selOK, selErr, cleanURL)
+		}
+	}
+}

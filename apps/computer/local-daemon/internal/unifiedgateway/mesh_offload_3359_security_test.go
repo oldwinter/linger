@@ -424,7 +424,7 @@ func TestUnifiedGateway_3359_HostOwnNICCrossPortSSRFAndBearerLeakBlocked(t *test
 func TestNewMeshOffloadDialContext_3359_BlocksHostNICMDNSAndSelfEndpointsAndFailClosedError(t *testing.T) {
 	t.Parallel()
 
-	ownIP, _ := discoverBindableHostPrivateIPs(t)
+	ownIP, allOwnIPs := discoverBindableHostPrivateIPs(t)
 	if !ownIP.IsValid() {
 		t.Skip("no bindable private IPv4 NIC found on host")
 	}
@@ -450,16 +450,22 @@ func TestNewMeshOffloadDialContext_3359_BlocksHostNICMDNSAndSelfEndpointsAndFail
 	_, victimPort, _ := net.SplitHostPort(ln.Addr().String())
 
 	mappedOwnIP := netip.AddrFrom16(ownIP.As16())
-	zonedOwnIP := ownIP.WithZone("eth0")
+	syntheticHostIPv6ULA := netip.MustParseAddr("fd12:3456:789a::5554")
+	zonedHostIPv6ULA := syntheticHostIPv6ULA.WithZone("eth0")
+	if !zonedHostIPv6ULA.Is6() || zonedHostIPv6ULA.Is4In6() || zonedHostIPv6ULA.Zone() == "" {
+		t.Fatalf("zonedHostIPv6ULA = %s (is6=%t is4in6=%t zone=%q), want genuine zoned IPv6 address",
+			zonedHostIPv6ULA, zonedHostIPv6ULA.Is6(), zonedHostIPv6ULA.Is4In6(), zonedHostIPv6ULA.Zone())
+	}
 
 	// 1. mDNS and Tailscale MagicDNS hostnames resolving to own host NIC (alone, mixed,
-	// IPv4-mapped, zoned) or synthetic selfEndpoints IP:port must all fail closed.
+	// IPv4-mapped, genuine zoned IPv6) or synthetic selfEndpoints IP:port must all fail closed.
 	cases := []struct {
 		name          string
 		host          string
 		port          string
 		ips           []netip.Addr
 		selfEndpoints []string
+		isLocalIP     func(netip.Addr) (bool, error)
 	}{
 		{
 			name: "mdns_resolves_to_own_nic",
@@ -486,10 +492,13 @@ func TestNewMeshOffloadDialContext_3359_BlocksHostNICMDNSAndSelfEndpointsAndFail
 			ips:  []netip.Addr{mappedOwnIP},
 		},
 		{
-			name: "mdns_zoned_own_nic",
+			name: "mdns_zoned_ipv6_own_nic",
 			host: "my-self.local",
 			port: victimPort,
-			ips:  []netip.Addr{zonedOwnIP, netip.MustParseAddr("192.168.1.50")},
+			ips:  []netip.Addr{zonedHostIPv6ULA, netip.MustParseAddr("192.168.1.50")},
+			isLocalIP: func(addr netip.Addr) (bool, error) {
+				return addr.Unmap().WithZone("") == syntheticHostIPv6ULA, nil
+			},
 		},
 		{
 			name:          "mdns_synthetic_self_endpoint_match",
@@ -507,6 +516,30 @@ func TestNewMeshOffloadDialContext_3359_BlocksHostNICMDNSAndSelfEndpointsAndFail
 		},
 	}
 
+	for _, candidate := range allOwnIPs {
+		if candidate.Is6() && !candidate.Is4In6() {
+			zonedRealV6 := candidate.WithZone("eth0")
+			if !zonedRealV6.Is6() || zonedRealV6.Is4In6() || zonedRealV6.Zone() == "" {
+				t.Fatalf("zonedRealV6 = %s (is6=%t is4in6=%t zone=%q), want genuine zoned IPv6 address",
+					zonedRealV6, zonedRealV6.Is6(), zonedRealV6.Is4In6(), zonedRealV6.Zone())
+			}
+			cases = append(cases, struct {
+				name          string
+				host          string
+				port          string
+				ips           []netip.Addr
+				selfEndpoints []string
+				isLocalIP     func(netip.Addr) (bool, error)
+			}{
+				name: "mdns_zoned_real_host_ipv6_nic",
+				host: "my-self.local",
+				port: victimPort,
+				ips:  []netip.Addr{zonedRealV6, netip.MustParseAddr("192.168.1.50")},
+			})
+			break
+		}
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dialFn := newMeshOffloadDialContextWithOptions(meshOffloadDialOptions{
@@ -515,6 +548,7 @@ func TestNewMeshOffloadDialContext_3359_BlocksHostNICMDNSAndSelfEndpointsAndFail
 					return tc.ips, nil
 				},
 				selfEndpointsFn: func() []string { return tc.selfEndpoints },
+				isLocalIP:       tc.isLocalIP,
 			})
 			client := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: dialFn}}
 			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
