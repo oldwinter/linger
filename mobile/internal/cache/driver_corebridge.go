@@ -244,16 +244,21 @@ func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
 		return errors.New("cache: database is closed")
 	}
 	snap := m.snapshotLocked()
+	committed := false
+	defer func() {
+		if !committed {
+			m.restoreLocked(snap)
+		}
+	}()
 	for _, st := range stmts {
 		if err := ctx.Err(); err != nil {
-			m.restoreLocked(snap)
 			return err
 		}
 		if err := m.execLocked(st.SQL, st.Args); err != nil {
-			m.restoreLocked(snap)
 			return err
 		}
 	}
+	committed = true
 	return nil
 }
 
@@ -285,14 +290,19 @@ func (m *memoryDB) runTx(ctx context.Context, fn func(tx txSession) error) error
 		return errors.New("cache: database is closed")
 	}
 	snap := m.snapshotLocked()
+	committed := false
+	defer func() {
+		if !committed {
+			m.restoreLocked(snap)
+		}
+	}()
 	if err := fn(&memoryTx{m: m}); err != nil {
-		m.restoreLocked(snap)
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		m.restoreLocked(snap)
 		return err
 	}
+	committed = true
 	return nil
 }
 

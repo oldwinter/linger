@@ -808,3 +808,127 @@ func TestDeleteMessagesEmptyRoomIDRollsBackAtomicallyOnError(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryDBRunTxRollsBackAtomicallyOnPanic(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	st, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	defer st.Close()
+	st.SetEmbedder("test-embed", func(string) []float32 { return []float32{0.5, 0.5, 0.5, 0.5} })
+
+	baseTime := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	seq1 := int64(1)
+	if err := st.UpsertMessages(ctx, []api.Message{
+		{
+			ID:         "m_keep",
+			RoomID:     "room_panic",
+			RoomSeq:    &seq1,
+			Author:     api.ActorRef{ID: "u1", DisplayName: "Alice"},
+			RawMessage: "PANIC_ROLLBACK_BASELINE",
+			CreatedAt:  baseTime,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertMessages: %v", err)
+	}
+	if err := st.UpsertRooms(ctx, []api.RoomListItem{
+		{
+			ID:       "room_panic",
+			TenantID: "ten_1",
+			Name:     "Original Room Name",
+			LatestMessage: &api.LatestMessageSummary{
+				ID:         "m_keep",
+				RoomSeq:    1,
+				RawMessage: "PANIC_ROLLBACK_BASELINE",
+			},
+			UpdatedAt: baseTime,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertRooms: %v", err)
+	}
+	if err := st.SaveRoomDraftMeta(ctx, "room_panic", map[string]string{"text": "unsent draft"}); err != nil {
+		t.Fatalf("SaveRoomDraftMeta: %v", err)
+	}
+
+	statsBefore, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats before: %v", err)
+	}
+
+	memDB, ok := st.db.(*memoryDB)
+	if !ok {
+		t.Fatalf("expected *memoryDB for :memory:, got %T", st.db)
+	}
+
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_ = memDB.runTx(ctx, func(tx txSession) error {
+			if err := tx.Execute(ctx, `DELETE FROM messages WHERE message_id = ?`, "m_keep"); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, "m_keep"); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`, "m_keep"); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM room_draft_meta WHERE room_id = ?`, "room_panic"); err != nil {
+				return err
+			}
+			if err := tx.Execute(
+				ctx,
+				`INSERT INTO rooms(room_id, tenant_id, name, kind, latest_room_seq, read_through_room_seq, unread_count, payload_json, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(room_id) DO UPDATE SET name=excluded.name, payload_json=excluded.payload_json`,
+				"room_panic", "ten_1", "Corrupted Name", "group", int64(1), int64(0), int64(0), `{"id":"room_panic","tenant_id":"ten_1","name":"Corrupted Name"}`, baseTime.UTC().Format(time.RFC3339Nano),
+			); err != nil {
+				return err
+			}
+			// Confirm the mutation took effect inside the transaction prior to panicking.
+			rows, err := tx.Query(ctx, `SELECT payload_json FROM messages WHERE room_id = ?`, "room_panic")
+			if err != nil {
+				return err
+			}
+			if len(rows.Values) != 0 {
+				t.Fatalf("expected in-tx message deletion before panic, got %d rows", len(rows.Values))
+			}
+			panic("boom")
+		})
+	}()
+
+	if recovered != "boom" {
+		t.Fatalf("expected panic %q to propagate, got %v", "boom", recovered)
+	}
+
+	// Verify mutex was unlocked and every mutated table rolled back cleanly.
+	msgsAfter, err := st.ListMessages(ctx, "room_panic", 50)
+	if err != nil || len(msgsAfter) != 1 || msgsAfter[0].ID != "m_keep" || msgsAfter[0].RawMessage != "PANIC_ROLLBACK_BASELINE" {
+		t.Fatalf("messages not rolled back after panic: %+v err=%v", msgsAfter, err)
+	}
+	roomsAfter, err := st.ListRooms(ctx, "ten_1")
+	if err != nil || len(roomsAfter) != 1 || roomsAfter[0].Name != "Original Room Name" ||
+		roomsAfter[0].LatestMessage == nil || roomsAfter[0].LatestMessage.ID != "m_keep" {
+		t.Fatalf("rooms not rolled back after panic: %+v err=%v", roomsAfter, err)
+	}
+	hitsAfter, err := st.Search(ctx, "PANIC_ROLLBACK_BASELINE", 10)
+	if err != nil || len(hitsAfter) != 1 || hitsAfter[0].EntityID != "m_keep" {
+		t.Fatalf("search_fts not rolled back after panic: %+v err=%v", hitsAfter, err)
+	}
+	draftsAfter, err := st.ListRoomDraftMeta(ctx)
+	if err != nil || !strings.Contains(draftsAfter["room_panic"], "unsent draft") {
+		t.Fatalf("room_draft_meta not rolled back after panic: %+v err=%v", draftsAfter, err)
+	}
+	statsAfter, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats after: %v", err)
+	}
+	if statsAfter != statsBefore {
+		t.Fatalf("CacheStats diverged after panic rollback: got %+v, want %+v", statsAfter, statsBefore)
+	}
+}

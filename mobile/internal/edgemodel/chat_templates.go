@@ -155,10 +155,14 @@ func StopSequencesForFamily(family ChatTemplateFamily) []string {
 	}
 }
 
-// SanitizeChatContent neutralizes special chat-template control tokens and NUL
-// bytes inside untrusted text so prompt/transcript content cannot spoof role
-// boundaries across Qwen (ChatML), Gemma, Llama 3, Phi, or Generic templates:
-//  1. NUL bytes (\x00) are stripped first so split tokens cannot reassemble.
+// SanitizeChatContent neutralizes special chat-template control tokens, NUL
+// bytes, and invisible Unicode format/BiDi controls inside untrusted text so
+// prompt/transcript content cannot spoof role boundaries across Qwen (ChatML),
+// Gemma, Llama 3, Phi, or Generic templates:
+//  1. NUL bytes (\x00) and invisible Unicode Format/BiDi controls (unicode.Cf:
+//     ZWSP, ZWNJ, ZWJ, LRM/RLM, BiDi overrides/isolates, word joiner, BOM,
+//     soft hyphen, Unicode tag runes) are stripped first so split or prefixed
+//     markers cannot evade matching.
 //  2. Line terminators (\r\n, bare \r, \v, \f, NEL \u0085, LS \u2028, PS \u2029) are
 //     normalized to \n before line-anchored role-header checks so non-LF line
 //     breaks cannot bypass (?m)^ matching.
@@ -178,7 +182,7 @@ func SanitizeChatContent(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	s := strings.ReplaceAll(raw, "\x00", "")
+	s := stripInvisibleFormatAndNUL(raw)
 	s = chatLineBreakNormalizer.Replace(s)
 	for range 4 {
 		next := sanitizeChatTokensPass(s)
@@ -188,6 +192,15 @@ func SanitizeChatContent(raw string) string {
 		s = next
 	}
 	return s
+}
+
+func stripInvisibleFormatAndNUL(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == 0 || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func sanitizeChatTokensPass(s string) string {
