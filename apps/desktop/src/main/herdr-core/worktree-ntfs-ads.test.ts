@@ -572,4 +572,86 @@ describe("Windows NTFS ADS and native realpath confinement", () => {
       expect(streamJson.hasMore).toBe(c.expectedHasMore);
     }
   });
+
+  it("rejects leading/trailing whitespace and dot aliases before normalization in normalizeWorkspaceRelPath and resolveConfinedTarget*", async () => {
+    const fixture = createFixture();
+    cleanups.push(() =>
+      rmSync(fixture.baseDir, { recursive: true, force: true }),
+    );
+
+    const invalidWhitespaceAndDotPaths = [
+      ".env ",
+      ".git ",
+      ".env.",
+      "sub/.env ",
+      "sub/ .env",
+      "README.md ",
+      "README.md.",
+      ".git /config",
+      ".git./config",
+      " .env",
+      "   ",
+    ] as const;
+
+    for (const bad of invalidWhitespaceAndDotPaths) {
+      const norm = normalizeWorkspaceRelPath(bad);
+      expect(
+        norm,
+        `normalizeWorkspaceRelPath(${JSON.stringify(bad)})`,
+      ).toMatchObject({
+        ok: false,
+        status: 400,
+        code: "INVALID_PATH",
+      });
+
+      const syncRes = resolveConfinedTarget(fixture.repoReal, bad);
+      expect(
+        syncRes,
+        `resolveConfinedTarget(${JSON.stringify(bad)})`,
+      ).toMatchObject({
+        ok: false,
+        status: 400,
+        code: "INVALID_PATH",
+      });
+
+      const asyncRes = await resolveConfinedTargetAsync(fixture.repoReal, bad);
+      expect(
+        asyncRes,
+        `resolveConfinedTargetAsync(${JSON.stringify(bad)})`,
+      ).toEqual(syncRes);
+    }
+
+    // Root shorthands and benign paths remain accepted.
+    expect(normalizeWorkspaceRelPath("")).toEqual({ ok: true, relPath: "" });
+    expect(normalizeWorkspaceRelPath(".")).toEqual({ ok: true, relPath: "" });
+    expect(normalizeWorkspaceRelPath(undefined)).toEqual({
+      ok: true,
+      relPath: "",
+    });
+    expect(resolveConfinedTarget(fixture.repoReal, "")).toEqual(
+      await resolveConfinedTargetAsync(fixture.repoReal, ""),
+    );
+    expect(resolveConfinedTarget(fixture.repoReal, ".")).toEqual(
+      await resolveConfinedTargetAsync(fixture.repoReal, "."),
+    );
+    for (const benign of [
+      "README.md",
+      "src/index.ts",
+      "a/b/c.json",
+      ".gitignore",
+      ".env.example",
+    ]) {
+      expect(normalizeWorkspaceRelPath(benign)).toEqual({
+        ok: true,
+        relPath: benign,
+      });
+      const syncOk = resolveConfinedTarget(fixture.repoReal, benign);
+      const asyncOk = await resolveConfinedTargetAsync(
+        fixture.repoReal,
+        benign,
+      );
+      expect(syncOk.ok, benign).toBe(true);
+      expect(syncOk).toEqual(asyncOk);
+    }
+  });
 });

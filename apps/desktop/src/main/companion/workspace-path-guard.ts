@@ -197,6 +197,9 @@ export function normalizeWorkspaceRelPath(
   rawPath: string | null | undefined,
 ): { readonly ok: true; readonly relPath: string } | WorkspaceInspectError {
   const input = rawPath ?? "";
+  if (input === "" || input === ".") {
+    return { ok: true, relPath: "" };
+  }
   // Reject control characters, backslashes, and colons (NTFS ADS streams,
   // drive letters, and Git pathspec magic) across all segments.
   // eslint-disable-next-line no-control-regex
@@ -208,11 +211,15 @@ export function normalizeWorkspaceRelPath(
       message: "Workspace path contains disallowed characters.",
     };
   }
-  const raw = input.trim();
-  if (raw === "" || raw === ".") {
-    return { ok: true, relPath: "" };
+  if (/^\s|\s$/u.test(input)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PATH",
+      message: "Workspace path cannot have leading or trailing whitespace.",
+    };
   }
-  if (raw.startsWith("/")) {
+  if (input.startsWith("/")) {
     return {
       ok: false,
       status: 400,
@@ -220,16 +227,27 @@ export function normalizeWorkspaceRelPath(
       message: "Workspace path must be relative.",
     };
   }
-  const parts = raw.split("/").filter((seg) => seg.length > 0);
+  const parts = input.split("/").filter((seg) => seg.length > 0);
   for (const seg of parts) {
+    if (seg === "." || seg === "..") {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PATH",
+        message: "Path traversal segments are not permitted.",
+      };
+    }
+    if (/^\s|[\s.]$/u.test(seg)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PATH",
+        message:
+          "Workspace path segments cannot have leading whitespace or end with a dot or whitespace.",
+      };
+    }
     const canonicalSeg = canonicalizeSegmentForSecurityCheck(seg);
-    if (
-      seg === "." ||
-      seg === ".." ||
-      canonicalSeg === "" ||
-      canonicalSeg === "." ||
-      canonicalSeg === ".."
-    ) {
+    if (canonicalSeg === "" || canonicalSeg === "." || canonicalSeg === "..") {
       return {
         ok: false,
         status: 400,
@@ -243,14 +261,6 @@ export function normalizeWorkspaceRelPath(
         status: 403,
         code: "FORBIDDEN_PATH",
         message: "Git internal metadata cannot be accessed directly.",
-      };
-    }
-    if (/[. ]$/u.test(seg)) {
-      return {
-        ok: false,
-        status: 400,
-        code: "INVALID_PATH",
-        message: "Workspace path segments cannot end with a dot or space.",
       };
     }
   }
