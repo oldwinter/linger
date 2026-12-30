@@ -25,6 +25,7 @@ import {
   TeamHubError,
   TeamHubTransportError,
 } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -80,8 +81,38 @@ function isValidSecureFormStatus(
   return value === "filled" || value === "page_changed_retry";
 }
 
+const STRUCTURED_TEAMHUB_ERROR_MESSAGES: Readonly<
+  Record<string, Message<string>>
+> = {
+  INTERNAL_ERROR: teamHubErrorMessages.internal,
+  LOCAL_COMPUTER_OFFLINE: teamHubErrorMessages.computerOffline,
+  RATE_LIMITED: teamHubErrorMessages.rateLimited,
+  SERVICE_UNAVAILABLE: teamHubErrorMessages.unavailable,
+  UNAUTHENTICATED: teamHubErrorMessages.unauthenticated,
+  UNAVAILABLE: teamHubErrorMessages.unavailable,
+};
+
 function resolveSecureFormDecisionError(cause: unknown): SecureFormErrorState {
-  if (cause instanceof TeamHubError || cause instanceof TeamHubTransportError) {
+  if (cause instanceof TeamHubTransportError) {
+    return {
+      kind: "message",
+      message: teamHubErrorMessages.unreachable,
+    };
+  }
+  if (cause instanceof TeamHubError) {
+    const code = typeof cause.code === "string" ? cause.code : "";
+    if (Object.hasOwn(STRUCTURED_TEAMHUB_ERROR_MESSAGES, code)) {
+      return {
+        kind: "message",
+        message: STRUCTURED_TEAMHUB_ERROR_MESSAGES[code]!,
+      };
+    }
+    if (typeof cause.status === "number" && cause.status >= 500) {
+      return {
+        kind: "message",
+        message: teamHubErrorMessages.unavailable,
+      };
+    }
     const trimmed = cause.message.trim();
     if (trimmed && !hasUnsafeVaultErrorDetail(trimmed)) {
       return { kind: "text", text: trimmed };

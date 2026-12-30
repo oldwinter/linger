@@ -13,6 +13,23 @@ import type {
 const bridgeKeys = new WeakMap<DesktopCredentialVaultBridge, number>();
 let nextBridgeKey = 1;
 
+// Preserves the raw un-scrubbed `available_fields` value from `bridge.list()`
+// so downstream reveal/edit validation can detect absent, empty, or malformed
+// field declarations without losing type-safe `string[]` access on entries.
+const rawDeclaredFieldsByEntry = new WeakMap<
+  CredentialVaultEntrySummary,
+  unknown
+>();
+
+/** Returns the un-scrubbed `available_fields` declaration for an entry. */
+export function rawEntryAvailableFields(
+  entry: CredentialVaultEntrySummary,
+): unknown {
+  return rawDeclaredFieldsByEntry.has(entry)
+    ? rawDeclaredFieldsByEntry.get(entry)
+    : entry.available_fields;
+}
+
 /** Returns a stable React key per Desktop bridge object instance. */
 export function bridgeInstanceKey(
   bridge: DesktopCredentialVaultBridge | null | undefined,
@@ -75,7 +92,8 @@ export function vaultContactFieldLabel(key: string, t: Translate): string {
 export interface RevealExpectation {
   readonly vaultRef: string;
   readonly kind?: unknown;
-  readonly availableFields?: readonly unknown[];
+  readonly availableFields?: unknown;
+  readonly requireDeclaredFields?: boolean;
 }
 
 function isVaultKind(value: unknown): value is CredentialVaultKind {
@@ -99,15 +117,25 @@ function hasNonEmptyTrimmedString(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function normalizeDeclaredFields(fields: readonly unknown[] | undefined) {
-  if (!Array.isArray(fields)) return [];
+/**
+ * Validates an `available_fields` declaration strictly: must be a non-empty
+ * array where every element is a non-empty string. Returns `null` when absent,
+ * empty, non-array, or containing any null/non-string/blank element.
+ */
+function parseStrictDeclaredFields(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
   const normalized: string[] = [];
-  for (const field of fields) {
-    if (typeof field !== "string") continue;
+  for (const field of raw) {
+    if (typeof field !== "string") return null;
     const trimmed = field.trim();
-    if (trimmed.length > 0) normalized.push(trimmed);
+    if (trimmed.length === 0) return null;
+    normalized.push(trimmed);
   }
   return normalized;
+}
+
+function safeDisplayDeclaredFields(raw: unknown): readonly string[] {
+  return parseStrictDeclaredFields(raw) ?? [];
 }
 
 /** Checks that a saved or listed vault entry has a usable non-empty vault_ref. */
@@ -159,21 +187,26 @@ export function normalizeVaultEntries(
   raw: unknown,
 ): readonly CredentialVaultEntrySummary[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((entry): entry is CredentialVaultEntrySummary =>
-      isValidSavedVaultEntry(entry),
-    )
-    .map((entry) => ({
-      ...entry,
-      title: typeof entry.title === "string" ? entry.title : "",
-      domains: Array.isArray(entry.domains)
-        ? entry.domains.filter((d): d is string => typeof d === "string")
+  const normalized: CredentialVaultEntrySummary[] = [];
+  for (const item of raw) {
+    if (!isValidSavedVaultEntry(item)) continue;
+    const rawFields = (item as { readonly available_fields?: unknown })
+      .available_fields;
+    const entry: CredentialVaultEntrySummary = {
+      ...item,
+      title: typeof item.title === "string" ? item.title : "",
+      domains: Array.isArray(item.domains)
+        ? item.domains.filter((d): d is string => typeof d === "string")
         : [],
-      tags: Array.isArray(entry.tags)
-        ? entry.tags.filter((tag): tag is string => typeof tag === "string")
+      tags: Array.isArray(item.tags)
+        ? item.tags.filter((tag): tag is string => typeof tag === "string")
         : undefined,
-      available_fields: normalizeDeclaredFields(entry.available_fields),
-    }));
+      available_fields: safeDisplayDeclaredFields(rawFields),
+    };
+    rawDeclaredFieldsByEntry.set(entry, rawFields);
+    normalized.push(entry);
+  }
+  return normalized;
 }
 
 function hasSufficientRevealedData(
@@ -187,19 +220,33 @@ function hasSufficientRevealedData(
     const hasPass =
       typeof record.password === "string" && record.password.length > 0;
     if (!hasUser && !hasPass) return false;
-    if (declaredFields.includes("username") && !hasUser) return false;
-    if (declaredFields.includes("password") && !hasPass) return false;
+    for (const field of declaredFields) {
+      if (field === "username") {
+        if (!hasUser) return false;
+      } else if (field === "password") {
+        if (!hasPass) return false;
+      } else {
+        return false;
+      }
+    }
     return true;
   }
   if (kind === "totp") {
     const hasCode = hasNonEmptyTrimmedString(record.totp_code);
     const hasSecret = hasNonEmptyTrimmedString(record.totp_secret);
     if (!hasCode && !hasSecret) return false;
-    if (declaredFields.includes("totp_code") && !hasCode) return false;
-    if (declaredFields.includes("totp_secret") && !hasSecret) return false;
+    for (const field of declaredFields) {
+      if (field === "totp_code") {
+        if (!hasCode) return false;
+      } else if (field === "totp_secret") {
+        if (!hasSecret) return false;
+      } else {
+        return false;
+      }
+    }
     return true;
   }
-  if (!contactFields) return false;
+  if (!contactFields || declaredFields.length === 0) return false;
   const hasAnyContactValue = Object.values(contactFields).some(
     (value) => value.trim().length > 0,
   );
@@ -259,7 +306,19 @@ export function normalizeRevealedSecret(
     }
     contactFields = Object.fromEntries(entries as [string, string][]);
   }
-  const declaredFields = normalizeDeclaredFields(expected?.availableFields);
+  let declaredFields: readonly string[] = [];
+  if (expected) {
+    const rawFields = expected.availableFields;
+    const mustHaveValidDeclaration =
+      record.kind === "contact" ||
+      expected.requireDeclaredFields === true ||
+      rawFields !== undefined;
+    if (mustHaveValidDeclaration) {
+      const parsed = parseStrictDeclaredFields(rawFields);
+      if (!parsed) return null;
+      declaredFields = parsed;
+    }
+  }
   if (
     !hasSufficientRevealedData(
       record.kind,

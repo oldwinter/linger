@@ -46,6 +46,7 @@ import {
   normalizeRevealedSecret,
   normalizeVaultEntries,
   normalizeVaultStatus,
+  rawEntryAvailableFields,
   vaultBackendLabelMessage,
   vaultContactFieldLabel,
   vaultKindMessage,
@@ -137,6 +138,7 @@ function LocalCredentialVaultSectionBody({
   const loadSeqRef = useRef(0);
   const dialogSessionRef = useRef(0);
   const editIntentRef = useRef(0);
+  const revealEpochRef = useRef(0);
   const revealingIdsRef = useRef<Set<string>>(new Set());
   const openingEditRef = useRef<number | null>(null);
   const mutatingRef = useRef(false);
@@ -252,15 +254,16 @@ function LocalCredentialVaultSectionBody({
       return;
     }
     revealingIdsRef.current.add(vaultRef);
+    const revealEpoch = revealEpochRef.current;
     setRevealingRef(vaultRef);
     setError(null);
     try {
       const rawSecret: unknown = await bridge.reveal(vaultRef);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || revealEpochRef.current !== revealEpoch) return;
       const secret = normalizeRevealedSecret(rawSecret, {
         vaultRef,
         kind: entry.kind,
-        availableFields: entry.available_fields,
+        availableFields: rawEntryAvailableFields(entry),
       });
       if (secret) {
         const revealedAt = Date.now();
@@ -273,7 +276,7 @@ function LocalCredentialVaultSectionBody({
         setError(vaultErrorMessage(rawSecret, m.actionError));
       }
     } catch (cause) {
-      if (mountedRef.current) {
+      if (mountedRef.current && revealEpochRef.current === revealEpoch) {
         setError(vaultErrorMessage(cause));
       }
     } finally {
@@ -285,18 +288,27 @@ function LocalCredentialVaultSectionBody({
   }
 
   async function handleOpenEdit(entry: CredentialVaultEntrySummary) {
-    if (!bridge || openingEditRef.current !== null) return;
+    if (!bridge || openingEditRef.current !== null || mutatingRef.current) {
+      return;
+    }
     const intent = editIntentRef.current + 1;
     editIntentRef.current = intent;
     openingEditRef.current = intent;
     setError(null);
     try {
       const rawSecret: unknown = await bridge.reveal(entry.vault_ref);
-      if (!mountedRef.current || editIntentRef.current !== intent) return;
+      if (
+        !mountedRef.current ||
+        editIntentRef.current !== intent ||
+        mutatingRef.current
+      ) {
+        return;
+      }
       const secret = normalizeRevealedSecret(rawSecret, {
         vaultRef: entry.vault_ref,
         kind: entry.kind,
-        availableFields: entry.available_fields,
+        availableFields: rawEntryAvailableFields(entry),
+        requireDeclaredFields: true,
       });
       if (!secret) {
         setError(vaultErrorMessage(rawSecret, m.actionError));
@@ -347,9 +359,27 @@ function LocalCredentialVaultSectionBody({
     return saved;
   }
 
+  function invalidatePendingEdits(targetVaultRef?: string) {
+    editIntentRef.current += 1;
+    openingEditRef.current = null;
+    revealEpochRef.current += 1;
+    const shouldClose =
+      dialogOpen &&
+      editingEntry !== null &&
+      (targetVaultRef === undefined ||
+        editingEntry.vault_ref === targetVaultRef);
+    if (shouldClose) {
+      dialogSessionRef.current += 1;
+      setDialogOpen(false);
+      setEditingEntry(null);
+      setEditingSecret(null);
+    }
+  }
+
   async function handleDelete(vaultRef: string) {
     if (!bridge || mutatingRef.current || mutating) return;
     mutatingRef.current = true;
+    invalidatePendingEdits(vaultRef);
     setMutating(true);
     setError(null);
     try {
@@ -359,7 +389,7 @@ function LocalCredentialVaultSectionBody({
         setError(vaultErrorMessage(result, m.actionError));
         return;
       }
-      editIntentRef.current += 1;
+      invalidatePendingEdits(vaultRef);
       setConfirmDeleteRef(null);
       setRevealed((prev) => {
         const next = { ...prev };
@@ -382,6 +412,7 @@ function LocalCredentialVaultSectionBody({
   async function handleClearAll() {
     if (!bridge || mutatingRef.current || mutating) return;
     mutatingRef.current = true;
+    invalidatePendingEdits();
     setMutating(true);
     setError(null);
     try {
@@ -391,7 +422,7 @@ function LocalCredentialVaultSectionBody({
         setError(vaultErrorMessage(result, m.actionError));
         return;
       }
-      editIntentRef.current += 1;
+      invalidatePendingEdits();
       setConfirmClearAll(false);
       setRevealed({});
       await loadVault({ force: true });
@@ -946,6 +977,7 @@ function LocalCredentialVaultSectionBody({
             if (dialogSessionRef.current !== dialogSessionId) return;
             dialogSessionRef.current += 1;
             editIntentRef.current += 1;
+            openingEditRef.current = null;
             setDialogOpen(false);
             setEditingEntry(null);
             setEditingSecret(null);

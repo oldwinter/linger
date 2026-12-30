@@ -76,6 +76,9 @@ export const MAX_RATE_LIMIT_PER_HOUR = 10_000;
 const PATH_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 const MAX_PATH_DEPTH = 8;
 const MAX_PATH_LENGTH = 128;
+const MAX_WHERE_VALUES_LEN = 64;
+const MAX_WHERE_VALUE_RUNES = 512;
+const MAX_EXACT_DECIMAL_EXPONENT = 308;
 
 export function webhooksQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "webhooks"] as const;
@@ -145,6 +148,22 @@ export function isValidFilterPath(raw: string): boolean {
   return segments.every((segment) => PATH_SEGMENT_PATTERN.test(segment));
 }
 
+/**
+ * Validates and canonicalizes a `where` rule path matching TeamHub's
+ * `NormalizeFilterConfig`: `headers.*` paths must have exactly one header
+ * segment and are lowercased.
+ */
+export function normalizeWebhookWherePath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!isValidFilterPath(trimmed)) return null;
+  if (isHeaderFilterPath(trimmed)) {
+    const headerName = trimmed.toLowerCase().slice("headers.".length);
+    if (!headerName || headerName.includes(".")) return null;
+    return `headers.${headerName}`;
+  }
+  return trimmed;
+}
+
 export interface WhereRuleDraft {
   readonly id: string;
   readonly path: string;
@@ -206,12 +225,49 @@ export function parseFilterScalarForPath(
   return parseScalarInput(trimmed);
 }
 
-function isValidWhereScalar(
+function isValidWhereString(value: string): boolean {
+  if (value.includes("\0")) return false;
+  let runes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return false;
+      const low = value.charCodeAt(i + 1);
+      if (low < 0xdc00 || low > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+    runes += 1;
+    if (runes > MAX_WHERE_VALUE_RUNES) return false;
+  }
+  return true;
+}
+
+function isSafeWebhookNumber(value: number): boolean {
+  if (!Number.isFinite(value)) return false;
+  const literal = String(value);
+  const expIdx = literal.search(/[eE]/u);
+  if (expIdx >= 0) {
+    const exp = Number.parseInt(literal.slice(expIdx + 1), 10);
+    if (
+      !Number.isFinite(exp) ||
+      exp < -MAX_EXACT_DECIMAL_EXPONENT ||
+      exp > MAX_EXACT_DECIMAL_EXPONENT
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Validates a webhook `where` scalar matching TeamHub's `validWhereScalar`. */
+export function isValidWhereScalar(
   value: unknown,
 ): value is string | number | boolean {
   if (typeof value === "boolean") return true;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "number") return isSafeWebhookNumber(value);
+  if (typeof value === "string") return isValidWhereString(value);
   return false;
 }
 
@@ -234,6 +290,12 @@ function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
   if (typeof record.path !== "string" || typeof record.op !== "string") {
     return false;
   }
+  if (
+    isHeaderFilterPath(record.path) &&
+    normalizeWebhookWherePath(record.path) === null
+  ) {
+    return false;
+  }
   if (!(WEBHOOK_WHERE_OPS as readonly string[]).includes(record.op)) {
     return false;
   }
@@ -248,13 +310,14 @@ function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
       (record.value === undefined || record.value === null) &&
       Array.isArray(record.values) &&
       record.values.length > 0 &&
+      record.values.length <= MAX_WHERE_VALUES_LEN &&
       record.values.every(isValidWhereScalar)
     );
   }
   return isValidWhereScalar(record.value) && hasNoWhereValues(record.values);
 }
 
-/** Drops null, unknown-operator, or missing-operand where-filter entries. */
+/** Drops null, unknown-operator, or server-invalid where-filter entries. */
 export function normalizeWebhookWhereRules(rules: unknown): WebhookWhereRule[] {
   if (!Array.isArray(rules)) return [];
   return rules.filter(isValidWebhookWhereRule);
@@ -267,9 +330,10 @@ export function normalizeEditableWebhookWhereRules(
   if (!Array.isArray(rules)) return [];
   const normalized: WebhookWhereRule[] = [];
   for (const rule of rules) {
-    if (isValidWebhookWhereRule(rule) && isValidFilterPath(rule.path)) {
-      normalized.push(canonicalizeWhereRule(rule));
-    }
+    if (!isValidWebhookWhereRule(rule)) continue;
+    const canonicalPath = normalizeWebhookWherePath(rule.path);
+    if (!canonicalPath) continue;
+    normalized.push(canonicalizeWhereRule({ ...rule, path: canonicalPath }));
   }
   return normalized;
 }
@@ -281,7 +345,10 @@ export function normalizeWebhookPickFields(pick: unknown): string[] {
 }
 
 function canonicalizeWhereRule(rule: WebhookWhereRule): WebhookWhereRule {
-  const path = typeof rule.path === "string" ? rule.path.trim() : "";
+  const path =
+    typeof rule.path === "string"
+      ? (normalizeWebhookWherePath(rule.path) ?? rule.path.trim())
+      : "";
   if (rule.op === "exists" || rule.op === "not_exists") {
     return { op: rule.op, path };
   }

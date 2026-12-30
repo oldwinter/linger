@@ -14,11 +14,13 @@ import { useT } from "@/i18n/use-translation";
 import {
   buildWebhookFilterPatch,
   DEFAULT_RATE_LIMIT_PER_HOUR,
+  isHeaderFilterPath,
   isValidFilterPath,
   MAX_RATE_LIMIT_PER_HOUR,
   MIN_RATE_LIMIT_PER_HOUR,
   normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
+  normalizeWebhookWherePath,
   parseFilterScalarForPath,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
@@ -39,8 +41,15 @@ import { webhooksMessages as m } from "./webhooks.messages";
 
 const NONE_VALUE = "__none__";
 
+interface PreservedWhereOperand {
+  readonly op: WebhookWhereOp;
+  readonly isHeaderPath: boolean;
+  readonly value?: WebhookWhereRule["value"];
+  readonly values?: WebhookWhereRule["values"];
+}
+
 interface EditableWhereRuleDraft extends WhereRuleDraft {
-  readonly preservedRule?: WebhookWhereRule;
+  readonly preservedOperand?: PreservedWhereOperand;
 }
 
 export interface WebhookRoomOption {
@@ -120,10 +129,25 @@ export function WebhookFormDialog({
   );
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
   const [whereRules, setWhereRules] = useState<EditableWhereRuleDraft[]>(() =>
-    whereRulesToDrafts(initialWhereRules).map((draft, index) => ({
-      ...draft,
-      preservedRule: initialWhereRules[index],
-    })),
+    whereRulesToDrafts(initialWhereRules).map((draft, index) => {
+      const source = initialWhereRules[index];
+      return {
+        ...draft,
+        ...(source
+          ? {
+              preservedOperand: {
+                isHeaderPath: isHeaderFilterPath(source.path),
+                op: source.op,
+                ...(source.op === "in"
+                  ? { values: source.values }
+                  : source.op !== "exists" && source.op !== "not_exists"
+                    ? { value: source.value }
+                    : {}),
+              },
+            }
+          : {}),
+      };
+    }),
   );
   const [pickText, setPickText] = useState(() =>
     normalizeWebhookPickFields(editing?.filters?.pick).join(", "),
@@ -260,11 +284,15 @@ export function WebhookFormDialog({
 
   function updateWhereRule(id: string, patch: Partial<WhereRuleDraft>) {
     setValidationError(null);
+    const operandChanged = "op" in patch || "valueText" in patch;
     setWhereRules((current) =>
       current.map((rule) => {
         if (rule.id !== id) return rule;
-        const { preservedRule: _drop, ...rest } = rule;
-        return { ...rest, ...patch };
+        if (operandChanged) {
+          const { preservedOperand: _drop, ...rest } = rule;
+          return { ...rest, ...patch };
+        }
+        return { ...rule, ...patch };
       }),
     );
   }
@@ -322,18 +350,29 @@ export function WebhookFormDialog({
 
     const normalizedWhere: WebhookWhereRule[] = [];
     for (const draft of whereRules) {
-      if (draft.preservedRule) {
-        normalizedWhere.push(draft.preservedRule);
-        continue;
-      }
-      const path = draft.path.trim();
-      if (!isValidFilterPath(path)) {
+      const path = normalizeWebhookWherePath(draft.path);
+      if (!path) {
         setValidationError(t(m.errorFilterPathInvalid));
         return;
       }
       if (draft.op === "exists" || draft.op === "not_exists") {
         normalizedWhere.push({ op: draft.op, path });
-      } else if (draft.op === "in") {
+        continue;
+      }
+      const preserved = draft.preservedOperand;
+      const canReusePreserved =
+        preserved !== undefined &&
+        preserved.op === draft.op &&
+        preserved.isHeaderPath === isHeaderFilterPath(path);
+      if (draft.op === "in") {
+        if (canReusePreserved && Array.isArray(preserved.values)) {
+          normalizedWhere.push({
+            op: draft.op,
+            path,
+            values: [...preserved.values],
+          });
+          continue;
+        }
         const items = draft.valueText
           .split(",")
           .map((item) => item.trim())
@@ -345,6 +384,14 @@ export function WebhookFormDialog({
         }
         normalizedWhere.push({ op: draft.op, path, values: items });
       } else {
+        if (canReusePreserved && preserved.value !== undefined) {
+          normalizedWhere.push({
+            op: draft.op,
+            path,
+            value: preserved.value,
+          });
+          continue;
+        }
         const valueRaw = draft.valueText.trim();
         if (!valueRaw) {
           setValidationError(t(m.errorFilterValueRequired, { path }));

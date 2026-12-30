@@ -1150,4 +1150,299 @@ describe("LocalCredentialVaultSection", () => {
     expect(screen.queryByText("654321")).toBeNull();
     expect(bridge.save).not.toHaveBeenCalled();
   });
+
+  it("invalidates a pending Edit immediately on Delete or Clear all and unlocks later Edits even before the stale reveal settles", async () => {
+    // 1. Delete held while stale Edit reveal resolves -> row disappears, no dialog opens, no save.
+    let resolveEditReveal1!: (secret: CredentialVaultRevealedSecret) => void;
+    let resolveDelete1!: (res: { ok: boolean }) => void;
+    const entriesAfterDelete = makeEntries().filter(
+      (entry) => entry.vault_ref !== "vault_erp_prod",
+    );
+    const bridge1 = makeBridge();
+    vi.mocked(bridge1.reveal).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEditReveal1 = resolve;
+        }),
+    );
+    vi.mocked(bridge1.delete).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelete1 = resolve;
+        }),
+    );
+    vi.mocked(bridge1.list)
+      .mockResolvedValueOnce(makeEntries())
+      .mockResolvedValueOnce(entriesAfterDelete);
+
+    const view1 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridge1} />,
+    );
+    await screen.findByText("ERP Production");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge1.reveal).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete ERP Production" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm delete ERP Production" }),
+    );
+    await waitFor(() => expect(bridge1.delete).toHaveBeenCalledTimes(1));
+
+    // Stale reveal finishes while delete is still in-flight.
+    resolveEditReveal1({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "VaultRevealedPassword!99",
+      notes: "ERP private note",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    resolveDelete1({ ok: true });
+    await waitFor(() =>
+      expect(screen.queryByText("ERP Production")).toBeNull(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bridge1.save).not.toHaveBeenCalled();
+    view1.unmount();
+
+    // 2. Clear all held while stale Edit reveal resolves -> vault empties, no dialog opens, no save.
+    let resolveEditReveal2!: (secret: CredentialVaultRevealedSecret) => void;
+    let resolveClearAll!: (res: { ok: boolean; removedCount: number }) => void;
+    const bridge2 = makeBridge();
+    vi.mocked(bridge2.reveal).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEditReveal2 = resolve;
+        }),
+    );
+    vi.mocked(bridge2.clearAll).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveClearAll = resolve;
+        }),
+    );
+    vi.mocked(bridge2.list)
+      .mockResolvedValueOnce(makeEntries())
+      .mockResolvedValueOnce([]);
+
+    const view2 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridge2} />,
+    );
+    await screen.findByText("ERP Production");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge2.reveal).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear vault" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete everything" }));
+    await waitFor(() => expect(bridge2.clearAll).toHaveBeenCalledTimes(1));
+
+    resolveEditReveal2({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "VaultRevealedPassword!99",
+      notes: "ERP private note",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    resolveClearAll({ ok: true, removedCount: 3 });
+    await waitFor(() =>
+      expect(screen.queryByText("ERP Production")).toBeNull(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bridge2.save).not.toHaveBeenCalled();
+    view2.unmount();
+
+    // 3. Opposite order: Delete completes while the invalidated ERP reveal is STILL pending ->
+    // clicking Edit on GitHub Authenticator immediately proceeds and opens its dialog cleanly.
+    let resolveStaleErpReveal!: (secret: CredentialVaultRevealedSecret) => void;
+    const bridge3 = makeBridge();
+    vi.mocked(bridge3.reveal)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStaleErpReveal = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        vault_ref: "vault_github_2fa",
+        kind: "totp",
+        totp_code: "482913",
+        totp_secret: "JBSWY3DPEHPK3PXP",
+        notes: "GitHub 2FA note",
+      });
+    vi.mocked(bridge3.list)
+      .mockResolvedValueOnce(makeEntries())
+      .mockResolvedValueOnce(entriesAfterDelete);
+
+    const view3 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridge3} />,
+    );
+    await screen.findByText("ERP Production");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge3.reveal).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete ERP Production" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm delete ERP Production" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("ERP Production")).toBeNull(),
+    );
+
+    // ERP reveal has NOT settled yet; clicking Edit on GitHub Authenticator must work.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit GitHub Authenticator" }),
+    );
+    const githubDialog = within(await screen.findByRole("dialog"));
+    expect(vi.mocked(bridge3.reveal).mock.calls.map(([ref]) => ref)).toEqual([
+      "vault_erp_prod",
+      "vault_github_2fa",
+    ]);
+    expect(githubDialog.getByLabelText("Entry name")).toHaveValue(
+      "GitHub Authenticator",
+    );
+
+    // Late resolution of the invalidated ERP reveal must not replace or close GitHub's dialog.
+    resolveStaleErpReveal({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "VaultRevealedPassword!99",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(githubDialog.getByLabelText("Entry name")).toHaveValue(
+      "GitHub Authenticator",
+    );
+    view3.unmount();
+  });
+
+  it("rejects contact entries with missing or malformed available_fields on both Reveal and Edit while preserving valid phone-only contacts", async () => {
+    const baseContact = makeEntries()[2]!;
+    const invalidVariants: readonly {
+      readonly vaultRef: string;
+      readonly title: string;
+      readonly availableFields: unknown;
+    }[] = [
+      {
+        vaultRef: "vault_contact_absent",
+        title: "Contact Absent Fields",
+        availableFields: undefined,
+      },
+      {
+        vaultRef: "vault_contact_null",
+        title: "Contact Null Fields",
+        availableFields: null,
+      },
+      {
+        vaultRef: "vault_contact_string",
+        title: "Contact String Fields",
+        availableFields: "phone",
+      },
+      {
+        vaultRef: "vault_contact_empty",
+        title: "Contact Empty Fields",
+        availableFields: [],
+      },
+      {
+        vaultRef: "vault_contact_null_elem",
+        title: "Contact Null Elem Fields",
+        availableFields: ["email", null],
+      },
+    ];
+    const phoneOnlyContact: CredentialVaultEntrySummary = {
+      ...baseContact,
+      vault_ref: "vault_contact_phone_only",
+      title: "Phone Only Contact",
+      available_fields: ["phone"],
+    };
+    const entries: CredentialVaultEntrySummary[] = [
+      ...invalidVariants.map((variant) => {
+        const entry = {
+          ...baseContact,
+          vault_ref: variant.vaultRef,
+          title: variant.title,
+        } as Record<string, unknown>;
+        if (variant.availableFields === undefined) {
+          delete entry.available_fields;
+        } else {
+          entry.available_fields = variant.availableFields;
+        }
+        return entry as unknown as CredentialVaultEntrySummary;
+      }),
+      phoneOnlyContact,
+    ];
+
+    const bridge = makeBridge(entries);
+    vi.mocked(bridge.reveal).mockImplementation(
+      async (vaultRef): Promise<CredentialVaultRevealedSecret> => {
+        if (vaultRef === "vault_contact_phone_only") {
+          return {
+            vault_ref: vaultRef,
+            kind: "contact",
+            contact_fields: { phone: "+1-555-0100" },
+            notes: "Phone note",
+          };
+        }
+        return {
+          vault_ref: vaultRef,
+          kind: "contact",
+          contact_fields: { email: "contact@example.org" },
+        };
+      },
+    );
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("Phone Only Contact");
+
+    let expectedRevealCalls = 0;
+    for (const variant of invalidVariants) {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Reveal ${variant.title}` }),
+      );
+      expectedRevealCalls += 1;
+      await waitFor(() =>
+        expect(bridge.reveal).toHaveBeenCalledTimes(expectedRevealCalls),
+      );
+      expect(screen.queryByText("contact@example.org")).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: `Edit ${variant.title}` }),
+      );
+      expectedRevealCalls += 1;
+      await waitFor(() =>
+        expect(bridge.reveal).toHaveBeenCalledTimes(expectedRevealCalls),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    expect(bridge.save).not.toHaveBeenCalled();
+
+    // Valid phone-only contact still reveals and opens Edit cleanly.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal Phone Only Contact" }),
+    );
+    expect(await screen.findByText("+1-555-0100")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit Phone Only Contact" }),
+    );
+    const editDialog = within(await screen.findByRole("dialog"));
+    expect(editDialog.getByLabelText("Phone")).toHaveValue("+1-555-0100");
+  });
 });

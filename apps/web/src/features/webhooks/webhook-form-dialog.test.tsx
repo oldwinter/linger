@@ -451,3 +451,295 @@ it("drops missing-operand and unknown-operator rules so Edit rename and quick-re
     },
   });
 });
+
+it("retains valid blank string and blank in-array webhook rules across quick removal and Edit rename", async () => {
+  const blankRules: readonly WebhookWhereRule[] = [
+    { op: "eq", path: "code", value: "" },
+    { op: "eq", path: "code", value: "  " },
+    { op: "in", path: "code", values: ["", 1, false] },
+  ];
+
+  for (const [idx, blankRule] of blankRules.entries()) {
+    expect(whereRulesToDrafts([blankRule])).toHaveLength(1);
+    expect(
+      buildWebhookFilterPatch({ where: [blankRule] }, { where: [blankRule] }),
+    ).toBeUndefined();
+
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const endpoint: WebhookEndpoint = {
+      id: `wh_blank_rule_${idx}`,
+      tenant_id: tenantId,
+      name: `Blank Rule Hook ${idx}`,
+      owner_actor_id: "actor-1",
+      adapter: "github",
+      enabled: true,
+      filters: {
+        where: [{ op: "eq", path: "action", value: "opened" }, blankRule],
+      },
+      secret_epoch: 1,
+      rate_limit_per_hour: 200,
+      created_by_actor_id: "actor-1",
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T11:00:00Z",
+      ingest_path: `/hooks/v1/wh_blank_rule_${idx}`,
+    };
+
+    const patches: Record<string, unknown>[] = [];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [endpoint],
+    }));
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      ({ body }) => {
+        patches.push(body as Record<string, unknown>);
+        return {
+          ...endpoint,
+          name: String((body as { name?: string }).name ?? endpoint.name),
+          filters: { where: [blankRule] },
+        };
+      },
+    );
+
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AutomationsWebhooksTab tenantId={tenantId} />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Quick-remove only the "action" chip -> PATCH must keep the valid blank rule.
+    expect(await screen.findByText(`Blank Rule Hook ${idx}`)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule action" }));
+    const confirmDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirmDialog.getByRole("button", { name: "Remove rule" }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({
+      filter_patch: {
+        where: [blankRule],
+      },
+    });
+
+    // 2. Opening Edit and renaming preserves the blank rule cleanly without dropping it.
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: `Edit Blank Rule Hook ${idx}`,
+      }),
+    );
+    const editDialog = within(
+      await screen.findByRole("dialog", { name: "Edit webhook" }),
+    );
+    const remainingPaths = editDialog.getAllByLabelText("JSON path");
+    expect(remainingPaths).toHaveLength(1);
+    expect(remainingPaths[0]).toHaveValue("code");
+    fireEvent.change(editDialog.getByLabelText("Endpoint name"), {
+      target: { value: `Blank Rule Hook ${idx} Renamed` },
+    });
+    fireEvent.click(editDialog.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect("filter_patch" in patches[1]!).toBe(false);
+    view.unmount();
+  }
+});
+
+it("preserves typed scalars and comma-containing arrays across path-only edits while reparsing when semantics or value text change", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const endpoint: WebhookEndpoint = {
+    id: "wh_path_only_edit",
+    tenant_id: tenantId,
+    name: "Path Edit Hook",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: true,
+    filters: {
+      where: [
+        {
+          op: "in",
+          path: "list",
+          values: ["a,b", "c", false, true, 0, 1.25, "true"],
+        },
+        { op: "eq", path: "stringcode", value: "123" },
+        { op: "eq", path: "numcode", value: 123 },
+      ],
+    },
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_path_only_edit",
+  };
+
+  const patches: Record<string, unknown>[] = [];
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [endpoint],
+  }));
+  runtime.server.on(
+    "PATCH",
+    "/v0/tenants/{tenantId}/webhooks/{hookId}",
+    ({ body }) => {
+      patches.push(body as Record<string, unknown>);
+      return endpoint;
+    },
+  );
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AutomationsWebhooksTab tenantId={tenantId} />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText("Path Edit Hook")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Edit Path Edit Hook" }));
+  const editDialog = within(
+    await screen.findByRole("dialog", { name: "Edit webhook" }),
+  );
+  const pathInputs =
+    editDialog.getAllByLabelText<HTMLInputElement>("JSON path");
+  expect(pathInputs).toHaveLength(3);
+
+  // Path-only edits keeping non-header semantics preserve exact operands;
+  // moving numeric `numcode` to `headers.x-code` reparses to string `"123"`.
+  fireEvent.change(pathInputs[0]!, { target: { value: "items" } });
+  fireEvent.change(pathInputs[1]!, { target: { value: "newcode" } });
+  fireEvent.change(pathInputs[2]!, { target: { value: "headers.X-Code" } });
+  fireEvent.click(editDialog.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => expect(patches).toHaveLength(1));
+  expect(patches[0]).toEqual(
+    expect.objectContaining({
+      filter_patch: {
+        where: [
+          {
+            op: "in",
+            path: "items",
+            values: ["a,b", "c", false, true, 0, 1.25, "true"],
+          },
+          { op: "eq", path: "newcode", value: "123" },
+          { op: "eq", path: "headers.x-code", value: "123" },
+        ],
+      },
+    }),
+  );
+});
+
+it("drops TeamHub-rejected rules (embedded NUL, >512 runes, >64 in-values, nested header path) across Edit drafts, filter patch, and quick removal", async () => {
+  const invalidRules: readonly WebhookWhereRule[] = [
+    { op: "eq", path: "bad_nul", value: "a\0b" },
+    { op: "eq", path: "bad_long", value: "x".repeat(513) },
+    {
+      op: "in",
+      path: "bad_many",
+      values: Array.from({ length: 65 }, (_, i) => i),
+    },
+    { op: "eq", path: "headers.test.extra", value: "x" },
+  ];
+  const validAction: WebhookWhereRule = {
+    op: "eq",
+    path: "action",
+    value: "opened",
+  };
+  const validSender: WebhookWhereRule = { op: "exists", path: "sender" };
+
+  for (const [idx, badRule] of invalidRules.entries()) {
+    expect(whereRulesToDrafts([badRule, validAction, validSender])).toEqual([
+      {
+        id: "rule-0-action",
+        op: "eq",
+        path: "action",
+        valueText: "opened",
+      },
+      {
+        id: "rule-1-sender",
+        op: "exists",
+        path: "sender",
+        valueText: "",
+      },
+    ]);
+    expect(
+      buildWebhookFilterPatch(
+        { where: [badRule, validAction, validSender] },
+        { where: [validSender] },
+      ),
+    ).toEqual({ where: [validSender] });
+
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const endpoint: WebhookEndpoint = {
+      id: `wh_invalid_server_${idx}`,
+      tenant_id: tenantId,
+      name: `Invalid Server Rule ${idx}`,
+      owner_actor_id: "actor-1",
+      adapter: "github",
+      enabled: true,
+      filters: {
+        where: [badRule, validAction, validSender],
+      },
+      secret_epoch: 1,
+      rate_limit_per_hour: 200,
+      created_by_actor_id: "actor-1",
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T11:00:00Z",
+      ingest_path: `/hooks/v1/wh_invalid_server_${idx}`,
+    };
+
+    const patches: Record<string, unknown>[] = [];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [endpoint],
+    }));
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      ({ body }) => {
+        patches.push(body as Record<string, unknown>);
+        return { ...endpoint, filters: { where: [validSender] } };
+      },
+    );
+
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AutomationsWebhooksTab tenantId={tenantId} />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(`Invalid Server Rule ${idx}`)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule action" }));
+    const confirmDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirmDialog.getByRole("button", { name: "Remove rule" }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({
+      filter_patch: {
+        where: [validSender],
+      },
+    });
+    view.unmount();
+  }
+});

@@ -752,6 +752,10 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
         language === "zh-CN"
           ? zhCN.secureForm.failedReceipt
           : "Secure form fill could not complete";
+      const unreachableText =
+        language === "zh-CN"
+          ? zhCN.teamHubErrors.unreachable
+          : "Couldn't reach the server. Check your connection and try again.";
       const unsafePayloads = [
         "EACCES C:\\Users\\alice\\vault.db",
         "ETIMEDOUT /home/alice/.lingerx/private",
@@ -759,11 +763,26 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
         "EIO",
         "EINVAL",
         "open /tmp",
-        "open /home/éloïse/private",
+        "open /home/\u00e9lo\u00efse/private",
         "open [/srv/qa/internal]",
         "open [C:\\Users\\user\\private]",
         "open \\\\qa server\\share\\file",
         "ipcRenderer.invoke",
+        "read /Shared Directory/private/file",
+        "open /",
+        "stat /",
+        "stat / failed",
+        "\u8bfb\u53d6\u5931\u8d25\uff1a/home/\u4eba/private",
+        "\u9519\u8bef\uff1aC:\\Users\\alice\\private",
+        "\u6253\u5f00/home/\u4eba/private",
+        "open \u201cC:\\Users\\user\\private\u201d",
+        "Error: ENOTBLK",
+        "ERR_IPC_ONE_PIPE",
+        "TypeError [ERR_INVALID_ARG_TYPE]: Expected a path",
+        "Cannot convert undefined or null to object",
+        "read ../secrets/vault.db",
+        "open \\Users\\alice\\private",
+        "WSAECONNRESET",
       ] as const;
 
       for (const payload of unsafePayloads) {
@@ -780,7 +799,10 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
         );
         const transportError = new TeamHubTransportError(payload);
 
-        for (const typedError of [parsedServerError, transportError]) {
+        for (const [typedError, expectedText] of [
+          [parsedServerError, fallbackText],
+          [transportError, unreachableText],
+        ] as const) {
           // 1. Decline path
           const declineView = render(
             <SecureFormDecision
@@ -800,7 +822,7 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
             }),
           );
           const declineAlert = await screen.findByRole("alert");
-          expect(declineAlert.textContent).toBe(fallbackText);
+          expect(declineAlert.textContent).toBe(expectedText);
           expect(declineAlert.textContent).not.toContain(payload);
           declineView.unmount();
 
@@ -832,43 +854,50 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
             }),
           );
           const fillAlert = await screen.findByRole("alert");
-          expect(fillAlert.textContent).toBe(fallbackText);
+          expect(fillAlert.textContent).toBe(expectedText);
           expect(fillAlert.textContent).not.toContain(payload);
           fillView.unmount();
         }
       }
 
-      // Legitimate localized business messages still pass through intact.
-      const businessMessage =
+      // Legitimate localized business messages (including ERP, EUR, ETA, and
+      // slash-separated prose like "read / write") still pass through intact.
+      const businessMessages =
         language === "zh-CN"
-          ? zhCN.secureForm.expiredReceipt
-          : "Only the decision owner can answer ERP Production requests.";
-      const businessErr = await readTeamHubError(
-        new Response(
-          JSON.stringify({
-            error: { code: "CONFLICT", message: businessMessage },
+          ? [zhCN.secureForm.expiredReceipt]
+          : [
+              "Only the decision owner can answer ERP Production requests.",
+              "Cannot read / write this EUR transfer before ETA.",
+            ];
+      for (const businessMessage of businessMessages) {
+        const businessErr = await readTeamHubError(
+          new Response(
+            JSON.stringify({
+              error: { code: "CONFLICT", message: businessMessage },
+            }),
+            { headers: { "content-type": "application/json" }, status: 409 },
+          ),
+        );
+        const view = render(
+          <SecureFormDecision
+            bridgeOverride={makeMockBridge()}
+            card={makeSecureFormCard()}
+            currentActorId={owner.id}
+            messageId="msg_typed_business"
+            onDecision={vi.fn().mockRejectedValueOnce(businessErr)}
+          />,
+        );
+        fireEvent.click(
+          screen.getByRole("button", {
+            name:
+              language === "zh-CN" ? zhCN.secureForm.declineAction : "Decline",
           }),
-          { headers: { "content-type": "application/json" }, status: 409 },
-        ),
-      );
-      render(
-        <SecureFormDecision
-          bridgeOverride={makeMockBridge()}
-          card={makeSecureFormCard()}
-          currentActorId={owner.id}
-          messageId="msg_typed_business"
-          onDecision={vi.fn().mockRejectedValueOnce(businessErr)}
-        />,
-      );
-      fireEvent.click(
-        screen.getByRole("button", {
-          name:
-            language === "zh-CN" ? zhCN.secureForm.declineAction : "Decline",
-        }),
-      );
-      expect((await screen.findByRole("alert")).textContent).toBe(
-        businessMessage,
-      );
+        );
+        expect((await screen.findByRole("alert")).textContent).toBe(
+          businessMessage,
+        );
+        view.unmount();
+      }
     },
   );
 });
