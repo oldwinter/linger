@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { type Dirent, realpathSync } from "node:fs";
+import type { Dirent } from "node:fs";
 import * as fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -16,6 +16,33 @@ import {
   isDisallowedWindowsWorkspaceRoot,
   normalizeWorkspacePath,
 } from "../workspace-grants.js";
+import {
+  canonicalizeSegmentForSecurityCheck,
+  hasGitInternalSegment,
+  hasSensitiveDirectorySegment,
+  hasWindowsAdsPath,
+  isSensitiveFilePath,
+  normalizeWorkspaceRelPath,
+  resolveConfinedTarget,
+  resolveConfinedTargetAsync,
+  tryNativeRealpathSync,
+  type ConfinedWorkspaceTarget,
+  type WorkspaceInspectError,
+} from "./workspace-path-guard.js";
+
+export {
+  canonicalizeSegmentForSecurityCheck,
+  hasGitInternalSegment,
+  hasSensitiveDirectorySegment,
+  hasWindowsAdsPath,
+  isSensitiveFilePath,
+  normalizeWorkspaceRelPath,
+  resolveConfinedTarget,
+  resolveConfinedTargetAsync,
+  tryNativeRealpathSync,
+  type ConfinedWorkspaceTarget,
+  type WorkspaceInspectError,
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -128,67 +155,9 @@ export interface WorkspaceGitResponse {
   readonly diff_truncated: boolean;
 }
 
-export interface WorkspaceInspectError {
-  readonly ok: false;
-  readonly status: number;
-  readonly code: string;
-  readonly message: string;
-}
-
 export type WorkspaceInspectResult<T> =
   | { readonly ok: true; readonly data: T }
   | WorkspaceInspectError;
-
-const SENSITIVE_EXACT_NAMES = new Set([
-  ".env",
-  ".npmrc",
-  ".pypirc",
-  ".netrc",
-  ".gitconfig",
-  ".git-credentials",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "id_dsa",
-  "credentials",
-  "credentials.json",
-  "devices.json",
-  "device-sessions.json",
-  "local-account.json",
-  "local-identity.key",
-  "secrets.json",
-  "secret.json",
-  "master.key",
-  "service-account.json",
-  "kubeconfig",
-]);
-
-const SENSITIVE_DIR_SEGMENTS = new Set([
-  ".ssh",
-  ".aws",
-  ".kube",
-  ".gnupg",
-  ".docker",
-  ".azure",
-  ".npm",
-  "keychains",
-]);
-
-const SENSITIVE_DOT_DIR_NAMES = new Set([
-  ".env",
-  ".npmrc",
-  ".pypirc",
-  ".netrc",
-]);
-
-const SENSITIVE_ALLOWED_ENV_EXAMPLES = new Set([
-  ".env.example",
-  ".env.sample",
-  ".env.template",
-  ".env.defaults",
-]);
-
-const SENSITIVE_EXTENSIONS = new Set([".pem", ".key", ".p12", ".pfx", ".jks"]);
 
 const LANGUAGE_BY_EXT: Record<string, string> = {
   ".ts": "typescript",
@@ -237,263 +206,8 @@ export function workspaceIdForRealPath(
   return `ws_${createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16)}`;
 }
 
-export function hasGitInternalSegment(relPath: string): boolean {
-  return relPath.split(/[\\/]/u).some((seg) => seg.toLowerCase() === ".git");
-}
-
-export function hasSensitiveDirectorySegment(targetPath: string): boolean {
-  const segments = targetPath.split(/[\\/]/u).filter(Boolean);
-  if (segments.length === 0) return false;
-  const lowerSegs = segments.map((s) => s.toLowerCase());
-  for (let i = 0; i < lowerSegs.length; i += 1) {
-    const seg = lowerSegs[i]!;
-    if (seg === ".git" || SENSITIVE_DIR_SEGMENTS.has(seg)) {
-      return true;
-    }
-    if (
-      SENSITIVE_DOT_DIR_NAMES.has(seg) ||
-      (seg.startsWith(".env.") && !SENSITIVE_ALLOWED_ENV_EXAMPLES.has(seg))
-    ) {
-      return true;
-    }
-    if (
-      seg === ".config" &&
-      i + 1 < lowerSegs.length &&
-      (lowerSegs[i + 1] === "gcloud" ||
-        lowerSegs[i + 1] === "gh" ||
-        lowerSegs[i + 1] === "aws" ||
-        lowerSegs[i + 1] === "helm" ||
-        lowerSegs[i + 1] === "op")
-    ) {
-      return true;
-    }
-    if (
-      seg === ".local" &&
-      i + 2 < lowerSegs.length &&
-      lowerSegs[i + 1] === "share" &&
-      lowerSegs[i + 2] === "keyrings"
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function isSensitiveFilePath(relPath: string): boolean {
-  const segments = relPath.split(/[\\/]/u).filter(Boolean);
-  if (segments.length === 0) return false;
-  if (hasSensitiveDirectorySegment(relPath)) {
-    return true;
-  }
-  const base = segments[segments.length - 1]!.toLowerCase();
-  if (SENSITIVE_ALLOWED_ENV_EXAMPLES.has(base)) {
-    return false;
-  }
-  if (SENSITIVE_EXACT_NAMES.has(base)) {
-    return true;
-  }
-  if (base.startsWith(".env.")) {
-    return true;
-  }
-  if (base.startsWith(".") && base.endsWith("_history")) {
-    return true;
-  }
-  if (
-    base.startsWith("id_rsa.") ||
-    base.startsWith("id_ed25519.") ||
-    base.startsWith("id_ecdsa.")
-  ) {
-    return !base.endsWith(".pub");
-  }
-  const ext = path.extname(base);
-  if (SENSITIVE_EXTENSIONS.has(ext)) {
-    return true;
-  }
-  return false;
-}
-
-export function normalizeWorkspaceRelPath(
-  rawPath: string | null | undefined,
-): { readonly ok: true; readonly relPath: string } | WorkspaceInspectError {
-  const raw = (rawPath ?? "").trim();
-  if (raw === "" || raw === ".") {
-    return { ok: true, relPath: "" };
-  }
-  // Reject control characters, backslashes, absolute roots, or Windows drive letters.
-  // eslint-disable-next-line no-control-regex
-  if (/[\x00-\x1f\x7f\\]/u.test(raw)) {
-    return {
-      ok: false,
-      status: 400,
-      code: "INVALID_PATH",
-      message: "Workspace path contains disallowed characters.",
-    };
-  }
-  if (raw.startsWith("/") || /^[A-Za-z]:/u.test(raw)) {
-    return {
-      ok: false,
-      status: 400,
-      code: "INVALID_PATH",
-      message: "Workspace path must be relative.",
-    };
-  }
-  const parts = raw.split("/").filter((seg) => seg.length > 0);
-  for (const seg of parts) {
-    if (seg === "." || seg === "..") {
-      return {
-        ok: false,
-        status: 400,
-        code: "INVALID_PATH",
-        message: "Path traversal segments are not permitted.",
-      };
-    }
-    if (seg.toLowerCase() === ".git") {
-      return {
-        ok: false,
-        status: 403,
-        code: "FORBIDDEN_PATH",
-        message: "Git internal metadata cannot be accessed directly.",
-      };
-    }
-  }
-  return { ok: true, relPath: parts.join("/") };
-}
-
 function isInsideRoot(rootReal: string, targetReal: string): boolean {
   return isPathWithinRoot(rootReal, targetReal, process.platform);
-}
-
-export function resolveConfinedTarget(
-  rootReal: string,
-  rawRelPath: string | null | undefined,
-):
-  | {
-      readonly ok: true;
-      readonly relPath: string;
-      readonly absPath: string;
-      readonly realPath: string;
-    }
-  | WorkspaceInspectError {
-  const norm = normalizeWorkspaceRelPath(rawRelPath);
-  if (!norm.ok) return norm;
-  const absPath =
-    norm.relPath === "" ? rootReal : path.join(rootReal, norm.relPath);
-  if (!isInsideRoot(rootReal, path.resolve(absPath))) {
-    return {
-      ok: false,
-      status: 403,
-      code: "PATH_OUTSIDE_WORKSPACE",
-      message: "Target path resolves outside the workspace root.",
-    };
-  }
-  let realPath: string;
-  try {
-    realPath = realpathSync(absPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return {
-        ok: false,
-        status: 404,
-        code: "NOT_FOUND",
-        message: "Target path was not found in workspace.",
-      };
-    }
-    return {
-      ok: false,
-      status: 403,
-      code: "PATH_OUTSIDE_WORKSPACE",
-      message: "Unable to verify target path confinement.",
-    };
-  }
-  if (!isInsideRoot(rootReal, realPath)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "PATH_OUTSIDE_WORKSPACE",
-      message: "Symlink resolves outside the workspace root.",
-    };
-  }
-  const relFromRoot = path
-    .relative(rootReal, realPath)
-    .split(path.sep)
-    .join("/");
-  if (hasGitInternalSegment(relFromRoot)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "FORBIDDEN_PATH",
-      message: "Git internal metadata cannot be accessed directly.",
-    };
-  }
-  return { ok: true, relPath: norm.relPath, absPath, realPath };
-}
-
-export async function resolveConfinedTargetAsync(
-  rootReal: string,
-  rawRelPath: string | null | undefined,
-): Promise<
-  | {
-      readonly ok: true;
-      readonly relPath: string;
-      readonly absPath: string;
-      readonly realPath: string;
-    }
-  | WorkspaceInspectError
-> {
-  const norm = normalizeWorkspaceRelPath(rawRelPath);
-  if (!norm.ok) return norm;
-  const absPath =
-    norm.relPath === "" ? rootReal : path.join(rootReal, norm.relPath);
-  if (!isInsideRoot(rootReal, path.resolve(absPath))) {
-    return {
-      ok: false,
-      status: 403,
-      code: "PATH_OUTSIDE_WORKSPACE",
-      message: "Target path resolves outside the workspace root.",
-    };
-  }
-  let realPath: string;
-  try {
-    realPath = await fsp.realpath(absPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return {
-        ok: false,
-        status: 404,
-        code: "NOT_FOUND",
-        message: "Target path was not found in workspace.",
-      };
-    }
-    return {
-      ok: false,
-      status: 403,
-      code: "PATH_OUTSIDE_WORKSPACE",
-      message: "Unable to verify target path confinement.",
-    };
-  }
-  if (!isInsideRoot(rootReal, realPath)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "PATH_OUTSIDE_WORKSPACE",
-      message: "Symlink resolves outside the workspace root.",
-    };
-  }
-  const relFromRoot = path
-    .relative(rootReal, realPath)
-    .split(path.sep)
-    .join("/");
-  if (hasGitInternalSegment(relFromRoot)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "FORBIDDEN_PATH",
-      message: "Git internal metadata cannot be accessed directly.",
-    };
-  }
-  return { ok: true, relPath: norm.relPath, absPath, realPath };
 }
 
 function inferLanguage(filename: string): string {
@@ -774,11 +488,7 @@ async function queryHerdrTerminalCwds(
 }
 
 function tryRealpath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return tryNativeRealpathSync(p);
 }
 
 function isPosixEqualOrInside(prefix: string, target: string): boolean {
@@ -1471,11 +1181,7 @@ export async function readWorkspaceFile(
   if (!resolved.ok) return resolved;
 
   // Re-check resolved basename in case a non-sensitive symlink points to .env or a private key.
-  const relFromRoot = path
-    .relative(ws.rootReal, resolved.realPath)
-    .split(path.sep)
-    .join("/");
-  if (isSensitiveFilePath(relFromRoot)) {
+  if (isSensitiveFilePath(resolved.relFromRoot)) {
     return {
       ok: false,
       status: 403,
@@ -1846,11 +1552,7 @@ export async function inspectWorkspaceGit(
         norm.relPath,
       );
       if (!confined.ok) return confined;
-      const relFromRoot = path
-        .relative(ws.rootReal, confined.realPath)
-        .split(path.sep)
-        .join("/");
-      if (isSensitiveFilePath(relFromRoot)) {
+      if (isSensitiveFilePath(confined.relFromRoot)) {
         return {
           ok: false,
           status: 403,

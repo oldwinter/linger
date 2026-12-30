@@ -26,6 +26,7 @@ import type {
 } from "../../shared/api.js";
 import {
   hasSensitiveDirectorySegment,
+  hasWindowsAdsPath,
   inspectWorkspaceGit,
   isDisallowedAutoWorkspaceRoot,
   isSensitiveFilePath,
@@ -34,6 +35,7 @@ import {
   MIN_FILE_READ_BYTES,
   normalizeWorkspaceRelPath,
   resolveConfinedTarget,
+  tryNativeRealpathSync,
   type ResolvedWorkspaceRoot,
 } from "../companion/workspace-inspector.js";
 import {
@@ -163,7 +165,7 @@ function isSafeLocalAbsolutePath(
   if (!rawPath || CONTROL_CHAR_PATTERN.test(rawPath)) {
     return false;
   }
-  if (isNetworkOrDevicePath(rawPath)) {
+  if (isNetworkOrDevicePath(rawPath) || hasWindowsAdsPath(rawPath, platform)) {
     return false;
   }
   return isAbsolutePlatformPath(rawPath, platform);
@@ -223,7 +225,7 @@ function resolveProjectedCanonicalPath(
   for (let depth = 0; depth < 128; depth += 1) {
     try {
       const ancestorReal = normalizePlatformPath(
-        realpathSync(cursor),
+        realpathSync.native(cursor),
         platform,
       );
       if (trailingSegments.length === 0) {
@@ -372,14 +374,6 @@ function sameCanonicalPath(
   return platform === "win32"
     ? left.toLowerCase() === right.toLowerCase()
     : left === right;
-}
-
-function tryRealpath(rawPath: string): string {
-  try {
-    return realpathSync(rawPath);
-  } catch {
-    return path.resolve(rawPath);
-  }
 }
 
 export function worktreeIdForPath(
@@ -565,7 +559,9 @@ function parseWorktreeListPorcelain(stdout: string): PorcelainWorktree[] {
     }
     if (line.startsWith("worktree ")) {
       flush();
-      const wtPath = tryRealpath(line.slice("worktree ".length).trim());
+      const wtPath = tryNativeRealpathSync(
+        line.slice("worktree ".length).trim(),
+      );
       current = { path: wtPath, headSha: "", branch: "", bare: false };
     } else if (!current) {
       continue;
@@ -896,7 +892,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     this.#stateDir = options.stateDir?.trim() || undefined;
     this.#platform = options.platform ?? process.platform;
     this.#env = options.env ?? process.env;
-    this.#realpathSync = options.fs?.realpathSync ?? realpathSync;
+    this.#realpathSync = options.fs?.realpathSync ?? realpathSync.native;
     this.#statSync = options.fs?.statSync ?? statSync;
     this.#openPath = options.openPath;
     this.#openWithXdg = options.openWithXdg;
@@ -999,7 +995,10 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
     let realPath: string;
     try {
-      realPath = normalizePlatformPath(realpathSync(trimmed), this.#platform);
+      realPath = normalizePlatformPath(
+        realpathSync.native(trimmed),
+        this.#platform,
+      );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
@@ -1068,7 +1067,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
     const topReal = normalizePlatformPath(
-      tryRealpath(topRes.stdout.trim()),
+      tryNativeRealpathSync(topRes.stdout.trim()),
       this.#platform,
     );
     if (
@@ -1370,7 +1369,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     let managedRootReal: string;
     try {
       managedRootReal = normalizePlatformPath(
-        realpathSync(managedRoot),
+        realpathSync.native(managedRoot),
         this.#platform,
       );
       if (!statSync(managedRootReal).isDirectory()) {
@@ -1459,7 +1458,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
 
-    const destReal = tryRealpath(destPath);
+    const destReal = tryNativeRealpathSync(destPath);
     const revRes = await this.#runGit(destReal, ["rev-parse", "HEAD"]);
     const headSha = revRes.ok ? revRes.stdout.trim().slice(0, 8) : "";
 
@@ -1563,7 +1562,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
 
     const targetReal = normalizePlatformPath(
-      tryRealpath(rawPath),
+      tryNativeRealpathSync(rawPath),
       this.#platform,
     );
     if (
@@ -1898,11 +1897,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const resolved = resolveConfinedTarget(validated.rootReal, norm.relPath);
     if (!resolved.ok) return resolved;
 
-    const relFromRoot = path
-      .relative(validated.rootReal, resolved.realPath)
-      .split(path.sep)
-      .join("/");
-    if (isSensitiveFilePath(relFromRoot)) {
+    if (isSensitiveFilePath(resolved.relFromRoot)) {
       return {
         ok: false,
         status: 403,
