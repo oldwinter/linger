@@ -14,6 +14,7 @@ import {
 import {
   AvailabilityOrderingGuard,
   DEFAULT_YIELD_LEASE_TTL_MS,
+  enforceMonotonicPrivacyPosture,
   eventToAvailabilityPatch,
   parseAvailabilityPushEvent,
   resolvePrivacyModePair,
@@ -461,15 +462,18 @@ export class HybridRouterRuntimeBridge {
     input: TaskTierPolicyRequestInput,
   ): TaskTierRoutingDecision {
     const availability = this.getAvailability();
+    const effectivePrivacy = enforceMonotonicPrivacyPosture(
+      this.getPrivacyPosture(),
+      input,
+    );
     return evaluateTaskTierPolicy({
       ...input,
       localModelAvailable: availability.localModelAvailable,
       memoryArbiterYielded: availability.memoryArbiterYielded,
       activeLocalModelId: availability.activeLocalModelId,
-      privacyAirlockEnabled:
-        input.privacyAirlockEnabled ?? this.#privacyAirlockEnabled,
-      privacyAirlockMode: input.privacyAirlockMode ?? this.#privacyAirlockMode,
-      airGapped: input.airGapped ?? this.#airGapped,
+      privacyAirlockEnabled: effectivePrivacy.privacyAirlockEnabled,
+      privacyAirlockMode: effectivePrivacy.privacyAirlockMode,
+      airGapped: effectivePrivacy.airGapped,
     });
   }
 
