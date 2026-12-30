@@ -22,6 +22,50 @@ func (q *Queries) DocumentExists(ctx context.Context, id string) (bool, error) {
 	return column_1, err
 }
 
+const getAccessibleVersionObjectKey = `-- name: GetAccessibleVersionObjectKey :one
+SELECT version.content_object_id
+FROM document_versions version
+WHERE version.id=$1::text
+  AND version.document_id=$2::text
+  AND (
+    $3::boolean
+    OR EXISTS (
+      SELECT 1 FROM unnest($4::text[]) AS member(room_id)
+      WHERE room_actor_participating(member.room_id,$5::text) IS TRUE
+    )
+    OR EXISTS (
+      SELECT 1 FROM document_direct_collaborators collaborator
+      WHERE collaborator.document_id=version.document_id
+        AND collaborator.tenant_id=version.tenant_id
+        AND collaborator.target_actor_id=$5::text
+        AND collaborator.status='active'
+    )
+  )
+`
+
+type GetAccessibleVersionObjectKeyParams struct {
+	VersionID           string   `json:"version_id"`
+	DocumentID          string   `json:"document_id"`
+	HasIndependentGrant bool     `json:"has_independent_grant"`
+	MemberRoomIds       []string `json:"member_room_ids"`
+	ActorID             string   `json:"actor_id"`
+}
+
+// The Document resolver already checked read access and filtered the caller's
+// bindings. A Room membership survives leaving, but its download grant does not.
+func (q *Queries) GetAccessibleVersionObjectKey(ctx context.Context, arg GetAccessibleVersionObjectKeyParams) (string, error) {
+	row := q.db.QueryRow(ctx, getAccessibleVersionObjectKey,
+		arg.VersionID,
+		arg.DocumentID,
+		arg.HasIndependentGrant,
+		arg.MemberRoomIds,
+		arg.ActorID,
+	)
+	var content_object_id string
+	err := row.Scan(&content_object_id)
+	return content_object_id, err
+}
+
 const getAuthorizedMessageContextDocumentVersions = `-- name: GetAuthorizedMessageContextDocumentVersions :many
 SELECT version.id,version.document_id,NULL::text AS source_room_id,
        version.filename,version.media_type,

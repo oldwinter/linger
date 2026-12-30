@@ -358,7 +358,7 @@ func (s *LocalStore) OpenRange(ctx context.Context, key string, offset, length i
 		_ = file.Close()
 		return nil, err
 	}
-	return &rangeReadCloser{Reader: io.LimitReader(file, length), closer: file}, nil
+	return &rangeReadCloser{Reader: io.LimitReader(file, length), file: file}, nil
 }
 
 // Delete removes an object; it still succeeds when the object is already gone.
@@ -501,10 +501,13 @@ type contextReader struct {
 
 type rangeReadCloser struct {
 	io.Reader
-	closer io.Closer
+	file *os.File
 }
 
-func (r *rangeReadCloser) Close() error { return r.closer.Close() }
+func (r *rangeReadCloser) Close() error { return r.file.Close() }
+
+// Stat reports the full object size on the descriptor serving the range.
+func (r *rangeReadCloser) Stat() (os.FileInfo, error) { return r.file.Stat() }
 
 func (r *contextReader) Read(buffer []byte) (int, error) {
 	select {

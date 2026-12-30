@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"path"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 )
 
 type immutableContentMetadata struct {
@@ -28,14 +30,16 @@ type immutableObjectContent struct {
 }
 
 func (a *App) writeImmutableObjectContent(c *gin.Context, content immutableObjectContent) {
-	// Callers authorize before reaching here, so a revalidation hit never bypasses access checks.
-	if matchesIfNoneMatch(c.GetHeader("If-None-Match"), `"`+content.sha256+`"`) {
+	// The Version service has already authorized this request, including HEAD.
+	if matchesIfNoneMatch(c.Request.Header.Values("If-None-Match"), content.etag()) {
 		a.writeImmutableObjectContentHeaders(c, content)
 		c.Writer.Header().Del("Content-Length")
 		c.Status(http.StatusNotModified)
 		return
 	}
-	a.writeImmutableObjectContentWithHeaders(c, content, a.writeImmutableObjectContentHeaders)
+	if err := a.streamImmutableContent(c, content, a.writeImmutableObjectContentHeaders); err != nil {
+		a.writeUnifiedDocumentError(c, "open Document Version", document.ErrObjectStoreUnavailable)
+	}
 }
 
 func (a *App) writeLatestObjectContent(c *gin.Context, content immutableObjectContent) {
@@ -47,67 +51,99 @@ func (a *App) writeImmutableObjectContentWithHeaders(
 	content immutableObjectContent,
 	writeHeaders func(*gin.Context, immutableObjectContent),
 ) {
-	etag := `"` + content.sha256 + `"`
-	requestedRange := strings.TrimSpace(c.GetHeader("Range"))
-	ifRange := strings.TrimSpace(c.GetHeader("If-Range"))
-	if requestedRange == "" || (ifRange != "" && ifRange != etag) {
-		a.streamFullImmutableObjectContent(c, content, writeHeaders)
-		return
-	}
-
-	interval, err := parseArtifactByteRange(requestedRange, content.sizeBytes)
-	if err != nil {
-		c.Header("Content-Range", fmt.Sprintf("bytes */%d", content.sizeBytes))
-		c.Header("Content-Length", "0")
-		c.Status(http.StatusRequestedRangeNotSatisfiable)
-		return
-	}
-	length := interval.end - interval.start + 1
-	file, err := a.openArtifactContentRange(c.Request.Context(), content.objectKey, interval.start, length)
-	if a.writeArtifactOpenError(c, "open immutable object content range", err) {
-		return
-	}
-	defer file.Close()
-	writeHeaders(c, content)
-	c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", interval.start, interval.end, content.sizeBytes))
-	c.Header("Content-Length", strconv.FormatInt(length, 10))
-	c.Status(http.StatusPartialContent)
-	if _, err := io.CopyN(c.Writer, file, length); err != nil && !errors.Is(err, context.Canceled) {
-		a.logger.Error("stream immutable object content range", "error", err)
-	}
+	err := a.streamImmutableContent(c, content, writeHeaders)
+	a.writeArtifactOpenError(c, "open immutable object content", err)
 }
 
-func (a *App) streamFullImmutableObjectContent(
+// Only failures before committing response headers can be mapped to an HTTP error.
+func (a *App) streamImmutableContent(
 	c *gin.Context,
 	content immutableObjectContent,
 	writeHeaders func(*gin.Context, immutableObjectContent),
-) {
-	file, err := a.artifacts.Open(c.Request.Context(), content.objectKey)
-	if a.writeArtifactOpenError(c, "open immutable object content", err) {
-		return
+) error {
+	if content.sizeBytes < 0 {
+		return document.ErrObjectStoreUnavailable
+	}
+	interval, err := requestedArtifactRange(c.Request, content)
+	if err != nil {
+		writeHeaders(c, content)
+		c.Header("Content-Range", fmt.Sprintf("bytes */%d", content.sizeBytes))
+		c.Header("Content-Length", "0")
+		c.Status(http.StatusRequestedRangeNotSatisfiable)
+		return nil
+	}
+	ctx := c.Request.Context()
+	file, err := a.openImmutableContent(ctx, content, interval)
+	if err != nil {
+		return err
 	}
 	defer file.Close()
 	writeHeaders(c, content)
-	c.Header("Content-Length", strconv.FormatInt(content.sizeBytes, 10))
-	c.Status(http.StatusOK)
-	if _, err := io.Copy(c.Writer, file); err != nil && !errors.Is(err, context.Canceled) {
-		a.logger.Error("stream immutable object content", "error", err)
+	status, length := http.StatusOK, content.sizeBytes
+	if interval != nil {
+		status = http.StatusPartialContent
+		length = interval.end - interval.start + 1
+		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", interval.start, interval.end, content.sizeBytes))
 	}
+	c.Header("Content-Length", strconv.FormatInt(length, 10))
+	c.Status(status)
+	if c.Request.Method == http.MethodHead {
+		return nil
+	}
+	if _, err := io.CopyN(c.Writer, file, length); err != nil && !errors.Is(err, context.Canceled) {
+		a.log().Error("document.stream_failed", "status", status)
+	}
+	return nil
 }
 
-func (a *App) openArtifactContentRange(ctx context.Context, objectKey string, offset, length int64) (io.ReadCloser, error) {
-	if ranged, ok := a.artifacts.(artifactstore.RangeObjectStore); ok {
-		return ranged.OpenRange(ctx, objectKey, offset, length)
+func (a *App) openImmutableContent(ctx context.Context, content immutableObjectContent, interval *artifactByteRange) (io.ReadCloser, error) {
+	if a.artifacts == nil {
+		return nil, document.ErrObjectStoreUnavailable
 	}
-	file, err := a.artifacts.Open(ctx, objectKey)
+	ranged, native := a.artifacts.(artifactstore.RangeObjectStore)
+	var file io.ReadCloser
+	var err error
+	if interval != nil && native {
+		file, err = ranged.OpenRange(ctx, content.objectKey, interval.start, interval.end-interval.start+1)
+	} else {
+		file, err = a.artifacts.Open(ctx, content.objectKey)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if _, err := io.CopyN(io.Discard, file, offset); err != nil {
+	if err := a.checkImmutableObjectSize(ctx, file, content); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
-	return &artifactRangeReadCloser{Reader: io.LimitReader(file, length), closer: file}, nil
+	if interval != nil && !native && interval.start > 0 {
+		if seeker, ok := file.(io.Seeker); ok {
+			_, err = seeker.Seek(interval.start, io.SeekStart)
+		} else {
+			_, err = io.CopyN(io.Discard, file, interval.start)
+		}
+		if err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+	}
+	return file, nil
+}
+
+func (a *App) checkImmutableObjectSize(ctx context.Context, file io.ReadCloser, content immutableObjectContent) error {
+	// Local Head computes a digest over every byte. Stat the same descriptor
+	// that will serve the response, including when it is a bounded range.
+	if local, ok := file.(fs.File); ok {
+		info, err := local.Stat()
+		if err != nil || info.Size() != content.sizeBytes {
+			return document.ErrObjectStoreUnavailable
+		}
+		return nil
+	}
+	object, err := a.artifacts.Head(ctx, content.objectKey)
+	if err != nil || object.Size != content.sizeBytes {
+		return document.ErrObjectStoreUnavailable
+	}
+	return nil
 }
 
 func (a *App) writeArtifactOpenError(c *gin.Context, operation string, err error) bool {
@@ -116,7 +152,7 @@ func (a *App) writeArtifactOpenError(c *gin.Context, operation string, err error
 		return true
 	}
 	if err != nil {
-		a.internalError(c, operation, err)
+		a.internalError(c, operation, document.ErrObjectStoreUnavailable)
 		return true
 	}
 	return false
@@ -135,7 +171,7 @@ func (a *App) writeImmutableObjectContentHeaders(c *gin.Context, content immutab
 	c.Header("Accept-Ranges", "bytes")
 	// Revalidate every use so logout or revoked access cannot be served from a shared browser cache.
 	c.Header("Cache-Control", "private, no-cache")
-	c.Header("ETag", `"`+content.sha256+`"`)
+	c.Header("ETag", content.etag())
 	c.Header("Content-Type", content.mediaType)
 	c.Header("Content-Disposition", immutableContentDisposition(immutableContentMetadata{
 		Filename: content.filename, MediaType: content.mediaType,
@@ -225,75 +261,3 @@ func asciiDispositionFallback(filename string) string {
 	}
 	return cleanStem + ext
 }
-
-type artifactByteRange struct {
-	start int64
-	end   int64
-}
-
-func parseArtifactByteRange(header string, size int64) (artifactByteRange, error) {
-	if size <= 0 || !strings.HasPrefix(header, "bytes=") || strings.Contains(header, ",") {
-		return artifactByteRange{}, artifactstore.ErrInvalidRange
-	}
-	value := strings.TrimSpace(strings.TrimPrefix(header, "bytes="))
-	startText, endText, found := strings.Cut(value, "-")
-	if !found || strings.Contains(endText, "-") {
-		return artifactByteRange{}, artifactstore.ErrInvalidRange
-	}
-	if startText == "" {
-		suffix, err := parsePositiveRangeInteger(endText)
-		if err != nil {
-			return artifactByteRange{}, err
-		}
-		if suffix > size {
-			suffix = size
-		}
-		return artifactByteRange{start: size - suffix, end: size - 1}, nil
-	}
-	start, err := parseRangeInteger(startText)
-	if err != nil || start >= size {
-		return artifactByteRange{}, artifactstore.ErrInvalidRange
-	}
-	end := size - 1
-	if endText != "" {
-		end, err = parseRangeInteger(endText)
-		if err != nil || end < start {
-			return artifactByteRange{}, artifactstore.ErrInvalidRange
-		}
-		if end >= size {
-			end = size - 1
-		}
-	}
-	return artifactByteRange{start: start, end: end}, nil
-}
-
-func parsePositiveRangeInteger(value string) (int64, error) {
-	parsed, err := parseRangeInteger(value)
-	if err != nil || parsed == 0 {
-		return 0, artifactstore.ErrInvalidRange
-	}
-	return parsed, nil
-}
-
-func parseRangeInteger(value string) (int64, error) {
-	if value == "" {
-		return 0, artifactstore.ErrInvalidRange
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return 0, artifactstore.ErrInvalidRange
-		}
-	}
-	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return 0, artifactstore.ErrInvalidRange
-	}
-	return parsed, nil
-}
-
-type artifactRangeReadCloser struct {
-	io.Reader
-	closer io.Closer
-}
-
-func (r *artifactRangeReadCloser) Close() error { return r.closer.Close() }

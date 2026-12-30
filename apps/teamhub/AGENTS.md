@@ -409,6 +409,14 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   publishing the flushed object. A cancelled upload removes its staging file
   instead of returning an object; an already-blocked source read still has to
   return before cancellation can be observed.
+- Room Message attachments use `GET` and `HEAD` on
+  `/v0/document-versions/{documentVersionId}/content`. Check Document access
+  and current participation for Room grants before evaluating validators.
+  The strong ETag is the quoted lowercase SHA-256. Check `If-None-Match`
+  before opening storage. A single byte range on GET can resume with that
+  exact `If-Range` tag. Repeated ranges, multipart ranges, unknown units and
+  mismatched validators select the full response. Return 416 for invalid
+  single byte ranges. Both 304 and 416 use only authorized metadata.
 - PostgreSQL is recovery authority; SSE is a low-latency wake signal.
 - Realtime subscribers may close while a full queue disconnects them;
   concurrent shutdown must not block delivery to other Topics. The Done

@@ -534,7 +534,7 @@ func (a *App) getDocumentVersion(c *gin.Context) {
 }
 
 func (a *App) downloadDocumentVersion(c *gin.Context) {
-	content, err := a.documents.GetVersionContent(c.Request.Context(), currentPrincipal(c).Session.AccountID,
+	content, err := a.documents.GetVersionDownload(c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("documentVersionId"))
 	if a.writeUnifiedDocumentError(c, "download Document Version", err) {
 		return
@@ -544,20 +544,6 @@ func (a *App) downloadDocumentVersion(c *gin.Context) {
 		objectKey: content.ObjectKey, sha256: content.Version.SHA256,
 		sizeBytes: content.Version.SizeBytes,
 	})
-}
-
-func (a *App) headDocumentVersionContent(c *gin.Context) {
-	content, err := a.documents.GetVersionContent(c.Request.Context(), currentPrincipal(c).Session.AccountID,
-		c.Param("documentVersionId"))
-	if a.writeUnifiedDocumentError(c, "head Document Version content", err) {
-		return
-	}
-	a.writeImmutableObjectContentHeaders(c, immutableObjectContent{
-		filename: content.Version.Filename, mediaType: content.Version.MediaType,
-		objectKey: content.ObjectKey, sha256: content.Version.SHA256,
-		sizeBytes: content.Version.SizeBytes,
-	})
-	c.Status(http.StatusOK)
 }
 
 func (a *App) listDocumentHistory(c *gin.Context) {

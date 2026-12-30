@@ -1,3 +1,25 @@
+-- name: GetAccessibleVersionObjectKey :one
+-- The Document resolver already checked read access and filtered the caller's
+-- bindings. A Room membership survives leaving, but its download grant does not.
+SELECT version.content_object_id
+FROM document_versions version
+WHERE version.id=sqlc.arg(version_id)::text
+  AND version.document_id=sqlc.arg(document_id)::text
+  AND (
+    sqlc.arg(has_independent_grant)::boolean
+    OR EXISTS (
+      SELECT 1 FROM unnest(sqlc.arg(member_room_ids)::text[]) AS member(room_id)
+      WHERE room_actor_participating(member.room_id,sqlc.arg(actor_id)::text) IS TRUE
+    )
+    OR EXISTS (
+      SELECT 1 FROM document_direct_collaborators collaborator
+      WHERE collaborator.document_id=version.document_id
+        AND collaborator.tenant_id=version.tenant_id
+        AND collaborator.target_actor_id=sqlc.arg(actor_id)::text
+        AND collaborator.status='active'
+    )
+  );
+
 -- name: ListMessageAttachments :many
 -- Only attachments shown by a file or Document card segment; HTML fragment
 -- attachments stay hidden. Materializing attachment rows first lets the
