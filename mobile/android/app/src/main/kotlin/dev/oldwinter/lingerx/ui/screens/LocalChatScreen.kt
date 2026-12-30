@@ -74,8 +74,8 @@ import dev.oldwinter.lingerx.ondevice.LocalToolCallEvent
 import dev.oldwinter.lingerx.ondevice.OnDeviceController
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
-import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
+import dev.oldwinter.lingerx.ui.components.OnDeviceEngineErrorBanner
 import dev.oldwinter.lingerx.ui.components.LocalImageAttachmentBubbleRow
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.OnDeviceLiveHudCapsule
@@ -155,12 +155,15 @@ fun LocalChatScreen(
         val (nextPending, action) = OnDeviceUiProjections.beginInferPackUpgrade(
             guidance = packGuidance,
             canRequestInstalls = ApkInstaller.canRequestInstalls(context),
+            packPhase = state.inferPack.phase,
         )
         pendingUpgradeState = nextPending
         when (action) {
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED -> Unit
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION ->
                 ApkInstaller.openUnknownSourcesSettings(context)
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED ->
+                controller.installStagedInferPackBase()
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL ->
                 controller.removeInferPackBase()
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT ->
@@ -397,15 +400,17 @@ fun LocalChatScreen(
             emptyList()
         }
         if ((trimmed.isEmpty() && imagesToSend.isEmpty()) || state.isGenerating) return
-        draft = ""
-        pendingImages = emptyList()
-        imagePickError = null
-        sourceSwitchNotice = null
-        controller.sendMessage(
+        val accepted = controller.sendMessage(
             rawText = trimmed,
             images = imagesToSend,
             thinkingEffortOverride = effectiveThinkingEffort,
         )
+        if (accepted) {
+            draft = ""
+            pendingImages = emptyList()
+            imagePickError = null
+            sourceSwitchNotice = null
+        }
     }
 
     Column(
@@ -522,27 +527,14 @@ fun LocalChatScreen(
         )
 
         if (state.enginePhase != EngineRuntimePhase.LOADING && !state.engineError.isNullOrBlank()) {
-            val rawEngineErr = state.engineError!!
-            val isMissingPackErr = rawEngineErr == LingerInferNative.MISSING_INFER_PACK_MESSAGE
-            val displayEngineErr = when {
-                isMissingPackErr && interfaceMode == InterfaceMode.SIMPLE ->
-                    stringResource(R.string.ondevice_pack_missing_simple_body)
-                isMissingPackErr ->
-                    stringResource(
-                        R.string.ondevice_pack_missing_expert_body,
-                        packGuidance.splitName,
-                        packGuidance.targetEngineVersion,
-                        packGuidance.pageAlignKb,
-                    )
-                else -> rawEngineErr
-            }
-            val canInstallFromBanner = isMissingPackErr && !state.inferPack.isReady && !state.inferPack.isBusy
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                TownNoticeBanner(
-                    message = displayEngineErr,
-                    isError = true,
-                    actionLabel = if (canInstallFromBanner) stringResource(R.string.ondevice_hw_pack_install_btn) else null,
-                    onAction = if (canInstallFromBanner) ({ triggerInferPackUpgrade() }) else null,
+                OnDeviceEngineErrorBanner(
+                    state = state,
+                    packGuidance = packGuidance,
+                    interfaceMode = interfaceMode,
+                    onInstallOrUpgrade = { triggerInferPackUpgrade() },
+                    onInstallStaged = { controller.installStagedInferPackBase() },
+                    onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
                 )
             }
         }

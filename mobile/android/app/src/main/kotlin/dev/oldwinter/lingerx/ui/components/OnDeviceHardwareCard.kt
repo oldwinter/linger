@@ -152,6 +152,7 @@ fun OnDeviceHardwareHealthCard(
                         onCancel = onCancelInferPack,
                         onInstallStaged = onInstallStagedInferPack,
                         onOpenPermission = onOpenInstallPermission,
+                        upgradeInFlight = upgradeInFlight,
                     )
                 }
 
@@ -509,11 +510,17 @@ fun InferPackUpgradeBanner(
     onInstallStaged: () -> Unit,
     onOpenPermission: () -> Unit,
     modifier: Modifier = Modifier,
+    upgradeInFlight: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val shape = RoundedCornerShape(10.dp)
-    val bannerMode = OnDeviceUiProjections.resolveInferPackBannerMode(guidance)
+    val bannerMode = OnDeviceUiProjections.resolveInferPackBannerMode(
+        guidance = guidance,
+        packPhase = pack.phase,
+        upgradeInFlight = upgradeInFlight,
+    )
     val isUpgrade = bannerMode == OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING
+    val isRemoving = bannerMode == OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK
     val isBusy = pack.isBusy
     val isBundledBlocked = bannerMode == OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE
 
@@ -545,6 +552,10 @@ fun InferPackUpgradeBanner(
                         if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_upgrade_simple_title
                         else R.string.ondevice_pack_upgrade_expert_title,
                     )
+                    OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK -> stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_removing_simple_title
+                        else R.string.ondevice_pack_removing_expert_title,
+                    )
                     OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL -> stringResource(
                         if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_missing_simple_title
                         else R.string.ondevice_pack_missing_expert_title,
@@ -554,7 +565,10 @@ fun InferPackUpgradeBanner(
                 color = colors.ink,
                 modifier = Modifier.weight(1f),
             )
-            if (interfaceMode == InterfaceMode.EXPERT && isUpgrade) {
+            if (interfaceMode == InterfaceMode.EXPERT &&
+                isUpgrade &&
+                guidance.installedEngineVersion.isNotBlank()
+            ) {
                 Text(
                     text = "v${guidance.installedEngineVersion} → v${guidance.targetEngineVersion}",
                     style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
@@ -575,16 +589,31 @@ fun InferPackUpgradeBanner(
                         guidance.targetEngineVersion,
                     )
                 }
+            OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_removing_simple_body)
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_removing_expert_body,
+                        guidance.splitName,
+                        guidance.targetEngineVersion,
+                    )
+                }
             OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING ->
                 if (interfaceMode == InterfaceMode.SIMPLE) {
                     stringResource(R.string.ondevice_pack_upgrade_simple_body)
-                } else {
+                } else if (guidance.installedEngineVersion.isNotBlank()) {
                     stringResource(
                         R.string.ondevice_pack_upgrade_expert_body,
                         guidance.splitName,
                         guidance.installedEngineVersion,
                         guidance.targetEngineVersion,
                         guidance.pageAlignKb,
+                    )
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_upgrade_expert_busy,
+                        guidance.targetEngineVersion,
                     )
                 }
             OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL ->
@@ -640,6 +669,10 @@ fun InferPackUpgradeBanner(
             ) {
                 Text(
                     text = when {
+                        isRemoving && interfaceMode == InterfaceMode.SIMPLE ->
+                            stringResource(R.string.ondevice_pack_removing_simple_busy)
+                        isRemoving ->
+                            stringResource(R.string.ondevice_pack_removing_expert_busy, guidance.splitName)
                         interfaceMode == InterfaceMode.SIMPLE && isUpgrade ->
                             stringResource(R.string.ondevice_pack_upgrade_simple_busy)
                         interfaceMode == InterfaceMode.SIMPLE ->
@@ -982,6 +1015,7 @@ private fun SimpleHardwareHealthBody(
             onCancel = onCancelInferPack,
             onInstallStaged = onInstallStagedInferPack,
             onOpenPermission = onOpenInstallPermission,
+            upgradeInFlight = upgradeInFlight,
         )
     } else if (projection.inferPackReady) {
         TownBadge(

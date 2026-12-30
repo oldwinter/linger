@@ -53,8 +53,6 @@ import dev.oldwinter.lingerx.ondevice.DownloadPhase
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
 import dev.oldwinter.lingerx.ondevice.ModelArtifactRole
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
-import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
-import dev.oldwinter.lingerx.ondevice.OnDeviceEngineRouter
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
@@ -432,19 +430,37 @@ private fun ModelCenterRow(
                     if (interfaceMode == InterfaceMode.EXPERT) {
                         TownBadge(label = card.expertEngineLabel)
                     }
-                    val needsBasePackCue = progress.phase == DownloadPhase.DOWNLOADED &&
-                        !isLoaded &&
-                        !state.inferPack.isReady &&
-                        OnDeviceEngineRouter.resolveEngineFamily(spec) == OnDeviceEngineFamily.LINGER_FAST_GGML
-                    if (needsBasePackCue) {
-                        TownBadge(
-                            label = if (interfaceMode == InterfaceMode.SIMPLE) {
-                                stringResource(R.string.ondevice_model_needs_pack_badge_simple)
-                            } else {
-                                stringResource(R.string.ondevice_model_needs_pack_badge_expert, state.inferPack.splitName)
-                            },
-                            dotColor = colors.warn,
-                        )
+                    val rowPackCue = OnDeviceUiProjections.resolveModelRowPackCue(
+                        spec = spec,
+                        isDownloaded = progress.phase == DownloadPhase.DOWNLOADED,
+                        isLoaded = isLoaded,
+                        hardware = state.hardware,
+                        inferPack = state.inferPack,
+                    )
+                    when (rowPackCue) {
+                        OnDeviceUiProjections.ModelRowPackCue.UNSUPPORTED_API -> {
+                            TownBadge(
+                                label = stringResource(
+                                    if (interfaceMode == InterfaceMode.SIMPLE) {
+                                        R.string.ondevice_model_api_unsupported_badge_simple
+                                    } else {
+                                        R.string.ondevice_model_api_unsupported_badge_expert
+                                    },
+                                ),
+                                dotColor = colors.dangerDot,
+                            )
+                        }
+                        OnDeviceUiProjections.ModelRowPackCue.NEEDS_PACK_INSTALL -> {
+                            TownBadge(
+                                label = if (interfaceMode == InterfaceMode.SIMPLE) {
+                                    stringResource(R.string.ondevice_model_needs_pack_badge_simple)
+                                } else {
+                                    stringResource(R.string.ondevice_model_needs_pack_badge_expert, state.inferPack.splitName)
+                                },
+                                dotColor = colors.warn,
+                            )
+                        }
+                        OnDeviceUiProjections.ModelRowPackCue.NONE -> Unit
                     }
                 }
             }
@@ -1744,7 +1760,7 @@ private fun EngramOffloadPreflightRow(
         }
         OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING -> {
             val text = if (interfaceMode == InterfaceMode.SIMPLE) {
-                stringResource(R.string.ondevice_engram_upgrade_simple)
+                stringResource(R.string.ondevice_engram_missing_simple)
             } else {
                 stringResource(R.string.ondevice_engram_missing_expert_fmt, engram.targetEngineVersion)
             }

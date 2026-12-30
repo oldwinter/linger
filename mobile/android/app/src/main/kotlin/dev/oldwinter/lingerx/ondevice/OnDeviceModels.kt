@@ -1056,6 +1056,19 @@ enum class HexagonPackState {
     FAILED,
 }
 
+/**
+ * Typed classification of the active [OnDeviceUiState.engineError] so UI layers can render
+ * localized, state-aware recovery banners without parsing English prose and so pack readiness
+ * transitions never wipe unrelated runtime errors (e.g. LiteRT OOM or corrupt GGUF).
+ */
+enum class EngineErrorKind {
+    GENERIC,
+    MISSING_INFER_PACK_BASE,
+    INFER_PACK_LOAD_FAILED,
+    UNSUPPORTED_API_FOR_FAST_GGML,
+    LAUNCH_PREFLIGHT_BLOCKED,
+}
+
 data class OnDeviceUiState(
     val hardware: DeviceHardwareProfile = DeviceHardwareProfile(),
     val config: OnDeviceSettingsConfig = OnDeviceSettingsConfig(),
@@ -1068,6 +1081,7 @@ data class OnDeviceUiState(
     val activeEngineFamily: OnDeviceEngineFamily? = null,
     val activeBackendLabel: String = "",
     val engineError: String? = null,
+    val engineErrorKind: EngineErrorKind? = null,
     val liveHud: LiveInferenceHudSample? = null,
     val inferPack: NativePackUiState = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64),
     val hexagonPack: NativePackUiState = NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64),

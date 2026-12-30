@@ -137,18 +137,88 @@ object OnDeviceUiProjections {
     enum class InferPackBannerMode {
         BUNDLED_APP_UPDATE,
         UPGRADE_EXISTING,
+        REMOVING_PACK,
         MISSING_INSTALL,
     }
 
-    fun resolveInferPackBannerMode(guidance: InferPackGuidanceProjection): InferPackBannerMode = when {
+    fun resolveInferPackBannerMode(
+        guidance: InferPackGuidanceProjection,
+        packPhase: NativePackPhase? = null,
+        upgradeInFlight: Boolean = false,
+    ): InferPackBannerMode = when {
         guidance.requiresAppPackageUpdate -> InferPackBannerMode.BUNDLED_APP_UPDATE
+        packPhase == NativePackPhase.REMOVING || guidance.isRemoving -> InferPackBannerMode.REMOVING_PACK
         guidance.needsUpgrade -> InferPackBannerMode.UPGRADE_EXISTING
+        upgradeInFlight &&
+            guidance.status != InferPackUpgradeStatus.UP_TO_DATE &&
+            guidance.status != InferPackUpgradeStatus.UNSUPPORTED ->
+            InferPackBannerMode.UPGRADE_EXISTING
         else -> InferPackBannerMode.MISSING_INSTALL
+    }
+
+    enum class InlineInferPackActionKind {
+        NONE,
+        START_INSTALL,
+        OPEN_INSTALL_PERMISSION,
+        INSTALL_STAGED,
+        RETRY_INSTALL,
+    }
+
+    fun resolveInlineInferPackAction(
+        pack: NativePackUiState,
+        guidance: InferPackGuidanceProjection,
+    ): InlineInferPackActionKind {
+        if (pack.isReady || pack.isBusy) return InlineInferPackActionKind.NONE
+        if (guidance.status == InferPackUpgradeStatus.UNSUPPORTED ||
+            guidance.requiresAppPackageUpdate
+        ) {
+            return InlineInferPackActionKind.NONE
+        }
+        return when (pack.phase) {
+            NativePackPhase.PERMISSION_REQUIRED -> InlineInferPackActionKind.OPEN_INSTALL_PERMISSION
+            NativePackPhase.READY_TO_INSTALL -> InlineInferPackActionKind.INSTALL_STAGED
+            NativePackPhase.ERROR -> InlineInferPackActionKind.RETRY_INSTALL
+            NativePackPhase.NOT_INSTALLED -> InlineInferPackActionKind.START_INSTALL
+            NativePackPhase.READY,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+            NativePackPhase.REMOVING,
+            NativePackPhase.UNSUPPORTED_DEVICE,
+            NativePackPhase.COMING_SOON,
+            -> InlineInferPackActionKind.NONE
+        }
+    }
+
+    enum class ModelRowPackCue {
+        NONE,
+        UNSUPPORTED_API,
+        NEEDS_PACK_INSTALL,
+    }
+
+    fun resolveModelRowPackCue(
+        spec: OnDeviceModelSpec,
+        isDownloaded: Boolean,
+        isLoaded: Boolean,
+        hardware: DeviceHardwareProfile,
+        inferPack: NativePackUiState,
+    ): ModelRowPackCue {
+        if (!isDownloaded || isLoaded) return ModelRowPackCue.NONE
+        if (OnDeviceEngineRouter.resolveEngineFamily(spec) != OnDeviceEngineFamily.LINGER_FAST_GGML) {
+            return ModelRowPackCue.NONE
+        }
+        val apiUnsupported = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
+            (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0) ||
+            inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE
+        if (apiUnsupported) return ModelRowPackCue.UNSUPPORTED_API
+        return if (!inferPack.isReady) ModelRowPackCue.NEEDS_PACK_INSTALL else ModelRowPackCue.NONE
     }
 
     enum class InferPackUpgradeTriggerAction {
         NO_OP_BUNDLED_APP_UPDATE_REQUIRED,
         OPEN_INSTALL_PERMISSION,
+        INSTALL_STAGED,
         REMOVE_THEN_INSTALL,
         START_INSTALL_DIRECT,
     }
@@ -175,6 +245,7 @@ object OnDeviceUiProjections {
         val signatureVerified: Boolean,
         val canReplaceSplitInPlace: Boolean,
         val requiresAppPackageUpdate: Boolean = false,
+        val isRemoving: Boolean = false,
     )
 
     /**
@@ -207,7 +278,17 @@ object OnDeviceUiProjections {
     fun beginInferPackUpgrade(
         guidance: InferPackGuidanceProjection,
         canRequestInstalls: Boolean,
+        packPhase: NativePackPhase? = null,
     ): Pair<PendingPackUpgradeState, InferPackUpgradeTriggerAction> {
+        if (packPhase == NativePackPhase.PERMISSION_REQUIRED ||
+            packPhase == NativePackPhase.READY_TO_INSTALL
+        ) {
+            return PendingPackUpgradeState() to if (canRequestInstalls) {
+                InferPackUpgradeTriggerAction.INSTALL_STAGED
+            } else {
+                InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION
+            }
+        }
         if (guidance.needsUpgrade && !guidance.canReplaceSplitInPlace) {
             return PendingPackUpgradeState() to InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED
         }
@@ -1051,6 +1132,7 @@ object OnDeviceUiProjections {
             signatureVerified = inferPack.isReady && !inferPack.installedSha256.isNullOrBlank(),
             canReplaceSplitInPlace = canReplace,
             requiresAppPackageUpdate = needsUpgrade && !canReplace,
+            isRemoving = inferPack.phase == NativePackPhase.REMOVING,
         )
     }
 

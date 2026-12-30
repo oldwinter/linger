@@ -73,7 +73,10 @@ class NativePackManager(
         val spec = NativePackSpec.ALL.firstOrNull { it.id == packId } ?: return false
         if (!spec.availableInCurrentPhase) return false
         if (checkDeviceEligibilityError(spec) != null) return false
-        return detectInstallSource(spec) != NativePackInstallSource.NOT_INSTALLED
+        return isPhaseReadyForLoad(
+            phase = states[packId]?.value?.phase,
+            installSource = detectInstallSource(spec),
+        )
     }
 
     /**
@@ -166,6 +169,9 @@ class NativePackManager(
         }
 
         if (source != NativePackInstallSource.NOT_INSTALLED) {
+            if (current.phase == NativePackPhase.REMOVING && activeJobs[packId]?.isActive == true) {
+                return
+            }
             val meta = NativePackPrefs.readInstalledMetadata(appContext, spec.splitName)
             flow.update {
                 it.copy(
@@ -200,24 +206,7 @@ class NativePackManager(
             }
         }
 
-        if (!current.isBusy &&
-            current.phase != NativePackPhase.READY_TO_INSTALL &&
-            current.phase != NativePackPhase.PERMISSION_REQUIRED
-        ) {
-            flow.update {
-                it.copy(
-                    phase = if (current.phase == NativePackPhase.ERROR) NativePackPhase.ERROR else NativePackPhase.NOT_INSTALLED,
-                    installSource = NativePackInstallSource.NOT_INSTALLED,
-                    cachedApkBytes = cachedBytes,
-                    installedSha256 = null,
-                    installedBytes = 0L,
-                    installedVersion = null,
-                    installedAtEpochMs = 0L,
-                )
-            }
-        } else {
-            flow.update { it.copy(cachedApkBytes = cachedBytes) }
-        }
+        flow.update { resolveNextStateWhenNotInstalled(it, cachedBytes) }
     }
 
     fun startDownloadAndInstall(packId: NativePackId) {
@@ -623,10 +612,11 @@ class NativePackManager(
             PackageInstaller.STATUS_SUCCESS -> {
                 stagedApks.remove(spec.id)
                 stagedManifests.remove(spec.id)
-                if (operation == NativePackInstallReceiver.OP_REMOVE &&
-                    spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64
-                ) {
-                    HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(appContext)
+                if (operation == NativePackInstallReceiver.OP_REMOVE) {
+                    NativePackPrefs.clearInstalledMetadata(appContext, spec.splitName)
+                    if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
+                        HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(appContext)
+                    }
                 }
                 refreshStatus(spec.id)
             }
@@ -760,9 +750,9 @@ class NativePackManager(
         )
     }
 
-    private fun currentApplicationInfo(): ApplicationInfo = runCatching {
+    private fun fetchFreshApplicationInfo(): ApplicationInfo {
         val pm = appContext.packageManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getApplicationInfo(
                 appContext.packageName,
                 PackageManager.ApplicationInfoFlags.of(0L),
@@ -771,24 +761,22 @@ class NativePackManager(
             @Suppress("DEPRECATION")
             pm.getApplicationInfo(appContext.packageName, 0)
         }
-    }.getOrElse { appContext.applicationInfo }
-
-    private fun isSplitInstalled(splitName: String): Boolean = runCatching {
-        val freshSplits = currentApplicationInfo().splitNames
-        if (freshSplits != null) {
-            freshSplits.contains(splitName)
-        } else {
-            appContext.applicationInfo.splitNames?.contains(splitName) == true
-        }
-    }.getOrDefault(false)
-
-    private fun detectInstallSource(spec: NativePackSpec): NativePackInstallSource {
-        val splitInstalled = isSplitInstalled(spec.splitName)
-        val resolvable = areNativeLibsResolvable(spec)
-        if (splitInstalled && resolvable) return NativePackInstallSource.SPLIT_INSTALLED
-        if (resolvable) return NativePackInstallSource.BUNDLED
-        return NativePackInstallSource.NOT_INSTALLED
     }
+
+    private fun currentApplicationInfo(): ApplicationInfo =
+        runCatching { fetchFreshApplicationInfo() }.getOrElse { appContext.applicationInfo }
+
+    private fun isSplitInstalled(splitName: String): Boolean =
+        resolveSplitNamesFromLookup(
+            freshLookup = { fetchFreshApplicationInfo().splitNames },
+            fallbackSplits = { appContext.applicationInfo.splitNames },
+        ).contains(splitName)
+
+    private fun detectInstallSource(spec: NativePackSpec): NativePackInstallSource =
+        classifyInstallSource(
+            splitInstalled = isSplitInstalled(spec.splitName),
+            libsResolvable = areNativeLibsResolvable(spec),
+        )
 
     private fun areNativeLibsResolvable(spec: NativePackSpec): Boolean {
         val loader = appContext.classLoader as? BaseDexClassLoader
@@ -858,4 +846,67 @@ class NativePackManager(
     @Suppress("DEPRECATION")
     private fun packageVersionCode(info: PackageInfo): Long =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+
+    companion object {
+        internal fun resolveSplitNamesFromLookup(
+            freshLookup: () -> Array<String>?,
+            fallbackSplits: () -> Array<String>?,
+        ): List<String> = runCatching {
+            freshLookup()?.toList().orEmpty()
+        }.getOrElse {
+            runCatching { fallbackSplits()?.toList().orEmpty() }.getOrDefault(emptyList())
+        }
+
+        internal fun classifyInstallSource(
+            splitInstalled: Boolean,
+            libsResolvable: Boolean,
+        ): NativePackInstallSource = when {
+            splitInstalled && libsResolvable -> NativePackInstallSource.SPLIT_INSTALLED
+            libsResolvable -> NativePackInstallSource.BUNDLED
+            else -> NativePackInstallSource.NOT_INSTALLED
+        }
+
+        internal fun isPhaseReadyForLoad(
+            phase: NativePackPhase?,
+            installSource: NativePackInstallSource,
+        ): Boolean {
+            if (installSource == NativePackInstallSource.NOT_INSTALLED) return false
+            return when (phase) {
+                NativePackPhase.REMOVING,
+                NativePackPhase.RESOLVING,
+                NativePackPhase.DOWNLOADING,
+                NativePackPhase.VERIFYING,
+                NativePackPhase.INSTALLING,
+                NativePackPhase.UNSUPPORTED_DEVICE,
+                NativePackPhase.COMING_SOON,
+                -> false
+                else -> true
+            }
+        }
+
+        internal fun resolveNextStateWhenNotInstalled(
+            current: NativePackUiState,
+            cachedBytes: Long,
+        ): NativePackUiState {
+            val removalCompleted = current.phase == NativePackPhase.REMOVING
+            return if ((!current.isBusy || removalCompleted) &&
+                current.phase != NativePackPhase.READY_TO_INSTALL &&
+                current.phase != NativePackPhase.PERMISSION_REQUIRED
+            ) {
+                current.copy(
+                    phase = if (current.phase == NativePackPhase.ERROR) NativePackPhase.ERROR else NativePackPhase.NOT_INSTALLED,
+                    installSource = NativePackInstallSource.NOT_INSTALLED,
+                    cachedApkBytes = cachedBytes,
+                    installedSha256 = null,
+                    installedBytes = 0L,
+                    installedVersion = null,
+                    installedAtEpochMs = 0L,
+                    errorCode = if (removalCompleted) null else current.errorCode,
+                    errorDetail = if (removalCompleted) null else current.errorDetail,
+                )
+            } else {
+                current.copy(cachedApkBytes = cachedBytes)
+            }
+        }
+    }
 }

@@ -5,10 +5,13 @@ import android.net.Uri
 import android.os.Build
 import dev.oldwinter.lingerx.core.NativePackId
 import dev.oldwinter.lingerx.core.NativePackManager
+import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.core.NativePackSpec
 import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.InferPackLoadException
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
+import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadFailureKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -66,19 +69,32 @@ class OnDeviceController internal constructor(
         nativePackManager: NativePackManager = NativePackManager(appContext, scope),
         hardwareProvider: () -> DeviceHardwareProfile = {
             val sentinel = File(appContext.filesDir, "ondevice-llm/vulkan_blacklist.sentinel")
-            val bridge = AndroidLingerInferNativeBridge(
-                nativeLibDirProvider = { nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64) },
-            )
-            val htpRuntimeDir = HexagonHtpRuntimeExtractor.prepareForDevice(
-                context = appContext,
-                nativePackManager = nativePackManager,
-                isQualcommDevice = DeviceHardwareInspector.isCurrentDeviceQualcomm(),
-            )
+            val inferPackState = nativePackManager.currentState(NativePackId.INFER_PACK_BASE_ARM64)
+            val inferPackReady = inferPackState.isReady &&
+                inferPackState.phase == NativePackPhase.READY &&
+                nativePackManager.isReady(NativePackId.INFER_PACK_BASE_ARM64)
+            val bridge = if (inferPackReady) {
+                AndroidLingerInferNativeBridge(
+                    nativeLibDirProvider = { nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64) },
+                )
+            } else {
+                null
+            }
+            val htpRuntimeDir = if (inferPackReady) {
+                HexagonHtpRuntimeExtractor.prepareForDevice(
+                    context = appContext,
+                    nativePackManager = nativePackManager,
+                    isQualcommDevice = DeviceHardwareInspector.isCurrentDeviceQualcomm(),
+                )
+            } else {
+                null
+            }
             DeviceHardwareInspector.inspect(
                 context = appContext,
                 nativeBridge = bridge,
                 blacklistSentinelPath = sentinel.absolutePath,
                 htpRuntimeDir = htpRuntimeDir,
+                allowNativeProbe = inferPackReady,
             )
         },
         desktopNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
@@ -233,7 +249,9 @@ class OnDeviceController internal constructor(
                 inferFlow.collect { packState ->
                     val becameReady = packState.isReady && !prevInferReady
                     _state.update { st ->
-                        if (becameReady) {
+                        val isMissingPackError = st.engineErrorKind == EngineErrorKind.MISSING_INFER_PACK_BASE ||
+                            st.engineError == LingerInferNative.MISSING_INFER_PACK_MESSAGE
+                        if (becameReady && isMissingPackError) {
                             st.copy(
                                 inferPack = packState,
                                 enginePhase = if (st.enginePhase == EngineRuntimePhase.ERROR) {
@@ -242,6 +260,7 @@ class OnDeviceController internal constructor(
                                     st.enginePhase
                                 },
                                 engineError = null,
+                                engineErrorKind = null,
                             )
                         } else {
                             st.copy(inferPack = packState)
@@ -802,6 +821,7 @@ class OnDeviceController internal constructor(
                         activeBackendLabel = "",
                         liveHud = null,
                         engineError = null,
+                        engineErrorKind = null,
                     )
                 }
             }
@@ -846,45 +866,58 @@ class OnDeviceController internal constructor(
         }
     }
 
-    private suspend fun loadModelBundleInternal(bundle: EngineModelBundle): Boolean {
-        val hw = _state.value.hardware
-        val launchPreflight = storage.evaluateLaunchPreflight(bundle.spec, hw)
-        if (!launchPreflight.allowed) {
-            val msg = launchPreflight.blockReason
-                ?: "${bundle.spec.displayName} cannot be launched on this device."
-            _state.update {
-                it.copy(
-                    enginePhase = EngineRuntimePhase.ERROR,
-                    engineError = msg,
-                )
-            }
+    private class OnDevicePrerequisiteBlockedException : RuntimeException()
+
+    private fun isInferPackBaseReadyForLoad(): Boolean {
+        val packUiState = inferPackStateFlowProvider?.invoke()?.value
+        if (packUiState != null && (!packUiState.isReady || packUiState.phase != NativePackPhase.READY)) {
             return false
         }
-        val targetEngineFamily = OnDeviceEngineRouter.resolveEngineFamily(bundle.spec, bundle.primaryFile)
+        return inferPackReadyProvider?.invoke() ?: true
+    }
+
+    private fun checkLoadPrerequisites(
+        spec: OnDeviceModelSpec,
+        primaryFile: File? = null,
+    ): Pair<EngineErrorKind, String>? {
+        val hw = _state.value.hardware
+        val launchPreflight = storage.evaluateLaunchPreflight(spec, hw)
+        if (!launchPreflight.allowed) {
+            val msg = launchPreflight.blockReason
+                ?: "${spec.displayName} cannot be launched on this device."
+            return EngineErrorKind.LAUNCH_PREFLIGHT_BLOCKED to msg
+        }
+        val targetEngineFamily = OnDeviceEngineRouter.resolveEngineFamily(spec, primaryFile)
         if (targetEngineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML) {
             val apiUnsupported = hw.androidApiLevel in 1 until LingerInferNative.MIN_ANDROID_API ||
                 (!hw.supportsFastGgmlEngine && hw.androidApiLevel > 0)
             if (apiUnsupported) {
                 val msg = "Linger Fast GGML engine requires Android 10 (API ${LingerInferNative.MIN_ANDROID_API}) or higher."
-                _state.update {
-                    it.copy(
-                        enginePhase = EngineRuntimePhase.ERROR,
-                        engineError = msg,
-                    )
-                }
-                return false
+                return EngineErrorKind.UNSUPPORTED_API_FOR_FAST_GGML to msg
             }
-            val inferPackReady = inferPackReadyProvider?.invoke() ?: true
-            if (!inferPackReady) {
-                _state.update {
-                    it.copy(
-                        enginePhase = EngineRuntimePhase.ERROR,
-                        engineError = LingerInferNative.MISSING_INFER_PACK_MESSAGE,
-                    )
-                }
-                return false
+            if (!isInferPackBaseReadyForLoad()) {
+                return EngineErrorKind.MISSING_INFER_PACK_BASE to LingerInferNative.MISSING_INFER_PACK_MESSAGE
             }
         }
+        return null
+    }
+
+    private suspend fun loadModelBundleInternal(bundle: EngineModelBundle): Boolean {
+        val hw = _state.value.hardware
+        val prerequisiteFailure = checkLoadPrerequisites(bundle.spec, bundle.primaryFile)
+        if (prerequisiteFailure != null) {
+            val (kind, msg) = prerequisiteFailure
+            _state.update {
+                it.copy(
+                    enginePhase = EngineRuntimePhase.ERROR,
+                    engineError = msg,
+                    engineErrorKind = kind,
+                )
+            }
+            return false
+        }
+        val launchPreflight = storage.evaluateLaunchPreflight(bundle.spec, hw)
+        val targetEngineFamily = OnDeviceEngineRouter.resolveEngineFamily(bundle.spec, bundle.primaryFile)
         if (!launchPreflight.ufsAdvisory.isNullOrBlank()) {
             _state.update { it.copy(statusNotice = launchPreflight.ufsAdvisory) }
         }
@@ -893,6 +926,7 @@ class OnDeviceController internal constructor(
             it.copy(
                 enginePhase = EngineRuntimePhase.LOADING,
                 engineError = null,
+                engineErrorKind = null,
             )
         }
         return try {
@@ -913,6 +947,16 @@ class OnDeviceController internal constructor(
                 speculativeMode = cfg.speculativeMode,
                 htpRuntimeDir = htpRuntimeDir,
             )
+            if (targetEngineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML && !isInferPackBaseReadyForLoad()) {
+                _state.update {
+                    it.copy(
+                        enginePhase = EngineRuntimePhase.ERROR,
+                        engineError = LingerInferNative.MISSING_INFER_PACK_MESSAGE,
+                        engineErrorKind = EngineErrorKind.MISSING_INFER_PACK_BASE,
+                    )
+                }
+                return false
+            }
             val result = engine.loadBundle(bundle, options)
             updateConfig { it.copy(selectedModelId = bundle.spec.id) }
             _state.update {
@@ -922,15 +966,19 @@ class OnDeviceController internal constructor(
                     activeEngineFamily = result.engineFamily,
                     activeBackendLabel = result.activeBackendLabel,
                     engineError = null,
+                    engineErrorKind = null,
                 )
             }
             true
-        } catch (t: Throwable) {
-            val rawMsg = t.message
-            val safeMsg = if (LingerInferNative.looksLikeMissingNativeLibraryError(rawMsg)) {
-                LingerInferNative.MISSING_INFER_PACK_MESSAGE
-            } else {
-                rawMsg?.takeIf { it.isNotBlank() } ?: "Failed to load on-device model"
+        } catch (t: InferPackLoadException) {
+            val (kind, safeMsg) = when (t.failureKind) {
+                NativeLibraryLoadFailureKind.API_UNSUPPORTED ->
+                    EngineErrorKind.UNSUPPORTED_API_FOR_FAST_GGML to t.message
+                NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY ->
+                    EngineErrorKind.MISSING_INFER_PACK_BASE to LingerInferNative.MISSING_INFER_PACK_MESSAGE
+                NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED,
+                NativeLibraryLoadFailureKind.NONE,
+                -> EngineErrorKind.INFER_PACK_LOAD_FAILED to LingerInferNative.FAILED_INFER_PACK_LOAD_MESSAGE
             }
             _state.update {
                 it.copy(
@@ -939,6 +987,33 @@ class OnDeviceController internal constructor(
                     activeEngineFamily = null,
                     activeBackendLabel = "",
                     engineError = safeMsg,
+                    engineErrorKind = kind,
+                )
+            }
+            false
+        } catch (t: Throwable) {
+            val rawMsg = t.message
+            val (kind, safeMsg) = if (
+                targetEngineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML &&
+                (t is UnsatisfiedLinkError || LingerInferNative.looksLikeMissingNativeLibraryError(rawMsg))
+            ) {
+                val loadKind = LingerInferNative.classifyLoadFailure(rawMsg)
+                if (loadKind == NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY) {
+                    EngineErrorKind.MISSING_INFER_PACK_BASE to LingerInferNative.MISSING_INFER_PACK_MESSAGE
+                } else {
+                    EngineErrorKind.INFER_PACK_LOAD_FAILED to LingerInferNative.FAILED_INFER_PACK_LOAD_MESSAGE
+                }
+            } else {
+                EngineErrorKind.GENERIC to (rawMsg?.takeIf { it.isNotBlank() } ?: "Failed to load on-device model")
+            }
+            _state.update {
+                it.copy(
+                    enginePhase = EngineRuntimePhase.ERROR,
+                    loadedModelId = null,
+                    activeEngineFamily = null,
+                    activeBackendLabel = "",
+                    engineError = safeMsg,
+                    engineErrorKind = kind,
                 )
             }
             false
@@ -957,6 +1032,7 @@ class OnDeviceController internal constructor(
                     activeBackendLabel = "",
                     liveHud = null,
                     engineError = null,
+                    engineErrorKind = null,
                 )
             }
         }
@@ -1048,23 +1124,44 @@ class OnDeviceController internal constructor(
     // --- Streaming Chat Execution across all 3 Local Sources ---
 
     /** Backward-compatible text-only overload for existing UI and tests. */
-    fun sendMessage(rawText: String) {
+    fun sendMessage(rawText: String): Boolean =
         sendMessage(rawText = rawText, images = emptyList(), thinkingEffortOverride = null)
-    }
 
     fun sendMessage(
         rawText: String,
         images: List<LocalImageAttachment> = emptyList(),
         thinkingEffortOverride: ThinkingEffort? = null,
-    ) {
+    ): Boolean {
         val text = rawText.trim()
-        if ((text.isEmpty() && images.isEmpty()) || _state.value.isGenerating) return
+        if ((text.isEmpty() && images.isEmpty()) || _state.value.isGenerating) return false
+
+        val source = _state.value.config.activeSource
+        if (source == LocalExecutionSource.ON_DEVICE_LITERT) {
+            val targetSpec = _state.value.selectedModel
+            if (targetSpec != null && engine.loadedModelId != targetSpec.id) {
+                val isPresentInState = targetSpec.isImported ||
+                    _state.value.downloads[targetSpec.id]?.phase == DownloadPhase.DOWNLOADED
+                if (isPresentInState) {
+                    val prerequisiteFailure = checkLoadPrerequisites(targetSpec)
+                    if (prerequisiteFailure != null) {
+                        val (kind, msg) = prerequisiteFailure
+                        _state.update {
+                            it.copy(
+                                enginePhase = EngineRuntimePhase.ERROR,
+                                engineError = msg,
+                                engineErrorKind = kind,
+                            )
+                        }
+                        return false
+                    }
+                }
+            }
+        }
 
         val session = _state.value.activeSession ?: run {
             createSession()
-            _state.value.activeSession ?: return
+            _state.value.activeSession ?: return false
         }
-        val source = _state.value.config.activeSource
         val historyBefore = session.messages
         val now = System.currentTimeMillis()
         val userMsg = LocalChatMessage(
@@ -1100,7 +1197,7 @@ class OnDeviceController internal constructor(
         }
 
         activeGenerationSource = source
-        _state.update { it.copy(isGenerating = true, engineError = null) }
+        _state.update { it.copy(isGenerating = true, engineError = null, engineErrorKind = null) }
 
         activeGenJob = scope.launch {
             try {
@@ -1132,6 +1229,16 @@ class OnDeviceController internal constructor(
                         metrics = metrics,
                     )
                 }
+            } catch (_: OnDevicePrerequisiteBlockedException) {
+                mutateSession(session.id) { sess ->
+                    val filtered = sess.messages.filterNot {
+                        it.id == userMsg.id || it.id == assistantMsgId
+                    }
+                    sess.copy(
+                        title = if (historyBefore.isEmpty()) session.title else sess.title,
+                        messages = filtered,
+                    )
+                }
             } catch (_: CancellationException) {
                 updateAssistantMessage(session.id, assistantMsgId) { msg ->
                     msg.copy(
@@ -1160,6 +1267,7 @@ class OnDeviceController internal constructor(
                 persistSessionsNow()
             }
         }
+        return true
     }
 
     fun stopGeneration() {
@@ -1205,6 +1313,14 @@ class OnDeviceController internal constructor(
         if (engine.loadedModelId != targetSpec.id) {
             val loaded = loadModelBundleInternal(bundle)
             if (!loaded) {
+                val errKind = _state.value.engineErrorKind
+                if (errKind == EngineErrorKind.MISSING_INFER_PACK_BASE ||
+                    errKind == EngineErrorKind.INFER_PACK_LOAD_FAILED ||
+                    errKind == EngineErrorKind.UNSUPPORTED_API_FOR_FAST_GGML ||
+                    errKind == EngineErrorKind.LAUNCH_PREFLIGHT_BLOCKED
+                ) {
+                    throw OnDevicePrerequisiteBlockedException()
+                }
                 throw IllegalStateException(_state.value.engineError ?: "Failed to initialize ${targetSpec.displayName}")
             }
         }

@@ -433,6 +433,8 @@
     <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s（%2$d MB/s）</string>
     <string name="ondevice_launch_preflight_ufs_untested_expert">闪存读速：尚未测速（建议先测速以评估流式读速预期）</string>
     <string name="ondevice_launch_preflight_api_title">系统版本</string>
+    <string name="ondevice_model_api_unsupported_badge_simple">需 Android 10+</string>
+    <string name="ondevice_model_api_unsupported_badge_expert">需 Android 10+（API 29）</string>
     <string name="ondevice_model_needs_pack_badge_simple">需先安装加速组件</string>
     <string name="ondevice_model_needs_pack_badge_expert">需安装 %1$s</string>
     <string name="ondevice_launch_preflight_continue_btn">知情并继续加载</string>
@@ -462,6 +464,14 @@
     <string name="ondevice_pack_missing_expert_title">需要安装加速引擎包</string>
     <string name="ondevice_pack_missing_expert_body">运行 LingerFast（GGUF）本机模型需先安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
     <string name="ondevice_pack_installing_expert_busy">正在安装 %1$s v%2$s…</string>
+    <string name="ondevice_pack_removing_simple_title">正在移除旧版加速组件</string>
+    <string name="ondevice_pack_removing_simple_body">正在移除旧版加速组件，完成后将自动安装新版…</string>
+    <string name="ondevice_pack_removing_simple_busy">正在移除离线加速组件…</string>
+    <string name="ondevice_pack_removing_expert_title">正在移除旧版加速引擎包</string>
+    <string name="ondevice_pack_removing_expert_body">正在移除旧版 %1$s，完成后将安装 v%2$s…</string>
+    <string name="ondevice_pack_removing_expert_busy">正在移除 %1$s…</string>
+    <string name="ondevice_pack_load_failed_simple_body">离线加速组件启动失败，请重新安装后再试。</string>
+    <string name="ondevice_pack_load_failed_expert_body">原生加速引擎包（%1$s）初始化失败，请重新安装后再试。</string>
 
     <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
     <string name="ondevice_hud_simple_memory_protected">已自动释放部分缓存 · 保持手机流畅</string>
@@ -533,6 +543,7 @@
     <string name="ondevice_engram_preflight_title_simple">低内存闪存加速</string>
     <string name="ondevice_engram_active_simple">已开启低内存闪存加速</string>
     <string name="ondevice_engram_upgrade_simple">升级加速组件可进一步省内存</string>
+    <string name="ondevice_engram_missing_simple">安装加速组件可进一步省内存</string>
     <string name="ondevice_engram_preflight_title_expert">IQ4_NL Engram UFS 闪存卸载</string>
     <string name="ondevice_engram_active_expert_fmt">已开启原生 IQ4_NL Engram UFS 闪存卸载（ABI v3 · v%1$s）</string>
     <string name="ondevice_engram_upgrade_expert_fmt">当前加速包为 v%1$s（ABI v2）· 升级至 v%2$s 开启原生低内存卸载</string>

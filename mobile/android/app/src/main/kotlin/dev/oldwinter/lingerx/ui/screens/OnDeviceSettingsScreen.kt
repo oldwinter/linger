@@ -46,10 +46,10 @@ import dev.oldwinter.lingerx.ondevice.OnDeviceController
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.TermuxCommandTemplates
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
-import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ui.components.DownloadPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LocalModes
+import dev.oldwinter.lingerx.ui.components.OnDeviceEngineErrorBanner
 import dev.oldwinter.lingerx.ui.components.OnDeviceHardwareHealthCard
 import dev.oldwinter.lingerx.ui.components.OnDeviceModelCenterCard
 import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
@@ -117,6 +117,7 @@ fun OnDeviceSettingsScreen(
         val (nextPending, action) = OnDeviceUiProjections.beginInferPackUpgrade(
             guidance = packGuidance,
             canRequestInstalls = ApkInstaller.canRequestInstalls(context),
+            packPhase = state.inferPack.phase,
         )
         pendingUpgradeState = nextPending
         when (action) {
@@ -124,6 +125,10 @@ fun OnDeviceSettingsScreen(
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION -> {
                 upgradeFlowActive = false
                 ApkInstaller.openUnknownSourcesSettings(context)
+            }
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED -> {
+                upgradeFlowActive = true
+                controller.installStagedInferPackBase()
             }
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL -> {
                 upgradeFlowActive = true
@@ -326,26 +331,13 @@ fun OnDeviceSettingsScreen(
         modifier = modifier,
     ) {
         if (!state.engineError.isNullOrBlank()) {
-            val rawEngineErr = state.engineError!!
-            val isMissingPackErr = rawEngineErr == LingerInferNative.MISSING_INFER_PACK_MESSAGE
-            val displayEngineErr = when {
-                isMissingPackErr && interfaceMode == InterfaceMode.SIMPLE ->
-                    stringResource(R.string.ondevice_pack_missing_simple_body)
-                isMissingPackErr ->
-                    stringResource(
-                        R.string.ondevice_pack_missing_expert_body,
-                        packGuidance.splitName,
-                        packGuidance.targetEngineVersion,
-                        packGuidance.pageAlignKb,
-                    )
-                else -> rawEngineErr
-            }
-            val canInstallFromBanner = isMissingPackErr && !state.inferPack.isReady && !state.inferPack.isBusy
-            TownNoticeBanner(
-                message = displayEngineErr,
-                isError = true,
-                actionLabel = if (canInstallFromBanner) stringResource(R.string.ondevice_hw_pack_install_btn) else null,
-                onAction = if (canInstallFromBanner) ({ triggerInferPackUpgrade() }) else null,
+            OnDeviceEngineErrorBanner(
+                state = state,
+                packGuidance = packGuidance,
+                interfaceMode = interfaceMode,
+                onInstallOrUpgrade = { triggerInferPackUpgrade() },
+                onInstallStaged = { controller.installStagedInferPackBase() },
+                onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
             )
         }
         val rawStatusNotice = state.statusNotice

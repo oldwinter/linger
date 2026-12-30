@@ -246,12 +246,18 @@ class OnDeviceUiProjectionsTest {
             "ondevice_engram_preflight_title_simple",
             "ondevice_engram_active_simple",
             "ondevice_engram_upgrade_simple",
-            // Item 1666 infer_pack_base_arm64 missing-pack & API 29 Simple-mode keys
+            // Item 1666 infer_pack_base_arm64 missing-pack, removal, load-error & API 29 Simple-mode keys
             "ondevice_hw_api_below_simple_notice",
             "ondevice_launch_preflight_api_title",
+            "ondevice_model_api_unsupported_badge_simple",
             "ondevice_model_needs_pack_badge_simple",
             "ondevice_pack_missing_simple_title",
             "ondevice_pack_missing_simple_body",
+            "ondevice_pack_removing_simple_title",
+            "ondevice_pack_removing_simple_body",
+            "ondevice_pack_removing_simple_busy",
+            "ondevice_pack_load_failed_simple_body",
+            "ondevice_engram_missing_simple",
         )
 
         // Ensure all forbidden geek jargon tokens are caught by Simple-mode guard.
@@ -2262,5 +2268,177 @@ class OnDeviceUiProjectionsTest {
                 OnDeviceUiProjections.projectInferPackGuidance(hw, outdatedBundled),
             ),
         )
+
+        // REMOVING during an upgrade MUST map to REMOVING_PACK (never MISSING_INSTALL).
+        val removingOldSplit = outdatedSplit.copy(phase = NativePackPhase.REMOVING)
+        val removingGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, removingOldSplit)
+        assertTrue(removingGuidance.isRemoving)
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK,
+            OnDeviceUiProjections.resolveInferPackBannerMode(removingGuidance),
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK,
+            OnDeviceUiProjections.resolveInferPackBannerMode(
+                guidance = removingGuidance,
+                packPhase = NativePackPhase.REMOVING,
+                upgradeInFlight = true,
+            ),
+        )
+
+        // Post-remove download with upgradeInFlight=true stays in UPGRADE_EXISTING mode.
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING,
+            OnDeviceUiProjections.resolveInferPackBannerMode(
+                guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, downloadingInitial),
+                packPhase = NativePackPhase.DOWNLOADING,
+                upgradeInFlight = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `inline infer pack banner and upgrade trigger route PERMISSION_REQUIRED and READY_TO_INSTALL without restarting downloads`() {
+        val hw = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(6),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val base = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+
+        // 1. NOT_INSTALLED -> START_INSTALL
+        assertEquals(
+            OnDeviceUiProjections.InlineInferPackActionKind.START_INSTALL,
+            OnDeviceUiProjections.resolveInlineInferPackAction(base, OnDeviceUiProjections.projectInferPackGuidance(hw, base)),
+        )
+
+        // 2. PERMISSION_REQUIRED -> OPEN_INSTALL_PERMISSION (never restarts download!)
+        val permPack = base.copy(phase = NativePackPhase.PERMISSION_REQUIRED)
+        val permGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, permPack)
+        assertEquals(
+            OnDeviceUiProjections.InlineInferPackActionKind.OPEN_INSTALL_PERMISSION,
+            OnDeviceUiProjections.resolveInlineInferPackAction(permPack, permGuidance),
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION,
+            OnDeviceUiProjections.beginInferPackUpgrade(
+                guidance = permGuidance,
+                canRequestInstalls = false,
+                packPhase = permPack.phase,
+            ).second,
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED,
+            OnDeviceUiProjections.beginInferPackUpgrade(
+                guidance = permGuidance,
+                canRequestInstalls = true,
+                packPhase = permPack.phase,
+            ).second,
+        )
+
+        // 3. READY_TO_INSTALL -> INSTALL_STAGED (never restarts download!)
+        val stagedPack = base.copy(phase = NativePackPhase.READY_TO_INSTALL)
+        val stagedGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, stagedPack)
+        assertEquals(
+            OnDeviceUiProjections.InlineInferPackActionKind.INSTALL_STAGED,
+            OnDeviceUiProjections.resolveInlineInferPackAction(stagedPack, stagedGuidance),
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED,
+            OnDeviceUiProjections.beginInferPackUpgrade(
+                guidance = stagedGuidance,
+                canRequestInstalls = true,
+                packPhase = stagedPack.phase,
+            ).second,
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION,
+            OnDeviceUiProjections.beginInferPackUpgrade(
+                guidance = stagedGuidance,
+                canRequestInstalls = false,
+                packPhase = stagedPack.phase,
+            ).second,
+        )
+
+        // 4. ERROR -> RETRY_INSTALL
+        val errPack = base.copy(phase = NativePackPhase.ERROR)
+        assertEquals(
+            OnDeviceUiProjections.InlineInferPackActionKind.RETRY_INSTALL,
+            OnDeviceUiProjections.resolveInlineInferPackAction(errPack, OnDeviceUiProjections.projectInferPackGuidance(hw, errPack)),
+        )
+
+        // 5. All busy, ready, and unsupported phases -> NONE
+        for (noActionPhase in listOf(
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+            NativePackPhase.REMOVING,
+            NativePackPhase.UNSUPPORTED_DEVICE,
+            NativePackPhase.COMING_SOON,
+        )) {
+            val p = base.copy(phase = noActionPhase)
+            assertEquals(
+                "Phase $noActionPhase must not offer an inline install CTA",
+                OnDeviceUiProjections.InlineInferPackActionKind.NONE,
+                OnDeviceUiProjections.resolveInlineInferPackAction(p, OnDeviceUiProjections.projectInferPackGuidance(hw, p)),
+            )
+        }
+        val readyPack = base.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+        assertEquals(
+            OnDeviceUiProjections.InlineInferPackActionKind.NONE,
+            OnDeviceUiProjections.resolveInlineInferPackAction(readyPack, OnDeviceUiProjections.projectInferPackGuidance(hw, readyPack)),
+        )
+    }
+
+    @Test
+    fun `resolveModelRowPackCue distinguishes API 28 unsupported from missing pack and Engram missing Simple copy says install`() {
+        val api28Hw = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(6),
+            androidApiLevel = 28,
+            supportsFastGgmlEngine = false,
+        )
+        val api35Hw = api28Hw.copy(androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val notInstalled = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        val ready = notInstalled.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+
+        val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+        val liteRt = OnDeviceModelCatalog.findById("qwen3-1.7b")!!
+
+        // Downloaded GGUF on API 28 MUST show UNSUPPORTED_API (not NEEDS_PACK_INSTALL).
+        assertEquals(
+            OnDeviceUiProjections.ModelRowPackCue.UNSUPPORTED_API,
+            OnDeviceUiProjections.resolveModelRowPackCue(spark, isDownloaded = true, isLoaded = false, hardware = api28Hw, inferPack = notInstalled),
+        )
+        // Downloaded GGUF on API 35 without pack -> NEEDS_PACK_INSTALL; with pack READY -> NONE; loaded -> NONE.
+        assertEquals(
+            OnDeviceUiProjections.ModelRowPackCue.NEEDS_PACK_INSTALL,
+            OnDeviceUiProjections.resolveModelRowPackCue(spark, isDownloaded = true, isLoaded = false, hardware = api35Hw, inferPack = notInstalled),
+        )
+        assertEquals(
+            OnDeviceUiProjections.ModelRowPackCue.NONE,
+            OnDeviceUiProjections.resolveModelRowPackCue(spark, isDownloaded = true, isLoaded = false, hardware = api35Hw, inferPack = ready),
+        )
+        assertEquals(
+            OnDeviceUiProjections.ModelRowPackCue.NONE,
+            OnDeviceUiProjections.resolveModelRowPackCue(spark, isDownloaded = true, isLoaded = true, hardware = api35Hw, inferPack = notInstalled),
+        )
+        // LiteRT model never gets a GGML pack or API 29 cue.
+        assertEquals(
+            OnDeviceUiProjections.ModelRowPackCue.NONE,
+            OnDeviceUiProjections.resolveModelRowPackCue(liteRt, isDownloaded = true, isLoaded = false, hardware = api28Hw, inferPack = notInstalled),
+        )
+
+        // Verify Simple-mode Engram missing copy asks to install (never contradicting install banner with "update/upgrade").
+        val enStrings = parseStringsXml("src/main/res/values/strings_ondevice.xml")
+        val zhStrings = parseStringsXml("src/main/res/values-zh-rCN/strings_ondevice.xml")
+        val enMissing = enStrings["ondevice_engram_missing_simple"].orEmpty()
+        val zhMissing = zhStrings["ondevice_engram_missing_simple"].orEmpty()
+        assertTrue("EN Engram missing Simple copy must mention install: $enMissing", enMissing.contains("Install", ignoreCase = true))
+        assertFalse("EN Engram missing Simple copy must not say update: $enMissing", enMissing.contains("Update", ignoreCase = true))
+        assertTrue("ZH Engram missing Simple copy must mention install: $zhMissing", zhMissing.contains("\u5B89\u88C5"))
+        assertFalse("ZH Engram missing Simple copy must not say upgrade: $zhMissing", zhMissing.contains("\u5347\u7EA7"))
     }
 }

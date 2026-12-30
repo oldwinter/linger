@@ -3,8 +3,10 @@ package dev.oldwinter.lingerx.ondevice
 import android.content.ComponentCallbacks2
 import android.os.Build
 import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.InferPackLoadException
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadFailureKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -822,19 +824,20 @@ class LingerFastEngineManager(
     private fun ensureApiAndNativeLoaded() {
         val sdkInt = sdkIntProvider()
         if (!LingerInferNative.isSdkSupported(sdkInt)) {
-            throw IllegalStateException(
+            throw InferPackLoadException(
+                NativeLibraryLoadFailureKind.API_UNSUPPORTED,
                 "Linger Fast GGML engine requires Android 10 (API ${LingerInferNative.MIN_ANDROID_API}) or higher; current API is $sdkInt.",
             )
         }
         val loadRes = bridge.ensureAvailable()
         if (!loadRes.loaded) {
-            val safeReason = if (!loadRes.apiSupported) {
-                loadRes.reason
-                    ?: "Linger Fast GGML engine requires Android 10 (API ${LingerInferNative.MIN_ANDROID_API}) or higher."
+            val effectiveKind = if (!loadRes.apiSupported) {
+                NativeLibraryLoadFailureKind.API_UNSUPPORTED
             } else {
-                LingerInferNative.sanitizeLoadFailureMessage(loadRes.reason)
+                loadRes.failureKind
             }
-            throw IllegalStateException(safeReason)
+            val safeReason = LingerInferNative.sanitizeLoadFailureMessage(loadRes.reason, effectiveKind)
+            throw InferPackLoadException(effectiveKind, safeReason)
         }
     }
 
