@@ -25,7 +25,9 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   // branch tip] -> v0.16.6 [7f5659efd, PR #3177 branch tip]); excludes non-ancestor
   // main commits, DB migrations in v0.16.4..main, the main merge commits d083e8a73
   // (#3129) and ef385688d (#3177), and this Evolution Atlas PR.
-  // forkExclusiveCommits: `git rev-list --count 51527e474..v0.16.6` = 3406 (3403 + 2 + 1).
+  // forkExclusiveCommits: full-history `git rev-list --count 51527e474..v0.16.6`
+  // and canonical GitHub API `gh api repos/oldwinter/linger/compare/51527e474...v0.16.6 --jq '.ahead_by'`
+  // both equal 3406 (3403 + 2 + 1; full history, since shallow clones truncate before the merge base).
   // formalReleases: `git tag -l 'v*' | wc -l` = 42 (non-draft, non-prerelease releases = 42).
   // upstreamSyncs: `git log --merges --oneline v0.16.4..v0.16.6` = 0 (stays 151).
   // evolutionDays: inclusive calendar days from 2026-11-13 through 2026-12-29 = 47.
