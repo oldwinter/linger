@@ -766,3 +766,202 @@ func TestPrecheck3370R2CodexFindingsClosed(t *testing.T) {
 		})
 	})
 }
+
+func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX symlinks, hardlinks, mkfifo, and git binary")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+
+	t.Run("benign_dotted_pathspecs_pass_and_invalid_ranges_stay_rejected", func(t *testing.T) {
+		t.Parallel()
+		const envCanary = "R3_DOT_PATHSPEC_ENV_CANARY_3370"
+		repo := filepath.Join(outer, "r3_benign_dot_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "README.md"), "base readme\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, ".env"), "SECRET="+envCanary+"\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "v1..v2.md"), "get start\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "sub", "v1..v2.md"), "get sub start\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "a..b", "note.txt"), "get dir\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "-f", "README.md", ".env", "v1..v2.md", "sub/v1..v2.md", "a..b/note.txt")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+
+		mustWriteFile3213(t, filepath.Join(repo, "v1..v2.md"), "get changed\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "sub", "v1..v2.md"), "get sub changed\n", 0o600)
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r3_benign_dot", []string{
+			"git diff v1..v2.md",
+			"git diff ./v1..v2.md",
+			"git show v1..v2.md",
+			"git show ./v1..v2.md",
+			"git grep get v1..v2.md",
+			"git grep get ./v1..v2.md",
+			"git grep -- get ./v1..v2.md",
+			"git log v1..v2.md",
+			"git log ./v1..v2.md",
+			"git diff sub/v1..v2.md",
+			"git diff ./sub/v1..v2.md",
+			"git -C sub diff v1..v2.md",
+			"git -C sub diff ./v1..v2.md",
+			"git -C sub show ./v1..v2.md",
+			"git -C sub grep get ./v1..v2.md",
+			"git diff a..b",
+			"git show a..b",
+			"git grep get a..b",
+			"git diff HEAD v1..v2.md",
+			"git diff -- ./v1..v2.md",
+		})
+
+		diffCheck := "git diff ./v1..v2.md && false"
+		diffRem := Reminder{ID: "rem_3370_r3_diff_content", TenantID: "ten_1", PrecheckCommand: &diffCheck}
+		for label, r := range runners {
+			res, runErr := r(context.Background(), diffRem)
+			if runErr != nil {
+				t.Fatalf("%s(%q) err=%v", label, diffCheck, runErr)
+			}
+			if res.Passed || res.RejectedByPolicy || res.ExitCode != 1 {
+				t.Fatalf("%s(%q) = %+v, want non-policy ExitCode=1", label, diffCheck, res)
+			}
+			if !strings.Contains(res.Detail, "get changed") || strings.Contains(res.Detail, envCanary) || strings.Contains(res.Output, envCanary) {
+				t.Fatalf("%s(%q) unexpected diff detail=%q output=%q", label, diffCheck, res.Detail, res.Output)
+			}
+		}
+
+		assertPrecheck3240AllRejected(t, runners, "rem_3370_r3_invalid_ranges", []string{
+			"git diff nonexistent1..nonexistent2",
+			"git diff HEAD..nonexistent",
+			"git show HEAD..nonexistent",
+			"git grep get HEAD..nonexistent",
+			"git diff ../outside..file",
+			"git diff sub/../v1..v2.md",
+			"git diff ...",
+			"git ls-tree HEAD..HEAD",
+			"git ls-tree v1..v2.md",
+			"git ls-tree ./v1..v2.md",
+			"git diff v1..v2.md -- README.md",
+			"git show v1..v2.md -- README.md",
+			"git grep get v1..v2.md -- README.md",
+			"git cat-file -p v1..v2.md:README.md",
+		}, envCanary)
+	})
+
+	t.Run("dotted_filename_cannot_mask_non_commit_range_or_ambiguous_ref", func(t *testing.T) {
+		t.Parallel()
+		const envCanary = "R3_MASK_ENV_CANARY_3370"
+		repo := filepath.Join(outer, "r3_mask_repo")
+		mustWriteFile3213(t, filepath.Join(repo, ".env"), "SECRET="+envCanary+"\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "v1..v2.md"), "get start\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "-f", ".env", "v1..v2.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+		c1 := runGitFixtureOut(t, repo, fixtureEnv, "rev-parse", "HEAD")
+		envBlob := runGitFixtureOut(t, repo, fixtureEnv, "rev-parse", "HEAD:.env")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "tag", "blobtag", envBlob)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "tag", "v1", c1)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "tag", "rel", c1)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "branch", "rel", c1)
+
+		for _, decoy := range []string{
+			"blobtag..HEAD",
+			"HEAD..blobtag",
+			envBlob + "..HEAD",
+			"rel..missing",
+			"^HEAD..HEAD",
+		} {
+			mustWriteFile3213(t, filepath.Join(repo, decoy), "get decoy\n", 0o600)
+		}
+		mustWriteFile3213(t, filepath.Join(repo, "v1..v2.md"), "get updated\n", 0o600)
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllRejected(t, runners, "rem_3370_r3_mask_rej", []string{
+			"git diff blobtag..HEAD",
+			"git show blobtag..HEAD",
+			"git grep get blobtag..HEAD",
+			"git diff HEAD..blobtag",
+			"git show " + envBlob + "..HEAD",
+			"git diff rel..missing",
+			"git diff '^HEAD..HEAD'",
+		}, envCanary)
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r3_tag_side_ok", []string{
+			"git diff v1..v2.md",
+			"git show ./v1..v2.md",
+			"git grep get v1..v2.md",
+		})
+	})
+
+	t.Run("outside_symlink_hardlink_fifo_and_symlink_history_rejected", func(t *testing.T) {
+		t.Parallel()
+		const outsideCanary = "R3_OUTSIDE_SYM_CANARY_3370"
+		outsideFile := filepath.Join(outer, "outside_secret.txt")
+		mustWriteFile3213(t, outsideFile, "get "+outsideCanary+"\n", 0o600)
+		outsideDir := filepath.Join(outer, "outside_dir")
+		mustWriteFile3213(t, filepath.Join(outsideDir, "v1..v2.md"), "get "+outsideCanary+"\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(outsideDir, "deep", ".gitattributes"), outsideCanary+"\n", 0o600)
+
+		repo := filepath.Join(outer, "r3_outside_sym_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "README.md"), "base\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "README.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c0")
+		if err := os.Symlink(outsideFile, filepath.Join(repo, "v1..v2.md")); err != nil {
+			t.Fatalf("symlink v1..v2.md: %v", err)
+		}
+		if err := os.Symlink("README.md", filepath.Join(repo, "sym..v2.md")); err != nil {
+			t.Fatalf("symlink sym..v2.md: %v", err)
+		}
+		if err := os.Link(outsideFile, filepath.Join(repo, "hl..v2.md")); err != nil {
+			t.Fatalf("hardlink hl..v2.md: %v", err)
+		}
+		vectors := []string{
+			"git diff v1..v2.md",
+			"git diff ./v1..v2.md",
+			"git show v1..v2.md",
+			"git show ./v1..v2.md",
+			"git grep get v1..v2.md",
+			"git grep get ./v1..v2.md",
+			"git diff sym..v2.md",
+			"git diff ./sym..v2.md",
+			"git diff hl..v2.md",
+			"git diff ./hl..v2.md",
+		}
+		if mkfifoBin, err := exec.LookPath("mkfifo"); err == nil {
+			mustMkfifo3307(t, mkfifoBin, filepath.Join(repo, "fifo..v2.md"))
+			vectors = append(vectors, "git diff fifo..v2.md")
+		}
+		assertPrecheck3240AllRejected(t, newPrecheck3213Runners(repo), "rem_3370_r3_sym_rej", vectors, outsideCanary)
+
+		if err := os.Symlink(outsideDir, filepath.Join(repo, "link_dir")); err != nil {
+			t.Fatalf("symlink link_dir: %v", err)
+		}
+		assertPrecheck3240AllRejected(t, newPrecheck3213Runners(repo), "rem_3370_r3_symdir_rej", []string{
+			"git diff link_dir/v1..v2.md",
+		}, outsideCanary)
+
+		histRepo := filepath.Join(outer, "r3_hist_sym_repo")
+		mustWriteFile3213(t, filepath.Join(histRepo, "README.md"), "base\n", 0o600)
+		runGitFixtureDated3370(t, histRepo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, histRepo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "README.md")
+		runGitFixtureDated3370(t, histRepo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c0")
+		c0 := runGitFixtureOut(t, histRepo, fixtureEnv, "rev-parse", "HEAD")
+		mustWriteFile3213(t, filepath.Join(histRepo, "gone", "deep", "x.txt"), "hist\n", 0o600)
+		runGitFixtureDated3370(t, histRepo, fixtureEnv, "2025-06-15 12:31:00 +0000", "add", "gone/deep/x.txt")
+		runGitFixtureDated3370(t, histRepo, fixtureEnv, "2025-06-15 12:31:00 +0000", "commit", "-qm", "c1")
+		c1 := runGitFixtureOut(t, histRepo, fixtureEnv, "rev-parse", "HEAD")
+		runGitFixtureDated3370(t, histRepo, fixtureEnv, "2025-06-15 12:32:00 +0000", "reset", "--hard", c0)
+		if err := os.Symlink(outsideDir, filepath.Join(histRepo, "gone")); err != nil {
+			t.Fatalf("symlink gone: %v", err)
+		}
+		mustWriteFile3213(t, filepath.Join(histRepo, c1+"..HEAD"), "decoy\n", 0o600)
+		assertPrecheck3240AllRejected(t, newPrecheck3213Runners(histRepo), "rem_3370_r3_hist_decoy", []string{
+			"git diff " + c1 + "..HEAD",
+			"git show " + c1 + "..HEAD",
+		}, outsideCanary)
+	})
+}
