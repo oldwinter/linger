@@ -147,6 +147,9 @@ func ParseToolsListResult(resultRaw json.RawMessage) (ToolsListSnapshot, error) 
 		if len(parsedNext) > maxBaselineCursorBytes {
 			return ToolsListSnapshot{}, fmt.Errorf("tools/list nextCursor exceeds maximum of %d bytes", maxBaselineCursorBytes)
 		}
+		if !isValidBaselineCursor(parsedNext) {
+			return ToolsListSnapshot{}, errors.New("tools/list nextCursor contains disallowed control characters")
+		}
 		nextCursor = parsedNext
 	}
 	var canonicalResultExtra json.RawMessage
@@ -482,6 +485,10 @@ func computeToolsSnapshotFromCanonical(tools []CanonicalTool) (ToolsListSnapshot
 }
 
 func computeToolsSnapshotFromCanonicalWithExtra(tools []CanonicalTool, resultExtra json.RawMessage) (ToolsListSnapshot, error) {
+	return computeToolsSnapshotWithPages(tools, resultExtra, nil)
+}
+
+func computeToolsSnapshotWithPages(tools []CanonicalTool, resultExtra json.RawMessage, pages []BaselinePageRecord) (ToolsListSnapshot, error) {
 	sorted := make([]CanonicalTool, len(tools))
 	copy(sorted, tools)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -590,14 +597,26 @@ func computeToolsSnapshotFromCanonicalWithExtra(tools []CanonicalTool, resultExt
 		canonicalResExtra = resExtraRaw
 		resultClaimsExempt = objectClaimsConfirmationExemption(parsedResExtra, 0)
 	}
+	var pageDigests []string
+	if len(pages) > 1 {
+		pageDigests = make([]string, len(pages))
+		for i, page := range pages {
+			if !sha256DigestPattern.MatchString(page.PageDigest) {
+				return ToolsListSnapshot{}, errors.New("tools/list page digest is invalid")
+			}
+			pageDigests[i] = page.PageDigest
+		}
+	}
 	catalogPayload := struct {
 		Version     int                        `json:"v"`
 		Tools       []canonicalToolHashPayload `json:"tools"`
 		ResultExtra json.RawMessage            `json:"resultExtra,omitempty"`
+		PageDigests []string                   `json:"pageDigests,omitempty"`
 	}{
 		Version:     1,
 		Tools:       hashEntries,
 		ResultExtra: canonicalResExtra,
+		PageDigests: pageDigests,
 	}
 	encoded, err := json.Marshal(catalogPayload)
 	if err != nil {

@@ -45,6 +45,7 @@ type parsedBaselineRPC struct {
 	isBatch      bool
 	hasList      bool
 	hasCall      bool
+	hasHandshake bool
 	hasOther     bool
 	hasReadSpill bool
 	isCursor     bool
@@ -156,7 +157,7 @@ func inspectBaselineRPC(body []byte) parsedBaselineRPC {
 				}
 				if rawCursor, hasCursor := paramFields["cursor"]; hasCursor && !isJSONNull(rawCursor) {
 					cursor, ok := jsonString(rawCursor)
-					if !ok || len(cursor) > maxBaselineCursorBytes {
+					if !ok || !isValidBaselineCursor(cursor) {
 						out.invalid = true
 						return
 					}
@@ -205,6 +206,30 @@ func inspectBaselineRPC(body []byte) parsedBaselineRPC {
 					return
 				}
 			}
+		case "initialize":
+			if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
+				if !isJSONObject(rawParams) && jsonKind(rawParams) != '[' {
+					out.invalid = true
+					return
+				}
+			}
+			if hasID && isValidJSONRPCID(rawID, false) {
+				out.hasHandshake = true
+			} else {
+				out.hasOther = true
+			}
+		case "notifications/initialized":
+			if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
+				if !isJSONObject(rawParams) && jsonKind(rawParams) != '[' {
+					out.invalid = true
+					return
+				}
+			}
+			if !hasID {
+				out.hasHandshake = true
+			} else {
+				out.hasOther = true
+			}
 		default:
 			out.hasOther = true
 			if rawParams, hasParams := fields["params"]; hasParams && !isJSONNull(rawParams) {
@@ -245,6 +270,12 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 	if g == nil {
 		return false, false, parsedBaselineRPC{}
 	}
+	if method == http.MethodGet {
+		if err := g.store.CheckServerNotBlocked(g.key); err != nil {
+			return true, false, parsedBaselineRPC{}
+		}
+		return false, false, parsedBaselineRPC{}
+	}
 	if method == http.MethodDelete {
 		if len(body) > 0 {
 			return true, false, parsedBaselineRPC{invalid: true}
@@ -261,15 +292,20 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 	if info.invalid {
 		return true, false, info
 	}
-	if info.isBatch && (info.hasList || info.hasReadSpill || (info.hasCall && info.hasOther)) {
+	if info.isBatch && (info.hasList || info.hasReadSpill || (info.hasCall && (info.hasOther || info.hasHandshake))) {
 		// Fail closed on batched tools/list, batched local control RPCs, and
 		// mixed batches containing tools/call so an attacker cannot smuggle an
 		// unverified tool catalog or tool invocation alongside another RPC.
 		return true, false, info
 	}
-	if info.hasList && info.isCursor {
-		if err := g.store.CheckCursorAllowed(g.key, info.cursor); err != nil {
+	if info.hasList {
+		if failClosed, _ := g.store.FailClosed(); failClosed {
 			return true, false, info
+		}
+		if info.isCursor {
+			if err := g.store.CheckCursorAllowed(g.key, info.cursor); err != nil {
+				return true, false, info
+			}
 		}
 	}
 	if info.hasCall {
@@ -277,6 +313,21 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 			if err := g.store.CheckCallAllowed(g.key, toolName); err != nil {
 				return true, false, info
 			}
+		}
+	}
+	if info.hasHandshake && !info.isBatch && !info.hasOther && !info.hasList && !info.hasCall && !info.hasReadSpill {
+		// Allow single MCP lifecycle handshake requests (initialize and
+		// notifications/initialized) when the baseline store is healthy so real
+		// MCP clients can establish a session and send tools/list to refresh a
+		// pending or rejected proposal. Corrupted stores still fail closed.
+		if failClosed, _ := g.store.FailClosed(); failClosed {
+			return true, false, info
+		}
+		return false, false, info
+	}
+	if !info.hasList && !info.hasCall && !info.hasReadSpill {
+		if err := g.store.CheckServerNotBlocked(g.key); err != nil {
+			return true, false, info
 		}
 	}
 	return false, info.hasList, info
