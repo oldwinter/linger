@@ -163,6 +163,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
             modelQueueConcurrency: config.modelQueueConcurrency,
             localSpeech: config.localSpeech,
             logDirectory: config.logDirectory,
+            ...(host.hybridRouterBridge
+              ? { hybridRouterBridge: host.hybridRouterBridge }
+              : {}),
             onModelInvokeUsage: (report) => {
               teamHubModelInvokeUsage(report);
               host.hybridRouterBridge?.()?.recordModelInvokeUsage(report);
@@ -227,6 +230,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
           logger: modelCallLogger,
         }),
         logger: modelCallLogger,
+        ...(host.hybridRouterBridge
+          ? { hybridRouterBridge: host.hybridRouterBridge }
+          : {}),
         callLog: createModelCallLog({
           directory: join(config.home, "model-calls"),
           logger: modelCallLogger,
@@ -245,6 +251,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
         logger: soulGrowthLogger,
       }),
       ...(modelCall ? { modelCall } : {}),
+      ...(host.hybridRouterBridge
+        ? { hybridRouterBridge: host.hybridRouterBridge }
+        : {}),
       ...(runnerGateway
         ? {
             getLocalModelsSnapshot: (computerId) =>
@@ -280,6 +289,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       disableMemoryMaintenance: config.disableMemoryMaintenance,
       waitingBackgroundIdleTimeoutMs: config.waitingBackgroundIdleTimeoutMs,
       ...(modelCall ? { modelCall } : {}),
+      ...(host.hybridRouterBridge
+        ? { hybridRouterBridge: host.hybridRouterBridge }
+        : {}),
       soulGrowth: soulGrowthService,
       serviceToken,
       inboundServiceToken,

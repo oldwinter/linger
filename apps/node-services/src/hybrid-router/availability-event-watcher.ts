@@ -4,12 +4,60 @@ import path from "node:path";
 
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import { resolveArenaOmlxDescriptorPath } from "../local-arena/omlx-runtime.js";
 import {
   MAX_AVAILABILITY_EVENT_BODY_BYTES,
   parseAvailabilityPushEvent,
   type ValidatedAvailabilityPushEvent,
 } from "./availability-events.js";
-import { sanitizeRouterErrorMessage } from "./types.js";
+import { hasAsciiControlChars, sanitizeRouterErrorMessage } from "./types.js";
+
+export const DEFAULT_AVAILABILITY_EVENT_FILENAME = "memory-arbiter-event.json";
+
+/**
+ * Resolves the atomic daemon availability-event signal file path from explicit
+ * options or existing documented local-inference environment variables
+ * (`LINGER_OMLX_DESCRIPTOR_FILE`, `MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE`,
+ * `OMLX_RUNTIME_DESCRIPTOR_FILE`, `LINGER_COMPUTER_STATE_DIR`,
+ * `LOCALMODELS_STATE_DIR`) without introducing new env inventory keys.
+ */
+export function resolveAvailabilityEventFilePath(options: {
+  readonly availabilityEventFile?: string | null;
+  readonly descriptorFile?: string;
+  readonly environment?: NodeJS.ProcessEnv;
+}): string | undefined {
+  if (
+    options.availabilityEventFile === null ||
+    options.availabilityEventFile === ""
+  ) {
+    return undefined;
+  }
+  const explicit = options.availabilityEventFile?.trim();
+  if (explicit && !hasAsciiControlChars(explicit)) {
+    return path.resolve(explicit);
+  }
+  const env = options.environment ?? process.env;
+  const descriptorPath = resolveArenaOmlxDescriptorPath({
+    ...(options.descriptorFile
+      ? { descriptorFile: options.descriptorFile }
+      : {}),
+    environment: env,
+  });
+  if (descriptorPath) {
+    return path.join(
+      path.dirname(path.resolve(descriptorPath)),
+      DEFAULT_AVAILABILITY_EVENT_FILENAME,
+    );
+  }
+  const localModelsDir = env.LOCALMODELS_STATE_DIR?.trim();
+  if (localModelsDir && !hasAsciiControlChars(localModelsDir)) {
+    return path.join(
+      path.resolve(localModelsDir),
+      DEFAULT_AVAILABILITY_EVENT_FILENAME,
+    );
+  }
+  return undefined;
+}
 
 export interface AvailabilityEventFileWatcherOptions {
   readonly filePath: string;

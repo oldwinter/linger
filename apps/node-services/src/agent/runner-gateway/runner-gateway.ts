@@ -414,6 +414,17 @@ export class RunnerGateway
         });
       },
       startOperation: (target) => this.#operations.startOperation(target),
+      taskTierGateway: {
+        supportsModelInvoke: (computerId, runtimeType) =>
+          this.supportsModelInvoke(computerId, runtimeType),
+        supportsModelInvokeModel: (computerId) =>
+          this.supportsModelInvokeModel(computerId),
+        runtimeModels: (computerId, runtimeType) =>
+          this.runtimeModels(computerId, runtimeType),
+        localModelsSnapshot: (computerId) =>
+          this.localModelsSnapshot(computerId),
+      },
+      hybridRouterBridge: options.hybridRouterBridge,
       createOfflineError: () => new LocalComputerOfflineError(),
       createNotFoundError: () => new LocalComputerNotFoundError(),
     });

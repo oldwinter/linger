@@ -1,4 +1,6 @@
 export {
+  DEFAULT_AVAILABILITY_EVENT_FILENAME,
+  resolveAvailabilityEventFilePath,
   watchAvailabilityEventFile,
   type AvailabilityEventFileWatcherHandle,
   type AvailabilityEventFileWatcherOptions,

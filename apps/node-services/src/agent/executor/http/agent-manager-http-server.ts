@@ -89,6 +89,7 @@ import {
   registerVoiceLiveLlmRoute,
   VOICE_LIVE_LLM_STREAM_PATH,
 } from "./voice-live-llm-http.js";
+import type { HybridRouterBridgeProvider } from "../../../task-tier-routing.js";
 
 type ProactiveEventJudgeRequest =
   AgentManagementSchemas["schemas"]["ProactiveEventJudgeRequest"];
@@ -140,6 +141,8 @@ export interface AgentManagerHttpServerOptions<TRuntimeSettings> {
   modelCall?: ModelCall;
   /** Manually triggers Agent working-memory consolidation passes. */
   memoryTidy?: AgentMemoryTidyPort;
+  /** Live Hybrid Router bridge providing `<100ms` MemoryArbiter yield and task-tier policy state. */
+  hybridRouterBridge?: HybridRouterBridgeProvider;
   serviceToken: string;
   /**
    * The process listener shared with the other roles. Without it
@@ -251,6 +254,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
     options.modelCall,
     options.runnerGateway,
     options.memoryTidy,
+    options.hybridRouterBridge,
   );
   const readiness = async (): Promise<RoleReadiness> => {
     if (draining) return { ready: false, reason: "draining" };
@@ -456,6 +460,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     | "supportsModelInvoke"
   >,
   memoryTidy?: AgentMemoryTidyPort,
+  hybridRouterBridge?: HybridRouterBridgeProvider,
 ): Hono => {
   const app = new Hono();
   const admissionGuard = async (
@@ -964,6 +969,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     return handleActivityGroupSummary({
       modelCall,
       gateway: computerTools,
+      hybridRouterBridge,
       body: input,
       signal: context.req.raw.signal,
       fail: (status, code, message) =>
@@ -981,6 +987,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
       context.req.raw.signal,
       (status, code) =>
         writeProtocolError(context, status, code, "Temporary chat unavailable"),
+      hybridRouterBridge,
     );
   });
   app.post(PROMPT_OPTIMIZE_PATH, async (context) => {
@@ -996,6 +1003,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
           code,
           "Prompt optimization unavailable",
         ),
+      hybridRouterBridge,
     );
   });
   app.all(PROMPT_OPTIMIZE_PATH, (context) => methodNotAllowed(context, "POST"));

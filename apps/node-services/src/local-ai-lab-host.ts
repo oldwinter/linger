@@ -9,6 +9,10 @@ import {
 } from "@linger/service-kit/node";
 
 import type { HttpHost } from "./http-host.js";
+import {
+  isNodeAirgapBlockingOutbound,
+  onNodeAirgapChange,
+} from "./airgap-runtime.js";
 import type {
   ModelQueueControls,
   MemoryCompanionHealth,
@@ -101,6 +105,8 @@ export interface MountLocalAiLabOptions {
   readonly modelQueueControls?: ModelQueueControls;
   /** Optional override controlling periodic loopback oMLX availability syncing. */
   readonly omlxAvailabilitySync?: boolean;
+  /** Optional explicit path to atomic daemon availability-event signal file (defaults to sibling of omlx-runtime.json). */
+  readonly availabilityEventFile?: string | null;
   /** Optional periodic poll interval in ms for oMLX availability syncing (default 15s). */
   readonly omlxAvailabilityPollIntervalMs?: number;
   /** Optional custom fetch implementation for oMLX availability sync probes. */
@@ -241,6 +247,7 @@ export async function mountLocalAiLabRoutes(
   await savingsLedger.load();
   const runtimeBridge = createHybridRouterRuntimeBridge({
     ledger: savingsLedger,
+    airGapped: isNodeAirgapBlockingOutbound(),
     logger: options.logger.child({ role: "hybrid-router" }),
     onAvailabilityChange: (snapshot) => {
       debateOrchestrator.setActiveLocalModelBytes(
@@ -248,12 +255,16 @@ export async function mountLocalAiLabRoutes(
       );
     },
   });
+  const unsubscribeAirgap = onNodeAirgapChange((blocked) => {
+    runtimeBridge.updateAvailability({ airGapped: blocked });
+  });
 
   const hasExplicitOmlxEnv = Boolean(
     env.LINGER_OMLX_DESCRIPTOR_FILE?.trim() ||
     env.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim() ||
     env.OMLX_RUNTIME_DESCRIPTOR_FILE?.trim() ||
     env.LINGER_COMPUTER_STATE_DIR?.trim() ||
+    env.LOCALMODELS_STATE_DIR?.trim() ||
     env.OMLX_BASE_URL?.trim() ||
     env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
     env.LOCAL_AI_LAB_LLM_URL?.trim(),
@@ -267,6 +278,9 @@ export async function mountLocalAiLabRoutes(
         loopbackLlmUrl: resolvedLlmEndpoint.endpointUrl,
         urlSource: resolvedLlmEndpoint.urlSource,
         environment: env,
+        ...(options.availabilityEventFile !== undefined
+          ? { availabilityEventFile: options.availabilityEventFile }
+          : {}),
         ...(options.omlxAvailabilityPollIntervalMs !== undefined
           ? { pollIntervalMs: options.omlxAvailabilityPollIntervalMs }
           : {}),
@@ -287,6 +301,7 @@ export async function mountLocalAiLabRoutes(
     {
       ledger: savingsLedger,
       runtimeBridge,
+      ...(credential ? { availabilityEventToken: credential } : {}),
       ...(options.memoryCompanionHealth
         ? { getMemoryCompanionHealth: options.memoryCompanionHealth }
         : {}),
@@ -361,6 +376,7 @@ export async function mountLocalAiLabRoutes(
     stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
+        unsubscribeAirgap();
         options.signal?.removeEventListener("abort", onParentAbort);
         unmount();
         if (!shutdownController.signal.aborted) {

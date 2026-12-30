@@ -89,6 +89,17 @@ import {
   type ModelCallRuntimeOutcome,
   type ModelInvokeAvailability,
 } from "./runtime-model-call-diagnostics.js";
+import type {
+  RoutableTaskKind,
+  TaskCallerPolicy,
+} from "./hybrid-router/index.js";
+import {
+  enforceLiveAttemptYieldAndPrivacy,
+  resolveAttemptOrChainTaskTier,
+  resolveContextWindowFromTaskTier,
+  runWithLivePrivacyGuard,
+} from "./runtime-model-call-task-tier.js";
+import type { HybridRouterBridgeProvider } from "./task-tier-routing.js";
 
 export {
   COMPUTER_OFFLINE_MESSAGE,
@@ -170,6 +181,9 @@ export interface ModelTarget {
   /** Optional explicit system workload group for per-workload routing overrides
    * (for example `wiki_lint` vs `wiki`). When omitted, inferred from `kind`. */
   readonly workloadKind?: SystemWorkloadKind;
+  /** Optional explicit Seam 4B task-tier classification override and caller policy. */
+  readonly taskTier?: RoutableTaskKind;
+  readonly callerPolicy?: TaskCallerPolicy;
 }
 
 /** What one call asks the model. */
@@ -469,6 +483,8 @@ export interface RuntimeModelCallOptions {
   readonly logger?: Pick<JsonLogger, "log">;
   /** Keeps each call's prompt and reply on local disk. */
   readonly callLog?: ModelCallLog;
+  /** Optional live Hybrid Router bridge providing `<100ms` MemoryArbiter yield and task-tier policy state. */
+  readonly hybridRouterBridge?: HybridRouterBridgeProvider;
   readonly now?: () => number;
 }
 
@@ -722,6 +738,8 @@ function targetOf(request: ModelTarget): ModelTarget {
       ? { preferHeterogeneousFrom: request.preferHeterogeneousFrom }
       : {}),
     ...(request.workloadKind ? { workloadKind: request.workloadKind } : {}),
+    ...(request.taskTier ? { taskTier: request.taskTier } : {}),
+    ...(request.callerPolicy ? { callerPolicy: request.callerPolicy } : {}),
   };
 }
 
@@ -933,6 +951,38 @@ export function createRuntimeModelCall(
       if (resolved.invocationBlocked) {
         return undefined;
       }
+      const tierWindow = resolveContextWindowFromTaskTier({
+        gateway: options.gateway,
+        computerId: placement.computerId,
+        bridgeProvider: options.hybridRouterBridge,
+        breakers: state.backgroundBreakers,
+        now: state.now,
+        placementRuntimeType: placement.runtimeType,
+        resolvedRuntimeType: resolved.runtimeType,
+        ...(resolved.model ? { resolvedModel: resolved.model } : {}),
+        ...(resolved.wireModel
+          ? { resolvedWireModel: resolved.wireModel }
+          : {}),
+        overridden,
+        explicitCloudOverride:
+          overridden &&
+          hasExplicitLiveNonLocalOverride(options.gateway, placement),
+        localOnlyConstraint: contextLocalOnly,
+        explicitCrossRuntimeHeterogeneity: preference?.localOnly === false,
+        ...(preference
+          ? {
+              avoidFamily: resolveBaselineAvoidFamily(
+                options.gateway,
+                placement,
+                preference,
+              ),
+            }
+          : {}),
+        ...(target.workloadKind ? { workloadKind: target.workloadKind } : {}),
+        ...(target.taskTier ? { taskTier: target.taskTier } : {}),
+        ...(target.callerPolicy ? { callerPolicy: target.callerPolicy } : {}),
+      });
+      if (tierWindow.handled) return tierWindow.contextWindow;
       const fallback = overridden
         ? undefined
         : selectStandbyFallback({
@@ -1065,6 +1115,25 @@ function resolveAvoidFamily(
     normalizeModelFamily(preference.modelFamily) ??
     inferModelFamily(preference.runtimeType, preference.modelId) ??
     inferModelFamily(fallbackRuntimeType, fallbackModelId)
+  );
+}
+
+function resolveBaselineAvoidFamily(
+  gateway: RuntimeModelGateway,
+  placement: ModelPlacement,
+  preference: HeterogeneousModelPreference,
+): string | undefined {
+  const direct = resolveAvoidFamily(
+    preference,
+    placement.runtimeType,
+    placement.model,
+  );
+  if (direct !== undefined) return direct;
+  const baseline = resolveTarget(gateway, placement);
+  return resolveAvoidFamily(
+    preference,
+    baseline.runtimeType,
+    baseline.model?.id ?? placement.model,
   );
 }
 
@@ -1572,10 +1641,10 @@ async function invokeAttempt(
     );
   }
   const avoidFamily = rawPreference
-    ? resolveAvoidFamily(
+    ? resolveBaselineAvoidFamily(
+        state.options.gateway,
+        placement,
         rawPreference,
-        resolved.runtimeType,
-        resolved.model?.id ?? placement.model,
       )
     : undefined;
   const pickFallback = (
@@ -1621,45 +1690,96 @@ async function invokeAttempt(
       trigger: "proactive",
     });
   }
-  let runtimeType =
-    entry.chain?.runtimeType ??
-    standbyFallback?.runtimeType ??
-    resolved.runtimeType;
+  const explicitCloudOverride =
+    overridden &&
+    hasExplicitLiveNonLocalOverride(state.options.gateway, placement);
+  const tierTarget = !entry.chain
+    ? resolveAttemptOrChainTaskTier({
+        gateway: state.options.gateway,
+        computerId: placement.computerId,
+        bridgeProvider: state.options.hybridRouterBridge,
+        breakers: state.backgroundBreakers,
+        now: state.now,
+        placementRuntimeType: placement.runtimeType,
+        baseRuntimeType: resolved.runtimeType,
+        ...(resolved.model ? { baseModel: resolved.model } : {}),
+        ...(resolved.wireModel ? { baseWireModel: resolved.wireModel } : {}),
+        ...(standbyFallback ? { standbyFallback } : {}),
+        overridden,
+        explicitCloudOverride,
+        localOnlyConstraint,
+        explicitCrossRuntimeHeterogeneity: rawPreference?.localOnly === false,
+        ...(avoidFamily ? { avoidFamily } : {}),
+        modelCallKind: call.kind,
+        ...(call.target.workloadKind
+          ? { workloadKind: call.target.workloadKind }
+          : {}),
+        ...(call.target.taskTier ? { taskTier: call.target.taskTier } : {}),
+        ...(call.target.callerPolicy
+          ? { callerPolicy: call.target.callerPolicy }
+          : {}),
+        ...(call.effort ? { effort: call.effort } : {}),
+        mode: call.mode,
+        ...(call.instructions ? { instructions: call.instructions } : {}),
+        input,
+      })
+    : undefined;
+  let runtimeType = entry.chain?.runtimeType ?? tierTarget!.runtimeType;
   let runtimeModels = state.options.gateway.runtimeModels(
     placement.computerId,
     runtimeType,
   );
   let targetModel =
     entry.chain?.model ??
-    (standbyFallback
-      ? standbyFallback.model
-      : runtimeType === resolved.runtimeType
-        ? resolved.model
-        : defaultRuntimeModel(runtimeModels));
+    tierTarget?.model ??
+    (runtimeType === resolved.runtimeType
+      ? resolved.model
+      : defaultRuntimeModel(runtimeModels));
   let wireModel =
     entry.chain?.wireModel ??
-    (standbyFallback
-      ? standbyFallback.wireModel
-      : runtimeType === resolved.runtimeType
-        ? resolved.wireModel
-        : targetModel?.runtimeModel);
+    tierTarget?.wireModel ??
+    (runtimeType === resolved.runtimeType
+      ? resolved.wireModel
+      : targetModel?.runtimeModel);
   let fallbackApplied = Boolean(
-    standbyFallback || entry.chain?.hasFallbackApplied(),
+    tierTarget?.fallbackApplied || entry.chain?.hasFallbackApplied(),
   );
-  let loadedLocalFallback = Boolean(standbyFallback?.loadedLocalFallback);
+  let loadedLocalFallback = Boolean(tierTarget?.loadedLocalFallback);
   const policy = modelCallPolicies[call.kind];
   const callLog = state.options.callLog;
   const timeoutMs = call.timeoutMs ?? policy.timeoutMs;
   for (;;) {
-    if (
-      localOnlyConstraint &&
-      !isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel)
-    ) {
-      throw new ModelCallError(
-        "runtime_unavailable",
-        "Local-only model routing requires a ready, explicitly bound local Pi model",
-        { runtimeOutcome: "runtime_unavailable" },
+    const liveCheck = enforceLiveAttemptYieldAndPrivacy({
+      gateway: state.options.gateway,
+      computerId: placement.computerId,
+      bridgeProvider: state.options.hybridRouterBridge,
+      breakers: state.backgroundBreakers,
+      now: state.now,
+      inChain: Boolean(entry.chain),
+      runtimeType,
+      ...(targetModel ? { targetModel } : {}),
+      ...(wireModel ? { wireModel } : {}),
+      localOnlyConstraint,
+      overridden,
+      explicitCloudOverride,
+      ...(avoidFamily ? { avoidFamily } : {}),
+    });
+    if (liveCheck.rebound) {
+      runtimeType = liveCheck.runtimeType;
+      runtimeModels = state.options.gateway.runtimeModels(
+        placement.computerId,
+        runtimeType,
       );
+      targetModel = liveCheck.model;
+      wireModel = liveCheck.wireModel;
+      fallbackApplied = true;
+      loadedLocalFallback = false;
+      entry.chain?.rebindTarget({
+        runtimeType,
+        ...(targetModel ? { model: targetModel } : {}),
+        ...(wireModel ? { wireModel } : {}),
+        overridden: true,
+      });
     }
     const blocked = routeFailure(
       state,
@@ -1821,51 +1941,59 @@ async function invokeAttempt(
       const wireSchema =
         call.wireOutputSchema?.(runtimeType) ?? call.outputSchema;
       invokeDispatched = true;
-      outcome = await state.options.gateway.invokeModel(placement.computerId, {
-        tenantId: placement.tenantId,
-        ownerActorId: placement.ownerActorId,
-        agentId: placement.agentId,
-        runtimeType,
-        ...(wireModel ? { model: wireModel } : {}),
-        ...(call.warmup ? { warmup: true } : {}),
-        mode: call.mode,
-        reasoningEffort: resolvedReasoningEffort,
-        ...(effectiveTemperature !== undefined
-          ? { temperature: effectiveTemperature }
-          : {}),
-        ...(effectiveMaxTokens !== undefined
-          ? { maxTokens: effectiveMaxTokens }
-          : {}),
-        ...(localOnlyConstraint ? { requireBoundLocalModel: true } : {}),
-        ...(call.instructions ? { instructions: call.instructions } : {}),
-        input,
-        ...(wireSchema
-          ? { outputSchema: wireSchema as ModelInvoke["output_schema"] }
-          : {}),
-        ...(call.files ? { workspaceFiles: [...call.files] } : {}),
-        ...(call.sessionKey
-          ? { sessionKey: attemptSession(call.sessionKey, attempt) }
-          : {}),
-        ...(attempt === 1 && call.expectedSessionInstanceId
-          ? { expectedSessionInstanceId: call.expectedSessionInstanceId }
-          : {}),
-        timeoutMs,
-        ...(call.maxOutputChars === undefined
-          ? {}
-          : { maxOutputChars: call.maxOutputChars }),
-        queue: {
-          priority: policy.priority,
-          kind: call.kind,
-          key: call.key,
-          ...(entry.chain?.batchKey ? { batchKey: entry.chain.batchKey } : {}),
-          ...(call.kind === "approval" && call.runOperationId
-            ? { runOperationId: call.runOperationId }
-            : {}),
-          ...(yieldCount > 0 ? { yieldCount } : {}),
-        },
-        ...(lease ? { callLease: lease } : {}),
-        ...(onDelta ? { onDelta } : {}),
+      outcome = await runWithLivePrivacyGuard({
+        bridgeProvider: state.options.hybridRouterBridge,
+        isLocalPiTarget,
         signal,
+        execute: (invokeSignal) =>
+          state.options.gateway.invokeModel(placement.computerId, {
+            tenantId: placement.tenantId,
+            ownerActorId: placement.ownerActorId,
+            agentId: placement.agentId,
+            runtimeType,
+            ...(wireModel ? { model: wireModel } : {}),
+            ...(call.warmup ? { warmup: true } : {}),
+            mode: call.mode,
+            reasoningEffort: resolvedReasoningEffort,
+            ...(effectiveTemperature !== undefined
+              ? { temperature: effectiveTemperature }
+              : {}),
+            ...(effectiveMaxTokens !== undefined
+              ? { maxTokens: effectiveMaxTokens }
+              : {}),
+            ...(localOnlyConstraint ? { requireBoundLocalModel: true } : {}),
+            ...(call.instructions ? { instructions: call.instructions } : {}),
+            input,
+            ...(wireSchema
+              ? { outputSchema: wireSchema as ModelInvoke["output_schema"] }
+              : {}),
+            ...(call.files ? { workspaceFiles: [...call.files] } : {}),
+            ...(call.sessionKey
+              ? { sessionKey: attemptSession(call.sessionKey, attempt) }
+              : {}),
+            ...(attempt === 1 && call.expectedSessionInstanceId
+              ? { expectedSessionInstanceId: call.expectedSessionInstanceId }
+              : {}),
+            timeoutMs,
+            ...(call.maxOutputChars === undefined
+              ? {}
+              : { maxOutputChars: call.maxOutputChars }),
+            queue: {
+              priority: policy.priority,
+              kind: call.kind,
+              key: call.key,
+              ...(entry.chain?.batchKey
+                ? { batchKey: entry.chain.batchKey }
+                : {}),
+              ...(call.kind === "approval" && call.runOperationId
+                ? { runOperationId: call.runOperationId }
+                : {}),
+              ...(yieldCount > 0 ? { yieldCount } : {}),
+            },
+            ...(lease ? { callLease: lease } : {}),
+            ...(onDelta ? { onDelta } : {}),
+            signal: invokeSignal,
+          }),
       });
     } catch (error) {
       caughtError = error;
@@ -2714,10 +2842,10 @@ async function runModelChain<T>(
       );
     }
     const chainAvoid = chainPreference
-      ? resolveAvoidFamily(
+      ? resolveBaselineAvoidFamily(
+          state.options.gateway,
+          placement,
           chainPreference,
-          baseResolved.runtimeType,
-          baseResolved.model?.id ?? placement.model,
         )
       : undefined;
     const standbyFallback = overridden
@@ -2753,36 +2881,59 @@ async function runModelChain<T>(
         trigger: "proactive",
       });
     }
-    const resolved: ResolvedModelTarget = standbyFallback
-      ? {
-          runtimeType: standbyFallback.runtimeType,
-          offline: false,
-          ...(standbyFallback.model ? { model: standbyFallback.model } : {}),
-          ...(standbyFallback.wireModel
-            ? { wireModel: standbyFallback.wireModel }
-            : {}),
-          ...(baseResolved.heterogeneous !== undefined
-            ? { heterogeneous: baseResolved.heterogeneous }
-            : {}),
-        }
-      : baseResolved;
-    if (
-      chainLocalOnly &&
-      !isTrustedLocalFinalTarget(
-        resolved.runtimeType,
-        resolved.model,
-        resolved.wireModel,
-      )
-    ) {
-      throw new ModelCallError(
-        "runtime_unavailable",
-        "Local-only model routing requires a ready, explicitly bound local Pi model",
-        { runtimeOutcome: "runtime_unavailable" },
-      );
-    }
+    const chainTierTarget = resolveAttemptOrChainTaskTier({
+      gateway: state.options.gateway,
+      computerId: placement.computerId,
+      bridgeProvider: state.options.hybridRouterBridge,
+      breakers: state.backgroundBreakers,
+      now: state.now,
+      placementRuntimeType: placement.runtimeType,
+      baseRuntimeType: baseResolved.runtimeType,
+      ...(baseResolved.model ? { baseModel: baseResolved.model } : {}),
+      ...(baseResolved.wireModel
+        ? { baseWireModel: baseResolved.wireModel }
+        : {}),
+      ...(standbyFallback ? { standbyFallback } : {}),
+      overridden,
+      explicitCloudOverride:
+        overridden &&
+        hasExplicitLiveNonLocalOverride(state.options.gateway, placement),
+      localOnlyConstraint: chainLocalOnly,
+      explicitCrossRuntimeHeterogeneity: chainPreference?.localOnly === false,
+      ...(chainAvoid ? { avoidFamily: chainAvoid } : {}),
+      modelCallKind: spec.kind,
+      ...(spec.workloadKind ? { workloadKind: spec.workloadKind } : {}),
+      ...(spec.taskTier ? { taskTier: spec.taskTier } : {}),
+      ...(spec.callerPolicy ? { callerPolicy: spec.callerPolicy } : {}),
+    });
+    const resolved: ResolvedModelTarget = {
+      runtimeType: chainTierTarget.runtimeType,
+      offline: false,
+      ...(chainTierTarget.model ? { model: chainTierTarget.model } : {}),
+      ...(chainTierTarget.wireModel
+        ? { wireModel: chainTierTarget.wireModel }
+        : {}),
+      ...(baseResolved.heterogeneous !== undefined
+        ? { heterogeneous: baseResolved.heterogeneous }
+        : {}),
+    };
+    enforceLiveAttemptYieldAndPrivacy({
+      gateway: state.options.gateway,
+      computerId: placement.computerId,
+      bridgeProvider: state.options.hybridRouterBridge,
+      breakers: state.backgroundBreakers,
+      now: state.now,
+      inChain: false,
+      runtimeType: resolved.runtimeType,
+      ...(resolved.model ? { targetModel: resolved.model } : {}),
+      ...(resolved.wireModel ? { wireModel: resolved.wireModel } : {}),
+      localOnlyConstraint: chainLocalOnly,
+      overridden,
+      explicitCloudOverride: false,
+    });
     const effectiveOverridden =
       overridden ||
-      Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);
+      (chainTierTarget.fallbackApplied && !chainTierTarget.loadedLocalFallback);
     const blocked = routeFailure(
       state,
       placement.computerId,

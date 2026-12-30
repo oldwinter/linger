@@ -1558,7 +1558,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     return this.#sql`(source.origin_kind <> 'wiki' OR ${this.#sessionPage()})`;
   }
 
-  /** A Session Wiki page, dated by its Session (`sessions/<date>/…`). */
+  /** A Session Wiki page, dated by its Session (`sessions/<date>/...`). */
   #sessionPage() {
     return this
       .#sql`(source.origin_kind = 'wiki' AND source.metadata->>'page_key' LIKE 'sessions/%')`;
@@ -1652,12 +1652,16 @@ function normalizeWikiPageKey(value: string): string {
 export function createMemoryChunkIndexFromEnvironment(
   dataRoot: string,
   environment: NodeJS.ProcessEnv = process.env,
+  options?: { readonly isMemoryArbiterYielded?: () => boolean },
 ): MemoryChunkIndex {
   return new MemoryChunkIndex({
     dataRoot,
     sql: memoryDatabase(environment),
     localRetrieval: createLocalRetrievalClientFromEnvironment(environment),
-    localDecision: createLocalDecisionClientFromEnvironment(environment),
+    localDecision: createLocalDecisionClientFromEnvironment(
+      environment,
+      options,
+    ),
   });
 }
 
