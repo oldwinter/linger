@@ -29,6 +29,7 @@ import {
   OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
 } from "../composer-context-gauge";
 import { RoomNoticeRow } from "../room-notice-row";
+import { ContextCompactionFooter } from "./context-compaction-footer";
 
 const actor = {
   id: "agent",
@@ -388,3 +389,243 @@ it("shows another pause in the same popover after manual recovery at the 128K lo
     expect.objectContaining({ action: "inspect" }),
   );
 });
+
+it("deduplicates same-tick double-clicks on Retry compaction now and threshold presets via synchronous useRef lock", async () => {
+  const { server, client } = createTestTeamHubRuntime();
+  const cache = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let compactCalls = 0;
+  let configureCalls = 0;
+  let resolveCompact!: () => void;
+  let resolveConfigure!: () => void;
+  let thresholdPercent = 0;
+  let cooldownMs = 300000;
+
+  server.on("GET", "/v0/rooms/{roomId}/context-telemetry", () => ({
+    room_id: "room",
+    items: [
+      {
+        agent_actor_id: "agent",
+        agent_display_name: "Assistant",
+        runtime_type: "pi",
+        availability: "exact",
+        model: "localmodels-omlx-qwen3/qwen3-8b",
+        context_window: 10000,
+        compaction_count: 0,
+        can_manage_compaction: true,
+        pi_threshold_control: true,
+        compaction_threshold_tokens: 9000,
+        is_local: true,
+        instruction_tier: "minimal",
+        last_usage: {
+          input: 8200,
+          output: 0,
+          cache_read: 0,
+          cache_write: 0,
+          reasoning: 0,
+          context_used_tokens: 8200,
+          occupancy_pct: 82,
+        },
+        session_usage: {
+          input: 8200,
+          output: 0,
+          cache_read: 0,
+          cache_write: 0,
+          reasoning: 0,
+          total_tokens: 8200,
+          run_count: 1,
+        },
+      },
+    ],
+  }));
+
+  server.on("POST", "/v0/rooms/{roomId}/context-compact", async ({ body }) => {
+    const req = body as { action: string; threshold_percent?: number };
+    if (req.action === "inspect") {
+      return Response.json(
+        {
+          status: "inspected",
+          threshold_percent: thresholdPercent,
+          compaction_threshold_tokens: 7000,
+        },
+        { headers: { "X-Linger-Compaction-Cooldown-Ms": String(cooldownMs) } },
+      );
+    }
+    if (req.action === "compact") {
+      compactCalls += 1;
+      await new Promise<void>((resolve) => {
+        resolveCompact = resolve;
+      });
+      cooldownMs = 0;
+      return Response.json({ status: "compacted" });
+    }
+    configureCalls += 1;
+    await new Promise<void>((resolve) => {
+      resolveConfigure = resolve;
+    });
+    thresholdPercent = req.threshold_percent ?? 0;
+    return Response.json({
+      status: "configured",
+      threshold_percent: thresholdPercent,
+      compaction_threshold_tokens: thresholdPercent
+        ? (10000 * thresholdPercent) / 100
+        : 7000,
+    });
+  });
+
+  render(
+    <QueryClientProvider client={cache}>
+      <MemoryRouter>
+        <ComposerContextGauge
+          agentActorId="agent"
+          client={client}
+          roomId="room"
+          tenantId="tenant"
+          agentWorking={false}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByTestId("composer-context-gauge-trigger"));
+
+  // 1. Same-tick double-click on Retry compaction now fires strictly 1 POST compact.
+  const retryBtn = await screen.findByRole("button", {
+    name: "Retry compaction now",
+  });
+  const preset75 = screen.getByRole("button", { name: "75%" });
+  await waitFor(() => expect(preset75).toBeEnabled());
+
+  retryBtn.click();
+  retryBtn.click();
+  preset75.click();
+  await waitFor(() => expect(compactCalls).toBe(1));
+  expect(configureCalls).toBe(0);
+
+  resolveCompact();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Compact context now" }),
+    ).toBeEnabled(),
+  );
+  expect(compactCalls).toBe(1);
+
+  // 2. After settlement, same-tick double-click on preset 75% fires strictly 1 configure POST.
+  const presetAfter = screen.getByRole("button", { name: "75%" });
+  const compactAfter = screen.getByRole("button", {
+    name: "Compact context now",
+  });
+  presetAfter.click();
+  presetAfter.click();
+  compactAfter.click();
+  await waitFor(() => expect(configureCalls).toBe(1));
+  expect(compactCalls).toBe(1);
+
+  resolveConfigure();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "75%" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    ),
+  );
+  expect(configureCalls).toBe(1);
+});
+
+it.each(["resolve", "reject"] as const)(
+  "keeps room B compaction lock intact when room A settles (%s) after an in-place room switch",
+  async (roomAOutcome) => {
+    const { server, client } = createTestTeamHubRuntime();
+    const cache = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const postOrder: string[] = [];
+    const deferredByRoom = new Map<
+      string,
+      { resolve: () => void; reject: (err: Error) => void }
+    >();
+
+    server.on("POST", "/v0/rooms/{roomId}/context-compact", ({ params }) => {
+      const targetRoom = params.roomId ?? "";
+      postOrder.push(targetRoom);
+      return new Promise<Response>((resolve, reject) => {
+        deferredByRoom.set(targetRoom, {
+          resolve: () => resolve(Response.json({ status: "compacted" })),
+          reject,
+        });
+      });
+    });
+
+    const baseEntry = {
+      agent_actor_id: "agent",
+      agent_display_name: "Assistant",
+      runtime_type: "codex" as const,
+      availability: "exact" as const,
+      model: "test",
+      context_window: 10000,
+      compaction_count: 0,
+      can_manage_compaction: true,
+      pi_threshold_control: false,
+      is_local: false,
+      instruction_tier: "minimal" as const,
+    };
+
+    const view = render(
+      <QueryClientProvider client={cache}>
+        <ContextCompactionFooter
+          client={client}
+          entry={baseEntry}
+          inspectingThreshold={false}
+          roomId="room-a"
+          tenantId="tenant"
+          working={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btnA = screen.getByRole("button", { name: "Compact context now" });
+    btnA.click();
+    await waitFor(() => expect(postOrder).toEqual(["room-a"]));
+
+    view.rerender(
+      <QueryClientProvider client={cache}>
+        <ContextCompactionFooter
+          client={client}
+          entry={baseEntry}
+          inspectingThreshold={false}
+          roomId="room-b"
+          tenantId="tenant"
+          working={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    const btnB = screen.getByRole("button", { name: "Compact context now" });
+    btnB.click();
+    await waitFor(() => expect(postOrder).toEqual(["room-a", "room-b"]));
+
+    // Settle room A while room B is still pending, then immediately click B again.
+    await act(async () => {
+      if (roomAOutcome === "resolve") {
+        deferredByRoom.get("room-a")!.resolve();
+      } else {
+        deferredByRoom.get("room-a")!.reject(new Error("room-a failed"));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    btnB.click();
+    expect(postOrder).toEqual(["room-a", "room-b"]);
+
+    await act(async () => {
+      deferredByRoom.get("room-b")!.resolve();
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Compact context now" }),
+      ).toBeEnabled(),
+    );
+    expect(postOrder).toEqual(["room-a", "room-b"]);
+  },
+);

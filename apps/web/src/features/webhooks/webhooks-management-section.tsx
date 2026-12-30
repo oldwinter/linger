@@ -40,14 +40,19 @@ import {
 } from "./webhook-form-dialog";
 import {
   buildWebhookCallbackUrl,
+  createWebhookEndpoint,
   formatRedactedWhereRuleSummary,
+  normalizeEditableWebhookWhereRules,
+  normalizeWebhookPickFields,
+  normalizeWebhookWhereRules,
+  rotateWebhookSecret,
+  updateWebhookEndpoint,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   webhooksListQueryOptions,
   webhooksQueryKey,
   type WebhookCreateRequest,
   type WebhookEndpoint,
-  type WebhookEndpointWithSecret,
   type WebhookUpdateRequest,
 } from "./webhook-queries";
 import { webhooksMessages as m } from "./webhooks.messages";
@@ -280,12 +285,7 @@ export function WebhooksManagementSection({
 
   const createMutation = useMutation({
     mutationFn: (body: WebhookCreateRequest) =>
-      teamHubData<WebhookEndpointWithSecret>(
-        client.api.POST("/v0/tenants/{tenantId}/webhooks", {
-          body,
-          params: { path: { tenantId } },
-        }),
-      ),
+      createWebhookEndpoint(client.api, tenantId, body),
     onError: (error) => {
       setFormError(error instanceof Error ? error.message : t(m.actionFailed));
     },
@@ -310,11 +310,11 @@ export function WebhooksManagementSection({
       body: WebhookUpdateRequest;
       noticeText: string;
     }) =>
-      teamHubData<WebhookEndpoint>(
-        client.api.PATCH("/v0/tenants/{tenantId}/webhooks/{hookId}", {
-          body: input.body,
-          params: { path: { hookId: input.hookId, tenantId } },
-        }),
+      updateWebhookEndpoint(
+        client.api,
+        tenantId,
+        input.hookId,
+        input.body,
       ).then((endpoint) => ({ endpoint, noticeText: input.noticeText })),
     onError: (error) => {
       const message =
@@ -339,14 +339,7 @@ export function WebhooksManagementSection({
 
   const rotateMutation = useMutation({
     mutationFn: (hookId: string) =>
-      teamHubData<WebhookEndpointWithSecret>(
-        client.api.POST(
-          "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
-          {
-            params: { path: { hookId, tenantId } },
-          },
-        ),
-      ),
+      rotateWebhookSecret(client.api, tenantId, hookId),
     onError: (error) => {
       setRotateError(
         error instanceof Error ? error.message : t(m.actionFailed),
@@ -786,17 +779,12 @@ export function WebhooksManagementSection({
             const callbackUrl = buildWebhookCallbackUrl(endpoint.ingest_path);
             const urlCopyKey = `url:${endpoint.id}`;
             const endpointName = compactAriaTarget(endpoint.name);
-            const whereRules = Array.isArray(endpoint.filters?.where)
-              ? endpoint.filters.where.filter(
-                  (rule): rule is NonNullable<typeof rule> =>
-                    Boolean(rule) && typeof rule === "object",
-                )
-              : [];
-            const pickFields = Array.isArray(endpoint.filters?.pick)
-              ? endpoint.filters.pick.filter(
-                  (field): field is string => typeof field === "string",
-                )
-              : [];
+            const whereRules = normalizeWebhookWhereRules(
+              endpoint.filters?.where,
+            );
+            const pickFields = normalizeWebhookPickFields(
+              endpoint.filters?.pick,
+            );
             const subjectFrom = endpoint.filters?.subject_from;
             const containsFilter = endpoint.filters?.contains;
             const hasSecretEpoch = isPositiveInteger(endpoint.secret_epoch);
@@ -1236,13 +1224,11 @@ export function WebhooksManagementSection({
             setRemoveRuleError(null);
           }}
           onConfirm={() => {
-            const currentRules = Array.isArray(
+            const currentRules = normalizeWebhookWhereRules(
               removingRule.endpoint.filters?.where,
-            )
-              ? removingRule.endpoint.filters.where
-              : [];
-            const nextRules = currentRules.filter(
-              (_, idx) => idx !== removingRule.ruleIndex,
+            );
+            const nextRules = normalizeEditableWebhookWhereRules(
+              currentRules.filter((_, idx) => idx !== removingRule.ruleIndex),
             );
             void handleUpdateWebhook({
               body: {

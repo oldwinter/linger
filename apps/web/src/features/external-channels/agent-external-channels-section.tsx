@@ -24,6 +24,14 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  asNonEmptyString,
+  askerLabel,
+  bindingLabel,
+  filterValidExternalItems,
+  finiteCountOr,
+  safeExternalDeepLinkUrl,
+} from "./external-channels-normalize";
 import { externalChannelsMessages as m } from "./external-channels.messages";
 
 type ExternalChannelProvider = components["schemas"]["ExternalChannelProvider"];
@@ -55,10 +63,7 @@ function externalConversationLinksQueryKey(tenantId: string, agentId: string) {
   return ["agent-external-conversation-links", tenantId, agentId] as const;
 }
 
-function providerLabel(
-  provider: ExternalChannelProvider,
-  t: ReturnType<typeof useT>,
-) {
+function providerLabel(provider: unknown, t: ReturnType<typeof useT>) {
   switch (provider) {
     case "slack":
       return t(m.providerSlack);
@@ -67,7 +72,7 @@ function providerLabel(
     case "linear":
       return t(m.providerLinear);
     default:
-      return String(provider ?? "");
+      return typeof provider === "string" ? provider : "";
   }
 }
 
@@ -270,11 +275,10 @@ function AgentExternalChannelsSectionBody({
         ),
       ),
     onSuccess: (_data, asker) => {
-      const label = asker.display_name || asker.external_user_id;
       setAskerError(null);
       setConfirmError(null);
       setPendingConfirm(null);
-      setStatusNotice(t(m.revokeAskerSuccess, { name: label }));
+      setStatusNotice(t(m.revokeAskerSuccess, { name: askerLabel(asker) }));
       return queryClient.invalidateQueries({ queryKey: askersKey });
     },
     onError: (error) => {
@@ -359,11 +363,12 @@ function AgentExternalChannelsSectionBody({
         ),
       ),
     onSuccess: (_data, binding) => {
-      const workspace = binding.workspace_name || binding.workspace_id;
       clearBindingRowError(binding.id);
       setConfirmError(null);
       setPendingConfirm(null);
-      setStatusNotice(t(m.bindingRemoveSuccess, { workspace }));
+      setStatusNotice(
+        t(m.bindingRemoveSuccess, { workspace: bindingLabel(binding) }),
+      );
       return queryClient.invalidateQueries({ queryKey: bindingsKey });
     },
     onError: (error, binding) => {
@@ -385,7 +390,11 @@ function AgentExternalChannelsSectionBody({
       setThreadError(null);
       setConfirmError(null);
       setPendingConfirm(null);
-      setStatusNotice(t(m.threadLeaveSuccess, { thread: link.thread_id }));
+      setStatusNotice(
+        t(m.threadLeaveSuccess, {
+          thread: asNonEmptyString(link.thread_id) || link.id,
+        }),
+      );
       return queryClient.invalidateQueries({ queryKey: linksKey });
     },
     onError: (error) => {
@@ -550,11 +559,17 @@ function AgentExternalChannelsSectionBody({
     }
   }
 
-  const askers = askersQuery.data?.items ?? [];
-  const activeCount = askersQuery.data?.active_count ?? 0;
-  const maxActive = askersQuery.data?.max_active ?? 200;
-  const bindings = bindingsQuery.data?.items ?? [];
-  const links = linksQuery.data?.items ?? [];
+  const askers = filterValidExternalItems<ExternalAsker>(
+    askersQuery.data?.items,
+  );
+  const activeCount = finiteCountOr(askersQuery.data?.active_count, 0);
+  const maxActive = finiteCountOr(askersQuery.data?.max_active, 200);
+  const bindings = filterValidExternalItems<ExternalChannelBinding>(
+    bindingsQuery.data?.items,
+  );
+  const links = filterValidExternalItems<ExternalConversationLink>(
+    linksQuery.data?.items,
+  );
 
   return (
     <section
@@ -1014,11 +1029,11 @@ function AgentExternalChannelsSectionBody({
           description={
             pendingConfirm.kind === "revoke-asker"
               ? t(m.revokeAskerConfirmDescription, {
-                  name:
-                    pendingConfirm.asker.display_name ||
-                    pendingConfirm.asker.external_user_id,
+                  name: askerLabel(pendingConfirm.asker),
                   provider: providerLabel(pendingConfirm.asker.provider, t),
-                  workspace: pendingConfirm.asker.workspace_id,
+                  workspace: asNonEmptyString(
+                    pendingConfirm.asker.workspace_id,
+                  ),
                 })
               : pendingConfirm.kind === "delete-binding"
                 ? t(m.bindingRemoveConfirmDescription, {
@@ -1026,7 +1041,9 @@ function AgentExternalChannelsSectionBody({
                   })
                 : t(m.threadLeaveConfirmDescription, {
                     provider: providerLabel(pendingConfirm.link.provider, t),
-                    thread: pendingConfirm.link.thread_id,
+                    thread:
+                      asNonEmptyString(pendingConfirm.link.thread_id) ||
+                      pendingConfirm.link.id,
                   })
           }
           error={confirmError}
@@ -1045,15 +1062,11 @@ function AgentExternalChannelsSectionBody({
           title={
             pendingConfirm.kind === "revoke-asker"
               ? t(m.revokeAskerConfirmTitle, {
-                  name:
-                    pendingConfirm.asker.display_name ||
-                    pendingConfirm.asker.external_user_id,
+                  name: askerLabel(pendingConfirm.asker),
                 })
               : pendingConfirm.kind === "delete-binding"
                 ? t(m.bindingRemoveConfirmTitle, {
-                    workspace:
-                      pendingConfirm.binding.workspace_name ||
-                      pendingConfirm.binding.workspace_id,
+                    workspace: bindingLabel(pendingConfirm.binding),
                   })
                 : t(m.threadLeaveConfirmTitle)
           }
@@ -1073,13 +1086,19 @@ function AskerRow({
   onRevoke: () => void;
 }) {
   const t = useT();
-  const label = asker.display_name || asker.external_user_id;
+  const externalUserId = asNonEmptyString(asker.external_user_id);
+  const workspaceId = asNonEmptyString(asker.workspace_id);
+  const label = askerLabel(asker);
+  const description = [
+    providerLabel(asker.provider, t),
+    workspaceId,
+    externalUserId,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <SettingsRow>
-      <SettingsRowText
-        description={`${providerLabel(asker.provider, t)} · ${asker.workspace_id} · ${asker.external_user_id}`}
-        title={label}
-      />
+      <SettingsRowText description={description} title={label} />
       <div className="flex flex-wrap items-center gap-2">
         <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
           {asker.status === "active"
@@ -1117,14 +1136,20 @@ function BindingRow({
   onDelete: () => void;
 }) {
   const t = useT();
-  const workspaceLabel = binding.workspace_name || binding.workspace_id;
+  const workspaceId = asNonEmptyString(binding.workspace_id);
+  const workspaceLabel = bindingLabel(binding);
+  const relayRouteId = asNonEmptyString(binding.relay_route_id);
+  const hasSecret =
+    Boolean(binding.credentials) &&
+    typeof binding.credentials === "object" &&
+    binding.credentials.has_signing_secret === true;
   const details = [
     providerLabel(binding.provider, t),
-    binding.workspace_id,
-    t(m.bindingRouteLabel, { routeId: binding.relay_route_id }),
-    binding.credentials?.has_signing_secret
-      ? t(m.bindingSecretConfigured)
+    workspaceId,
+    relayRouteId
+      ? t(m.bindingRouteLabel, { routeId: relayRouteId })
       : undefined,
+    hasSecret ? t(m.bindingSecretConfigured) : undefined,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1174,12 +1199,19 @@ function ThreadLinkRow({
   onLeave: () => void;
 }) {
   const t = useT();
-  const coords = `${providerLabel(link.provider, t)} · ${link.channel_id} · ${link.thread_id}`;
+  const channelId = asNonEmptyString(link.channel_id);
+  const threadId = asNonEmptyString(link.thread_id);
+  const coords =
+    [providerLabel(link.provider, t), channelId, threadId]
+      .filter(Boolean)
+      .join(" · ") || link.id;
+  const triggerName =
+    asNonEmptyString(link.trigger_display_name) ||
+    asNonEmptyString(link.trigger_external_user_id);
   const origin = link.triggered_by_owner
     ? t(m.threadTriggeredByOwner)
-    : t(m.threadTriggeredByAsker, {
-        name: link.trigger_display_name || link.trigger_external_user_id,
-      });
+    : t(m.threadTriggeredByAsker, { name: triggerName });
+  const deepLinkUrl = safeExternalDeepLinkUrl(link.deep_link);
 
   return (
     <SettingsRow>
@@ -1191,7 +1223,7 @@ function ThreadLinkRow({
           </span>
         ) : (
           <Button
-            aria-label={t(m.threadLeaveAction, { thread: link.thread_id })}
+            aria-label={t(m.threadLeaveAction, { thread: threadId || link.id })}
             data-voice-risk="never"
             disabled={busy}
             onClick={onLeave}
@@ -1202,11 +1234,10 @@ function ThreadLinkRow({
             {t(m.threadLeave)}
           </Button>
         )}
-        {typeof link.deep_link?.url === "string" &&
-        /^https?:\/\//iu.test(link.deep_link.url) ? (
+        {deepLinkUrl ? (
           <a
             className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-            href={link.deep_link.url}
+            href={deepLinkUrl}
             rel="noopener noreferrer"
             target="_blank"
           >

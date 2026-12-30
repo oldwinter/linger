@@ -662,4 +662,257 @@ describe("Universal Queue / Steer Composer", () => {
       expect(screen.queryByText("Stale room steer error")).toBeNull();
     });
   });
+
+  it("deduplicates same-tick Steer double-clicks and concurrent Steer+Cancel per message without flashing Already claimed while keeping distinct messages independent", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let items: TeamHubRoomQueuedMessage[] = [
+      makeQueuedItem({
+        message_id: "qmsg-1",
+        raw_message: "First queued step",
+      }),
+      makeQueuedItem({
+        message_id: "qmsg-2",
+        raw_message: "Second queued step",
+      }),
+    ];
+    let steerCalls = 0;
+    let cancelCalls = 0;
+    const steeredIds = new Set<string>();
+    const resolvers = new Map<string, () => void>();
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({
+      items,
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",
+      async ({ params }) => {
+        const messageId = params.messageId ?? "";
+        steerCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolvers.set(`steer:${messageId}:${steerCalls}`, resolve);
+        });
+        if (steeredIds.has(messageId)) {
+          return {
+            message_id: messageId,
+            status: "already_claimed" as const,
+            steered_count: 0,
+          };
+        }
+        steeredIds.add(messageId);
+        items = items.filter((item) => item.message_id !== messageId);
+        return {
+          message_id: messageId,
+          status: "steered" as const,
+          steered_count: 1,
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel",
+      async ({ params }) => {
+        const messageId = params.messageId ?? "";
+        cancelCalls += 1;
+        items = items.filter((item) => item.message_id !== messageId);
+        return {
+          canceled_count: 1,
+          message_id: messageId,
+          status: "canceled" as const,
+        };
+      },
+    );
+
+    renderWithQuery(
+      <QueuedBarHarness
+        client={runtime.client}
+        runStatuses={[makeRunStatus()]}
+      />,
+    );
+
+    const steer1 = await screen.findByTestId("queued-message-steer-qmsg-1");
+    const cancel1 = screen.getByTestId("queued-message-cancel-qmsg-1");
+    const steer2 = screen.getByTestId("queued-message-steer-qmsg-2");
+
+    // Same-tick double-click Steer + concurrent Cancel on qmsg-1 fires strictly 1 mutation,
+    // while qmsg-2 remains independently actionable in the same tick.
+    steer1.click();
+    steer1.click();
+    cancel1.click();
+    steer2.click();
+    steer2.click();
+
+    await waitFor(() => expect(steerCalls).toBe(2));
+    expect(cancelCalls).toBe(0);
+
+    for (const resolve of resolvers.values()) resolve();
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("queued-messages-bar")).toBeNull(),
+    );
+    expect(steerCalls).toBe(2);
+    expect(cancelCalls).toBe(0);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Already claimed/i)).toBeNull();
+  });
+
+  it("releases shared pendingIdsRef on failure and guards standalone QueuedMessagesBar against same-tick Steer+Cancel races", async () => {
+    let rejectSteer!: (reason?: unknown) => void;
+    let resolveSteer!: () => void;
+    const onSteer = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectSteer = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSteer = resolve;
+          }),
+      );
+    const onCancel = vi.fn(async () => "canceled" as const);
+
+    renderWithQuery(
+      <QueuedMessagesBar
+        currentActorId="actor-alice"
+        items={[
+          makeQueuedItem({ message_id: "qmsg-solo", raw_message: "Retry me" }),
+        ]}
+        onCancel={onCancel}
+        onSteer={onSteer}
+      />,
+    );
+
+    const steerBtn = screen.getByTestId("queued-message-steer-qmsg-solo");
+    const cancelBtn = screen.getByTestId("queued-message-cancel-qmsg-solo");
+
+    // Same-tick Steer + Steer + Cancel calls only the first Steer.
+    steerBtn.click();
+    steerBtn.click();
+    cancelBtn.click();
+    expect(onSteer).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(0);
+
+    // After failure settles, lock releases so retry succeeds cleanly.
+    rejectSteer(new Error("transient"));
+    await waitFor(() => {
+      steerBtn.click();
+      expect(onSteer).toHaveBeenCalledTimes(2);
+    });
+    resolveSteer();
+  });
+
+  it("does not restore room A draft into room B when room switches while cancel invalidations are pending", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const restoreDraft = vi.fn(() => true);
+    let resolveInvalidation!: () => void;
+    let holdInvalidation = false;
+    const origInvalidate = queryClient.invalidateQueries.bind(queryClient);
+    vi.spyOn(queryClient, "invalidateQueries").mockImplementation((...args) => {
+      if (holdInvalidation) {
+        return new Promise<void>((resolve) => {
+          const prev = resolveInvalidation;
+          resolveInvalidation = () => {
+            prev?.();
+            resolve();
+          };
+        });
+      }
+      return origInvalidate(...args);
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/queued-messages",
+      ({ params }) => ({
+        items:
+          params.roomId === "room-a"
+            ? [
+                makeQueuedItem({
+                  message_id: "qmsg-a1",
+                  raw_message: "draft A 1",
+                  room_id: "room-a",
+                }),
+              ]
+            : [],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel",
+      ({ params }) => {
+        holdInvalidation = true;
+        return {
+          canceled_count: 1,
+          message_id: params.messageId ?? "qmsg-a1",
+          status: "canceled" as const,
+        };
+      },
+    );
+
+    const outcomes: string[] = [];
+    function SwitchableCancelHarness({
+      activeRoomId,
+    }: {
+      activeRoomId: string;
+    }) {
+      const queued = useRoomQueuedMessages({
+        client: runtime.client,
+        roomId: activeRoomId,
+        runStatuses: [makeRunStatus({ room_id: activeRoomId })],
+        tenantId: TENANT_ID,
+      });
+      return (
+        <QueuedMessagesBar
+          actionError={queued.actionError}
+          currentActorId="actor-alice"
+          items={queued.visibleItems}
+          onCancel={async (id) => {
+            const outcome = await queued.cancelMessage(id);
+            outcomes.push(outcome);
+            return outcome;
+          }}
+          onDismissError={queued.dismissError}
+          onRestoreDraft={restoreDraft}
+          onSteer={queued.steerMessage}
+          pendingActionByMessageId={queued.pendingActionByMessageId}
+          showTargetAgents
+        />
+      );
+    }
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <SwitchableCancelHarness activeRoomId="room-a" />
+      </QueryClientProvider>,
+    );
+
+    const cancelBtn = await screen.findByTestId(
+      "queued-message-cancel-qmsg-a1",
+    );
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(holdInvalidation).toBe(true));
+
+    // Switch room in-place while post-cancel query invalidations are still pending.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <SwitchableCancelHarness activeRoomId="room-b" />
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      resolveInvalidation();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(outcomes).toEqual(["stale_room"]));
+    expect(restoreDraft).not.toHaveBeenCalled();
+  });
 });
