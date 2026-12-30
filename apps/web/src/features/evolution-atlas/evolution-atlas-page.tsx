@@ -74,7 +74,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "standalone-gateway-theme-airgap-sync-v0166";
+const DEFAULT_SELECTED_NODE_ID = "self-hosted-models-reuse-vlm-recovery-v017";
 
 interface DesktopVersionHost {
   readonly version?: string;

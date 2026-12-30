@@ -9,6 +9,7 @@ import type {
 } from "./evolution-manifest-types";
 
 import { EVOLUTION_NODES_V016_PATCHES } from "./evolution-milestones-v016-patches";
+import { EVOLUTION_NODES_V017 } from "./evolution-milestones-v017";
 
 export * from "./evolution-manifest-types";
 
@@ -22,28 +23,31 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   firstForkPr: 4,
   firstForkCommit: "28df5e91",
   firstForkDate: "2026-11-13",
-  // Snapshot of v0.16.6 at 7f5659efd (2026-12-29), scoped strictly to v0.16.6's
-  // git ancestry (v0.16.4 [c07a2d676] -> 549ebf8b0 -> v0.16.5 [1884c3513, PR #3129
-  // branch tip] -> v0.16.6 [7f5659efd, PR #3177 branch tip]); excludes non-ancestor
-  // main commits, DB migrations in v0.16.4..main, the main merge commits d083e8a73
-  // (#3129) and ef385688d (#3177), and this Evolution Atlas PR.
-  // forkExclusiveCommits: full-history `git rev-list --count 51527e474..v0.16.6`
-  // and canonical GitHub API `gh api repos/oldwinter/linger/compare/51527e474...v0.16.6 --jq '.ahead_by'`
-  // both equal 3406 (3403 + 2 + 1; full history, since shallow clones truncate before the merge base).
-  // formalReleases: `git tag -l 'v*' | wc -l` = 42 (non-draft, non-prerelease releases = 42).
-  // upstreamSyncs: `git log --merges --oneline v0.16.4..v0.16.6` = 0 (stays 151).
-  // evolutionDays: inclusive calendar days from 2026-11-13 through 2026-12-29 = 47.
-  // mergedPrs: 1894 (v0.16.4 ancestry baseline) + 2 merged PRs represented in
-  // v0.16.4..v0.16.6 ancestry (PR #3129 for v0.16.5 and PR #3177 for v0.16.6; both
-  // tags point directly to their PR branch tip commits rather than main merge
-  // commits, so non-ancestor PRs merged on main are excluded) = 1896.
-  latestReleaseTag: "v0.16.6",
-  latestReleaseDate: "2026-12-29",
-  forkExclusiveCommits: 3406,
-  formalReleases: 42,
-  upstreamSyncs: 151,
-  evolutionDays: 47,
-  mergedPrs: 1896,
+  // Snapshot of v0.17.0 at f24e0d721ca5971084d5dfe28771b2a65b1399d2 (2026-12-31,
+  // PR #3421), excluding post-tag main commits and this Evolution Atlas PR.
+  // forkExclusiveCommits: canonical GitHub API
+  // `gh api repos/oldwinter/linger/compare/3b819d702...v0.17.0 --jq '.ahead_by'`
+  // and full-history `git rev-list --count 3b819d702..v0.17.0` both equal 3630
+  // (= 3406 at v0.16.6 + 224 via `git rev-list --count v0.16.6..v0.17.0 ^3b819d702`;
+  // `compare/51527e474...v0.17.0` is 3643 because it includes the 13 upstream commits
+  // in `51527e474..3b819d702` brought in by PR #2866).
+  // formalReleases: `git tag -l 'v*' | wc -l` = 43 and GitHub non-draft
+  // non-prerelease releases = 43 (42 + v0.17.0).
+  // upstreamSyncs: 151 + 1 = 152 (PR #2866 at 8480fd887 merging upstream 3b819d702).
+  // evolutionDays: inclusive calendar days from 2026-11-13 through 2026-12-31 = 49.
+  // mergedPrs: canonical GitHub Search API
+  // `gh api "search/issues?q=repo:oldwinter/linger+is:pr+is:merged+merged:<=2026-12-30T20:23:52Z" --jq '.total_count'`
+  // anchored to PR #3421 mergedAt = 2089 (= 1894 at v0.16.4 + 195 unique merged PRs
+  // across 196 first-parent commits in v0.16.4..v0.17.0 [PR #3128 squashed twice];
+  // equivalently 1896 at v0.16.6 + 193 net-new PRs, avoiding double-counting PR #3129
+  // and PR #3177 already counted in v0.16.6).
+  latestReleaseTag: "v0.17.0",
+  latestReleaseDate: "2026-12-31",
+  forkExclusiveCommits: 3630,
+  formalReleases: 43,
+  upstreamSyncs: 152,
+  evolutionDays: 49,
+  mergedPrs: 2089,
 };
 
 export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
@@ -143,6 +147,12 @@ export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
     epochId: "craft",
     versionMatch: "v0.16",
     focusNodeId: "standalone-gateway-theme-airgap-sync-v0166",
+  },
+  {
+    label: "v0.17.0",
+    epochId: "craft",
+    versionMatch: "v0.17",
+    focusNodeId: "self-hosted-models-reuse-vlm-recovery-v017",
   },
 ];
 
@@ -373,8 +383,8 @@ export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
   {
     id: "craft",
     numeral: "IV",
-    versionSpan: "v0.4.2 – v0.16.6",
-    dateSpan: "2026-12-12 – 12-29",
+    versionSpan: "v0.4.2 – v0.17.0",
+    dateSpan: "2026-12-12 – 12-31",
   },
   {
     id: "horizon",
@@ -3209,7 +3219,10 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     },
   },
 
-  ...EVOLUTION_NODES_V016_PATCHES,
+  ...EVOLUTION_NODES_V016_PATCHES.map((node) =>
+    node.recentDelta ? { ...node, recentDelta: false } : node,
+  ),
+  ...EVOLUTION_NODES_V017,
 ];
 
 export const NODE_BY_ID: Readonly<Record<string, EvolutionNodeDefinition>> =
