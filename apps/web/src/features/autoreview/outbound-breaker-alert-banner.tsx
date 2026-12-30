@@ -9,28 +9,12 @@ import { formatDateTime, parseValidTimestamp } from "@/lib/date-format";
 
 import {
   type AutoReviewBreakerAlert,
+  isExplicitDenialAlert,
+  isHaltedBreakerAlert,
+  isResumableBreakerAlert,
   sanitizeAutoReviewBreakerAlerts,
 } from "./api";
 import { outboundBreakerAlertMessages as m } from "./outbound-breaker-alert.messages";
-
-function isExplicitDenial(alert: AutoReviewBreakerAlert): boolean {
-  return (
-    alert.kind === "explicit_denial" ||
-    alert.reason === "explicit_denial" ||
-    (alert.state === "halted" &&
-      (alert.last_status_code === 401 || alert.last_status_code === 403))
-  );
-}
-
-function isHalted(alert: AutoReviewBreakerAlert): boolean {
-  return (
-    isExplicitDenial(alert) ||
-    alert.state === "halted" ||
-    alert.kind === "transient_halt" ||
-    alert.reason === "transient_limit" ||
-    Boolean(alert.manual_resume_required)
-  );
-}
 
 function formatRemaining(seconds: number, locale: string): string {
   const wholeSeconds = Math.max(0, Math.ceil(seconds));
@@ -53,12 +37,18 @@ function formatRemaining(seconds: number, locale: string): string {
   return minutes > 0 ? `${minutes}m ${rest}s` : `${rest}s`;
 }
 
+function resolveCooldownTimestamp(alert: AutoReviewBreakerAlert): Date | null {
+  return (
+    parseValidTimestamp(alert.retry_after_until) ??
+    parseValidTimestamp(alert.cooldown_until)
+  );
+}
+
 function remainingText(
-  until: string,
+  timestamp: Date | null,
   now: number,
   locale: string,
 ): string | null {
-  const timestamp = parseValidTimestamp(until);
   if (timestamp === null || timestamp.getTime() <= now) return null;
   return formatRemaining((timestamp.getTime() - now) / 1000, locale);
 }
@@ -82,18 +72,48 @@ export function OutboundBreakerAlertBanner({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const safeAlerts = sanitizeAutoReviewBreakerAlerts(alerts);
-  const hasCooldown = safeAlerts.some((alert) => !isHalted(alert));
-  const resumableAlerts = safeAlerts.filter(
-    (alert) => isHalted(alert) && alert.can_manual_reset !== false,
-  );
+
+  const resumableTargets: string[] = [];
+  const seenResumableTargets = new Set<string>();
+  const targetCounts = new Map<string, number>();
+  let maxActiveCooldownMs = 0;
+
+  for (const alert of safeAlerts) {
+    targetCounts.set(alert.target, (targetCounts.get(alert.target) ?? 0) + 1);
+    if (isResumableBreakerAlert(alert)) {
+      if (!seenResumableTargets.has(alert.target)) {
+        seenResumableTargets.add(alert.target);
+        resumableTargets.push(alert.target);
+      }
+      continue;
+    }
+    if (!isHaltedBreakerAlert(alert)) {
+      const ts = resolveCooldownTimestamp(alert);
+      if (ts !== null && ts.getTime() > maxActiveCooldownMs) {
+        maxActiveCooldownMs = ts.getTime();
+      }
+    }
+  }
+
   const [now, setNow] = useState(() => Date.now());
+  const hasActiveCountdown = maxActiveCooldownMs > now;
 
   useEffect(() => {
-    if (!hasCooldown) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    if (!hasActiveCountdown) return;
+    const initialNow = Date.now();
+    if (initialNow >= maxActiveCooldownMs) {
+      setNow(initialNow);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= maxActiveCooldownMs) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, [hasCooldown]);
+  }, [hasActiveCountdown, maxActiveCooldownMs]);
 
   if (safeAlerts.length === 0) return null;
 
@@ -109,14 +129,12 @@ export function OutboundBreakerAlertBanner({
           <Icon className="shrink-0" icon={ShieldAlertIcon} size={16} />
           <span>{t(m.heading)}</span>
         </div>
-        {resumableAlerts.length > 1 ? (
+        {resumableTargets.length > 1 ? (
           <Button
             data-testid="breaker-reset-all-button"
             data-voice-risk="confirm"
             disabled={isResetting}
-            onClick={() =>
-              onResetAll(resumableAlerts.map((alert) => alert.target))
-            }
+            onClick={() => onResetAll(resumableTargets)}
             size="compact"
             tone="secondary"
           >
@@ -137,19 +155,14 @@ export function OutboundBreakerAlertBanner({
 
       <ul className="flex flex-col gap-2">
         {safeAlerts.map((alert) => {
-          const explicitDenial = isExplicitDenial(alert);
-          const halted = isHalted(alert);
-          const until =
-            (typeof alert.retry_after_until === "string" &&
-              alert.retry_after_until) ||
-            (typeof alert.cooldown_until === "string" &&
-              alert.cooldown_until) ||
-            "";
-          const parsedUntil = parseValidTimestamp(until);
+          const explicitDenial = isExplicitDenialAlert(alert);
+          const halted = isHaltedBreakerAlert(alert);
+          const resumable = isResumableBreakerAlert(alert);
+          const parsedUntil = resolveCooldownTimestamp(alert);
           const formattedUntil = parsedUntil
             ? formatDateTime(parsedUntil, undefined, locale)
             : "";
-          const remaining = remainingText(until, now, locale);
+          const remaining = remainingText(parsedUntil, now, locale);
           const title = explicitDenial
             ? t(m.explicitDenialTitle, { target: alert.target })
             : halted
@@ -160,13 +173,27 @@ export function OutboundBreakerAlertBanner({
             : halted
               ? t(m.temporaryHaltBody)
               : t(m.cooldownBody);
+          const sourceKey = alert.source ?? "daemon";
+          const duplicateTarget = (targetCounts.get(alert.target) ?? 0) > 1;
+          const rowTestId = duplicateTarget
+            ? `breaker-alert-${sourceKey}-${alert.target}`
+            : `breaker-alert-${alert.target}`;
+          const resetTestId = duplicateTarget
+            ? `breaker-reset-${sourceKey}-${alert.target}`
+            : `breaker-reset-${alert.target}`;
+          const resetAriaLabel = duplicateTarget
+            ? `${t(m.manualResumeAction)}: ${alert.target} (${sourceKey})`
+            : `${t(m.manualResumeAction)}: ${alert.target}`;
+
           return (
             <li
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-app-danger-border/60 bg-app-surface px-3 py-2.5 text-xs"
-              data-testid={`breaker-alert-${alert.target}`}
-              key={`${alert.source ?? "daemon"}:${alert.target}`}
+              className="flex flex-col items-start gap-2.5 rounded-xl border border-app-danger-border/60 bg-app-surface px-3 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+              data-breaker-source={sourceKey}
+              data-breaker-target={alert.target}
+              data-testid={rowTestId}
+              key={JSON.stringify([sourceKey, alert.target])}
             >
-              <div className="min-w-0 flex-1">
+              <div className="w-full min-w-0 sm:flex-1">
                 <p className="font-medium text-app-ink [overflow-wrap:anywhere]">
                   {title}
                 </p>
@@ -184,9 +211,11 @@ export function OutboundBreakerAlertBanner({
                   </p>
                 ) : null}
               </div>
-              {halted && alert.can_manual_reset !== false ? (
+              {resumable ? (
                 <Button
-                  data-testid={`breaker-reset-${alert.target}`}
+                  aria-label={resetAriaLabel}
+                  className="shrink-0 self-start sm:self-center"
+                  data-testid={resetTestId}
                   data-voice-risk="confirm"
                   disabled={isResetting}
                   onClick={() => onResetTarget(alert.target)}

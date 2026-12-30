@@ -33,7 +33,10 @@ import { useT } from "@/i18n/use-translation";
 import { AirlockDryRunTester } from "./airlock-dry-run-tester";
 import { AutoreviewConsoleSection } from "@/features/autoreview/autoreview-console-section";
 import { OutboundBreakerAlertHost } from "@/features/autoreview/outbound-breaker-alert-host";
-import { autoreviewOverviewQueryKey } from "@/features/autoreview/queries";
+import {
+  autoreviewOverviewQueryKey,
+  getAutoreviewSourceId,
+} from "@/features/autoreview/queries";
 import {
   createPrivacyRouterClient,
   type DecisionChoice,
@@ -108,8 +111,9 @@ export function PrivacyRouterPage({
   });
 
   const tenantId = activeComputer.tenantId ?? "default";
+  const realComputerId = activeComputer.computerId;
   const computerId =
-    activeComputer.computerId ?? (clientOverride ? "injected" : undefined);
+    realComputerId ?? (clientOverride ? "injected" : undefined);
   const queryComputerScope = computerId ?? "";
 
   const client = useMemo(
@@ -398,11 +402,13 @@ export function PrivacyRouterPage({
               setMutationError(null);
               setDecisionNotice(null);
               void overviewQuery.refetch();
-              if (teamHubRuntime && resolvedTenantId && computerId) {
+              if (teamHubRuntime && resolvedTenantId && realComputerId) {
                 void queryClient.invalidateQueries({
+                  exact: true,
                   queryKey: autoreviewOverviewQueryKey(
                     resolvedTenantId,
-                    computerId,
+                    realComputerId,
+                    getAutoreviewSourceId(teamHubRuntime.client),
                   ),
                 });
               }
@@ -439,6 +445,13 @@ export function PrivacyRouterPage({
 
       {mutationError ? (
         <FormFeedback tone="danger">{mutationError}</FormFeedback>
+      ) : null}
+
+      {teamHubRuntime && resolvedTenantId && realComputerId ? (
+        <OutboundBreakerAlertHost
+          computerId={realComputerId}
+          tenantId={resolvedTenantId}
+        />
       ) : null}
 
       {activeComputer.isLoading || (computerId && overviewQuery.isLoading) ? (
@@ -591,13 +604,6 @@ export function PrivacyRouterPage({
             sessionAudit={overview.session_audit}
           />
 
-          {teamHubRuntime && resolvedTenantId && computerId ? (
-            <OutboundBreakerAlertHost
-              computerId={computerId}
-              tenantId={resolvedTenantId}
-            />
-          ) : null}
-
           {!isEveryday ? (
             <>
               <details
@@ -622,10 +628,9 @@ export function PrivacyRouterPage({
                     policy={overview.policy}
                   />
 
-                  {teamHubRuntime && resolvedTenantId && computerId ? (
+                  {teamHubRuntime && resolvedTenantId && realComputerId ? (
                     <AutoreviewConsoleSection
-                      computerId={computerId}
-                      key={`autoreview:${resolvedTenantId}:${computerId}`}
+                      computerId={realComputerId}
                       showBreakerAlerts={false}
                       tenantId={resolvedTenantId}
                     />

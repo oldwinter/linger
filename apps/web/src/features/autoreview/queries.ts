@@ -6,7 +6,13 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 
 import {
   TeamHubError,
@@ -17,53 +23,253 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  type AutoReviewBreakerAlert,
   type AutoReviewClient,
   type AutoReviewOverviewResponse,
   createAutoReviewClient,
+  isResumableBreakerAlert,
   normalizeAutoReviewOverview,
+  normalizeBreakerTarget,
   sanitizeAutoReviewBreakerAlerts,
 } from "./api";
 import { autoreviewMessages as m } from "./autoreview.messages";
 
-const BATCH_LOCK_KEY = "__batch__";
-const inFlightLocksByQueryClient = new WeakMap<
+export type AutoReviewErrorContext =
+  | "default"
+  | "dry_run"
+  | "overview"
+  | "reset";
+
+interface BreakerSnapshot {
+  readonly batchPending: boolean;
+  readonly isResetting: boolean;
+  readonly pendingTargets: ReadonlySet<string>;
+  readonly resetError: string | null;
+}
+
+interface AuthoritativeAlertsRecord {
+  readonly alerts: readonly AutoReviewBreakerAlert[];
+  readonly seq: number;
+}
+
+interface ScopeRuntime {
+  activeWrites: number;
+  batchPending: boolean;
+  lastAuthoritativeAlerts: AuthoritativeAlertsRecord | null;
+  listeners: Set<() => void>;
+  pendingTargets: Set<string>;
+  resetError: string | null;
+  snapshot: BreakerSnapshot;
+  writeQueue: Promise<void>;
+  writeSeq: number;
+}
+
+interface HookLifecycleToken {
+  active: boolean;
+}
+
+const EMPTY_TARGET_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_BREAKER_SNAPSHOT: BreakerSnapshot = Object.freeze({
+  batchPending: false,
+  isResetting: false,
+  pendingTargets: EMPTY_TARGET_SET,
+  resetError: null,
+});
+
+let nextSourceId = 1;
+const sourceIds = new WeakMap<object, number>();
+const runtimeStoresByQueryClient = new WeakMap<
   QueryClient,
-  Map<string, Set<string>>
+  Map<string, ScopeRuntime>
 >();
 
-function getQueryClientLockMap(
-  queryClient: QueryClient,
-): Map<string, Set<string>> {
-  let map = inFlightLocksByQueryClient.get(queryClient);
-  if (!map) {
-    map = new Map<string, Set<string>>();
-    inFlightLocksByQueryClient.set(queryClient, map);
+/**
+ * Assigns a stable monotonic ID to a data-source object (`TeamHubClient` or
+ * injected `AutoReviewClient`) without strong retention so shared runtimes
+ * deduplicate queries while distinct injected clients stay isolated.
+ */
+export function getAutoreviewSourceId(
+  source: object | null | undefined,
+): string {
+  if (!source) return "none";
+  let id = sourceIds.get(source);
+  if (id === undefined) {
+    id = nextSourceId;
+    nextSourceId += 1;
+    sourceIds.set(source, id);
   }
-  return map;
+  return `src-${id}`;
+}
+
+export function buildAutoreviewScopeKey(
+  sourceId: string,
+  tenantId: string,
+  computerId: string,
+): string {
+  return JSON.stringify([sourceId, tenantId, computerId]);
 }
 
 export function autoreviewOverviewQueryKey(
   tenantId: string,
   computerId: string,
+  sourceId = "default",
 ) {
-  return ["autoreview", "overview", tenantId, computerId] as const;
+  return ["autoreview", "overview", sourceId, tenantId, computerId] as const;
+}
+
+function getQueryClientStore(
+  queryClient: QueryClient,
+): Map<string, ScopeRuntime> {
+  let map = runtimeStoresByQueryClient.get(queryClient);
+  if (!map) {
+    map = new Map<string, ScopeRuntime>();
+    runtimeStoresByQueryClient.set(queryClient, map);
+  }
+  return map;
+}
+
+function getExistingScopeRuntime(
+  queryClient: QueryClient,
+  scopeKey: string,
+): ScopeRuntime | undefined {
+  return runtimeStoresByQueryClient.get(queryClient)?.get(scopeKey);
+}
+
+function getOrCreateScopeRuntime(
+  queryClient: QueryClient,
+  scopeKey: string,
+): ScopeRuntime {
+  const store = getQueryClientStore(queryClient);
+  let runtime = store.get(scopeKey);
+  if (!runtime) {
+    runtime = {
+      activeWrites: 0,
+      batchPending: false,
+      lastAuthoritativeAlerts: null,
+      listeners: new Set<() => void>(),
+      pendingTargets: new Set<string>(),
+      resetError: null,
+      snapshot: EMPTY_BREAKER_SNAPSHOT,
+      writeQueue: Promise.resolve(),
+      writeSeq: 0,
+    };
+    store.set(scopeKey, runtime);
+  }
+  return runtime;
+}
+
+function publishScopeSnapshot(runtime: ScopeRuntime): void {
+  const isResetting =
+    runtime.activeWrites > 0 ||
+    runtime.batchPending ||
+    runtime.pendingTargets.size > 0;
+  runtime.snapshot = Object.freeze({
+    batchPending: runtime.batchPending,
+    isResetting,
+    pendingTargets:
+      runtime.pendingTargets.size > 0
+        ? new Set(runtime.pendingTargets)
+        : EMPTY_TARGET_SET,
+    resetError: runtime.resetError,
+  });
+  for (const listener of runtime.listeners) {
+    listener();
+  }
+}
+
+function subscribeScopeRuntime(
+  queryClient: QueryClient,
+  scopeKey: string,
+  listener: () => void,
+): () => void {
+  const runtime = getOrCreateScopeRuntime(queryClient, scopeKey);
+  runtime.listeners.add(listener);
+  return () => {
+    runtime.listeners.delete(listener);
+  };
+}
+
+function getScopeSnapshot(
+  queryClient: QueryClient,
+  scopeKey: string,
+): BreakerSnapshot {
+  return (
+    getExistingScopeRuntime(queryClient, scopeKey)?.snapshot ??
+    EMPTY_BREAKER_SNAPSHOT
+  );
+}
+
+export function getAutoreviewScopeWriteSeq(
+  queryClient: QueryClient,
+  scopeKey: string,
+): number {
+  return getExistingScopeRuntime(queryClient, scopeKey)?.writeSeq ?? 0;
+}
+
+export function getLatestAuthoritativeBreakerAlerts(
+  queryClient: QueryClient,
+  scopeKey: string,
+  afterSeq: number,
+): readonly AutoReviewBreakerAlert[] | undefined {
+  const record = getExistingScopeRuntime(
+    queryClient,
+    scopeKey,
+  )?.lastAuthoritativeAlerts;
+  if (!record || record.seq <= afterSeq) return undefined;
+  return record.alerts;
 }
 
 export function autoreviewOverviewQueryOptions(
+  queryClient: QueryClient,
   client: AutoReviewClient,
   tenantId: string,
   computerId: string,
+  sourceId: string,
 ) {
+  const queryKey = autoreviewOverviewQueryKey(tenantId, computerId, sourceId);
+  const scopeKey = buildAutoreviewScopeKey(sourceId, tenantId, computerId);
   return queryOptions({
-    queryFn: () => client.getOverview(),
-    queryKey: autoreviewOverviewQueryKey(tenantId, computerId),
+    queryFn: async ({ signal }) => {
+      const startSeq = getAutoreviewScopeWriteSeq(queryClient, scopeKey);
+      const fetched = normalizeAutoReviewOverview(
+        await client.getOverview({ signal }),
+      );
+      const currentSeq = getAutoreviewScopeWriteSeq(queryClient, scopeKey);
+      if (currentSeq !== startSeq) {
+        const authoritative = getLatestAuthoritativeBreakerAlerts(
+          queryClient,
+          scopeKey,
+          startSeq,
+        );
+        if (authoritative !== undefined) {
+          return {
+            ...fetched,
+            circuit_breaker_alerts: [...authoritative],
+          };
+        }
+        const cached =
+          queryClient.getQueryData<AutoReviewOverviewResponse>(queryKey);
+        if (cached) {
+          return {
+            ...fetched,
+            circuit_breaker_alerts: cached.circuit_breaker_alerts,
+          };
+        }
+      }
+      return fetched;
+    },
+    queryKey,
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 2_000,
   });
 }
 
-export function formatAutoReviewError(err: unknown, t: Translate): string {
+export function formatAutoReviewError(
+  err: unknown,
+  t: Translate,
+  context: AutoReviewErrorContext = "default",
+): string {
   if (err instanceof TeamHubTransportError) {
     return t(m.errorNetworkUnreachable);
   }
@@ -97,7 +303,9 @@ export function formatAutoReviewError(err: unknown, t: Translate): string {
         return t(m.errorForbidden);
       case "SERVICE_UNAVAILABLE":
       case "BAD_GATEWAY":
-        return t(m.errorEvaluateFailed);
+        if (context === "dry_run") return t(m.errorEvaluateFailed);
+        if (context === "overview") return t(m.loadFailed);
+        return t(m.errorGeneric);
       default:
         return err.message || t(m.errorGeneric);
     }
@@ -105,16 +313,49 @@ export function formatAutoReviewError(err: unknown, t: Translate): string {
   return errorMessage(err) || t(m.errorGeneric);
 }
 
-export function useAutoreviewClient(
+export interface AutoreviewScope {
+  readonly client: AutoReviewClient | null;
+  readonly queryKey: ReturnType<typeof autoreviewOverviewQueryKey>;
+  readonly scopeKey: string;
+  readonly sourceId: string;
+}
+
+export function useAutoreviewScope(
   tenantId: string,
   computerId: string,
   clientOverride?: AutoReviewClient,
-): AutoReviewClient | null {
+): AutoreviewScope {
   const teamHubRuntime = useOptionalTeamHubRuntime();
   return useMemo(() => {
-    if (clientOverride) return clientOverride;
-    if (!teamHubRuntime || !tenantId || !computerId) return null;
-    return createAutoReviewClient(teamHubRuntime.client, tenantId, computerId);
+    if (clientOverride) {
+      const sourceId = getAutoreviewSourceId(clientOverride);
+      return {
+        client: clientOverride,
+        queryKey: autoreviewOverviewQueryKey(tenantId, computerId, sourceId),
+        scopeKey: buildAutoreviewScopeKey(sourceId, tenantId, computerId),
+        sourceId,
+      };
+    }
+    if (!teamHubRuntime || !tenantId || !computerId) {
+      const sourceId = "none";
+      return {
+        client: null,
+        queryKey: autoreviewOverviewQueryKey(tenantId, computerId, sourceId),
+        scopeKey: buildAutoreviewScopeKey(sourceId, tenantId, computerId),
+        sourceId,
+      };
+    }
+    const sourceId = getAutoreviewSourceId(teamHubRuntime.client);
+    return {
+      client: createAutoReviewClient(
+        teamHubRuntime.client,
+        tenantId,
+        computerId,
+      ),
+      queryKey: autoreviewOverviewQueryKey(tenantId, computerId, sourceId),
+      scopeKey: buildAutoreviewScopeKey(sourceId, tenantId, computerId),
+      sourceId,
+    };
   }, [clientOverride, computerId, teamHubRuntime, tenantId]);
 }
 
@@ -122,13 +363,21 @@ export function useAutoreviewOverview(
   client: AutoReviewClient | null,
   tenantId: string,
   computerId: string,
+  sourceId: string,
 ) {
+  const queryClient = useQueryClient();
   const query = useQuery(
-    client && tenantId && computerId
-      ? autoreviewOverviewQueryOptions(client, tenantId, computerId)
+    client
+      ? autoreviewOverviewQueryOptions(
+          queryClient,
+          client,
+          tenantId,
+          computerId,
+          sourceId,
+        )
       : {
           queryFn: skipToken,
-          queryKey: autoreviewOverviewQueryKey(tenantId, computerId),
+          queryKey: autoreviewOverviewQueryKey(tenantId, computerId, sourceId),
         },
   );
 
@@ -147,6 +396,7 @@ export interface UseResetOutboundBreakerOptions {
   readonly client: AutoReviewClient | null;
   readonly tenantId: string;
   readonly computerId: string;
+  readonly sourceId: string;
   readonly onResetError?: () => void;
   readonly onSuccessNotice?: (message: string) => void;
 }
@@ -158,227 +408,286 @@ export interface ResetOutboundBreakerState {
   readonly resetTarget: (target: string) => void;
 }
 
-interface ScopedResetError {
-  readonly scope: string;
-  readonly message: string;
+function applyResetResponse(
+  queryClient: QueryClient,
+  runtime: ScopeRuntime,
+  capturedQueryKey: ReturnType<typeof autoreviewOverviewQueryKey>,
+  circuitBreakerAlerts: unknown,
+): AutoReviewBreakerAlert[] | undefined {
+  if (!Array.isArray(circuitBreakerAlerts)) return undefined;
+  const nextAlerts = sanitizeAutoReviewBreakerAlerts(circuitBreakerAlerts);
+  runtime.lastAuthoritativeAlerts = {
+    alerts: nextAlerts,
+    seq: runtime.writeSeq,
+  };
+  queryClient.setQueryData<AutoReviewOverviewResponse>(
+    capturedQueryKey,
+    (current) =>
+      current ? { ...current, circuit_breaker_alerts: nextAlerts } : current,
+  );
+  return nextAlerts;
 }
 
 /**
- * Coordinates single and batch manual outbound breaker resets scoped to a
- * `(tenantId, computerId)` pair, preventing synchronous double-click duplicate
- * POSTs and isolating stale responses or errors across computer switches and
- * unmounts.
+ * Coordinates single and batch manual outbound breaker resets through a
+ * `QueryClient`-scoped shared runtime store, synchronizing observable pending
+ * and error state across dual consumers and remounts, serializing conflicting
+ * per-scope writes, cancelling stale overview reads, and halting pending batch
+ * steps synchronously on scope change or unmount.
  */
 export function useResetOutboundBreaker({
   client,
   computerId,
   onResetError,
   onSuccessNotice,
+  sourceId,
   tenantId,
 }: UseResetOutboundBreakerOptions): ResetOutboundBreakerState {
   const t = useT();
   const queryClient = useQueryClient();
-  const scopeKey = `${tenantId}:${computerId}`;
+  const scopeKey = buildAutoreviewScopeKey(sourceId, tenantId, computerId);
 
-  const mountedRef = useRef(true);
-  const activeScopeRef = useRef(scopeKey);
-  const [resetErrorState, setResetErrorState] =
-    useState<ScopedResetError | null>(null);
-  const [pendingCountByScope, setPendingCountByScope] = useState<
-    Readonly<Record<string, number>>
-  >({});
+  const lifecycleTokenRef = useRef<HookLifecycleToken>({ active: true });
+  const tRef = useRef(t);
+  const onResetErrorRef = useRef(onResetError);
+  const onSuccessNoticeRef = useRef(onSuccessNotice);
 
-  useEffect(() => {
-    mountedRef.current = true;
+  useLayoutEffect(() => {
+    tRef.current = t;
+    onResetErrorRef.current = onResetError;
+    onSuccessNoticeRef.current = onSuccessNotice;
+  }, [onResetError, onSuccessNotice, t]);
+
+  useLayoutEffect(() => {
+    const token: HookLifecycleToken = { active: true };
+    lifecycleTokenRef.current = token;
     return () => {
-      mountedRef.current = false;
+      token.active = false;
     };
-  }, []);
-
-  useEffect(() => {
-    activeScopeRef.current = scopeKey;
   }, [scopeKey]);
 
-  function adjustPending(targetScope: string, delta: number) {
-    if (!mountedRef.current) return;
-    setPendingCountByScope((prev) => {
-      const current = prev[targetScope] ?? 0;
-      const nextCount = Math.max(0, current + delta);
-      if (nextCount === current) return prev;
-      if (nextCount === 0) {
-        const next = { ...prev };
-        delete next[targetScope];
-        return next;
-      }
-      return { ...prev, [targetScope]: nextCount };
-    });
-  }
-
-  function applyResetResponse(
-    capturedQueryKey: ReturnType<typeof autoreviewOverviewQueryKey>,
-    circuitBreakerAlerts: unknown,
-  ) {
-    if (!Array.isArray(circuitBreakerAlerts)) return;
-    const nextAlerts = sanitizeAutoReviewBreakerAlerts(circuitBreakerAlerts);
-    queryClient.setQueryData<AutoReviewOverviewResponse>(
-      capturedQueryKey,
-      (current) =>
-        current ? { ...current, circuit_breaker_alerts: nextAlerts } : current,
-    );
-  }
-
-  function getOrCreateScopeLocks(targetScope: string): Set<string> {
-    const lockMap = getQueryClientLockMap(queryClient);
-    let locks = lockMap.get(targetScope);
-    if (!locks) {
-      locks = new Set<string>();
-      lockMap.set(targetScope, locks);
-    }
-    return locks;
-  }
-
-  function releaseScopeLock(targetScope: string, key: string) {
-    const lockMap = getQueryClientLockMap(queryClient);
-    const locks = lockMap.get(targetScope);
-    if (!locks) return;
-    locks.delete(key);
-    if (locks.size === 0) {
-      lockMap.delete(targetScope);
-    }
-  }
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeScopeRuntime(queryClient, scopeKey, onStoreChange),
+    [queryClient, scopeKey],
+  );
+  const getSnapshot = useCallback(
+    () => getScopeSnapshot(queryClient, scopeKey),
+    [queryClient, scopeKey],
+  );
+  const snapshot = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    () => EMPTY_BREAKER_SNAPSHOT,
+  );
 
   function resetTarget(rawTarget: string) {
-    const target = typeof rawTarget === "string" ? rawTarget.trim() : "";
-    if (!client || !tenantId || !computerId || !target) return;
+    const target = normalizeBreakerTarget(rawTarget);
+    if (!client || !target) return;
+
+    const capturedToken = lifecycleTokenRef.current;
+    if (!capturedToken.active) return;
 
     const capturedClient = client;
-    const capturedTenantId = tenantId;
-    const capturedComputerId = computerId;
-    const capturedScope = scopeKey;
+    const capturedScopeKey = scopeKey;
     const capturedQueryKey = autoreviewOverviewQueryKey(
-      capturedTenantId,
-      capturedComputerId,
+      tenantId,
+      computerId,
+      sourceId,
     );
+    const runtime = getOrCreateScopeRuntime(queryClient, capturedScopeKey);
 
-    const locks = getOrCreateScopeLocks(capturedScope);
-    if (locks.has(target) || locks.has(BATCH_LOCK_KEY)) return;
-    locks.add(target);
+    if (runtime.batchPending || runtime.pendingTargets.has(target)) return;
+    const queuedBehindOtherWrite = runtime.activeWrites > 0;
 
-    setResetErrorState((prev) => (prev?.scope === capturedScope ? null : prev));
-    adjustPending(capturedScope, 1);
+    runtime.pendingTargets.add(target);
+    runtime.activeWrites += 1;
+    runtime.resetError = null;
+    publishScopeSnapshot(runtime);
 
-    void (async () => {
+    const run = async () => {
       try {
+        if (queuedBehindOtherWrite && !capturedToken.active) return;
+        runtime.writeSeq += 1;
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+        if (queuedBehindOtherWrite && !capturedToken.active) return;
+
         const res = await capturedClient.resetBreaker(target);
-        applyResetResponse(capturedQueryKey, res?.circuit_breaker_alerts);
-        void queryClient.invalidateQueries({ queryKey: capturedQueryKey });
-        if (mountedRef.current && activeScopeRef.current === capturedScope) {
-          setResetErrorState((prev) =>
-            prev?.scope === capturedScope ? null : prev,
+        runtime.writeSeq += 1;
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+        applyResetResponse(
+          queryClient,
+          runtime,
+          capturedQueryKey,
+          res?.circuit_breaker_alerts,
+        );
+        void queryClient.invalidateQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+        runtime.resetError = null;
+
+        const didClear = typeof res?.cleared !== "number" || res.cleared > 0;
+        if (didClear && capturedToken.active) {
+          onSuccessNoticeRef.current?.(
+            tRef.current(m.breakerResetNotice, { target }),
           );
-          onSuccessNotice?.(t(m.breakerResetNotice, { target }));
         }
       } catch (err: unknown) {
-        if (mountedRef.current && activeScopeRef.current === capturedScope) {
-          onResetError?.();
-          setResetErrorState({
-            message: formatAutoReviewError(err, t),
-            scope: capturedScope,
-          });
+        runtime.resetError = formatAutoReviewError(err, tRef.current, "reset");
+        if (capturedToken.active) {
+          onResetErrorRef.current?.();
         }
       } finally {
-        releaseScopeLock(capturedScope, target);
-        adjustPending(capturedScope, -1);
+        runtime.pendingTargets.delete(target);
+        runtime.activeWrites = Math.max(0, runtime.activeWrites - 1);
+        publishScopeSnapshot(runtime);
       }
-    })();
+    };
+
+    runtime.writeQueue = runtime.writeQueue.then(run, run);
   }
 
   function resetAll(rawTargets: readonly string[]) {
-    if (!client || !tenantId || !computerId) return;
+    if (!client) return;
+    const capturedToken = lifecycleTokenRef.current;
+    if (!capturedToken.active) return;
+
     const seen = new Set<string>();
-    const targets: string[] = [];
+    const initialTargets: string[] = [];
     for (const item of rawTargets) {
-      if (typeof item !== "string") continue;
-      const trimmed = item.trim();
-      if (trimmed.length === 0 || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      targets.push(trimmed);
+      const normalized = normalizeBreakerTarget(item);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      initialTargets.push(normalized);
     }
-    if (targets.length === 0) return;
+    if (initialTargets.length === 0) return;
 
     const capturedClient = client;
-    const capturedTenantId = tenantId;
-    const capturedComputerId = computerId;
-    const capturedScope = scopeKey;
+    const capturedScopeKey = scopeKey;
     const capturedQueryKey = autoreviewOverviewQueryKey(
-      capturedTenantId,
-      capturedComputerId,
+      tenantId,
+      computerId,
+      sourceId,
     );
+    const runtime = getOrCreateScopeRuntime(queryClient, capturedScopeKey);
 
-    const locks = getOrCreateScopeLocks(capturedScope);
-    if (locks.size > 0) return;
-    locks.add(BATCH_LOCK_KEY);
-
-    setResetErrorState((prev) => (prev?.scope === capturedScope ? null : prev));
-    adjustPending(capturedScope, 1);
-
-    let clearedAny = false;
-    let lastClearedTarget = "";
-
-    async function runSequential(index: number): Promise<void> {
-      if (
-        index >= targets.length ||
-        !mountedRef.current ||
-        activeScopeRef.current !== capturedScope
-      ) {
-        return;
-      }
-      const target = targets[index]!;
-      const res = await capturedClient.resetBreaker(target);
-      clearedAny = true;
-      lastClearedTarget = target;
-      applyResetResponse(capturedQueryKey, res?.circuit_breaker_alerts);
-      return runSequential(index + 1);
+    if (
+      runtime.batchPending ||
+      runtime.pendingTargets.size > 0 ||
+      runtime.activeWrites > 0
+    ) {
+      return;
     }
 
-    void (async () => {
-      try {
-        await runSequential(0);
-        if (
-          clearedAny &&
-          mountedRef.current &&
-          activeScopeRef.current === capturedScope
-        ) {
-          setResetErrorState((prev) =>
-            prev?.scope === capturedScope ? null : prev,
+    runtime.batchPending = true;
+    runtime.activeWrites += 1;
+    runtime.resetError = null;
+    publishScopeSnapshot(runtime);
+
+    const run = async () => {
+      const attemptedTargets = new Set<string>();
+      let remainingTargets = [...initialTargets];
+      const clearedTargets: string[] = [];
+      let ranAny = false;
+
+      async function runNext(): Promise<void> {
+        if (!capturedToken.active) return;
+        const target = remainingTargets.shift();
+        if (!target) return;
+        if (attemptedTargets.has(target)) {
+          return runNext();
+        }
+        attemptedTargets.add(target);
+
+        runtime.writeSeq += 1;
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+        if (!capturedToken.active) return;
+
+        const res = await capturedClient.resetBreaker(target);
+        ranAny = true;
+        runtime.writeSeq += 1;
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+
+        const hasAuthoritativeAlerts = Array.isArray(
+          res?.circuit_breaker_alerts,
+        );
+        const sanitizedAlerts = hasAuthoritativeAlerts
+          ? applyResetResponse(
+              queryClient,
+              runtime,
+              capturedQueryKey,
+              res.circuit_breaker_alerts,
+            )
+          : undefined;
+
+        const didClear = typeof res?.cleared !== "number" || res.cleared > 0;
+        if (didClear) {
+          clearedTargets.push(target);
+        }
+
+        if (hasAuthoritativeAlerts && sanitizedAlerts) {
+          const stillEligible = new Set<string>();
+          for (const alert of sanitizedAlerts) {
+            if (isResumableBreakerAlert(alert)) {
+              stillEligible.add(alert.target);
+            }
+          }
+          remainingTargets = remainingTargets.filter((candidate) =>
+            stillEligible.has(candidate),
           );
-          onSuccessNotice?.(
-            t(m.breakerResetNotice, { target: lastClearedTarget || "*" }),
+        }
+
+        return runNext();
+      }
+
+      try {
+        await runNext();
+        runtime.resetError = null;
+        if (clearedTargets.length > 0 && capturedToken.active) {
+          onSuccessNoticeRef.current?.(
+            tRef.current(m.breakerResetNotice, {
+              target: clearedTargets.join(", "),
+            }),
           );
         }
       } catch (err: unknown) {
-        if (mountedRef.current && activeScopeRef.current === capturedScope) {
-          onResetError?.();
-          setResetErrorState({
-            message: formatAutoReviewError(err, t),
-            scope: capturedScope,
-          });
+        runtime.resetError = formatAutoReviewError(err, tRef.current, "reset");
+        if (capturedToken.active) {
+          onResetErrorRef.current?.();
         }
       } finally {
-        if (clearedAny) {
-          void queryClient.invalidateQueries({ queryKey: capturedQueryKey });
+        if (ranAny) {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: capturedQueryKey,
+          });
         }
-        releaseScopeLock(capturedScope, BATCH_LOCK_KEY);
-        adjustPending(capturedScope, -1);
+        runtime.batchPending = false;
+        runtime.activeWrites = Math.max(0, runtime.activeWrites - 1);
+        publishScopeSnapshot(runtime);
       }
-    })();
+    };
+
+    runtime.writeQueue = runtime.writeQueue.then(run, run);
   }
 
   return {
-    isResetting: (pendingCountByScope[scopeKey] ?? 0) > 0,
+    isResetting: snapshot.isResetting,
     resetAll,
-    resetError:
-      resetErrorState?.scope === scopeKey ? resetErrorState.message : null,
+    resetError: snapshot.resetError,
     resetTarget,
   };
 }

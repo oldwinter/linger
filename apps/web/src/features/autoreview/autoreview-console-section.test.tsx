@@ -134,6 +134,9 @@ function makeOverview(
 function makeClient(
   overview: AutoReviewOverviewResponse = makeOverview(),
 ): AutoReviewClient {
+  let activeAlerts = Array.isArray(overview.circuit_breaker_alerts)
+    ? [...overview.circuit_breaker_alerts]
+    : [];
   return {
     deleteRule: vi.fn().mockResolvedValue({
       deleted: true,
@@ -157,11 +160,17 @@ function makeClient(
       suggest_auto_allow: false,
     }),
     getOverview: vi.fn().mockResolvedValue(overview),
-    resetBreaker: vi.fn().mockResolvedValue({
-      circuit_breaker_alerts: [],
-      circuit_breaker_targets: [],
-      cleared: 1,
-      target: "resy.com",
+    resetBreaker: vi.fn().mockImplementation(async (target?: string) => {
+      const before = activeAlerts.length;
+      activeAlerts = target
+        ? activeAlerts.filter((alert) => alert?.target !== target)
+        : [];
+      return {
+        circuit_breaker_alerts: activeAlerts,
+        circuit_breaker_targets: [],
+        cleared: Math.max(1, before - activeAlerts.length),
+        target: target ?? "resy.com",
+      };
     }),
     revokeAutonomy: vi.fn().mockResolvedValue({
       autonomy_categories: overview.autonomy_categories,
