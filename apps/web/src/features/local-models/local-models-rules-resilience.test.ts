@@ -206,4 +206,22 @@ describe("local-models Go null slice resilience (#1196)", () => {
       }),
     ).toEqual([]);
   });
+
+  it("skips null model entries instead of throwing while listing host blockers", () => {
+    const valid = localModel({
+      id: "null-neighbor",
+      name: "Null Neighbor",
+      state: "loaded",
+    });
+    const view = {
+      ...labView(),
+      models: [null, modelView(valid)] as never,
+    };
+
+    expect(() => hostBlocker(view)).not.toThrow();
+    expect(hostBlocker(view)).toBeNull();
+    expect(modelEntries(view).map((entry) => entry.model.id)).toEqual([
+      "null-neighbor",
+    ]);
+  });
 });

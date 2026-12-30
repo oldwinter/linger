@@ -191,6 +191,36 @@ describe("AccountMoreDialog", () => {
       gmailButton.parentElement?.querySelector('[data-builtin-logo="gmail"]'),
     ).toBeTruthy();
   });
+
+  it("renders valid connections and apps when the lists contain null entries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const listed = await runtime.client.listExternalConnections();
+    const valid = listed.connections[0]!;
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [null as never, valid],
+    });
+    const apps = await runtime.client.listExternalApps();
+    const validApp =
+      apps.apps.find((app) => app.key === "notion") ?? apps.apps[0]!;
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...apps,
+      apps: [
+        null as never,
+        { key: "x", capabilities: null } as never,
+        validApp,
+      ],
+    });
+
+    renderDialog(runtime);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(
+      await within(dialog).findByText(validApp.display_name),
+    ).toBeVisible();
+    expect(within(dialog).queryByText("broken")).toBeNull();
+  });
 });
 
 function installDesktopOAuth() {
