@@ -295,6 +295,12 @@ SELECT
         WHERE rm.tenant_id = $1::text
           AND rm.actor_id = $2::text
           AND m.tenant_id = $1::text
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+          )
     ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_message_at,
     coalesce((
         SELECT count(*)::bigint
@@ -305,6 +311,12 @@ SELECT
         WHERE rm.tenant_id = $1::text
           AND rm.actor_id = $2::text
           AND m.tenant_id = $1::text
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+          )
     ), 0)::bigint AS room_message_count,
     coalesce((
         SELECT count(*)::bigint

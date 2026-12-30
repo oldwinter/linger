@@ -93,6 +93,12 @@ message_attachments AS MATERIALIZED (
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 ),
 filtered_versions AS MATERIALIZED (
     SELECT
@@ -467,6 +473,12 @@ message_attachments AS MATERIALIZED (
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 ),
 filtered_versions AS MATERIALIZED (
     SELECT
@@ -729,6 +741,12 @@ message_attachments AS MATERIALIZED (
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 ),
 filtered_versions AS MATERIALIZED (
     SELECT
@@ -1089,6 +1107,12 @@ WHERE EXISTS (
     WHERE m.tenant_id = at.tenant_id
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND (
           r.parent_room_id IS NULL
           OR (
@@ -1246,6 +1270,12 @@ matched_hidden AS MATERIALIZED (
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements(m.segments) segment(value)
@@ -1504,6 +1534,12 @@ SELECT EXISTS (
       ON m.tenant_id = at.tenant_id
      AND m.message_kind = 'conversation'
      AND m.attachments <> '[]'::jsonb
+     AND NOT EXISTS (
+         SELECT 1 FROM agent_runtime_inputs withdrawn
+         WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+           AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+           AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+     )
     JOIN rooms r
       ON r.id = m.room_id
      AND r.tenant_id = m.tenant_id
@@ -1650,6 +1686,12 @@ matched_hidden AS MATERIALIZED (
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements(m.segments) segment(value)
@@ -1850,6 +1892,12 @@ message_attachments AS MATERIALIZED (
     WHERE m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 ),
 filtered_versions AS MATERIALIZED (
     SELECT
@@ -2101,6 +2149,12 @@ message_attachments AS MATERIALIZED (
     WHERE m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 ),
 filtered_versions AS MATERIALIZED (
     SELECT
@@ -2377,6 +2431,12 @@ matched_hidden AS MATERIALIZED (
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements(m.segments) segment(value)

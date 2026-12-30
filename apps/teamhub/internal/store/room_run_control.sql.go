@@ -751,6 +751,7 @@ JOIN agent_runtime_inputs input
   ON input.source_message_id = m.id
  AND input.source_kind = 'inbox'
  AND input.status = 'handled'
+ AND (input.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
 JOIN agent_local_run_inputs link
   ON link.context_key = input.context_key
  AND link.input_id = input.input_id

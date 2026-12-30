@@ -1482,12 +1482,32 @@ WHERE thread.id=sqlc.arg(thread_id)::text
             AND root.room_id=thread.parent_room_id
             AND root.tenant_id=thread.tenant_id
             AND root.author_actor_id=membership.actor_id
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=root.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
       ) OR EXISTS (
           SELECT 1
-          FROM thread_room_list_actors listed
-          WHERE listed.thread_room_id=thread.id
-            AND listed.actor_id=membership.actor_id
-            AND listed.tenant_id=thread.tenant_id
+          FROM room_member_states opened
+          WHERE opened.room_id=thread.id
+            AND opened.actor_id=membership.actor_id
+            AND opened.thread_opened_at IS NOT NULL
+      ) OR EXISTS (
+          SELECT 1
+          FROM messages thread_msg
+          WHERE thread_msg.room_id=thread.id
+            AND thread_msg.tenant_id=thread.tenant_id
+            AND thread_msg.message_kind='conversation'
+            AND thread_msg.room_seq IS NOT NULL
+            AND (thread_msg.author_actor_id=membership.actor_id OR (thread_msg.mentioned_actor_ids<>'{}' AND membership.actor_id=ANY(thread_msg.mentioned_actor_ids)))
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=thread_msg.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
       )
   );
 
