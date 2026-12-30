@@ -1103,3 +1103,368 @@ func TestCoreBridgeDemoEdgeStreamAndCancel(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreBridgeDemoReentrantStopFromOnEventDeadlockFree(t *testing.T) {
+	t.Parallel()
+	var (
+		rtMu      sync.Mutex
+		rt        *Runtime
+		evMu      sync.Mutex
+		stopped   bool
+		stopErr   error
+		postStop  []EdgeStreamEventDTO
+		stopOnce  sync.Once
+		stoppedCh = make(chan struct{})
+	)
+
+	host := newBlockingEdgeStreamHost(func(ev EdgeStreamEventDTO) {
+		evMu.Lock()
+		if stopped {
+			postStop = append(postStop, ev)
+		}
+		evMu.Unlock()
+		stopOnce.Do(func() {
+			rtMu.Lock()
+			curRT := rt
+			rtMu.Unlock()
+			err := curRT.Stop()
+			evMu.Lock()
+			stopErr = err
+			stopped = true
+			evMu.Unlock()
+			close(stoppedCh)
+		})
+	})
+
+	cfgJSON, _ := json.Marshal(StartConfig{V: SchemaVersion, DemoMode: true})
+	started, err := Start(cfgJSON, host)
+	if err != nil {
+		t.Fatalf("Start demo: %v", err)
+	}
+	rtMu.Lock()
+	rt = started
+	rtMu.Unlock()
+	defer func() { _ = started.Stop() }()
+
+	startReq, _ := json.Marshal(map[string]any{
+		"v":       SchemaVersion,
+		"type":    "edge.streamOfflineEmergency",
+		"payload": map[string]any{"question": "Stop synchronously from OnEvent"},
+	})
+	if _, err := started.Dispatch(startReq); err != nil {
+		t.Fatalf("Dispatch demo start: %v", err)
+	}
+
+	select {
+	case <-stoppedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock or timeout calling Runtime.Stop() synchronously from demo edge.stream OnEvent")
+	}
+
+	time.Sleep(6 * demoEdgeStreamChunkDelay)
+
+	evMu.Lock()
+	gotErr := stopErr
+	leaked := append([]EdgeStreamEventDTO(nil), postStop...)
+	evMu.Unlock()
+	if gotErr != nil {
+		t.Fatalf("re-entrant Stop returned error: %v", gotErr)
+	}
+	if len(leaked) != 0 {
+		t.Fatalf("expected 0 demo edge.stream events after re-entrant Stop(), got %d: %+v", len(leaked), leaked)
+	}
+	if err := started.Stop(); err != nil {
+		t.Fatalf("second idempotent Stop() failed: %v", err)
+	}
+}
+
+func TestCoreBridgeRealStateReentrantStopFromOnEventDeadlockFree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fakeHub, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	fakeHub.SeedAllFixtures()
+	defer fakeHub.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":          "ok",
+			"backend":         "llama_cpp",
+			"thermal_state":   "nominal",
+			"battery_safe":    true,
+			"memory_limit_mb": 4096,
+			"loaded_models":   []string{string(edgemodel.ModelEdgeChat15B)},
+		})
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{
+					"id":           string(edgemodel.ModelEdgeChat15B),
+					"quantization": "Q4_K_M",
+					"memory_mb":    512,
+					"status":       "loaded",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		for _, tok := range []string{"REAL_DELTA_1 ", "REAL_DELTA_2_DROPPED"} {
+			chunk, _ := json.Marshal(map[string]any{
+				"model":   "qwen2.5-1.5b-instruct",
+				"choices": []map[string]any{{"delta": map[string]any{"content": tok}}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	})
+	bridgeSrv := httptest.NewServer(mux)
+	defer bridgeSrv.Close()
+
+	var (
+		rtMu      sync.Mutex
+		rt        *Runtime
+		evMu      sync.Mutex
+		stopped   bool
+		stopErr   error
+		postStop  []EdgeStreamEventDTO
+		stopOnce  sync.Once
+		stoppedCh = make(chan struct{})
+	)
+	host := newBlockingEdgeStreamHost(func(ev EdgeStreamEventDTO) {
+		evMu.Lock()
+		if stopped {
+			postStop = append(postStop, ev)
+		}
+		evMu.Unlock()
+		if ev.Phase == state.EdgeStreamPhaseDelta {
+			stopOnce.Do(func() {
+				rtMu.Lock()
+				curRT := rt
+				rtMu.Unlock()
+				err := curRT.Stop()
+				evMu.Lock()
+				stopErr = err
+				stopped = true
+				evMu.Unlock()
+				close(stoppedCh)
+			})
+		}
+	})
+
+	cfgJSON, _ := json.Marshal(StartConfig{V: SchemaVersion, DataDir: t.TempDir()})
+	started, err := Start(cfgJSON, host)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	rtMu.Lock()
+	rt = started
+	rtMu.Unlock()
+	defer func() { _ = started.Stop() }()
+
+	if err := started.Store().ConfigurePreviewHost(ctx, fakeHub.URL, fakeHub.ValidToken, fakeHub.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	if err := started.Store().Cache().UpsertMemoryEntries(ctx, "ten_1", []api.PersonalMemoryEntryC2{
+		{ID: "mem_stop", Kind: "daily", Title: "Stop Test", Summary: "Ensure clean lease release.", UpdatedAt: time.Now().UTC()},
+	}); err != nil {
+		t.Fatalf("UpsertMemoryEntries: %v", err)
+	}
+	if err := started.Store().SetEdgeAIPreferences(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           string(edgemodel.BackendLlamaCpp),
+		BridgeURL:         bridgeSrv.URL,
+		MaxMemoryMB:       4096,
+		MinBatteryPercent: 10,
+		ThermalGuard:      "off",
+	}); err != nil {
+		t.Fatalf("SetEdgeAIPreferences: %v", err)
+	}
+	if st := started.Store().ProbeEdgeBridge(ctx); !st.BridgeReachable {
+		t.Fatalf("expected bridge reachable: %+v", st)
+	}
+
+	snap := started.Store().Snapshot()
+	startReq, _ := json.Marshal(map[string]any{
+		"v":                    SchemaVersion,
+		"type":                 "edge.streamOfflineEmergency",
+		"workspace_scope":      snap.WorkspaceScope,
+		"workspace_generation": snap.WorkspaceGeneration,
+		"payload":              map[string]any{"question": "Stop synchronously from real state OnEvent"},
+	})
+	if _, err := started.Dispatch(startReq); err != nil {
+		t.Fatalf("Dispatch start: %v", err)
+	}
+
+	select {
+	case <-stoppedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock or timeout calling Runtime.Stop() synchronously from real state edge.stream OnEvent")
+	}
+
+	if got := started.Store().EdgeModel().ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("expected ReservedMemoryBytes == 0 after re-entrant Stop(), got %d", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	evMu.Lock()
+	gotErr := stopErr
+	leaked := append([]EdgeStreamEventDTO(nil), postStop...)
+	evMu.Unlock()
+	if gotErr != nil {
+		t.Fatalf("re-entrant Stop returned error: %v", gotErr)
+	}
+	if len(leaked) != 0 {
+		t.Fatalf("expected 0 real state edge.stream events after re-entrant Stop(), got %d: %+v", len(leaked), leaked)
+	}
+	if err := started.Stop(); err != nil {
+		t.Fatalf("second idempotent Stop() failed: %v", err)
+	}
+}
+
+func TestCoreBridgeEdgeStreamConcurrentNonReentrantStopDrainsCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fakeHub, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	fakeHub.SeedAllFixtures()
+	defer fakeHub.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":          "ok",
+			"backend":         "llama_cpp",
+			"thermal_state":   "nominal",
+			"battery_safe":    true,
+			"memory_limit_mb": 4096,
+			"loaded_models":   []string{string(edgemodel.ModelEdgeChat15B)},
+		})
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{
+					"id":           string(edgemodel.ModelEdgeChat15B),
+					"quantization": "Q4_K_M",
+					"memory_mb":    512,
+					"status":       "loaded",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for i := 0; ; i++ {
+			chunk, _ := json.Marshal(map[string]any{
+				"model":   "qwen2.5-1.5b-instruct",
+				"choices": []map[string]any{{"delta": map[string]any{"content": fmt.Sprintf("tok_%d ", i)}}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			flusher.Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+	bridgeSrv := httptest.NewServer(mux)
+	defer bridgeSrv.Close()
+
+	host := newEdgeStreamCaptureHost()
+	cfgJSON, _ := json.Marshal(StartConfig{V: SchemaVersion, DataDir: t.TempDir()})
+	rt, err := Start(cfgJSON, host)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	if err := rt.Store().ConfigurePreviewHost(ctx, fakeHub.URL, fakeHub.ValidToken, fakeHub.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	if err := rt.Store().Cache().UpsertMemoryEntries(ctx, "ten_1", []api.PersonalMemoryEntryC2{
+		{ID: "mem_conc", Kind: "daily", Title: "Concurrent Stop", Summary: "Drain cleanly.", UpdatedAt: time.Now().UTC()},
+	}); err != nil {
+		t.Fatalf("UpsertMemoryEntries: %v", err)
+	}
+	if err := rt.Store().SetEdgeAIPreferences(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           string(edgemodel.BackendLlamaCpp),
+		BridgeURL:         bridgeSrv.URL,
+		MaxMemoryMB:       4096,
+		MinBatteryPercent: 10,
+		ThermalGuard:      "off",
+	}); err != nil {
+		t.Fatalf("SetEdgeAIPreferences: %v", err)
+	}
+	if st := rt.Store().ProbeEdgeBridge(ctx); !st.BridgeReachable {
+		t.Fatalf("expected bridge reachable: %+v", st)
+	}
+
+	snap := rt.Store().Snapshot()
+	startReq, _ := json.Marshal(map[string]any{
+		"v":                    SchemaVersion,
+		"type":                 "edge.streamOfflineEmergency",
+		"workspace_scope":      snap.WorkspaceScope,
+		"workspace_generation": snap.WorkspaceGeneration,
+		"payload":              map[string]any{"question": "Stream while concurrent Stop runs"},
+	})
+	if _, err := rt.Dispatch(startReq); err != nil {
+		t.Fatalf("Dispatch start: %v", err)
+	}
+
+	select {
+	case ev := <-host.ch:
+		if ev.Phase != state.EdgeStreamPhaseDelta {
+			t.Fatalf("expected delta before concurrent Stop, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first streamed delta")
+	}
+
+	if got := rt.Store().EdgeModel().ReservedMemoryBytes(); got <= 0 {
+		t.Fatalf("expected positive ReservedMemoryBytes while streaming, got %d", got)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- rt.Stop()
+	}()
+	select {
+	case sErr := <-stopDone:
+		if sErr != nil {
+			t.Fatalf("concurrent Stop() returned error: %v", sErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent non-reentrant Stop() timed out")
+	}
+
+	if got := rt.Store().EdgeModel().ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("expected ReservedMemoryBytes == 0 after concurrent Stop(), got %d", got)
+	}
+
+	rawAfter, _ := rt.Dispatch(startReq)
+	var respAfter ActionResponse
+	if err := json.Unmarshal(rawAfter, &respAfter); err != nil {
+		t.Fatalf("unmarshal post-stop dispatch: %v", err)
+	}
+	if respAfter.OK || respAfter.Code != "STOPPED" {
+		t.Fatalf("expected STOPPED after Stop(), got %+v", respAfter)
+	}
+}

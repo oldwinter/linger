@@ -18,6 +18,7 @@ type notifyCoalescer struct {
 
 	mu      sync.Mutex
 	closed  bool
+	inEmit  int
 	pending map[string]struct{}
 	timer   *time.Timer
 	wg      sync.WaitGroup
@@ -78,10 +79,16 @@ func (c *notifyCoalescer) flush() {
 	c.timer = nil
 	emit := c.emit
 	rev := c.rev.Load()
+	c.inEmit++
 	c.wg.Add(1)
 	c.mu.Unlock()
 
-	defer c.wg.Done()
+	defer func() {
+		c.mu.Lock()
+		c.inEmit--
+		c.mu.Unlock()
+		c.wg.Done()
+	}()
 	if emit != nil {
 		emit(rev, dirty)
 	}
@@ -99,8 +106,11 @@ func (c *notifyCoalescer) Close() {
 		c.timer = nil
 	}
 	clear(c.pending)
+	inEmit := c.inEmit > 0
 	c.mu.Unlock()
-	c.wg.Wait()
+	if !inEmit {
+		c.wg.Wait()
+	}
 }
 
 func marshalEvent(ev EventEnvelope) []byte {

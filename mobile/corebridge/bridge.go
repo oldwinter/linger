@@ -306,6 +306,7 @@ func (r *Runtime) Stop() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
+		r.host = nil
 		r.demoSessionGen++
 		var prevLeaseCancel context.CancelFunc
 		if r.activeVoice != nil {
@@ -316,9 +317,9 @@ func (r *Runtime) Stop() error {
 		if prevLeaseCancel != nil {
 			prevLeaseCancel()
 		}
+		r.baseCancel()
 		r.closeDemoEdgeStreams()
 
-		r.baseCancel()
 		r.inflight.Wait()
 		if r.coalescer != nil {
 			r.coalescer.Close()
@@ -343,17 +344,33 @@ func (r *Runtime) Store() *state.AppStore {
 	return r.store
 }
 
+// emitEvent delivers asynchronous notifications without acquiring r.inflight so
+// a HostBridge.OnEvent callback that synchronously calls Runtime.Stop() cannot
+// self-deadlock on r.inflight.Wait(). Shutdown fences new deliveries via r.closed
+// and r.host = nil under r.mu.
 func (r *Runtime) emitEvent(ev EventEnvelope) {
-	if r == nil || r.host == nil {
+	if r == nil {
 		return
 	}
-	if !r.beginOp() {
+	r.mu.RLock()
+	closed := r.closed
+	host := r.host
+	r.mu.RUnlock()
+	if closed || host == nil {
 		return
 	}
-	defer r.inflight.Done()
-	if raw := marshalEvent(ev); len(raw) > 0 {
-		r.host.OnEvent(raw)
+	raw := marshalEvent(ev)
+	if len(raw) == 0 {
+		return
 	}
+	r.mu.RLock()
+	closed = r.closed
+	host = r.host
+	r.mu.RUnlock()
+	if closed || host == nil {
+		return
+	}
+	host.OnEvent(raw)
 }
 
 // Raw fields distinguish legacy requests from explicitly empty, null or
