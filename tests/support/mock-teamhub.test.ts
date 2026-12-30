@@ -261,4 +261,68 @@ describe("MockTeamHub room capabilities and idempotency alignment", () => {
     );
     expect(primaryRoom.latest_room_seq).toBe(initialSeq + 1);
   });
+
+  it("excludes expected_membership from Idempotency-Key payload fingerprint parity with Go", async () => {
+    const mock = new MockTeamHub();
+    const initialCount =
+      mock.messagesByRoom.get(MOCK_PRIMARY_ROOM_ID)?.length ?? 0;
+
+    const first = await sendMockRequest(mock, {
+      body: {
+        expected_membership: [
+          { actor_id: "actor-owner", joined_at: "2026-11-15T09:00:00.000Z" },
+          {
+            actor_id: "actor-research",
+            joined_at: "2026-11-15T09:00:00.000Z",
+          },
+        ],
+        raw_message: "Reviewed audience retry payload",
+        segments: [
+          { content: "Reviewed audience retry payload", type: "text" },
+        ],
+      },
+      headers: { "Idempotency-Key": "idem-membership-replay" },
+      method: "POST",
+      path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+    });
+    expect(first.status).toBe(201);
+    const firstMsg = first.json as MockMessage;
+
+    const membershipChangedReplay = await sendMockRequest(mock, {
+      body: {
+        expected_membership: [
+          { actor_id: "actor-owner", joined_at: "2026-12-30T10:00:00.000Z" },
+        ],
+        raw_message: "Reviewed audience retry payload",
+        segments: [
+          { content: "Reviewed audience retry payload", type: "text" },
+        ],
+      },
+      headers: { "idempotency-key": "idem-membership-replay" },
+      method: "POST",
+      path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+    });
+    expect(membershipChangedReplay.status).toBe(201);
+    expect(membershipChangedReplay.json).toEqual(firstMsg);
+    expect(mock.messagesByRoom.get(MOCK_PRIMARY_ROOM_ID)?.length).toBe(
+      initialCount + 1,
+    );
+
+    const omittedMembershipReplay = await sendMockRequest(mock, {
+      body: {
+        raw_message: "Reviewed audience retry payload",
+        segments: [
+          { content: "Reviewed audience retry payload", type: "text" },
+        ],
+      },
+      headers: { "Idempotency-Key": "idem-membership-replay" },
+      method: "POST",
+      path: `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages`,
+    });
+    expect(omittedMembershipReplay.status).toBe(201);
+    expect(omittedMembershipReplay.json).toEqual(firstMsg);
+    expect(mock.messagesByRoom.get(MOCK_PRIMARY_ROOM_ID)?.length).toBe(
+      initialCount + 1,
+    );
+  });
 });

@@ -278,6 +278,22 @@ function canonicalJson(value: unknown): string {
     .join(",")}}`;
 }
 
+// Match Go TeamHub (collaboration/messages.go): exclude expected_membership
+// from the idempotency payload hash so renewed-audience retries replay cleanly.
+function idempotencyPayloadFingerprint(body: unknown): string {
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const rest: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(
+      body as Record<string, unknown>,
+    )) {
+      if (key === "expected_membership") continue;
+      rest[key] = value;
+    }
+    return canonicalJson(rest);
+  }
+  return canonicalJson(body ?? null);
+}
+
 export class MockTeamHub {
   accountId: string;
   authenticated: boolean;
@@ -1225,7 +1241,7 @@ export class MockTeamHub {
           );
         }
         const idempotencyKey = rawIdempotencyKey?.trim();
-        const payloadFingerprint = canonicalJson(body ?? null);
+        const payloadFingerprint = idempotencyPayloadFingerprint(body);
         const replayKey = idempotencyKey
           ? `${encodeURIComponent(this.accountId)}:${encodeURIComponent(roomId)}:${encodeURIComponent(idempotencyKey)}`
           : undefined;

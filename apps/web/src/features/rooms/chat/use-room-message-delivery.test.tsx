@@ -4,6 +4,7 @@ import {
   QueryClientProvider,
 } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 
@@ -33,6 +34,7 @@ import {
   type RoomMessageSender,
 } from "./room-message-sender";
 import {
+  createBrowserRoomMessageOutbox,
   createMemoryRoomMessageOutbox,
   roomMessageReceipt,
   StaleRoomMessageIntent,
@@ -3335,6 +3337,189 @@ describe("Room Message delivery identity", () => {
     });
 
     expect(queryClient.getQueryState(keyB)?.isInvalidated).toBe(false);
+  });
+
+  it("atomically fences stale receipt outbox.put so k1 confirmation never overwrites or deletes newer (c1, k2) in IDB, state, or sessionStorage", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    const scope = testOutboxScope("room-atomic-receipt-put");
+    const browserOutbox = createBrowserRoomMessageOutbox();
+    const memoryOutbox = createMemoryRoomMessageOutbox();
+
+    // Direct unit check on BOTH real IndexedDB and memory outbox implementations:
+    // receipt puts with a stale idempotencyKey must throw StaleRoomMessageIntent
+    // and leave the newer (c1, k2) row untouched.
+    const newerDirect = {
+      ...persistedIntent(scope, "c-direct", "Newer k2 direct"),
+      idempotencyKey: "k2-direct",
+      status: "failed" as const,
+    };
+    const staleDirectReceipt = roomMessageReceipt(
+      {
+        ...persistedIntent(scope, "c-direct", "Older k1 direct"),
+        idempotencyKey: "k1-direct",
+      },
+      "msg-k1-direct",
+    );
+    for (const candidateOutbox of [browserOutbox, memoryOutbox]) {
+      await candidateOutbox.put(newerDirect);
+      await expect(
+        candidateOutbox.put(staleDirectReceipt, {
+          idempotencyKey: "k1-direct",
+          kind: "receipt",
+        }),
+      ).rejects.toBeInstanceOf(StaleRoomMessageIntent);
+      await expect(
+        candidateOutbox.put(staleDirectReceipt, "update"),
+      ).rejects.toBeInstanceOf(StaleRoomMessageIntent);
+      await expect(
+        candidateOutbox.put(staleDirectReceipt),
+      ).rejects.toBeInstanceOf(StaleRoomMessageIntent);
+      expect(await candidateOutbox.get?.(scope, "c-direct")).toMatchObject({
+        body: "Newer k2 direct",
+        clientId: "c-direct",
+        idempotencyKey: "k2-direct",
+      });
+      await candidateOutbox.remove(scope, "c-direct");
+    }
+
+    // End-to-end hook probe against real fake-indexeddb:
+    // k1 POST is in flight; right before k1 writes its receipt via outbox.put,
+    // a newer durable row (c1, k2) + sessionStorage receipt replaces c1 in IDB.
+    // Neither outbox.put(receipt_k1) nor clearReceipt(receipt_k1) may clobber k2.
+    let releasePostK1!: (
+      result: Awaited<ReturnType<RoomMessageSender["createMessage"]>>,
+    ) => void;
+    const postK1Promise = new Promise<
+      Awaited<ReturnType<RoomMessageSender["createMessage"]>>
+    >((resolve) => {
+      releasePostK1 = resolve;
+    });
+    let capturedK1 = "";
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>((input) => {
+      capturedK1 = input.idempotencyKey;
+      return postK1Promise;
+    });
+
+    const newerK2 = {
+      ...persistedIntent(scope, "c1", "Newer k2 durable"),
+      idempotencyKey: "k2-replacement",
+      status: "failed" as const,
+    };
+    let replacedBeforeReceiptPut = false;
+    let observedPutError: unknown;
+    const listeners = new Set<() => void>();
+    const outbox = {
+      ...browserOutbox,
+      onRemoval(listener: () => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async put(
+        intent: Parameters<typeof browserOutbox.put>[0],
+        guard?: Parameters<typeof browserOutbox.put>[1],
+      ) {
+        if (
+          intent.clientId === "c1" &&
+          intent.confirmedMessageId &&
+          intent.idempotencyKey === capturedK1 &&
+          !replacedBeforeReceiptPut
+        ) {
+          replacedBeforeReceiptPut = true;
+          await browserOutbox.put(newerK2);
+          recordSyncDeliveryReceipt(scope, {
+            clientId: "c1",
+            idempotencyKey: newerK2.idempotencyKey,
+            serverMessageId: "msg-k2",
+          });
+          try {
+            return await browserOutbox.put(intent, guard);
+          } catch (error) {
+            observedPutError = error;
+            throw error;
+          }
+        }
+        return browserOutbox.put(intent, guard);
+      },
+    };
+
+    const queryClient = new QueryClient();
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages", scope.roomId],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>
+            {children}
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    let sendK1Promise!: ReturnType<typeof result.current.sendMessage>;
+    act(() => {
+      sendK1Promise = result.current.sendMessage({
+        body: "First k1 message",
+        clientId: "c1",
+        files: [],
+        mentions: [],
+      });
+    });
+
+    await waitFor(() => expect(createMessage).toHaveBeenCalledOnce());
+    expect(capturedK1).toBeTruthy();
+
+    await act(async () => {
+      releasePostK1({
+        message: {
+          ...committedMessage(),
+          id: "msg-k1",
+          raw_message: "First k1 message",
+          room_id: scope.roomId,
+        },
+        presentation: { attachments: [], mentions: [] },
+      });
+      await sendK1Promise;
+    });
+
+    expect(replacedBeforeReceiptPut).toBe(true);
+    expect(observedPutError).toBeInstanceOf(StaleRoomMessageIntent);
+    // Durable IDB still holds (c1, k2) (never k2 -> k1 -> empty).
+    expect(await browserOutbox.get?.(scope, "c1")).toMatchObject({
+      body: "Newer k2 durable",
+      clientId: "c1",
+      idempotencyKey: "k2-replacement",
+    });
+    // sessionStorage still holds k2 and cleaned up k1.
+    expect(readSyncDeliveryReceipts(scope)).toMatchObject([
+      {
+        clientId: "c1",
+        idempotencyKey: "k2-replacement",
+        serverMessageId: "msg-k2",
+      },
+    ]);
+
+    // And when a fresh unacked k2 row is restored into React state after k1
+    // settles, outgoing surfaces k2 cleanly (never dropped).
+    clearAllSyncDeliveryReceipts();
+    await act(async () => {
+      for (const listener of listeners) listener();
+    });
+    await waitFor(() =>
+      expect(result.current.outgoing).toMatchObject([
+        {
+          body: "Newer k2 durable",
+          clientId: "c1",
+          idempotencyKey: "k2-replacement",
+        },
+      ]),
+    );
   });
 });
 

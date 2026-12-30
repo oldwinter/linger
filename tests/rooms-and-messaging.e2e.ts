@@ -33,6 +33,43 @@ function headerValue(
   return undefined;
 }
 
+const MISSING_IDEMPOTENCY_KEY = "<missing>";
+
+function expectSingleNonEmptyIdempotencyKey(
+  keys: readonly string[],
+  expectedPostCount: number,
+  context: string,
+) {
+  expect(keys.length, context).toBe(expectedPostCount);
+  for (const key of keys) {
+    expect(key, context).not.toBe(MISSING_IDEMPOTENCY_KEY);
+    expect(key.trim().length, context).toBeGreaterThan(0);
+  }
+  expect(new Set(keys).size, context).toBe(1);
+}
+
+async function waitForGate<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`),
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 interface DiagnosticBrowser {
   evaluate: <T extends Record<string, unknown>, Arg extends string>(
     fn: (arg: Arg) => T,
@@ -77,7 +114,8 @@ async function collectRoomDeliveryDiagnostics(
     persistedRoomMessageCount,
     postCount: posts.length,
     postIdempotencyKeys: posts.map(
-      (req) => headerValue(req.headers, "idempotency-key") ?? "<missing>",
+      (req) =>
+        headerValue(req.headers, "idempotency-key") ?? MISSING_IDEMPOTENCY_KEY,
     ),
     recentRequests: teamhub.requests
       .slice(-10)
@@ -110,6 +148,27 @@ async function withRoomDeliveryDiagnostics<T>(
   }
 }
 
+function createRoomDeliveryMonitor(
+  browser: DiagnosticBrowser,
+  teamhub: MockTeamHub,
+  roomId: string,
+  messageText: string,
+) {
+  return {
+    collect: () =>
+      collectRoomDeliveryDiagnostics(browser, teamhub, roomId, messageText),
+    step: <T>(label: string, action: () => Promise<T>) =>
+      withRoomDeliveryDiagnostics(
+        label,
+        browser,
+        teamhub,
+        roomId,
+        messageText,
+        action,
+      ),
+  };
+}
+
 describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
   test("navigates rooms, sends a message, and preserves it across reload", async ({
     app,
@@ -118,6 +177,12 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     screen,
   }) => {
     const messageText = "Ship verified build to staging";
+    const monitor = createRoomDeliveryMonitor(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
     const membersPath = new RegExp(
       `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/members$`,
     );
@@ -156,17 +221,10 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     const persistedArticle = browser
       .locator("main article[data-message-id]")
       .getByText(messageText);
-    await withRoomDeliveryDiagnostics(
-      "confirmed persistence pre-reload wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(persistedArticle).toBeVisible();
-        await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
-      },
-    );
+    await monitor.step("confirmed persistence pre-reload wait", async () => {
+      await expect(persistedArticle).toBeVisible();
+      await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+    });
 
     const membersAfterSend = authenticatedTeamhub.requestsTo(
       "GET",
@@ -179,26 +237,15 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
 
     // Reload proves the authoritative persisted message is read back cleanly.
     await browser.reload();
-    await withRoomDeliveryDiagnostics(
-      "confirmed persistence post-reload wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(persistedArticle).toBeVisible();
-        await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
-      },
-    );
+    await monitor.step("confirmed persistence post-reload wait", async () => {
+      await expect(persistedArticle).toBeVisible();
+      await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+    });
 
-    const diag = await collectRoomDeliveryDiagnostics(
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-    );
+    const diag = await monitor.collect();
     const context = `confirmed persistence diagnostics: ${JSON.stringify(diag)}`;
     expect(diag.postCount, context).toBe(1);
+    expectSingleNonEmptyIdempotencyKey(diag.postIdempotencyKeys, 1, context);
     expect(diag.persistedRoomMessageCount, context).toBe(1);
     expect(diag.persistedMatchingArticleCount, context).toBe(1);
     expect(diag.allMatchingArticleCount, context).toBe(1);
@@ -212,6 +259,12 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     screen,
   }) => {
     const messageText = "Fast reload 2B receipt check";
+    const monitor = createRoomDeliveryMonitor(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
     await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
     await expect(
       screen.getByText(
@@ -284,16 +337,9 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     const persistedArticle = browser
       .locator("main article[data-message-id]")
       .getByText(messageText);
-    await withRoomDeliveryDiagnostics(
-      "2B pre-reload persisted article wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(persistedArticle).toBeVisible();
-      },
-    );
+    await monitor.step("2B pre-reload persisted article wait", async () => {
+      await expect(persistedArticle).toBeVisible();
+    });
 
     const preReloadStorage = await browser.evaluate((needle: string) => {
       const receiptKeys: string[] = [];
@@ -329,17 +375,10 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
 
     // Reload immediately inside Window 2B (fresh page has normal IDB).
     await browser.reload();
-    await withRoomDeliveryDiagnostics(
-      "2B post-reload reconciliation wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(persistedArticle).toBeVisible();
-        await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
-      },
-    );
+    await monitor.step("2B post-reload reconciliation wait", async () => {
+      await expect(persistedArticle).toBeVisible();
+      await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+    });
 
     const postReloadCleanup = await browser.evaluate(async () => {
       const readOutboxCount = () =>
@@ -373,14 +412,10 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       return { outboxCount, remainingReceiptKeys };
     });
 
-    const diag = await collectRoomDeliveryDiagnostics(
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-    );
+    const diag = await monitor.collect();
     const context = `2B reload diagnostics: ${JSON.stringify({ ...diag, ...postReloadCleanup })}`;
     expect(diag.postCount, context).toBe(1);
+    expectSingleNonEmptyIdempotencyKey(diag.postIdempotencyKeys, 1, context);
     expect(diag.persistedRoomMessageCount, context).toBe(1);
     expect(diag.persistedMatchingArticleCount, context).toBe(1);
     expect(diag.allMatchingArticleCount, context).toBe(1);
@@ -396,6 +431,12 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     screen,
   }) => {
     const messageText = "Immediate reload pre-commit recovery";
+    const monitor = createRoomDeliveryMonitor(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
     const messagesPath = new RegExp(
       `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages$`,
     );
@@ -435,48 +476,39 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
 
     // Never wait for HTTP 201: reload immediately as soon as the optimistic
     // article appears and the pre-commit POST is in flight.
-    await withRoomDeliveryDiagnostics(
+    await monitor.step(
       "pre-commit immediate reload optimistic wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
       async () => {
         await expect(
           browser.locator("main article").getByText(messageText),
         ).toBeVisible();
-        await firstPostReached;
+        await waitForGate(firstPostReached, "first POST /messages gate");
       },
     );
 
-    const reloading = browser.reload();
-    releaseFirstPost();
-    await reloading;
+    await monitor.step("pre-commit immediate reload navigation", async () => {
+      const reloading = browser.reload();
+      releaseFirstPost();
+      await waitForGate(reloading, "pre-commit reload");
+    });
 
     // Cold load must restore a single interrupted row for explicit recovery
     // without duplicating articles or blindly auto-resending on mount.
     const retryButton = browser.locator(
       'main article [role="alert"] button[aria-label="Retry"]',
     );
-    await withRoomDeliveryDiagnostics(
-      "pre-commit post-reload retry button wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(retryButton).toBeVisible();
-      },
-    );
+    await monitor.step("pre-commit post-reload retry button wait", async () => {
+      await expect(retryButton).toBeVisible();
+    });
 
-    const beforeRetryDiag = await collectRoomDeliveryDiagnostics(
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-    );
+    const beforeRetryDiag = await monitor.collect();
     const beforeRetryContext = `pre-commit post-reload diagnostics: ${JSON.stringify(beforeRetryDiag)}`;
     expect(beforeRetryDiag.postCount, beforeRetryContext).toBe(1);
+    expectSingleNonEmptyIdempotencyKey(
+      beforeRetryDiag.postIdempotencyKeys,
+      1,
+      beforeRetryContext,
+    );
     expect(beforeRetryDiag.persistedRoomMessageCount, beforeRetryContext).toBe(
       0,
     );
@@ -492,12 +524,8 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     const persistedArticle = browser
       .locator("main article[data-message-id]")
       .getByText(messageText);
-    await withRoomDeliveryDiagnostics(
+    await monitor.step(
       "pre-commit explicit retry settlement wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
       async () => {
         await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
         await expect(
@@ -507,16 +535,13 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       },
     );
 
-    const afterRetryDiag = await collectRoomDeliveryDiagnostics(
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-    );
+    const afterRetryDiag = await monitor.collect();
     const retryContext = `immediate-reload recovery diagnostics: ${JSON.stringify(afterRetryDiag)}`;
     expect(afterRetryDiag.postCount, retryContext).toBe(2);
-    expect(new Set(afterRetryDiag.postIdempotencyKeys).size, retryContext).toBe(
-      1,
+    expectSingleNonEmptyIdempotencyKey(
+      afterRetryDiag.postIdempotencyKeys,
+      2,
+      retryContext,
     );
     expect(afterRetryDiag.persistedRoomMessageCount, retryContext).toBe(1);
     expect(afterRetryDiag.persistedMatchingArticleCount, retryContext).toBe(1);
@@ -531,6 +556,12 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     screen,
   }) => {
     const messageText = "Immediate reload pre-POST outbox recovery";
+    const monitor = createRoomDeliveryMonitor(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
     const membersPath = new RegExp(
       `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/members$`,
     );
@@ -578,12 +609,14 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     );
 
     await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
-    await expect(
-      screen.getByText(
-        "Release checklist is ready for review before cutting the tag.",
-      ),
-    ).toBeVisible({ timeout: 10_000 });
-    await initialMembersLoaded;
+    await monitor.step("pre-POST initial members gate wait", async () => {
+      await expect(
+        screen.getByText(
+          "Release checklist is ready for review before cutting the tag.",
+        ),
+      ).toBeVisible({ timeout: 10_000 });
+      await waitForGate(initialMembersLoaded, "initial GET /members gate");
+    });
 
     const composer = browser.locator('[aria-label="Message Room"]');
     await composer.tap();
@@ -594,19 +627,12 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
 
     // Pause during legacy pre-POST GET /members: durable IDB outbox is already
     // persisted while POST /messages has not yet reached MockTeamHub.
-    await withRoomDeliveryDiagnostics(
-      "pre-POST immediate reload gate wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(
-          browser.locator("main article").getByText(messageText),
-        ).toBeVisible();
-        await prePostMembersReached;
-      },
-    );
+    await monitor.step("pre-POST immediate reload gate wait", async () => {
+      await expect(
+        browser.locator("main article").getByText(messageText),
+      ).toBeVisible();
+      await waitForGate(prePostMembersReached, "pre-POST GET /members gate");
+    });
 
     const preReloadOutboxCount = await browser.evaluate(
       () =>
@@ -640,36 +666,26 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     ).toBe(0);
 
     primaryRoom.supports_membership_review = true;
-    try {
-      await browser.reload();
-    } finally {
-      releasePrePostMembers();
-    }
+    await monitor.step("pre-POST immediate reload navigation", async () => {
+      try {
+        await waitForGate(browser.reload(), "pre-POST reload");
+      } finally {
+        releasePrePostMembers();
+      }
+    });
 
     const alertBanner = browser.locator('main article [role="alert"]');
     const retryButton = browser.locator(
       'main article [role="alert"] button[aria-label="Retry"]',
     );
-    await withRoomDeliveryDiagnostics(
-      "pre-POST post-reload unknown alert wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(
-          alertBanner.getByText("It may have sent", { exact: false }),
-        ).toBeVisible();
-        await expect(retryButton).toBeVisible();
-      },
-    );
+    await monitor.step("pre-POST post-reload unknown alert wait", async () => {
+      await expect(
+        alertBanner.getByText("It may have sent", { exact: false }),
+      ).toBeVisible();
+      await expect(retryButton).toBeVisible();
+    });
 
-    const beforeRetryDiag = await collectRoomDeliveryDiagnostics(
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-    );
+    const beforeRetryDiag = await monitor.collect();
     const beforeRetryContext = `pre-POST post-reload diagnostics: ${JSON.stringify(beforeRetryDiag)}`;
     expect(beforeRetryDiag.postCount, beforeRetryContext).toBe(0);
     expect(beforeRetryDiag.persistedRoomMessageCount, beforeRetryContext).toBe(
@@ -690,31 +706,21 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     const persistedArticle = browser
       .locator("main article[data-message-id]")
       .getByText(messageText);
-    await withRoomDeliveryDiagnostics(
-      "pre-POST explicit retry settlement wait",
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-      async () => {
-        await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
-        await expect(
-          browser.locator("main article").getByText(messageText),
-        ).toHaveCount(1);
-        await expect(persistedArticle).toBeVisible();
-      },
-    );
+    await monitor.step("pre-POST explicit retry settlement wait", async () => {
+      await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+      await expect(
+        browser.locator("main article").getByText(messageText),
+      ).toHaveCount(1);
+      await expect(persistedArticle).toBeVisible();
+    });
 
-    const afterRetryDiag = await collectRoomDeliveryDiagnostics(
-      browser,
-      authenticatedTeamhub,
-      MOCK_PRIMARY_ROOM_ID,
-      messageText,
-    );
+    const afterRetryDiag = await monitor.collect();
     const retryContext = `pre-POST explicit retry diagnostics: ${JSON.stringify(afterRetryDiag)}`;
     expect(afterRetryDiag.postCount, retryContext).toBe(1);
-    expect(new Set(afterRetryDiag.postIdempotencyKeys).size, retryContext).toBe(
+    expectSingleNonEmptyIdempotencyKey(
+      afterRetryDiag.postIdempotencyKeys,
       1,
+      retryContext,
     );
     expect(afterRetryDiag.persistedRoomMessageCount, retryContext).toBe(1);
     expect(afterRetryDiag.persistedMatchingArticleCount, retryContext).toBe(1);

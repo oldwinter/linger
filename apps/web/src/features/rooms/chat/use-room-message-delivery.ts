@@ -896,7 +896,7 @@ export function useRoomMessageDelivery({
         }));
       }
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== sending.clientId),
+        items.filter((item) => !sameIntentIdentity(item, sending)),
       );
       appendRoomMessage(queryClient, messagesQueryKey, result.message);
       didCommit = true;
@@ -919,7 +919,12 @@ export function useRoomMessageDelivery({
       const receipt = roomMessageReceipt(sending, result.message.id);
       // Even if storage is full, deletion may still succeed. A local failure
       // cannot change the server's acceptance into a failed send.
-      await outbox.put(receipt, "update").catch(() => undefined);
+      await outbox
+        .put(receipt, {
+          idempotencyKey: sending.idempotencyKey,
+          kind: "receipt",
+        })
+        .catch(() => undefined);
       await clearReceipt(receipt);
       return true;
       // The response is authoritative and already appended. Realtime gap and
@@ -930,7 +935,7 @@ export function useRoomMessageDelivery({
       const cleaned = quotes.clean(sending);
       if (withdrawn || (cleaned !== sending && emptyAfterWithdrawal(cleaned))) {
         setOutgoing((items) =>
-          items.filter((item) => item.clientId !== sending.clientId),
+          items.filter((item) => !sameIntentIdentity(item, sending)),
         );
         await outbox.remove(sending.scope, sending.clientId);
         return false;

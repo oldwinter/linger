@@ -57,7 +57,7 @@ export interface ReceiptRemovalGuard {
 }
 
 function isReceiptRemovalGuard(
-  expected: Guard | ReceiptRemovalGuard | undefined,
+  expected: Guard | ReceiptRemovalGuard | "update" | undefined,
 ): expected is ReceiptRemovalGuard {
   return (
     typeof expected === "object" &&
@@ -77,7 +77,7 @@ export interface RoomMessageOutbox {
   ): Promise<PersistedRoomMessageIntent | undefined>;
   put(
     intent: PersistedRoomMessageIntent,
-    guard?: "update" | Guard,
+    guard?: "update" | Guard | ReceiptRemovalGuard,
   ): Promise<void>;
   remove(
     scope: RoomMessageOutboxScope,
@@ -149,22 +149,40 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
       return intent && cloneIntent(intent);
     },
     async put(intent, guard) {
-      if (guard)
+      const key = intentKey(intent.scope, intent.clientId);
+      const saved = intents.get(key);
+      if (guard) {
         checkIntent(
-          intents.get(intentKey(intent.scope, intent.clientId)),
-          guard === "update" ? undefined : guard,
+          saved,
+          guard === "update" || isReceiptRemovalGuard(guard)
+            ? undefined
+            : guard,
         );
-      intents.set(
-        intentKey(intent.scope, intent.clientId),
-        cloneIntent(
-          guard
-            ? retainRemovals(
-                intent,
-                intents.get(intentKey(intent.scope, intent.clientId))!,
-              )
-            : intent,
-        ),
-      );
+        if (
+          saved!.idempotencyKey !== intent.idempotencyKey ||
+          (isReceiptRemovalGuard(guard) &&
+            saved!.idempotencyKey !== guard.idempotencyKey)
+        ) {
+          throw new StaleRoomMessageIntent();
+        }
+        if (
+          guard === "update" &&
+          !intent.confirmedMessageId &&
+          saved!.deliveryLease?.owner !== intent.deliveryLease?.owner
+        ) {
+          throw new StaleRoomMessageIntent();
+        }
+        intents.set(key, cloneIntent(retainRemovals(intent, saved!)));
+        return;
+      }
+      if (
+        intent.confirmedMessageId &&
+        saved &&
+        saved.idempotencyKey !== intent.idempotencyKey
+      ) {
+        throw new StaleRoomMessageIntent();
+      }
+      intents.set(key, cloneIntent(intent));
     },
     async remove(scope, clientId, expected, takeDraft) {
       const key = intentKey(scope, clientId);
@@ -299,8 +317,16 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
         await changeExisting(
           transaction,
           key,
-          guard === "update" ? undefined : guard,
+          guard === "update" || isReceiptRemovalGuard(guard)
+            ? undefined
+            : guard,
           (store, saved) => {
+            if (
+              saved.idempotencyKey !== intent.idempotencyKey ||
+              (isReceiptRemovalGuard(guard) &&
+                saved.idempotencyKey !== guard.idempotencyKey)
+            )
+              throw new StaleRoomMessageIntent();
             if (
               guard === "update" &&
               !intent.confirmedMessageId &&
@@ -313,6 +339,8 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
             } satisfies StoredIntent);
           },
         );
+      } else if (intent.confirmedMessageId) {
+        await putReceiptIfMatching(transaction, key, intent);
       } else {
         await runRequest(transaction("readwrite"), write);
       }
@@ -354,6 +382,33 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
 }
 
 export const browserRoomMessageOutbox = createBrowserRoomMessageOutbox();
+
+// Atomically write a receipt only if no newer intent with a different
+// idempotencyKey now owns this clientId.
+async function putReceiptIfMatching(
+  transaction: OutboxTransactionFactory,
+  key: string,
+  intent: PersistedRoomMessageIntent,
+): Promise<void> {
+  const tx = await transaction("readwrite");
+  await new Promise<void>((resolve, reject) => {
+    const store = tx.objectStore(intentStore);
+    const read = store.get(key);
+    read.onsuccess = () => {
+      const saved = read.result as StoredIntent | undefined;
+      if (saved && saved.idempotencyKey !== intent.idempotencyKey) {
+        reject(new StaleRoomMessageIntent());
+        return;
+      }
+      store.put({ ...intent, key } satisfies StoredIntent);
+    };
+    read.onerror = () =>
+      reject(read.error ?? tx.error ?? new Error("IndexedDB request failed"));
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    tx.oncomplete = () => resolve();
+  });
+}
 
 // Atomically delete a durable intent only if its stored idempotencyKey matches.
 // Returns true if the row was deleted or already absent, and false if a newer
