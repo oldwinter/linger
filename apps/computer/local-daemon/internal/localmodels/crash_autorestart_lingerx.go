@@ -1677,10 +1677,11 @@ type startLoadOptions struct {
 }
 
 type backendLoadOptions struct {
-	autoRestart  bool
-	ensureOrigin bool
-	attemptCtx   context.Context
-	fenceLocked  func() bool
+	autoRestart    bool
+	ensureOrigin   bool
+	jitReplacement []string
+	attemptCtx     context.Context
+	fenceLocked    func() bool
 	// workerDone, when non-nil (automatic attempts), is closed by the
 	// worker goroutine only after full reconciliation. workerReservation
 	// is the owning reservation corrective cleanup is bound to.

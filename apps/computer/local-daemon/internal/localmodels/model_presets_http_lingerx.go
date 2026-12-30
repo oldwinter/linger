@@ -69,6 +69,7 @@ type putModelPresetRequest struct {
 	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
 	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
 	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
+	IdleTTLSeconds       *int64   `json:"idle_ttl_seconds,omitempty"`
 	AdditionalAliases    []string `json:"additional_aliases,omitempty"`
 }
 
@@ -1293,6 +1294,9 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		"clamped_count", len(clamped),
 		"degraded_count", len(v2Report.UnsupportedFields),
 	)
+	if opts.Library != nil && saved.IdleTTLSeconds != nil && *saved.IdleTTLSeconds > 0 {
+		opts.Library.ensureIdleSweeperRunning()
+	}
 	writeLocalModelsControlOK(w, ModelPresetSaveResponse{
 		ModelPresetView: ModelPresetView{
 			ModelID:                          modelID,

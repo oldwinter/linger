@@ -93,6 +93,7 @@ type ModelPresetFieldPresence struct {
 	SpeculativeDrafter   bool
 	LoRAAdapter          bool
 	MoEOffloadEnabled    bool
+	IdleTTLSeconds       bool
 	AdditionalAliases    bool
 }
 
@@ -568,6 +569,14 @@ func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence 
 			out.MoEOffloadEnabled = &v
 		} else {
 			out.MoEOffloadEnabled = nil
+		}
+	}
+	if presence.IdleTTLSeconds {
+		if incoming.IdleTTLSeconds != nil {
+			v := *incoming.IdleTTLSeconds
+			out.IdleTTLSeconds = &v
+		} else {
+			out.IdleTTLSeconds = nil
 		}
 	}
 	if presence.AdditionalAliases {
@@ -2288,7 +2297,7 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 			incoming.MaxTokens = &v
 		}
 	}
-
+	parseIdleTTLSecondsPatch(nested, top, req, &incoming, &presence)
 	if hasKey(nested, "memory_guard_gb") {
 		presence.MemoryGuardGB = true
 		if req.Preset != nil && req.Preset.MemoryGuardGB != nil {

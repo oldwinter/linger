@@ -22,7 +22,7 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 		return proxies, err
 	}
 	return d.openOperationMCP(ctx, spec, mcpproxy.OperationIdentity{
-		OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider,
+		OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider, ContextWindow: spec.ContextWindow,
 		BeforeRequest: func(requestCtx context.Context) error {
 			if d.Reconciled() {
 				return requestCtx.Err()
