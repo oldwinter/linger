@@ -99,27 +99,53 @@ WITH authorized AS (
                         )
                         AND NOT EXISTS (
                             SELECT 1
-                            FROM public.room_events prior_membership
-                            WHERE prior_membership.room_id = membership.room_id
-                              AND prior_membership.event_type IN ('room.member.added', 'room.member.removed')
-                              AND prior_membership.resource_id = membership.actor_id
-                              AND prior_membership.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                            FROM public.room_events prior_removed
+                            WHERE prior_removed.room_id = membership.room_id
+                              AND prior_removed.tenant_id = membership.tenant_id
+                              AND prior_removed.event_type = 'room.member.removed'
+                              AND prior_removed.resource_id = membership.actor_id
+                              AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.room_events prior_left
+                            WHERE prior_left.room_id = membership.room_id
+                              AND prior_left.tenant_id = membership.tenant_id
+                              AND prior_left.event_type = 'room.participation.changed'
+                              AND prior_left.resource_id = membership.actor_id
+                              AND prior_left.payload ->> 'status' = 'left'
+                              AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.room_events prior_added
+                            WHERE prior_added.room_id = membership.room_id
+                              AND prior_added.tenant_id = membership.tenant_id
+                              AND prior_added.event_type = 'room.member.added'
+                              AND prior_added.resource_id = membership.actor_id
+                            OFFSET 1
+                            LIMIT 1
                         )
                     )
                     OR (
-                        capture.created_at >= membership.joined_at
-                        AND (
-                            coalesce(room_floor.floor_room_seq, 0) = 0
-                            OR NOT EXISTS (
-                                SELECT 1
-                                FROM public.room_events cap_ev
-                                WHERE cap_ev.room_id = capture.room_id
-                                  AND cap_ev.tenant_id = capture.tenant_id
-                                  AND cap_ev.event_type = 'capture.session.changed'
-                                  AND cap_ev.resource_id = capture.id
-                                  AND cap_ev.room_seq <= coalesce(room_floor.floor_room_seq, 0)
-                            )
-                        )
+                        CASE
+                            WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                                COALESCE(
+                                    (
+                                        SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                        FROM public.room_events cap_ev
+                                        WHERE cap_ev.room_id = capture.room_id
+                                          AND cap_ev.tenant_id = capture.tenant_id
+                                          AND cap_ev.event_type = 'capture.session.changed'
+                                          AND cap_ev.resource_id = capture.id
+                                        ORDER BY cap_ev.room_seq ASC
+                                        LIMIT 1
+                                    ),
+                                    capture.created_at >= membership.joined_at
+                                )
+                            ELSE
+                                capture.created_at >= membership.joined_at
+                        END
                     )
                 )
           )

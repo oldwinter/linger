@@ -457,11 +457,32 @@ WITH member_rooms AS MATERIALIZED (
                 )
                 OR EXISTS (
                     SELECT 1
-                    FROM public.room_events prior_membership
-                    WHERE prior_membership.room_id = membership.room_id
-                      AND prior_membership.event_type IN ('room.member.added', 'room.member.removed')
-                      AND prior_membership.resource_id = membership.actor_id
-                      AND prior_membership.room_seq <= parent_floor.floor_room_seq
+                    FROM public.room_events prior_removed
+                    WHERE prior_removed.room_id = membership.room_id
+                      AND prior_removed.tenant_id = membership.tenant_id
+                      AND prior_removed.event_type = 'room.member.removed'
+                      AND prior_removed.resource_id = membership.actor_id
+                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_added
+                    WHERE prior_added.room_id = membership.room_id
+                      AND prior_added.tenant_id = membership.tenant_id
+                      AND prior_added.event_type = 'room.member.added'
+                      AND prior_added.resource_id = membership.actor_id
+                    OFFSET 1
+                    LIMIT 1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_left
+                    WHERE prior_left.room_id = membership.room_id
+                      AND prior_left.tenant_id = membership.tenant_id
+                      AND prior_left.event_type = 'room.participation.changed'
+                      AND prior_left.resource_id = membership.actor_id
+                      AND prior_left.payload ->> 'status' = 'left'
+                      AND prior_left.room_seq <= parent_floor.floor_room_seq
                 )
             )
         )::boolean AS has_parent_rejoin_floor
@@ -502,13 +523,25 @@ accessible_rooms AS (
             mr.has_parent_rejoin_floor
             OR (
                 coalesce(thread_floor.floor_room_seq, 0) > 0
-                AND EXISTS (
-                    SELECT 1
-                    FROM public.room_member_states prior_departure
-                    WHERE prior_departure.room_id = mr.id
-                      AND prior_departure.actor_id = sqlc.arg(owner_actor_id)::text
-                      AND prior_departure.left_at IS NOT NULL
-                      AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = mr.id
+                          AND prior_departure.actor_id = sqlc.arg(owner_actor_id)::text
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = mr.id
+                          AND prior_added.tenant_id = sqlc.arg(tenant_id)::text
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = sqlc.arg(owner_actor_id)::text
+                        OFFSET 1
+                        LIMIT 1
+                    )
                 )
             )
         )::boolean AS rejoin_floor_active
@@ -544,19 +577,24 @@ WHERE capture.status = 'finalized'
   AND (
       NOT accessible.rejoin_floor_active
       OR (
-          capture.created_at >= accessible.floor_joined_at
-          AND (
-              accessible.target_floor_seq = 0
-              OR NOT EXISTS (
-                  SELECT 1
-                  FROM public.room_events cap_ev
-                  WHERE cap_ev.room_id = capture.room_id
-                    AND cap_ev.tenant_id = capture.tenant_id
-                    AND cap_ev.event_type = 'capture.session.changed'
-                    AND cap_ev.resource_id = capture.id
-                    AND cap_ev.room_seq <= accessible.target_floor_seq
-              )
-          )
+          CASE
+              WHEN accessible.target_floor_seq > 0 THEN
+                  COALESCE(
+                      (
+                          SELECT cap_ev.room_seq > accessible.target_floor_seq
+                          FROM public.room_events cap_ev
+                          WHERE cap_ev.room_id = capture.room_id
+                            AND cap_ev.tenant_id = capture.tenant_id
+                            AND cap_ev.event_type = 'capture.session.changed'
+                            AND cap_ev.resource_id = capture.id
+                          ORDER BY cap_ev.room_seq ASC
+                          LIMIT 1
+                      ),
+                      capture.created_at >= accessible.floor_joined_at
+                  )
+              ELSE
+                  capture.created_at >= accessible.floor_joined_at
+          END
       )
   )
   AND NOT EXISTS (
@@ -592,11 +630,32 @@ WITH member_rooms AS MATERIALIZED (
                 )
                 OR EXISTS (
                     SELECT 1
-                    FROM public.room_events prior_membership
-                    WHERE prior_membership.room_id = membership.room_id
-                      AND prior_membership.event_type IN ('room.member.added', 'room.member.removed')
-                      AND prior_membership.resource_id = membership.actor_id
-                      AND prior_membership.room_seq <= parent_floor.floor_room_seq
+                    FROM public.room_events prior_removed
+                    WHERE prior_removed.room_id = membership.room_id
+                      AND prior_removed.tenant_id = membership.tenant_id
+                      AND prior_removed.event_type = 'room.member.removed'
+                      AND prior_removed.resource_id = membership.actor_id
+                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_added
+                    WHERE prior_added.room_id = membership.room_id
+                      AND prior_added.tenant_id = membership.tenant_id
+                      AND prior_added.event_type = 'room.member.added'
+                      AND prior_added.resource_id = membership.actor_id
+                    OFFSET 1
+                    LIMIT 1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_left
+                    WHERE prior_left.room_id = membership.room_id
+                      AND prior_left.tenant_id = membership.tenant_id
+                      AND prior_left.event_type = 'room.participation.changed'
+                      AND prior_left.resource_id = membership.actor_id
+                      AND prior_left.payload ->> 'status' = 'left'
+                      AND prior_left.room_seq <= parent_floor.floor_room_seq
                 )
             )
         )::boolean AS has_parent_rejoin_floor
@@ -637,13 +696,25 @@ accessible_capture_rooms AS (
             mr.has_parent_rejoin_floor
             OR (
                 coalesce(thread_floor.floor_room_seq, 0) > 0
-                AND EXISTS (
-                    SELECT 1
-                    FROM public.room_member_states prior_departure
-                    WHERE prior_departure.room_id = mr.id
-                      AND prior_departure.actor_id = sqlc.arg(owner_actor_id)::text
-                      AND prior_departure.left_at IS NOT NULL
-                      AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = mr.id
+                          AND prior_departure.actor_id = sqlc.arg(owner_actor_id)::text
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = mr.id
+                          AND prior_added.tenant_id = sqlc.arg(tenant_id)::text
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = sqlc.arg(owner_actor_id)::text
+                        OFFSET 1
+                        LIMIT 1
+                    )
                 )
             )
         )::boolean AS rejoin_floor_active
@@ -692,19 +763,24 @@ FROM (
     WHERE (
         NOT accessible.rejoin_floor_active
         OR (
-            capture.created_at >= accessible.floor_joined_at
-            AND (
-                accessible.target_floor_seq = 0
-                OR NOT EXISTS (
-                    SELECT 1
-                    FROM public.room_events cap_ev
-                    WHERE cap_ev.room_id = capture.room_id
-                      AND cap_ev.tenant_id = capture.tenant_id
-                      AND cap_ev.event_type = 'capture.session.changed'
-                      AND cap_ev.resource_id = capture.id
-                      AND cap_ev.room_seq <= accessible.target_floor_seq
-                )
-            )
+            CASE
+                WHEN accessible.target_floor_seq > 0 THEN
+                    COALESCE(
+                        (
+                            SELECT cap_ev.room_seq > accessible.target_floor_seq
+                            FROM public.room_events cap_ev
+                            WHERE cap_ev.room_id = capture.room_id
+                              AND cap_ev.tenant_id = capture.tenant_id
+                              AND cap_ev.event_type = 'capture.session.changed'
+                              AND cap_ev.resource_id = capture.id
+                            ORDER BY cap_ev.room_seq ASC
+                            LIMIT 1
+                        ),
+                        capture.created_at >= accessible.floor_joined_at
+                    )
+                ELSE
+                    capture.created_at >= accessible.floor_joined_at
+            END
         )
     )
       AND NOT EXISTS (

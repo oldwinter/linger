@@ -28,19 +28,27 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors room_floor",
 				"capture.created_at >= membership.joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)",
+				"ORDER BY cap_ev.room_seq ASC",
 				"prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id",
-				"prior_membership.event_type IN ('room.member.added', 'room.member.removed')",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_left.payload ->> 'status' = 'left'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
 			} {
 				if !strings.Contains(sqlText, required) {
 					t.Errorf("%s missing required #3328 guard %q", name, required)
 				}
 			}
-			// Guard against reintroducing an unconditional creator OR bypass.
+			// Guard against reintroducing an unconditional creator OR bypass,
+			// single-added backfill false rejoin, or created_at-gated room_seq.
 			for _, forbidden := range []string{
 				"capture.created_by_actor_id = $1::text\n      OR EXISTS",
 				"capture.created_by_actor_id = $3::text\n      OR EXISTS",
 				"capture.created_by_actor_id = $3::text\n          OR EXISTS",
 				"collaboration_membership_room_id",
+				"prior_membership.event_type IN ('room.member.added', 'room.member.removed')",
 			} {
 				if strings.Contains(sqlText, forbidden) {
 					t.Errorf("%s contains forbidden pattern %q", name, forbidden)
@@ -60,6 +68,12 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors thread_floor",
 				"has_parent_rejoin_floor",
 				"rejoin_floor_active",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
+				"cap_ev.room_seq > accessible.target_floor_seq",
+				"ORDER BY cap_ev.room_seq ASC",
 				"capture.created_at >= accessible.floor_joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
 			},
@@ -71,7 +85,12 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors thread_floor",
 				"has_parent_rejoin_floor",
 				"rejoin_floor_active",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
 				"msg.room_seq > accessible.target_floor_seq",
+				"msg_ev.room_seq > accessible.target_floor_seq",
 				"msg.created_at >= accessible.floor_joined_at",
 				"msg_ev.event_type = 'message.created'",
 			},
@@ -83,6 +102,10 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors thread_floor",
 				"has_parent_rejoin_floor",
 				"rejoin_floor_active",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
 				"run.started_at >= accessible.floor_joined_at",
 				"run_msg.room_seq <= accessible.target_floor_seq",
 			},
@@ -94,7 +117,12 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors thread_floor",
 				"has_parent_rejoin_floor",
 				"rejoin_floor_active",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
 				"msg.room_seq > accessible.target_floor_seq",
+				"msg_ev.room_seq > accessible.target_floor_seq",
 				"msg.created_at >= accessible.floor_joined_at",
 				"msg_ev.event_type = 'message.created'",
 			},
@@ -106,6 +134,12 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors thread_floor",
 				"has_parent_rejoin_floor",
 				"rejoin_floor_active",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
+				"cap_ev.room_seq > accessible.target_floor_seq",
+				"ORDER BY cap_ev.room_seq ASC",
 				"capture.created_at >= accessible.floor_joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
 			},
@@ -117,6 +151,12 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors thread_floor",
 				"has_parent_rejoin_floor",
 				"rejoin_floor_active",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+				"OFFSET 1",
+				"cap_ev.room_seq > accessible.target_floor_seq",
+				"ORDER BY cap_ev.room_seq ASC",
 				"capture.created_at >= accessible.floor_joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
 			},
@@ -129,8 +169,13 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 					t.Errorf("%s missing required #3328 guard %q", name, req)
 				}
 			}
-			if strings.Contains(tc.sql, "collaboration_membership_room_id") {
-				t.Errorf("%s must not invoke collaboration_membership_room_id", name)
+			for _, forbidden := range []string{
+				"collaboration_membership_room_id",
+				"prior_membership.event_type IN ('room.member.added', 'room.member.removed')",
+			} {
+				if strings.Contains(tc.sql, forbidden) {
+					t.Errorf("%s contains forbidden pattern %q", name, forbidden)
+				}
 			}
 		})
 	}
