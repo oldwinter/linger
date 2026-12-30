@@ -46,20 +46,16 @@ func TestValidateOffloadEndpointURL_StrictLANAndMeshBoundary(t *testing.T) {
 	t.Parallel()
 
 	allowed := []struct {
-		name     string
-		raw      string
-		wantLoop bool
+		name string
+		raw  string
 	}{
-		{name: "ipv4_loopback", raw: "http://127.0.0.1:23333/v1/", wantLoop: true},
-		{name: "ipv6_loopback", raw: "http://[::1]:23333/v1", wantLoop: true},
-		{name: "localhost", raw: "http://localhost:23333/v1", wantLoop: true},
-		{name: "rfc1918_192_168", raw: "http://192.168.1.42:23333/v1", wantLoop: false},
-		{name: "rfc1918_10", raw: "http://10.12.34.56:23333", wantLoop: false},
-		{name: "rfc1918_172_16", raw: "https://172.24.0.9:23333/v1", wantLoop: false},
-		{name: "ipv6_ula", raw: "http://[fd12:3456:789a::10]:23333/v1", wantLoop: false},
-		{name: "tailscale_cgnat", raw: "http://100.64.25.8:23333/v1", wantLoop: false},
-		{name: "tailscale_magicdns", raw: "https://mac-studio.tail99aa.ts.net:23333/v1", wantLoop: false},
-		{name: "mdns_single_label_local", raw: "http://mac-studio.local:23333/v1", wantLoop: false},
+		{name: "rfc1918_192_168", raw: "http://192.168.1.42:23333/v1"},
+		{name: "rfc1918_10", raw: "http://10.12.34.56:23333"},
+		{name: "rfc1918_172_16", raw: "https://172.24.0.9:23333/v1"},
+		{name: "ipv6_ula", raw: "http://[fd12:3456:789a::10]:23333/v1"},
+		{name: "tailscale_cgnat", raw: "http://100.64.25.8:23333/v1"},
+		{name: "tailscale_magicdns", raw: "https://mac-studio.tail99aa.ts.net:23333/v1"},
+		{name: "mdns_single_label_local", raw: "http://mac-studio.local:23333/v1"},
 	}
 	for _, tc := range allowed {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
@@ -70,8 +66,8 @@ func TestValidateOffloadEndpointURL_StrictLANAndMeshBoundary(t *testing.T) {
 			if canon == "" || hp == "" {
 				t.Fatalf("ValidateOffloadEndpointURL(%q) returned empty canon=%q hp=%q", tc.raw, canon, hp)
 			}
-			if isLoop != tc.wantLoop {
-				t.Fatalf("ValidateOffloadEndpointURL(%q) isLoop=%t, want %t", tc.raw, isLoop, tc.wantLoop)
+			if isLoop {
+				t.Fatalf("ValidateOffloadEndpointURL(%q) isLoop=true, want false", tc.raw)
 			}
 		})
 	}
@@ -81,6 +77,13 @@ func TestValidateOffloadEndpointURL_StrictLANAndMeshBoundary(t *testing.T) {
 		raw  string
 	}{
 		{name: "empty", raw: ""},
+		{name: "ipv4_loopback", raw: "http://127.0.0.1:23333/v1/"},
+		{name: "ipv6_loopback", raw: "http://[::1]:23333/v1"},
+		{name: "localhost", raw: "http://localhost:23333/v1"},
+		{name: "localhost_trailing_dot", raw: "http://localhost.:23333/v1"},
+		{name: "unspecified_v4", raw: "http://0.0.0.0:23333/v1"},
+		{name: "unspecified_v6", raw: "http://[::]:23333/v1"},
+		{name: "ipv4_mapped_ipv6_loopback", raw: "http://[::ffff:127.0.0.1]:23333/v1"},
 		{name: "public_ipv4_dns", raw: "http://8.8.8.8:8000/v1"},
 		{name: "public_ipv4_web", raw: "https://93.184.216.34/v1"},
 		{name: "public_ipv6", raw: "http://[2606:4700:4700::1111]:8000/v1"},
@@ -199,7 +202,7 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 		t.Fatalf("UpsertPeer public: %v", err)
 	}
 
-	// 3. Self-loop endpoint matching local gateway port (even via localhost alias) must be skipped.
+	// 3. Loopback alias AND self LAN endpoint matching local gateway must both be skipped.
 	if err := router.UpsertPeer(PeerNode{
 		PeerID:          "peer-self-port",
 		DisplayName:     "Self Loopback Alias",
@@ -212,6 +215,19 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 		Telemetry:       healthyOffloadTelemetry(20, 24, 0, 0),
 	}); err != nil {
 		t.Fatalf("UpsertPeer self-port: %v", err)
+	}
+	if err := router.UpsertPeer(PeerNode{
+		PeerID:          "peer-self-lan",
+		DisplayName:     "Self LAN Endpoint",
+		Online:          true,
+		DiscoverySource: DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.1.99:23333/v1",
+		RTTMs:           0.4,
+		LastSeenAt:      now,
+		LoadedModels:    []string{"qwen3-8b"},
+		Telemetry:       healthyOffloadTelemetry(120, 128, 0, 0),
+	}); err != nil {
+		t.Fatalf("UpsertPeer self-lan: %v", err)
 	}
 
 	// 4. Busy cold-load LAN peer (lower score).
@@ -265,7 +281,7 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 		ServedModel:         "Qwen/Qwen3-8B-MLX-4bit",
 		RequiredMemoryBytes: 6 << 30,
 		AllowColdLoad:       true,
-		SelfEndpoints:       []string{"127.0.0.1:23333"},
+		SelfEndpoints:       []string{"127.0.0.1:23333", "192.168.1.99:23333"},
 	})
 	if err != nil || !ok {
 		t.Fatalf("SelectOffloadPeer failed: ok=%t err=%v", ok, err)
@@ -306,7 +322,7 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 		ModelID:             "qwen3-8b",
 		RequiredMemoryBytes: 6 << 30,
 		AllowColdLoad:       true,
-		SelfEndpoints:       []string{"127.0.0.1:23333"},
+		SelfEndpoints:       []string{"127.0.0.1:23333", "192.168.1.99:23333"},
 	})
 	if err != nil || !ok {
 		t.Fatalf("SelectOffloadPeer failover failed: ok=%t err=%v", ok, err)
@@ -326,6 +342,7 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 	probeTarget, ok, err := router.SelectOffloadPeer(context.Background(), OffloadRequest{
 		ModelID:       "Qwen/Qwen3-8B-MLX-4bit",
 		AllowColdLoad: true,
+		SelfEndpoints: []string{"127.0.0.1:23333", "192.168.1.99:23333"},
 	})
 	if err != nil || !ok || probeTarget.PeerID != "peer-lan-studio" || probeTarget.ProbeGeneration == 0 {
 		t.Fatalf("expected half-open probe reservation on peer-lan-studio, got %+v ok=%t err=%v", probeTarget, ok, err)
@@ -334,6 +351,7 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 	if _, ok2, _ := router.SelectOffloadPeer(context.Background(), OffloadRequest{
 		ModelID:        "Qwen/Qwen3-8B-MLX-4bit",
 		ExcludePeerIDs: []string{"peer-lan-busy"},
+		SelfEndpoints:  []string{"127.0.0.1:23333", "192.168.1.99:23333"},
 	}); ok2 {
 		t.Fatal("expected second concurrent half-open probe on peer-lan-studio to be blocked while first is in flight")
 	}
@@ -343,6 +361,7 @@ func TestSelectOffloadPeer_RankingHopLoopSelfFilterAndTokenIsolation(t *testing.
 	probeTarget2, ok, err := router.SelectOffloadPeer(context.Background(), OffloadRequest{
 		ModelID:        "Qwen/Qwen3-8B-MLX-4bit",
 		ExcludePeerIDs: []string{"peer-lan-busy"},
+		SelfEndpoints:  []string{"127.0.0.1:23333", "192.168.1.99:23333"},
 	})
 	if err != nil || !ok || probeTarget2.ProbeGeneration == 0 {
 		t.Fatalf("expected re-selectable half-open probe after ReleaseOffloadProbe, got ok=%t err=%v", ok, err)

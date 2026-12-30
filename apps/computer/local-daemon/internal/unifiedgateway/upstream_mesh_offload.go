@@ -134,20 +134,11 @@ func (s *Service) prepareModelWithMeshOffload(
 
 func peerTargetEndpointURL(rawBaseURL, endpointSuffix string, selfEndpoints []string) (string, error) {
 	cleanBase, hostPort, isLoop, err := computemesh.ValidateOffloadEndpointURL(rawBaseURL)
-	if err != nil {
-		return "", err
+	if err != nil || isLoop {
+		return "", computemesh.ErrDisallowedOffloadEndpoint
 	}
-	for _, selfEP := range selfEndpoints {
-		if selfEP == hostPort {
-			return "", computemesh.ErrDisallowedOffloadEndpoint
-		}
-		if isLoop && strings.HasPrefix(selfEP, "127.0.0.1:") {
-			if _, p1, ok1 := strings.Cut(selfEP, ":"); ok1 {
-				if idx := strings.LastIndexByte(hostPort, ':'); idx > 0 && hostPort[idx+1:] == p1 {
-					return "", computemesh.ErrDisallowedOffloadEndpoint
-				}
-			}
-		}
+	if computemesh.IsSelfEndpoint(hostPort, selfEndpoints) {
+		return "", computemesh.ErrDisallowedOffloadEndpoint
 	}
 	for _, knownSuffix := range []string{"/chat/completions", "/embeddings"} {
 		if strings.HasSuffix(cleanBase, knownSuffix) {
