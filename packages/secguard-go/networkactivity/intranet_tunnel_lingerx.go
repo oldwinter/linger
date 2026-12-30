@@ -7,6 +7,7 @@ import "net/netip"
 // TunnelActivity is available to the host's in-process ledger only. Arbitrary
 // LAN names and device IDs must not appear in serialized activity exports.
 type TunnelActivity struct {
+	eventID    string
 	DeviceID   string
 	Host       string
 	IP         netip.Addr
@@ -15,11 +16,20 @@ type TunnelActivity struct {
 }
 
 // RecordTunnel appends one metadata-only, owner-scoped lifecycle event.
-// Target retains the ordinary redaction policy for network activity views.
-func (l *Ledger) RecordTunnel(owner string, info TunnelActivity, state, reason string, sent, received int64) {
+// Pass the returned value back for the terminal update of the same stream.
+// Each event keeps its own immutable snapshot of the private metadata.
+func (l *Ledger) RecordTunnel(owner string, info TunnelActivity, state, reason string, sent, received int64) TunnelActivity {
 	if l == nil {
 		l = &Device
 	}
-	l.record(Event{ID: l.nextEventID(), owner: owner, Source: SourceRelay, Kind: "intranet_tunnel", State: state, Reason: reason,
-		Boundary: "lan", Target: target(info.Host), Tunnel: &info, Sent: sent, Received: received})
+	if info.eventID == "" {
+		info.eventID = l.nextEventID()
+	}
+	boundary := "lan"
+	if state == "blocked" {
+		boundary = "blocked"
+	}
+	l.record(Event{ID: info.eventID, owner: owner, Source: SourceRelay, Kind: "intranet_tunnel", State: state, Reason: reason,
+		Boundary: boundary, Target: target(info.Host), Tunnel: &info, Sent: sent, Received: received})
+	return info
 }

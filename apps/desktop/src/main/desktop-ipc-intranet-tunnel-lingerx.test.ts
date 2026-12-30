@@ -1,4 +1,8 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone), baseline b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import {
   type IntranetTunnelBridge,
   type IntranetTunnelSettings,
@@ -6,6 +10,7 @@ import {
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { IPC, type LingerDesktopApi } from "../shared/api.js";
+import { resolveTeamHubLocalControlToken } from "./airgap-bootstrap.js";
 import { registerIntranetTunnelIpc } from "./desktop-ipc-intranet-tunnel-lingerx.js";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -111,6 +116,59 @@ describe("Desktop intranet control", () => {
     }
     expect(request).not.toHaveBeenCalled();
   });
+  it("uses the active installation's secrets.env for local control", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tunnel-install-"));
+    try {
+      const seed = "0123456789abcdef".repeat(3);
+      writeFileSync(
+        join(home, "secrets.env"),
+        "LINGER_SECRET_SEED=" + seed + "\n",
+      );
+      const current = resolveTeamHubLocalControlToken(home, {});
+      const expected = resolveTeamHubLocalControlToken(undefined, {
+        LINGER_SECRET_SEED: seed,
+      });
+      expect(current).toBeTruthy();
+      expect(current).toBe(expected);
+      const request = vi.fn(async () =>
+        Response.json({ enabled: false, allowlist: [] }),
+      );
+      vi.stubGlobal("fetch", request);
+      await register(true, "http://127.0.0.1:8080", current).get();
+      expect(request).toHaveBeenCalledWith(
+        expect.any(URL),
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Authorization: "Bearer " + expected,
+          }),
+        }),
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+  it.each([
+    ["INVALID_TUNNEL_TARGET", undefined, "privateOnly"],
+    ["INVALID_REQUEST", undefined, "invalid"],
+    ["BLOCKED_TUNNEL_PORT", undefined, "blockedPort"],
+    ["INVALID_TUNNEL_TARGET", "BLOCKED_PORT", "blockedPort"],
+  ] as const)(
+    "surfaces structured validation failures for %s / %s",
+    async (code, reason, problem) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json(
+            { error: { code, reason, message: "untrusted text" } },
+            { status: 400 },
+          ),
+        ),
+      );
+      expect(
+        await register().set({ enabled: true, allowlist: ["nas.local:7000"] }),
+      ).toEqual({ ok: false, reason: problem });
+    },
+  );
   it("never reports an unconfirmed write as enabled", async () => {
     vi.stubGlobal(
       "fetch",

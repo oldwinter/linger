@@ -84,7 +84,28 @@ async function control(
       },
       ...(body ? { body } : {}),
     });
-    if (!response.ok || raw !== host.serverUrl()) return unavailable;
+    if (raw !== host.serverUrl()) return unavailable;
+    if (response.status === 400) {
+      const parsed = z
+        .object({
+          error: z.object({ code: z.string(), reason: z.string().optional() }),
+        })
+        .safeParse(await response.json());
+      if (!parsed.success) return unavailable;
+      const { code, reason } = parsed.data.error;
+      switch (reason ?? code) {
+        case "BLOCKED_TUNNEL_PORT":
+        case "BLOCKED_PORT":
+        case "blockedPort":
+          return { ok: false, reason: "blockedPort" };
+        case "INVALID_TUNNEL_TARGET":
+        case "privateOnly":
+          return { ok: false, reason: "privateOnly" };
+        default:
+          return { ok: false, reason: "invalid" };
+      }
+    }
+    if (!response.ok) return unavailable;
     return validate(await response.json());
   } catch {
     return unavailable;

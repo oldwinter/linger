@@ -103,12 +103,19 @@ func (m *tunnelManager) privatePeer(ip netip.Addr) bool {
 		switch a := addr.(type) {
 		case *net.IPNet:
 			local = a.IP
-			if ones, bits := a.Mask.Size(); bits == 32 && ones < 31 && a.Contains(net.IP(ip.AsSlice())) {
+			if local.To4() == nil {
+				continue
+			}
+			if len(a.Mask) != net.IPv4len && len(a.Mask) != net.IPv6len {
+				return false
+			}
+			mask4 := a.Mask[len(a.Mask)-net.IPv4len:]
+			if ones, bits := mask4.Size(); bits == 32 && ones < 31 && a.Contains(net.IP(ip.AsSlice())) {
 				// Do not target the directed broadcast of a directly attached network.
 				b := ip.As4()
 				broadcast := true
 				for i, octet := range b {
-					if octet|a.Mask[i] != 0xff {
+					if octet|mask4[i] != 0xff {
 						broadcast = false
 						break
 					}

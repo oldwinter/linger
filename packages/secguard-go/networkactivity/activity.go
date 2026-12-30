@@ -69,9 +69,10 @@ func blockedByAirgap(req *http.Request) bool {
 }
 
 type Scope struct {
-	Owner string
-	Room  string
-	Turn  string
+	Tunnel *TunnelActivity `json:"-"`
+	Owner  string
+	Room   string
+	Turn   string
 }
 
 type Event struct {
@@ -221,6 +222,7 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 		Source:   source,
 		Kind:     kind,
 		Target:   cleanedHost,
+		Tunnel:   scope.Tunnel,
 		Boundary: "blocked",
 		State:    "blocked",
 		Reason:   reason,

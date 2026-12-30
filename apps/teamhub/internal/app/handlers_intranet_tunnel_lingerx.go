@@ -10,14 +10,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
-	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
-
-// Remote displays receive only the on/off bit, never private addresses.
-type companionTunnelStatus struct {
-	httpapi.CompanionStatusResponse
-	IntranetTunnelEnabled bool `json:"intranet_tunnel_enabled"`
-}
 
 // Re-read the live device session and pairing for each stream. Neither a
 // room role nor a human browser session proves ownership of this machine.
@@ -28,6 +22,14 @@ func (a *App) intranetTunnelOwner(ctx context.Context, phone mobilegateway.Phone
 	session, err := a.activeStreamSession(ctx, phone.SessionDigest)
 	if err != nil || session.ID == "" || session.AccountID == "" {
 		return ""
+	}
+	if a.cfg.Enterprise.Mode {
+		if a.enterprise == nil {
+			return ""
+		}
+		if _, err := a.enterprise.ResolvePrincipalMembership(ctx, session.HumanTenantID, session.AccountID); err != nil {
+			return ""
+		}
 	}
 	owner, err := a.resolveDeploymentHostOwnerAccountID(ctx)
 	if err != nil || owner != session.AccountID {
@@ -49,9 +51,10 @@ func (a *App) registerIntranetTunnelControl(engine *gin.Engine) {
 func (a *App) intranetTunnelControl(c *gin.Context) {
 	r := c.Request
 	c.Header("Cache-Control", "no-store")
-	_, phone := mobilegateway.PhoneID(r.Context())
+	phoneID, phone := mobilegateway.PhoneID(r.Context())
 	_, noise := mobilegateway.ConnectionID(r.Context())
 	if phone || noise || isPhoneOrRemoteVirtualNetCaller(r) {
+		a.activity.ledger.RecordTunnel("", networkactivity.TunnelActivity{DeviceID: phoneID}, "blocked", "RELAY_PRIVATE_FROM_PHONE", 0, 0)
 		a.writeError(c, http.StatusForbidden, "RELAY_PRIVATE_FROM_PHONE", "Only the host computer can manage this setting")
 		return
 	}
@@ -71,6 +74,10 @@ func (a *App) intranetTunnelControl(c *gin.Context) {
 			return
 		}
 		err = a.mobileGateway.SetIntranetTunnel(policy)
+		if errors.Is(err, mobilegateway.ErrTunnelBlockedPort) {
+			a.writeError(c, http.StatusBadRequest, "BLOCKED_TUNNEL_PORT", "This port cannot be allowed")
+			return
+		}
 		if errors.Is(err, mobilegateway.ErrTunnelConfig) {
 			a.writeError(c, http.StatusBadRequest, "INVALID_TUNNEL_TARGET", "Use a private web address on another device")
 			return

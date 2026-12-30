@@ -16,9 +16,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 func TestIntranetTunnelRejectsForeignAndInactiveSession(t *testing.T) {
@@ -101,6 +103,9 @@ func TestIntranetTunnelLocalControl(t *testing.T) {
 			t.Fatalf("bad body: %d %s", w.Code, w.Body)
 		}
 	}
+	if w := invoke(http.MethodPut, `{"enabled":true,"allowlist":["nas.local:22"]}`, nil); w.Code != 400 || !strings.Contains(w.Body.String(), "BLOCKED_TUNNEL_PORT") {
+		t.Fatalf("missing port reason: %s", w.Body.String())
+	}
 	if app.mobileGateway.IntranetTunnel().Enabled {
 		t.Fatal("rejected changes applied")
 	}
@@ -128,5 +133,90 @@ func TestIntranetTunnelLocalControl(t *testing.T) {
 	}
 	if newGateway().IntranetTunnel().Enabled {
 		t.Fatal("corrupt policy enabled the tunnel")
+	}
+}
+
+func TestIntranetTunnelRejectsInactiveEnterpriseOwner(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{ent.MemberStatusSuspended, ent.MemberStatusOffboarded} {
+		t.Run(status, func(t *testing.T) {
+			ctx := t.Context()
+			repo := ent.NewMemoryRepository()
+			a := &App{sessions: &account.Sessions{}, pairedPhones: &pairedphone.Service{}, enterprise: ent.New(repo, ent.Config{}, ent.Options{})}
+			a.cfg.Enterprise.Mode = true
+			org, err := a.enterprise.EnsureOrganization(ctx, "tenant")
+			if err != nil {
+				t.Fatal(err)
+			}
+			member, err := repo.EnsureOwnerMembership(ctx, org.ID, "tenant", "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			member.Status = status
+			if _, err = repo.UpsertMembership(ctx, member); err != nil {
+				t.Fatal(err)
+			}
+			a.streamSessionChecker = func(context.Context, []byte) (store.GetActiveSessionRow, error) {
+				return store.GetActiveSessionRow{ID: "current", AccountID: "owner", HumanTenantID: "tenant"}, nil
+			}
+			a.hostOwnerAccountResolver = func(context.Context) (string, error) {
+				t.Fatal("inactive enterprise member reached deployment authorization")
+				return "owner", nil
+			}
+			if a.intranetTunnelOwner(ctx, mobilegateway.Phone{ID: "phone", SessionDigest: []byte("current")}) != "" {
+				t.Fatal("inactive member authorized")
+			}
+		})
+	}
+}
+
+func TestIntranetTunnelDirectOnlyAirGap(t *testing.T) {
+	a := &App{mobileRelayLinksOff: true, mobileGateway: mobilegateway.New(mobilegateway.Config{}, http.NotFoundHandler(), nil, nil)}
+	a.cfg.Companion.AirGapped = true
+	a.startMobileRelays(t.Context())
+	if !a.mobileGateway.IsAirGapped() {
+		t.Fatal("startup policy not applied")
+	}
+	for _, blocked := range []bool{false, true} {
+		a.cfg.Companion.AirGapped = blocked
+		a.syncMobileRelays(t.Context())
+		if a.mobileGateway.IsAirGapped() != blocked {
+			t.Fatal("direct-only gateway ignored Companion change")
+		}
+	}
+}
+
+func TestNetworkActivityUnscopedTunnelBlocks(t *testing.T) {
+	a := &App{hostOwnerAccountResolver: func(context.Context) (string, error) { return "owner", nil }}
+	info := networkactivity.TunnelActivity{Host: "nas.local", DeviceID: "private-device"}
+	a.activity.ledger.RecordTunnel("", info, "blocked", "OWNER_REQUIRED", 0, 0)
+	a.activity.ledger.RecordTunnel("", info, "active", "", 0, 0)
+	for _, id := range []string{"owner", "other"} {
+		router := gin.New()
+		router.GET("/v0/local/network-activity", func(c *gin.Context) {
+			c.Set(principalKey, principal{Session: store.GetActiveSessionRow{AccountID: id}})
+			a.networkActivity(c)
+		})
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/v0/local/network-activity", nil)
+		req.RemoteAddr = "127.0.0.1:4444"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var payload struct{ Events []networkactivity.Event }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &payload) != nil || strings.Contains(w.Body.String(), "private-device") {
+			t.Fatal(w.Body.String())
+		}
+		n := 0
+		for _, event := range payload.Events {
+			if event.Kind != "intranet_tunnel" {
+				continue
+			}
+			n++
+			if event.State != "blocked" || event.Boundary != "blocked" || event.Reason != "OWNER_REQUIRED" {
+				t.Fatal(event)
+			}
+		}
+		if (id == "owner" && n != 1) || (id != "owner" && n != 0) {
+			t.Fatalf("account %s saw %d tunnel events", id, n)
+		}
 	}
 }

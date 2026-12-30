@@ -15,6 +15,7 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zh from "@/i18n/locales/lingerx/intranet-tunnel.zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 
+import { companionStatusQueryKey } from "./companion-queries";
 import { IntranetTunnelCard } from "./intranet-tunnel-card-lingerx";
 
 const m = zh.intranetTunnel;
@@ -51,19 +52,32 @@ function mount(localClient = true, enabled = false) {
       />
     </QueryClientProvider>,
   );
-  return { get, set, toggle: screen.getByRole("switch", { name: m.title }) };
+  return {
+    client,
+    get,
+    set,
+    toggle: screen.getByRole("switch", { name: m.title }),
+  };
 }
 
 describe("IntranetTunnelCard", () => {
   it("starts off and confirms both host changes", async () => {
-    const { toggle, set } = mount();
+    const { client, toggle, set } = mount();
+    const statusKey = companionStatusQueryKey("test");
+    client.setQueryData(statusKey, { intranet_tunnel_enabled: false });
+    const unrelated = companionStatusQueryKey("other");
+    client.setQueryData(unrelated, { intranet_tunnel_enabled: false });
     await screen.findByText(m.off);
     expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);
     await screen.findByText(m.on);
     expect(toggle).toBeChecked();
+    expect(client.getQueryState(statusKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(unrelated)?.isInvalidated).toBe(false);
+    client.setQueryData(statusKey, { intranet_tunnel_enabled: true });
     fireEvent.click(toggle);
     await screen.findByText(m.off);
+    expect(client.getQueryState(statusKey)?.isInvalidated).toBe(true);
     expect(set.mock.calls).toEqual([
       [{ enabled: true, allowlist: [] }],
       [{ enabled: false, allowlist: [] }],
@@ -83,9 +97,16 @@ describe("IntranetTunnelCard", () => {
       expect(screen.getByRole("alert")).toHaveTextContent(reason);
     }
     expect(set).not.toHaveBeenCalled();
-    fireEvent.change(input, { target: { value: "nas.local:8443" } });
+    fireEvent.change(input, { target: { value: "   " } });
+    expect(add).toBeDisabled();
+    fireEvent.change(input, { target: { value: "  nas.local:8443  " } });
+    expect(add).toBeEnabled();
     fireEvent.click(add);
     await screen.findByText("nas.local:8443");
+    expect(set).toHaveBeenCalledWith({
+      enabled: false,
+      allowlist: ["nas.local:8443"],
+    });
     expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: m.remove }));
     await waitFor(() =>

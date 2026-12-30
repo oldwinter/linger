@@ -14,6 +14,7 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 
+import { invalidateCompanionQueries } from "./companion-queries";
 import { CompanionCard, CompanionWarningCallout } from "./companion-ui";
 import { intranetTunnelMessages as m } from "./intranet-tunnel.messages";
 
@@ -67,6 +68,7 @@ export function IntranetTunnelCard({
         return;
       }
       queryClient.setQueryData(key, result);
+      void invalidateCompanionQueries(queryClient, tenantId);
       setProblem(undefined);
       setDraft("");
     },
@@ -78,7 +80,7 @@ export function IntranetTunnelCard({
   const disabled = !settings || write.isPending || policy.isFetching;
   function add() {
     if (!settings || disabled) return;
-    const entries = [...settings.allowlist, draft];
+    const entries = [...settings.allowlist, draft.trim()];
     const issue = checkTunnelList(entries);
     if (issue) {
       setProblem(issue);
@@ -131,7 +133,7 @@ export function IntranetTunnelCard({
       ) : null}
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
         <span className="mr-1 text-muted-foreground">{t(m.ports)}</span>
-        {["80", "443", "3000", "5173", "8000–9999"].map((port) => (
+        {["80", "443", "3000", "5173", "8000-9999"].map((port) => (
           <span
             key={port}
             className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono tabular-nums"
@@ -194,7 +196,11 @@ export function IntranetTunnelCard({
                 setProblem(undefined);
               }}
             />
-            <Button type="submit" tone="primary" disabled={disabled || !draft}>
+            <Button
+              type="submit"
+              tone="primary"
+              disabled={disabled || !draft.trim()}
+            >
               {t(m.add)}
             </Button>
           </form>
@@ -204,7 +210,7 @@ export function IntranetTunnelCard({
       ) : null}
       {failure && failure !== "hostOnly" ? (
         <p className="text-xs text-app-danger" role="alert">
-          {t(m[failure])}
+          {t(m[failure === "blockedPort" ? "unsafePort" : failure])}
         </p>
       ) : null}
     </CompanionCard>

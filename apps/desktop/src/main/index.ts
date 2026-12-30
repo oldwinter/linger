@@ -1613,7 +1613,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       mobileCompanion,
       tailscaleMesh,
       tunnelControlToken: () =>
-        resolveTeamHubLocalControlToken(home, process.env),
+        resolveTeamHubLocalControlToken(
+          localServer.home?.trim() || home,
+          process.env,
+        ),
       syncManualVirtualNetHosts: (hosts, syncRequest) =>
         syncManualVirtualNetHostsToTeamHub({
           serverUrl: config.get().serverUrl,

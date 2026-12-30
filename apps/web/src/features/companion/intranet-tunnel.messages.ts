@@ -24,5 +24,5 @@ export const intranetTunnelMessages = defineMessages("intranetTunnel", {
   unavailable:
     "Could not confirm these settings. Check the local service and try again.",
   airgap: "Offline mode is blocking all connections.",
-  loading: "Checking settings…",
+  loading: "Checking settings...",
 });

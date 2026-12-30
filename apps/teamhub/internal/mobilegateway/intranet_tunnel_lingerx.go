@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -80,7 +81,11 @@ func (s *session) dispatchTunnel(st *stream, raw []byte, path string) {
 	info := networkactivity.TunnelActivity{DeviceID: phone.ID, Host: t.host, Port: t.port}
 	var owner string
 	reject := func(code string) {
-		g.activityLedger.RecordTunnel(owner, info, "blocked", code, 0, 0)
+		if code == tunnelAirgap {
+			airgap.RecordBlocked(g.activityLedger, networkactivity.Scope{Owner: owner, Tunnel: &info}, networkactivity.SourceRelay, "intranet_tunnel", t.host)
+		} else {
+			g.activityLedger.RecordTunnel(owner, info, "blocked", code, 0, 0)
+		}
 		reset := tunnelReset{Code: code, Status: http.StatusForbidden, CloseCode: 4503}
 		switch code {
 		case tunnelDialFailed:
@@ -101,6 +106,15 @@ func (s *session) dispatchTunnel(st *stream, raw []byte, path string) {
 		reject("OWNER_REQUIRED")
 		return
 	}
+	// Never expose policy state or allocate a device budget before authorization.
+	check, finish := context.WithTimeout(st.ctx, 5*time.Second)
+	owner = m.owner(check, phone)
+	expired := check.Err() != nil
+	finish()
+	if owner == "" || expired || !bytes.Equal(phone.SessionDigest, s.currentPhone().SessionDigest) {
+		reject("OWNER_REQUIRED")
+		return
+	}
 	ctx, cancel := context.WithTimeout(st.ctx, m.lifetime)
 	defer cancel()
 	if code := m.admit(phone.ID, st, cancel); code != "" {
@@ -108,13 +122,6 @@ func (s *session) dispatchTunnel(st *stream, raw []byte, path string) {
 		return
 	}
 	defer m.release(phone.ID, st)
-	check, finish := context.WithTimeout(ctx, 5*time.Second)
-	owner = m.owner(check, phone)
-	finish()
-	if owner == "" || ctx.Err() != nil || !bytes.Equal(phone.SessionDigest, s.currentPhone().SessionDigest) {
-		reject("OWNER_REQUIRED")
-		return
-	}
 	if !t.permitted(g.IntranetTunnel()) || !m.validTarget(t) {
 		reject(tunnelDenied)
 		return
@@ -134,11 +141,22 @@ func (s *session) dispatchTunnel(st *stream, raw []byte, path string) {
 		}
 		return
 	}
+	if s.emitStreamJSON(ctx, st.id, frameResponse, struct {
+		responseHead
+		State string `json:"state"`
+	}{responseHead{Status: http.StatusSwitchingProtocols, Headers: map[string][]string{}}, "open"}, streamBulk) != nil {
+		_ = conn.Close()
+		return
+	}
 	started := time.Now()
-	g.activityLedger.RecordTunnel(owner, info, "open", "", 0, 0)
+	info = g.activityLedger.RecordTunnel(owner, info, "active", "", 0, 0)
 	sent, received := s.bridgeTunnel(ctx, st, conn)
 	info.DurationMS = time.Since(started).Milliseconds()
-	g.activityLedger.RecordTunnel(owner, info, "complete", "", sent, received)
+	state := "complete"
+	if ctx.Err() != nil {
+		state = "cancelled"
+	}
+	g.activityLedger.RecordTunnel(owner, info, state, "", sent, received)
 	if st.ctx.Err() == nil {
 		end, done := context.WithTimeout(st.ctx, time.Second)
 		defer done()
@@ -165,33 +183,28 @@ func (s *session) bridgeTunnel(parent context.Context, st *stream, conn net.Conn
 		st.stopInput(context.Canceled)
 		_ = conn.Close()
 	}()
-	if s.emitStreamJSON(ctx, st.id, frameResponse, struct {
-		responseHead
-		State string `json:"state"`
-	}{responseHead{Status: http.StatusSwitchingProtocols, Headers: map[string][]string{}}, "open"}, streamBulk) == nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer cancel()
-			for {
-				item, err := st.nextWithContext(ctx)
-				if err != nil || item.kind != frameData || ctx.Err() != nil {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		for {
+			item, err := st.nextWithContext(ctx)
+			if err != nil || item.kind != frameData || ctx.Err() != nil {
+				return
+			}
+			for len(item.data) > 0 {
+				part := item.data[:min(len(item.data), 32<<10)]
+				n, err := conn.Write(part)
+				sent += int64(n)
+				if err != nil || n == 0 {
 					return
 				}
-				for len(item.data) > 0 {
-					part := item.data[:min(len(item.data), 32<<10)]
-					n, err := conn.Write(part)
-					sent += int64(n)
-					if err != nil || n == 0 {
-						return
-					}
-					item.data = item.data[n:]
-					timer.Reset(idle)
-				}
+				item.data = item.data[n:]
+				timer.Reset(idle)
 			}
-		}()
-		received = s.readTunnel(ctx, st, conn, timer, idle)
-	}
+		}
+	}()
+	received = s.readTunnel(ctx, st, conn, timer, idle)
 	cancel()
 	wg.Wait()
 	return sent, received

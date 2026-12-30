@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -26,6 +27,9 @@ type TunnelConfig struct {
 
 // ErrTunnelConfig identifies a rejected host policy.
 var ErrTunnelConfig = errors.New("invalid intranet policy")
+
+// ErrTunnelBlockedPort distinguishes non-overridable ports from address errors.
+var ErrTunnelBlockedPort = fmt.Errorf("%w: blocked port", ErrTunnelConfig)
 
 type tunnelDevice struct {
 	streams map[*stream]context.CancelFunc
@@ -99,6 +103,9 @@ func (m *tunnelManager) validate(cfg TunnelConfig) (TunnelConfig, error) {
 	policy := TunnelConfig{Enabled: cfg.Enabled, Allowlist: []string{}}
 	for _, entry := range cfg.Allowlist {
 		t, ok := parseTunnelTarget(entry)
+		if ok && t.port != 0 && forbiddenTunnelPort(t.port) {
+			return TunnelConfig{}, ErrTunnelBlockedPort
+		}
 		if !ok || !m.validTarget(t) || slices.Contains(policy.Allowlist, t.address()) {
 			return TunnelConfig{}, ErrTunnelConfig
 		}
@@ -220,5 +227,7 @@ func (m *tunnelManager) admit(id string, st *stream, cancel context.CancelFunc) 
 func (m *tunnelManager) release(id string, st *stream) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.devices[id].streams, st)
+	if d := m.devices[id]; d != nil {
+		delete(d.streams, st)
+	}
 }

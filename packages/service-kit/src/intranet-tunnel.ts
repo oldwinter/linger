@@ -8,6 +8,7 @@ export type TunnelProblem =
   | "invalid"
   | "privateOnly"
   | "unsafePort"
+  | "blockedPort"
   | "duplicate"
   | "full";
 export type TunnelResult =

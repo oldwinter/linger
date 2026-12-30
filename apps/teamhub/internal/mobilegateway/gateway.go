@@ -210,6 +210,23 @@ func (g *Gateway) IsAirGapped() bool {
 	return g.airGappedFn != nil && g.airGappedFn()
 }
 
+// ApplyRelayRestrictions enforces Air-Gap even on direct-only installations.
+// It returns true if the caller must skip normal relay reconciliation.
+func (g *Gateway) ApplyRelayRestrictions(airGapped, relayLinksOff bool) bool {
+	if !airGapped && !relayLinksOff {
+		return false
+	}
+	// Clear stale nodes before lifting a block on a direct-only host.
+	if airGapped {
+		g.SetAirGapped(true)
+	}
+	g.SetRelays(nil)
+	if !airGapped {
+		g.SetAirGapped(false)
+	}
+	return true
+}
+
 // SetAirGapped toggles the Gateway's Air-Gapped state. Turning Air-Gapped on
 // immediately cancels every active outbound Relay link while retaining the
 // configured Relay list for seamless recovery when Air-Gapped turns off.

@@ -22,6 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/flynn/noise"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -173,10 +175,23 @@ func TestIntranetTunnelT2Owner(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("invalid handshake accepted")
 	}
-	for _, id := range []string{"collaborator", "guest", "agent", "revoked"} {
-		p, _ := f.phone(t, id, false)
-		openTunnel(p, 1, testPeer)
-		expectTunnelReset(t, p, "OWNER_REQUIRED", 403, 4503)
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			f := tunnelTestGateway(t)
+			m := f.g.tunnels
+			m.cfg.Enabled = enabled
+			for _, id := range []string{"collaborator", "guest", "agent", "revoked"} {
+				p, _ := f.phone(t, id, false)
+				openTunnel(p, 1, testPeer)
+				expectTunnelReset(t, p, "OWNER_REQUIRED", 403, 4503)
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if len(m.devices) != 0 {
+				t.Fatal("unauthorized device allocated a budget")
+			}
+			f.noDial(t)
+		})
 	}
 	f.noDial(t)
 }
@@ -315,7 +330,7 @@ func TestIntranetTunnelT7NoiseEchoRevocation(t *testing.T) {
 		t.Logf("revocation=%s goroutines before=%d after=%d", elapsed, baseline, runtime.NumGoroutine())
 	}
 	events := f.g.activityLedger.Snapshot("owner")
-	if len(events) != 2 || events[0].State != "open" || events[1].State != "complete" || events[1].Sent != int64(len(payload)) || events[1].Received != int64(len(payload)) {
+	if len(events) != 2 || events[0].State != "active" || events[1].State != "cancelled" || events[0].ID != events[1].ID || events[1].Sent != int64(len(payload)) || events[1].Received != int64(len(payload)) {
 		t.Fatalf("events %+v", events)
 	}
 	for _, event := range events {
@@ -330,6 +345,7 @@ func TestIntranetTunnelT7NoiseEchoRevocation(t *testing.T) {
 }
 
 func TestIntranetTunnelT7Airgap(t *testing.T) {
+	before := airgap.BlockedCount()
 	f := tunnelTestGateway(t)
 	f.g.SetAirGapped(true)
 	p, _ := f.phone(t, "phone_1", false)
@@ -337,7 +353,7 @@ func TestIntranetTunnelT7Airgap(t *testing.T) {
 	expectTunnelReset(t, p, tunnelAirgap, 403, 4503)
 	f.noDial(t)
 	events := f.g.activityLedger.Snapshot("owner")
-	if len(events) != 1 || events[0].Reason != tunnelAirgap || events[0].Sent != 0 {
+	if len(events) != 1 || events[0].Reason != networkactivity.ReasonBlockedByAirgap || events[0].Boundary != "blocked" || events[0].Sent != 0 || airgap.BlockedCount() != before+1 {
 		t.Fatal(events)
 	}
 }
@@ -400,7 +416,10 @@ func TestIntranetTunnelT7DeviceCancellation(t *testing.T) {
 			expectTunnelOpen(t, p, 1)
 			switch reason {
 			case "airgap":
-				f.g.SetAirGapped(true)
+				const relayLinksOff = true
+				if !f.g.ApplyRelayRestrictions(true, relayLinksOff) {
+					t.Fatal("direct-only deployment attempted relay reconciliation")
+				}
 			case "disable":
 				if err := f.g.SetIntranetTunnel(TunnelConfig{}); err != nil {
 					t.Fatal(err)
@@ -418,6 +437,10 @@ func TestIntranetTunnelT7DeviceCancellation(t *testing.T) {
 			if reason != "reset" {
 				if frame := p.next(); frame.kind != frameEnd {
 					t.Fatalf("missing end: %d", frame.kind)
+				}
+				events := f.g.activityLedger.Snapshot("owner")
+				if len(events) != 2 || events[1].State != "cancelled" || events[0].ID != events[1].ID {
+					t.Fatalf("wrong terminal update for %s: %+v", reason, events)
 				}
 			}
 		})
@@ -486,5 +509,58 @@ func TestIntranetTunnelT7RateLimit(t *testing.T) {
 	expectTunnelReset(t, p, "RATE_LIMITED", 429, 4429)
 	if f.dials.Load() != 32 {
 		t.Fatal(f.dials.Load())
+	}
+}
+
+func TestIntranetTunnelNormalEnd(t *testing.T) {
+	f := tunnelTestGateway(t)
+	p, _ := f.phone(t, "phone_1", false)
+	openTunnel(p, 1, testPeer)
+	expectTunnelOpen(t, p, 1)
+	tunnelEcho(t, p, "hello")
+	p.write(frameEnd, 1, nil)
+	if frame := p.next(); frame.kind != frameEnd {
+		t.Fatalf("end: %d", frame.kind)
+	}
+	events := f.g.activityLedger.Snapshot("owner")
+	if len(events) != 2 || events[0].ID == "" || events[0].ID != events[1].ID || events[0].State != "active" || events[1].State != "complete" || events[1].Sent != 5 || events[1].Received != 5 {
+		t.Fatalf("unexpected updates: %+v", events)
+	}
+}
+
+func TestIntranetTunnelFailedOpen(t *testing.T) {
+	f := tunnelTestGateway(t)
+	s, cancel := propNewTestSession(t.Context(), 1, false, nil)
+	defer cancel(nil)
+	s.gateway = f.g
+	s.phone = Phone{ID: "phone_1", SessionDigest: []byte("digest-1")}
+	s.phoneKey = make([]byte, 32)
+	s.recv, s.send = new(noise.CipherState), new(noise.CipherState)
+	st := newStream(s, 1)
+	defer st.finish()
+	queued := 0
+	s.outbound.beforeStreamLock = func() {
+		queued++
+		cancel(errStreamReset)
+	}
+	path := tunnelPath + "?to=" + testPeer
+	head, _ := json.Marshal(socketHead{Path: path})
+	s.dispatchTunnel(st, head, path)
+	f.echoed.Wait()
+	if queued != 1 || f.connected.Load() != 1 || len(f.g.activityLedger.Snapshot("owner")) != 0 {
+		t.Fatal("failed 101 must not publish a stream lifecycle")
+	}
+	f.g.tunnels.release("unknown", st)
+}
+
+func TestIntranetTunnelMappedMask(t *testing.T) {
+	m := tunnelTestGateway(t).g.tunnels
+	m.interfaces = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.1.50"), Mask: net.CIDRMask(120, 128)}}, nil
+	}
+	for ip, allowed := range map[string]bool{"192.168.1.50": false, "192.168.1.255": false, "192.168.1.21": true, "192.168.2.255": true} {
+		if m.privatePeer(netip.MustParseAddr(ip)) != allowed {
+			t.Errorf("wrong classification for %s", ip)
+		}
 	}
 }

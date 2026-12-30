@@ -252,10 +252,7 @@ export function CompanionRemoteSection({
         key={tenantId}
         tenantId={tenantId}
         localClient={localClient}
-        enabled={
-          "intranet_tunnel_enabled" in status &&
-          status.intranet_tunnel_enabled === true
-        }
+        enabled={status.intranet_tunnel_enabled === true}
         airGapped={status.air_gapped}
       />
       <CompanionCard>

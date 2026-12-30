@@ -22926,6 +22926,7 @@ type CompanionStatusResponse struct {
 	EndpointUrl                string                       `json:"endpoint_url"`
 	Entitlement                CompanionEntitlementResponse `json:"entitlement"`
 	Gardens                    []CompanionGardenDeployment  `json:"gardens"`
+	IntranetTunnelEnabled      *bool                        `json:"intranet_tunnel_enabled,omitempty"`
 	LastHeadCommitId           string                       `json:"last_head_commit_id"`
 	LastServerSeq              int64                        `json:"last_server_seq"`
 	LastSyncError              string                       `json:"last_sync_error"`
