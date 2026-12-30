@@ -10838,6 +10838,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
             redactSecrets: (text: string) => string;
           },
           page: unknown,
+          isolatedContext: unknown,
           onPageClose: () => void,
         ): PatchedTabLike;
         prototype: PatchedTabLike;
@@ -11611,7 +11612,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       };
     };
 
-    let threwLoggerOnce = false;
+    let armLoggerThrowOnClose = true;
     const browser = await playwrightCore.chromium.launch({
       headless: true,
       executablePath,
@@ -11619,10 +11620,10 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
         isEnabled: (name) => name === "api",
         log: (_name, _severity, message) => {
           if (
-            !threwLoggerOnce &&
+            armLoggerThrowOnClose &&
             String(message).includes("browser.close started")
           ) {
-            threwLoggerOnce = true;
+            armLoggerThrowOnClose = false;
             throw new Error("synthetic logger boom on browser.close start");
           }
         },
@@ -11637,7 +11638,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       await page.setContent('<button id="live-btn">Live Button</button>');
       const liveLocator = page.locator("#live-btn");
       const tabCtx = { config: {}, redactSecrets: (text: string) => text };
-      const existingTab = new tools.Tab(tabCtx, page, () => {});
+      const existingTab = new tools.Tab(tabCtx, page, undefined, () => {});
 
       // 8a. Launch logger throws once on browser.close start (valid options):
       //     browser remains connected and both existing & fresh Tabs succeed.
@@ -11650,7 +11651,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       await expect(
         existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
       ).resolves.toEqual({ associatedLabelClick: false });
-      const freshAfterLogger = new tools.Tab(tabCtx, page, () => {});
+      const freshAfterLogger = new tools.Tab(tabCtx, page, undefined, () => {});
       await expect(
         freshAfterLogger.checkClickTargetActionable(liveLocator, "e1", 500),
       ).resolves.toEqual({ associatedLabelClick: false });
@@ -11666,7 +11667,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       await expect(
         existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
       ).resolves.toEqual({ associatedLabelClick: false });
-      const freshAfterReason = new tools.Tab(tabCtx, page, () => {});
+      const freshAfterReason = new tools.Tab(tabCtx, page, undefined, () => {});
       await expect(
         freshAfterReason.checkClickTargetActionable(liveLocator, "e1", 500),
       ).resolves.toEqual({ associatedLabelClick: false });
@@ -11736,6 +11737,7 @@ it("attaches recovery viewport snapshot and occluder refs under a dedicated Phas
       expect(browser._closeSucceeded).toBe(true);
       expect(browser.isConnected()).toBe(false);
     } finally {
+      armLoggerThrowOnClose = false;
       await browser.close().catch(() => {});
     }
   }
