@@ -944,6 +944,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         showToast = { message, isError -> showToast(message, isError = isError) },
         strings = ::appString,
     )
+    val edgeStream = EdgeOfflineStreamController(
+        scope = workspaceJobs,
+        workspaceProvider = {
+            val core = _uiState.value.core
+            EdgeStreamWorkspaceContext(
+                scope = core.workspaceScope,
+                generation = core.workspaceGeneration,
+                isDemoMode = core.demoMode,
+            )
+        },
+    )
 
     /** Native on-device LiteRT-LM inference, local model manager, and Phone Pi bridge controller. */
     val onDevice: dev.oldwinter.lingerx.ondevice.OnDeviceController by lazy {
@@ -1491,6 +1502,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val data = event.data ?: return
                 runCatching { CoreBridgeJson.decodeFromJsonElement<RetractedMessageEventDto>(data) }
                     .onSuccess { handleMessageRetractedEvent(it) }
+            }
+
+            "edge.stream" -> {
+                val data = event.data ?: return
+                runCatching { CoreBridgeJson.decodeFromJsonElement<EdgeStreamEventDto>(data) }
+                    .onSuccess { edgeStream.handleStreamEvent(it) }
             }
 
             "nav.replace" -> {
@@ -4666,6 +4683,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         companion.reset()
         personalPulse.reset()
         voiceVocabulary.reset()
+        edgeStream.resetForScopeChange()
         helpers.resetForHostSwitch()
         clearDemoRuntimeCaches()
         localMessages.clear()
@@ -6502,6 +6520,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         runCatching { getApplication<Application>().unregisterComponentCallbacks(memoryCallbacks) }
         val stopDiscoveryOnClose = discoveryGate.reset() == DiscoveryCommand.STOP
         runCatching { onDevice.close() }
+        edgeStream.resetForScopeChange()
         runStopCoordinator.clear()
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release()
         val prior = pendingStop

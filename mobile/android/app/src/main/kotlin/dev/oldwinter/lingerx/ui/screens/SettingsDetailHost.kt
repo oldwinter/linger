@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.EdgeOfflineStreamState
 import dev.oldwinter.lingerx.core.NativeSettingsDepthGateway
 import dev.oldwinter.lingerx.core.PreviewSettingsDepthGateway
 import dev.oldwinter.lingerx.core.RouteEventDto
@@ -87,6 +88,11 @@ fun SettingsDetailHost(
     },
     onOpenLocalChat: (() -> Unit)? = null,
     onOpenOnDeviceSettings: (() -> Unit)? = null,
+    edgeStreamState: EdgeOfflineStreamState = EdgeOfflineStreamState(),
+    onStartEdgeStream: (question: String, sourceHint: String) -> Unit = { _, _ -> },
+    onStopEdgeStream: () -> Unit = {},
+    onRetryEdgeStream: () -> Unit = {},
+    onClearEdgeStream: () -> Unit = {},
     modifier: Modifier = Modifier,
     showBackButton: Boolean = true,
 ) {
@@ -133,6 +139,11 @@ fun SettingsDetailHost(
                 onBack = onBack,
                 onOpenLocalChat = onOpenLocalChat,
                 onOpenOnDeviceSettings = onOpenOnDeviceSettings,
+                edgeStreamState = edgeStreamState,
+                onStartEdgeStream = onStartEdgeStream,
+                onStopEdgeStream = onStopEdgeStream,
+                onRetryEdgeStream = onRetryEdgeStream,
+                onClearEdgeStream = onClearEdgeStream,
                 modifier = modifier,
             )
             SettingsDetailSection.PRIVACY_ROUTER -> SettingsPrivacyRouterScreen(

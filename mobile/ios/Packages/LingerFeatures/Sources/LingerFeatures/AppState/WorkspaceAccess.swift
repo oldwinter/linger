@@ -101,6 +101,7 @@ extension LingerAppStore {
         clearPulsePreferencesSheet()
         personalPulseController.reset()
         voiceVocabularyController.reset()
+        edgeStreamController.resetForScopeChange()
         closeMailCanvas()
     }
 

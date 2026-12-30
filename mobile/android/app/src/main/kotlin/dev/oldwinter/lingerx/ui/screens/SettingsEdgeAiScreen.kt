@@ -21,6 +21,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.EdgeGuardrailRules
+import dev.oldwinter.lingerx.core.EdgeOfflineStreamState
 import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsEdgeState
 import dev.oldwinter.lingerx.core.formatByteSize
@@ -47,6 +48,11 @@ fun SettingsEdgeAiScreen(
     onBack: () -> Unit,
     onOpenLocalChat: (() -> Unit)? = null,
     onOpenOnDeviceSettings: (() -> Unit)? = null,
+    edgeStreamState: EdgeOfflineStreamState = EdgeOfflineStreamState(),
+    onStartEdgeStream: (question: String, sourceHint: String) -> Unit = { _, _ -> },
+    onStopEdgeStream: () -> Unit = {},
+    onRetryEdgeStream: () -> Unit = {},
+    onClearEdgeStream: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -483,7 +489,17 @@ fun SettingsEdgeAiScreen(
                 )
             }
 
-            // 5. Local Vector Index & Reindex
+            // 5. Offline Emergency Live Streaming (Seam 5 loopback SSE + built-in fallback)
+            EdgeOfflineStreamCard(
+                streamState = edgeStreamState,
+                assistEnabled = !prefs.emergencyAssistDisabled,
+                onStartStream = onStartEdgeStream,
+                onStopStream = onStopEdgeStream,
+                onRetryStream = onRetryEdgeStream,
+                onClearStream = onClearEdgeStream,
+            )
+
+            // 6. Local Vector Index & Reindex
             SettingsDepthCard(
                 title = stringResource(R.string.sdepth_edge_vectors_title),
                 subtitle = stringResource(

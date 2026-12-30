@@ -339,6 +339,7 @@ public final class LingerAppStore {
 
     // Wave 9 Deep Settings, Experimental Features (Labs), APNs, Widgets, Live Activity, EdgeBridge & Share state
     public private(set) var settingsDepthController: SettingsDepthController
+    public private(set) var edgeStreamController: EdgeOfflineStreamController
     public let experimentalFeaturesStore: ExperimentalFeaturesStore
     public var experimentalFeaturesSession: ExperimentalFeaturesSession
     public let apnsManager: APNsNotificationManager
@@ -537,6 +538,12 @@ public final class LingerAppStore {
         self.settingsDepthController = SettingsDepthController(
             bridge: bridge,
             toastHandler: { _ in }
+        )
+        self.edgeStreamController = EdgeOfflineStreamController(
+            bridge: bridge,
+            workspaceProvider: { nil },
+            epochProvider: { 0 },
+            isDemoMode: { launchConfig.demoMode }
         )
         self.apnsManager = apnsManager ?? APNsNotificationManager()
         self.edgeBridgeController = EdgeBridgeHostController()
@@ -797,6 +804,13 @@ public final class LingerAppStore {
             toastHandler: { [weak self] message in
                 self?.showToast(message)
             }
+        )
+        self.edgeStreamController = EdgeOfflineStreamController(
+            bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            epochProvider: { [weak self] in self?.workspaceEpoch ?? 0 },
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() }
         )
         self.liveActivityController = LiveActivityBridgeController(
             syncGrant: { [weak self] token, tokenKind, activityId in
@@ -1757,6 +1771,7 @@ public final class LingerAppStore {
         clearWave3TransientChatState()
         clearWave8VoiceAndCompanionState()
         settingsDepthController.resetForScopeChange()
+        edgeStreamController.resetForScopeChange()
         hostProbes.removeAll()
         simulatedOfflineOverride = false
 
@@ -2083,6 +2098,7 @@ public final class LingerAppStore {
         roomsScope = RoomsScopeDTO()
         liveScope = LiveScopeDTO()
         libraryScope = LibraryScopeDTO()
+        edgeStreamController.resetForScopeChange()
         pinProbe = nil
         deepLinkGate.cancelPendingPair()
         connectReturnRoute = nil
@@ -2500,6 +2516,8 @@ public final class LingerAppStore {
                     self.handleWave7TerminalOutputEvent(envelope.data)
                 case "message.retracted":
                     self.handleMessageRetractedEvent(envelope.data)
+                case "edge.stream":
+                    self.handleEdgeStreamEvent(envelope.data)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

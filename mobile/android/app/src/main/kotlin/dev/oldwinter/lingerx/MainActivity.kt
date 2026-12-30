@@ -3043,6 +3043,7 @@ private fun RenderSettingsDetailDestination(
     section: SettingsDetailSection,
     showBackButton: Boolean,
 ) {
+    val edgeStreamState by viewModel.edgeStream.state.collectAsState()
     SettingsDetailHost(
         section = section,
         hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
@@ -3059,6 +3060,11 @@ private fun RenderSettingsDetailDestination(
         },
         onOpenLocalChat = { viewModel.openLocalChat() },
         onOpenOnDeviceSettings = { viewModel.openOnDeviceSettings() },
+        edgeStreamState = edgeStreamState,
+        onStartEdgeStream = { q, hint -> viewModel.edgeStream.startStream(q, hint) },
+        onStopEdgeStream = { viewModel.edgeStream.stopStream() },
+        onRetryEdgeStream = { viewModel.edgeStream.retryLastPrompt() },
+        onClearEdgeStream = { viewModel.edgeStream.clearResponse() },
         showBackButton = showBackButton,
     )
 }

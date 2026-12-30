@@ -472,6 +472,7 @@ func (s *AppStore) Close() {
 	}
 	s.StopDiscovery()
 	s.StopPushBridge()
+	s.closeEdgeStreams()
 	s.Disconnect()
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()

@@ -317,6 +317,14 @@ public struct SettingsEdgeAIView: View {
                 )
             }
 
+            // Offline Emergency Live Streaming (Seam 5 loopback SSE + built-in fallback)
+            if edge.prefs.enabled {
+                EdgeOfflineStreamSectionView(
+                    store: store,
+                    assistEnabled: !edge.prefs.emergencyAssistDisabled
+                )
+            }
+
             // Local Vector Index Card
             SettingsDepthCard {
                 Text(TownL10n.string("sdepth_edge_vectors_title", language: language))
