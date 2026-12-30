@@ -409,6 +409,7 @@ accessible_rooms AS (
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
+     AND mr.parent_room_id IS NULL
      AND thread.parent_room_id IS NOT NULL
      AND thread.tenant_id = $1::text
      AND thread.deleted_at IS NULL
@@ -638,6 +639,7 @@ accessible_rooms AS (
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
+     AND mr.parent_room_id IS NULL
      AND thread.parent_room_id IS NOT NULL
      AND thread.tenant_id = $1::text
      AND thread.deleted_at IS NULL
@@ -771,6 +773,7 @@ accessible_rooms AS (
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
+     AND mr.parent_room_id IS NULL
      AND thread.parent_room_id IS NOT NULL
      AND thread.tenant_id = $1::text
      AND thread.deleted_at IS NULL
@@ -957,6 +960,7 @@ accessible_rooms AS (
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
+     AND mr.parent_room_id IS NULL
      AND thread.parent_room_id IS NOT NULL
      AND thread.tenant_id = $1::text
      AND thread.deleted_at IS NULL

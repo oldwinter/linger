@@ -45,6 +45,7 @@ FROM (
     JOIN public.rooms access_room
       ON access_room.id = COALESCE(room.parent_room_id, room.id)
      AND access_room.tenant_id = room.tenant_id
+     AND access_room.parent_room_id IS NULL
      AND access_room.deleted_at IS NULL
      AND access_room.deletion_started_at IS NULL
     JOIN public.room_members membership
@@ -388,7 +389,7 @@ ANALYZE;
 		{"u2_comember_and_mid_depth2", laQueryArgs{laText("t1"), laText("act_t1_u2"), dOct01, tsOct01}, []laDayCount{
 			{"2026-10-01", 2}, {"2026-10-02", 1}, {"2026-10-05", 1}, {"2026-10-06", 1},
 			{"2026-10-07", 1}, {"2026-10-13", 1}, {"2026-10-14", 1}, {"2026-10-16", 1},
-			{"2026-10-17", 2}, {"2026-10-26", 1}, {"2026-11-15", 4},
+			{"2026-10-17", 2}, {"2026-11-15", 4},
 		}},
 		{"u3_child_under_deleted_parent_blocked", laQueryArgs{laText("t1"), laText("act_t1_u3"), dOct01, tsOct01}, []laDayCount{}},
 		{"u4_zero_rooms", laQueryArgs{laText("t1"), laText("act_t1_u4"), dOct01, tsOct01}, []laDayCount{}},

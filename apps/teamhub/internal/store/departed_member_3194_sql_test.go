@@ -63,6 +63,29 @@ func TestDepartedMemberAndDeletingRoomGuards3194(t *testing.T) {
 					t.Errorf("%s missing required guard %q", name, required)
 				}
 			}
+			// Both Branch 1 (root rooms) and Branch 2 (child thread expansion)
+			// must enforce mr.parent_room_id IS NULL so grandchild threads under
+			// a deleting/deleted ancestor cannot bypass ancestor checks.
+			_, afterUnion, hasUnion := strings.Cut(sqlText, "UNION ALL")
+			if !hasUnion {
+				t.Fatalf("%s missing UNION ALL between Branch 1 and Branch 2", name)
+			}
+			branch2End := strings.Index(afterUnion, ")")
+			if branch2End < 0 {
+				branch2End = len(afterUnion)
+			}
+			var branch2 string
+			switch {
+			case strings.Contains(afterUnion, "\nSELECT\n"):
+				branch2, _, _ = strings.Cut(afterUnion, "\nSELECT\n")
+			case strings.Contains(afterUnion, "\nSELECT "):
+				branch2, _, _ = strings.Cut(afterUnion, "\nSELECT ")
+			default:
+				branch2 = afterUnion[:branch2End]
+			}
+			if !strings.Contains(branch2, "mr.parent_room_id IS NULL") {
+				t.Errorf("%s Branch 2 missing mr.parent_room_id IS NULL guard:\n%s", name, branch2)
+			}
 			if strings.Contains(sqlText, "collaboration_membership_room_id") {
 				t.Errorf("%s must not call collaboration_membership_room_id per row", name)
 			}
