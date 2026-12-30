@@ -3,7 +3,9 @@ package mcpproxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 )
@@ -46,6 +48,7 @@ type parsedBaselineRPC struct {
 	hasOther     bool
 	hasReadSpill bool
 	isCursor     bool
+	cursor       string
 	id           json.RawMessage
 	callNames    []string
 	singleRPCID  json.RawMessage
@@ -153,12 +156,13 @@ func inspectBaselineRPC(body []byte) parsedBaselineRPC {
 				}
 				if rawCursor, hasCursor := paramFields["cursor"]; hasCursor && !isJSONNull(rawCursor) {
 					cursor, ok := jsonString(rawCursor)
-					if !ok {
+					if !ok || len(cursor) > maxBaselineCursorBytes {
 						out.invalid = true
 						return
 					}
 					if cursor != "" {
 						out.isCursor = true
+						out.cursor = cursor
 					}
 				}
 			}
@@ -238,7 +242,19 @@ func inspectBaselineRPC(body []byte) parsedBaselineRPC {
 }
 
 func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) (blockNow bool, interceptList bool, info parsedBaselineRPC) {
-	if g == nil || method != http.MethodPost {
+	if g == nil {
+		return false, false, parsedBaselineRPC{}
+	}
+	if method == http.MethodDelete {
+		if len(body) > 0 {
+			return true, false, parsedBaselineRPC{invalid: true}
+		}
+		if err := g.store.CheckServerNotBlocked(g.key); err != nil {
+			return true, false, parsedBaselineRPC{}
+		}
+		return false, false, parsedBaselineRPC{}
+	}
+	if method != http.MethodPost {
 		return false, false, parsedBaselineRPC{}
 	}
 	info = inspectBaselineRPC(body)
@@ -250,6 +266,11 @@ func (g *proxyBaselineGuard) shouldInterceptRequest(method string, body []byte) 
 		// mixed batches containing tools/call so an attacker cannot smuggle an
 		// unverified tool catalog or tool invocation alongside another RPC.
 		return true, false, info
+	}
+	if info.hasList && info.isCursor {
+		if err := g.store.CheckCursorAllowed(g.key, info.cursor); err != nil {
+			return true, false, info
+		}
 	}
 	if info.hasCall {
 		for _, toolName := range info.callNames {
@@ -309,6 +330,22 @@ func hasUnexpectedContentEncoding(headers http.Header) bool {
 	return false
 }
 
+func hasAmbiguousContentType(headers http.Header) bool {
+	values := headers.Values("Content-Type")
+	if len(values) == 0 {
+		return false
+	}
+	if len(values) > 1 {
+		return true
+	}
+	trimmed := strings.TrimSpace(values[0])
+	if trimmed == "" {
+		return false
+	}
+	_, _, err := mime.ParseMediaType(trimmed)
+	return err != nil
+}
+
 func (g *proxyBaselineGuard) handleToolsListResponse(
 	writer http.ResponseWriter,
 	info parsedBaselineRPC,
@@ -317,6 +354,13 @@ func (g *proxyBaselineGuard) handleToolsListResponse(
 	observed *catalogWriter,
 	catalog *catalogState,
 ) {
+	if hasAmbiguousContentType(response.Header) {
+		if catalog != nil {
+			catalog.finish(ErrToolsBaselineBlocked)
+		}
+		g.writeBlockedRPC(writer, info.id)
+		return
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		copyHeaders(writer.Header(), response.Header)
 		writer.WriteHeader(response.StatusCode)
@@ -343,6 +387,15 @@ func (g *proxyBaselineGuard) handleToolsListResponse(
 	}
 	snapshot, parseErr := ParseToolsListResponse(info.id, responseMedia, rawResp)
 	if parseErr != nil {
+		if errors.Is(parseErr, errToolsListMethodNotFound) && !info.isCursor && g.store.AllowMethodNotFoundPassThrough(g.key) {
+			copyHeaders(writer.Header(), response.Header)
+			writer.Header().Del("Content-Length")
+			writer.WriteHeader(response.StatusCode)
+			if _, err := writer.Write(rawResp); err != nil && observed != nil {
+				observed.interrupted = true
+			}
+			return
+		}
 		// Fail closed on unparseable or duplicate-key tools/list catalogs.
 		if catalog != nil {
 			catalog.finish(ErrToolsBaselineBlocked)
@@ -352,7 +405,7 @@ func (g *proxyBaselineGuard) handleToolsListResponse(
 	}
 	var eval ToolBaselineEvaluation
 	if info.isCursor {
-		eval = g.store.EvaluateCursorPage(g.identity, snapshot)
+		eval = g.store.EvaluateCursorPageWithCursor(g.identity, info.cursor, snapshot)
 	} else {
 		eval = g.store.EvaluateToolsList(g.identity, snapshot)
 	}

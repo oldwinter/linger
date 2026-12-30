@@ -1,6 +1,7 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -182,13 +183,63 @@ func (g *proxyOutputGuard) close() {
 	}
 }
 
-// maskRPCResponse inspects a JSON-RPC 2.0 tools/call response body and masks
-// oversized text content with a head+tail excerpt, deterministic notice, and
-// optional spill file pointer. Normal-sized responses are returned untouched.
+// maskRPCResponse inspects a JSON-RPC 2.0 tools/call response body (single
+// object or batch response array) and masks oversized text content with a
+// head+tail excerpt, deterministic notice, and optional spill file pointer.
+// Normal-sized responses are returned untouched.
 func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]byte, bool) {
 	if g == nil || len(body) == 0 {
 		return body, false
 	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return body, false
+	}
+	if trimmed[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var batch []any
+		if err := dec.Decode(&batch); err != nil || len(batch) == 0 {
+			return body, false
+		}
+		changedAny := false
+		for i, rawItem := range batch {
+			envelope, ok := rawItem.(map[string]any)
+			if !ok || envelope == nil {
+				continue
+			}
+			if g.maskRPCEnvelope(serverName, envelope) {
+				batch[i] = envelope
+				changedAny = true
+			}
+		}
+		if !changedAny {
+			return body, false
+		}
+		encoded, err := json.Marshal(batch)
+		if err != nil {
+			return body, false
+		}
+		return encoded, true
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var envelope map[string]any
+	if err := dec.Decode(&envelope); err != nil || envelope == nil {
+		return body, false
+	}
+	if !g.maskRPCEnvelope(serverName, envelope) {
+		return body, false
+	}
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return body, false
+	}
+	return encoded, true
+}
+
+func (g *proxyOutputGuard) maskRPCEnvelope(serverName string, envelope map[string]any) bool {
 	g.mu.Lock()
 	limit := g.maxBytes
 	if g.cumulativeBytes >= g.cumulativeLimit {
@@ -196,17 +247,13 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 	}
 	g.mu.Unlock()
 
-	var envelope map[string]any
-	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
-		return body, false
-	}
 	resultObj, ok := envelope["result"].(map[string]any)
 	if !ok || resultObj == nil {
-		return body, false
+		return false
 	}
 	items, ok := resultObj["content"].([]any)
 	if !ok || len(items) == 0 {
-		return body, false
+		return false
 	}
 
 	totalTextBytes := 0
@@ -232,7 +279,7 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 		g.mu.Lock()
 		g.cumulativeBytes += totalTextBytes
 		g.mu.Unlock()
-		return body, false
+		return false
 	}
 
 	spillPath := g.writeSpill(serverName, strings.Join(fullParts, "\n\n"))
@@ -281,14 +328,10 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 	}
 	resultObj["content"] = maskedItems
 	envelope["result"] = resultObj
-	encoded, err := json.Marshal(envelope)
-	if err != nil {
-		return body, false
-	}
 	g.mu.Lock()
 	g.cumulativeBytes += keptTotal
 	g.mu.Unlock()
-	return encoded, true
+	return true
 }
 
 func (g *proxyOutputGuard) writeSpill(serverName, content string) string {
