@@ -4,17 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/hkdf"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,9 +88,17 @@ type activeYieldLeaseEntry struct {
 	reason   string
 }
 
+type queuedYieldEvent struct {
+	ticket uint64
+	event  MemoryArbiterYieldEvent
+}
+
 type yieldQueue struct {
-	events []MemoryArbiterYieldEvent
-	done   chan struct{}
+	events          []queuedYieldEvent
+	running         bool
+	enqueuedTicket  uint64
+	completedTicket uint64
+	progressCh      chan struct{}
 }
 
 // MemoryArbiterYieldPublisher delivers non-blocking, strictly ordered Seam 4B
@@ -105,18 +110,20 @@ type MemoryArbiterYieldPublisher struct {
 	monitorInterval                        time.Duration
 	yieldActiveProbe                       func() bool
 	now                                    func() time.Time
+	writeSignalFile                        func(context.Context, string, []byte) error
 	httpClient                             *http.Client
 	abortCtx                               context.Context
 	abortCancel                            context.CancelFunc
 	mu                                     sync.Mutex
 	closed, effectiveYielded, monitorAlive bool
+	activeWorkers                          int
+	workersDone                            chan struct{}
 	leaseIDSeq, observedEpoch              uint64
 	leases                                 map[uint64]activeYieldLeaseEntry
 	effectiveStrategy                      MemoryArbiterYieldStrategy
 	nextEventSeq, lastUpdatedAtMs          int64
 	fileQ, httpQ                           yieldQueue
 	monitorWakeCh                          chan struct{}
-	wg                                     sync.WaitGroup
 }
 
 // NewMemoryArbiterYieldPublisher constructs a validated, non-blocking publisher.
@@ -155,7 +162,8 @@ func NewMemoryArbiterYieldPublisher(cfg MemoryArbiterYieldPublisherConfig) (*Mem
 		stateDir: stateDir, pushURL: pushURL, bearerToken: bearer,
 		ttlMs:      clampPositive(cfg.TTLMs, DefaultMemoryArbiterYieldTTLMs, minYieldTTLMs, maxYieldTTLMs),
 		generation: gen, monitorInterval: clampPositive(cfg.MonitorInterval, defaultMonitorTick, 2*time.Millisecond, 50*time.Millisecond),
-		yieldActiveProbe: cfg.YieldActiveProbe, now: nowFn, httpClient: client,
+		yieldActiveProbe: cfg.YieldActiveProbe, now: nowFn,
+		writeSignalFile: atomicWriteYieldSignalFileContext, httpClient: client,
 		abortCtx: abortCtx, abortCancel: abortCancel,
 		leases: make(map[uint64]activeYieldLeaseEntry), nextEventSeq: 1, monitorWakeCh: make(chan struct{}, 1),
 	}, nil
@@ -285,7 +293,8 @@ func (p *MemoryArbiterYieldPublisher) ObserveArbiterYield(strategy MemoryArbiter
 	}
 }
 
-// Flush waits until all transitions enqueued prior to Flush have been delivered.
+// Flush waits until all transitions enqueued prior to Flush have been delivered
+// across both the atomic signal file queue and the loopback HTTP push queue.
 func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 	if p == nil {
 		return nil
@@ -293,18 +302,33 @@ func (p *MemoryArbiterYieldPublisher) Flush(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	p.mu.Lock()
+	fileTarget := p.fileQ.enqueuedTicket
+	httpTarget := p.httpQ.enqueuedTicket
+	p.mu.Unlock()
 	for {
 		p.mu.Lock()
-		done := p.fileQ.done
-		if done == nil {
-			done = p.httpQ.done
+		fileDone := p.fileQ.completedTicket >= fileTarget
+		httpDone := p.httpQ.completedTicket >= httpTarget
+		aborted := (!fileDone && !p.fileQ.running) || (!httpDone && !p.httpQ.running)
+		var waitCh chan struct{}
+		if !fileDone {
+			waitCh = p.fileQ.progressCh
+		} else if !httpDone {
+			waitCh = p.httpQ.progressCh
 		}
 		p.mu.Unlock()
-		if done == nil {
+		if fileDone && httpDone {
 			return nil
 		}
+		if aborted {
+			if err := p.abortCtx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
 		select {
-		case <-done:
+		case <-waitCh:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -330,17 +354,34 @@ func (p *MemoryArbiterYieldPublisher) Close(ctx context.Context) error {
 		}
 		p.wakeMonitorLocked()
 	}
+	waitCh := p.workersDone
 	p.mu.Unlock()
-	done := make(chan struct{})
-	go func() { p.wg.Wait(); close(done) }()
+	if waitCh == nil {
+		p.abortCancel()
+		return nil
+	}
 	select {
-	case <-done:
+	case <-waitCh:
 		p.abortCancel()
 		return nil
 	case <-ctx.Done():
 		p.abortCancel()
-		<-done
 		return ctx.Err()
+	}
+}
+
+func (p *MemoryArbiterYieldPublisher) startWorkerLocked() {
+	if p.activeWorkers == 0 {
+		p.workersDone = make(chan struct{})
+	}
+	p.activeWorkers++
+}
+
+func (p *MemoryArbiterYieldPublisher) finishWorkerLocked() {
+	p.activeWorkers--
+	if p.activeWorkers == 0 && p.workersDone != nil {
+		close(p.workersDone)
+		p.workersDone = nil
 	}
 }
 
@@ -372,7 +413,7 @@ func (p *MemoryArbiterYieldPublisher) reconcileYieldStateLocked(forceRefresh boo
 	_, hasObserved := p.leases[arbiterObservedLeaseID]
 	if !p.closed && !p.monitorAlive && hasObserved && p.yieldActiveProbe != nil {
 		p.monitorAlive = true
-		p.wg.Add(1)
+		p.startWorkerLocked()
 		go p.runYieldMonitor()
 	}
 }
@@ -401,51 +442,91 @@ func (p *MemoryArbiterYieldPublisher) enqueueTransitionLocked(kind string, yield
 		EventSeq: seq, UpdatedAtMs: nowMs, TTLMs: ttlMs, Reason: reason,
 	}
 	if p.stateDir != "" {
-		p.enqueueQueueLocked(&p.fileQ, ev, func(b []byte) { _ = atomicWriteYieldSignalFile(p.stateDir, append(bytes.Clone(b), '\n')) })
+		writeFn := p.writeSignalFile
+		if writeFn == nil {
+			writeFn = atomicWriteYieldSignalFileContext
+		}
+		p.enqueueQueueLocked(&p.fileQ, ev, func(b []byte) {
+			_ = writeFn(p.abortCtx, p.stateDir, append(bytes.Clone(b), '\n'))
+		})
 	}
 	if p.pushURL != "" && p.httpClient != nil {
 		p.enqueueQueueLocked(&p.httpQ, ev, p.postYieldEventHTTP)
 	}
 }
 
+func notifyYieldQueueProgressLocked(q *yieldQueue) {
+	if q.progressCh != nil {
+		close(q.progressCh)
+	}
+	q.progressCh = make(chan struct{})
+}
+
 func (p *MemoryArbiterYieldPublisher) enqueueQueueLocked(q *yieldQueue, ev MemoryArbiterYieldEvent, deliver func([]byte)) {
+	q.enqueuedTicket++
+	item := queuedYieldEvent{ticket: q.enqueuedTicket, event: ev}
 	if len(q.events) >= maxQueuedEvents {
 		copy(q.events, q.events[len(q.events)-(maxQueuedEvents-1):])
 		q.events = q.events[:maxQueuedEvents-1]
 	}
-	q.events = append(q.events, ev)
-	if q.done == nil {
-		done := make(chan struct{})
-		q.done = done
-		p.wg.Add(1)
-		go p.runQueue(q, done, deliver)
+	q.events = append(q.events, item)
+	if q.progressCh == nil {
+		q.progressCh = make(chan struct{})
+	}
+	if !q.running {
+		q.running = true
+		p.startWorkerLocked()
+		go p.runQueue(q, deliver)
 	}
 }
 
-func (p *MemoryArbiterYieldPublisher) runQueue(q *yieldQueue, done chan struct{}, deliver func([]byte)) {
-	defer p.wg.Done()
+func (p *MemoryArbiterYieldPublisher) runQueue(q *yieldQueue, deliver func([]byte)) {
+	exitedCleanly := false
+	defer func() {
+		if !exitedCleanly {
+			p.mu.Lock()
+			q.events = nil
+			q.running = false
+			notifyYieldQueueProgressLocked(q)
+			p.finishWorkerLocked()
+			p.mu.Unlock()
+		}
+	}()
 	for {
 		p.mu.Lock()
 		if len(q.events) == 0 || p.abortCtx.Err() != nil {
-			q.events, q.done = nil, nil
-			close(done)
+			q.events = nil
+			q.running = false
+			notifyYieldQueueProgressLocked(q)
+			p.finishWorkerLocked()
+			exitedCleanly = true
 			p.mu.Unlock()
 			return
 		}
-		ev := q.events[0]
+		item := q.events[0]
 		q.events = q.events[1:]
 		p.mu.Unlock()
-		if encoded, err := json.Marshal(ev); err == nil && p.abortCtx.Err() == nil {
+		delivered := false
+		if encoded, err := json.Marshal(item.event); err == nil && p.abortCtx.Err() == nil {
 			deliver(encoded)
+			delivered = true
+		}
+		if delivered {
+			p.mu.Lock()
+			if item.ticket > q.completedTicket {
+				q.completedTicket = item.ticket
+				notifyYieldQueueProgressLocked(q)
+			}
+			p.mu.Unlock()
 		}
 	}
 }
 
 func (p *MemoryArbiterYieldPublisher) runYieldMonitor() {
-	defer p.wg.Done()
 	defer func() {
 		p.mu.Lock()
 		p.monitorAlive = false
+		p.finishWorkerLocked()
 		p.mu.Unlock()
 	}()
 	ticker := time.NewTicker(p.monitorInterval)
@@ -505,101 +586,6 @@ func newLoopbackYieldHTTPClient(timeout time.Duration) *http.Client {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-}
-
-func atomicWriteYieldSignalFile(stateDir string, payload []byte) error {
-	cleanDir, err := ensureNonSymlinkYieldDir(stateDir)
-	if err != nil {
-		return err
-	}
-	targetPath := filepath.Join(cleanDir, MemoryArbiterSignalFilename)
-	if err := checkNonSymlinkSignalTarget(targetPath); err != nil {
-		return err
-	}
-	var nonce [12]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
-	tmpPath := filepath.Join(cleanDir, "."+MemoryArbiterSignalFilename+".tmp-"+hex.EncodeToString(nonce[:]))
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	published := false
-	defer func() {
-		if !published {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if runtime.GOOS != "windows" {
-		if chmodErr := f.Chmod(0o600); chmodErr != nil {
-			_ = f.Close()
-			return chmodErr
-		}
-	}
-	_, writeErr := f.Write(payload)
-	if err := errors.Join(writeErr, f.Close()); err != nil {
-		return err
-	}
-	if info, err := os.Lstat(cleanDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return ErrSymlinkedYieldSignalPath
-	}
-	if err := checkNonSymlinkSignalTarget(targetPath); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return err
-	}
-	published = true
-	return nil
-}
-
-func ensureNonSymlinkYieldDir(rawDir string) (string, error) {
-	trimmed := strings.TrimSpace(rawDir)
-	if trimmed == "" || hasYieldASCIIControl(trimmed) {
-		return "", ErrSymlinkedYieldSignalPath
-	}
-	cleanDir := filepath.Clean(trimmed)
-	var missing []string
-	for cur := cleanDir; ; {
-		info, err := os.Lstat(cur)
-		if err == nil {
-			isDarwinRoot := runtime.GOOS == "darwin" && cur != cleanDir && (cur == "/tmp" || cur == "/var")
-			if !isDarwinRoot && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
-				return "", ErrSymlinkedYieldSignalPath
-			}
-			break
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		missing = append(missing, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
-		}
-		cur = parent
-	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := os.Mkdir(missing[i], 0o700); err != nil && !os.IsExist(err) {
-			return "", err
-		}
-		if info, err := os.Lstat(missing[i]); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", ErrSymlinkedYieldSignalPath
-		}
-	}
-	return cleanDir, nil
-}
-
-func checkNonSymlinkSignalTarget(targetPath string) error {
-	info, err := os.Lstat(targetPath)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
-		return ErrSymlinkedYieldSignalPath
-	}
-	return nil
 }
 
 func clampPositive[T ~int64](v, def, lo, hi T) T {

@@ -545,3 +545,356 @@ func TestMemoryArbiterYieldPublisherObservedProbeConcurrencyAndEnvWiring(t *test
 		t.Fatalf("expected settled state to be memory_arbiter_resume, got %+v", finalEv)
 	}
 }
+
+func TestMemoryArbiterYieldPublisherFlushDrainsBothQueuesAtWatermark(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	file1Entered := make(chan struct{})
+	allowFile1Finish := make(chan struct{})
+	file1Done := make(chan struct{})
+	seq1Entered := make(chan struct{})
+	allowSeq1Finish := make(chan struct{})
+	seq2Entered := make(chan struct{})
+	allowSeq2Finish := make(chan struct{})
+	closeIfOpen := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	defer func() {
+		closeIfOpen(allowFile1Finish)
+		closeIfOpen(allowSeq1Finish)
+		closeIfOpen(allowSeq2Finish)
+	}()
+
+	var (
+		file1Once     sync.Once
+		seq1Once      sync.Once
+		seq2Once      sync.Once
+		httpDelivered atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		ev := assertSeam4BWirePayload(t, body)
+		switch ev.EventSeq {
+		case 1:
+			seq1Once.Do(func() { close(seq1Entered) })
+			select {
+			case <-allowSeq1Finish:
+			case <-r.Context().Done():
+				return
+			}
+		default:
+			seq2Once.Do(func() { close(seq2Entered) })
+			select {
+			case <-allowSeq2Finish:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		httpDelivered.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	pub, err := NewMemoryArbiterYieldPublisher(MemoryArbiterYieldPublisherConfig{
+		StateDir:    stateDir,
+		PushURL:     srv.URL,
+		PushTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryArbiterYieldPublisher: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pub.Close(ctx)
+	}()
+
+	pub.writeSignalFile = func(ctx context.Context, dir string, payload []byte) error {
+		isFirst := false
+		file1Once.Do(func() {
+			isFirst = true
+			close(file1Entered)
+			<-allowFile1Finish
+		})
+		writeErr := atomicWriteYieldSignalFileContext(ctx, dir, payload)
+		if isFirst {
+			close(file1Done)
+		}
+		return writeErr
+	}
+
+	rel := pub.AcquireYield(MemoryArbiterStrategySoftYield, "dual_queue_flush")
+
+	// Wait until BOTH fileQ and httpQ have actively entered delivery for seq=1.
+	<-file1Entered
+	<-seq1Entered
+
+	// 1. Enter Flush while BOTH fileQ and httpQ are active, then let fileQ finish mid-Flush while
+	//    httpQ stays in flight. Flush MUST NOT return nil until httpQ also drains.
+	shortErrCh := make(chan error, 1)
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer shortCancel()
+	go func() {
+		shortErrCh <- pub.Flush(shortCtx)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	close(allowFile1Finish)
+	<-file1Done
+
+	if err := <-shortErrCh; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Flush while httpQ still in flight returned %v, want context.DeadlineExceeded", err)
+	}
+	if got := httpDelivered.Load(); got != 0 {
+		t.Fatalf("expected 0 completed HTTP deliveries while seq=1 blocked, got %d", got)
+	}
+	signalPath := filepath.Join(stateDir, MemoryArbiterSignalFilename)
+	if raw, readErr := os.ReadFile(signalPath); readErr != nil || len(raw) == 0 {
+		t.Fatalf("expected signal file written after file1Done, err=%v", readErr)
+	}
+
+	// 2. Start Flush for pre-Flush transitions (seq=1), then enqueue a post-Flush transition (seq=2)
+	//    before seq=1 completes HTTP delivery. Flush must settle as soon as seq=1 finishes on BOTH
+	//    fileQ and httpQ without starving on post-Flush seq=2.
+	flushErrCh := make(chan error, 1)
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer flushCancel()
+	go func() {
+		flushErrCh <- pub.Flush(flushCtx)
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	rel() // enqueues post-Flush seq=2 while seq=1 is still in flight on httpQ
+	close(allowSeq1Finish)
+	<-seq2Entered
+
+	if flushErr := <-flushErrCh; flushErr != nil {
+		t.Fatalf("Flush starved on post-Flush httpQ churn instead of settling at pre-Flush watermark: %v", flushErr)
+	}
+	if got := httpDelivered.Load(); got < 1 {
+		t.Fatalf("Flush returned nil before pre-Flush HTTP seq=1 completed (httpDelivered=%d)", got)
+	}
+	close(allowSeq2Finish)
+}
+
+func TestMemoryArbiterYieldPublisherCloseHonorsDeadlineOnStalledFileDelivery(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	pub, err := NewMemoryArbiterYieldPublisher(MemoryArbiterYieldPublisherConfig{
+		StateDir: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryArbiterYieldPublisher: %v", err)
+	}
+
+	fileStallEntered := make(chan struct{})
+	releaseFileStall := make(chan struct{})
+	var (
+		enteredOnce sync.Once
+		releaseOnce sync.Once
+		writeCalls  atomic.Int32
+	)
+	unblockStall := func() {
+		releaseOnce.Do(func() { close(releaseFileStall) })
+	}
+	defer unblockStall()
+
+	// Simulate an uninterruptible filesystem write stall (e.g., hung NFS/FUSE mount)
+	// through the public AcquireYield -> Close(ctx) lifecycle.
+	pub.writeSignalFile = func(_ context.Context, _ string, _ []byte) error {
+		writeCalls.Add(1)
+		enteredOnce.Do(func() { close(fileStallEntered) })
+		<-releaseFileStall
+		return nil
+	}
+
+	_ = pub.AcquireYield(MemoryArbiterStrategyExclusive, "stalled_filesystem_close")
+	<-fileStallEntered
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer closeCancel()
+
+	closeErrCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		closeErrCh <- pub.Close(closeCtx)
+	}()
+
+	select {
+	case closeErr := <-closeErrCh:
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("Close(ctx) err = %v, want context.DeadlineExceeded", closeErr)
+		}
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("Close(ctx) took %v, exceeding 40ms deadline bound", elapsed)
+		}
+	case <-time.After(250 * time.Millisecond):
+		unblockStall()
+		closeErr := <-closeErrCh
+		t.Fatalf("Close(ctx) blocked past its 40ms context deadline waiting on stalled fileQ delivery (err=%v)", closeErr)
+	}
+
+	unblockStall()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), time.Second)
+	defer drainCancel()
+	if err := pub.Close(drainCtx); err != nil {
+		t.Fatalf("follow-up Close after unblocking stalled file write: %v", err)
+	}
+	if got := writeCalls.Load(); got != 1 {
+		t.Fatalf("expected queued post-abort file writes to be discarded after Close timeout, got %d writeCalls", got)
+	}
+	if flushErr := pub.Flush(context.Background()); !errors.Is(flushErr, context.Canceled) {
+		t.Fatalf("Flush after timed-out Close aborted queued resume = %v, want context.Canceled", flushErr)
+	}
+}
+
+func TestMemoryArbiterYieldPublisherParentDirSymlinkTOCTOUConfinement(t *testing.T) {
+	t.Parallel()
+
+	var baseRoot string
+	if runtime.GOOS == "darwin" {
+		// Explicitly exercise macOS /tmp -> /private/tmp ancestor resolution alongside confinement.
+		darwinTmp, err := os.MkdirTemp("/tmp", "seam4c-toctou-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp(/tmp): %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(darwinTmp) })
+		baseRoot = darwinTmp
+	} else {
+		baseRoot = t.TempDir()
+	}
+
+	outsideParent := filepath.Join(baseRoot, "outside-parent")
+	outsideLeaf := filepath.Join(outsideParent, "local-models")
+	if err := os.MkdirAll(outsideLeaf, 0o700); err != nil {
+		t.Fatalf("MkdirAll outsideLeaf: %v", err)
+	}
+	sentinelPath := filepath.Join(outsideLeaf, "sentinel.txt")
+	if err := os.WriteFile(sentinelPath, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	assertOutsideClean := func() {
+		t.Helper()
+		for _, checkDir := range []string{outsideLeaf, outsideParent} {
+			entries, readErr := os.ReadDir(checkDir)
+			if readErr != nil {
+				t.Fatalf("ReadDir(%s): %v", checkDir, readErr)
+			}
+			for _, ent := range entries {
+				name := ent.Name()
+				if name == "local-models" || name == "sentinel.txt" {
+					continue
+				}
+				t.Fatalf("symlink escaped confinement: unexpected entry %q written inside %s", name, checkDir)
+			}
+		}
+	}
+
+	payload := []byte(`{"kind":"memory_arbiter_yield","memoryArbiterYielded":true,"generation":1,"eventSeq":1,"updatedAtMs":1,"ttlMs":1000,"reason":"toctou_check"}` + "\n")
+
+	// 1. Deterministic rejection of both absolute and relative-sibling symlinked parent directories,
+	//    even when the target leaf subdirectory already exists as a real directory.
+	absParentLink := filepath.Join(baseRoot, "symlink-parent-abs")
+	if err := os.Symlink(outsideParent, absParentLink); err == nil {
+		if writeErr := atomicWriteYieldSignalFile(filepath.Join(absParentLink, "local-models"), payload); !errors.Is(writeErr, ErrSymlinkedYieldSignalPath) {
+			t.Fatalf("absolute symlinked parent dir err = %v, want ErrSymlinkedYieldSignalPath", writeErr)
+		}
+		assertOutsideClean()
+	}
+	relParentLink := filepath.Join(baseRoot, "symlink-parent-rel")
+	if err := os.Symlink("outside-parent", relParentLink); err == nil {
+		if writeErr := atomicWriteYieldSignalFile(filepath.Join(relParentLink, "local-models"), payload); !errors.Is(writeErr, ErrSymlinkedYieldSignalPath) {
+			t.Fatalf("relative sibling symlinked parent dir err = %v, want ErrSymlinkedYieldSignalPath", writeErr)
+		}
+		assertOutsideClean()
+	}
+
+	// 2. Baseline write through /tmp (on darwin) or TempDir must succeed cleanly.
+	parentDir := filepath.Join(baseRoot, "state-parent")
+	stateDir := filepath.Join(parentDir, "local-models")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll stateDir: %v", err)
+	}
+	if err := atomicWriteYieldSignalFile(stateDir, payload); err != nil {
+		t.Fatalf("baseline atomicWriteYieldSignalFile(%s): %v", stateDir, err)
+	}
+
+	backupLeaf := filepath.Join(parentDir, "local-models.bak")
+	backupParent := filepath.Join(baseRoot, "state-parent.bak")
+
+	stopCh := make(chan struct{})
+	var writersWG sync.WaitGroup
+	for range 4 {
+		writersWG.Add(1)
+		go func() {
+			defer writersWG.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					_ = atomicWriteYieldSignalFile(stateDir, payload)
+				}
+			}
+		}()
+	}
+	defer func() {
+		select {
+		case <-stopCh:
+		default:
+			close(stopCh)
+		}
+		writersWG.Wait()
+	}()
+
+	// 3. Concurrently swap both the leaf stateDir and its parent directory with absolute and
+	//    relative-sibling symlinks pointing to outsideLeaf / outsideParent.
+	for i := range 160 {
+		switch i % 4 {
+		case 0:
+			if os.Rename(stateDir, backupLeaf) == nil {
+				_ = os.Symlink(outsideLeaf, stateDir)
+				time.Sleep(150 * time.Microsecond)
+				_ = os.Remove(stateDir)
+				_ = os.Rename(backupLeaf, stateDir)
+			}
+		case 1:
+			if os.Rename(parentDir, backupParent) == nil {
+				_ = os.Symlink(outsideParent, parentDir)
+				time.Sleep(150 * time.Microsecond)
+				_ = os.Remove(parentDir)
+				_ = os.Rename(backupParent, parentDir)
+			}
+		case 2:
+			if os.Rename(parentDir, backupParent) == nil {
+				_ = os.Symlink("outside-parent", parentDir)
+				time.Sleep(150 * time.Microsecond)
+				_ = os.Remove(parentDir)
+				_ = os.Rename(backupParent, parentDir)
+			}
+		default:
+			if os.Rename(stateDir, backupLeaf) == nil {
+				_ = os.Symlink(filepath.Join("..", "outside-parent", "local-models"), stateDir)
+				time.Sleep(150 * time.Microsecond)
+				_ = os.Remove(stateDir)
+				_ = os.Rename(backupLeaf, stateDir)
+			}
+		}
+		assertOutsideClean()
+	}
+
+	close(stopCh)
+	writersWG.Wait()
+	assertOutsideClean()
+}
