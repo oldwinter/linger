@@ -243,11 +243,15 @@ func appendStandaloneBase64InspectionSlotsDepth(raw string, depth int, trusted o
 		}
 		return
 	}
+	trimmed := strings.TrimSpace(raw)
 	decoded, ok := decodeBoundedBase64(raw)
 	if ok {
-		inspectDecodedBase64Bytes(raw, decoded, depth, trusted, slots)
+		tokTrusted := trusted
+		if shouldRelaxStandaloneSingleEqTrust3386(trimmed, decoded) {
+			tokTrusted = nil
+		}
+		inspectDecodedBase64Bytes(raw, decoded, depth, tokTrusted, slots)
 	}
-	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "/") {
 		if noLead := strings.TrimLeft(trimmed, "/"); len(noLead) >= 12 {
 			if dec2, ok2 := decodeBoundedBase64(noLead); ok2 {
@@ -346,9 +350,13 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if len(tok) == len(raw) && !hasSlash && !isKnownProviderIDPrefixToken(tok) {
 			continue
 		}
+		nextByte := byte(0)
+		if i < len(raw) {
+			nextByte = raw[i]
+		}
 		wholeDecoded := false
 		if len(tok) != len(raw) {
-			wholeDecoded = tryCandidate(tok)
+			wholeDecoded = tryEmbeddedBase64Token3386(tok, nextByte, tryCandidate)
 		}
 		if isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
 			suffixTrusted := trusted
@@ -362,7 +370,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 				trusted(strictOversizedBase64RecordKind, "oversized_base64")
 			}
 		}
-		probeGluedEmbeddedBase643386(tok, tryCandidate, trusted)
+		probeGluedEmbeddedBase643386(tok, nextByte, tryCandidate, trusted)
 		if !hasSlash {
 			continue
 		}

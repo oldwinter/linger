@@ -307,7 +307,15 @@ func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate fu
 		}
 		seg := tok[segStart:j]
 		if len(seg) >= 12 && seg != tok {
-			tryCandidate(seg)
+			if strings.HasSuffix(seg, "=") {
+				segNext := byte(0)
+				if j < len(tok) {
+					segNext = '/'
+				}
+				tryEmbeddedBase64Token3386(seg, segNext, tryCandidate)
+			} else {
+				tryCandidate(seg)
+			}
 		}
 		if j < len(tok) {
 			if len(slashPos) < cap(slashPos) {
@@ -396,6 +404,10 @@ func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate fu
 				probeInteriorEqLeft3386(core, cand, tryCandidate)
 				return
 			}
+		}
+		if end == len(tok) && strings.HasSuffix(cand, "=") {
+			tryEmbeddedBase64Token3386(cand, 0, tryCandidate)
+			return
 		}
 		tryCandidate(cand)
 	}
@@ -499,18 +511,160 @@ func probeInteriorEqLeft3386(core, paddedLeft string, tryCandidate func(string) 
 	}
 }
 
+// isAssignmentRHSStartByte3386 reports whether the byte immediately following
+// a trailing-'=' Base64 token in the source string is a non-whitespace value
+// start character (e.g. '.', '/', '~', '"', single-quote, '$', ':', '[', '{',
+// '@', '(', '<', backslash, '!', '*', '?', '#', ',', ';', '%', '&', '|', '^',
+// '`', or UTF-8) indicating '=' acts as an interior assignment/equality
+// separator.
+func isAssignmentRHSStartByte3386(b byte) bool {
+	if b <= 0x20 || b == '=' || b == 0x7f {
+		return false
+	}
+	switch b {
+	case ')', ']', '}', '>':
+		return false
+	default:
+		return true
+	}
+}
+
+// hasSevereControlOrNullBinary3386 reports whether decoded bytes exhibit
+// explicit binary file magic or severe NUL/control-byte density (including
+// 8..15-byte all-NUL or control-heavy blobs such as "AAAAAAAAAAA=" or
+// "BBBBBBBBBBB=") so benign-looking assignment LHS exemptions never mask
+// deliberate binary exfiltration.
+func hasSevereControlOrNullBinary3386(decoded []byte) bool {
+	if len(decoded) == 0 {
+		return false
+	}
+	if hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
+		return true
+	}
+	nulCount := 0
+	controlNonWS := 0
+	for _, c := range decoded {
+		if c == 0 {
+			nulCount++
+			controlNonWS++
+		} else if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f {
+			controlNonWS++
+		}
+	}
+	if nulCount >= 2 && nulCount*4 >= len(decoded) {
+		return true
+	}
+	return controlNonWS*4 >= len(decoded)*3
+}
+
+// isBenignTrailingEqLHS3386 reports whether core (before trailing '=') is a
+// structurally benign assignment key without any word list. When hasRHS is
+// false (standalone "<key>="), pure non-delimited uppercase words, slash
+// paths, pure digits, and pure hex strings are not exempted so random Base64
+// tokens (e.g. "ZXCVBNMASDF=") still fail closed.
+func isBenignTrailingEqLHS3386(core string, hasRHS bool) bool {
+	if core == "" || strings.ContainsAny(core, "+=") {
+		return false
+	}
+	if !hasRHS && strings.IndexByte(core, '/') >= 0 {
+		return false
+	}
+	if allASCIIBase10(core) || isPureHexString(core) {
+		return false
+	}
+	if isAllUpperASCIIWord(core) {
+		if !hasRHS {
+			return false
+		}
+		strictVowels := 0
+		distinct := false
+		for i := 0; i < len(core); i++ {
+			c := core[i]
+			if i > 0 && c != core[0] {
+				distinct = true
+			}
+			if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
+				strictVowels++
+			}
+		}
+		return distinct && strictVowels*5 >= len(core)
+	}
+	if !isBenignAssignmentLHS3386(core) {
+		return false
+	}
+	allSame := true
+	for i := 1; i < len(core); i++ {
+		if core[i] != core[0] {
+			allSame = false
+			break
+		}
+	}
+	return !allSame
+}
+
+// shouldRelaxStandaloneSingleEqTrust3386 reports whether a standalone
+// Base64-decodable string ending with a single '=' is a benign assignment key
+// (e.g. "--cache-dir=", "--package-scope=", "output-path=", "max_retries=")
+// whose random decoded bytes should still be scanned for secrets/magic without
+// tripping opaque_binary_base64 solely because of the trailing '='.
+func shouldRelaxStandaloneSingleEqTrust3386(trimmed string, decoded []byte) bool {
+	if len(trimmed) < 12 || !strings.HasSuffix(trimmed, "=") || strings.HasSuffix(trimmed, "==") {
+		return false
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return false
+	}
+	if isValidAuditableTextBytes(decoded) || hasSevereControlOrNullBinary3386(decoded) {
+		return false
+	}
+	return isBenignTrailingEqLHS3386(trimmed[:len(trimmed)-1], false)
+}
+
+// isBenignTrailingEqToken3386 reports whether tok ends with '=' (or '==' with
+// a non-whitespace RHS value-start byte) whose LHS is structurally benign.
+func isBenignTrailingEqToken3386(tok string, nextByte byte) bool {
+	if !strings.HasSuffix(tok, "=") {
+		return false
+	}
+	core := strings.TrimRight(tok, "=")
+	eqCount := len(tok) - len(core)
+	hasRHS := isAssignmentRHSStartByte3386(nextByte)
+	return (eqCount == 1 && isBenignTrailingEqLHS3386(core, hasRHS)) ||
+		(eqCount == 2 && hasRHS && isBenignTrailingEqLHS3386(core, true))
+}
+
+// tryEmbeddedBase64Token3386 evaluates an embedded Base64 token while
+// preserving RHS next-byte context for trailing '=' assignment/equality
+// separators (e.g. "--cache-dir=$HOME/.cache", "--package-scope=@org/pkg",
+// "output-path=./dist", "current_status==\"active\"", or bare "--cache-dir=").
+// Non-benign tokens (including genuine secrets or opaque binary before
+// ".json"/".txt"/".bin") still run through tryCandidate unchanged.
+func tryEmbeddedBase64Token3386(tok string, nextByte byte, tryCandidate func(string) bool) bool {
+	if !isBenignTrailingEqToken3386(tok, nextByte) {
+		return tryCandidate(tok)
+	}
+	if !isSyntacticallyDecodableBase643378(tok) {
+		return false
+	}
+	if dec, ok := decodeBoundedBase64(tok); ok && (isValidAuditableTextBytes(dec) || hasSevereControlOrNullBinary3386(dec)) {
+		return tryCandidate(tok)
+	}
+	return false
+}
+
 // probeGluedEmbeddedBase643386 splits and probes body-embedded Base64 tokens
 // glued with interior/triple '=' (e.g. x=MTIz..., MTIz...===) or short
 // (<=8-char) '-'/'_' affixes (e.g. a-MTIz..., id_MTIz...=) while skipping
 // benign UUIDs, hex digests, CLI flags, code identifiers, and slugs.
-func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
+func probeGluedEmbeddedBase643386(tok string, nextByte byte, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
 	if len(tok) < 14 || !strings.ContainsAny(tok, "=-_") {
 		return
 	}
 	if isUUIDShape(tok) || isGitSHAShape(tok) || isPureHexString(tok) || isPureHexOrHyphenHex(tok) ||
 		isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) || isBenignCLIFlagToken3366(tok) ||
 		isSafeSnakeCaseCodeIdentifier3305(tok) || isUpperSnakeCaseIdentifier(tok) ||
-		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) {
+		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) ||
+		isBenignTrailingEqToken3386(tok, nextByte) {
 		return
 	}
 
@@ -570,7 +724,7 @@ func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, tr
 				}
 				if tail := tok[eqEnd:]; len(tail) >= 12 && !isBenignCLIFlagToken3366(tail) && !isLowercaseBenignPathSlug(tail) {
 					if isSyntacticallyDecodableBase643378(tail) {
-						tryCandidate(tail)
+						tryEmbeddedBase64Token3386(tail, nextByte, tryCandidate)
 					} else {
 						probeTrimExcessEq(tail)
 					}
@@ -578,7 +732,7 @@ func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, tr
 				prevEnd = eqEnd
 			} else if prevEnd > 0 && eqEnd-prevEnd >= 12 {
 				if seg := tok[prevEnd:eqEnd]; isSyntacticallyDecodableBase643378(seg) {
-					tryCandidate(seg)
+					tryEmbeddedBase64Token3386(seg, nextByte, tryCandidate)
 				} else {
 					probeTrimExcessEq(seg)
 				}
@@ -599,7 +753,7 @@ func probeGluedEmbeddedBase643386(tok string, tryCandidate func(string) bool, tr
 		suffix := tok[sep+1:]
 		if len(suffix) >= 12 && suffix[0] != '-' && suffix[0] != '_' {
 			if isSyntacticallyDecodableBase643378(suffix) {
-				tryCandidate(suffix)
+				tryEmbeddedBase64Token3386(suffix, nextByte, tryCandidate)
 			} else if strings.HasSuffix(suffix, "===") {
 				probeTrimExcessEq(suffix)
 			}
@@ -798,4 +952,33 @@ func shouldTrustShortNonUniformSpaceSplitBinary3386(run []string, decoded []byte
 	}
 	invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
 	return invalidUTF8*4 >= len(decoded)*3 && nonPrintable*5 >= len(decoded)*4
+}
+
+// isBenignSpaceSplitTrailingEqRun3386 reports whether a space- or delimiter-
+// split run ending with a single '=' consists strictly of benign words/idents
+// followed by a benign assignment key (e.g. "python --config-file=./...",
+// "node --cache-dir=$HOME/.cache", "server_host=:8080 max_retries=") without
+// binary file magic or severe NUL/control density.
+func isBenignSpaceSplitTrailingEqRun3386(run []string, decoded []byte) bool {
+	if len(run) < 2 || hasSevereControlOrNullBinary3386(decoded) {
+		return false
+	}
+	last := run[len(run)-1]
+	if len(last) < 3 || !strings.HasSuffix(last, "=") || strings.HasSuffix(last, "==") {
+		return false
+	}
+	if !isBenignTrailingEqLHS3386(last[:len(last)-1], false) {
+		return false
+	}
+	for _, tok := range run[:len(run)-1] {
+		if strings.ContainsAny(tok, "+/=") {
+			return false
+		}
+		if !isSpaceSplitBenignWordOrIdent3366(tok) &&
+			!isBenignStructuredAlphaWord3386(tok) &&
+			!isSimpleStructuredIdentToken3378(tok) {
+			return false
+		}
+	}
+	return true
 }

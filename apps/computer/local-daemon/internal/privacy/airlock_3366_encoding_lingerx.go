@@ -524,6 +524,9 @@ func shouldTrustSpaceSplitBinary3366(
 		return false
 	}
 	if hasPadOrStdSym {
+		if isBenignSpaceSplitTrailingEqRun3386(run, decoded) {
+			return false
+		}
 		proseCount := 0
 		for _, tok := range run {
 			if isBenignCLIFlagToken3366(tok) {
