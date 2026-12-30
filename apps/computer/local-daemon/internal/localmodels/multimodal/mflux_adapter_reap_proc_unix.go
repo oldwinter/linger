@@ -30,17 +30,22 @@ const (
 )
 
 type procPipeReapOps struct {
-	procRoot      string
-	selfPID       int
-	ownUID        uint32
-	rootStartTime uint64
-	outPipe       pipeInodeID
-	outLink       string
-	leasePipe     pipeInodeID
-	leaseLink     string
-	unconfirmed   map[int]uint64
-	now           func() time.Time
-	signalKill    func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
+	procRoot        string
+	selfPID         int
+	ownUID          uint32
+	rootStartTime   uint64
+	outPipe         pipeInodeID
+	outLink         string
+	leasePipe       pipeInodeID
+	leaseLink       string
+	unconfirmed     map[int]uint64
+	now             func() time.Time
+	pipesNaturalEOF func(maxWait time.Duration) bool
+	pidDirUID       func(pid int, fi os.FileInfo) (uint32, bool)
+	readProcDir     func(dir string) ([]os.DirEntry, error)
+	readStatFile    func(statPath string) ([]byte, error)
+	readFDDir       func(fdDir string) ([]os.DirEntry, error)
+	signalKill      func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
 }
 
 func (o procPipeReapOps) cloneWithUnconfirmed(src map[int]uint64) procPipeReapOps {
@@ -180,6 +185,25 @@ type procRawCandidate struct {
 	readable  bool
 }
 
+const (
+	naturalEOFFastPathMaxWait = 5 * time.Millisecond
+	maxPendingOnlyFastPolls   = 4
+)
+
+func extractProcDirUID(pid int, fi os.FileInfo, custom func(int, os.FileInfo) (uint32, bool)) (uint32, bool) {
+	if custom != nil {
+		return custom(pid, fi)
+	}
+	if fi == nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Uid, true
+}
+
 func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeReapReport {
 	nowFn := ops.now
 	if nowFn == nil {
@@ -219,6 +243,40 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 	}
 
 	isRealProc := ops.procRoot == "/proc"
+	readProcDir := ops.readProcDir
+	if readProcDir == nil {
+		readProcDir = os.ReadDir
+	}
+	readStatFile := ops.readStatFile
+	if readStatFile == nil {
+		readStatFile = os.ReadFile
+	}
+	readFDDir := ops.readFDDir
+	if readFDDir == nil {
+		readFDDir = os.ReadDir
+	}
+
+	canShortCircuitNaturalEOF := isRealProc &&
+		ops.outPipe.valid &&
+		ops.leasePipe.valid &&
+		ops.rootStartTime > 0 &&
+		ops.pipesNaturalEOF != nil
+	checkPipesNaturalEOF := func() bool {
+		if !canShortCircuitNaturalEOF {
+			return false
+		}
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			return ops.pipesNaturalEOF(0)
+		}
+		return ops.pipesNaturalEOF(min(naturalEOFFastPathMaxWait, rem/4))
+	}
+	if len(unconfirmed) == 0 && checkPipesNaturalEOF() {
+		return procPipeReapReport{
+			status: managedReapClean,
+			ops:    ops.cloneWithUnconfirmed(nil),
+		}
+	}
 
 	fdMatchesWritePipe := func(pidDir, fdName string) bool {
 		fdPath := filepath.Join(pidDir, "fd", fdName)
@@ -258,7 +316,7 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 			return false
 		}
 		pidDir := filepath.Join(ops.procRoot, strconv.Itoa(pid))
-		entries, err := os.ReadDir(filepath.Join(pidDir, "fd"))
+		entries, err := readFDDir(filepath.Join(pidDir, "fd"))
 		if err != nil {
 			return false
 		}
@@ -279,23 +337,26 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 		if err != nil {
 			return procRawCandidate{exists: !errors.Is(err, os.ErrNotExist)}
 		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
+		uid, ok := extractProcDirUID(pid, fi, ops.pidDirUID)
 		if !ok {
 			return procRawCandidate{exists: true}
 		}
-		statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+		if uid != ops.ownUID {
+			return procRawCandidate{uid: uid, exists: true}
+		}
+		statBytes, err := readStatFile(filepath.Join(procDir, "stat"))
 		if err != nil {
 			if _, stErr := os.Stat(procDir); errors.Is(stErr, os.ErrNotExist) {
 				return procRawCandidate{exists: false}
 			}
-			return procRawCandidate{uid: st.Uid, exists: true}
+			return procRawCandidate{uid: uid, exists: true}
 		}
 		stState, ppid, startTicks, parsedOK := parseProcStatInfo(string(statBytes))
 		if !parsedOK {
-			return procRawCandidate{uid: st.Uid, exists: true}
+			return procRawCandidate{uid: uid, exists: true}
 		}
 		return procRawCandidate{
-			uid:       st.Uid,
+			uid:       uid,
 			state:     stState,
 			ppid:      ppid,
 			startTime: startTicks,
@@ -328,7 +389,7 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 			return true, "", false
 		}
 		statPath := filepath.Join(ops.procRoot, strconv.Itoa(pid), "stat")
-		statBytes, err := os.ReadFile(statPath)
+		statBytes, err := readStatFile(statPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 				return true, "", false
@@ -374,7 +435,7 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 		if !nowFn().Before(deadline) {
 			return scanPassResult{timedOut: true}
 		}
-		entries, err := os.ReadDir(ops.procRoot)
+		entries, err := readProcDir(ops.procRoot)
 		if err != nil {
 			return scanPassResult{readDirErr: err}
 		}
@@ -480,13 +541,19 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 		}
 	}
 
+	pendingFastPolls := 0
 	for {
-		pass := scanAndSignalPass()
-		if pass.readDirErr != nil {
-			return readErrReport(pass.readDirErr)
-		}
-		if pass.timedOut {
-			return timeoutReport("proc pipe scan deadline expired mid-pass")
+		if len(pending) == 0 || pendingFastPolls >= maxPendingOnlyFastPolls {
+			pendingFastPolls = 0
+			pass := scanAndSignalPass()
+			if pass.readDirErr != nil {
+				return readErrReport(pass.readDirErr)
+			}
+			if pass.timedOut {
+				return timeoutReport("proc pipe scan deadline expired mid-pass")
+			}
+		} else {
+			pendingFastPolls++
 		}
 		if pruneResolvedUnconfirmed() {
 			return timeoutReport("proc pipe scan deadline expired while verifying unconfirmed holders")
@@ -514,6 +581,13 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 		}
 
 		if len(pending) == 0 {
+			if len(unconfirmed) == 0 && checkPipesNaturalEOF() {
+				return procPipeReapReport{
+					status:       managedReapClean,
+					signaledPIDs: signaledOrder,
+					ops:          ops.cloneWithUnconfirmed(nil),
+				}
+			}
 			confirm := scanAndSignalPass()
 			if confirm.readDirErr != nil {
 				return readErrReport(confirm.readDirErr)

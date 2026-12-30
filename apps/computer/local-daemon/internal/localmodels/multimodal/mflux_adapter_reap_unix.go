@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,38 +19,45 @@ import (
 )
 
 type managedCommandTracker struct {
-	mu                   sync.Mutex
-	pgid                 int
-	rawPGIDEnabled       bool
-	forceRawPGIDForTest  bool
-	waitClaimed          bool
-	rootReaped           bool
-	rootStartTime        uint64
-	procRoot             string
-	reapBudget           time.Duration
-	hasReapBudget        bool
-	unconfirmedHold      time.Duration
-	origStdout           io.Writer
-	origStderr           io.Writer
-	origExtraLen         int
-	outR                 *os.File
-	outW                 *os.File
-	outPipeID            pipeInodeID
-	outPipeLink          string
-	outCopyDone          chan struct{}
-	leaseR               *os.File
-	leaseW               *os.File
-	leasePipeID          pipeInodeID
-	leasePipeLink        string
-	leaseDrainDone       chan struct{}
-	pipeAllocFn          func() (*os.File, *os.File, error)
-	rawGroupSignalFn     func(pgid int, sig syscall.Signal) error
-	waitRootBeforeReapFn func(pid int) bool
-	processWaitFn        func(cmd *exec.Cmd) error
-	signalKillFn         func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
-	signalCmdFn          func(cmd *exec.Cmd, sig syscall.Signal) error
-	releaseCmdFn         func(cmd *exec.Cmd)
-	onPipeReapFn         func(rep procPipeReapReport)
+	mu                     sync.Mutex
+	pgid                   int
+	rawPGIDEnabled         bool
+	forceRawPGIDForTest    bool
+	waitClaimed            bool
+	rootReaped             bool
+	rootStartTime          uint64
+	procRoot               string
+	reapBudget             time.Duration
+	hasReapBudget          bool
+	unconfirmedHold        time.Duration
+	origStdout             io.Writer
+	origStderr             io.Writer
+	origExtraLen           int
+	outR                   *os.File
+	outW                   *os.File
+	outPipeID              pipeInodeID
+	outPipeLink            string
+	outLivePipeTracked     bool
+	outCopyDone            chan struct{}
+	outReaderForceClosed   atomic.Bool
+	outNaturalEOF          atomic.Bool
+	leaseR                 *os.File
+	leaseW                 *os.File
+	leasePipeID            pipeInodeID
+	leasePipeLink          string
+	leaseLivePipeTracked   bool
+	leaseDrainDone         chan struct{}
+	leaseReaderForceClosed atomic.Bool
+	leaseNaturalEOF        atomic.Bool
+	pipeAllocFn            func() (*os.File, *os.File, error)
+	rawGroupSignalFn       func(pgid int, sig syscall.Signal) error
+	waitRootBeforeReapFn   func(pid int) bool
+	processWaitFn          func(cmd *exec.Cmd) error
+	readProcDirFn          func(dir string) ([]os.DirEntry, error)
+	signalKillFn           func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
+	signalCmdFn            func(cmd *exec.Cmd, sig syscall.Signal) error
+	releaseCmdFn           func(cmd *exec.Cmd)
+	onPipeReapFn           func(rep procPipeReapReport)
 }
 
 var managedLaunchTrackers sync.Map // *exec.Cmd -> *managedCommandTracker
@@ -165,6 +173,8 @@ func rollbackManagedCommandTracker(cmd *exec.Cmd, tracker *managedCommandTracker
 	tracker.mu.Lock()
 	tracker.rawPGIDEnabled = false
 	tracker.rootReaped = true
+	tracker.outReaderForceClosed.Store(true)
+	tracker.leaseReaderForceClosed.Store(true)
 	closeFileOnce(&tracker.outW)
 	closeFileOnce(&tracker.leaseW)
 	closeFileOnce(&tracker.outR)
@@ -264,6 +274,7 @@ func afterStartManagedCommandTracker(
 		if id, link, ok := extractFilePipeInode(pipeSrc); ok {
 			tracker.outPipeID = id
 			tracker.outPipeLink = link
+			tracker.outLivePipeTracked = tracker.outR != nil
 		}
 	}
 	if !tracker.leasePipeID.valid {
@@ -274,6 +285,7 @@ func afterStartManagedCommandTracker(
 		if id, link, ok := extractFilePipeInode(leaseSrc); ok {
 			tracker.leasePipeID = id
 			tracker.leasePipeLink = link
+			tracker.leaseLivePipeTracked = tracker.leaseR != nil
 		}
 	}
 	closeFileOnce(&tracker.outW)
@@ -322,13 +334,19 @@ func afterStartManagedCommandTracker(
 			dst = io.Discard
 		}
 		go func() {
-			_, _ = io.Copy(dst, outR)
+			_, copyErr := io.Copy(dst, outR)
+			if copyErr == nil && !tracker.outReaderForceClosed.Load() {
+				tracker.outNaturalEOF.Store(true)
+			}
 			close(outDone)
 		}()
 	}
 	if leaseR != nil {
 		go func() {
-			_, _ = io.Copy(io.Discard, leaseR)
+			_, copyErr := io.Copy(io.Discard, leaseR)
+			if copyErr == nil && !tracker.leaseReaderForceClosed.Load() {
+				tracker.leaseNaturalEOF.Store(true)
+			}
 			close(leaseDone)
 		}()
 	}
@@ -448,6 +466,52 @@ func lookupManagedTrackerOverrides(cmd *exec.Cmd) managedTrackerHookOverrides {
 	}
 }
 
+func (t *managedCommandTracker) awaitNaturalPipesEOF(nowFn func() time.Time, maxWait time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	t.mu.Lock()
+	eligible := t.procRoot == "/proc" &&
+		t.outLivePipeTracked &&
+		t.leaseLivePipeTracked &&
+		t.outPipeID.valid &&
+		t.leasePipeID.valid &&
+		t.outCopyDone != nil &&
+		t.leaseDrainDone != nil
+	outDone := t.outCopyDone
+	leaseDone := t.leaseDrainDone
+	t.mu.Unlock()
+	if !eligible {
+		return false
+	}
+	if t.outReaderForceClosed.Load() || t.leaseReaderForceClosed.Load() {
+		return false
+	}
+	if t.outNaturalEOF.Load() && t.leaseNaturalEOF.Load() {
+		return !t.outReaderForceClosed.Load() && !t.leaseReaderForceClosed.Load()
+	}
+	if maxWait <= 0 {
+		return false
+	}
+	waitDeadline := nowFn().Add(maxWait)
+	if !awaitChanBounded(outDone, max(time.Duration(0), waitDeadline.Sub(nowFn()))) {
+		return false
+	}
+	if !t.outNaturalEOF.Load() || t.outReaderForceClosed.Load() {
+		return false
+	}
+	if !awaitChanBounded(leaseDone, max(time.Duration(0), waitDeadline.Sub(nowFn()))) {
+		return false
+	}
+	return t.outNaturalEOF.Load() &&
+		t.leaseNaturalEOF.Load() &&
+		!t.outReaderForceClosed.Load() &&
+		!t.leaseReaderForceClosed.Load()
+}
+
 func snapshotManagedTrackerPipeOps(cmd *exec.Cmd, now func() time.Time) procPipeReapOps {
 	if cmd == nil {
 		return procPipeReapOps{}
@@ -458,20 +522,44 @@ func snapshotManagedTrackerPipeOps(cmd *exec.Cmd, now func() time.Time) procPipe
 	}
 	tracker := v.(*managedCommandTracker)
 	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
 	tracker.rawPGIDEnabled = false
 	tracker.rootReaped = true
+	procRoot := tracker.procRoot
+	rootStartTime := tracker.rootStartTime
+	outPipe := tracker.outPipeID
+	outLink := tracker.outPipeLink
+	leasePipe := tracker.leasePipeID
+	leaseLink := tracker.leasePipeLink
+	liveBoth := procRoot == "/proc" &&
+		tracker.outLivePipeTracked &&
+		tracker.leaseLivePipeTracked &&
+		outPipe.valid &&
+		leasePipe.valid &&
+		tracker.outCopyDone != nil &&
+		tracker.leaseDrainDone != nil
+	readProcDir := tracker.readProcDirFn
+	signalKill := tracker.signalKillFn
+	tracker.mu.Unlock()
+
+	var pipesNaturalEOF func(time.Duration) bool
+	if liveBoth {
+		pipesNaturalEOF = func(maxWait time.Duration) bool {
+			return tracker.awaitNaturalPipesEOF(now, maxWait)
+		}
+	}
 	return procPipeReapOps{
-		procRoot:      tracker.procRoot,
-		selfPID:       os.Getpid(),
-		ownUID:        uint32(os.Getuid()),
-		rootStartTime: tracker.rootStartTime,
-		outPipe:       tracker.outPipeID,
-		outLink:       tracker.outPipeLink,
-		leasePipe:     tracker.leasePipeID,
-		leaseLink:     tracker.leasePipeLink,
-		now:           now,
-		signalKill:    tracker.signalKillFn,
+		procRoot:        procRoot,
+		selfPID:         os.Getpid(),
+		ownUID:          uint32(os.Getuid()),
+		rootStartTime:   rootStartTime,
+		outPipe:         outPipe,
+		outLink:         outLink,
+		leasePipe:       leasePipe,
+		leaseLink:       leaseLink,
+		now:             now,
+		pipesNaturalEOF: pipesNaturalEOF,
+		readProcDir:     readProcDir,
+		signalKill:      signalKill,
 	}
 }
 
@@ -528,6 +616,21 @@ func drainAndDetachManagedCommandTracker(
 		return min(rem, maxPostCloseDrainJoinBound)
 	}
 
+	markForceCloseIfPending := func(done <-chan struct{}, flag *atomic.Bool, f *os.File) {
+		if f == nil {
+			return
+		}
+		if done == nil {
+			flag.Store(true)
+			return
+		}
+		select {
+		case <-done:
+		default:
+			flag.Store(true)
+		}
+	}
+
 	drainTimedOut := false
 	if outDone != nil {
 		effectiveWait := min(max(drainWait, 0), max(time.Duration(0), deadline.Sub(nowFn())))
@@ -537,19 +640,23 @@ func drainAndDetachManagedCommandTracker(
 			case <-outDone:
 				timer.Stop()
 			case <-timer.C:
+				tracker.outReaderForceClosed.Store(true)
 				closeFileOnce(&outR)
 				if !awaitChanBounded(outDone, remainingJoinBudget()) {
 					drainTimedOut = true
 				}
 			}
 		} else {
+			markForceCloseIfPending(outDone, &tracker.outReaderForceClosed, outR)
 			closeFileOnce(&outR)
 			if !awaitChanBounded(outDone, remainingJoinBudget()) {
 				drainTimedOut = true
 			}
 		}
 	}
+	markForceCloseIfPending(outDone, &tracker.outReaderForceClosed, outR)
 	closeFileOnce(&outR)
+	markForceCloseIfPending(leaseDone, &tracker.leaseReaderForceClosed, leaseR)
 	closeFileOnce(&leaseR)
 	if leaseDone != nil && !awaitChanBounded(leaseDone, remainingJoinBudget()) {
 		drainTimedOut = true
