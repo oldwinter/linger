@@ -1137,9 +1137,14 @@
         flex: none;
       }
 
-      .repoint-btn:hover {
+      .repoint-btn:hover:not(:disabled) {
         background: var(--row-hover);
         color: var(--ink);
+      }
+
+      .repoint-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
       }
 
       textarea#prompt-input {
@@ -1936,6 +1941,7 @@
       let morePopoverOpen = false;
       let submitting = false;
       let regionActionInFlight = false;
+      let regionActionKind = null;
       let regionActionSeq = 0;
       let regionActionPromisePending = false;
       let regionActionSawBusy = false;
@@ -3003,6 +3009,7 @@
       const regionNotice = document.getElementById("region-notice");
       const clearRegionActionLock = () => {
         regionActionInFlight = false;
+        regionActionKind = null;
         regionActionPromisePending = false;
         regionActionSawBusy = false;
         regionActionSeq += 1;
@@ -3011,6 +3018,13 @@
         Boolean(
           cardState.regionPreview?.busy || submitting || regionActionInFlight,
         );
+      const syncRegionActionUi = () => {
+        renderRegionPreview();
+        btnRepoint.disabled = isRegionActionLocked();
+        updateSendEnabled();
+        renderQuickActions();
+        if (morePopoverOpen) renderMorePopover();
+      };
       const renderRegionPreview = () => {
         const preview = cardState.regionPreview;
         const dict = api()?.regionLabels;
@@ -3052,24 +3066,24 @@
         regionNotice.hidden = !preview.error;
         regionNotice.textContent = labels[preview.error] || "";
       };
-      const runRegionAction = (methodName) => {
-        if (regionPreview.hidden || isRegionActionLocked()) return;
+      const runRegionAction = (methodName, { requirePreview = true } = {}) => {
+        if ((requirePreview && regionPreview.hidden) || isRegionActionLocked())
+          return;
         const cardApi = api();
         if (typeof cardApi?.[methodName] !== "function") return;
         const seq = ++regionActionSeq;
         regionActionInFlight = true;
+        regionActionKind = methodName;
         regionActionPromisePending = false;
         regionActionSawBusy = false;
-        renderRegionPreview();
-        updateSendEnabled();
+        syncRegionActionUi();
         let pending;
         try {
           pending = cardApi[methodName]();
         } catch {
           if (seq === regionActionSeq) {
             clearRegionActionLock();
-            renderRegionPreview();
-            updateSendEnabled();
+            syncRegionActionUi();
           }
           localError = t("localActionFailed");
           localErrorMicAction = false;
@@ -3092,8 +3106,7 @@
             .finally(() => {
               if (seq !== regionActionSeq) return;
               clearRegionActionLock();
-              renderRegionPreview();
-              updateSendEnabled();
+              syncRegionActionUi();
             });
         }
       };
@@ -4251,7 +4264,8 @@
         const items = [
           {
             label: t("actionRepoint"),
-            run: () => runCardIpc(() => api()?.repoint?.()),
+            disabled: isRegionActionLocked(),
+            run: () => runRegionAction("repoint", { requirePreview: false }),
           },
           ...(latestAgentReplyText()
             ? [
@@ -4447,6 +4461,7 @@
         chatHeader.hidden = !isChat;
         btnComposerAgent.hidden = isChat;
         btnRepoint.hidden = !isChat;
+        btnRepoint.disabled = isRegionActionLocked();
         promptInput.placeholder = isChat
           ? t("followUpPlaceholder")
           : t("askPlaceholder");
@@ -4636,7 +4651,7 @@
         runCardIpc(() => api()?.cancelRun?.()),
       );
       btnRepoint.addEventListener("click", () =>
-        runCardIpc(() => api()?.repoint?.()),
+        runRegionAction("repoint", { requirePreview: false }),
       );
       btnMic.addEventListener("click", () => void toggleVoiceRecording());
       btnSend.addEventListener(
@@ -4767,7 +4782,7 @@
 
         if (mod && event.shiftKey && lower === "p") {
           event.preventDefault();
-          runCardIpc(() => api()?.repoint?.());
+          runRegionAction("repoint", { requirePreview: false });
           return;
         }
 
@@ -4886,12 +4901,13 @@
           localError = null;
           localErrorMicAction = false;
         }
-        if (regionActionInFlight) {
+        if (sessionChanged) {
+          clearRegionActionLock();
+        } else if (regionActionInFlight) {
           if (cardState.regionPreview?.busy) {
             regionActionSawBusy = true;
           } else if (
-            sessionChanged ||
-            !cardState.regionPreview ||
+            (regionActionKind !== "repoint" && !cardState.regionPreview) ||
             regionActionSawBusy ||
             (!regionActionPromisePending && "regionPreview" in next)
           ) {
@@ -4930,7 +4946,9 @@
       };
 
       window.addEventListener("pagehide", () => {
+        const wasLocked = regionActionInFlight;
         clearRegionActionLock();
+        if (wasLocked) syncRegionActionUi();
         cleanupAudioCapture();
       });
 

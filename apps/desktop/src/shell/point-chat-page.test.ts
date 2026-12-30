@@ -882,15 +882,400 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(repoint).toHaveBeenCalledTimes(1);
     expect(recaptureBtn.disabled).toBe(true);
 
-    // pagehide also clears any in-flight lock.
+    // pagehide itself releases the lock without changing captureId or pushing state.
     window.dispatchEvent(new Event("pagehide"));
-    update({
-      ...readyState,
-      capture: { captureId: "cap-3", mode: "region", screenshotDataUrl },
-    });
     expect(recaptureBtn.disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>("#btn-repoint")!.disabled,
+    ).toBe(false);
+    recaptureBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(2);
     discardQueue.shift()?.resolve();
     repointQueue.shift()?.resolve();
+    repointQueue.shift()?.resolve();
+  });
+
+  it("refreshes quick-action submit buttons across region lock lifecycle, guards busy-first session handoff, and shares repoint lock across controls", async () => {
+    let update!: (state: object) => void;
+    const deferred = () => {
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const recaptureQueue: ReturnType<typeof deferred>[] = [];
+    const discardQueue: ReturnType<typeof deferred>[] = [];
+    const repointQueue: ReturnType<typeof deferred>[] = [];
+    const recaptureRegion = vi.fn(() => {
+      const next = deferred();
+      recaptureQueue.push(next);
+      return next.promise;
+    });
+    const discardRecapture = vi.fn(() => {
+      const next = deferred();
+      discardQueue.push(next);
+      return next.promise;
+    });
+    const repoint = vi.fn(() => {
+      const next = deferred();
+      repointQueue.push(next);
+      return next.promise;
+    });
+    const submit = vi.fn(async () => ({ ok: true as const }));
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        submit,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: () => () => undefined,
+      },
+    });
+    mountShellHtml(rawCard);
+
+    const recaptureBtn =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discardBtn =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const repointBtn =
+      document.querySelector<HTMLButtonElement>("#btn-repoint")!;
+    const sendBtn = document.querySelector<HTMLButtonElement>("#btn-send")!;
+    const promptInput =
+      document.querySelector<HTMLTextAreaElement>("#prompt-input")!;
+    const guardBanner = document.getElementById("guard-banner")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    const quickActionIds = ["explain", "summarize", "translate", "fix"];
+    const getSubmitQuickActions = () =>
+      quickActionIds.map(
+        (id) =>
+          document.querySelector<HTMLButtonElement>(
+            `.quick-chip[data-action-id="${id}"]`,
+          )!,
+      );
+    const readyComposerState = {
+      stage: "composer",
+      connected: true,
+      signedIn: true,
+      pendingTurnCapture: true,
+      includeScreenshot: true,
+      agents: [
+        {
+          actorId: "agent-vision",
+          displayName: "Another Me",
+          isAnotherMe: true,
+          modelLabel: "Vision",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-vision",
+      capture: {
+        captureId: "cap-qa-1",
+        mode: "region",
+        screenshotDataUrl,
+        text: "Sample capture",
+      },
+      regionPreview: { busy: false, beforeDataUrl },
+      quickActions: [
+        ...quickActionIds.map((id) => ({
+          id,
+          kind: "prompt",
+          label: "",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: true,
+          submitMode: "send",
+        })),
+        {
+          id: "fill_custom",
+          kind: "prompt",
+          label: "Insert note",
+          icon: "sparkles",
+          enabled: true,
+          prompt: "Check this",
+          submitMode: "fill",
+        },
+      ],
+    };
+
+    update(readyComposerState);
+    promptInput.value = "Draft question";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Before lock: all 4 quick-action submit buttons and Send are enabled.
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill_custom"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+
+    // Recapture lock: immediately disables quick-action submit buttons while keeping fill enabled.
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill_custom"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(sendBtn.disabled).toBe(true);
+
+    // Same-session busy: false state push while IPC is still unsettled keeps quick actions disabled.
+    update({
+      regionPreview: { busy: false, error: "permissionDenied", beforeDataUrl },
+    });
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+
+    // Settling the recapture promise re-enables all 4 quick-action submit buttons without another state push.
+    recaptureQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    getSubmitQuickActions()[0]!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Repeat the same mid-flight busy: false verification starting from #region-discard.
+    update(readyComposerState);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    discardBtn.click();
+    expect(discardRecapture).toHaveBeenCalledTimes(1);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    discardQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    getSubmitQuickActions()[1]!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledTimes(2);
+
+    // Synchronous throw during recapture releases lock and keeps quick actions enabled.
+    update(readyComposerState);
+    recaptureRegion.mockImplementationOnce(() => {
+      throw new Error("sync_recapture_throw");
+    });
+    recaptureBtn.click();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    // Session handoff whose first frame already has busy: true must supersede prior-session rejection.
+    update(readyComposerState);
+    recaptureBtn.click();
+    const priorSessionPending = recaptureQueue.shift()!;
+    update({
+      ...readyComposerState,
+      capture: {
+        captureId: "cap-qa-2",
+        mode: "region",
+        screenshotDataUrl,
+        text: "Next session",
+      },
+      regionPreview: { busy: true, beforeDataUrl },
+    });
+    priorSessionPending.reject(new Error("stale_session_failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(guardBanner.hidden).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    // Shared repoint lock across #region-recapture (displayChanged), #btn-repoint, and Cmd/Ctrl+Shift+P.
+    const chatDisplayChanged = {
+      ...readyComposerState,
+      stage: "chat",
+      sideChatId: "sc-repoint-1",
+      regionPreview: { busy: false, error: "displayChanged" },
+    };
+    update(chatDisplayChanged);
+
+    // #region-recapture then #btn-repoint -> strictly 1 repoint call.
+    recaptureBtn.click();
+    repointBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(1);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(repointBtn.disabled).toBe(true);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(repointBtn.disabled).toBe(false);
+
+    // Reverse order: #btn-repoint then #region-recapture -> strictly 1 repoint call.
+    repointBtn.click();
+    recaptureBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(2);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(repointBtn.disabled).toBe(true);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+
+    // Shortcut race: #region-recapture then Cmd+Shift+P -> strictly 1 repoint call.
+    recaptureBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).toHaveBeenCalledTimes(3);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Shortcut race: #btn-repoint then Ctrl+Shift+P and overflow menu repoint -> strictly 1 repoint call.
+    repointBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    document.getElementById("btn-more")!.click();
+    const moreRepointItem = document.querySelector<HTMLButtonElement>(
+      '#more-popover [role="menuitem"]',
+    )!;
+    expect(moreRepointItem.disabled).toBe(true);
+    moreRepointItem.click();
+    expect(repoint).toHaveBeenCalledTimes(4);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-more")!.click();
+
+    // Standalone repoint with regionPreview: null -> double-click + shortcut fire strictly 1 call and recover on resolve/reject.
+    update({
+      ...chatDisplayChanged,
+      capture: {
+        captureId: "cap-standalone",
+        mode: "element",
+        text: "Button",
+      },
+      regionPreview: null,
+    });
+    expect(repointBtn.disabled).toBe(false);
+    repointBtn.click();
+    repointBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).toHaveBeenCalledTimes(5);
+    expect(repointBtn.disabled).toBe(true);
+
+    // Same-session update with regionPreview: null must not prematurely unlock standalone repoint.
+    update({ messages: [], regionPreview: null });
+    repointBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(5);
+    expect(repointBtn.disabled).toBe(true);
+
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+
+    // Standalone repoint rejection also unlocks cleanly and shows error banner.
+    repointBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(6);
+    expect(repointBtn.disabled).toBe(true);
+    repointQueue.shift()!.reject(new Error("repoint_failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(guardBanner.hidden).toBe(false);
   });
 
   it("handles Stage 1 composer guards, Stage 2 safe Markdown + privacy badges, and 16kHz PCM16 WAV voice capture", async () => {

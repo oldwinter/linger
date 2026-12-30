@@ -2530,24 +2530,65 @@
         createIcon("display", 16),
         createIcon("expand", 10),
       );
+      const isDisplayRecord = (value) =>
+        value !== null && typeof value === "object" && !Array.isArray(value);
+      const isValidDisplayId = (value) =>
+        typeof value === "number" &&
+        Number.isSafeInteger(value) &&
+        value !== -1;
+      const isPositiveInteger = (value) =>
+        typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+      const isPositiveDimension = (value) =>
+        typeof value === "number" && Number.isFinite(value) && value > 0;
+      const sanitizePlacementState = (raw) => {
+        if (!isDisplayRecord(raw)) return null;
+        const choice =
+          raw.choice === "cursor" ||
+          raw.choice === "focused" ||
+          isValidDisplayId(raw.choice)
+            ? raw.choice
+            : null;
+        const displays = [];
+        const seenIds = new Set();
+        if (Array.isArray(raw.displays)) {
+          for (const entry of raw.displays) {
+            if (!isDisplayRecord(entry) || !isValidDisplayId(entry.id))
+              continue;
+            if (seenIds.has(entry.id)) continue;
+            seenIds.add(entry.id);
+            displays.push({
+              id: entry.id,
+              label: typeof entry.label === "string" ? entry.label.trim() : "",
+              index: isPositiveInteger(entry.index) ? entry.index : undefined,
+              width: isPositiveDimension(entry.width) ? entry.width : undefined,
+              height: isPositiveDimension(entry.height)
+                ? entry.height
+                : undefined,
+              primary: Boolean(entry.primary),
+            });
+          }
+        }
+        const unavailable = isDisplayRecord(raw.unavailable)
+          ? {
+              label:
+                typeof raw.unavailable.label === "string"
+                  ? raw.unavailable.label.trim()
+                  : "",
+              index: isPositiveInteger(raw.unavailable.index)
+                ? raw.unavailable.index
+                : undefined,
+            }
+          : null;
+        return { choice, displays, unavailable };
+      };
       const renderDisplays = () => {
         const dict = window.lingerQuickNote?.placementLabels;
         const labels = dict?.[MESSAGES.language] ?? dict?.en;
-        if (!displayState || typeof displayState !== "object" || !labels)
-          return;
+        if (!displayState || !labels) return;
         const { choice, displays, unavailable } = displayState;
-        const displayList = Array.isArray(displays)
-          ? displays.filter(
-              (display) => display !== null && typeof display === "object",
-            )
-          : [];
-        const offline =
-          unavailable !== null && typeof unavailable === "object"
-            ? unavailable
-            : null;
         const hadFocus = displayMenu.contains(document.activeElement);
         displayTrigger.hidden = false;
-        displayTrigger.dataset.fallback = String(Boolean(offline));
+        displayTrigger.dataset.fallback = String(Boolean(unavailable));
         displayMenu.setAttribute("aria-label", labels.title);
         displayMenu.replaceChildren();
         let selected = labels.fixed;
@@ -2587,22 +2628,22 @@
         heading.className = "popover-section";
         heading.textContent = labels.fixed;
         displayMenu.appendChild(heading);
-        if (offline) {
+        if (unavailable) {
           const fallback = document.createElement("div");
           fallback.setAttribute("role", "status");
           const name =
-            offline.label ||
-            (offline.index
-              ? `${labels.display} ${offline.index}`
+            unavailable.label ||
+            (unavailable.index
+              ? `${labels.display} ${unavailable.index}`
               : labels.fixed);
           selected = `${name} · ${labels.offline}`;
           fallback.textContent = `${selected} · ${labels.fallback}`;
           displayMenu.appendChild(fallback);
         }
-        displayList.forEach((display, index) => {
+        displays.forEach((display, index) => {
           const title = `${labels.display} ${index + 1}`;
           const dimensions =
-            Number.isFinite(display.width) && Number.isFinite(display.height)
+            display.width && display.height
               ? `${display.width} × ${display.height}`
               : "";
           addChoice(
@@ -2630,8 +2671,9 @@
         scheduleResize();
       });
       const applyPlacement = (state) => {
-        if (!state || typeof state !== "object") return;
-        displayState = state;
+        const sanitized = sanitizePlacementState(state);
+        if (!sanitized) return;
+        displayState = sanitized;
         renderDisplays();
       };
       window.lingerQuickNote?.onPlacementChanged?.(applyPlacement);

@@ -307,6 +307,66 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     expect(trigger.title).toContain(`${placementLabels.en.display} 1`);
   });
 
+  it("sanitizes hostile, duplicate, and invalid display entries before storing and across locale switches", () => {
+    const f = mountQuickNote({ language: "en" });
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+    const hostileLabel = { toString: null };
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "cursor",
+        displays: [
+          {},
+          [],
+          { id: "cursor", label: "Bogus" },
+          { id: -1, label: "Neg" },
+          { id: 5, label: hostileLabel },
+          { id: 42, label: "Studio", index: 1, primary: true },
+          { id: 42, label: "Dup", index: 2 },
+        ],
+        unavailable: { id: 99, label: hostileLabel },
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+
+    expect(() => f.pushLanguage("zh-CN")).not.toThrow();
+    expect(() => f.pushUnknownLanguage()).not.toThrow();
+    expect(() => f.pushLanguage("en")).not.toThrow();
+
+    trigger.click();
+    const items = [
+      ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'),
+    ];
+    expect(items).toHaveLength(4);
+    expect(
+      items.filter((item) => item.getAttribute("aria-checked") === "true"),
+    ).toHaveLength(1);
+    expect(menu.textContent).not.toContain("Bogus");
+    expect(menu.textContent).not.toContain("Neg");
+    expect(menu.textContent).not.toContain("Dup");
+    expect(items[2]!.textContent).toBe(`${placementLabels.en.display} 1`);
+    expect(items[3]!.textContent).toContain("Studio");
+    expect(items[3]!.textContent).toContain(placementLabels.en.primary);
+
+    items[3]!.click();
+    expect(f.setPlacement).toHaveBeenLastCalledWith(42);
+
+    // Subsequent valid placement push recovers cleanly.
+    f.pushPlacement({
+      choice: 42,
+      displays: [
+        { id: 42, label: "Studio", width: 1440, height: 900, primary: true },
+      ],
+    });
+    expect(trigger.dataset.fallback).toBe("false");
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+    const recovered = menu.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitemradio"]',
+    );
+    expect(recovered).toHaveLength(3);
+    expect(recovered[2]!.textContent).toContain("1440 × 900");
+  });
+
   it("shows OS-aware shortcut hints, persists drafts across Esc/Cancel, and allows clearing restored drafts", () => {
     const first = mountQuickNote({ platform: "darwin" });
     expect(document.getElementById("shortcut-hint")?.textContent).toBe(
