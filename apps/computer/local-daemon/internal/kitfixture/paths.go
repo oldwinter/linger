@@ -4,6 +4,8 @@ package kitfixture
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -23,7 +25,15 @@ import (
 // Checkout optionally supplies a development Kit checkout or unpacked wheel.
 var Checkout = flag.String("kit-checkout", "", "LocalModels Kit checkout or unpacked wheel")
 
-const pythonProbeTimeout = 5 * time.Second
+const (
+	pythonProbeTimeout        = 5 * time.Second
+	maxPythonProbeOutputBytes = 16 * 1024
+	// Explicit version check (immune to PYTHONOPTIMIZE=1 stripping assert) and
+	// ASCII-escaped JSON output (immune to Windows ANSI codepage corruption).
+	pythonProbeScript = "import json, sys; sys.exit(1) if sys.version_info[0] != 3 else print(json.dumps(sys.executable))"
+)
+
+var errPythonProbeOutputLimit = errors.New("python probe output exceeded limit")
 
 // Python locates the interpreter for tests that supply their own modules.
 func Python(t testing.TB) string {
@@ -38,14 +48,16 @@ func Python(t testing.TB) string {
 	return python
 }
 
-type resolvedPythonEntry struct {
-	path string
-	ok   bool
+type pythonProbeCall struct {
+	done     chan struct{}
+	resolved string
+	err      error
 }
 
 var (
-	resolvedPythonMu    sync.Mutex
-	resolvedPythonCache = make(map[string]resolvedPythonEntry)
+	resolvedPythonMu       sync.Mutex
+	resolvedPythonCache    = make(map[string]string) // positive hits only; transient failures remain retryable
+	resolvedPythonInFlight = make(map[string]*pythonProbeCall)
 )
 
 func discoverPythonExecutable(pathEnv, pathExt, goos string) (string, error) {
@@ -92,7 +104,9 @@ func findPythonCandidates(pathEnv, pathExt, goos string) []string {
 			if goos == "windows" {
 				dir = strings.Trim(dir, "\"")
 			}
-			if dir == "" {
+			// Skip empty and relative PATH entries so cwd changes never skew
+			// candidate identity, caching, or executable resolution.
+			if dir == "" || !filepath.IsAbs(dir) {
 				continue
 			}
 			if goos == "windows" {
@@ -127,44 +141,137 @@ func findPythonCandidates(pathEnv, pathExt, goos string) []string {
 	return candidates
 }
 
-// resolvePythonExecutable validates a candidate interpreter and resolves
-// version-manager shims (such as mise or pyenv) to sys.executable once per
-// process while rejecting non-working stubs (such as the Windows Store alias).
-func resolvePythonExecutable(candidate string) (string, bool) {
-	resolvedPythonMu.Lock()
-	if cached, ok := resolvedPythonCache[candidate]; ok {
-		resolvedPythonMu.Unlock()
-		return cached.path, cached.ok
+func pythonCandidateCacheKey(candidate string) string {
+	clean := filepath.Clean(candidate)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
 	}
-	resolvedPythonMu.Unlock()
-
-	resolved, ok := probePythonExecutable(candidate, pythonProbeTimeout)
-
-	resolvedPythonMu.Lock()
-	resolvedPythonCache[candidate] = resolvedPythonEntry{path: resolved, ok: ok}
-	resolvedPythonMu.Unlock()
-	return resolved, ok
+	return clean
 }
 
-func probePythonExecutable(candidate string, timeout time.Duration) (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+// resolvePythonExecutable validates a candidate interpreter and resolves
+// version-manager shims (such as mise or pyenv) to sys.executable while
+// coalescing concurrent probes, caching verified positive hits, and leaving
+// transient failures retryable.
+func resolvePythonExecutable(candidate string) (string, bool) {
+	resolved, err := resolvePythonExecutableWith(candidate, func(path string) (string, error) {
+		return probePythonExecutable(path, pythonProbeTimeout)
+	})
+	return resolved, err == nil
+}
 
-	cmd := exec.CommandContext(ctx, candidate, "-c", "import sys; assert sys.version_info[0] >= 3; print(sys.executable)")
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := process.Run(ctx, cmd, 250*time.Millisecond); err != nil {
-		return "", false
+func resolvePythonExecutableWith(candidate string, probeFn func(string) (string, error)) (string, error) {
+	key := pythonCandidateCacheKey(candidate)
+
+	resolvedPythonMu.Lock()
+	if cached, ok := resolvedPythonCache[key]; ok {
+		resolvedPythonMu.Unlock()
+		return cached, nil
 	}
+	if inFlight, ok := resolvedPythonInFlight[key]; ok {
+		resolvedPythonMu.Unlock()
+		<-inFlight.done
+		return inFlight.resolved, inFlight.err
+	}
+	call := &pythonProbeCall{done: make(chan struct{})}
+	resolvedPythonInFlight[key] = call
+	resolvedPythonMu.Unlock()
+
+	resolved, err := probeFn(candidate)
+
+	resolvedPythonMu.Lock()
+	call.resolved = resolved
+	call.err = err
+	if err == nil {
+		resolvedPythonCache[key] = resolved
+	}
+	delete(resolvedPythonInFlight, key)
+	close(call.done)
+	resolvedPythonMu.Unlock()
+	return resolved, err
+}
+
+type boundedProbeWriter struct {
+	mu       sync.Mutex
+	limit    int
+	written  int
+	capture  bool
+	buf      bytes.Buffer
+	overflow bool
+	cancel   context.CancelFunc
+}
+
+func (w *boundedProbeWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.overflow {
+		return len(p), nil
+	}
+	if w.written+len(p) > w.limit {
+		w.overflow = true
+		if w.cancel != nil {
+			w.cancel()
+		}
+		return len(p), nil
+	}
+	w.written += len(p)
+	if w.capture {
+		_, _ = w.buf.Write(p)
+	}
+	return len(p), nil
+}
+
+func (w *boundedProbeWriter) exceeded() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.overflow
+}
+
+func (w *boundedProbeWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func probePythonExecutable(candidate string, timeout time.Duration) (string, error) {
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), timeout)
+	defer timeoutCancel()
+	runCtx, runCancel := context.WithCancel(timeoutCtx)
+	defer runCancel()
+
+	stdout := &boundedProbeWriter{limit: maxPythonProbeOutputBytes, capture: true, cancel: runCancel}
+	stderr := &boundedProbeWriter{limit: maxPythonProbeOutputBytes, capture: false, cancel: runCancel}
+
+	cmd := exec.CommandContext(runCtx, candidate, "-c", pythonProbeScript)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	runErr := process.Run(runCtx, cmd, 250*time.Millisecond)
+	if stdout.exceeded() || stderr.exceeded() {
+		return "", errPythonProbeOutputLimit
+	}
+	if timeoutCtx.Err() != nil {
+		return "", timeoutCtx.Err()
+	}
+	if runErr != nil {
+		return "", runErr
+	}
+
 	trimmed := strings.TrimSpace(stdout.String())
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
-		return "", false
+	if trimmed == "" {
+		return "", errors.New("python probe returned empty output")
 	}
-	info, statErr := os.Stat(trimmed)
+	var resolved string
+	if err := json.Unmarshal([]byte(trimmed), &resolved); err != nil {
+		return "", fmt.Errorf("python probe returned invalid JSON string: %w", err)
+	}
+	if resolved == "" || !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("python probe returned non-absolute path %q", resolved)
+	}
+	info, statErr := os.Stat(resolved)
 	if statErr != nil || !info.Mode().IsRegular() {
-		return "", false
+		return "", fmt.Errorf("python probe target %q is not a regular file", resolved)
 	}
-	return trimmed, true
+	return resolved, nil
 }
 
 // Activate installs the native adapter for a single non-parallel test.

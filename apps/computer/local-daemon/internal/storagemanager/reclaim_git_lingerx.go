@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -12,7 +13,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
@@ -64,10 +64,12 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string, stateRootPath st
 	statusArgs := []string{"status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"}
 	var statusExtra [][2]string
 	if runtime.GOOS == "windows" {
-		if hostAutoCRLF := hostWindowsGitAutoCRLF(); hostAutoCRLF != "" {
-			if unset, ok := repoLocalAutoCRLFUnset(ctx, cleaned); ok && unset {
-				statusExtra = [][2]string{{"core.autocrlf", hostAutoCRLF}}
-			}
+		autoCRLF, cfgErr := resolveWindowsStatusAutoCRLF(ctx, cleaned, os.Environ())
+		if cfgErr != nil {
+			return worktreeCleanVerdict{Clean: false, Reason: "git_config_failed"}
+		}
+		if autoCRLF != "" {
+			statusExtra = [][2]string{{"core.autocrlf", autoCRLF}}
 		}
 	}
 	statusOut, err := runBoundedGitWithConfig(ctx, cleaned, statusExtra, statusArgs...)
@@ -279,22 +281,23 @@ func isStrictPathWithin(parent, child string) bool {
 }
 
 var strippedReclaimGitEnvKeys = map[string]struct{}{
-	"GIT_EXTERNAL_DIFF":     {},
-	"GIT_CONFIG_PARAMETERS": {},
-	"GIT_CONFIG":            {},
-	"GIT_CONFIG_COUNT":      {},
-	"GIT_CONFIG_GLOBAL":     {},
-	"GIT_CONFIG_SYSTEM":     {},
-	"GIT_CONFIG_NOSYSTEM":   {},
-	"GIT_DIR":               {},
-	"GIT_WORK_TREE":         {},
-	"GIT_COMMON_DIR":        {},
-	"GIT_INDEX_FILE":        {},
-	"GIT_SSH_COMMAND":       {},
-	"GIT_PAGER":             {},
-	"GIT_ASKPASS":           {},
-	"GIT_EXEC_PATH":         {},
-	"GIT_TEMPLATE_DIR":      {},
+	"GIT_EXTERNAL_DIFF":       {},
+	"GIT_CONFIG_PARAMETERS":   {},
+	"GIT_CONFIG":              {},
+	"GIT_CONFIG_COUNT":        {},
+	"GIT_CONFIG_GLOBAL":       {},
+	"GIT_CONFIG_SYSTEM":       {},
+	"GIT_CONFIG_NOSYSTEM":     {},
+	"GIT_CEILING_DIRECTORIES": {},
+	"GIT_DIR":                 {},
+	"GIT_WORK_TREE":           {},
+	"GIT_COMMON_DIR":          {},
+	"GIT_INDEX_FILE":          {},
+	"GIT_SSH_COMMAND":         {},
+	"GIT_PAGER":               {},
+	"GIT_ASKPASS":             {},
+	"GIT_EXEC_PATH":           {},
+	"GIT_TEMPLATE_DIR":        {},
 }
 
 func sanitizedReclaimGitEnv() []string {
@@ -352,85 +355,167 @@ func sanitizedReclaimGitEnvWithConfig(extra [][2]string) []string {
 	return env
 }
 
-var (
-	hostWinAutoCRLFOnce sync.Once
-	hostWinAutoCRLFVal  string
-)
-
-// hostWindowsGitAutoCRLF reads only the host's configured core.autocrlf from
-// global then system gitconfig outside any untrusted worktree (cached once per
-// process) so clean Windows checkouts created under Git for Windows' default
-// core.autocrlf=true are not misclassified as dirty while keeping
-// GIT_CONFIG_NOSYSTEM/GLOBAL isolation.
-func hostWindowsGitAutoCRLF() string {
-	if runtime.GOOS != "windows" {
-		return ""
+// resolveWindowsStatusAutoCRLF determines whether a Windows git status check
+// needs host global/system core.autocrlf injected (because sanitizedReclaimGitEnv
+// isolates GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=NUL). It refreshes per
+// call under ctx, never overrides repo-local/worktree config, honors global
+// precedence over system (including explicit false/off/no/0/empty), and fails
+// closed on any config query error, timeout, or unrecognized value.
+func resolveWindowsStatusAutoCRLF(ctx context.Context, repoDir string, hostEnv []string) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
 	}
-	hostWinAutoCRLFOnce.Do(func() {
-		cmdCtx, cancel := context.WithTimeout(context.Background(), gitInspectTimeout)
-		defer cancel()
-
-		raw := os.Environ()
-		env := make([]string, 0, len(raw)+4)
-		for _, entry := range raw {
-			key, _, _ := strings.Cut(entry, "=")
-			upper := strings.ToUpper(key)
-			switch upper {
-			case "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG", "GIT_CONFIG_COUNT",
-				"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-				"GIT_SSH_COMMAND", "GIT_PAGER", "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR":
-				continue
-			}
-			if strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
-				continue
-			}
-			env = append(env, entry)
-		}
-		env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_ASKPASS=", "LC_ALL=C")
-
-		for _, scope := range []string{"--global", "--system"} {
-			cmd := exec.CommandContext(cmdCtx, "git",
-				"--no-pager",
-				"-c", "core.fsmonitor=false",
-				"-c", "core.hooksPath="+os.DevNull,
-				"-c", "core.pager=cat",
-				"-c", "diff.external=",
-				"-c", "core.sshCommand=false",
-				"-c", "credential.helper=",
-				"-c", "protocol.ext.allow=never",
-				"config", scope, "--get", "core.autocrlf",
-			)
-			cmd.Dir = os.TempDir()
-			cmd.Env = env
-			var stdout bytes.Buffer
-			cmd.Stdout = &stdout
-			if err := process.Run(cmdCtx, cmd, 500*time.Millisecond); err != nil {
-				continue
-			}
-			val := strings.ToLower(strings.TrimSpace(stdout.String()))
-			switch val {
-			case "true", "input":
-				hostWinAutoCRLFVal = val
-				return
-			case "false":
-				hostWinAutoCRLFVal = ""
-				return
-			}
-		}
-	})
-	return hostWinAutoCRLFVal
+	localSet, err := repoLocalAutoCRLFState(ctx, repoDir)
+	if err != nil {
+		return "", err
+	}
+	if localSet {
+		return "", nil
+	}
+	return resolveHostGitAutoCRLF(ctx, hostEnv)
 }
 
-// repoLocalAutoCRLFUnset reports whether the repository's own local/worktree
-// git config leaves core.autocrlf unset (git config --get exits 1). It fails
-// closed (ok=false) on any other error so explicit repo-local config or broken
-// repositories are never overridden.
-func repoLocalAutoCRLFUnset(ctx context.Context, dir string) (unset bool, ok bool) {
+func parseGitAutoCRLFValue(raw string) (string, error) {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	switch val {
+	case "true", "on", "yes", "1":
+		return "true", nil
+	case "input":
+		return "input", nil
+	case "false", "off", "no", "0", "":
+		return "", nil
+	default:
+		return "", fmt.Errorf("unrecognized core.autocrlf value %q", val)
+	}
+}
+
+func parseGitNoSystemEnv(hostEnv []string) bool {
+	var raw string
+	for _, entry := range hostEnv {
+		key, val, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "GIT_CONFIG_NOSYSTEM") {
+			raw = val
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveHostGitAutoCRLF queries only core.autocrlf from global then system
+// gitconfig (with --includes) outside any untrusted repository, preserving
+// exact Git scope precedence and failing closed on any error or malformed value.
+func resolveHostGitAutoCRLF(ctx context.Context, hostEnv []string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, gitInspectTimeout)
 	defer cancel()
+
+	neutralDir := filepath.Clean(os.TempDir())
+	env := make([]string, 0, len(hostEnv)+6)
+	for _, entry := range hostEnv {
+		key, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+			"GIT_CEILING_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+			"GIT_INDEX_FILE", "GIT_SSH_COMMAND", "GIT_PAGER", "GIT_ASKPASS",
+			"GIT_EXEC_PATH", "GIT_TEMPLATE_DIR":
+			continue
+		}
+		if strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_PAGER=cat",
+		"GIT_ASKPASS=",
+		"LC_ALL=C",
+		"GIT_CEILING_DIRECTORIES="+neutralDir,
+	)
+
+	queryScope := func(scope string) (val string, found bool, err error) {
+		cmd := exec.CommandContext(cmdCtx, "git",
+			"--no-pager",
+			"-c", "core.fsmonitor=false",
+			"-c", "core.hooksPath="+os.DevNull,
+			"-c", "core.pager=cat",
+			"-c", "diff.external=",
+			"-c", "core.sshCommand=false",
+			"-c", "credential.helper=",
+			"-c", "protocol.ext.allow=never",
+			"config", scope, "--includes", "--get", "core.autocrlf",
+		)
+		cmd.Dir = neutralDir
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := process.Run(cmdCtx, cmd, 500*time.Millisecond)
+		if runErr == nil {
+			parsed, parseErr := parseGitAutoCRLFValue(stdout.String())
+			if parseErr != nil {
+				return "", false, parseErr
+			}
+			return parsed, true, nil
+		}
+		if cmdCtx.Err() != nil {
+			return "", false, cmdCtx.Err()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("query %s core.autocrlf: %w", scope, runErr)
+	}
+
+	globalVal, globalFound, globalErr := queryScope("--global")
+	if globalErr != nil {
+		return "", globalErr
+	}
+	if globalFound {
+		return globalVal, nil
+	}
+	if parseGitNoSystemEnv(hostEnv) {
+		return "", nil
+	}
+	systemVal, systemFound, systemErr := queryScope("--system")
+	if systemErr != nil {
+		return "", systemErr
+	}
+	if systemFound {
+		return systemVal, nil
+	}
+	return "", nil
+}
+
+// repoLocalAutoCRLFState reports whether the repository's own local/worktree
+// git config defines core.autocrlf (exit 0 -> true, exit 1 -> false). Any other
+// exit code or context cancellation fails closed with a non-nil error.
+func repoLocalAutoCRLFState(ctx context.Context, repoDir string) (localSet bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, gitInspectTimeout)
+	defer cancel()
+
+	cleanDir := filepath.Clean(repoDir)
+	env := sanitizedReclaimGitEnv()
+	if parent := filepath.Dir(cleanDir); parent != "" && parent != cleanDir {
+		env = append(env, "GIT_CEILING_DIRECTORIES="+parent)
+	}
 
 	cmd := exec.CommandContext(cmdCtx, "git",
 		"--no-pager", "--no-optional-locks",
@@ -443,17 +528,23 @@ func repoLocalAutoCRLFUnset(ctx context.Context, dir string) (unset bool, ok boo
 		"-c", "protocol.ext.allow=never",
 		"config", "--includes", "--get", "core.autocrlf",
 	)
-	cmd.Dir = dir
-	cmd.Env = sanitizedReclaimGitEnv()
-	err := process.Run(cmdCtx, cmd, 500*time.Millisecond)
-	if err == nil {
-		return false, true
+	cmd.Dir = cleanDir
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := process.Run(cmdCtx, cmd, 500*time.Millisecond)
+	if runErr == nil {
+		return true, nil
+	}
+	if cmdCtx.Err() != nil {
+		return false, cmdCtx.Err()
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return true, true
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
 	}
-	return false, false
+	return false, fmt.Errorf("query repo-local core.autocrlf: %w", runErr)
 }
 
 func runBoundedGit(ctx context.Context, dir string, args ...string) (string, error) {

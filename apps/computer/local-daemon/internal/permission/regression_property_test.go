@@ -128,67 +128,80 @@ func TestPropertyReadOnlySweepProtectedPathDenial(t *testing.T) {
 		"directory", "dir", "directory_path", "search_path", "search_dir",
 		"absolute_path", "root", "cwd", "file", "files", "paths",
 	}
-	workspace := t.TempDir()
+	workspaces := []struct {
+		name string
+		path string
+	}{
+		{name: "ExistingRoot", path: t.TempDir()},
+		{name: "MissingRoot", path: filepath.Join(t.TempDir(), "nonexistent-sweep-ws")},
+	}
 
-	rapid.Check(t, func(t *rapid.T) {
-		tool := rapid.SampledFrom(fileTools).Draw(t, "fileTool")
-		isGlob := strings.EqualFold(tool, "glob") || strings.EqualFold(tool, "find_by_name")
+	for _, ws := range workspaces {
+		t.Run(ws.name, func(t *testing.T) {
+			t.Parallel()
+			workspace := ws.path
 
-		var key string
-		if isGlob && rapid.Bool().Draw(t, "usePatternKey") {
-			key = rapid.SampledFrom([]string{"pattern", "glob", "PATTERN", "Glob"}).Draw(t, "globKey")
-		} else {
-			key = propRandomizeCase(t, rapid.SampledFrom(pathKeys).Draw(t, "pathKey"))
-		}
+			rapid.Check(t, func(t *rapid.T) {
+				tool := rapid.SampledFrom(fileTools).Draw(t, "fileTool")
+				isGlob := strings.EqualFold(tool, "glob") || strings.EqualFold(tool, "find_by_name")
 
-		var protTarget string
-		if rapid.Bool().Draw(t, "absTarget") {
-			protTarget = filepath.Join(workspace, propGenProtectedSegment(t), propGenSafeSegment(t))
-		} else if rapid.Bool().Draw(t, "agentTarget") {
-			protTarget = filepath.Join(workspace, "agent", "package.json")
-		} else {
-			protTarget = propGenProtectedSegment(t) + "/" + propGenSafeSegment(t)
-		}
+				var key string
+				if isGlob && rapid.Bool().Draw(t, "usePatternKey") {
+					key = rapid.SampledFrom([]string{"pattern", "glob", "PATTERN", "Glob"}).Draw(t, "globKey")
+				} else {
+					key = propRandomizeCase(t, rapid.SampledFrom(pathKeys).Draw(t, "pathKey"))
+				}
 
-		// Wrap inside arbitrarily nested objects/arrays.
-		var leafVal any = protTarget
-		if rapid.Bool().Draw(t, "wrapInArray") {
-			leafVal = []any{propGenOrdinaryRelPath(t), protTarget}
-		}
-		node := map[string]any{key: leafVal}
-		depth := rapid.IntRange(0, 3).Draw(t, "nestDepth")
-		for i := range depth {
-			if rapid.Bool().Draw(t, fmt.Sprintf("arrWrap%d", i)) {
-				node = map[string]any{"items": []any{map[string]any{"benign": "ok"}, node}}
-			} else {
-				node = map[string]any{"nested": node}
-			}
-		}
+				var protTarget string
+				if rapid.Bool().Draw(t, "absTarget") {
+					protTarget = filepath.Join(workspace, propGenProtectedSegment(t), propGenSafeSegment(t))
+				} else if rapid.Bool().Draw(t, "agentTarget") {
+					protTarget = filepath.Join(workspace, "agent", "package.json")
+				} else {
+					protTarget = propGenProtectedSegment(t) + "/" + propGenSafeSegment(t)
+				}
 
-		raw, err := json.Marshal(node)
-		if err != nil {
-			t.Fatalf("marshal input: %v", err)
-		}
-		verdict := EvaluateReadOnlySweep(Request{
-			Action: Action{Tool: tool, Input: string(raw)},
-		}, workspace)
+				// Wrap inside arbitrarily nested objects/arrays.
+				var leafVal any = protTarget
+				if rapid.Bool().Draw(t, "wrapInArray") {
+					leafVal = []any{propGenOrdinaryRelPath(t), protTarget}
+				}
+				node := map[string]any{key: leafVal}
+				depth := rapid.IntRange(0, 3).Draw(t, "nestDepth")
+				for i := range depth {
+					if rapid.Bool().Draw(t, fmt.Sprintf("arrWrap%d", i)) {
+						node = map[string]any{"items": []any{map[string]any{"benign": "ok"}, node}}
+					} else {
+						node = map[string]any{"nested": node}
+					}
+				}
 
-		if verdict.Decision != Deny {
-			t.Fatalf("EvaluateReadOnlySweep(tool=%q, input=%s) = %+v, want Deny", tool, raw, verdict)
-		}
-		if !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
-			t.Fatalf("Deny message %q missing prefix %q", verdict.Message, ReadOnlySweepBlockedPrefix)
-		}
+				raw, err := json.Marshal(node)
+				if err != nil {
+					t.Fatalf("marshal input: %v", err)
+				}
+				verdict := EvaluateReadOnlySweep(Request{
+					Action: Action{Tool: tool, Input: string(raw)},
+				}, workspace)
 
-		// Clean ordinary workspace path in same tool must be allowed.
-		cleanInput, _ := json.Marshal(map[string]any{"file_path": filepath.Join(workspace, propGenOrdinaryRelPath(t))})
-		allowVerdict := EvaluateReadOnlySweep(Request{
-			Action: Action{Tool: tool, Input: string(cleanInput)},
-		}, workspace)
-		if allowVerdict.Decision != Allow {
-			t.Fatalf("EvaluateReadOnlySweep(tool=%q, clean=%s) = %+v, want Allow", tool, cleanInput, allowVerdict)
-		}
-	})
+				if verdict.Decision != Deny {
+					t.Fatalf("EvaluateReadOnlySweep(tool=%q, input=%s) = %+v, want Deny", tool, raw, verdict)
+				}
+				if !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+					t.Fatalf("Deny message %q missing prefix %q", verdict.Message, ReadOnlySweepBlockedPrefix)
+				}
+
+				// Clean ordinary workspace path in same tool must be allowed.
+				cleanInput, _ := json.Marshal(map[string]any{"file_path": filepath.Join(workspace, propGenOrdinaryRelPath(t))})
+				allowVerdict := EvaluateReadOnlySweep(Request{
+					Action: Action{Tool: tool, Input: string(cleanInput)},
+				}, workspace)
+				if allowVerdict.Decision != Allow {
+					t.Fatalf("EvaluateReadOnlySweep(tool=%q, clean=%s) = %+v, want Allow", tool, cleanInput, allowVerdict)
+				}
+			})
+		})
+	}
 }
 
 // TestPropertyCodexPatchProtectedPathGuard verifies commit 780b7adf7
