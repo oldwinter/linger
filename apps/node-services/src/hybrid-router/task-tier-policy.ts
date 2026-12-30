@@ -287,15 +287,19 @@ export function evaluateTaskTierPolicy(
   const memoryArbiterYielded = Boolean(input.memoryArbiterYielded);
   const effectiveLocalAvailable = localModelAvailable && !memoryArbiterYielded;
   const callerPolicy: TaskCallerPolicy = input.callerPolicy ?? "auto";
-  const privacyScope =
-    input.airGapped === true
-      ? "airgap"
-      : input.privacyAirlockMode === "strict" &&
-          input.privacyAirlockEnabled !== false
-        ? "strict"
-        : input.containsPrivateData === true
-          ? "private"
-          : null;
+  const effectivePrivacyAirlockMode: PrivacyAirlockRoutingMode | undefined =
+    input.privacyAirlockMode === undefined
+      ? undefined
+      : isPrivacyAirlockRoutingMode(input.privacyAirlockMode)
+        ? input.privacyAirlockMode
+        : "strict";
+  const privacyScope = input.airGapped
+    ? "airgap"
+    : effectivePrivacyAirlockMode === "strict"
+      ? "strict"
+      : input.containsPrivateData
+        ? "private"
+        : null;
   const cloudForbidden = privacyScope !== null;
 
   const decide = (

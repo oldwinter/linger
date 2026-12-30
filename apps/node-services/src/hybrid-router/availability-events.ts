@@ -2,6 +2,7 @@ import { isRecord } from "@linger/service-kit";
 import { hasBearerToken } from "@linger/service-kit/node";
 
 import { assertLoopbackUrl } from "../local-arena/types.js";
+import { saturatingAddSafeInt } from "./hardening-lingerx.js";
 import { hasAsciiControlChars, isDangerousKey } from "./types.js";
 
 export const AVAILABILITY_EVENT_KINDS = [
@@ -21,7 +22,9 @@ export type AvailabilityEventSource =
 export type AvailabilityStaleReason =
   | "stale_generation"
   | "stale_event_seq"
-  | "stale_timestamp";
+  | "stale_timestamp"
+  | "unsequenced_event"
+  | "future_timestamp";
 
 export const PRIVACY_AIRLOCK_ROUTING_MODES = [
   "off",
@@ -31,6 +34,14 @@ export const PRIVACY_AIRLOCK_ROUTING_MODES = [
 
 export type PrivacyAirlockRoutingMode =
   (typeof PRIVACY_AIRLOCK_ROUTING_MODES)[number];
+
+const PRIVACY_AIRLOCK_MODE_RANK: Readonly<
+  Record<PrivacyAirlockRoutingMode, number>
+> = {
+  off: 0,
+  standard: 1,
+  strict: 2,
+};
 
 export interface LocalRuntimeAvailabilitySnapshot {
   readonly localModelAvailable: boolean;
@@ -55,6 +66,7 @@ export interface LocalRuntimeAvailabilityPatch {
 export const DEFAULT_YIELD_LEASE_TTL_MS = 30_000;
 export const MIN_YIELD_LEASE_TTL_MS = 50;
 export const MAX_YIELD_LEASE_TTL_MS = 300_000;
+export const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const MAX_AVAILABILITY_EVENT_BODY_BYTES = 8 * 1024;
 
 const MAX_MODEL_ID_LENGTH = 128;
@@ -139,6 +151,76 @@ export function isPrivacyAirlockRoutingMode(
   );
 }
 
+/**
+ * Returns the stricter of host and caller Privacy Airlock routing modes.
+ * Unrecognized non-undefined mode values fail closed to `"strict"`.
+ */
+export function maxPrivacyAirlockRoutingMode(
+  hostMode: PrivacyAirlockRoutingMode,
+  callerMode?: PrivacyAirlockRoutingMode,
+): PrivacyAirlockRoutingMode {
+  const safeHost: PrivacyAirlockRoutingMode = isPrivacyAirlockRoutingMode(
+    hostMode,
+  )
+    ? hostMode
+    : "strict";
+  if (callerMode === undefined) {
+    return safeHost;
+  }
+  const safeCaller: PrivacyAirlockRoutingMode = isPrivacyAirlockRoutingMode(
+    callerMode,
+  )
+    ? callerMode
+    : "strict";
+  return PRIVACY_AIRLOCK_MODE_RANK[safeCaller] >
+    PRIVACY_AIRLOCK_MODE_RANK[safeHost]
+    ? safeCaller
+    : safeHost;
+}
+
+/**
+ * Enforces a monotonic host security posture floor for per-request routing
+ * evaluation: caller parameters may tighten posture, never weaken host
+ * `airGapped`, `privacyAirlockMode`, or `privacyAirlockEnabled`.
+ */
+export function enforceMonotonicPrivacyPosture(
+  host: {
+    readonly airGapped: boolean;
+    readonly privacyAirlockMode: PrivacyAirlockRoutingMode;
+    readonly privacyAirlockEnabled: boolean;
+  },
+  caller: {
+    readonly airGapped?: boolean;
+    readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
+    readonly privacyAirlockEnabled?: boolean;
+  },
+): {
+  readonly airGapped: boolean;
+  readonly privacyAirlockMode: PrivacyAirlockRoutingMode;
+  readonly privacyAirlockEnabled: boolean;
+} {
+  const airGapped = Boolean(host.airGapped) || Boolean(caller.airGapped);
+  const callerRequestedMode: PrivacyAirlockRoutingMode | undefined =
+    caller.privacyAirlockMode !== undefined
+      ? caller.privacyAirlockMode
+      : caller.privacyAirlockEnabled === true
+        ? "standard"
+        : undefined;
+  const privacyAirlockMode = maxPrivacyAirlockRoutingMode(
+    host.privacyAirlockMode,
+    callerRequestedMode,
+  );
+  const privacyAirlockEnabled =
+    Boolean(host.privacyAirlockEnabled) ||
+    Boolean(caller.privacyAirlockEnabled) ||
+    privacyAirlockMode !== "off";
+  return {
+    airGapped,
+    privacyAirlockMode,
+    privacyAirlockEnabled,
+  };
+}
+
 export function resolvePrivacyModePair(
   currentEnabled: boolean,
   currentMode: PrivacyAirlockRoutingMode,
@@ -175,9 +257,28 @@ export function resolvePrivacyModePair(
   return { enabled: currentEnabled, mode: currentMode };
 }
 
+/**
+ * Maps a validated push availability event to a runtime availability patch.
+ * When `hostPosture` is provided, privacy posture fields are clamped via
+ * `enforceMonotonicPrivacyPosture` so pushed availability telemetry can tighten
+ * but never weaken the host's security floor.
+ */
 export function eventToAvailabilityPatch(
   event: ValidatedAvailabilityPushEvent,
+  hostPosture?: {
+    readonly airGapped: boolean;
+    readonly privacyAirlockMode: PrivacyAirlockRoutingMode;
+    readonly privacyAirlockEnabled: boolean;
+  },
 ): LocalRuntimeAvailabilityPatch {
+  const hasPrivacyField =
+    event.privacyAirlockEnabled !== undefined ||
+    event.privacyAirlockMode !== undefined ||
+    event.airGapped !== undefined;
+  const effectivePrivacy =
+    hasPrivacyField && hostPosture !== undefined
+      ? enforceMonotonicPrivacyPosture(hostPosture, event)
+      : undefined;
   return {
     ...(event.localModelAvailable !== undefined
       ? { localModelAvailable: event.localModelAvailable }
@@ -185,13 +286,23 @@ export function eventToAvailabilityPatch(
     ...(event.memoryArbiterYielded !== undefined
       ? { memoryArbiterYielded: event.memoryArbiterYielded }
       : {}),
-    ...(event.privacyAirlockEnabled !== undefined
-      ? { privacyAirlockEnabled: event.privacyAirlockEnabled }
-      : {}),
-    ...(event.privacyAirlockMode !== undefined
-      ? { privacyAirlockMode: event.privacyAirlockMode }
-      : {}),
-    ...(event.airGapped !== undefined ? { airGapped: event.airGapped } : {}),
+    ...(effectivePrivacy !== undefined
+      ? {
+          privacyAirlockEnabled: effectivePrivacy.privacyAirlockEnabled,
+          privacyAirlockMode: effectivePrivacy.privacyAirlockMode,
+          airGapped: effectivePrivacy.airGapped,
+        }
+      : {
+          ...(event.privacyAirlockEnabled !== undefined
+            ? { privacyAirlockEnabled: event.privacyAirlockEnabled }
+            : {}),
+          ...(event.privacyAirlockMode !== undefined
+            ? { privacyAirlockMode: event.privacyAirlockMode }
+            : {}),
+          ...(event.airGapped !== undefined
+            ? { airGapped: event.airGapped }
+            : {}),
+        }),
     ...(event.activeLocalModelId !== undefined
       ? { activeLocalModelId: event.activeLocalModelId }
       : {}),
@@ -439,7 +550,9 @@ export class AvailabilityOrderingGuard {
   #localModelGeneration = 0;
   #pushedGeneration: number | null = null;
   #lastEventSeq: number | null = null;
+  #hasExplicitTimestamp = false;
   #lastEventUpdatedAtMs: number | null = null;
+  #lastArbiterEventReceivedAtMs: number | null = null;
   #yieldLeaseExpiresAtMs: number | null = null;
 
   constructor(defaultYieldLeaseTtlMs: number = DEFAULT_YIELD_LEASE_TTL_MS) {
@@ -486,39 +599,108 @@ export class AvailabilityOrderingGuard {
         readonly accept: false;
         readonly staleReason: AvailabilityStaleReason;
       } {
+    const safeNowMs =
+      typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs >= 0
+        ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(nowMs))
+        : Date.now();
+    const maxAllowedUpdatedAtMs = saturatingAddSafeInt(
+      safeNowMs,
+      MAX_FUTURE_CLOCK_SKEW_MS,
+    );
+
+    if (
+      event.generation !== undefined &&
+      (typeof event.generation !== "number" ||
+        !Number.isSafeInteger(event.generation) ||
+        event.generation < 0)
+    ) {
+      return { accept: false, staleReason: "stale_generation" };
+    }
+    if (
+      event.eventSeq !== undefined &&
+      (typeof event.eventSeq !== "number" ||
+        !Number.isSafeInteger(event.eventSeq) ||
+        event.eventSeq < 0)
+    ) {
+      return { accept: false, staleReason: "stale_event_seq" };
+    }
+
+    if (this.#pushedGeneration !== null) {
+      if (event.generation === undefined) {
+        return { accept: false, staleReason: "unsequenced_event" };
+      }
+      if (event.generation < this.#pushedGeneration) {
+        return { accept: false, staleReason: "stale_generation" };
+      }
+    }
+
+    if (event.updatedAtMs !== undefined) {
+      if (
+        typeof event.updatedAtMs !== "number" ||
+        Number.isNaN(event.updatedAtMs) ||
+        event.updatedAtMs < 0
+      ) {
+        return { accept: false, staleReason: "stale_timestamp" };
+      }
+      if (
+        !Number.isSafeInteger(event.updatedAtMs) ||
+        event.updatedAtMs > maxAllowedUpdatedAtMs
+      ) {
+        return { accept: false, staleReason: "future_timestamp" };
+      }
+    }
+
     const restartedEpoch =
       event.generation !== undefined &&
       (this.#pushedGeneration === null ||
         event.generation > this.#pushedGeneration);
 
-    if (
-      event.generation !== undefined &&
-      this.#pushedGeneration !== null &&
-      event.generation < this.#pushedGeneration
-    ) {
-      return { accept: false, staleReason: "stale_generation" };
-    }
-    if (!restartedEpoch) {
-      if (
-        event.eventSeq !== undefined &&
-        this.#lastEventSeq !== null &&
-        event.eventSeq <= this.#lastEventSeq
-      ) {
-        return { accept: false, staleReason: "stale_event_seq" };
+    if (restartedEpoch) {
+      if (this.#lastEventSeq !== null && event.eventSeq === undefined) {
+        return { accept: false, staleReason: "unsequenced_event" };
       }
       if (
-        (event.eventSeq === undefined || this.#lastEventSeq === null) &&
-        event.updatedAtMs !== undefined &&
-        this.#lastEventUpdatedAtMs !== null &&
-        event.updatedAtMs < this.#lastEventUpdatedAtMs
+        (this.#pushedGeneration !== null || this.#hasExplicitTimestamp) &&
+        event.eventSeq === undefined &&
+        event.updatedAtMs === undefined
       ) {
-        return { accept: false, staleReason: "stale_timestamp" };
+        return { accept: false, staleReason: "unsequenced_event" };
+      }
+    } else {
+      if (event.eventSeq !== undefined) {
+        if (
+          this.#lastEventSeq !== null &&
+          event.eventSeq <= this.#lastEventSeq
+        ) {
+          return { accept: false, staleReason: "stale_event_seq" };
+        }
+      } else {
+        if (
+          event.updatedAtMs !== undefined &&
+          this.#lastEventUpdatedAtMs !== null &&
+          event.updatedAtMs < this.#lastEventUpdatedAtMs
+        ) {
+          return { accept: false, staleReason: "stale_timestamp" };
+        }
+        if (this.#lastEventSeq !== null) {
+          return { accept: false, staleReason: "unsequenced_event" };
+        }
+        if (
+          event.updatedAtMs === undefined &&
+          (this.#pushedGeneration !== null || this.#hasExplicitTimestamp)
+        ) {
+          return { accept: false, staleReason: "unsequenced_event" };
+        }
       }
     }
 
     this.#generation += 1;
     if (event.memoryArbiterYielded !== undefined) {
       this.#arbiterGeneration += 1;
+      this.#lastArbiterEventReceivedAtMs = Math.max(
+        this.#lastArbiterEventReceivedAtMs ?? 0,
+        safeNowMs,
+      );
     }
     if (
       event.localModelAvailable !== undefined ||
@@ -532,20 +714,32 @@ export class AvailabilityOrderingGuard {
     }
     if (restartedEpoch) {
       this.#lastEventSeq = event.eventSeq ?? null;
-      this.#lastEventUpdatedAtMs = event.updatedAtMs ?? nowMs;
+      this.#hasExplicitTimestamp = event.updatedAtMs !== undefined;
+      this.#lastEventUpdatedAtMs = event.updatedAtMs ?? safeNowMs;
     } else {
       if (event.eventSeq !== undefined) {
         this.#lastEventSeq = event.eventSeq;
       }
+      if (event.updatedAtMs !== undefined) {
+        this.#hasExplicitTimestamp = true;
+      }
       this.#lastEventUpdatedAtMs = Math.max(
         this.#lastEventUpdatedAtMs ?? 0,
-        event.updatedAtMs ?? nowMs,
+        event.updatedAtMs ?? safeNowMs,
       );
     }
 
     if (event.memoryArbiterYielded === true) {
-      this.#yieldLeaseExpiresAtMs =
-        nowMs + (event.ttlMs ?? this.#defaultYieldLeaseTtlMs);
+      const effectiveTtlMs =
+        typeof event.ttlMs === "number" &&
+        Number.isFinite(event.ttlMs) &&
+        event.ttlMs >= MIN_YIELD_LEASE_TTL_MS
+          ? Math.min(MAX_YIELD_LEASE_TTL_MS, Math.trunc(event.ttlMs))
+          : this.#defaultYieldLeaseTtlMs;
+      this.#yieldLeaseExpiresAtMs = saturatingAddSafeInt(
+        safeNowMs,
+        effectiveTtlMs,
+      );
     } else if (event.memoryArbiterYielded === false) {
       this.#yieldLeaseExpiresAtMs = null;
     }
@@ -564,19 +758,31 @@ export class AvailabilityOrderingGuard {
     readonly allowLocalModelUpdate: boolean;
     readonly nextMemoryArbiterYielded?: boolean;
   } {
+    const safePollNowMs =
+      typeof params.nowMs === "number" &&
+      Number.isFinite(params.nowMs) &&
+      params.nowMs >= 0
+        ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(params.nowMs))
+        : Date.now();
+    const safePollStartedAtMs =
+      typeof params.pollStartedAtMs === "number" &&
+      Number.isFinite(params.pollStartedAtMs) &&
+      params.pollStartedAtMs >= 0
+        ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(params.pollStartedAtMs))
+        : 0;
     const allowLocalModelUpdate =
       params.pollStartedLocalGeneration === this.#localModelGeneration;
     const arbiterChangedMidPoll =
       params.pollStartedArbiterGeneration < this.#arbiterGeneration ||
-      (this.#lastEventUpdatedAtMs !== null &&
-        params.pollStartedAtMs < this.#lastEventUpdatedAtMs);
+      (this.#lastArbiterEventReceivedAtMs !== null &&
+        safePollStartedAtMs < this.#lastArbiterEventReceivedAtMs);
     if (arbiterChangedMidPoll) {
       return { allowLocalModelUpdate };
     }
 
     const leaseActive =
       this.#yieldLeaseExpiresAtMs !== null &&
-      params.nowMs < this.#yieldLeaseExpiresAtMs;
+      safePollNowMs < this.#yieldLeaseExpiresAtMs;
     if (params.currentMemoryArbiterYielded) {
       if (leaseActive || params.probedMemoryArbiterYielded === true) {
         return { allowLocalModelUpdate };
@@ -592,7 +798,10 @@ export class AvailabilityOrderingGuard {
       return { allowLocalModelUpdate };
     }
     if (params.probedMemoryArbiterYielded === true) {
-      this.#yieldLeaseExpiresAtMs = params.nowMs + this.#defaultYieldLeaseTtlMs;
+      this.#yieldLeaseExpiresAtMs = saturatingAddSafeInt(
+        safePollNowMs,
+        this.#defaultYieldLeaseTtlMs,
+      );
       this.#arbiterGeneration += 1;
       return { allowLocalModelUpdate, nextMemoryArbiterYielded: true };
     }

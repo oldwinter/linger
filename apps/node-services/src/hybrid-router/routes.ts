@@ -48,6 +48,15 @@ export interface HybridRouterRouteServices {
 
 const MAX_MODEL_ID_LENGTH = 128;
 const MAX_REPORTED_MODEL_BYTES = 2 * 1024 ** 4;
+const ALLOWED_TASK_TIER_DECIDE_QUERY_KEYS = new Set([
+  "task",
+  "caller_policy",
+  "privacy_airlock_mode",
+  "effort",
+  "air_gapped",
+  "contains_private_data",
+  "privacy_airlock_enabled",
+]);
 
 function jsonError(
   status: ContentfulStatusCode,
@@ -161,15 +170,37 @@ async function parseJsonBody(
   }
 }
 
+function readSingleQueryParam(
+  values: readonly string[] | undefined,
+  field: string,
+):
+  | { readonly ok: true; readonly value?: string }
+  | { readonly ok: false; readonly response: Response } {
+  if (!values || values.length === 0) return { ok: true };
+  if (values.length > 1) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        `${field} must not be repeated`,
+      ),
+    };
+  }
+  return { ok: true, value: values[0] };
+}
+
 function parseOptionalQueryBool(
-  raw: string | undefined,
+  values: readonly string[] | undefined,
   field: string,
 ):
   | { readonly ok: true; readonly value?: boolean }
   | { readonly ok: false; readonly response: Response } {
-  if (raw === undefined) return { ok: true };
-  if (raw === "true") return { ok: true, value: true };
-  if (raw === "false") return { ok: true, value: false };
+  const single = readSingleQueryParam(values, field);
+  if (!single.ok) return single;
+  if (single.value === undefined) return { ok: true };
+  if (single.value === "true") return { ok: true, value: true };
+  if (single.value === "false") return { ok: true, value: false };
   return {
     ok: false,
     response: jsonError(
@@ -300,6 +331,9 @@ export function createHybridRouterApp(
     }
   });
 
+  // Authoritative host runtime control plane (strictly gated by the
+  // node-services-internal bearer credential in mountLocalAiLabRoutes).
+  // Trusted host callers may update availability and explicit privacy settings.
   app.put(`${prefix}/availability`, async (context) => {
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
@@ -403,6 +437,9 @@ export function createHybridRouterApp(
     }
   });
 
+  // Seam 4B availability/arbiter push telemetry channel (loopback + optional
+  // bearer token). Host security posture is floored monotonically inside
+  // publishAvailabilityEvent so pushed events can never weaken airgap/strict.
   app.post(`${prefix}/availability-events`, async (context) => {
     const auth = authorizeAvailabilityEventRequest(context.req.raw, {
       ...(services.availabilityEventToken !== undefined
@@ -459,30 +496,54 @@ export function createHybridRouterApp(
   });
 
   app.get(`${prefix}/task-tier/decide`, (context) => {
-    const airGapped = parseOptionalQueryBool(
-      context.req.query("air_gapped"),
-      "air_gapped",
-    );
+    const queryMap = context.req.queries();
+    for (const key of Object.keys(queryMap)) {
+      if (
+        isDangerousKey(key) ||
+        !ALLOWED_TASK_TIER_DECIDE_QUERY_KEYS.has(key)
+      ) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "Unsupported task-tier decision query parameter",
+        );
+      }
+    }
+    const airGapped = parseOptionalQueryBool(queryMap.air_gapped, "air_gapped");
     if (!airGapped.ok) return airGapped.response;
     const containsPrivateData = parseOptionalQueryBool(
-      context.req.query("contains_private_data"),
+      queryMap.contains_private_data,
       "contains_private_data",
     );
     if (!containsPrivateData.ok) return containsPrivateData.response;
     const privacyAirlockEnabled = parseOptionalQueryBool(
-      context.req.query("privacy_airlock_enabled"),
+      queryMap.privacy_airlock_enabled,
       "privacy_airlock_enabled",
     );
     if (!privacyAirlockEnabled.ok) return privacyAirlockEnabled.response;
-    const task = context.req.query("task");
-    const callerPolicy = context.req.query("caller_policy");
-    const privacyAirlockMode = context.req.query("privacy_airlock_mode");
-    const effort = context.req.query("effort");
+    const task = readSingleQueryParam(queryMap.task, "task");
+    if (!task.ok) return task.response;
+    const callerPolicy = readSingleQueryParam(
+      queryMap.caller_policy,
+      "caller_policy",
+    );
+    if (!callerPolicy.ok) return callerPolicy.response;
+    const privacyAirlockMode = readSingleQueryParam(
+      queryMap.privacy_airlock_mode,
+      "privacy_airlock_mode",
+    );
+    if (!privacyAirlockMode.ok) return privacyAirlockMode.response;
+    const effort = readSingleQueryParam(queryMap.effort, "effort");
+    if (!effort.ok) return effort.response;
     const validated = parseTaskTierDecisionRequest({
-      ...(task !== undefined ? { task } : {}),
-      ...(callerPolicy !== undefined ? { callerPolicy } : {}),
-      ...(privacyAirlockMode !== undefined ? { privacyAirlockMode } : {}),
-      ...(effort !== undefined ? { effort } : {}),
+      ...(task.value !== undefined ? { task: task.value } : {}),
+      ...(callerPolicy.value !== undefined
+        ? { callerPolicy: callerPolicy.value }
+        : {}),
+      ...(privacyAirlockMode.value !== undefined
+        ? { privacyAirlockMode: privacyAirlockMode.value }
+        : {}),
+      ...(effort.value !== undefined ? { effort: effort.value } : {}),
       ...(airGapped.value !== undefined ? { airGapped: airGapped.value } : {}),
       ...(containsPrivateData.value !== undefined
         ? { containsPrivateData: containsPrivateData.value }
