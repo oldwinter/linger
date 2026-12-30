@@ -237,8 +237,9 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			if homeIsAbs && prov == "codex" {
 				for _, rel := range []string{"config.toml", "hooks.json", "rules"} {
 					candidate := filepath.Join(runtimeHome, rel)
-					if slices.Contains(policy.ReadOnlyPaths, candidate) != existingCodexFiles[rel] {
-						rt.Fatalf("codex managed file %q in ReadOnlyPaths = %v, want %v", candidate, slices.Contains(policy.ReadOnlyPaths, candidate), existingCodexFiles[rel])
+					wantSealed := runtime.GOOS != "linux" && existingCodexFiles[rel]
+					if slices.Contains(policy.ReadOnlyPaths, candidate) != wantSealed {
+						rt.Fatalf("codex managed file %q in ReadOnlyPaths = %v, want %v (goos=%s)", candidate, slices.Contains(policy.ReadOnlyPaths, candidate), wantSealed, runtime.GOOS)
 					}
 				}
 			}

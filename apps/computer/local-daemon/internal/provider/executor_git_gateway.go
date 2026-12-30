@@ -316,11 +316,13 @@ func buildOperationSandboxPolicy(
 			if readOnlySweep {
 				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
 			} else if spec.Provider == "codex" {
-				for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
-					if candidate := filepath.Join(runtimeHomePath, rel); pathExists(candidate) {
-						readOnlyPaths = append(readOnlyPaths, candidate)
-					}
-				}
+				// On darwin (Seatbelt) and windows (NTFS DACL), seal projected
+				// Codex config, hook, and rule assets. On linux (Landlock),
+				// skip per-file ReadOnlyPaths under writable CODEX_HOME so
+				// Landlock's ancestor expansion does not strip writeDir |
+				// readDir from runtimeHomePath (tracked alongside Claude in
+				// #2903).
+				readOnlyPaths = appendCodexManagedReadOnlyPaths(readOnlyPaths, runtime.GOOS, runtimeHomePath)
 			}
 		case "pi":
 			if readOnlySweep {

@@ -183,6 +183,95 @@ func TestClassifyAntigravityEarlyExitAsExecutionFailed(t *testing.T) {
 	}
 }
 
+func TestAppendCodexManagedReadOnlyPathsCrossOSMatrix(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	rulesDir := filepath.Join(runtimeHome, "rules")
+	assetsDir := filepath.Join(runtimeHome, ".linger-config")
+	for _, dir := range []string{hostHome, workDir, opTemp, rulesDir, assetsDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configToml := filepath.Join(runtimeHome, "config.toml")
+	hooksJSON := filepath.Join(runtimeHome, "hooks.json")
+	for _, file := range []string{configToml, hooksJSON} {
+		if err := os.WriteFile(file, []byte("# fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expected := []string{configToml, hooksJSON, rulesDir, assetsDir}
+	externalRO := filepath.Join(root, "external-ro")
+	if err := os.MkdirAll(externalRO, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, goos := range []string{"darwin", "windows"} {
+		t.Run(goos+"_seals_existing_codex_assets", func(t *testing.T) {
+			got := appendCodexManagedReadOnlyPaths([]string{externalRO}, goos, runtimeHome)
+			for _, want := range append([]string{externalRO}, expected...) {
+				if !slices.Contains(got, want) {
+					t.Fatalf("goos=%s ReadOnlyPaths missing %q: %v", goos, want, got)
+				}
+			}
+			if slices.Contains(got, runtimeHome) {
+				t.Fatalf("goos=%s must not seal writable runtimeHome %q: %v", goos, runtimeHome, got)
+			}
+			// Deduplicate when called again with already-present paths.
+			dedup := appendCodexManagedReadOnlyPaths(got, goos, runtimeHome)
+			if !slices.Equal(dedup, got) {
+				t.Fatalf("goos=%s duplicated entries: got %v, want %v", goos, dedup, got)
+			}
+		})
+	}
+
+	t.Run("linux_skips_per_file_codex_assets_under_writable_home", func(t *testing.T) {
+		base := []string{externalRO}
+		got := appendCodexManagedReadOnlyPaths(base, "linux", runtimeHome)
+		if !slices.Equal(got, base) {
+			t.Fatalf("goos=linux modified ReadOnlyPaths: got %v, want %v", got, base)
+		}
+		for _, unexpected := range expected {
+			if slices.Contains(got, unexpected) {
+				t.Fatalf("goos=linux must not add child path %q to ReadOnlyPaths: %v", unexpected, got)
+			}
+		}
+	})
+
+	t.Run("invalid_or_empty_runtime_home_is_noop", func(t *testing.T) {
+		base := []string{externalRO}
+		for _, bad := range []string{"", "   ", "relative/codex", string(os.PathSeparator)} {
+			got := appendCodexManagedReadOnlyPaths(base, "darwin", bad)
+			if !slices.Equal(got, base) {
+				t.Fatalf("runtimeHome=%q modified ReadOnlyPaths: got %v, want %v", bad, got, base)
+			}
+		}
+	})
+
+	t.Run("read_only_sweep_and_host_codex_denial_hold_on_host_os", func(t *testing.T) {
+		spec := OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "codex",
+			WorkingDirectory: workDir,
+		}
+		hostCodex := filepath.Join(hostHome, ".codex")
+		normalPolicy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+		if !slices.Contains(normalPolicy.DeniedPaths, hostCodex) {
+			t.Fatalf("normal policy DeniedPaths missing host %q: %v", hostCodex, normalPolicy.DeniedPaths)
+		}
+		sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+		if !slices.Contains(sweepPolicy.ReadOnlyPaths, runtimeHome) {
+			t.Fatalf("readOnlySweep policy ReadOnlyPaths missing runtimeHome %q: %v", runtimeHome, sweepPolicy.ReadOnlyPaths)
+		}
+		if !slices.Contains(sweepPolicy.DeniedPaths, hostCodex) {
+			t.Fatalf("readOnlySweep policy DeniedPaths missing host %q: %v", hostCodex, sweepPolicy.DeniedPaths)
+		}
+	})
+}
+
 func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing.T) {
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "home")
@@ -216,8 +305,17 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy")
 	}
-	if !slices.Contains(policy.ReadOnlyPaths, assetsDir) || !slices.Contains(policy.ReadOnlyPaths, configToml) {
-		t.Fatalf("policy.ReadOnlyPaths missing Codex projected assets: %v", policy.ReadOnlyPaths)
+	if runtime.GOOS == "linux" {
+		if slices.Contains(policy.ReadOnlyPaths, assetsDir) || slices.Contains(policy.ReadOnlyPaths, configToml) {
+			t.Fatalf("linux policy.ReadOnlyPaths must not include per-file Codex assets inside writable CODEX_HOME: %v", policy.ReadOnlyPaths)
+		}
+	} else {
+		if !slices.Contains(policy.ReadOnlyPaths, assetsDir) || !slices.Contains(policy.ReadOnlyPaths, configToml) {
+			t.Fatalf("policy.ReadOnlyPaths missing Codex projected assets: %v", policy.ReadOnlyPaths)
+		}
+	}
+	if !slices.Contains(policy.DeniedPaths, filepath.Join(hostHome, ".codex")) {
+		t.Fatalf("policy.DeniedPaths missing host .codex: %v", policy.DeniedPaths)
 	}
 	if !slices.Contains(policy.WritablePaths, sharedWritable) {
 		t.Fatalf("policy.WritablePaths missing SharedTask.WritableTaskRoot %q: %v", sharedWritable, policy.WritablePaths)
@@ -227,6 +325,9 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 	}
 
 	sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if !slices.Contains(sweepPolicy.ReadOnlyPaths, runtimeHome) {
+		t.Fatalf("readOnlySweep must seal entire Codex runtimeHome %q: %v", runtimeHome, sweepPolicy.ReadOnlyPaths)
+	}
 	if slices.Contains(sweepPolicy.WritablePaths, sharedWritable) {
 		t.Fatalf("readOnlySweep must not grant writable SharedTask.WritableTaskRoot: %v", sweepPolicy.WritablePaths)
 	}
