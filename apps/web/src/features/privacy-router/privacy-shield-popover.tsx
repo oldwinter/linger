@@ -292,7 +292,7 @@ export function PrivacyAirlockControls({
         <span>
           {policyMode === "off"
             ? t(privacyPausedBadgeStrings.shieldVolatileNoticePaused)
-            : t(m.shieldVolatileNotice)}
+            : t(privacyPausedBadgeStrings.shieldVolatileNoticeActive)}
         </span>
       </div>
 

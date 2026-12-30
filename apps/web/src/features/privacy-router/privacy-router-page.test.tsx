@@ -687,6 +687,31 @@ describe("PrivacyRouterPage", () => {
       expect(header.querySelector(".town-badge")).toHaveClass(
         expectedToneClass,
       );
+      const activeVolatile = document.querySelector(
+        '[data-privacy-volatile-notice="active"]',
+      ) as HTMLElement;
+      expect(activeVolatile).not.toBeNull();
+      const activeNoticeText = activeVolatile.textContent ?? "";
+      expect(activeNoticeText).toBe(
+        lang === "zh-CN"
+          ? "\u672c\u8f6e\u8131\u654f\u6620\u5c04\u8bb0\u5f55\u4ec5\u4fdd\u5b58\u5728\u672c\u673a\u6613\u5931\u5185\u5b58\u4e2d\uff0c\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
+          : "Masked entity mappings for this session are kept only in volatile local RAM and are never written to disk or logged.",
+      );
+      if (lang === "zh-CN") {
+        expect(activeNoticeText).not.toContain(
+          "\u5173\u95ed\u5373\u6e05\u9664",
+        );
+        expect(activeNoticeText).not.toContain(
+          "\u654f\u611f\u539f\u6587\u4ec5\u6682\u5b58\u5728\u672c\u673a\u5185\u5b58",
+        );
+      } else {
+        expect(activeNoticeText).not.toMatch(
+          /clear(?:ed)? on close|raw secrets stay strictly/i,
+        );
+      }
+      expect(activeVolatile.querySelector("svg")).toHaveClass(
+        "text-app-success",
+      );
     },
   );
 
@@ -733,9 +758,9 @@ describe("PrivacyRouterPage", () => {
           : "No hot model loaded · L1 rules active";
       const expectedPausedNotice =
         lang === "zh-CN"
-          ? "\u4fdd\u62a4\u5df2\u6682\u505c\uff0c\u65b0\u8bf7\u6c42\u5c06\u6309\u539f\u6587\u76f4\u53d1\u4e91\u7aef\u3002\u6b64\u524d\u5df2\u6682\u5b58\u7684\u672c\u8f6e\u5bf9\u7167\u8bb0\u5f55\u4ec5\u7559\u5728\u6613\u5931\u672c\u673a\u5185\u5b58\u4e2d\uff0c\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
-          : "Protection is paused; new requests pass through as-is. Any previously masked session mappings stay in volatile local RAM only and are never logged or written to disk.";
-      const unexpectedActiveNotice =
+          ? "\u4fdd\u62a4\u5df2\u6682\u505c\uff0c\u65b0\u8bf7\u6c42\u5c06\u6309\u539f\u6587\u76f4\u53d1\u4e91\u7aef\u3002\u82e5\u672c\u8f6e\u5df2\u6709\u8131\u654f\u6620\u5c04\u8bb0\u5f55\uff0c\u5b83\u4eec\u4ec5\u4fdd\u7559\u5728\u672c\u673a\u6613\u5931\u5185\u5b58\u4e2d\uff0c\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
+          : "Protection is paused; new requests pass through as-is. If this session already has masked mappings, they remain only in volatile local RAM and are never written to disk or logged.";
+      const unexpectedLegacyNotice =
         lang === "zh-CN"
           ? "\u654f\u611f\u539f\u6587\u4ec5\u6682\u5b58\u5728\u672c\u673a\u5185\u5b58\u4e2d\uff0c\u5173\u95ed\u5373\u6e05\u9664\uff0c\u7edd\u4e0d\u5199\u5165\u786c\u76d8\u6216\u65e5\u5fd7\u3002"
           : "Raw secrets stay strictly in volatile local RAM and are never logged or written to disk.";
@@ -745,7 +770,7 @@ describe("PrivacyRouterPage", () => {
           "[data-privacy-hot-llm-toggle] .town-badge",
         );
         expect(badge).not.toBeNull();
-        expect(badge).toHaveTextContent(expectedPausedHotBadge);
+        expect(badge?.textContent).toBe(expectedPausedHotBadge);
       });
 
       const hotBadge = document.querySelector(
@@ -762,8 +787,12 @@ describe("PrivacyRouterPage", () => {
       expect(noticeText).toBe(expectedPausedNotice);
       if (lang === "zh-CN") {
         expect(noticeText).not.toContain("\u5173\u95ed\u5373\u6e05\u9664");
+      } else {
+        expect(noticeText).not.toMatch(
+          /clear(?:ed)? on close|raw secrets stay strictly/i,
+        );
       }
-      expect(screen.queryByText(unexpectedActiveNotice)).toBeNull();
+      expect(screen.queryByText(unexpectedLegacyNotice)).toBeNull();
       expect(volatileNotice.querySelector("svg")).toHaveClass(
         "text-muted-foreground",
       );
