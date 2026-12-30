@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 )
 
@@ -365,5 +367,229 @@ func TestCookielessLoginCSRFBlockedByOriginAndContentTypeGuards(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type failingReadCloser struct{ err error }
+
+func (f failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
+func (f failingReadCloser) Close() error             { return nil }
+
+func TestEnterpriseSSOStartOptionalEmptyBodyAndContentTypeGuard(t *testing.T) {
+	t.Parallel()
+
+	h := newEnterpriseTestHarness(t, true, false)
+	h.seedUser("owner", "owner@acme.local", ent.RoleOwner)
+
+	base := "/v0/tenants/" + h.tenantID + "/enterprise"
+	createRec := h.do("owner", http.MethodPost, base+"/sso/providers", map[string]any{
+		"slug":                   "corp-idp",
+		"display_name":           "Corp IdP",
+		"protocol":               "oidc",
+		"enabled":                true,
+		"issuer_url":             "https://idp.acme.local",
+		"authorization_endpoint": "https://idp.acme.local/authorize",
+		"token_endpoint":         "https://idp.acme.local/token",
+		"jwks_uri":               "https://idp.acme.local/jwks",
+		"client_id":              "linger-web",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create sso provider: status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+
+	const startPath = "/v0/enterprise/sso/corp-idp/start"
+	allowedOrigin := h.app.cfg.PublicWebURL
+
+	assertSSOStarted := func(t *testing.T, status int, headers http.Header, body string) {
+		t.Helper()
+		if status != http.StatusOK {
+			t.Fatalf("status=%d want 200 (body=%s)", status, body)
+		}
+		if !strings.Contains(body, `"authorization_url"`) || !strings.Contains(body, `"state"`) {
+			t.Fatalf("unexpected SSO start body: %s", body)
+		}
+		if !strings.Contains(headers.Get("Set-Cookie"), ent.OIDCStateCookieName+"=") {
+			t.Fatalf("missing OIDC state binding cookie in Set-Cookie=%q", headers.Get("Set-Cookie"))
+		}
+	}
+
+	assert415 := func(t *testing.T, status int, headers http.Header, body string) {
+		t.Helper()
+		if status != http.StatusUnsupportedMediaType {
+			t.Fatalf("status=%d want 415 (body=%s)", status, body)
+		}
+		var env struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(body), &env); err != nil || env.Error.Code != "UNSUPPORTED_MEDIA_TYPE" {
+			t.Fatalf("unexpected 415 envelope: %s", body)
+		}
+		if headers.Get("Set-Cookie") != "" {
+			t.Fatalf("rejected 415 request unexpectedly set cookie: %q", headers.Get("Set-Cookie"))
+		}
+	}
+
+	// 1. Empty body without Content-Type (absent Origin, allowed Origin, and chunked ContentLength == -1) succeeds.
+	for _, tc := range []struct {
+		name          string
+		origin        string
+		body          io.Reader
+		contentLength int64
+	}{
+		{"empty_nil_body_no_origin", "", nil, 0},
+		{"empty_nobody_allowed_origin", allowedOrigin, http.NoBody, 0},
+		{"empty_chunked_unknown_length", allowedOrigin, io.NopCloser(strings.NewReader("")), -1},
+	} {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, startPath, tc.body)
+			req.ContentLength = tc.contentLength
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			h.engine.ServeHTTP(rec, req)
+			assertSSOStarted(t, rec.Code, rec.Header(), rec.Body.String())
+		})
+	}
+
+	// 2. Real TCP HTTP/1.1 Transfer-Encoding: chunked (0-byte allowed, non-empty rejected with 415).
+	srv := httptest.NewServer(h.engine)
+	defer srv.Close()
+	sendRaw := func(t *testing.T, rawReq string) (int, http.Header, string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial server: %v", err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("write raw request: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read raw response: %v", err)
+		}
+		defer resp.Body.Close()
+		bodyBytes, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read raw body: %v", err)
+		}
+		return resp.StatusCode, resp.Header, string(bodyBytes)
+	}
+
+	t.Run("raw_tcp_chunked_empty_body_no_content_type_allowed", func(t *testing.T) {
+		rawReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+			startPath, srv.Listener.Addr().String())
+		status, headers, body := sendRaw(t, rawReq)
+		assertSSOStarted(t, status, headers, body)
+	})
+
+	t.Run("raw_tcp_chunked_nonempty_body_no_content_type_rejected_415", func(t *testing.T) {
+		rawReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+			startPath, srv.Listener.Addr().String())
+		status, headers, body := sendRaw(t, rawReq)
+		assert415(t, status, headers, body)
+	})
+
+	// 3. Non-empty body without Content-Type (JSON, whitespace, forged ContentLength == 0) MUST return 415.
+	for _, tc := range []struct {
+		name          string
+		body          string
+		contentLength int64
+	}{
+		{"json_body_no_ct", `{"redirect_uri":"http://teamhub.local:8080/v0/enterprise/sso/corp-idp/callback"}`, -1},
+		{"single_space_no_ct", " ", 1},
+		{"forged_zero_content_length_with_body", `{}`, 0},
+	} {
+		t.Run("reject_nonempty_no_ct_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, startPath, strings.NewReader(tc.body))
+			req.ContentLength = tc.contentLength
+			rec := httptest.NewRecorder()
+			h.engine.ServeHTTP(rec, req)
+			assert415(t, rec.Code, rec.Header(), rec.Body.String())
+		})
+	}
+
+	// 4. Body read error without Content-Type fails closed with 400.
+	t.Run("reject_body_read_error_no_ct", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, startPath, nil)
+		req.Body = failingReadCloser{err: errors.New("broken stream")}
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+		h.engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("broken body status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("broken body request unexpectedly set cookie: %q", rec.Header().Get("Set-Cookie"))
+		}
+	})
+
+	// 5. Empty body without Content-Type with adversarial Origins MUST fail closed at cors() with 403.
+	for _, tc := range []struct {
+		name    string
+		origins []string
+	}{
+		{"untrusted_origin", []string{"https://evil.example.org"}},
+		{"null_origin", []string{"null"}},
+		{"blank_origin", []string{""}},
+		{"whitespace_origin", []string{"   "}},
+		{"dup_blank_and_evil", []string{"", "https://evil.example.org"}},
+		{"dup_allowed_and_evil", []string{allowedOrigin, "https://evil.example.org"}},
+	} {
+		t.Run("reject_empty_body_bad_origin_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, startPath, nil)
+			req.Header["Origin"] = tc.origins
+			rec := httptest.NewRecorder()
+			h.engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("origins=%q status=%d want 403 (body=%s)", tc.origins, rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Set-Cookie") != "" {
+				t.Fatalf("403 request unexpectedly set cookie: %q", rec.Header().Get("Set-Cookie"))
+			}
+		})
+	}
+
+	// 6. Empty body with present non-JSON/blank/duplicate Content-Type MUST return 415.
+	for _, tc := range []struct {
+		name   string
+		values []string
+	}{
+		{"text_plain", []string{"text/plain"}},
+		{"form_urlencoded", []string{"application/x-www-form-urlencoded"}},
+		{"multipart_form", []string{"multipart/form-data; boundary=abc"}},
+		{"blank_ct", []string{""}},
+		{"whitespace_ct", []string{"   "}},
+		{"duplicate_ct", []string{"application/json", "text/plain"}},
+	} {
+		t.Run("reject_empty_body_nonjson_ct_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, startPath, nil)
+			req.Header["Content-Type"] = tc.values
+			rec := httptest.NewRecorder()
+			h.engine.ServeHTTP(rec, req)
+			assert415(t, rec.Code, rec.Header(), rec.Body.String())
+		})
+	}
+
+	// 7. Empty body + application/json and valid JSON body + application/json; charset=utf-8 succeed.
+	for _, tc := range []struct {
+		name string
+		ct   string
+		body io.Reader
+	}{
+		{"empty_body_json_ct", "application/json", nil},
+		{"json_body_json_utf8_ct", "application/json; charset=utf-8", strings.NewReader(`{}`)},
+	} {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, startPath, tc.body)
+			req.Header.Set("Content-Type", tc.ct)
+			req.Header.Set("Origin", allowedOrigin)
+			rec := httptest.NewRecorder()
+			h.engine.ServeHTTP(rec, req)
+			assertSSOStarted(t, rec.Code, rec.Header(), rec.Body.String())
+		})
 	}
 }

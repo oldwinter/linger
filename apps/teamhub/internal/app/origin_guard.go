@@ -1,6 +1,7 @@
 package app
 
 import (
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -168,4 +169,33 @@ func (a *App) requireJSONContentType(c *gin.Context) bool {
 		return false
 	}
 	return true
+}
+
+// requireJSONContentTypeOrEmptyBody permits either a single application/json
+// Content-Type header (delegating to requireJSONContentType) or an absent
+// Content-Type header when the request body is genuinely 0 bytes. Any present
+// non-JSON, blank, or duplicate Content-Type header and any non-empty body
+// without Content-Type (including chunked bodies or forged Content-Length: 0)
+// fail closed with 415 UNSUPPORTED_MEDIA_TYPE.
+func (a *App) requireJSONContentTypeOrEmptyBody(c *gin.Context) (bodyEmpty bool, ok bool) {
+	if c.Request == nil {
+		a.writeError(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json")
+		return false, false
+	}
+	if len(c.Request.Header.Values("Content-Type")) > 0 {
+		return false, a.requireJSONContentType(c)
+	}
+	if c.Request.Body == nil || c.Request.Body == http.NoBody {
+		return true, true
+	}
+	buf, err := io.ReadAll(io.LimitReader(c.Request.Body, 1))
+	if err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "request body could not be read")
+		return false, false
+	}
+	if len(buf) > 0 {
+		a.writeError(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json")
+		return false, false
+	}
+	return true, true
 }
