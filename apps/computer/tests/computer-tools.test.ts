@@ -9190,26 +9190,28 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
 it("strips tool_search and sorts late-connecting direct MCP servers before Turn 1 and Turn 2 in real Pi RPC", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-late-direct-"));
   const { createServer } = await import("node:http");
+  const testDeadlineMs = Date.now() + 25_000;
+  const remainingMs = () => Math.max(1, testDeadlineMs - Date.now());
+  const teardownAbort = new AbortController();
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
   let spawnedChild: ChildProcess | undefined;
-  let alphaSettleTimer: ReturnType<typeof setTimeout> | undefined;
+  let turn0StartedResolve: (() => void) | undefined;
   try {
-    let turn0StartedResolve: (() => void) | undefined;
     const turn0Started = new Promise<void>((resolve) => {
       turn0StartedResolve = resolve;
-    });
-    let computerToolsListedResolve: (() => void) | undefined;
-    const computerToolsListed = new Promise<void>((resolve) => {
-      computerToolsListedResolve = resolve;
     });
     let alphaToolsListRequestedResolve: (() => void) | undefined;
     const alphaToolsListRequested = new Promise<void>((resolve) => {
       alphaToolsListRequestedResolve = resolve;
     });
-    let alphaToolsListedResolve: (() => void) | undefined;
-    const alphaToolsListed = new Promise<void>((resolve) => {
-      alphaToolsListedResolve = resolve;
+    let computerRegisteredInPiResolve: (() => void) | undefined;
+    const computerRegisteredInPi = new Promise<void>((resolve) => {
+      computerRegisteredInPiResolve = resolve;
+    });
+    let alphaRegisteredInPiResolve: (() => void) | undefined;
+    const alphaRegisteredInPi = new Promise<void>((resolve) => {
+      alphaRegisteredInPiResolve = resolve;
     });
 
     mcpServer = createServer((request, response) => {
@@ -9229,14 +9231,10 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
           response.writeHead(202).end();
           return;
         }
-        const reply = (
-          result: Record<string, unknown>,
-          onFlushed?: () => void,
-        ) => {
+        const reply = (result: Record<string, unknown>) => {
           response.writeHead(200, { "content-type": "application/json" });
           response.end(
             JSON.stringify({ jsonrpc: "2.0", id: message.id, result }),
-            onFlushed,
           );
         };
         if (message.method === "initialize") {
@@ -9257,46 +9255,39 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
             // waitForDirectServers has already timed out regardless of CI load)
             // so /alpha registers via mcpPi.registerTool strictly mid-Turn-0.
             await turn0Started;
-            reply(
-              {
-                tools: [
-                  {
-                    name: "ping",
-                    description: "Ping alpha server",
-                    inputSchema: { type: "object", properties: {} },
-                  },
-                ],
-              },
-              () => {
-                alphaSettleTimer = setTimeout(
-                  () => alphaToolsListedResolve?.(),
-                  200,
-                );
-              },
-            );
-            return;
-          }
-          reply(
-            {
+            if (teardownAbort.signal.aborted) {
+              response.destroy();
+              return;
+            }
+            reply({
               tools: [
                 {
-                  name: "ui_exec",
-                  description: "Execute UI script",
-                  inputSchema: {
-                    type: "object",
-                    properties: { code: { type: "string" } },
-                    required: ["code"],
-                  },
-                },
-                {
-                  name: "ui_reset",
-                  description: "Reset UI state",
+                  name: "ping",
+                  description: "Ping alpha server",
                   inputSchema: { type: "object", properties: {} },
                 },
               ],
-            },
-            () => computerToolsListedResolve?.(),
-          );
+            });
+            return;
+          }
+          reply({
+            tools: [
+              {
+                name: "ui_exec",
+                description: "Execute UI script",
+                inputSchema: {
+                  type: "object",
+                  properties: { code: { type: "string" } },
+                  required: ["code"],
+                },
+              },
+              {
+                name: "ui_reset",
+                description: "Reset UI state",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          });
           return;
         }
         if (message.method === "tools/call") {
@@ -9333,9 +9324,35 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         });
         if (llmRequests.length === 1) {
           // Release /alpha's tools/list now that Turn 0 is in flight, then
-          // hold Turn 0's SSE response until /alpha finishes registerTool.
+          // hold Turn 0's SSE response until Pi's own active tool list proves
+          // /alpha finished registerTool (bounded by the shared test deadline).
           turn0StartedResolve?.();
-          await alphaToolsListed;
+          const alphaReady = await new Promise<boolean>((resolve) => {
+            if (teardownAbort.signal.aborted) {
+              resolve(false);
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve(false);
+            };
+            const timer = setTimeout(() => {
+              teardownAbort.signal.removeEventListener("abort", onAbort);
+              resolve(false);
+            }, remainingMs());
+            teardownAbort.signal.addEventListener("abort", onAbort, {
+              once: true,
+            });
+            void alphaRegisteredInPi.then(() => {
+              clearTimeout(timer);
+              teardownAbort.signal.removeEventListener("abort", onAbort);
+              resolve(true);
+            });
+          });
+          if (!alphaReady) {
+            response.destroy();
+            return;
+          }
           response.end(
             `data: ${JSON.stringify({
               id: "chatcmpl-late-0",
@@ -9460,7 +9477,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     await writeFile(
       mcpConfigPath,
       JSON.stringify({
-        startupWaitMs: 1000,
+        startupWaitMs: 250,
         mcpServers: {
           alpha: {
             type: "http",
@@ -9477,6 +9494,45 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     );
     const systemPromptPath = path.join(root, "prompt.md");
     await writeFile(systemPromptPath, "Base prompt", { mode: 0o600 });
+
+    // Read-only test probe extension: emits Pi's live active tool list via
+    // setStatus whenever it changes so the test can gate Turn 0 and Turn 1 on
+    // actual client-side Pi registration without touching production code.
+    const toolProbeExtPath = path.join(root, "tool-probe-ext.mjs");
+    await writeFile(
+      toolProbeExtPath,
+      `export default function toolProbeExtension(pi) {
+  let timer;
+  let lastKey = "";
+  pi.on("session_start", (_event, ctx) => {
+    const emit = () => {
+      try {
+        const key = JSON.stringify(pi.getActiveTools());
+        if (key !== lastKey) {
+          lastKey = key;
+          ctx.ui.setStatus("linger.test_active_tools", key);
+        }
+      } catch {
+        if (timer) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      }
+    };
+    emit();
+    timer = setInterval(emit, 10);
+    timer.unref?.();
+  });
+  pi.on("session_shutdown", () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  });
+}
+`,
+      { mode: 0o600 },
+    );
 
     const piCliPath = fileURLToPath(
       new URL(
@@ -9504,6 +9560,8 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         "localmodels/test-qwen",
         "--extension",
         piMcpPath,
+        "--extension",
+        toolProbeExtPath,
         "--tools",
         `read,${shellTool},edit,write,grep,find,ls,tool_search,mcp__*`,
       ],
@@ -9543,6 +9601,24 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
                 value: JSON.stringify({ allow: true }),
               }) + "\n",
             );
+          } else if (
+            parsed.type === "extension_ui_request" &&
+            parsed.method === "setStatus" &&
+            parsed.statusKey === "linger.test_active_tools" &&
+            typeof parsed.statusText === "string"
+          ) {
+            const active = JSON.parse(parsed.statusText) as unknown;
+            if (Array.isArray(active)) {
+              if (
+                active.includes("mcp__computer__ui_exec") &&
+                active.includes("mcp__computer__ui_reset")
+              ) {
+                computerRegisteredInPiResolve?.();
+              }
+              if (active.includes("mcp__alpha__ping")) {
+                alphaRegisteredInPiResolve?.();
+              }
+            }
           }
         } catch {
           // ignore partial line
@@ -9553,39 +9629,16 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
       stderr += chunk.toString("utf8");
     });
 
-    const waitForSettled = () =>
-      new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
-              ),
-            ),
-          25_000,
-        );
-        const check = () => {
-          for (const raw of stdout.split("\n")) {
-            if (!raw.trim()) continue;
-            try {
-              const parsed = JSON.parse(raw) as Record<string, unknown>;
-              if (parsed.type === "agent_settled") {
-                clearTimeout(timer);
-                child.stdout.off("data", check);
-                resolve(parsed);
-                return;
-              }
-            } catch {
-              // ignore partial line
-            }
-          }
-        };
-        child.stdout.on("data", check);
-        check();
-      });
-
-    const waitForInitialMcpHandshake = () =>
+    const waitForInitialPiReady = () =>
       new Promise<void>((resolve, reject) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          reject(
+            new Error(
+              `Pi exited before initial MCP registration (code=${child.exitCode}, signal=${child.signalCode}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+          return;
+        }
         const cleanup = () => {
           clearTimeout(timer);
           child.off("exit", onExit);
@@ -9595,15 +9648,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
           cleanup();
           reject(
             new Error(
-              `Timed out waiting for initial MCP handshake. stdout=${stdout} stderr=${stderr}`,
+              `Timed out waiting for initial Pi MCP registration. stdout=${stdout} stderr=${stderr}`,
             ),
           );
-        }, 15_000);
+        }, remainingMs());
         const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
           cleanup();
           reject(
             new Error(
-              `Pi exited before initial MCP handshake (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+              `Pi exited before initial MCP registration (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
             ),
           );
         };
@@ -9613,18 +9666,67 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         };
         child.once("exit", onExit);
         child.once("error", onError);
-        void Promise.all([computerToolsListed, alphaToolsListRequested]).then(
-          () => {
-            cleanup();
-            resolve();
-          },
-        );
+        void Promise.all([
+          computerRegisteredInPi,
+          alphaToolsListRequested,
+        ]).then(() => {
+          cleanup();
+          resolve();
+        });
       });
 
-    // Wait until /computer has flushed its tools/list response and /alpha is
-    // parked on turn0Started before starting Turn 0 so slow CI startup cannot
-    // race waitForDirectServers against /computer's initial MCP connect.
-    await waitForInitialMcpHandshake();
+    const waitForSettled = () =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.stdout.off("data", check);
+          child.off("exit", onExit);
+          child.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        }, remainingMs());
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Pi exited before agent_settled (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const check = () => {
+          for (const raw of stdout.split("\n")) {
+            if (!raw.trim()) continue;
+            try {
+              const parsed = JSON.parse(raw) as Record<string, unknown>;
+              if (parsed.type === "agent_settled") {
+                cleanup();
+                resolve(parsed);
+                return;
+              }
+            } catch {
+              // ignore partial line
+            }
+          }
+        };
+        child.once("exit", onExit);
+        child.once("error", onError);
+        child.stdout.on("data", check);
+        check();
+      });
+
+    // Wait until Pi's own active tool list confirms /computer registered both
+    // tools while /alpha is parked on turn0Started before starting Turn 0.
+    await waitForInitialPiReady();
     child.stdin.write(
       JSON.stringify({ id: "1", type: "prompt", message: "Run late test" }) +
         "\n",
@@ -9664,14 +9766,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     expect(llmRequests[1]).toEqual(expectedAfterAlpha);
     expect(llmRequests[2]).toEqual(expectedAfterAlpha);
   } finally {
-    if (alphaSettleTimer) {
-      clearTimeout(alphaSettleTimer);
-    }
+    teardownAbort.abort();
+    turn0StartedResolve?.();
     await stopChildProcess(spawnedChild);
     if (mcpServer) {
+      mcpServer.closeAllConnections?.();
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
     if (llmServer) {
+      llmServer.closeAllConnections?.();
       await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
     }
     await rm(root, { recursive: true, force: true });
