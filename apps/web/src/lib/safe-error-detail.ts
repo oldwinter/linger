@@ -1,0 +1,77 @@
+const OFFLINE_VAULT_ERRNO_RE =
+  /\b(?:ENOENT|ECONNREFUSED|ENOTSOCK|EPIPE)\b|\\\\\.\\pipe\\/u;
+const ELECTRON_OR_IPC_RE =
+  /Error invoking remote method|DaemonControlRequestError|\bNo handler registered for\b|\b(?:getaddrinfo|getnameinfo)\s+[A-Z0-9_]+\b|\b(?:ipcRenderer|ipcMain|contextBridge|webContents|lingerDesktop|BrowserWindow|safeStorage)\.[A-Za-z0-9_.-]+\b|\b(?:credential-vault|local-vaults|local-daemon|desktop-bridge|secure-form|ipc-main|ipc-renderer)[.:/-][A-Za-z0-9_.-]+\b|\bnode:(?:internal\/|fs\b|net\b|http\b|https\b|tls\b|crypto\b|child_process\b|worker_threads\b|vm\b|path\b|os\b)|\b(?:dial|connect|listen)\s+(?:unix|unixpacket|unixgram|tcp[46]?|udp[46]?|ip[46]?)\b|\b(?:unix|unixpacket|unixgram|ipc):\/\//u;
+const ERRNO_RE =
+  /\b(?:E2BIG|EACCES|EADDRINUSE|EADDRNOTAVAIL|EADV|EAFNOSUPPORT|EAGAIN|EALREADY|EASYNC|EAUTH|EBADARCH|EBADE|EBADEXEC|EBADF|EBADFD|EBADMACHO|EBADMSG|EBADR|EBADRPC|EBADRQC|EBADSLT|EBFONT|EBUSY|ECANCELED|ECANCELLED|ECAPMODE|ECHILD|ECHRNG|ECOMM|ECONNABORTED|ECONNREFUSED|ECONNRESET|EDEADLK|EDEADLOCK|EDESTADDRREQ|EDEVERR|EDOM|EDOOFUS|EDOTDOT|EDQUOT|EEXIST|EFAULT|EFBIG|EFTYPE|EHOSTDOWN|EHOSTUNREACH|EHWPOISON|EIDRM|EILSEQ|EINPROGRESS|EINTEGRITY|EINTR|EINVAL|EIO|EIPSEC|EISCONN|EISDIR|EISNAM|EKEYEXPIRED|EKEYREJECTED|EKEYREVOKED|EL2HLT|EL2NSYNC|EL3HLT|EL3RST|ELAST|ELIBACC|ELIBBAD|ELIBEXEC|ELIBMAX|ELIBSCN|ELNRNG|ELOOP|EMEDIUMTYPE|EMFILE|EMLINK|EMSGSIZE|EMULTIHOP|ENAMETOOLONG|ENAVAIL|ENEEDAUTH|ENETDOWN|ENETRESET|ENETUNREACH|ENFILE|ENOANO|ENOATTR|ENOBUFS|ENOCSI|ENODATA|ENODEV|ENOENT|ENOEXEC|ENOKEY|ENOLCK|ENOLINK|ENOMEDIUM|ENOMEM|ENOMSG|ENONET|ENOPKG|ENOPOLICY|ENOPROTOOPT|ENOSPC|ENOSR|ENOSTR|ENOSYS|ENOTBLK|ENOTCAPABLE|ENOTCONN|ENOTDIR|ENOTEMPTY|ENOTFOUND|ENOTNAM|ENOTRECOVERABLE|ENOTSOCK|ENOTSUP|ENOTTY|ENOTUNIQ|ENXIO|EOPNOTSUPP|EOVERFLOW|EOWNERDEAD|EPERM|EPFNOSUPPORT|EPIPE|EPROCLIM|EPROCUNAVAIL|EPROGMISMATCH|EPROGUNAVAIL|EPROTO|EPROTONOSUPPORT|EPROTOTYPE|EPWROFF|EQFULL|ERANGE|EREMCHG|EREMOTE|EREMOTEIO|ERESTART|ERFKILL|EROFS|ERPCMISMATCH|ESHLIBVERS|ESHUTDOWN|ESOCKTNOSUPPORT|ESPIPE|ESRCH|ESRMNT|ESTALE|ESTRPIPE|ETIME|ETIMEDOUT|ETOOMANYREFS|ETXTBSY|EUCLEAN|EUNATCH|EUNUSED\d+|EUSERS|EWOULDBLOCK|EXDEV|EXFULL|(?:ERR|EAI|SQLITE|ERROR|NTSTATUS|STATUS)_[A-Z0-9_]+|E_[A-Z0-9_]{3,}|UV_E[A-Z0-9_]+|WSA[A-Z0-9_]{3,}|0x[8Cc][0-9A-Fa-f]{7})\b|\b(?:WinError|Win32\s+error)\s+\d+\b|\bSQLSTATE\s+[0-9A-Z]{5}\b/u;
+const PATH_OR_SOCKET_RE =
+  /\.sock\b|\b[Ff][Ii][Ll][Ee]:\/|\\\\[.?]\\[^\s'"\p{Pe}\p{Pf};,\r\n]+|\\\\[^\s\\'"\p{Pe}\p{Pf};,\r\n][^\\'"\p{Pe}\p{Pf};,\r\n]*\\[^\s\\'"\p{Pe}\p{Pf};,\r\n]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\\(?:[^\\\s'"\p{Pe}\p{Pf};,\r\n]+\\)+[^\\\s'"\p{Pe}\p{Pf};,\r\n]+|(?:^|[\s\p{P}\p{S}\p{Lo}])[A-Za-z0-9._-]+\\[A-Za-z0-9._-]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])[A-Za-z]:(?:\\|\/(?!\/))|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])~[A-Za-z0-9._-]*[\\/]|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\.{1,2}[\\/][^\s'"\p{Pe}\p{Pf};,\r\n]+|(?:^|(?![\\/])[\s\p{P}\p{S}])\.[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+|(?:^|[\s"'([{:=,])[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]*\.[A-Za-z0-9]{1,8}(?=$|[\s\p{P}\p{S}])|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])(?:%[A-Za-z0-9_]+%|\$(?:HOME|TMPDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_[A-Z_]+))[\\/]|(?:^|(?![\\/])[\s\p{P}\p{S}])\/(?:[^/\s'"\p{Pe}\p{Pf};,\r\n][^/'"\p{Pe}\p{Pf};,\r\n]{0,80}\/)+[^/\s'"\p{Pe}\p{Pf};,\r\n]+|\p{Lo}\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\/\.[^\s'"\p{Pe}\p{Pf};,\r\n]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\/(?:tmp|var|etc|home|Users|srv|opt|proc|sys|dev|run|root|private|mnt|Volumes|Library|Applications|System|usr|bin|sbin|lib|lib64|boot|media|snap|nix|sandbox|scratch)(?=$|[\s\p{P}\p{S}/])|^\s*["'\p{Pi}\p{Ps}]?\/[^\s'"\p{Pe}\p{Pf};,\r\n]*(?:["'\p{Pe}\p{Pf}]?\s*$|\s*:)|\b(?:open|openat|openat2|stat|lstat|fstat|statx|fstatat|access|faccessat|unlink|unlinkat|rmdir|mkdir|mkdirat|chmod|fchmod|chown|lchown|fchown|readlink|readlinkat|realpath|readdir|scandir|symlink|symlinkat|truncate|ftruncate|umount|umount2|chdir|fchdir|chroot|mkdtemp|mknod|mkfifo|statfs|fstatfs|utimes|utimensat|(?:readFile|writeFile|appendFile|opendir|readdir|stat|lstat|fstat|access|unlink|rm|rmdir|mkdir|mkdtemp|rename|copyFile|cp|chmod|chown|lchown|utimes|lutimes|realpath|readlink|symlink|link|truncate|exists|watch|watchFile|createReadStream|createWriteStream)(?:Sync)?)\s+["'\p{Pi}\p{Ps}]?(?:\/(?:(?=$|[\s:,;"'\p{Pe}\p{Pf}])|[^\s'"\p{Pe}\p{Pf};,\r\n])|[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+)|\b(?:read|write|remove|rename|connect|bind|listen|dial|link|mount|exec|spawn)\s+["'\p{Pi}\p{Ps}]?(?:\/(?:(?=$|[:,;"'\p{Pe}\p{Pf}])|[^\s'"\p{Pe}\p{Pf};,\r\n])|[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+)/u;
+const JS_RUNTIME_ERROR_RE =
+  /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError|AssertionError|SystemError|InternalError|DOMException)\b|[Cc]annot (?:read|set) propert(?:y|ies)\b[^.\r\n]*\bof (?:undefined|null)\b|[Cc]annot access '[^']+' before initialization\b|[Cc]annot destructure property\b[^.\r\n]*\b(?:undefined|null)\b|[Cc]annot convert (?:undefined or null to object|a Symbol value|a BigInt value)\b|[Cc]annot mix BigInt and other types\b|[Cc]annot (?:read|write|access) private (?:member|method)\b|[Cc]annot assign to read only property\b|[Cc]annot (?:redefine|delete|define|add) property\b[^.\r\n]*(?::|\bof\b|object is not extensible)|[Cc]annot use 'in' operator to search for\b|[Cc]annot call a class as a function\b|[Cc]annot create property '[^']+' on (?:string|number|boolean|symbol|undefined|null)\b|\bis not (?:a function|defined|iterable|a constructor|valid JSON|extensible)\b|\b(?:undefined|null) is not an (?:object|iterable)\b|\bhas no properties\b|\bInvalid (?:array length|typed array length|time value|count value|code point)\b|\bof object '#<|\bJSON\.parse:|\bUnexpected (?:end of JSON input|token\b.*\bJSON)\b|\b(?:Maximum call stack size exceeded|Converting circular structure to JSON|Assignment to constant variable|nil pointer dereference|index out of range|slice bounds out of range|segmentation fault|fatal error:)\b|\b(?:panic:|goroutine\s+\d+|runtime error:)|\bat\s+(?:\S+\s+\([^)\r\n]+:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S+:\d+:\d+)|\.go:\d+\b/u;
+const UNSAFE_DETAIL_PATTERNS = [
+  ELECTRON_OR_IPC_RE,
+  ERRNO_RE,
+  PATH_OR_SOCKET_RE,
+  JS_RUNTIME_ERROR_RE,
+] as const;
+
+const LOCAL_DAEMON_OFFLINE_RE =
+  /DaemonControlRequestError|\\\\\.\\pipe\\|\b(?:ECONNREFUSED|ENOTSOCK|EPIPE|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|ENETUNREACH)\b|\b(?:connect|dial)\s+(?:ENOENT|unix|unixpacket|unixgram|tcp[46]?)\b|\bENOENT\b[^\r\n]*\.sock\b|\.sock\b[^\r\n]*\bENOENT\b/u;
+
+/**
+ * Detects credential-vault daemon-offline failures (explicit `daemon_offline`
+ * kind or socket/pipe connect errnos across structured error fields).
+ */
+export function isDaemonOfflineCause(cause: unknown): boolean {
+  const detail = cause && typeof cause === "object" ? cause : null;
+  if (detail && "kind" in detail && detail.kind === "daemon_offline") {
+    return true;
+  }
+  const values = [
+    detail && "code" in detail && detail.code,
+    detail && "errnoCode" in detail && detail.errnoCode,
+    detail && "reason" in detail && detail.reason,
+    detail && "error" in detail && detail.error,
+    detail && "message" in detail ? detail.message : cause,
+  ];
+  return values.some(
+    (value) => typeof value === "string" && OFFLINE_VAULT_ERRNO_RE.test(value),
+  );
+}
+
+/**
+ * Detects local-daemon IPC socket/transport connection failures (without
+ * misclassifying filesystem `ENOENT` on user vault paths as daemon offline).
+ */
+export function isLocalDaemonSocketOffline(cause: unknown): boolean {
+  const detail = cause && typeof cause === "object" ? cause : null;
+  if (detail && "kind" in detail && detail.kind === "daemon_offline") {
+    return true;
+  }
+  const values = [
+    detail && "code" in detail && detail.code,
+    detail && "errnoCode" in detail && detail.errnoCode,
+    detail && "reason" in detail && detail.reason,
+    detail && "error" in detail && detail.error,
+    detail && "message" in detail ? detail.message : cause,
+  ].filter((value): value is string => typeof value === "string");
+  if (values.some((value) => LOCAL_DAEMON_OFFLINE_RE.test(value))) {
+    return true;
+  }
+  const hasEnoentCode =
+    (detail !== null && "code" in detail && detail.code === "ENOENT") ||
+    (detail !== null && "errnoCode" in detail && detail.errnoCode === "ENOENT");
+  return (
+    hasEnoentCode &&
+    values.some((value) => /\.sock\b|\bconnect\b|\\\\\.\\pipe\\/u.test(value))
+  );
+}
+
+/**
+ * Detects raw Electron IPC wrappers, host socket/pipe/filesystem paths, POSIX
+ * / Win32 / NTSTATUS errno codes, or uncaught JS runtime errors so they never
+ * bypass UI error sanitization.
+ */
+export function hasUnsafeErrorDetail(text: string): boolean {
+  return UNSAFE_DETAIL_PATTERNS.some((pattern) => pattern.test(text));
+}

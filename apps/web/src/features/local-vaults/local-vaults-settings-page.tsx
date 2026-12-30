@@ -18,6 +18,7 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { localVaultComputersQuery } from "./api";
 import { desktopLocalVaults } from "./desktop-bridge";
+import { formatActionError } from "./local-vault-error";
 import { LocalVaultsPanel } from "./local-vaults-panel";
 import { localVaultsMessages as m } from "./local-vaults.messages";
 import { vaultStatusBadgeClass, type LocalVaultCliStatus } from "./types";
@@ -66,13 +67,21 @@ export function LocalVaultsSettingsPage() {
     setInstallingCli(true);
     setCliError(null);
     try {
-      const res = await desktop.installCli();
-      setCliOverride(res);
-      if (!res.ok) {
-        setCliError(res.message ?? t(m.cliInstallFailed));
+      const res: unknown = await desktop.installCli();
+      if (res && typeof res === "object" && !Array.isArray(res)) {
+        const cliRes = res as LocalVaultCliStatus & {
+          readonly ok?: unknown;
+          readonly message?: unknown;
+        };
+        setCliOverride(cliRes);
+        if (cliRes.ok !== true) {
+          setCliError(formatActionError(cliRes, t, t(m.cliInstallFailed)));
+        }
+      } else {
+        setCliError(t(m.cliInstallFailed));
       }
     } catch (error) {
-      setCliError(error instanceof Error ? error.message : String(error));
+      setCliError(formatActionError(error, t, t(m.cliInstallFailed)));
     } finally {
       setInstallingCli(false);
     }

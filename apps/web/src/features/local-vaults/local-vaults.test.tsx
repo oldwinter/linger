@@ -14,6 +14,10 @@ import { clearToasts, ToastViewport } from "@/components/ui/toast";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { OnboardingLxContext } from "@/features/onboarding-lx/bridge";
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
@@ -2182,4 +2186,254 @@ describe("Local vault search scope", () => {
       ).rejects.toThrow("VAULT_INVALID_RESPONSE");
     }
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes daemon socket/IPC offline errors, host paths, POSIX/Win32 errnos, and TeamHubError/TeamHubTransportError in formatActionError and LocalVaultsPanel (%s)",
+    async (language) => {
+      await setLanguage(language);
+      try {
+        const zh = language === "zh-CN";
+        const expectedUnavailable = zh
+          ? zhCN.localVaults.localComputerUnavailable
+          : "Local Computer is unavailable.";
+        const expectedFallback = zh
+          ? zhCN.localVaults.vaultActionFailed
+          : "Couldn’t complete the vault operation. Try again.";
+        const expectedUnreachable = zh
+          ? zhCN.teamHubErrors.unreachable
+          : "Couldn't reach the server. Check your connection and try again.";
+        const expectedServerUnavailable = zh
+          ? zhCN.teamHubErrors.unavailable
+          : "The server is temporarily unavailable. Try again shortly.";
+        const expectedInternal = zh
+          ? zhCN.teamHubErrors.internal
+          : "Something went wrong on the server. Try again.";
+
+        // 1. Offline socket / daemon IPC errors map cleanly to localized localComputerUnavailable.
+        const offlineCauses: unknown[] = [
+          new Error(
+            "Error invoking remote method 'local-vaults.update-access': DaemonControlRequestError: connect ENOENT /synthetic/qa-host/local-service.sock",
+          ),
+          new Error("connect ECONNREFUSED 127.0.0.1:4567"),
+          new Error("write EPIPE"),
+          new Error("connect ETIMEDOUT 10.0.0.1:443"),
+          new Error("connect \\\\.\\pipe\\linger-local-service"),
+          { kind: "daemon_offline", message: "offline" },
+          Object.assign(
+            new Error("connect /synthetic/qa-host/local-service.sock"),
+            { code: "ENOENT" },
+          ),
+        ];
+        for (const cause of offlineCauses) {
+          const formatted = formatActionError(cause, translate);
+          expect(formatted).toBe(expectedUnavailable);
+          expect(formatted).not.toMatch(
+            /DaemonControlRequestError|ENOENT|ECONNREFUSED|EPIPE|ETIMEDOUT|\/synthetic|\.sock|pipe\\/i,
+          );
+        }
+
+        // 2. Host filesystem paths, POSIX/Win32/NTSTATUS errnos, IPC wrappers, and JS runtime TypeErrors fall back cleanly.
+        const unsafeCauses: unknown[] = [
+          new Error(
+            "Error invoking remote method 'local-vaults.pick-and-mount': Error: EACCES: permission denied, scandir '/Users/qa-user/PrivateVault'",
+          ),
+          new Error("open C:\\Users\\qa-user\\PrivateVault\\secret.md"),
+          new Error("stat \\\\qa-server\\share\\vault"),
+          new Error("read ../secrets/vault.db"),
+          new Error("WinError 5: access denied"),
+          new Error("STATUS_ACCESS_VIOLATION at 0x80070005"),
+          new TypeError("Cannot read properties of null (reading 'vault_id')"),
+          new Error("local-vaults.pick-and-mount failed"),
+          new Error(
+            "ENOENT: no such file or directory, scandir '/Users/qa-user/Missing'",
+          ),
+          new TeamHubError({
+            code: "CONFLICT",
+            message:
+              "EACCES: permission denied, scandir '/Users/qa-user/PrivateVault'",
+            status: 409,
+          }),
+          new TeamHubError({
+            code: "CONFLICT",
+            message:
+              "DaemonControlRequestError: connect ENOENT /synthetic/qa-host/local-service.sock",
+            status: 409,
+          }),
+        ];
+        for (const cause of unsafeCauses) {
+          const formatted = formatActionError(cause, translate);
+          expect(formatted).toBe(expectedFallback);
+          expect(formatted).not.toMatch(
+            /EACCES|ENOENT|scandir|\/Users|C:\\Users|PrivateVault|DaemonControlRequestError|\.sock|WinError|STATUS_ACCESS_VIOLATION|Cannot read properties|local-vaults\./i,
+          );
+        }
+
+        // 3. TeamHubTransportError and 5xx / internal TeamHubError never echo raw strings.
+        expect(
+          formatActionError(
+            new TeamHubTransportError(
+              "connect ENOENT /synthetic/qa-host/local-service.sock",
+            ),
+            translate,
+          ),
+        ).toBe(expectedUnreachable);
+        expect(
+          formatActionError(
+            new TeamHubError({
+              code: "INTERNAL_ERROR",
+              message: "panic: /srv/internal/vault.go:42",
+              status: 500,
+            }),
+            translate,
+          ),
+        ).toBe(expectedInternal);
+        expect(
+          formatActionError(
+            new TeamHubError({
+              code: "BAD_GATEWAY",
+              message: "upstream /var/run/daemon.sock failed",
+              status: 502,
+            }),
+            translate,
+          ),
+        ).toBe(expectedServerUnavailable);
+        expect(
+          formatActionError(
+            new TeamHubError({
+              code: "LOCAL_COMPUTER_OFFLINE",
+              message: "raw offline detail",
+              status: 409,
+            }),
+            translate,
+          ),
+        ).toBe(expectedUnavailable);
+
+        // 4. Legitimate non-path user-facing business copy (including ERP/EUR/ETA and CJK slash text) passes through.
+        const safeBusinessMessages = [
+          "Only the workspace owner can update ERP Production vault access.",
+          "EUR transfer ETA pending owner review.",
+          "\u8bf7\u9009\u62e9\u5141\u8bb8/\u62d2\u7edd/\u7a0d\u540e\u518d\u8bf4",
+        ];
+        for (const text of safeBusinessMessages) {
+          expect(
+            formatActionError(
+              new TeamHubError({
+                code: "CONFLICT",
+                message: text,
+                status: 409,
+              }),
+              translate,
+            ),
+          ).toBe(text);
+          expect(formatActionError(new Error(text), translate)).toBe(text);
+        }
+
+        // 5. End-to-end UI proof on LocalVaultsPanel + LocalVaultsSettingsPage CLI install.
+        (window as { lingerDesktop?: unknown }).lingerDesktop = {
+          localVaults: {
+            list: async () => [SAMPLE_VAULT],
+            pickAndMount: vi
+              .fn()
+              .mockRejectedValue(
+                new Error(
+                  "Error invoking remote method 'local-vaults.pick-and-mount': Error: EACCES: permission denied, scandir '/Users/qa-user/PrivateVault'",
+                ),
+              ),
+            updateAccess: vi
+              .fn()
+              .mockRejectedValue(
+                new Error(
+                  "Error invoking remote method 'local-vaults.update-access': DaemonControlRequestError: connect ENOENT /synthetic/qa-host/local-service.sock",
+                ),
+              ),
+            getCliStatus: async () => ({
+              daemonPath: "",
+              installed: false,
+              lingerPath: "",
+              lingerxPath: "",
+              onPath: true,
+              shellSnippet: "",
+              supported: true,
+              targetDir: "",
+            }),
+            installCli: vi
+              .fn()
+              .mockRejectedValue(
+                new Error(
+                  "Error invoking remote method 'local-vaults.install-cli': Error: EACCES: permission denied, symlink '/usr/local/bin/linger'",
+                ),
+              ),
+          },
+        };
+
+        renderWithProviders(
+          <MemoryRouter
+            initialEntries={["/t/ten_1/settings/tools/knowledge-vaults"]}
+          >
+            <Routes>
+              <Route
+                element={<LocalVaultsSettingsPage />}
+                path="/t/:tenantId/settings/tools/knowledge-vaults"
+              />
+            </Routes>
+          </MemoryRouter>,
+        );
+        const card = await screen.findByLabelText("Research Vault");
+        fireEvent.click(
+          within(card).getByRole("button", {
+            name: zh
+              ? uxA11yW1ZhCN.uxA11yW1.editVaultAccessTarget.replace(
+                  "{name}",
+                  "Research Vault",
+                )
+              : "Configure access policy for Research Vault",
+          }),
+        );
+        fireEvent.click(
+          within(card).getByRole("button", {
+            name: zh
+              ? zhCN.localVaults.saveAccessButton
+              : "Apply access policy",
+          }),
+        );
+        expect(await screen.findByText(expectedUnavailable)).toBeVisible();
+        expect(document.body.textContent).not.toMatch(
+          /DaemonControlRequestError|ENOENT|\/synthetic|\.sock/i,
+        );
+
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: zh
+              ? zhCN.localVaults.mountVaultButton
+              : "Mount Obsidian Vault / Folder",
+          }),
+        );
+        expect(await screen.findByText(expectedFallback)).toBeVisible();
+        expect(document.body.textContent).not.toMatch(
+          /EACCES|scandir|\/Users|PrivateVault/i,
+        );
+
+        fireEvent.click(
+          await screen.findByRole("button", {
+            name: zh
+              ? zhCN.localVaults.cliInstallButton
+              : "Install linger CLI to PATH",
+          }),
+        );
+        expect(
+          await screen.findByText(
+            zh
+              ? zhCN.localVaults.cliInstallFailed
+              : "Could not install linger CLI.",
+          ),
+        ).toBeVisible();
+        expect(document.body.textContent).not.toMatch(
+          /EACCES|symlink|\/usr\/local\/bin/i,
+        );
+      } finally {
+        delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+        resetLanguageForTest();
+      }
+    },
+  );
 });
