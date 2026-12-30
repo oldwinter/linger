@@ -28,6 +28,27 @@ func withFakeGoRaceSlice(env []string) []string {
 	return testgorace.WithSlice(env)
 }
 
+func finalizeDirectOneShotCleanup(sentinel error, sup *unconfirmedCommandCleanup, err error) error {
+	if sup == nil {
+		return err
+	}
+	sup.finalize()
+	if err == nil {
+		return sup.formattedErr(sentinel)
+	}
+	return fmt.Errorf("%w (%w)", err, sup.snapshotResult().err())
+}
+
+func (a *MFluxAdapter) runOneShotCLI(
+	ctx context.Context,
+	bin string,
+	preset ImagePreset,
+	req ImageGenerateRequest,
+) ([]byte, string, error) {
+	raw, ct, sup, err := a.runOneShotCLISupervised(ctx, bin, preset, req)
+	return raw, ct, finalizeDirectOneShotCleanup(ErrMFluxSidecarFailed, sup, err)
+}
+
 // tinyPNG is a valid 1x1 PNG image used across mock CLI and attached sidecar tests.
 var tinyPNG = []byte{
 	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
