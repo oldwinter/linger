@@ -270,7 +270,17 @@ export function WebhooksManagementSection({
     if (!isValidWebhookEndpoint(updated)) return;
     queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
       webhooksQueryKey(tenantId),
-      (current) => upsertCachedWebhookEndpoint(current, updated),
+      (current) => {
+        const existingItems = Array.isArray(current?.items)
+          ? current.items.filter(
+              (item): item is WebhookEndpoint =>
+                Boolean(item) &&
+                typeof item === "object" &&
+                isValidWebhookEndpoint(item),
+            )
+          : [];
+        return upsertCachedWebhookEndpoint({ items: existingItems }, updated);
+      },
     );
   }
 
