@@ -1374,7 +1374,7 @@ export function NavRowInlineRename({
             {error}
           </span>
         ) : (
-          <span className="mt-0.5 block truncate text-[11.5px] leading-4 text-muted-foreground/75">
+          <span className="mt-0.5 block truncate text-[11.5px] leading-4 text-muted-foreground">
             {t(roomListMessages.renameHint)}
           </span>
         )}

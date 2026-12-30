@@ -116,6 +116,7 @@ import {
   type RunYouStarted,
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
+import { roomDisplayName } from "./room-display-name";
 import { roomListMessages } from "./room-list.messages";
 import { roomChatPath } from "./room-routes";
 import { useRoomArchive } from "./use-room-archive";
@@ -3348,13 +3349,10 @@ function SnoozedRoomsLine({
         <>
           <ul className="mt-0.5 space-y-0.5 pr-2 pb-1 pl-6">
             {rooms.map((room) => {
-              const name =
-                room.kind === "direct"
-                  ? actorDisplayName(room.direct_peer, t) || room.name
-                  : room.name;
+              const name = roomDisplayName(room, t);
               return (
                 <li
-                  className="flex items-center gap-2 text-xs leading-4 text-muted-foreground"
+                  className="flex items-center gap-1.5 text-xs leading-4 text-muted-foreground"
                   key={room.id}
                 >
                   <span className="min-w-0 flex-1 truncate">{name}</span>
