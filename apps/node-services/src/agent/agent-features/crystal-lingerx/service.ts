@@ -8,6 +8,7 @@ import {
   type Occurrence,
   type Term,
 } from "@linger/service-kit/crystal-store";
+import { crystalNameKey } from "@linger/service-kit/crystal-lingerx";
 import type {
   Crystal,
   Gate,
@@ -97,14 +98,7 @@ export const GENERIC_TERMS = new Set([
   "tomorrow",
 ]);
 export function normalizeTerm(raw: string) {
-  const term = raw
-    .trim()
-    .replace(
-      /^["'`\u2018\u2019\u201c\u201d\u300c\u300d\u300e\u300f\u300a\u300b]+|["'`\u2018\u2019\u201c\u201d\u300c\u300d\u300e\u300f\u300a\u300b]+$/gu,
-      "",
-    )
-    .trim()
-    .toLowerCase();
+  const term = crystalNameKey(raw);
   const length = Array.from(term).length;
   return length >= 2 &&
     length <= 24 &&
@@ -141,13 +135,20 @@ export function recordTermOccurrences(
   if (!config.passiveEnabled) return;
   const all = store.crystals(),
     terms = store.terms();
+  const byName = new Map(all.map((c) => [crystalNameKey(c.name), c]));
   const rows: Material[] = [];
   let changed = sweepIdleNuclei(all, config, turn.at);
   for (const name of new Set(raw.map(normalizeTerm))) {
     if (!name) continue;
+    const existing = byName.get(name);
+    // A seed owns its name even while it is in the backpack.
+    if (existing && (existing.origin === "seed" || existing.stage === "formal"))
+      continue;
     let term: Term | undefined = terms.find((t) => t.name === name);
     if (!term) {
-      term = { name, stage: "latent", occurrences: [] };
+      term = existing
+        ? { name, stage: "nucleus", crystalId: existing.id, occurrences: [] }
+        : { name, stage: "latent", occurrences: [] };
       terms.push(term);
     }
     if (term.occurrences.some((o) => o.anchorId === turn.anchorId)) continue;
@@ -183,7 +184,25 @@ export function recordTermOccurrences(
   }
   store.addMaterials(rows);
   if (changed) store.save("crystals", all);
-  store.save("terms", terms);
+  // Keep nucleus links, then prefer contours and repeated names to one-offs.
+  const unbound = terms.filter((t) => t.stage !== "nucleus");
+  if (unbound.length > 5000) {
+    const rank = (t: Term) =>
+      t.stage === "contour" ? 2 : Number(t.occurrences.length > 1);
+    const evict = new Set(
+      unbound
+        .sort(
+          (a, b) =>
+            rank(a) - rank(b) ||
+            (a.occurrences.at(-1)?.at ?? 0) - (b.occurrences.at(-1)?.at ?? 0),
+        )
+        .slice(0, unbound.length - 5000),
+    );
+    store.save(
+      "terms",
+      terms.filter((t) => !evict.has(t)),
+    );
+  } else store.save("terms", terms);
 }
 export function activeSeeds(all: Crystal[]) {
   return all
@@ -200,7 +219,7 @@ export function scanSeedsForTurn(store: CrystalStore, turn: Occurrence) {
   const seeds = activeSeeds(store.crystals());
   if (!seeds.length) return [];
   const prose = turn.excerpt.toLowerCase();
-  const hits = seeds.filter((s) => prose.includes(s.name.toLowerCase()));
+  const hits = seeds.filter((s) => prose.includes(crystalNameKey(s.name)));
   attachSeedMatches(
     store,
     hits.map((s) => s.id),

@@ -63,6 +63,7 @@ interface Host {
   localServer:
     | {
         home?: string | undefined;
+        activeHome?: () => Promise<string>;
         ownsWindow: (url?: string) => Promise<boolean>;
       }
     | undefined;
@@ -81,6 +82,7 @@ async function resolve(host: Host) {
     !(await host.signedInAs(tenantId, ownerActorId))
   )
     throw Error("Not allowed");
+  const activeHome = (await host.localServer.activeHome?.())?.trim();
   const current = host.config();
   if (
     current.tenantId !== tenantId ||
@@ -91,7 +93,10 @@ async function resolve(host: Host) {
   const scope = { accountId: ownerActorId, tenantId };
   const root = path.resolve(
     host.rootOverride?.()?.trim() ||
-      path.join(host.localServer.home?.trim() || host.home(), "crystal"),
+      path.join(
+        activeHome || host.localServer.home?.trim() || host.home(),
+        "crystal",
+      ),
   );
   return { scope, store: new CrystalStore(root, scope) };
 }

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { sha256Hex } from "../../node.js";
 import {
   CHECKLIST_SPECS,
+  crystalNameKey,
   materialTag,
   normalizeConfig,
   validateChecklist,
@@ -23,6 +24,7 @@ import { CrystalStore, turnMaterial } from "./files.js";
 export class CrystalError extends Error {
   constructor(
     readonly code:
+      | "duplicate_name"
       | "not_found"
       | "not_ready"
       | "slots_full"
@@ -160,15 +162,22 @@ export class CrystalObjects {
       roomId,
       messageIds: [...new Set(messageIds)],
     };
-    this.store.save("bundles", [...this.store.bundles(), bundle]);
+    this.store.save("bundles", [...this.store.bundles().slice(-499), bundle]);
     return bundle;
   }
   createSeed(name: string, slot?: Slot | null) {
     if (!name.trim() || name.trim().length > 64 || /[\n\r[\]<>{}]/.test(name))
       throw new CrystalError("invalid", 400);
-    const all = this.store.crystals(),
-      c = newCandidate(name.trim(), "seed", Date.now());
+    const all = this.store.crystals();
+    const key = crystalNameKey(name);
+    if (!key) throw new CrystalError("invalid", 400);
+    if (all.some((c) => crystalNameKey(c.name) === key))
+      throw new CrystalError("duplicate_name");
+    const c = newCandidate(name.trim(), "seed", Date.now());
     assignSlot(all, c, slot);
+    const terms = this.store.terms();
+    const others = terms.filter((t) => t.name !== key);
+    if (others.length !== terms.length) this.store.save("terms", others);
     this.store.save("crystals", [...all, c]);
     return c;
   }

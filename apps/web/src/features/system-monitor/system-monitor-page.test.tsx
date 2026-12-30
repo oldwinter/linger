@@ -1,3 +1,4 @@
+import { THRESHOLDS } from "@linger/service-kit/crystal-lingerx";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act as reactAct,
@@ -519,6 +520,37 @@ afterEach(() => {
 describe("SystemMonitorPage (Magpie Cockpit)", () => {
   beforeAll(async () => {
     await import("@/features/herdr-core/herdr-core-computer-drawer");
+  });
+
+  it("opens the Crystal drawer from Engineering storage settings", async () => {
+    const overview = vi.fn(async () => ({
+      contourCount: 0,
+      crystals: [],
+      bundles: [],
+    }));
+    vi.stubGlobal("lingerDesktop", {
+      crystal: {
+        getConfig: async () => THRESHOLDS,
+        overview,
+        search: async () => [],
+      },
+    });
+    try {
+      renderSystemMonitor({
+        runtime: setupRuntime({}),
+        initialEntry: `/t/${tenantId}/settings/system?tab=storage`,
+      });
+      expect(screen.queryByTestId("everyday-privacy-storage-page")).toBeNull();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Review objects" }),
+      );
+      expect(
+        await screen.findByRole("dialog", { name: "Crystal objects" }),
+      ).toBeVisible();
+      expect(overview).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders UMA telemetry with Metal working set marker, est. bandwidth, and honest unavailable sensors", async () => {

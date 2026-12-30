@@ -322,9 +322,14 @@ export function SystemMonitorPage({
           <ResourceManagerTab tenantId={tenantId} />
         </Suspense>
       ) : activeSurfaceTab === "storage" ? (
-        <Suspense fallback={<Skeleton className="h-48 w-full" />}>
-          <StorageManagerTab tenantId={tenantId} />
-        </Suspense>
+        <>
+          <Suspense fallback={null}>
+            <LazyCrystalBudgetSettingsCard key={tenantId} />
+          </Suspense>
+          <Suspense fallback={<Skeleton className="h-48 w-full" />}>
+            <StorageManagerTab tenantId={tenantId} />
+          </Suspense>
+        </>
       ) : activeSurfaceTab === "network" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" />}>
           <NetworkActivityPanel

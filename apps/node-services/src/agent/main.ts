@@ -276,6 +276,8 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       modelCall,
       (id) => runnerGateway?.localModelsSnapshot(id),
       host.crystalEmbeddings,
+      ({ tenantId, accountId }) =>
+        runnerGateway?.onlineOwnerPiComputers(tenantId, accountId) ?? [],
     );
     unmountCrystal = crystal.mount(host.http, inboundServiceToken);
     soulGrowthService.start();

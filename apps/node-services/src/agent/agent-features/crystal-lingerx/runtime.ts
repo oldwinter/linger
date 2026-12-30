@@ -20,17 +20,46 @@ export function crystalRuntime(
   model: Pick<ModelCall, "text"> | undefined,
   snapshot: (computerId: string) => LocalModelsSnapshot | undefined,
   embeddings?: CrystalDeps["embeddings"],
+  onlineComputers?: (scope: Scope) => readonly string[],
 ) {
-  const clerks = new Map<string, Clerk>();
+  interface Binding {
+    computerId: string;
+    agentId: string;
+  }
+  // One entry per live context, including multiple rooms on the same Agent.
+  const bindings = new Map<string, Set<Binding>>();
+  const bind: NonNullable<CrystalDeps["bind"]> = (
+    scope,
+    computerId,
+    agentId,
+  ) => {
+    const key = scopeKey(scope);
+    const active = bindings.get(key) ?? new Set<Binding>();
+    const entry = { computerId, agentId };
+    active.add(entry);
+    bindings.set(key, active);
+    return () => {
+      active.delete(entry);
+      if (!active.size && bindings.get(key) === active) bindings.delete(key);
+    };
+  };
+  function loaded(computerId: string) {
+    const report = snapshot(computerId);
+    return report?.available
+      ? report.models.find((m) => m.state === "loaded" && m.pi_model)?.pi_model
+      : undefined;
+  }
   const clerk: CrystalDeps["clerk"] = (scope, computerId, agentId) => {
     const key = scopeKey(scope);
-    const call: Clerk = async (instructions, input) => {
-      if (!model || !computerId) return;
-      const report = snapshot(computerId);
-      const hot =
-        report?.available &&
-        report.models.find((m) => m.state === "loaded" && m.pi_model);
-      if (!hot || !hot.pi_model) return;
+    return async (instructions, input) => {
+      if (
+        !model ||
+        !computerId ||
+        (onlineComputers && !onlineComputers(scope).includes(computerId))
+      )
+        return;
+      const hot = loaded(computerId);
+      if (!hot) return;
       // triage owns FAST_BACKGROUND_PRIORITY and does not wake standby models.
       // Pin a live local target, without a per-workload cloud override.
       return (
@@ -44,9 +73,11 @@ export function crystalRuntime(
             ownerActorId: scope.accountId,
             tenantId: scope.tenantId,
             runtimeType: "pi",
-            model: hot.pi_model,
+            model: hot,
+            workloadOverrides: {},
           },
-          preferHeterogeneousFrom: { localOnly: true },
+          callerPolicy: "force_local",
+          requireLoadedPi: true,
           instructions,
           input,
           maxOutputChars: 4096,
@@ -54,17 +85,26 @@ export function crystalRuntime(
         })
       ).output;
     };
-    if (computerId) clerks.set(key, call);
-    return call;
   };
+  function manualClerk(scope: Scope): Clerk | undefined {
+    const owned = onlineComputers?.(scope);
+    for (const { computerId, agentId } of bindings.get(scopeKey(scope)) ?? []) {
+      if ((!owned || owned.includes(computerId)) && loaded(computerId))
+        return clerk(scope, computerId, agentId);
+    }
+    // A user can open Settings before any room or Agent context exists.
+    const computerId = owned?.find(loaded);
+    return computerId ? clerk(scope, computerId, "crystal-prefill") : undefined;
+  }
   const deps: CrystalDeps = {
     root,
     clerk,
+    bind,
     ...(embeddings ? { embeddings } : {}),
   };
   // This authenticated internal endpoint returns a suggestion only. It never
   // accepts a field update, confirmation, model target or a caller prompt.
-  function mount(http: HttpHost, token: string) {
+  function mount(http: Pick<HttpHost, "mount">, token: string) {
     const path = "/internal/v1/crystal/prefill";
     return http.mount({
       prefixes: [path],
@@ -93,11 +133,9 @@ export function crystalRuntime(
             accountId: data.accountId,
             tenantId: data.tenantId,
           };
-          const model = clerks.get(scopeKey(scope));
+          const model = manualClerk(scope);
           if (!model) return new Response(null, { status: 404 });
           const store = agentStore(root, scope);
-          if (!store.config().passiveEnabled)
-            return new Response(null, { status: 404 });
           const detail = await store.locked(() =>
             new CrystalObjects(store).get(data.id as string),
           );

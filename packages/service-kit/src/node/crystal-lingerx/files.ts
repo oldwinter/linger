@@ -93,6 +93,51 @@ interface Tombstone {
 }
 const key = (m: Material) => m.crystalId + "/" + materialTag(m);
 
+const STALE_LOCK_MS = 30_000;
+function abandoned(contents: string) {
+  const pid = Number(contents);
+  if (
+    !/^\d+$/.test(contents) ||
+    !Number.isSafeInteger(pid) ||
+    pid < 1 ||
+    pid > 0x7fffffff
+  )
+    return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return isNodeError(err, "ESRCH");
+  }
+}
+
+// Two processes may observe the same dead owner. Never unlink by the shared
+// name after a stale read. Check both identity and owner after moving the file.
+function recoverAbandonedLock(lock: string) {
+  const stale = lock + ".stale." + randomUUID();
+  try {
+    const before = lstatSync(lock);
+    if (!before.isFile() || Date.now() - before.mtimeMs < STALE_LOCK_MS) return;
+    const contents = read(lock);
+    if (contents === undefined || !abandoned(contents)) return;
+    if (lstatSync(lock).ino !== before.ino) return;
+    renameSync(lock, stale);
+    const moved = lstatSync(stale);
+    if (
+      moved.ino !== before.ino ||
+      moved.mtimeMs !== before.mtimeMs ||
+      read(stale) !== contents ||
+      !abandoned(contents)
+    ) {
+      // A replacement won the race. Restore it without overwriting a newer lock.
+      linkSync(stale, lock);
+    }
+    rmSync(stale, { force: true });
+  } catch (err) {
+    if (!isNodeError(err, "ENOENT") && !isNodeError(err, "EEXIST")) throw err;
+  }
+}
+
 // Desktop and the Agent live in separate processes. Link a fully written
 // owner record atomically. Never await a model, network or UI under the lock.
 export class CrystalStore {
@@ -119,7 +164,7 @@ export class CrystalStore {
   save(file: "terms" | "config" | "crystals" | "bundles", value: unknown) {
     atomic(join(this.dir, file + ".json"), JSON.stringify(value));
   }
-  async locked<T>(operation: () => T): Promise<T> {
+  async locked<T>(operation: () => T | Promise<T>): Promise<T> {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     if (!lstatSync(this.dir).isDirectory()) throw Error("invalid_scope");
     chmodSync(this.dir, 0o700);
@@ -132,22 +177,17 @@ export class CrystalStore {
           linkSync(ticket, lock);
         } catch (error) {
           if (!isNodeError(error, "EEXIST")) throw error;
-          const owner = Number(read(lock));
-          if (Number.isSafeInteger(owner) && owner > 0) {
-            try {
-              process.kill(owner, 0);
-            } catch (e) {
-              if (isNodeError(e, "ESRCH") && Number(read(lock)) === owner)
-                rmSync(lock, { force: true });
-            }
-          }
+          recoverAbandonedLock(lock);
           await delay(10);
           continue;
         }
         try {
-          return operation();
+          return await operation();
         } finally {
-          rmSync(lock, { force: true });
+          // A recovered or externally replaced path is no longer our ticket.
+          const current = lstatSync(lock, { throwIfNoEntry: false });
+          if (current && current.ino === lstatSync(ticket).ino)
+            rmSync(lock, { force: true });
         }
       }
       throw Error("store_busy");

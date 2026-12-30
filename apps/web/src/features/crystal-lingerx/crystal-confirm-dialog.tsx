@@ -16,6 +16,12 @@ import { Button } from "@/components/ui/button";
 import { useT } from "@/i18n/use-translation";
 import { crystalMessages as m } from "./crystal.messages";
 
+export interface CrystalDraft {
+  type: CrystalType;
+  fields?: Checklist;
+  note: string;
+}
+
 export function CrystalConfirmDialog({
   client,
   detail,
@@ -23,6 +29,8 @@ export function CrystalConfirmDialog({
   select,
   refresh,
   removed,
+  onDraft,
+  initialNote = "",
 }: {
   client: CrystalApi;
   detail: Detail;
@@ -30,6 +38,8 @@ export function CrystalConfirmDialog({
   select: (id: string) => void;
   refresh: () => Promise<void>;
   removed: () => void;
+  onDraft?: (draft?: CrystalDraft) => void;
+  initialNote?: string | undefined;
 }) {
   const t = useT();
   const [c, set] = useState(detail);
@@ -37,7 +47,7 @@ export function CrystalConfirmDialog({
   const [notice, notify] = useState<
     "error" | "offline" | "saved" | "confirmed" | "resolve" | null
   >(null);
-  const [note, write] = useState("");
+  const [note, write] = useState(initialNote);
   const [deleting, ask] = useState(false);
   const [expanded, expand] = useState(false);
   const { id, type, fields, materials } = c;
@@ -66,6 +76,7 @@ export function CrystalConfirmDialog({
   }
   async function save() {
     await client.editChecklist({ id, fields });
+    onDraft?.(note ? { type, note } : undefined);
   }
   async function update(action: () => Promise<unknown>) {
     await save();
@@ -73,8 +84,12 @@ export function CrystalConfirmDialog({
     set(await client.get({ id }));
     await refresh();
   }
+  function stageFields(next: Checklist) {
+    onDraft?.({ type, fields: next, note });
+    set({ ...c, fields: next });
+  }
   function modify(name: FieldName, patch: Checklist[FieldName]) {
-    set({ ...c, fields: { ...fields, [name]: patch } });
+    stageFields({ ...fields, [name]: patch });
     notify(null);
   }
   return (
@@ -109,7 +124,7 @@ export function CrystalConfirmDialog({
                   )
                     next[key] = candidate;
                 }
-                set({ ...c, fields: next });
+                stageFields(next);
                 if (result.offline) notify("offline");
               })
             }
@@ -220,7 +235,11 @@ export function CrystalConfirmDialog({
               aria-label={t(m.note)}
               placeholder={t(m.note)}
               maxLength={800}
-              onChange={(e) => write(e.target.value)}
+              onChange={(e) => {
+                const value = e.target.value;
+                write(value);
+                onDraft?.({ type, fields, note: value });
+              }}
             />
             <Button
               size="compact"
@@ -229,6 +248,7 @@ export function CrystalConfirmDialog({
                 void run(async () => {
                   await update(() => client.addMaterial({ id, note }));
                   write("");
+                  onDraft?.();
                 })
               }
             >
@@ -362,6 +382,7 @@ export function CrystalConfirmDialog({
                   return;
                 }
                 const result = await client.confirm({ id });
+                onDraft?.();
                 set({ ...c, ...result });
                 notify("confirmed");
                 await refresh();
@@ -399,6 +420,7 @@ export function CrystalConfirmDialog({
             onClick={() =>
               void run(async () => {
                 await client.cancel({ id });
+                onDraft?.();
                 removed();
                 await refresh();
               })

@@ -2398,6 +2398,45 @@ describe("LocalServerModule", () => {
     await resumeFixture.host.stop("quit");
   });
 
+  it.each([undefined, "  ", " /custom/notes "])(
+    "only forwards an explicit Crystal directory to the resumed installer (%s)",
+    async (override) => {
+      vi.stubEnv("LINGER_CRYSTAL_DIR", override);
+      try {
+        const f = fixture(
+          {},
+          { serverUrl: "http://localhost:3000", computerId: "cmp_1" },
+          (home) => {
+            mkdirSync(path.join(home, "desktop"), { recursive: true });
+            writeFileSync(
+              path.join(home, "desktop", "local-server.json"),
+              JSON.stringify({
+                repo: "/source",
+                origin: "http://localhost:3000",
+              }),
+            );
+          },
+        );
+        await f.host.start();
+        await waitForInstaller(() =>
+          expect(f.module.status().phase).toBe("ready"),
+        );
+        const env = JSON.parse(
+          readFileSync(
+            path.join(f.home, "installer", "resume-env.json"),
+            "utf8",
+          ),
+        ) as Record<string, string>;
+        if (override?.trim())
+          expect(env.LINGER_CRYSTAL_DIR).toBe("/custom/notes");
+        else expect(env).not.toHaveProperty("LINGER_CRYSTAL_DIR");
+        await f.host.stop("quit");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("re-resolves dynamic V2 daemonExecutable on every setup inspection", async () => {
     let activeDaemon = "/app/resources/computer/linger-computer-daemon";
     const f = fixture({

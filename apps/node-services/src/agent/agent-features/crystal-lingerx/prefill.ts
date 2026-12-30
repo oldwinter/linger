@@ -8,12 +8,12 @@ import {
   type Checklist,
   type Detail,
 } from "@linger/service-kit/crystal-lingerx";
+import { parseClerkJson } from "./clerk-json.js";
 import { checklistPrompt } from "./checklists.js";
 import type { Clerk } from "./extractor.js";
 
 export async function prefill(c: Detail, clerk: Clerk) {
   const materials = c.materials.slice(-24);
-  const validTags = new Set(materials.map(materialTag));
   const fields: Checklist = {};
   const first = materials[0];
   if (!first) return { fields, offline: false };
@@ -30,16 +30,20 @@ export async function prefill(c: Detail, clerk: Clerk) {
       })),
     }),
   ).catch(() => undefined);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw ?? "{}");
-  } catch {
-    parsed = {};
-  }
+  return {
+    fields: { ...metadataFields(c), ...parsePrefillJSON(raw ?? "", c) },
+    offline: !raw,
+  };
+}
+export function parsePrefillJSON(raw: string, c: Detail): Checklist {
+  const validTags = new Set(c.materials.slice(-24).map(materialTag));
+  const parsed = parseClerkJson(raw);
+  const fields: Checklist = {};
+  if (!isRecord(parsed)) return fields;
   for (const key of CHECKLIST_SPECS[c.type]) {
     const previous = c.fields[key];
     if (previous?.value.trim()) continue;
-    const field = isRecord(parsed) ? parsed[key] : undefined;
+    const field = parsed[key];
     const sources =
       isRecord(field) && Array.isArray(field.sources)
         ? field.sources.filter(
@@ -54,5 +58,5 @@ export async function prefill(c: Detail, clerk: Clerk) {
     if (value && sources.length)
       fields[key] = { value, sources: [...new Set(sources)], conflict };
   }
-  return { fields: { ...metadataFields(c), ...fields }, offline: !raw };
+  return fields;
 }

@@ -4,6 +4,7 @@ import type {
   CrystalStore,
   Occurrence,
 } from "@linger/service-kit/crystal-store";
+import { parseClerkJson } from "./clerk-json.js";
 import {
   normalizeTerm,
   recordTermOccurrences,
@@ -40,20 +41,17 @@ export function stripToUserProse(text: string) {
     .slice(0, 1500);
 }
 export function parseExtractedTerms(output: string, input: string) {
-  try {
-    const values: unknown = JSON.parse(output);
-    if (!Array.isArray(values)) return [];
-    const text = input.toLowerCase(),
-      result = new Set<string>();
-    for (const value of values) {
-      const term = typeof value === "string" && normalizeTerm(value);
-      if (term && text.includes(term)) result.add(term);
-      if (result.size === 16) break;
-    }
-    return [...result];
-  } catch {
+  const values = parseClerkJson(output);
+  if (!Array.isArray(values) || !values.every((v) => typeof v === "string"))
     return [];
+  const text = input.toLowerCase(),
+    result = new Set<string>();
+  for (const value of values) {
+    const term = normalizeTerm(value);
+    if (term && text.includes(term)) result.add(term);
+    if (result.size === 16) break;
   }
+  return [...result];
 }
 
 // Accept and claim even when disabled. No history cursor is rewound, and no

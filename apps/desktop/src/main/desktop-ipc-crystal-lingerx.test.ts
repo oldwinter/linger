@@ -22,7 +22,7 @@ afterEach(() => {
   for (const root of roots.splice(0))
     rmSync(root, { recursive: true, force: true });
 });
-function fixture() {
+function fixture(cold = false) {
   const root = mkdtempSync(path.join(tmpdir(), "host-crystal-"));
   roots.push(root);
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -38,7 +38,11 @@ function fixture() {
     handleMainFrame: (key, handler) => handlers.set(key, handler),
     config: () => host,
     home: () => root,
-    localServer: { home: " " + home + " ", ownsWindow: async () => host.owned },
+    localServer: {
+      ...(cold ? { activeHome: async () => path.join(root, "installed") } : {}),
+      home: " " + home + " ",
+      ownsWindow: async () => host.owned,
+    },
     signedInAs: async () => host.signed,
   });
   const invoke = async (channel: string, arg: unknown) =>
@@ -48,6 +52,21 @@ function fixture() {
   return { client, handlers, invoke, host, home, root };
 }
 describe("Crystal IPC", () => {
+  it("resolves the recorded active home before a cold-start home hint", async () => {
+    const { client, root, home } = fixture(true);
+    await client.createSeed({ name: "Aurora" });
+    const installed = crystalDirectory(
+      path.join(root, "installed", "crystal"),
+      { tenantId: "tenant", accountId: "human" },
+    );
+    expect(existsSync(path.join(installed, "crystals.json"))).toBe(true);
+    expect(existsSync(path.join(home, "crystal"))).toBe(false);
+    expect(existsSync(path.join(root, "crystal"))).toBe(false);
+    await expect(client.createSeed({ name: "aURORA" })).rejects.toMatchObject({
+      code: "duplicate_name",
+      status: 409,
+    });
+  });
   it("validates every request and keeps privileged identity outside renderer input", async () => {
     const { client, invoke, handlers, host } = fixture();
     expect([...handlers.keys()].sort()).toEqual(

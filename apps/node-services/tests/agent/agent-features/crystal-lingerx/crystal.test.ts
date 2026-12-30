@@ -379,7 +379,7 @@ describe("bounded clerical work", () => {
     const text = vi.fn(async () => ({ output: "[]", model: "local" }));
     const state = {
       available: true,
-      models: [{ state: "standby", pi_model: "local" }],
+      models: [{ state: "idle", pi_model: "local" }],
     };
     const runtime = crystalRuntime(
       root,
@@ -394,8 +394,12 @@ describe("bounded clerical work", () => {
     expect(text).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "triage",
-        preferHeterogeneousFrom: { localOnly: true },
-        placement: expect.objectContaining({ model: "local" }),
+        callerPolicy: "force_local",
+        requireLoadedPi: true,
+        placement: expect.objectContaining({
+          model: "local",
+          workloadOverrides: {},
+        }),
       }),
     );
   });

@@ -16,7 +16,10 @@ import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useT } from "@/i18n/use-translation";
 import { CrystalSeedSlotsBar } from "./crystal-seed-slots-bar";
-import { CrystalConfirmDialog } from "./crystal-confirm-dialog";
+import {
+  CrystalConfirmDialog,
+  type CrystalDraft,
+} from "./crystal-confirm-dialog";
 import { crystalMessages as m } from "./crystal.messages";
 
 export function CrystalOverviewDrawer({
@@ -30,10 +33,11 @@ export function CrystalOverviewDrawer({
 }) {
   const t = useT();
   const [data, set] = useState<Overview>();
-  const [detail, show] = useState<Detail>();
-  const [error, fail] = useState<"full" | "error" | null>(null);
+  const [detail, show] = useState<Detail & { restoredNote?: string }>();
+  const [error, fail] = useState<"full" | "duplicate" | "error" | null>(null);
   const [busy, pending] = useState(false);
   const sequence = useRef(0);
+  const drafts = useRef(new Map<string, CrystalDraft>());
   const refresh = useCallback(async () => {
     set(await client.overview());
   }, [client]);
@@ -48,7 +52,14 @@ export function CrystalOverviewDrawer({
       await action();
       await refresh();
     } catch (e) {
-      fail(e instanceof Error && e.message === "slots_full" ? "full" : "error");
+      const code = e instanceof Error ? e.message : "";
+      fail(
+        code === "slots_full"
+          ? "full"
+          : code === "duplicate_name"
+            ? "duplicate"
+            : "error",
+      );
     } finally {
       pending(false);
     }
@@ -58,7 +69,17 @@ export function CrystalOverviewDrawer({
     void client
       .get({ id })
       .then((c) => {
-        if (token === sequence.current) show(c);
+        if (token !== sequence.current) return;
+        const draft = drafts.current.get(id);
+        show(
+          c.stage === "candidate" && draft?.type === c.type
+            ? {
+                ...c,
+                fields: draft.fields ?? c.fields,
+                restoredNote: draft.note,
+              }
+            : c,
+        );
       })
       .catch(() => fail("error"));
   }
@@ -176,6 +197,11 @@ export function CrystalOverviewDrawer({
                   key={detail.id}
                   client={client}
                   detail={detail}
+                  initialNote={detail.restoredNote}
+                  onDraft={(draft) => {
+                    if (draft) drafts.current.set(detail.id, draft);
+                    else drafts.current.delete(detail.id);
+                  }}
                   select={select}
                   refresh={refresh}
                   bundles={data.bundles}

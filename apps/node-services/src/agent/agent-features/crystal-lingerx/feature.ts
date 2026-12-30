@@ -16,6 +16,7 @@ import type { HotEmbeddings } from "./service.js";
 export interface CrystalDeps {
   root: string;
   clerk: (scope: Scope, computerId: string, agentId: string) => Clerk;
+  bind?: (scope: Scope, computerId: string, agentId: string) => () => void;
   embeddings?: HotEmbeddings;
 }
 export function referenceIds(message: Message, owner: string, roomId: string) {
@@ -99,7 +100,18 @@ export function createCrystalFeature(deps: CrystalDeps): FeatureDeclaration {
           deps.embeddings,
         );
         return {
-          onContextBound: () => ({ flush: queue.flush, stop: queue.stop }),
+          onContextBound() {
+            const dispose = computerId
+              ? deps.bind?.(scope, computerId, agentId)
+              : undefined;
+            return {
+              flush: queue.flush,
+              stop() {
+                dispose?.();
+                return queue.stop();
+              },
+            };
+          },
           afterInboxInputAccepted(_context, fact) {
             if (fact.inboxId !== "room:" + roomId) return;
             const turns = (fact.messages ?? []).flatMap((m) => {

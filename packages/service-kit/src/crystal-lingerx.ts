@@ -1,5 +1,16 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone), baseline b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
 
+export function crystalNameKey(raw: string) {
+  return raw
+    .trim()
+    .replace(
+      /^["'`\u2018\u2019\u201c\u201d\u300c\u300d\u300e\u300f\u300a\u300b]+|["'`\u2018\u2019\u201c\u201d\u300c\u300d\u300e\u300f\u300a\u300b]+$/gu,
+      "",
+    )
+    .trim()
+    .toLowerCase();
+}
+
 // Shared by the browser's live preview, the host's confirmation gate and the
 // background clerk. No Node primitives or privileged actions in this entry.
 export const CHECKLIST_SPECS = {
