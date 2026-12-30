@@ -482,7 +482,12 @@ function AppRow({
               : "text-muted-foreground",
         )}
       >
-        {t(runtimeStatusLabels[status])}
+        {t(
+          typeof status === "string" &&
+            Object.hasOwn(runtimeStatusLabels, status)
+            ? runtimeStatusLabels[status]
+            : runtimeStatusLabels.unknown,
+        )}
       </span>
     </li>
   );
