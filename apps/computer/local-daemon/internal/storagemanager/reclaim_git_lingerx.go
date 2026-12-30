@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -420,14 +421,21 @@ func resolveWindowsStatusAutoCRLFWithRunner(
 	if ctx != nil && ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	localSet, err := repoLocalAutoCRLFStateWithRunner(ctx, repoDir, configRunner, targetGOOS)
-	if err != nil {
-		return "", err
+	// Evaluate ALL enabled scopes (local, global, and system when not disabled
+	// by GIT_CONFIG_NOSYSTEM) without short-circuiting so an includeIf or
+	// malformed/unreadable config in any enabled scope always fails closed.
+	localSet, localErr := repoLocalAutoCRLFStateWithRunner(ctx, repoDir, configRunner, targetGOOS)
+	if localErr != nil {
+		return "", localErr
+	}
+	hostVal, hostErr := resolveHostGitAutoCRLFWithRunner(ctx, hostEnv, configRunner)
+	if hostErr != nil {
+		return "", hostErr
 	}
 	if localSet {
 		return "", nil
 	}
-	return resolveHostGitAutoCRLFWithRunner(ctx, hostEnv, configRunner)
+	return hostVal, nil
 }
 
 // parseExactGitAutoCRLFValue validates an explicit core.autocrlf value without
@@ -527,11 +535,17 @@ func isBenignLocalGitConfigStderr(stderr []byte, targetGOOS string) bool {
 }
 
 func isBareExitCode1(err error) bool {
-	// Require a bare *exec.ExitError (not a wrapped/joined error such as
-	// process.ErrCleanupUnconfirmed + *exec.ExitError) so process-reap or
-	// ownership failures always fail closed.
-	exitErr, ok := err.(*exec.ExitError)
-	return ok && exitErr.ExitCode() == 1
+	// Require a bare *exec.ExitError (rejecting wrapped/joined errors such as
+	// process.ErrCleanupUnconfirmed + *exec.ExitError) without using a direct
+	// error type assertion so errorlint stays clean with zero suppressions.
+	if err == nil || errors.Unwrap(err) != nil {
+		return false
+	}
+	if reflect.TypeOf(err) != reflect.TypeOf((*exec.ExitError)(nil)) {
+		return false
+	}
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
 }
 
 func parseGitNoSystemEnv(hostEnv []string) bool {
@@ -618,31 +632,45 @@ func resolveHostGitAutoCRLFWithRunner(ctx context.Context, hostEnv []string, con
 			"-c", "protocol.ext.allow=never",
 			"config", scope, "--includes", "--null", "--get-regexp", `^(core\.autocrlf$|includeif\.)`,
 		)
-		if runErr == nil {
-			return parseNullGitConfigAutoCRLF(stdout, true)
-		}
 		if cmdCtx.Err() != nil {
 			return "", false, cmdCtx.Err()
 		}
-		if isBareExitCode1(runErr) && strings.TrimSpace(string(stderr)) == "" {
+		if runErr == nil {
+			if strings.TrimSpace(string(stderr)) != "" {
+				return "", false, fmt.Errorf("unexpected stderr from %s git config query", scope)
+			}
+			parsed, matched, parseErr := parseNullGitConfigAutoCRLF(stdout, true)
+			if parseErr != nil {
+				return "", false, parseErr
+			}
+			if !matched {
+				return "", false, fmt.Errorf("unexpected empty match from %s git config query", scope)
+			}
+			return parsed, true, nil
+		}
+		if isBareExitCode1(runErr) && strings.TrimSpace(string(stderr)) == "" && len(stdout) == 0 {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("query %s core.autocrlf: %w", scope, runErr)
 	}
 
+	// Query BOTH global and enabled system scopes without short-circuiting so an
+	// includeIf or error in --system is never masked by an explicit --global value.
 	globalVal, globalFound, globalErr := queryScope("--global")
 	if globalErr != nil {
 		return "", globalErr
 	}
+	var systemVal string
+	var systemFound bool
+	if !parseGitNoSystemEnv(hostEnv) {
+		var systemErr error
+		systemVal, systemFound, systemErr = queryScope("--system")
+		if systemErr != nil {
+			return "", systemErr
+		}
+	}
 	if globalFound {
 		return globalVal, nil
-	}
-	if parseGitNoSystemEnv(hostEnv) {
-		return "", nil
-	}
-	systemVal, systemFound, systemErr := queryScope("--system")
-	if systemErr != nil {
-		return "", systemErr
 	}
 	if systemFound {
 		return systemVal, nil
@@ -650,14 +678,11 @@ func resolveHostGitAutoCRLFWithRunner(ctx context.Context, hostEnv []string, con
 	return "", nil
 }
 
-// repoLocalAutoCRLFState reports whether the repository's own local/worktree
-// git config defines a valid core.autocrlf (exit 0 with valid value -> true,
-// bare exit 1 with no disallowed stderr -> false). Invalid local values,
-// non-benign stderr, joined process-cleanup errors, or timeouts fail closed.
-func repoLocalAutoCRLFState(ctx context.Context, repoDir string) (localSet bool, err error) {
-	return repoLocalAutoCRLFStateWithRunner(ctx, repoDir, defaultReclaimGitConfigRunner, runtime.GOOS)
-}
-
+// repoLocalAutoCRLFStateWithRunner reports whether the repository's own
+// local/worktree git config defines a valid core.autocrlf (exit 0 with valid
+// matched value and allowed stderr -> true, bare exit 1 with empty stdout and
+// allowed stderr -> false). Any includeIf, invalid local value, unexpected
+// stderr, joined process-cleanup error, or timeout fails closed.
 func repoLocalAutoCRLFStateWithRunner(
 	ctx context.Context,
 	repoDir string,
@@ -691,10 +716,16 @@ func repoLocalAutoCRLFStateWithRunner(
 		"-c", "core.sshCommand=false",
 		"-c", "credential.helper=",
 		"-c", "protocol.ext.allow=never",
-		"config", "--includes", "--null", "--get-regexp", `^core\.autocrlf$`,
+		"config", "--includes", "--null", "--get-regexp", `^(core\.autocrlf$|includeif\.)`,
 	)
+	if cmdCtx.Err() != nil {
+		return false, cmdCtx.Err()
+	}
 	if runErr == nil {
-		_, found, parseErr := parseNullGitConfigAutoCRLF(stdout, false)
+		if !isBenignLocalGitConfigStderr(stderr, targetGOOS) {
+			return false, errors.New("unexpected stderr from repo-local git config query")
+		}
+		_, found, parseErr := parseNullGitConfigAutoCRLF(stdout, true)
 		if parseErr != nil {
 			return false, fmt.Errorf("invalid repo-local core.autocrlf: %w", parseErr)
 		}
@@ -703,10 +734,7 @@ func repoLocalAutoCRLFStateWithRunner(
 		}
 		return true, nil
 	}
-	if cmdCtx.Err() != nil {
-		return false, cmdCtx.Err()
-	}
-	if isBareExitCode1(runErr) && isBenignLocalGitConfigStderr(stderr, targetGOOS) {
+	if isBareExitCode1(runErr) && isBenignLocalGitConfigStderr(stderr, targetGOOS) && len(stdout) == 0 {
 		return false, nil
 	}
 	return false, fmt.Errorf("query repo-local core.autocrlf: %w", runErr)

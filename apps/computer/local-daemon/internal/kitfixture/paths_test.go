@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -188,6 +189,17 @@ func findHostPython3Independently() string {
 	return ""
 }
 
+func isBareExitCode1ForTest(err error) bool {
+	if err == nil || errors.Unwrap(err) != nil {
+		return false
+	}
+	if reflect.TypeOf(err) != reflect.TypeOf((*exec.ExitError)(nil)) {
+		return false
+	}
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
 func TestProbePythonExecutableRejectsPython2UnderPythonOptimize(t *testing.T) {
 	if strings.Contains(pythonProbeScript, "assert") {
 		t.Fatalf("pythonProbeScript must not use assert (stripped by PYTHONOPTIMIZE=1): %q", pythonProbeScript)
@@ -199,16 +211,19 @@ func TestProbePythonExecutableRejectsPython2UnderPythonOptimize(t *testing.T) {
 	}
 
 	// Simulate Python 2 sys.version_info under PYTHONOPTIMIZE=1 against the real probe snippet
-	// and assert explicit exit code 1 (not a generic launch error).
+	// and assert a bare *exec.ExitError with exit code 1 (not a joined cleanup/launch error).
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	py2Sim := "import sys; sys.version_info = (2, 7, 18); " + pythonProbeScript
 	cmd := exec.CommandContext(ctx, python, "-c", py2Sim)
 	cmd.Env = append(os.Environ(), "PYTHONOPTIMIZE=1")
 	runErr := process.Run(ctx, cmd, 250*time.Millisecond)
-	var exitErr *exec.ExitError
-	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 {
-		t.Fatalf("expected explicit exit code 1 rejecting Python 2 under PYTHONOPTIMIZE=1, got %v", runErr)
+	if !isBareExitCode1ForTest(runErr) {
+		t.Fatalf("expected bare exit code 1 rejecting Python 2 under PYTHONOPTIMIZE=1, got %T %v", runErr, runErr)
+	}
+	// Counter-example: a joined error containing exit 1 must NOT pass bare-exit-1 classification.
+	if isBareExitCode1ForTest(errors.Join(runErr, errors.New("cleanup unconfirmed"))) {
+		t.Fatal("joined error wrapping exit 1 must not be treated as a bare exit 1")
 	}
 
 	// Real Python 3 must still pass with PYTHONOPTIMIZE=1.
@@ -286,6 +301,24 @@ func TestFindPythonCandidatesSkipsRelativePathEntries(t *testing.T) {
 	}
 }
 
+type doneObservingContext struct {
+	context.Context
+	once     sync.Once
+	observed chan struct{}
+}
+
+func newDoneObservingContext(parent context.Context) *doneObservingContext {
+	return &doneObservingContext{
+		Context:  parent,
+		observed: make(chan struct{}),
+	}
+}
+
+func (c *doneObservingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
 func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFailures(t *testing.T) {
 	t.Run("coalesces_concurrent_probes", func(t *testing.T) {
 		cand := filepath.Join(t.TempDir(), "coalesce-python.exe")
@@ -293,6 +326,9 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 		var calls atomic.Int32
 		started := make(chan struct{}, 1)
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unblock()
 
 		probeFn := func(string) (string, error) {
 			if calls.Add(1) == 1 {
@@ -306,16 +342,29 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 		var wg sync.WaitGroup
 		results := make([]string, workers)
 		errs := make([]error, workers)
-		for i := range workers {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				results[idx], errs[idx] = resolvePythonExecutableWith(context.Background(), cand, probeFn)
-			}(i)
-		}
+		// Launch leader first, then wait deterministically until all 15 waiters
+		// have entered the inFlight select via doneObservingContext.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[0], errs[0] = resolvePythonExecutableWith(context.Background(), cand, probeFn)
+		}()
 		<-started
-		time.Sleep(25 * time.Millisecond)
-		close(release)
+
+		waiterCtxs := make([]*doneObservingContext, workers-1)
+		for i := 1; i < workers; i++ {
+			obs := newDoneObservingContext(context.Background())
+			waiterCtxs[i-1] = obs
+			wg.Add(1)
+			go func(idx int, wCtx context.Context) {
+				defer wg.Done()
+				results[idx], errs[idx] = resolvePythonExecutableWith(wCtx, cand, probeFn)
+			}(i, obs)
+		}
+		for _, obs := range waiterCtxs {
+			<-obs.observed
+		}
+		unblock()
 		wg.Wait()
 
 		if gotCalls := calls.Load(); gotCalls != 1 {
@@ -359,6 +408,9 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 		want := filepath.Join(t.TempDir(), "recovered-python.exe")
 		started := make(chan struct{})
 		releasePanic := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releasePanic) }) }
+		defer unblock()
 		leaderDone := make(chan any, 1)
 
 		go func() {
@@ -373,15 +425,16 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 		}()
 		<-started
 
+		waiterObs := newDoneObservingContext(context.Background())
 		waiterErr := make(chan error, 1)
 		go func() {
-			_, err := resolvePythonExecutableWith(context.Background(), cand, func(string) (string, error) {
+			_, err := resolvePythonExecutableWith(waiterObs, cand, func(string) (string, error) {
 				return want, nil
 			})
 			waiterErr <- err
 		}()
-		time.Sleep(25 * time.Millisecond)
-		close(releasePanic)
+		<-waiterObs.observed
+		unblock()
 
 		if rec := <-leaderDone; rec == nil {
 			t.Fatal("expected leader panic to propagate")
@@ -409,6 +462,9 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 		want := filepath.Join(t.TempDir(), "shared-probe-python.exe")
 		started := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unblock()
 		leaderRes := make(chan struct {
 			got string
 			err error
@@ -428,15 +484,17 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 		<-started
 
 		waiterCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		waiterObs := newDoneObservingContext(waiterCtx)
 		waiterDone := make(chan error, 1)
 		go func() {
-			_, err := resolvePythonExecutableWith(waiterCtx, cand, func(string) (string, error) {
+			_, err := resolvePythonExecutableWith(waiterObs, cand, func(string) (string, error) {
 				t.Error("waiter must coalesce onto in-flight probe, not start a new one")
 				return "", nil
 			})
 			waiterDone <- err
 		}()
-		time.Sleep(25 * time.Millisecond)
+		<-waiterObs.observed
 		cancel()
 
 		select {
@@ -448,7 +506,7 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 			t.Fatal("canceled waiter did not unblock promptly")
 		}
 
-		close(release)
+		unblock()
 		res := <-leaderRes
 		if res.err != nil || res.got != want {
 			t.Fatalf("shared leader probe failed after waiter canceled: (%q, %v)", res.got, res.err)
