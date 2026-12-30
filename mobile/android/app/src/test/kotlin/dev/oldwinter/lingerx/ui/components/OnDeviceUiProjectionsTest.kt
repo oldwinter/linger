@@ -246,6 +246,12 @@ class OnDeviceUiProjectionsTest {
             "ondevice_engram_preflight_title_simple",
             "ondevice_engram_active_simple",
             "ondevice_engram_upgrade_simple",
+            // Item 1666 infer_pack_base_arm64 missing-pack & API 29 Simple-mode keys
+            "ondevice_hw_api_below_simple_notice",
+            "ondevice_launch_preflight_api_title",
+            "ondevice_model_needs_pack_badge_simple",
+            "ondevice_pack_missing_simple_title",
+            "ondevice_pack_missing_simple_body",
         )
 
         // Ensure all forbidden geek jargon tokens are caught by Simple-mode guard.
@@ -2105,5 +2111,156 @@ class OnDeviceUiProjectionsTest {
             )
             assertTrue(guidance.needsUpgrade)
         }
+    }
+
+    @Test
+    fun `projectLaunchPreflight blocks uninstalled infer_pack_base_arm64 for Spark 4B, MiniCPM-V, imported GGUF, and MoE models`() {
+        val dimensity9500 = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(6),
+            socModel = "MT6993",
+            isMediaTek = true,
+            isDimensityFlagship = true,
+            dimensityTier = "9500",
+            vulkanSupported = true,
+            hasSme2 = true,
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val api28Phone = dimensity9500.copy(
+            androidApiLevel = 28,
+            supportsFastGgmlEngine = false,
+        )
+        val notInstalledPack = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        val readyPackV030 = notInstalledPack.copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+            installedSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        val readyPackV010 = readyPackV030.copy(engineVersion = "0.1.0")
+
+        val spark4b = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+        val miniCpmV = OnDeviceModelCatalog.findById("minicpm-v-4.7-1b-q4km")!!
+        val miniCpm5 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.MINICPM5_15B_Q4_ID)!!
+        val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val liteRt = OnDeviceModelCatalog.findById("qwen3-1.7b")!!
+        val importedGguf = OnDeviceModelSpec(
+            id = "imported_custom_gguf",
+            displayName = "Custom Local 4B",
+            family = "Local GGUF",
+            fileName = "custom-4b-q4.gguf",
+            expectedSizeBytes = 2_500_000_000L,
+            estimatedRamMb = 3_000,
+            defaultContextTokens = 8192,
+            quantization = "GGUF",
+            tier = ModelTierBadge.IMPORTED,
+            isImported = true,
+            engineFamily = OnDeviceEngineFamily.AUTO,
+            artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+        )
+
+        // 1. Any LingerFast / GGUF model MUST be hard-blocked when infer_pack_base_arm64 is NOT_INSTALLED.
+        for (ggmlSpec in listOf(spark4b, miniCpmV, importedGguf, miniCpm5, qwen4)) {
+            val missingProj = OnDeviceUiProjections.projectLaunchPreflight(
+                spec = ggmlSpec,
+                hardware = dimensity9500,
+                inferPack = notInstalledPack,
+            )
+            assertFalse("${ggmlSpec.id} must NOT be allowed while infer_pack_base_arm64 is uninstalled", missingProj.allowed)
+            assertTrue("${ggmlSpec.id} must open LaunchPreflightSheet when pack is missing", missingProj.requiresConfirmation)
+            assertTrue("${ggmlSpec.id} must set missingInferPackBase=true", missingProj.missingInferPackBase)
+            assertFalse("${ggmlSpec.id} must not set needsInferPackUpgrade when pack is not installed", missingProj.needsInferPackUpgrade)
+            assertFalse(missingProj.unsupportedApiForFastGgml)
+            assertNotNull(missingProj.inferPackGuidance)
+        }
+
+        // 2. Once infer_pack_base_arm64 v0.3.0 is READY and RAM is healthy, Spark 4B loads directly with no confirmation sheet.
+        val sparkReady = OnDeviceUiProjections.projectLaunchPreflight(
+            spec = spark4b,
+            hardware = dimensity9500,
+            inferPack = readyPackV030,
+        )
+        assertTrue(sparkReady.allowed)
+        assertFalse(sparkReady.requiresConfirmation)
+        assertFalse(sparkReady.missingInferPackBase)
+        assertFalse(sparkReady.needsInferPackUpgrade)
+
+        // 3. Phase 1 Spark 4B still runs on v0.1.0, whereas Phase 2 MoE flags needsInferPackUpgrade (not missingInferPackBase).
+        val sparkV010 = OnDeviceUiProjections.projectLaunchPreflight(spark4b, dimensity9500, readyPackV010)
+        assertTrue(sparkV010.allowed)
+        assertFalse(sparkV010.missingInferPackBase)
+        assertFalse(sparkV010.needsInferPackUpgrade)
+
+        val moeV010 = OnDeviceUiProjections.projectLaunchPreflight(miniCpm5, dimensity9500, readyPackV010)
+        assertTrue(moeV010.allowed)
+        assertFalse(moeV010.missingInferPackBase)
+        assertTrue(moeV010.needsInferPackUpgrade)
+
+        // 4. API < 29 blocks LingerFast models cleanly with unsupportedApiForFastGgml=true (and not missingInferPackBase).
+        val sparkApi28 = OnDeviceUiProjections.projectLaunchPreflight(spark4b, api28Phone, notInstalledPack)
+        assertFalse(sparkApi28.allowed)
+        assertTrue(sparkApi28.requiresConfirmation)
+        assertTrue(sparkApi28.unsupportedApiForFastGgml)
+        assertFalse(sparkApi28.missingInferPackBase)
+
+        // 5. LiteRT-LM models remain completely unaffected by infer_pack_base_arm64 status.
+        val liteRtProj = OnDeviceUiProjections.projectLaunchPreflight(liteRt, dimensity9500, notInstalledPack)
+        assertTrue(liteRtProj.allowed)
+        assertFalse(liteRtProj.missingInferPackBase)
+        assertFalse(liteRtProj.unsupportedApiForFastGgml)
+        assertNull(liteRtProj.inferPackGuidance)
+    }
+
+    @Test
+    fun `resolveInferPackBannerMode uses MISSING_INSTALL for NOT_INSTALLED and UPGRADE_EXISTING only for outdated installed packs`() {
+        val hw = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(6),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val notInstalled = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        val missingGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, notInstalled)
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL,
+            OnDeviceUiProjections.resolveInferPackBannerMode(missingGuidance),
+        )
+
+        val permissionRequired = notInstalled.copy(phase = NativePackPhase.PERMISSION_REQUIRED)
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL,
+            OnDeviceUiProjections.resolveInferPackBannerMode(
+                OnDeviceUiProjections.projectInferPackGuidance(hw, permissionRequired),
+            ),
+        )
+
+        val downloadingInitial = notInstalled.copy(phase = NativePackPhase.DOWNLOADING)
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL,
+            OnDeviceUiProjections.resolveInferPackBannerMode(
+                OnDeviceUiProjections.projectInferPackGuidance(hw, downloadingInitial),
+            ),
+        )
+
+        val outdatedSplit = notInstalled.copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.1.0",
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING,
+            OnDeviceUiProjections.resolveInferPackBannerMode(
+                OnDeviceUiProjections.projectInferPackGuidance(hw, outdatedSplit),
+            ),
+        )
+
+        val outdatedBundled = outdatedSplit.copy(installSource = NativePackInstallSource.BUNDLED)
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE,
+            OnDeviceUiProjections.resolveInferPackBannerMode(
+                OnDeviceUiProjections.projectInferPackGuidance(hw, outdatedBundled),
+            ),
+        )
     }
 }

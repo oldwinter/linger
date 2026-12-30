@@ -24,6 +24,7 @@ import dev.oldwinter.lingerx.ondevice.ModelArtifactFormat
 import dev.oldwinter.lingerx.ondevice.ModelArtifactRole
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
 import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
+import dev.oldwinter.lingerx.ondevice.OnDeviceEngineRouter
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
@@ -131,6 +132,18 @@ object OnDeviceUiProjections {
         ACTION_REQUIRED,
         ERROR,
         UNSUPPORTED,
+    }
+
+    enum class InferPackBannerMode {
+        BUNDLED_APP_UPDATE,
+        UPGRADE_EXISTING,
+        MISSING_INSTALL,
+    }
+
+    fun resolveInferPackBannerMode(guidance: InferPackGuidanceProjection): InferPackBannerMode = when {
+        guidance.requiresAppPackageUpdate -> InferPackBannerMode.BUNDLED_APP_UPDATE
+        guidance.needsUpgrade -> InferPackBannerMode.UPGRADE_EXISTING
+        else -> InferPackBannerMode.MISSING_INSTALL
     }
 
     enum class InferPackUpgradeTriggerAction {
@@ -1308,6 +1321,8 @@ object OnDeviceUiProjections {
         val isElasticMoeCurrentlyLoaded: Boolean,
         val recommendedAlternativeModelId: String?,
         val engramOffload: EngramOffloadProjection = EngramOffloadProjection(),
+        val missingInferPackBase: Boolean = false,
+        val unsupportedApiForFastGgml: Boolean = false,
     )
 
     /**
@@ -1789,14 +1804,23 @@ object OnDeviceUiProjections {
                 spec.estimatedRamMb > 0 &&
                 availRamMb < (spec.estimatedRamMb * 0.85).toLong()
             )
-        val packGuidance = if (spec.engineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML) {
+        val isFastGgml = OnDeviceEngineRouter.resolveEngineFamily(spec) == OnDeviceEngineFamily.LINGER_FAST_GGML
+        val packGuidance = if (isFastGgml) {
             projectInferPackGuidance(hardware, inferPack)
         } else {
             null
         }
-        val needsPackUpgrade = packGuidance?.needsInstallOrUpgradeForPhase2Moe == true &&
+        val apiUnsupported = isFastGgml && (
+            hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
+                (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0) ||
+                inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE
+            )
+        val missingInferPack = isFastGgml && !apiUnsupported && !inferPack.isReady
+        val needsPackUpgrade = packGuidance != null &&
+            inferPack.isReady &&
+            packGuidance.needsUpgrade &&
             isPhase2MoeFlagshipSpec(spec)
-        val allowed = !blockedBy8Gb && !blockedByQ2
+        val allowed = !blockedBy8Gb && !blockedByQ2 && !missingInferPack && !apiUnsupported
         val recAlt = when {
             blockedBy8Gb -> OnDeviceModelCatalog.SPARK_X2_6_4B_ID
             is35b -> OnDeviceModelCatalog.MINICPM5_15B_Q4_ID
@@ -1821,6 +1845,8 @@ object OnDeviceUiProjections {
             isElasticMoeCurrentlyLoaded = isElasticMoeCurrentlyLoaded,
             recommendedAlternativeModelId = recAlt,
             engramOffload = projectEngramOffload(spec, inferPack),
+            missingInferPackBase = missingInferPack,
+            unsupportedApiForFastGgml = apiUnsupported,
         )
     }
 

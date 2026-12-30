@@ -225,6 +225,7 @@
     <string name="ondevice_hw_pack_retry_btn">重试</string>
     <string name="ondevice_hw_vulkan_fallback_notice">当前机型已启用 Vulkan 安全回退，推理将走 CPU 加速以确保稳定。</string>
     <string name="ondevice_hw_api_below_notice">加速原生引擎包需要 Android 10+（API 29），当前机型仍可使用 LiteRT-LM 通道。</string>
+    <string name="ondevice_hw_api_below_simple_notice">此模型需要 Android 10 及以上系统，请改选本机兼容的其他模型。</string>
     <string name="ondevice_hw_thermal_nominal">凉爽</string>
     <string name="ondevice_hw_thermal_warm">微热</string>
     <string name="ondevice_hw_thermal_throttled">过热</string>
@@ -431,6 +432,9 @@
     <string name="ondevice_launch_preflight_ufs_untested_simple">尚未检测存储速度，仍可继续加载使用。</string>
     <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s（%2$d MB/s）</string>
     <string name="ondevice_launch_preflight_ufs_untested_expert">闪存读速：尚未测速（建议先测速以评估流式读速预期）</string>
+    <string name="ondevice_launch_preflight_api_title">系统版本</string>
+    <string name="ondevice_model_needs_pack_badge_simple">需先安装加速组件</string>
+    <string name="ondevice_model_needs_pack_badge_expert">需安装 %1$s</string>
     <string name="ondevice_launch_preflight_continue_btn">知情并继续加载</string>
     <string name="ondevice_launch_preflight_free_cache_simple">先释放当前模型内存</string>
     <string name="ondevice_launch_preflight_free_cache_expert">释放缓存 / 卸载当前模型</string>
@@ -453,6 +457,11 @@
     <string name="ondevice_pack_sig_pending_fmt">安装时校验 %1$d KB 页对齐与签名</string>
     <string name="ondevice_pack_missing_moe_simple">启用离线加速组件后，即可更流畅地运行大型离线模型。</string>
     <string name="ondevice_pack_missing_moe_expert">运行二期 MoE 模型需安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
+    <string name="ondevice_pack_missing_simple_title">需要安装离线加速组件</string>
+    <string name="ondevice_pack_missing_simple_body">安装离线加速组件后，即可在手机上加载并运行本机离线模型。</string>
+    <string name="ondevice_pack_missing_expert_title">需要安装加速引擎包</string>
+    <string name="ondevice_pack_missing_expert_body">运行 LingerFast（GGUF）本机模型需先安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
+    <string name="ondevice_pack_installing_expert_busy">正在安装 %1$s v%2$s…</string>
 
     <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
     <string name="ondevice_hud_simple_memory_protected">已自动释放部分缓存 · 保持手机流畅</string>

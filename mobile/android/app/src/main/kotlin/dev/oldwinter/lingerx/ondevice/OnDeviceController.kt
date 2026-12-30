@@ -8,6 +8,7 @@ import dev.oldwinter.lingerx.core.NativePackManager
 import dev.oldwinter.lingerx.core.NativePackSpec
 import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +52,10 @@ class OnDeviceController internal constructor(
     private val onShowToast: (message: String, isError: Boolean) -> Unit,
     @Suppress("UNUSED_PARAMETER") token: OnDeviceControllerInternalToken,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val inferPackReadyProvider: (() -> Boolean)? =
+        nativePackManager?.let { mgr -> { mgr.isReady(NativePackId.INFER_PACK_BASE_ARM64) } },
+    private val inferPackStateFlowProvider: (() -> StateFlow<NativePackUiState>)? =
+        nativePackManager?.let { mgr -> { mgr.stateFlow(NativePackId.INFER_PACK_BASE_ARM64) } },
 ) : Closeable {
 
     constructor(
@@ -203,7 +208,8 @@ class OnDeviceController internal constructor(
             importedModels = imported,
             downloads = downloadMap,
             totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-            inferPack = nativePackManager?.currentState(NativePackId.INFER_PACK_BASE_ARM64)
+            inferPack = inferPackStateFlowProvider?.invoke()?.value
+                ?: nativePackManager?.currentState(NativePackId.INFER_PACK_BASE_ARM64)
                 ?: NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64),
             hexagonPack = nativePackManager?.currentState(NativePackId.INFER_PACK_HEXAGON_ARM64)
                 ?: NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64),
@@ -219,12 +225,36 @@ class OnDeviceController internal constructor(
     }
 
     private fun observeNativePackStates() {
-        val packMgr = nativePackManager ?: return
-        scope.launch {
-            packMgr.stateFlow(NativePackId.INFER_PACK_BASE_ARM64).collect { packState ->
-                _state.update { it.copy(inferPack = packState) }
+        val inferFlow = inferPackStateFlowProvider?.invoke()
+            ?: nativePackManager?.stateFlow(NativePackId.INFER_PACK_BASE_ARM64)
+        if (inferFlow != null) {
+            scope.launch {
+                var prevInferReady = _state.value.inferPack.isReady
+                inferFlow.collect { packState ->
+                    val becameReady = packState.isReady && !prevInferReady
+                    _state.update { st ->
+                        if (becameReady) {
+                            st.copy(
+                                inferPack = packState,
+                                enginePhase = if (st.enginePhase == EngineRuntimePhase.ERROR) {
+                                    if (st.loadedModelId != null) EngineRuntimePhase.READY else EngineRuntimePhase.UNLOADED
+                                } else {
+                                    st.enginePhase
+                                },
+                                engineError = null,
+                            )
+                        } else {
+                            st.copy(inferPack = packState)
+                        }
+                    }
+                    if (becameReady) {
+                        refreshHardwareAndDisk()
+                    }
+                    prevInferReady = packState.isReady
+                }
             }
         }
+        val packMgr = nativePackManager ?: return
         scope.launch {
             var prevHexReady = _state.value.hexagonPack.isReady
             packMgr.stateFlow(NativePackId.INFER_PACK_HEXAGON_ARM64).collect { packState ->
@@ -828,8 +858,32 @@ class OnDeviceController internal constructor(
                     engineError = msg,
                 )
             }
-            onShowToast(msg, true)
             return false
+        }
+        val targetEngineFamily = OnDeviceEngineRouter.resolveEngineFamily(bundle.spec, bundle.primaryFile)
+        if (targetEngineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML) {
+            val apiUnsupported = hw.androidApiLevel in 1 until LingerInferNative.MIN_ANDROID_API ||
+                (!hw.supportsFastGgmlEngine && hw.androidApiLevel > 0)
+            if (apiUnsupported) {
+                val msg = "Linger Fast GGML engine requires Android 10 (API ${LingerInferNative.MIN_ANDROID_API}) or higher."
+                _state.update {
+                    it.copy(
+                        enginePhase = EngineRuntimePhase.ERROR,
+                        engineError = msg,
+                    )
+                }
+                return false
+            }
+            val inferPackReady = inferPackReadyProvider?.invoke() ?: true
+            if (!inferPackReady) {
+                _state.update {
+                    it.copy(
+                        enginePhase = EngineRuntimePhase.ERROR,
+                        engineError = LingerInferNative.MISSING_INFER_PACK_MESSAGE,
+                    )
+                }
+                return false
+            }
         }
         if (!launchPreflight.ufsAdvisory.isNullOrBlank()) {
             _state.update { it.copy(statusNotice = launchPreflight.ufsAdvisory) }
@@ -872,16 +926,21 @@ class OnDeviceController internal constructor(
             }
             true
         } catch (t: Throwable) {
+            val rawMsg = t.message
+            val safeMsg = if (LingerInferNative.looksLikeMissingNativeLibraryError(rawMsg)) {
+                LingerInferNative.MISSING_INFER_PACK_MESSAGE
+            } else {
+                rawMsg?.takeIf { it.isNotBlank() } ?: "Failed to load on-device model"
+            }
             _state.update {
                 it.copy(
                     enginePhase = EngineRuntimePhase.ERROR,
                     loadedModelId = null,
                     activeEngineFamily = null,
                     activeBackendLabel = "",
-                    engineError = t.message ?: "Failed to load on-device model",
+                    engineError = safeMsg,
                 )
             }
-            onShowToast(t.message ?: "Failed to load on-device model", true)
             false
         }
     }

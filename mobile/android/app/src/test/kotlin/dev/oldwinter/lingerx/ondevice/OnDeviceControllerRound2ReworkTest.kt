@@ -1,6 +1,12 @@
 package dev.oldwinter.lingerx.ondevice
 
 import androidx.work.NetworkType
+import dev.oldwinter.lingerx.core.INFER_PACK_BASE_PINNED_ENGINE_VERSION
+import dev.oldwinter.lingerx.core.NativePackInstallSource
+import dev.oldwinter.lingerx.core.NativePackPhase
+import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -9,12 +15,15 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -769,6 +778,194 @@ class OnDeviceControllerRound2ReworkTest {
             ModelDownloadServiceBus.emit(storage.currentDownloadState(spec))
             assertEquals(DownloadPhase.NOT_DOWNLOADED, controller.state.value.downloads[spec.id]?.phase)
             assertEquals(0L, controller.state.value.downloads[spec.id]?.downloadedBytes)
+        } finally {
+            ModelDownloadServiceBus.clearStateForTesting()
+            scope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `loadModel blocks uninstalled infer_pack_base_arm64 without dlopen or duplicate toast, and clears error on pack ready`() = runBlocking {
+        val root = Files.createTempDirectory("linger-infer-pack-gate").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = LocalChatStore(root)
+            val storage = OnDeviceModelStorage(File(root, "models"), availableStorageProvider = { gib(40) })
+            val importedFile = File(root, "Spark-X2.6-4B-Q4_K_M.gguf").apply {
+                writeBytes(ByteArray(2048) { 0x42 })
+            }
+            val importedSpark = OnDeviceModelSpec(
+                id = "imported_spark_test",
+                displayName = "Spark-X2.6-4B Q4_K_M",
+                family = "Spark 2.5",
+                fileName = importedFile.name,
+                expectedSizeBytes = importedFile.length(),
+                estimatedRamMb = 3800,
+                defaultContextTokens = 8192,
+                quantization = "Q4_K_M",
+                tier = ModelTierBadge.IMPORTED,
+                isImported = true,
+                localPathOverride = importedFile.absolutePath,
+                engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+            )
+            store.saveImportedModels(listOf(importedSpark))
+
+            val inferPackFlow = MutableStateFlow(NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64))
+            val hwProbeCount = AtomicInteger(0)
+            val hwRef = AtomicReference(
+                DeviceHardwareProfile(
+                    totalRamBytes = gib(12),
+                    availableRamBytes = gib(3),
+                    socModel = "MT6993",
+                    isMediaTek = true,
+                    dimensityTier = "9500",
+                    androidApiLevel = 35,
+                    supportsFastGgmlEngine = true,
+                ),
+            )
+            val engineLoadCalls = AtomicInteger(0)
+            val engineShouldThrowRawDlopen = AtomicBoolean(false)
+            val toasts = CopyOnWriteArrayList<Pair<String, Boolean>>()
+
+            val fakeEngine = object : OnDeviceInferenceEngine {
+                override val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML
+                override val loadedModelId: String? = null
+                override val loadedModelName: String? = null
+                override val activeBackendLabel: String = ""
+                override suspend fun loadModel(
+                    spec: OnDeviceModelSpec,
+                    modelFile: File,
+                    accelerator: AcceleratorPreference,
+                    maxContextTokens: Int,
+                    cpuThreads: Int,
+                ): EngineLoadResult = loadBundle(EngineModelBundle(spec, modelFile), EngineLoadOptions())
+
+                override suspend fun loadBundle(
+                    bundle: EngineModelBundle,
+                    options: EngineLoadOptions,
+                ): EngineLoadResult {
+                    engineLoadCalls.incrementAndGet()
+                    if (engineShouldThrowRawDlopen.get()) {
+                        throw IllegalStateException("dlopen failed: library \"liblinger_infer_jni.so\" not found")
+                    }
+                    return EngineLoadResult(
+                        modelId = bundle.spec.id,
+                        modelName = bundle.spec.displayName,
+                        activeBackendLabel = "Vulkan (Immortalis)",
+                        usedFallbackCpu = false,
+                        initMs = 12L,
+                        engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                    )
+                }
+
+                override suspend fun generateChatTurn(
+                    sessionId: String,
+                    historyBeforePrompt: List<LocalChatMessage>,
+                    userPrompt: String,
+                    systemInstruction: String,
+                    enableThinking: Boolean,
+                    enableLocalTools: Boolean,
+                    callbacks: GenerationChunkCallbacks,
+                ): LocalInferenceMetrics = LocalInferenceMetrics()
+
+                override suspend fun generateStatelessCompletion(
+                    messages: List<Pair<String, String>>,
+                    temperature: Double?,
+                    maxTokens: Int?,
+                    onDelta: (String) -> Unit,
+                ): LocalInferenceMetrics = LocalInferenceMetrics()
+
+                override fun cancelActiveGeneration() = Unit
+                override fun resetConversation(sessionId: String?) = Unit
+                override suspend fun unload() = Unit
+                override fun handleTrimMemory(level: Int) = Unit
+                override fun close() = Unit
+            }
+
+            val controller = OnDeviceController(
+                appContext = null,
+                scope = scope,
+                store = store,
+                storage = storage,
+                nativePackManager = null,
+                hardwareProvider = {
+                    hwProbeCount.incrementAndGet()
+                    hwRef.get()
+                },
+                desktopNotesProvider = { emptyList() },
+                engineOverride = fakeEngine,
+                openAiClient = LocalOpenAiLoopbackClient(),
+                piClient = PhonePiBridgeClient(),
+                downloadDispatcher = RecordingDispatcher(),
+                isMeteredNetworkProvider = { false },
+                onShowToast = { msg, err -> toasts += msg to err },
+                token = OnDeviceControllerInternalToken,
+                ioDispatcher = Dispatchers.Unconfined,
+                inferPackReadyProvider = { inferPackFlow.value.isReady },
+                inferPackStateFlowProvider = { inferPackFlow },
+            )
+
+            // 1. Missing infer_pack_base_arm64 blocks BEFORE engine.loadBundle (zero dlopen) and emits zero bottom toast!
+            controller.loadModel(importedSpark.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.enginePhase != EngineRuntimePhase.ERROR) {
+                    delay(10L)
+                }
+            }
+            assertEquals("Engine must NOT be invoked while infer_pack_base_arm64 is missing", 0, engineLoadCalls.get())
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, controller.state.value.engineError)
+            assertFalse(controller.state.value.engineError.orEmpty().contains("dlopen"))
+            assertTrue("Must not emit duplicate bottom toast when engineError is set inline", toasts.isEmpty())
+
+            // 2. When inferPack transitions NOT_INSTALLED -> READY, stale engineError clears AND hardware re-probes.
+            val probesBeforeReady = hwProbeCount.get()
+            inferPackFlow.value = inferPackFlow.value.copy(
+                phase = NativePackPhase.READY,
+                installSource = NativePackInstallSource.SPLIT_INSTALLED,
+                engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+            )
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError != null || hwProbeCount.get() <= probesBeforeReady) {
+                    delay(10L)
+                }
+            }
+            assertNull("Stale engineError must clear when infer_pack_base_arm64 becomes READY", controller.state.value.engineError)
+            assertEquals(EngineRuntimePhase.UNLOADED, controller.state.value.enginePhase)
+            assertTrue("Hardware probe must refresh when infer_pack_base_arm64 becomes READY", hwProbeCount.get() > probesBeforeReady)
+
+            // 3. Defense-in-depth: if engine throws raw dlopen failure, sanitize error and still emit zero bottom toast.
+            engineShouldThrowRawDlopen.set(true)
+            controller.loadModel(importedSpark.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.enginePhase != EngineRuntimePhase.ERROR) {
+                    delay(10L)
+                }
+            }
+            assertEquals(1, engineLoadCalls.get())
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, controller.state.value.engineError)
+            assertTrue("Engine load failure must not emit duplicate bottom toast", toasts.isEmpty())
+
+            // 4. API < 29 blocks BEFORE engine.loadBundle without emitting a duplicate bottom toast.
+            engineShouldThrowRawDlopen.set(false)
+            hwRef.set(hwRef.get().copy(androidApiLevel = 28, supportsFastGgmlEngine = false))
+            controller.refreshHardwareAndDisk()
+            withTimeout(2_000L) {
+                while (controller.state.value.hardware.androidApiLevel != 28) {
+                    delay(10L)
+                }
+            }
+            controller.loadModel(importedSpark.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError?.contains("API 29") != true) {
+                    delay(10L)
+                }
+            }
+            assertEquals("API 28 must block before invoking engine", 1, engineLoadCalls.get())
+            assertTrue(toasts.isEmpty())
+
+            controller.close()
         } finally {
             ModelDownloadServiceBus.clearStateForTesting()
             scope.cancel()

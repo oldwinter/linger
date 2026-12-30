@@ -1,7 +1,9 @@
 package dev.oldwinter.lingerx.ondevice.nativebridge
 
 import android.os.Build
+import android.util.Log
 import java.io.File
+import java.util.Locale
 
 /**
  * Result of attempting to load `liblinger_infer_jni.so` (and its dependency `liblinger_infer.so`).
@@ -49,6 +51,14 @@ object LingerInferNative {
     const val SPECULATIVE_MTP: Int = 4
     const val SPECULATIVE_DFLASH2: Int = 5
 
+    private const val LOG_TAG: String = "LingerInferNative"
+
+    const val MISSING_INFER_PACK_MESSAGE: String =
+        "Native acceleration engine pack (infer_pack_base_arm64) is not installed. Install it from the Hardware Health card first."
+
+    const val FAILED_INFER_PACK_LOAD_MESSAGE: String =
+        "Native acceleration engine pack (infer_pack_base_arm64) failed to initialize. Reinstall the engine pack and try again."
+
     @Volatile
     private var loaded: Boolean = false
 
@@ -58,6 +68,20 @@ object LingerInferNative {
     private val loadLock = Any()
 
     fun isSdkSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= MIN_ANDROID_API
+
+    internal fun looksLikeMissingNativeLibraryError(raw: String?): Boolean {
+        val text = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (text.isEmpty()) return false
+        return text.contains("liblinger_infer") ||
+            text.contains("linger_infer") ||
+            text.contains("dlopen failed") ||
+            text.contains("not found")
+    }
+
+    internal fun sanitizeLoadFailureMessage(raw: String?): String = when {
+        raw.isNullOrBlank() || looksLikeMissingNativeLibraryError(raw) -> MISSING_INFER_PACK_MESSAGE
+        else -> FAILED_INFER_PACK_LOAD_MESSAGE
+    }
 
     /**
      * Loads `liblinger_infer_jni.so` safely on Android 10+ (API 29+).
@@ -91,20 +115,24 @@ object LingerInferNative {
                         loadPathFn(coreSo.absolutePath)
                         loadPathFn(jniSo.absolutePath)
                     } else {
+                        loadLibraryFn("linger_infer")
                         loadLibraryFn("linger_infer_jni")
                     }
                 } else {
+                    loadLibraryFn("linger_infer")
                     loadLibraryFn("linger_infer_jni")
                 }
                 loaded = true
                 lastFailureReason = null
                 NativeLibraryLoadResult(loaded = true, apiSupported = true)
             } catch (err: UnsatisfiedLinkError) {
-                val msg = err.message ?: "liblinger_infer_jni.so is not installed on this device."
+                runCatching { Log.w(LOG_TAG, "Failed to load native inference library: ${err.message}", err) }
+                val msg = sanitizeLoadFailureMessage(err.message)
                 lastFailureReason = msg
                 NativeLibraryLoadResult(loaded = false, apiSupported = true, reason = msg)
             } catch (err: Throwable) {
-                val msg = err.message ?: "Failed to load liblinger_infer_jni.so."
+                runCatching { Log.w(LOG_TAG, "Unexpected error loading native inference library: ${err.message}", err) }
+                val msg = sanitizeLoadFailureMessage(err.message)
                 lastFailureReason = msg
                 NativeLibraryLoadResult(loaded = false, apiSupported = true, reason = msg)
             }

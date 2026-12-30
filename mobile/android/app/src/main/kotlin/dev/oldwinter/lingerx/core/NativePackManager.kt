@@ -3,8 +3,10 @@ package dev.oldwinter.lingerx.core
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.os.Build
 import dalvik.system.BaseDexClassLoader
 import dev.oldwinter.lingerx.BuildConfig
@@ -92,7 +94,7 @@ class NativePackManager(
                 }
             }
         }
-        val baseDir = appContext.applicationInfo.nativeLibraryDir?.let { File(it) }
+        val baseDir = currentApplicationInfo().nativeLibraryDir?.let { File(it) }
         if (baseDir != null && baseDir.isDirectory && areAllLibsInDir(baseDir, spec.requiredLibraryNames)) {
             return baseDir
         }
@@ -106,7 +108,7 @@ class NativePackManager(
      */
     fun resolveVerifiedInstalledSplitApkFile(spec: NativePackSpec): File? {
         if (checkDeviceEligibilityError(spec) != null) return null
-        val appInfo = appContext.applicationInfo
+        val appInfo = currentApplicationInfo()
         val splitNames = appInfo.splitNames ?: return null
         val splitDirs = appInfo.splitSourceDirs ?: return null
         val idx = splitNames.indexOf(spec.splitName)
@@ -758,10 +760,30 @@ class NativePackManager(
         )
     }
 
+    private fun currentApplicationInfo(): ApplicationInfo = runCatching {
+        val pm = appContext.packageManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getApplicationInfo(
+                appContext.packageName,
+                PackageManager.ApplicationInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getApplicationInfo(appContext.packageName, 0)
+        }
+    }.getOrElse { appContext.applicationInfo }
+
+    private fun isSplitInstalled(splitName: String): Boolean = runCatching {
+        val freshSplits = currentApplicationInfo().splitNames
+        if (freshSplits != null) {
+            freshSplits.contains(splitName)
+        } else {
+            appContext.applicationInfo.splitNames?.contains(splitName) == true
+        }
+    }.getOrDefault(false)
+
     private fun detectInstallSource(spec: NativePackSpec): NativePackInstallSource {
-        val splitInstalled = runCatching {
-            appContext.applicationInfo.splitNames?.contains(spec.splitName) == true
-        }.getOrDefault(false)
+        val splitInstalled = isSplitInstalled(spec.splitName)
         val resolvable = areNativeLibsResolvable(spec)
         if (splitInstalled && resolvable) return NativePackInstallSource.SPLIT_INSTALLED
         if (resolvable) return NativePackInstallSource.BUNDLED
@@ -776,7 +798,7 @@ class NativePackManager(
             }
             if (allViaLoader) return true
         }
-        val nativeDir = appContext.applicationInfo.nativeLibraryDir?.let { File(it) }
+        val nativeDir = currentApplicationInfo().nativeLibraryDir?.let { File(it) }
         return nativeDir != null && areAllLibsInDir(nativeDir, spec.requiredLibraryNames)
     }
 

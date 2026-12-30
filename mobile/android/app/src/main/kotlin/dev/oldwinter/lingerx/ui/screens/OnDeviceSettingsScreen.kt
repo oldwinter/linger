@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -28,6 +29,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
@@ -42,6 +46,7 @@ import dev.oldwinter.lingerx.ondevice.OnDeviceController
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.TermuxCommandTemplates
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ui.components.DownloadPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LocalModes
@@ -87,6 +92,7 @@ fun OnDeviceSettingsScreen(
     val state by controller.state.collectAsState()
     val colors = TownTheme.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val modeControls = LocalModes.current
     val interfaceMode = interfaceModeOverride
@@ -272,6 +278,20 @@ fun OnDeviceSettingsScreen(
     LaunchedEffect(Unit) {
         controller.refreshHardwareAndDisk()
     }
+    DisposableEffect(lifecycleOwner, controller) {
+        var sawFirstResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawFirstResume) {
+                    controller.refreshHardwareAndDisk()
+                } else {
+                    sawFirstResume = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(state.config.localServerModel) {
         if (state.config.localServerModel.isNotBlank() && extModelDraft.isBlank()) {
             extModelDraft = state.config.localServerModel
@@ -306,7 +326,27 @@ fun OnDeviceSettingsScreen(
         modifier = modifier,
     ) {
         if (!state.engineError.isNullOrBlank()) {
-            TownNoticeBanner(message = state.engineError!!, isError = true)
+            val rawEngineErr = state.engineError!!
+            val isMissingPackErr = rawEngineErr == LingerInferNative.MISSING_INFER_PACK_MESSAGE
+            val displayEngineErr = when {
+                isMissingPackErr && interfaceMode == InterfaceMode.SIMPLE ->
+                    stringResource(R.string.ondevice_pack_missing_simple_body)
+                isMissingPackErr ->
+                    stringResource(
+                        R.string.ondevice_pack_missing_expert_body,
+                        packGuidance.splitName,
+                        packGuidance.targetEngineVersion,
+                        packGuidance.pageAlignKb,
+                    )
+                else -> rawEngineErr
+            }
+            val canInstallFromBanner = isMissingPackErr && !state.inferPack.isReady && !state.inferPack.isBusy
+            TownNoticeBanner(
+                message = displayEngineErr,
+                isError = true,
+                actionLabel = if (canInstallFromBanner) stringResource(R.string.ondevice_hw_pack_install_btn) else null,
+                onAction = if (canInstallFromBanner) ({ triggerInferPackUpgrade() }) else null,
+            )
         }
         val rawStatusNotice = state.statusNotice
         if (!rawStatusNotice.isNullOrBlank()) {

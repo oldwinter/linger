@@ -512,9 +512,10 @@ fun InferPackUpgradeBanner(
 ) {
     val colors = TownTheme.colors
     val shape = RoundedCornerShape(10.dp)
-    val isUpgrade = guidance.needsUpgrade
+    val bannerMode = OnDeviceUiProjections.resolveInferPackBannerMode(guidance)
+    val isUpgrade = bannerMode == OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING
     val isBusy = pack.isBusy
-    val isBundledBlocked = guidance.requiresAppPackageUpdate
+    val isBundledBlocked = bannerMode == OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE
 
     Column(
         modifier = modifier
@@ -537,13 +538,17 @@ fun InferPackUpgradeBanner(
                     .background(if (pack.phase == NativePackPhase.ERROR) colors.dangerDot else colors.warn),
             )
             Text(
-                text = if (interfaceMode == InterfaceMode.SIMPLE) {
-                    stringResource(
-                        if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_title
-                        else R.string.ondevice_hw_simple_pack_cta,
+                text = when (bannerMode) {
+                    OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE,
+                    OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING,
+                    -> stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_upgrade_simple_title
+                        else R.string.ondevice_pack_upgrade_expert_title,
                     )
-                } else {
-                    stringResource(R.string.ondevice_pack_upgrade_expert_title)
+                    OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL -> stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_missing_simple_title
+                        else R.string.ondevice_pack_missing_expert_title,
+                    )
                 },
                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
@@ -558,36 +563,41 @@ fun InferPackUpgradeBanner(
             }
         }
 
-        val bodyText = when {
-            isBundledBlocked && interfaceMode == InterfaceMode.SIMPLE ->
-                stringResource(R.string.ondevice_pack_upgrade_bundled_simple_body)
-            isBundledBlocked ->
-                stringResource(
-                    R.string.ondevice_pack_upgrade_bundled_expert_body,
-                    guidance.splitName,
-                    guidance.installedEngineVersion,
-                    guidance.targetEngineVersion,
-                )
-            interfaceMode == InterfaceMode.SIMPLE ->
-                stringResource(
-                    if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_body
-                    else R.string.ondevice_pack_missing_moe_simple,
-                )
-            isUpgrade ->
-                stringResource(
-                    R.string.ondevice_pack_upgrade_expert_body,
-                    guidance.splitName,
-                    guidance.installedEngineVersion,
-                    guidance.targetEngineVersion,
-                    guidance.pageAlignKb,
-                )
-            else ->
-                stringResource(
-                    R.string.ondevice_pack_missing_moe_expert,
-                    guidance.splitName,
-                    guidance.targetEngineVersion,
-                    guidance.pageAlignKb,
-                )
+        val bodyText = when (bannerMode) {
+            OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_upgrade_bundled_simple_body)
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_upgrade_bundled_expert_body,
+                        guidance.splitName,
+                        guidance.installedEngineVersion,
+                        guidance.targetEngineVersion,
+                    )
+                }
+            OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_upgrade_simple_body)
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_upgrade_expert_body,
+                        guidance.splitName,
+                        guidance.installedEngineVersion,
+                        guidance.targetEngineVersion,
+                        guidance.pageAlignKb,
+                    )
+                }
+            OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_missing_simple_body)
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_missing_expert_body,
+                        guidance.splitName,
+                        guidance.targetEngineVersion,
+                        guidance.pageAlignKb,
+                    )
+                }
         }
         Text(
             text = bodyText,
@@ -629,10 +639,19 @@ fun InferPackUpgradeBanner(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (interfaceMode == InterfaceMode.SIMPLE) {
-                        stringResource(R.string.ondevice_pack_upgrade_simple_busy)
-                    } else {
-                        stringResource(R.string.ondevice_pack_upgrade_expert_busy, guidance.targetEngineVersion)
+                    text = when {
+                        interfaceMode == InterfaceMode.SIMPLE && isUpgrade ->
+                            stringResource(R.string.ondevice_pack_upgrade_simple_busy)
+                        interfaceMode == InterfaceMode.SIMPLE ->
+                            stringResource(R.string.ondevice_hw_simple_pack_busy)
+                        isUpgrade ->
+                            stringResource(R.string.ondevice_pack_upgrade_expert_busy, guidance.targetEngineVersion)
+                        else ->
+                            stringResource(
+                                R.string.ondevice_pack_installing_expert_busy,
+                                guidance.splitName,
+                                guidance.targetEngineVersion,
+                            )
                     },
                     style = TownTheme.typography.badge.tabular(),
                     color = colors.inkSecondary,

@@ -828,9 +828,13 @@ class LingerFastEngineManager(
         }
         val loadRes = bridge.ensureAvailable()
         if (!loadRes.loaded) {
-            throw IllegalStateException(
-                loadRes.reason ?: "Native inference pack (infer_pack_base_arm64) is not installed.",
-            )
+            val safeReason = if (!loadRes.apiSupported) {
+                loadRes.reason
+                    ?: "Linger Fast GGML engine requires Android 10 (API ${LingerInferNative.MIN_ANDROID_API}) or higher."
+            } else {
+                LingerInferNative.sanitizeLoadFailureMessage(loadRes.reason)
+            }
+            throw IllegalStateException(safeReason)
         }
     }
 

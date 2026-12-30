@@ -225,6 +225,7 @@
     <string name="ondevice_hw_pack_retry_btn">Retry</string>
     <string name="ondevice_hw_vulkan_fallback_notice">Vulkan driver safe-fallback is active on this device; inference uses CPU acceleration for stability.</string>
     <string name="ondevice_hw_api_below_notice">Android 10+ (API 29) is required for the accelerated native engine pack; LiteRT-LM remains available.</string>
+    <string name="ondevice_hw_api_below_simple_notice">This model requires Android 10 or newer. Please choose another compatible model on this phone.</string>
     <string name="ondevice_hw_thermal_nominal">Cool</string>
     <string name="ondevice_hw_thermal_warm">Warm</string>
     <string name="ondevice_hw_thermal_throttled">Hot</string>
@@ -431,6 +432,9 @@
     <string name="ondevice_launch_preflight_ufs_untested_simple">Storage speed has not been checked yet; loading still works.</string>
     <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s (%2$d MB/s)</string>
     <string name="ondevice_launch_preflight_ufs_untested_expert">Storage speed not measured yet — run benchmark for an accurate streaming estimate</string>
+    <string name="ondevice_launch_preflight_api_title">System version</string>
+    <string name="ondevice_model_needs_pack_badge_simple">Needs acceleration component</string>
+    <string name="ondevice_model_needs_pack_badge_expert">Requires %1$s</string>
     <string name="ondevice_launch_preflight_continue_btn">Load anyway</string>
     <string name="ondevice_launch_preflight_free_cache_simple">Free current model memory</string>
     <string name="ondevice_launch_preflight_free_cache_expert">Release cache / unload model</string>
@@ -453,6 +457,11 @@
     <string name="ondevice_pack_sig_pending_fmt">%1$d KB ELF check on install</string>
     <string name="ondevice_pack_missing_moe_simple">Enable offline acceleration component to run large offline models smoothly.</string>
     <string name="ondevice_pack_missing_moe_expert">%1$s v%2$s required for Phase 2 MoE acceleration (%3$d KB ELF · signed).</string>
+    <string name="ondevice_pack_missing_simple_title">Offline acceleration component required</string>
+    <string name="ondevice_pack_missing_simple_body">Install the offline acceleration component to load and run local offline models.</string>
+    <string name="ondevice_pack_missing_expert_title">Acceleration engine pack required</string>
+    <string name="ondevice_pack_missing_expert_body">Loading LingerFast (GGUF) local models requires %1$s v%2$s (%3$d KB ELF aligned · signed).</string>
+    <string name="ondevice_pack_installing_expert_busy">Installing %1$s v%2$s…</string>
 
     <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
     <string name="ondevice_hud_simple_memory_protected">Freed some cache · keeping phone smooth</string>

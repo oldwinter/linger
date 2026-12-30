@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -54,6 +55,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
@@ -70,6 +74,7 @@ import dev.oldwinter.lingerx.ondevice.LocalToolCallEvent
 import dev.oldwinter.lingerx.ondevice.OnDeviceController
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LocalImageAttachmentBubbleRow
 import dev.oldwinter.lingerx.ui.components.LocalModes
@@ -330,8 +335,23 @@ fun LocalChatScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(Unit) {
         controller.refreshHardwareAndDisk()
+    }
+    DisposableEffect(lifecycleOwner, controller) {
+        var sawFirstResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawFirstResume) {
+                    controller.refreshHardwareAndDisk()
+                } else {
+                    sawFirstResume = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val activeSession = state.activeSession
@@ -502,8 +522,28 @@ fun LocalChatScreen(
         )
 
         if (state.enginePhase != EngineRuntimePhase.LOADING && !state.engineError.isNullOrBlank()) {
+            val rawEngineErr = state.engineError!!
+            val isMissingPackErr = rawEngineErr == LingerInferNative.MISSING_INFER_PACK_MESSAGE
+            val displayEngineErr = when {
+                isMissingPackErr && interfaceMode == InterfaceMode.SIMPLE ->
+                    stringResource(R.string.ondevice_pack_missing_simple_body)
+                isMissingPackErr ->
+                    stringResource(
+                        R.string.ondevice_pack_missing_expert_body,
+                        packGuidance.splitName,
+                        packGuidance.targetEngineVersion,
+                        packGuidance.pageAlignKb,
+                    )
+                else -> rawEngineErr
+            }
+            val canInstallFromBanner = isMissingPackErr && !state.inferPack.isReady && !state.inferPack.isBusy
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                TownNoticeBanner(message = state.engineError!!, isError = true)
+                TownNoticeBanner(
+                    message = displayEngineErr,
+                    isError = true,
+                    actionLabel = if (canInstallFromBanner) stringResource(R.string.ondevice_hw_pack_install_btn) else null,
+                    onAction = if (canInstallFromBanner) ({ triggerInferPackUpgrade() }) else null,
+                )
             }
         }
         if (!imagePickError.isNullOrBlank()) {
@@ -810,12 +850,25 @@ fun LocalChatScreen(
                 launchPreflightTarget = null
                 if (OnDeviceUiProjections.isModelDownloadedForQuickSwitch(state, altId)) {
                     val altSpec = state.allModels.firstOrNull { it.id == altId }
-                    if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
-                        sourceSwitchNotice = sourceSwitchStoppedText
+                    val altLaunchProj = altSpec?.let {
+                        OnDeviceUiProjections.projectLaunchPreflight(
+                            spec = it,
+                            hardware = state.hardware,
+                            inferPack = state.inferPack,
+                            loadedModelSpec = loadedSpec,
+                            isElasticMoeCurrentlyLoaded = elasticLoaded,
+                        )
                     }
-                    controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
-                    controller.selectModel(altId, explicitStorageSaverOptIn = altSpec?.manualOptInOnly == true)
-                    controller.loadModel(altId)
+                    if (altSpec != null && altLaunchProj?.requiresConfirmation == true) {
+                        launchPreflightTarget = altSpec
+                    } else {
+                        if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
+                            sourceSwitchNotice = sourceSwitchStoppedText
+                        }
+                        controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
+                        controller.selectModel(altId, explicitStorageSaverOptIn = altSpec?.manualOptInOnly == true)
+                        controller.loadModel(altId)
+                    }
                 } else {
                     onOpenSettings()
                 }

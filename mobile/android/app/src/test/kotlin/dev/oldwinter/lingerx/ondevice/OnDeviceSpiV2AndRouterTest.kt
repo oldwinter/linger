@@ -290,14 +290,34 @@ class OnDeviceSpiV2AndRouterTest {
         assertFalse(res28.apiSupported)
         assertFalse(loadCalled)
 
-        // On API 29+, missing .so catches UnsatisfiedLinkError cleanly instead of crashing.
+        // On API 29+, missing .so catches UnsatisfiedLinkError cleanly and sanitizes raw dlopen details.
+        val attemptedLibs = mutableListOf<String>()
         val res29Missing = LingerInferNative.ensureLoaded(
             sdkInt = 29,
-            loadLibraryFn = { throw UnsatisfiedLinkError("liblinger_infer_jni.so not found") },
+            loadLibraryFn = { libName ->
+                attemptedLibs += libName
+                throw UnsatisfiedLinkError("dlopen failed: library \"liblinger_infer_jni.so\" not found")
+            },
         )
         assertFalse(res29Missing.loaded)
         assertTrue(res29Missing.apiSupported)
-        assertTrue(res29Missing.reason.orEmpty().contains("not found"))
+        assertEquals(listOf("linger_infer"), attemptedLibs)
+        assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, res29Missing.reason)
+        assertFalse("Raw dlopen message must never leak to user-facing reason", res29Missing.reason.orEmpty().contains("dlopen"))
+        assertFalse("Raw .so filename must never leak to user-facing reason", res29Missing.reason.orEmpty().contains("liblinger_infer_jni.so"))
+
+        // When loadLibraryFn succeeds in the fallback path (e.g. extractNativeLibs=false), linger_infer MUST preload before linger_infer_jni.
+        LingerInferNative.resetLoadedStateForTesting()
+        val loadOrder = mutableListOf<String>()
+        val res29Ok = LingerInferNative.ensureLoaded(
+            sdkInt = 35,
+            nativeLibDir = null,
+            loadLibraryFn = { libName -> loadOrder += libName },
+        )
+        assertTrue(res29Ok.loaded)
+        assertTrue(res29Ok.apiSupported)
+        assertEquals(listOf("linger_infer", "linger_infer_jni"), loadOrder)
+        LingerInferNative.resetLoadedStateForTesting()
     }
 
     @Test
@@ -328,6 +348,31 @@ class OnDeviceSpiV2AndRouterTest {
             }
             assertTrue(threwOn28)
             mgr28.close()
+
+            // 1b. Missing native pack error from bridge is sanitized (never leaks raw dlopen prose).
+            val missingPackBridge = FakeNativeBridge(
+                availableResult = NativeLibraryLoadResult(
+                    loaded = false,
+                    apiSupported = true,
+                    reason = "dlopen failed: library \"liblinger_infer_jni.so\" not found",
+                ),
+            )
+            val mgrMissing = LingerFastEngineManager(
+                kvCacheDir = kvDir,
+                blacklistSentinelFile = sentinel,
+                hardwareProvider = { hw },
+                bridge = missingPackBridge,
+                sdkIntProvider = { 35 },
+            )
+            var missingErrMsg: String? = null
+            try {
+                mgrMissing.loadModel(OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!, gguf, AcceleratorPreference.AUTO, 8192, 6)
+            } catch (err: IllegalStateException) {
+                missingErrMsg = err.message
+            }
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, missingErrMsg)
+            assertFalse(missingErrMsg.orEmpty().contains("dlopen"))
+            mgrMissing.close()
 
             // 2. API 35 full lifecycle: Spark thinking NONE -> 0, HUD sample, lazy mmproj, vision resolution, context 32768.
             val bridge = FakeNativeBridge()

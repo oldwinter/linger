@@ -53,6 +53,8 @@ import dev.oldwinter.lingerx.ondevice.DownloadPhase
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
 import dev.oldwinter.lingerx.ondevice.ModelArtifactRole
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
+import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
+import dev.oldwinter.lingerx.ondevice.OnDeviceEngineRouter
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
@@ -429,6 +431,20 @@ private fun ModelCenterRow(
                     }
                     if (interfaceMode == InterfaceMode.EXPERT) {
                         TownBadge(label = card.expertEngineLabel)
+                    }
+                    val needsBasePackCue = progress.phase == DownloadPhase.DOWNLOADED &&
+                        !isLoaded &&
+                        !state.inferPack.isReady &&
+                        OnDeviceEngineRouter.resolveEngineFamily(spec) == OnDeviceEngineFamily.LINGER_FAST_GGML
+                    if (needsBasePackCue) {
+                        TownBadge(
+                            label = if (interfaceMode == InterfaceMode.SIMPLE) {
+                                stringResource(R.string.ondevice_model_needs_pack_badge_simple)
+                            } else {
+                                stringResource(R.string.ondevice_model_needs_pack_badge_expert, state.inferPack.splitName)
+                            },
+                            dotColor = colors.warn,
+                        )
                     }
                 }
             }
@@ -1546,7 +1562,18 @@ fun LaunchPreflightSheet(
                 )
             }
 
-            if (projection.needsInferPackUpgrade && projection.inferPackGuidance != null) {
+            if (projection.unsupportedApiForFastGgml) {
+                PreflightCheckRow(
+                    title = stringResource(R.string.ondevice_launch_preflight_api_title),
+                    detail = stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_hw_api_below_simple_notice
+                        else R.string.ondevice_hw_api_below_notice,
+                    ),
+                    dotColor = colors.dangerDot,
+                )
+            } else if ((projection.missingInferPackBase || projection.needsInferPackUpgrade) &&
+                projection.inferPackGuidance != null
+            ) {
                 InferPackUpgradeBanner(
                     guidance = projection.inferPackGuidance,
                     pack = inferPack,
