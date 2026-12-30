@@ -82,6 +82,13 @@ const githubCreateOrUpdateFileTool = "GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS"
 // closed to tierConfirmStrict.
 const githubCreateTreeTool = "GITHUB_CREATE_A_TREE"
 
+// githubSyncForkBranchTool merges upstream changes into a fork branch in a
+// GitHub repository. Only explicit, well-formed non-default branch names with
+// strictly whitelisted arguments qualify as tierWorkspaceWrite; default
+// branches (main, master, HEAD), ref-prefixed names, missing/empty/non-string
+// branches, and unknown keys fail closed to tierConfirmStrict.
+const githubSyncForkBranchTool = "GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM"
+
 // classifyTool assigns a provider tool call to its risk tier using explicit
 // allowlists, Composio annotations/tags, and fail-closed destructive verb
 // checks. Unlisted tools without an explicit readOnlyHint fail closed to
@@ -156,6 +163,11 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 		return tierConfirmStrict
 	case slug == githubCreateTreeTool:
 		if githubCreateTreeIsSafe(arguments) {
+			return tierWorkspaceWrite
+		}
+		return tierConfirmStrict
+	case slug == githubSyncForkBranchTool:
+		if githubSyncForkBranchIsSafe(arguments) {
 			return tierWorkspaceWrite
 		}
 		return tierConfirmStrict
@@ -505,73 +517,6 @@ func githubDeleteBranchIsSafe(arguments map[string]any) bool {
 		return false
 	}
 	return isSafeNonDefaultBranchName(branch)
-}
-
-func isSafeGitHubRepoPath(raw string) bool {
-	if raw == "" || raw != strings.TrimSpace(raw) || !utf8.ValidString(raw) {
-		return false
-	}
-	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.Contains(raw, "\\") || strings.Contains(raw, "//") || strings.ContainsAny(raw, "%?#") {
-		return false
-	}
-	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
-		return false
-	}
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || (r != ' ' && unicode.IsSpace(r)) {
-			return false
-		}
-	}
-	for _, seg := range strings.Split(raw, "/") {
-		if seg == "" || seg == "." || seg == ".." || seg != strings.TrimSpace(seg) {
-			return false
-		}
-		if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
-			return false
-		}
-	}
-	return true
-}
-
-// isSensitiveGitHubPath reports whether writing or deleting raw in a repository
-// targets CI workflows, actions, ownership/guard files, dependabot/git config,
-// license/legal notices, security policy files, git metadata, or any invalid path.
-func isSensitiveGitHubPath(raw string) bool {
-	if !isSafeGitHubRepoPath(raw) {
-		return true
-	}
-	rawSegs := strings.Split(raw, "/")
-	normSegs := make([]string, 0, len(rawSegs))
-	for _, seg := range rawSegs {
-		segTrim := strings.TrimRight(strings.ToLower(seg), ". ")
-		if segTrim == "" || segTrim == ".git" {
-			return true
-		}
-		normSegs = append(normSegs, segTrim)
-	}
-	norm := strings.Join(normSegs, "/")
-	wrapped := "/" + norm + "/"
-	if strings.Contains(wrapped, "/.github/workflows/") ||
-		strings.Contains(wrapped, "/.github/actions/") {
-		return true
-	}
-	switch {
-	case norm == ".github/codeowners" || norm == "codeowners" || norm == "docs/codeowners":
-		return true
-	case norm == ".github/dependabot.yml" || norm == ".github/dependabot.yaml":
-		return true
-	case norm == "evolution/guards" || strings.HasPrefix(norm, "evolution/guards/"):
-		return true
-	case norm == ".gitmodules" || norm == ".gitattributes":
-		return true
-	case norm == "license" || strings.HasPrefix(norm, "license.") || strings.HasPrefix(norm, "license-") || strings.HasPrefix(norm, "license_"):
-		return true
-	case norm == "notice" || strings.HasPrefix(norm, "notice.") || strings.HasPrefix(norm, "notice-") || strings.HasPrefix(norm, "notice_"):
-		return true
-	case norm == "security.md" || norm == ".github/security.md" || norm == "docs/security.md":
-		return true
-	}
-	return false
 }
 
 // parseGitHubCommitMaxRetries validates the optional Composio max_retries
@@ -935,11 +880,9 @@ var workspaceWriteTools = map[string]bool{
 	"GITHUB_CREATE_A_BLOB":                              true,
 	"GITHUB_CREATE_A_COMMIT":                            true,
 	"GITHUB_CREATE_A_PULL_REQUEST":                      true,
-	"GITHUB_CREATE_A_REFERENCE":                         true,
 	"GITHUB_CREATE_A_REVIEW_COMMENT_FOR_A_PULL_REQUEST": true,
 	"GITHUB_CREATE_AN_ISSUE":                            true,
 	"GITHUB_CREATE_AN_ISSUE_COMMENT":                    true,
-	"GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM":             true,
 	"GITHUB_UPDATE_A_PULL_REQUEST":                      true,
 	"GITHUB_UPDATE_AN_ISSUE":                            true,
 	"GITHUB_UPDATE_AN_ISSUE_COMMENT":                    true,
