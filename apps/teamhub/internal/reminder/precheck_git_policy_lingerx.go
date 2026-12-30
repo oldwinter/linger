@@ -117,6 +117,10 @@ var bannedGitLongFlags = []string{
 	"--remerge-diff",
 	"--diff-merges",
 	"--alternate-refs",
+	"--bisect-vars",
+	"--bisect-all",
+	"--stdin",
+	"--end-of-options",
 	"--reflog",
 	"--walk-reflogs",
 	"--default",
@@ -253,6 +257,12 @@ func isAllowedExactReadOnlyGitLongFlag(subcommand, flagName string) bool {
 func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	flagName, _, _ := strings.Cut(arg, "=")
 	if strings.HasPrefix(flagName, "--") {
+		// Exact `--merge` (and `--merge=...`) implicitly loads `.git/MERGE_HEAD`
+		// without a CLI revision argument, bypassing outside-symlink history checks.
+		// Match exact flagName so benign `--merges` and `--merge-base` stay allowed.
+		if flagName == "--merge" {
+			return true
+		}
 		if subcommand == "status" && len(flagName) > 2 {
 			verboseFlag := "--verbose"
 			if strings.HasPrefix(verboseFlag, flagName) {
