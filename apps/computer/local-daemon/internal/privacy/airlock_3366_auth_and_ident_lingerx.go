@@ -136,16 +136,16 @@ func authTokenInspectJWTSignature3366(lowerName, sig string) bool {
 	if hasBinaryFileMagic(dec) {
 		return true
 	}
-	if isValidAuditableTextBytes(dec) && authTokenInspectDecodedText3305(lowerName, string(dec), 1) {
+	if isValidAuditableTextBytes(dec) && authTokenInspectDecodedTextDeterministic3366(lowerName, string(dec), 1) {
 		return true
 	}
-	if utf16Text, ok16 := decodeUTF16TextIfLikely(dec); ok16 && authTokenInspectDecodedText3305(lowerName, utf16Text, 1) {
+	if utf16Text, ok16 := decodeUTF16TextIfLikely(dec); ok16 && authTokenInspectDecodedTextDeterministic3366(lowerName, utf16Text, 1) {
 		return true
 	}
-	if utf32Text, ok32 := decodeUTF32TextIfLikely(dec); ok32 && authTokenInspectDecodedText3305(lowerName, utf32Text, 1) {
+	if utf32Text, ok32 := decodeUTF32TextIfLikely(dec); ok32 && authTokenInspectDecodedTextDeterministic3366(lowerName, utf32Text, 1) {
 		return true
 	}
-	if authTokenInspectPrintableBytes3338(lowerName, dec, 1) {
+	if authTokenInspectPrintableBytesDeterministic3366(lowerName, dec, 1) {
 		return true
 	}
 
@@ -242,6 +242,328 @@ func authTokenInspectJWTSigShiftedText3366(text string, depth int) bool {
 		}
 	}
 	return false
+}
+
+// authTokenInspectPrintableBytesDeterministic3366 inspects decoded binary bytes
+// from opaque provider API keys and JWT signatures using deterministic secret,
+// PII, file-magic, and escape/Base64 checks only (never Shannon high-entropy).
+func authTokenInspectPrintableBytesDeterministic3366(lowerName string, decoded []byte, depth int) bool {
+	for _, run := range extractPrintableTextRuns(decoded) {
+		if authTokenInspectDecodedTextDeterministic3366(lowerName, run, depth) {
+			return true
+		}
+	}
+	return authTokenInspectStrippedPrintableDeterministic3366(decoded)
+}
+
+func authTokenInspectStrippedPrintableDeterministic3366(decoded []byte) bool {
+	if len(decoded) < 8 || len(decoded) > maxPrintableRunTotalBytes {
+		return false
+	}
+	printableCount := 0
+	for _, c := range decoded {
+		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
+			printableCount++
+		}
+	}
+	if printableCount < 8 || printableCount == len(decoded) {
+		return false
+	}
+	highRatio := printableCount*4 >= len(decoded)*3
+	midRatio := printableCount >= 11 && printableCount*2 >= len(decoded)
+	if !highRatio && !midRatio {
+		return false
+	}
+	var b strings.Builder
+	b.Grow(printableCount)
+	for _, c := range decoded {
+		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
+			b.WriteByte(c)
+		}
+	}
+	return authTokenInspectJWTSigShiftedText3366(b.String(), 0)
+}
+
+// authTokenInspectDecodedTextDeterministic3366 runs the bounded escape fixpoint
+// and nested Base64 (standalone, embedded, space-split) inspection pipeline for
+// opaque provider keys and JWT signatures without Shannon high-entropy scoring.
+func authTokenInspectDecodedTextDeterministic3366(lowerName, text string, depth int) bool {
+	if text == "" {
+		return false
+	}
+	seen := make(map[string]struct{}, 16)
+	frontier := []string{text}
+
+	inspectOne := func(candidate string) bool {
+		if containsDataSchemeASCII(candidate) || authTokenHasDirectUnexemptedSecretOrPII3305(candidate) {
+			return true
+		}
+		if wsNorm, changed := authTokenNormalizeWhitespaceToSpace3338(candidate); changed &&
+			authTokenHasDirectUnexemptedSecretOrPII3305(wsNorm) {
+			return true
+		}
+		trimmed := strings.TrimSpace(candidate)
+		if len(trimmed) >= 12 && looksLikeStandaloneBase64(trimmed) {
+			if authTokenCheckBase64Layers3265(lowerName, trimmed, true, depth) {
+				return true
+			}
+		}
+		if authTokenCheckEmbeddedBase64Deterministic3366(lowerName, candidate, trimmed, depth) {
+			return true
+		}
+		return authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate, depth)
+	}
+
+	stateOverflow := false
+	for iter := 0; iter < authInnerFixpointMaxIters3305 && len(frontier) > 0; iter++ {
+		nextFrontier := make([]string, 0, len(frontier))
+		queuedNext := make(map[string]struct{}, len(frontier))
+		enqueue := func(s string) {
+			if s == "" {
+				return
+			}
+			if _, ok := seen[s]; ok {
+				return
+			}
+			if _, ok := queuedNext[s]; ok {
+				return
+			}
+			if len(seen)+len(queuedNext) >= authInnerFixpointMaxStates3305 {
+				stateOverflow = true
+				return
+			}
+			queuedNext[s] = struct{}{}
+			nextFrontier = append(nextFrontier, s)
+		}
+
+		for _, cand := range frontier {
+			if _, dup := seen[cand]; dup {
+				continue
+			}
+			seen[cand] = struct{}{}
+			if inspectOne(cand) {
+				return true
+			}
+			if needsInvisibleOrFullwidthNormalize(cand) {
+				if norm := normalizeInvisibleAndFullwidth(cand); norm != "" && norm != cand {
+					enqueue(norm)
+				}
+			}
+			if unescaped, changed := unescapeJSONSlashAndUnicode3305(cand); changed && unescaped != cand {
+				enqueue(unescaped)
+			}
+			if strings.IndexByte(cand, '%') >= 0 {
+				emitInvalidPercentBreakVariants3290(cand, false, func(broken string) {
+					if broken != cand {
+						enqueue(broken)
+					}
+				})
+				if dec, pctChanged, _ := lenientPercentDecode(cand, false); pctChanged && dec != cand {
+					enqueue(dec)
+				}
+			}
+			if stateOverflow {
+				return true
+			}
+		}
+		frontier = nextFrontier
+	}
+
+	for _, rem := range frontier {
+		if _, dup := seen[rem]; dup {
+			continue
+		}
+		seen[rem] = struct{}{}
+		if inspectOne(rem) {
+			return true
+		}
+		if strings.IndexByte(rem, '%') >= 0 {
+			hit := false
+			emitInvalidPercentBreakVariants3290(rem, false, func(broken string) {
+				if !hit && broken != rem && inspectOne(broken) {
+					hit = true
+				}
+			})
+			if hit {
+				return true
+			}
+			if _, pctChanged, _ := lenientPercentDecode(rem, false); pctChanged {
+				return true
+			}
+		}
+		if _, changed := unescapeJSONSlashAndUnicode3305(rem); changed {
+			return true
+		}
+	}
+	return false
+}
+
+func authTokenCheckEmbeddedBase64Deterministic3366(lowerName, candidate, trimmed string, depth int) bool {
+	for i := 0; i < len(candidate); {
+		if !isEmbeddedBase64Byte(candidate[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(candidate) && isEmbeddedBase64Byte(candidate[i]) {
+			i++
+		}
+		tok := candidate[start:i]
+		if len(tok) < 12 || tok == trimmed {
+			continue
+		}
+		if isOrdinaryProseWord(tok) || isUUIDShape(tok) || isGitSHAShape(tok) ||
+			isPureHexString(tok) || isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
+			isCamelCaseCodeIdentifier(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) {
+			continue
+		}
+		if authTokenCheckBase64Layers3265(lowerName, tok, true, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+func authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate string, depth int) bool {
+	if !strings.ContainsAny(candidate, " \t\r\n") {
+		return false
+	}
+	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
+	var toks []string
+	totalLen := 0
+	runsChecked := 0
+
+	flushRun := func() bool {
+		if len(toks) < 2 || totalLen < 12 {
+			toks = toks[:0]
+			totalLen = 0
+			return false
+		}
+		run := toks
+		runLen := totalLen
+		toks = toks[:0]
+		totalLen = 0
+
+		if runLen > maxEncoded {
+			return true
+		}
+		if !isDecodableBase64Slices3366(run, runLen) {
+			return false
+		}
+		if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
+			return true
+		}
+		runsChecked++
+		allOrdinaryProse := true
+		hasPadOrStdSym := false
+		for _, tok := range run {
+			if !isOrdinaryProseWord(tok) {
+				allOrdinaryProse = false
+			}
+			if strings.ContainsAny(tok, "+/=") {
+				hasPadOrStdSym = true
+			}
+		}
+		joined := strings.Join(run, "")
+		if depth >= maxBase64DecodeDepth {
+			if !allOrdinaryProse || hasPadOrStdSym {
+				return authTokenCheckBase64AtDepthLimit3290(joined)
+			}
+			return false
+		}
+		dec, ok := decodeBoundedBase64(joined)
+		if !ok {
+			return false
+		}
+		if hasBinaryFileMagic(dec) {
+			return true
+		}
+		if isValidAuditableTextBytes(dec) {
+			return authTokenInspectDecodedTextDeterministic3366(lowerName, string(dec), depth+1)
+		}
+		if utf16Text, ok16 := decodeUTF16TextIfLikely(dec); ok16 {
+			if authTokenInspectDecodedTextDeterministic3366(lowerName, utf16Text, depth+1) {
+				return true
+			}
+		}
+		if utf32Text, ok32 := decodeUTF32TextIfLikely(dec); ok32 {
+			if authTokenInspectDecodedTextDeterministic3366(lowerName, utf32Text, depth+1) {
+				return true
+			}
+		}
+		if authTokenInspectPrintableBytesDeterministic3366(lowerName, dec, depth+1) {
+			return true
+		}
+		if hasOpaqueProviderKeyExplicitBinary3366(dec) {
+			return true
+		}
+		if hasPadOrStdSym {
+			return isStrictOpaqueBinaryBase64(joined, dec)
+		}
+		return false
+	}
+
+	n := len(candidate)
+	for i := 0; i < n; {
+		if isASCIIWhitespace(candidate[i]) {
+			i++
+			continue
+		}
+		if !isEmbeddedBase64Byte(candidate[i]) {
+			if flushRun() {
+				return true
+			}
+			i++
+			continue
+		}
+		start := i
+		for i < n && isEmbeddedBase64Byte(candidate[i]) {
+			i++
+		}
+		tok := candidate[start:i]
+		if !isCompactBase64Token(tok) {
+			if flushRun() {
+				return true
+			}
+			continue
+		}
+		if len(toks) >= maxSpaceSplitB64TokensAuth3305 {
+			if flushRun() {
+				return true
+			}
+		}
+		toks = append(toks, tok)
+		totalLen += len(tok)
+		if strings.HasSuffix(tok, "=") || (i < n && !isASCIIWhitespace(candidate[i])) {
+			if flushRun() {
+				return true
+			}
+		}
+	}
+	return flushRun()
+}
+
+// hasOpaqueProviderKeyExplicitBinary3366 detects deliberate NUL-heavy or
+// dense-control binary payloads hidden inside opaque provider API keys without
+// false-blocking random uniform bytes that happen to include a stray NUL byte.
+func hasOpaqueProviderKeyExplicitBinary3366(decoded []byte) bool {
+	if len(decoded) < minShortRawURLBinaryAutoBlockBytes {
+		return false
+	}
+	nulCount := 0
+	controlNonWhitespace := 0
+	for _, c := range decoded {
+		if c == 0 {
+			nulCount++
+			controlNonWhitespace++
+		} else if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f {
+			controlNonWhitespace++
+		}
+	}
+	if nulCount >= 4 && nulCount*5 >= len(decoded) && controlNonWhitespace*3 >= len(decoded) {
+		return true
+	}
+	return nulCount >= 2 && controlNonWhitespace*3 >= len(decoded)*2
 }
 
 // hasProviderIDExplicitBinarySuffix3366 inspects every '_'/'-' delimited
@@ -376,16 +698,38 @@ func visitProviderIDShiftedCandidates3366(tok string, visit func(cand string, of
 }
 
 // isUpperSnakeCaseIdentifier3366 structurally validates genuine
-// UPPER_SNAKE_CASE constants (multi-letter alphabetic words, bounded digit
-// ratio <40%, no leading/trailing/consecutive underscores, no majority
-// single-char segments, no repetitive non-word patterns) without word lists,
-// rejecting binary disguises such as 20x "9_9_" or "DATA_" + 31x "9_".
+// UPPER_SNAKE_CASE constants and standard C/C++/POSIX/Python leading or
+// symmetric underscore-framed macros (e.g. _POSIX_C_SOURCE,
+// __GCC_ATOMIC_LLONG_LOCK_FREE, __STDCPP_DEFAULT_NEW_ALIGNMENT__) with
+// multi-letter alphabetic words, bounded digit ratio <40%, no consecutive
+// internal underscores, no majority single-char segments, and no repetitive
+// non-word patterns without word lists, rejecting binary disguises such as
+// 20x "9_9_" or "DATA_" + 31x "9_".
 func isUpperSnakeCaseIdentifier3366(s string) bool {
 	n := len(s)
-	if n < 3 || n > 128 || s[0] < 'A' || s[0] > 'Z' || s[n-1] == '_' || strings.IndexByte(s, '_') < 0 {
+	if n < 3 || n > 128 {
 		return false
 	}
-	if hasEmbeddedKnownSecretPrefix3290(s) {
+	lead := 0
+	for lead < n && lead < 3 && s[lead] == '_' {
+		lead++
+	}
+	if lead > 2 {
+		return false
+	}
+	trail := 0
+	for trail < n-lead && trail < 3 && s[n-1-trail] == '_' {
+		trail++
+	}
+	if trail > 2 || (trail > 0 && trail != lead) {
+		return false
+	}
+	core := s[lead : n-trail]
+	cn := len(core)
+	if cn < 3 || core[0] < 'A' || core[0] > 'Z' || core[cn-1] == '_' || strings.IndexByte(core, '_') < 0 {
+		return false
+	}
+	if hasEmbeddedKnownSecretPrefix3290(core) {
 		return false
 	}
 
@@ -406,9 +750,9 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 	var segFreq map[string]int
 	maxSameSeg := 0
 
-	for i := 0; i <= n; i++ {
-		if i < n {
-			c := s[i]
+	for i := 0; i <= cn; i++ {
+		if i < cn {
+			c := core[i]
 			if c != '_' {
 				if c >= 'A' && c <= 'Z' {
 					alphaNumCount++
@@ -433,7 +777,7 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 				return false
 			}
 		}
-		seg := s[segStart:i]
+		seg := core[segStart:i]
 		segCount++
 		if len(seg) == 1 {
 			singleCharSegs++
@@ -467,7 +811,7 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 		if len(seg) >= 16 && segAlpha > 0 && segHasDigit {
 			return false
 		}
-		if n >= 24 {
+		if cn >= 24 {
 			if segFreq == nil {
 				segFreq = make(map[string]int, 8)
 			}
@@ -489,10 +833,10 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 	if singleCharSegs*2 > segCount {
 		return false
 	}
-	if n >= 24 && segCount >= 6 && maxSameSeg*2 >= segCount {
+	if cn >= 24 && segCount >= 6 && maxSameSeg*2 >= segCount {
 		return false
 	}
-	if n >= 20 {
+	if cn >= 20 {
 		if alphaSegs*2 < segCount || alphaSegsGE3 == 0 || !hasAnyVowel || maxDigitRun > 6 {
 			return false
 		}

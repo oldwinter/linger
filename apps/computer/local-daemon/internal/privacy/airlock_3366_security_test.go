@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -353,4 +354,156 @@ func TestAirlockIssue3366StressTimingBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAirlockIssue3366CompatibilityAndZeroFalsePositives(t *testing.T) {
+	t.Parallel()
+
+	awsKey := test3236SyntheticAWSKey()
+	ssn := "123-45-6789"
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	cleanChat := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)
+
+	// 1. Undecodable and decodable short-word English prose lines never charge
+	// the space-split Base64 run cap, while >=65 genuine decodable Base64 runs
+	// and secrets following prose still fail closed 403.
+	benignProseAndCode := []struct {
+		name, content string
+	}{
+		{"prose_65_undecodable_lines", strings.Repeat("Can you put the red pen in my bag\n", 65)},
+		{"prose_200_undecodable_lines", strings.Repeat("Can you put the red pen in my bag\n", 200)},
+		{"prose_200_decodable_short_lines", strings.Repeat("Can you put the red pen in our bag\n", 200)},
+		{"prose_long_short_word_sentence", "Can you put the red pen in my bag and let us see if we can get a new one for him"},
+		// 2. C++ version tokens and increment/operator expressions
+		{"cpp_versions_line", "Compare C++98 C++03 C++11 C++14 C++17 C++20 C++23"},
+		{"cpp_versions_with_vs", "Compare C++17 vs C++20 vs C++23"},
+		{"cpp_compilers_and_versions", "Compare C++ g++ clang++ C++11 C++14 C++17 C++20 C++23"},
+		{"cpp_short_increment_tokens", "Compare C++ g++ i++ j++ k++ l++ m++ n++"},
+		// 3. C/C++/POSIX dunder and leading-underscore uppercase macros
+		{"cpp_dunder_stdcpp_alignment", "Explain __STDCPP_DEFAULT_NEW_ALIGNMENT__ in C++?"},
+		{"cpp_dunder_gcc_atomic_llong", "Explain __GCC_ATOMIC_LLONG_LOCK_FREE in C++?"},
+		{"cpp_posix_single_underscore_macros", "Explain _CRT_SECURE_NO_WARNINGS _XOPEN_SOURCE_EXTENDED _GLIBCXX_USE_CXX11_ABI _MY_PROJECT_HEADER_GUARD_H_ in C++?"},
+	}
+	for _, tc := range benignProseAndCode {
+		t.Run("benign/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusOK, 1)
+		})
+	}
+
+	blockedAdversarial := []struct {
+		name, content, leak string
+	}{
+		{"space_split_65_genuine_b64_runs", strings.Repeat("Abc123 Def456\n", 65) + "QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+		{"prose_100_lines_then_space_split_aws", strings.Repeat("Can you put the red pen in my bag\n", 100) + "QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+		{"horizontal_width4_titlecase_binary", strings.Repeat("Aovz ", 20), ""},
+		{"dunder_disguised_binary_9_repeat", "__DATA_" + strings.Repeat("9_", 31) + "9__", ""},
+		{"dunder_embedded_aws_secret", "__MY_" + awsKey + "_MACRO__", awsKey},
+		{"triple_underscore_binary", "___" + strings.Repeat("A_", 16) + "A___", ""},
+		{"trailing_double_underscore_without_leading", "DATA_AREA_CAPACITY_LIMIT_MAX__", ""},
+	}
+	for _, tc := range blockedAdversarial {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak)
+		})
+	}
+
+	// 4. 87.5%-printable synthetic JWT signature fixture must run deterministic-only
+	// inspection (200 OK when free of PII/secrets, 403 when carrying deterministic
+	// PII or secret in the identical format).
+	t.Run("jwt_87_5pct_printable_deterministic_only", func(t *testing.T) {
+		t.Parallel()
+		benignRaw := []byte(strings.Join([]string{"A1b2C3", "d4E5f6", "G7h8I9", "j0K1l2", "M3n4"}, "\x80"))
+		benignSig := base64.RawURLEncoding.EncodeToString(benignRaw)
+		if authTokenInspectJWTSignature3366("authorization", benignSig) {
+			t.Fatalf("expected deterministic-only JWT signature check to allow benign 87.5%%-printable fixture")
+		}
+		benignJWT := test3290BuildJWTWithSig(`{"sub":"user-123","iss":"auth.example"}`, benignSig)
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", http.Header{
+			"Content-Type":  []string{"application/json"},
+			"Authorization": []string{"Bearer " + benignJWT},
+		}, cleanChat, http.StatusOK, 1)
+
+		awsRaw := []byte(strings.Join([]string{"AKIA00", "00TEST", "FAKE99", "99abcd", "M3n4"}, "\x80"))
+		awsJWT := test3290BuildJWTWithSig(`{"sub":"user-123","iss":"auth.example"}`, base64.RawURLEncoding.EncodeToString(awsRaw))
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", http.Header{
+			"Content-Type":  []string{"application/json"},
+			"Authorization": []string{"Bearer " + awsJWT},
+		}, cleanChat, http.StatusForbidden, 0, awsKey)
+
+		ssnRaw := []byte(strings.Join([]string{"123-45", "-6789 ", "G7h8I9", "j0K1l2", "M3n4"}, "\x80"))
+		ssnJWT := test3290BuildJWTWithSig(`{"sub":"user-123","iss":"auth.example"}`, base64.RawURLEncoding.EncodeToString(ssnRaw))
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", http.Header{
+			"Content-Type":  []string{"application/json"},
+			"Authorization": []string{"Bearer " + ssnJWT},
+		}, cleanChat, http.StatusForbidden, 0, ssn)
+	})
+
+	// 5. Exact seed-3366 Bearer sk-proj- repro + 100/100 random keys across
+	// 32B/48B/64B/256B + 300/300 random JWT signatures all pass 200 OK, while
+	// deliberate NUL-heavy/control-heavy binary inside sk-proj- stays 403.
+	t.Run("random_sk_proj_and_jwt_sigs_zero_false_positives", func(t *testing.T) {
+		t.Parallel()
+		handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}), AirlockConfig{
+			Detector:        NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:          NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:           NewVault(VaultConfig{}),
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			MaxPayloadBytes: 2 * 1024 * 1024,
+		})
+
+		checkBearer := func(desc, bearerVal string, want int) {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(cleanChat))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+bearerVal)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("%s: got HTTP %d, want %d (token=%q, body=%s)", desc, rec.Code, want, bearerVal, rec.Body.String())
+			}
+		}
+
+		// Exact seed-3366 40000-byte final-48B repro
+		seedRng := rand.New(rand.NewSource(3366))
+		seedBuf := make([]byte, 40000)
+		_, _ = seedRng.Read(seedBuf)
+		seedKey := "sk-proj-" + base64.RawURLEncoding.EncodeToString(seedBuf[len(seedBuf)-48:])
+		checkBearer("seed_3366_exact_48b", seedKey, http.StatusOK)
+
+		// 100/100 synthetic sk-proj- keys for each of 32B, 48B, 64B, 256B
+		keyRng := rand.New(rand.NewSource(336601))
+		for _, sz := range []int{32, 48, 64, 256} {
+			for i := range 100 {
+				buf := make([]byte, sz)
+				_, _ = keyRng.Read(buf)
+				key := "sk-proj-" + base64.RawURLEncoding.EncodeToString(buf)
+				checkBearer(fmt.Sprintf("sk_proj_%db_%03d", sz, i), key, http.StatusOK)
+			}
+		}
+
+		// 300/300 random JWT signatures (100x 32B, 100x 64B, 100x 256B)
+		jwtRng := rand.New(rand.NewSource(336602))
+		for _, sz := range []int{32, 64, 256} {
+			for i := range 100 {
+				buf := make([]byte, sz)
+				_, _ = jwtRng.Read(buf)
+				sig := base64.RawURLEncoding.EncodeToString(buf)
+				tok := test3290BuildJWTWithSig(`{"sub":"user-123","iss":"auth.example"}`, sig)
+				checkBearer(fmt.Sprintf("jwt_sig_%db_%03d", sz, i), tok, http.StatusOK)
+			}
+		}
+
+		// Deliberate NUL-heavy and dense-control binary inside sk-proj- still fails closed 403
+		nulHeavy := "sk-proj-" + base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x00, 0xff, 0xfe}, 16))
+		checkBearer("sk_proj_nul_heavy_binary", nulHeavy, http.StatusForbidden)
+		ctrlDense := "sk-proj-" + base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x00, 0x01, 0x02, 0x03}, 8))
+		checkBearer("sk_proj_dense_ctrl_binary", ctrlDense, http.StatusForbidden)
+	})
 }

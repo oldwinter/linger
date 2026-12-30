@@ -323,66 +323,16 @@ func authHeaderInspectNonStandardValue3338(lowerName, trimmed string) bool {
 
 // authTokenInspectPrintableBytes3338 inspects decoded non-auditable binary
 // bytes for both extracted printable runs (routed through the full
-// authTokenInspectDecodedText3305 pipeline) AND predominantly-printable blobs
-// split by stray control/invalid bytes (e.g. AKIA\x810000TESTFAKE9999).
+// authTokenInspectDecodedText3305 pipeline) AND stripped printable projections
+// split by stray control/invalid bytes (e.g. AKIA\x810000TESTFAKE9999) using
+// deterministic secret/PII detection only (never Shannon high-entropy).
 func authTokenInspectPrintableBytes3338(lowerName string, decoded []byte, depth int) bool {
 	for _, run := range extractPrintableTextRuns(decoded) {
 		if authTokenInspectDecodedText3305(lowerName, run, depth) {
 			return true
 		}
 	}
-	if len(decoded) < 8 || len(decoded) > maxPrintableRunTotalBytes {
-		return false
-	}
-	printableCount := 0
-	for _, c := range decoded {
-		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-			printableCount++
-		}
-	}
-	if printableCount < 8 || printableCount == len(decoded) {
-		return false
-	}
-	highRatio := printableCount*4 >= len(decoded)*3
-	midRatio := printableCount >= 11 && printableCount*2 >= len(decoded)
-	if !highRatio && !midRatio {
-		return false
-	}
-	var b strings.Builder
-	b.Grow(printableCount)
-	for _, c := range decoded {
-		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-			b.WriteByte(c)
-		}
-	}
-	stripped := b.String()
-	if highRatio {
-		if authTokenHasInnerDisallowedSecretOrPII3290(stripped) || containsDataSchemeASCII(stripped) {
-			return true
-		}
-		if strings.IndexByte(stripped, '%') >= 0 || strings.IndexByte(stripped, '\\') >= 0 {
-			if authTokenInspectDecodedText3305(lowerName, stripped, depth) {
-				return true
-			}
-		}
-		return false
-	}
-	// Mid-ratio (50%..75%, printableCount >= 12): deterministic secret/PII
-	// detection ONLY (never Shannon high-entropy) so random sk- API keys stay
-	// 0 FP while interleaved binary+secret payloads are deterministically caught.
-	if authTokenHasDirectUnexemptedSecretOrPII3305(stripped) || containsDataSchemeASCII(stripped) {
-		return true
-	}
-	if wsNorm, changed := authTokenNormalizeWhitespaceToSpace3338(stripped); changed &&
-		authTokenHasDirectUnexemptedSecretOrPII3305(wsNorm) {
-		return true
-	}
-	if strings.IndexByte(stripped, '%') >= 0 || strings.IndexByte(stripped, '\\') >= 0 {
-		if authTokenInspectDeterministicEscapes3366(stripped) {
-			return true
-		}
-	}
-	return false
+	return authTokenInspectStrippedPrintableDeterministic3366(decoded)
 }
 
 // authTokenInspectJWT3338 strictly parses BOTH JWT header (parts[0]) and

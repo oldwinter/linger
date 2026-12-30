@@ -664,7 +664,7 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			}
 			return
 		}
-		if totalLen < 12 {
+		if totalLen < 12 || !isDecodableBase64Slices3366(lines, totalLen) {
 			return
 		}
 		if runsChecked >= 64 {

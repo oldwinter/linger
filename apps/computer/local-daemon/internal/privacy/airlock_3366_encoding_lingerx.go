@@ -1,8 +1,10 @@
 package privacy
 
 import (
+	"bytes"
 	"encoding/base64"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -287,6 +289,267 @@ func isSpaceSplitBenignWordOrIdent3366(tok string) bool {
 		isBenignCLIFlagToken3366(tok)
 }
 
+func isSingleCaseOrTitleAlpha3366(s string) bool {
+	if len(s) == 0 || len(s) > 12 {
+		return false
+	}
+	c0 := s[0]
+	if c0 >= 'a' && c0 <= 'z' {
+		for i := 1; i < len(s); i++ {
+			if s[i] < 'a' || s[i] > 'z' {
+				return false
+			}
+		}
+		return true
+	}
+	if c0 < 'A' || c0 > 'Z' {
+		return false
+	}
+	if len(s) == 1 {
+		return true
+	}
+	if s[1] >= 'A' && s[1] <= 'Z' {
+		for i := 2; i < len(s); i++ {
+			if s[i] < 'A' || s[i] > 'Z' {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isShortVersionSuffix3366(s string) bool {
+	if len(s) == 0 || len(s) > 4 || s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	digits := 0
+	for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+		digits++
+	}
+	if digits == len(s) {
+		return true
+	}
+	return digits <= 2 && len(s) == digits+1 && s[digits] >= 'a' && s[digits] <= 'z'
+}
+
+// isBenignPlusCodeToken3366 structurally recognizes language, version, grade,
+// and increment operator tokens containing '+' (such as C++98, C++23, g++,
+// ++idx, GTK+, or v2+) without word lists while rejecting mixed Base64 tokens.
+func isBenignPlusCodeToken3366(tok string) bool {
+	if len(tok) < 2 || len(tok) > 16 || strings.IndexByte(tok, '+') < 0 || strings.ContainsAny(tok, "/=-_") {
+		return false
+	}
+	if before, after, ok := strings.Cut(tok, "++"); ok {
+		if strings.IndexByte(before, '+') >= 0 || strings.IndexByte(after, '+') >= 0 {
+			return false
+		}
+		if before == "" {
+			return isSingleCaseOrTitleAlpha3366(after)
+		}
+		return isSingleCaseOrTitleAlpha3366(before) && (after == "" || isShortVersionSuffix3366(after))
+	}
+	if tok[len(tok)-1] == '+' {
+		prefix := tok[:len(tok)-1]
+		if strings.IndexByte(prefix, '+') >= 0 {
+			return false
+		}
+		if isSingleCaseOrTitleAlpha3366(prefix) {
+			return true
+		}
+		if len(prefix) <= 4 && allASCIIBase10(prefix) {
+			return true
+		}
+		return len(prefix) >= 2 && len(prefix) <= 3 && (prefix[0] == 'v' || prefix[0] == 'V') && allASCIIBase10(prefix[1:])
+	}
+	return false
+}
+
+func isBenignPlusCodeRun3366(run []string) bool {
+	if len(run) == 0 || strings.HasSuffix(run[len(run)-1], "=") {
+		return false
+	}
+	plusCount := 0
+	for _, tok := range run {
+		if isBenignPlusCodeToken3366(tok) {
+			plusCount++
+			continue
+		}
+		if !isSpaceSplitBenignWordOrIdent3366(tok) {
+			return false
+		}
+	}
+	return plusCount > 0 && plusCount*2 >= len(run)
+}
+
+func isLikelyHorizontalNarrowBinaryProse3366(run []string) bool {
+	if len(run) == 0 {
+		return false
+	}
+	firstLen := len(run[0])
+	uniform := firstLen > 0
+	upperInitial := 0
+	strictVowelTokens := 0
+	for idx, tok := range run {
+		if idx < len(run)-1 && len(tok) != firstLen {
+			uniform = false
+		}
+		if idx == len(run)-1 && len(tok) > firstLen {
+			uniform = false
+		}
+		if len(tok) > 0 && tok[0] >= 'A' && tok[0] <= 'Z' {
+			upperInitial++
+		}
+		hasVowel := false
+		for i := 0; i < len(tok); i++ {
+			switch tok[i] {
+			case 'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U':
+				hasVowel = true
+			}
+		}
+		if hasVowel {
+			strictVowelTokens++
+		}
+	}
+	return uniform || upperInitial >= 2 || strictVowelTokens*2 < len(run)
+}
+
+// isDecodableBase64Slices3366 reports whether concatenating parts can form a
+// syntactically valid RFC 4648 Base64/Base64URL payload with zero allocations.
+func isDecodableBase64Slices3366(parts []string, totalLen int) bool {
+	if totalLen < 2 || totalLen%4 == 1 {
+		return false
+	}
+	var hasStdSym, hasURLSym, sawPad bool
+	padCount := 0
+	for _, part := range parts {
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if c == '=' {
+				sawPad = true
+				padCount++
+				if padCount > 2 {
+					return false
+				}
+				continue
+			}
+			if sawPad {
+				return false
+			}
+			switch c {
+			case '+', '/':
+				hasStdSym = true
+			case '-', '_':
+				hasURLSym = true
+			}
+		}
+	}
+	if hasStdSym && hasURLSym {
+		return false
+	}
+	if sawPad && totalLen%4 != 0 {
+		return false
+	}
+	return true
+}
+
+func decodeStackBase64Slices3366(parts []string, totalLen int, dst *[192]byte) ([]byte, bool) {
+	if totalLen < 4 || totalLen > 256 || totalLen%4 == 1 {
+		return nil, false
+	}
+	var raw [256]byte
+	pos := 0
+	for _, part := range parts {
+		pos += copy(raw[pos:], part)
+	}
+	s := raw[:pos]
+	if len(s) < 4 || len(s)%4 == 1 {
+		return nil, false
+	}
+	outLen := 0
+	for len(s) >= 4 {
+		v0 := base64ValTable3305[s[0]]
+		v1 := base64ValTable3305[s[1]]
+		v2 := base64ValTable3305[s[2]]
+		v3 := base64ValTable3305[s[3]]
+		if v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1 {
+			return nil, false
+		}
+		if v2 == -2 || v3 == -2 {
+			if len(s) != 4 {
+				return nil, false
+			}
+			dst[outLen] = byte((v0 << 2) | (v1 >> 4))
+			outLen++
+			if v2 >= 0 {
+				dst[outLen] = byte(((v1 & 0x0F) << 4) | (v2 >> 2))
+				outLen++
+			} else if v3 != -2 {
+				return nil, false
+			}
+			return dst[:outLen], outLen > 0
+		}
+		dst[outLen] = byte((v0 << 2) | (v1 >> 4))
+		dst[outLen+1] = byte(((v1 & 0x0F) << 4) | (v2 >> 2))
+		dst[outLen+2] = byte(((v2 & 0x03) << 6) | v3)
+		outLen += 3
+		s = s[4:]
+	}
+	if len(s) >= 2 {
+		v0 := base64ValTable3305[s[0]]
+		v1 := base64ValTable3305[s[1]]
+		if v0 < 0 || v1 < 0 {
+			return nil, false
+		}
+		dst[outLen] = byte((v0 << 2) | (v1 >> 4))
+		outLen++
+		if len(s) == 3 {
+			v2 := base64ValTable3305[s[2]]
+			if v2 < 0 {
+				return nil, false
+			}
+			dst[outLen] = byte(((v1 & 0x0F) << 4) | (v2 >> 2))
+			outLen++
+		}
+	}
+	return dst[:outLen], outLen > 0
+}
+
+func hasPrintableTextRun3366(b []byte) bool {
+	runStart := -1
+	for i := 0; i < len(b); {
+		c := b[i]
+		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
+			if runStart < 0 {
+				runStart = i
+			}
+			i++
+			continue
+		}
+		if c >= 0x80 {
+			r, size := utf8.DecodeRune(b[i:])
+			if r != utf8.RuneError && size > 1 && unicode.IsPrint(r) {
+				if runStart < 0 {
+					runStart = i
+				}
+				i += size
+				continue
+			}
+		}
+		if runStart >= 0 && len(bytes.TrimSpace(b[runStart:i])) >= 8 {
+			return true
+		}
+		runStart = -1
+		i++
+	}
+	return runStart >= 0 && len(bytes.TrimSpace(b[runStart:])) >= 8
+}
+
 func shouldTrustSpaceSplitBinary3366(
 	run []string,
 	decoded []byte,
@@ -300,7 +563,11 @@ func shouldTrustSpaceSplitBinary3366(
 	if hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
 		return true
 	}
-	if shouldTrustNarrowMultilineBinary3366(run, decoded) {
+	if isBenignPlusCodeRun3366(run) {
+		return false
+	}
+	if (!allOrdinaryProse || isLikelyHorizontalNarrowBinaryProse3366(run)) &&
+		shouldTrustNarrowMultilineBinary3366(run, decoded) {
 		return true
 	}
 	if allWordOrIdent || allOrdinaryProse {
@@ -417,6 +684,31 @@ func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenC
 				trusted(strictOversizedBase64RecordKind, "oversized_base64")
 			}
 			return
+		}
+		if !isDecodableBase64Slices3366(sub, subLen) {
+			return
+		}
+		if allOrdinaryProse || isBenignPlusCodeRun3366(sub) {
+			var decoded []byte
+			var ok bool
+			var stackBuf [192]byte
+			if subLen <= 256 {
+				decoded, ok = decodeStackBase64Slices3366(sub, subLen, &stackBuf)
+			} else {
+				decoded, ok = decodeBoundedBase64(strings.Join(sub, ""))
+			}
+			if !ok {
+				return
+			}
+			isAuditable := isValidAuditableTextBytes(decoded)
+			_, isUTF16 := decodeUTF16TextIfLikely(decoded)
+			_, isUTF32 := decodeUTF32TextIfLikely(decoded)
+			trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
+				shouldTrustSpaceSplitBinary3366(sub, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)
+			hasPrintable := !isAuditable && !isUTF16 && !isUTF32 && !trustBin && hasPrintableTextRun3366(decoded)
+			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintable {
+				return
+			}
 		}
 		if runsChecked >= maxSpaceSplitB64Runs3366 {
 			budgetExhausted = true

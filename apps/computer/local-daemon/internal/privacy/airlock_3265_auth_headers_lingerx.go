@@ -195,28 +195,43 @@ func authTokenCheckBase64Layers3265(lowerName, raw string, allowOpaqueProviderKe
 		return true
 	}
 	if isValidAuditableTextBytes(decoded) {
+		if allowOpaqueProviderKey {
+			return authTokenInspectDecodedTextDeterministic3366(lowerName, string(decoded), depth+1)
+		}
 		return authTokenInspectDecodedText3265(lowerName, string(decoded), depth+1)
 	}
 	if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 {
-		if authTokenInspectDecodedText3265(lowerName, utf16Text, depth+1) {
+		if allowOpaqueProviderKey {
+			if authTokenInspectDecodedTextDeterministic3366(lowerName, utf16Text, depth+1) {
+				return true
+			}
+		} else if authTokenInspectDecodedText3265(lowerName, utf16Text, depth+1) {
 			return true
 		}
 	}
 	if utf32Text, ok32 := decodeUTF32TextIfLikely(decoded); ok32 {
-		if authTokenInspectDecodedText3265(lowerName, utf32Text, depth+1) {
+		if allowOpaqueProviderKey {
+			if authTokenInspectDecodedTextDeterministic3366(lowerName, utf32Text, depth+1) {
+				return true
+			}
+		} else if authTokenInspectDecodedText3265(lowerName, utf32Text, depth+1) {
 			return true
 		}
 	}
-	if authTokenInspectPrintableBytes3338(lowerName, decoded, depth+1) {
-		return true
-	}
 	if allowOpaqueProviderKey {
-		// Even on sk-/AIza-prefixed tokens, reject explicit NUL-heavy/control
-		// binary or non-URL-safe base64 symbols.
+		if authTokenInspectPrintableBytesDeterministic3366(lowerName, decoded, depth+1) {
+			return true
+		}
+		// Even on sk-/AIza-prefixed tokens, reject explicit NUL-heavy/dense-
+		// control binary or non-URL-safe base64 symbols without false-blocking
+		// random bytes in legitimate opaque API keys.
 		if strings.ContainsAny(raw, "+/=") {
 			return isStrictOpaqueBinaryBase64(raw, decoded)
 		}
-		return hasExplicitControlHeavyBinary3265(decoded)
+		return hasOpaqueProviderKeyExplicitBinary3366(decoded)
+	}
+	if authTokenInspectPrintableBytes3338(lowerName, decoded, depth+1) {
+		return true
 	}
 	return isStrictOpaqueBinaryBase64(raw, decoded)
 }
