@@ -2169,6 +2169,18 @@ paths:
     $ref: "../paths/agent-library-gallery.yaml#/restoreAll"
   /api/agent/v1/library/gallery/clear:
     $ref: "../paths/agent-library-gallery.yaml#/clear"
+  /api/agent/v1/library/documents/search:
+    $ref: "../paths/agent-library-docs.yaml#/search"
+  /api/agent/v1/library/storage/summary:
+    $ref: "../paths/agent-library-docs.yaml#/storageSummary"
+  /api/agent/v1/library/trash:
+    $ref: "../paths/agent-library-docs.yaml#/trashList"
+  /api/agent/v1/library/trash/move:
+    $ref: "../paths/agent-library-docs.yaml#/trashMove"
+  /api/agent/v1/library/trash/restore:
+    $ref: "../paths/agent-library-docs.yaml#/trashRestore"
+  /api/agent/v1/library/trash/purge:
+    $ref: "../paths/agent-library-docs.yaml#/trashPurge"
 components:
   schemas:
     AgentEventStreamType:

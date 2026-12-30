@@ -2407,6 +2407,159 @@ Options:
 {"command":["docs","replace"],"description":"Save a tracked Native blocks/HTML working copy using its original revision baseline.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["document_id","file_path"],"properties":{"document_id":{"type":"string","pattern":"^document_[A-Za-z0-9_-]{1,119}$"},"file_path":{"type":"string","minLength":1}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","document_id","revision_id","name","unchanged"],"properties":{"status":{"enum":["replaced","unchanged"]},"document_id":{"type":"string","minLength":1},"revision_id":{"type":"string","minLength":1},"history_entry_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"unchanged":{"type":"boolean"}}},"cli":{"usage":["<document-id> <working-copy-path> [--json]"],"arguments":["<document-id>  Native Document matching the working-copy receipt.","<working-copy-path>  Tracked blocks or HTML file; stdin is not supported."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "docs search": {
+    "help": "exit 0
+teamhub docs search <query> [--limit <1-100>] [--cursor <token>] [flags]
+teamhub docs search --query <text> [--limit <1-100>] [--cursor <token>] [flags]
+Full-text search accessible Library Documents for your Sponsor in the authenticated Tenant.
+
+Arguments:
+  <query>  Search keywords (1-200 characters; mutually exclusive with --query).
+
+Options:
+  --query <value>  Search keywords (1-200 characters; use --query=<text> for values starting with '-').
+  --limit <value>  Maximum search hits per page (1-100, default 50).
+  --cursor <value>  Opaque pagination cursor returned by a previous page.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/library/documents/search with Cache-Control: no-store.
+Tenant is pinned server-side from your Agent credential; internal AccessV2 provenance graphs are omitted.
+Examples:
+teamhub docs search "quarterly budget" --json
+teamhub docs search --query "roadmap" --limit 20 --json
+",
+    "schema": "exit 0
+{"command":["docs","search"],"description":"Full-text search accessible Library Documents for your Sponsor in the authenticated Tenant.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":200},"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":{"type":"string","minLength":1,"maxLength":4096}}},"output_schema":{"type":"object","additionalProperties":false,"required":["items","has_more"],"properties":{"items":{"type":"array","maxItems":100,"items":{"type":"object","additionalProperties":false,"required":["id","title","format","representation_format","size_bytes","updated_at","owner","creator","from","capabilities"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"title":{"type":"string","maxLength":255},"format":{"type":"string","maxLength":64},"representation_format":{"type":"string","maxLength":120},"size_bytes":{"type":"integer","minimum":0},"updated_at":{"type":"string","format":"date-time"},"owner":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"kind":{"enum":["human","agent"]},"display_name":{"type":"string","maxLength":120}}},"creator":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"kind":{"enum":["human","agent"]},"display_name":{"type":"string","maxLength":120}}},"from":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["binding_kind","context_id","label"],"properties":{"binding_kind":{"type":"string","maxLength":64},"context_id":{"type":"string","minLength":1,"maxLength":64},"label":{"type":"string","maxLength":200},"page_key":{"type":"string","maxLength":256}}}},"capabilities":{"type":"object","additionalProperties":false,"required":["read","write","manage","delete","can_restore","duplicate","export","comment","use_as_context"],"properties":{"read":{"type":"boolean"},"write":{"type":"boolean"},"manage":{"type":"boolean"},"delete":{"type":"boolean"},"can_restore":{"type":"boolean"},"duplicate":{"type":"boolean"},"export":{"type":"boolean"},"comment":{"type":"boolean"},"use_as_context":{"type":"boolean"}}},"search_match":{"type":"object","additionalProperties":false,"required":["body_index_status"],"properties":{"body_index_status":{"type":"string","maxLength":64},"body_snippet":{"type":"string","maxLength":500}}}}}},"has_more":{"type":"boolean"},"next_cursor":{"type":"string","minLength":1,"maxLength":4096}}},"cli":{"usage":["<query> [--limit <1-100>] [--cursor <token>] [flags]","--query <text> [--limit <1-100>] [--cursor <token>] [flags]"],"arguments":["<query>  Search keywords (1-200 characters; mutually exclusive with --query)."],"options":{"--query":{"description":"Search keywords (1-200 characters; use --query=<text> for values starting with '-')."},"--limit":{"description":"Maximum search hits per page (1-100, default 50)."},"--cursor":{"description":"Opaque pagination cursor returned by a previous page."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["AnotherMe-only Tier A read backed by GET /api/agent/v1/library/documents/search with Cache-Control: no-store.","Tenant is pinned server-side from your Agent credential; internal AccessV2 provenance graphs are omitted."]}}
+",
+  },
+  "docs storage": {
+    "help": "exit 0
+teamhub docs storage [flags]
+Show Tenant-pinned cloud Library storage usage, top large documents, owner breakdown, and Trash reclaimable footprint.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/library/storage/summary with Cache-Control: no-store.
+Host database size is strictly excluded from Agent responses.
+Examples:
+teamhub docs storage --json
+teamhub docs storage --fields active_documents_count,active_unique_bytes,trash_reclaimable_bytes --json
+",
+    "schema": "exit 0
+{"command":["docs","storage"],"description":"Show Tenant-pinned cloud Library storage usage, top large documents, owner breakdown, and Trash reclaimable footprint.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["active_documents_count","active_logical_bytes","active_unique_bytes","owned","shared","trash_documents_count","trash_reclaimable_bytes","trash_logical_bytes","trash_snapshot_token","top_large_documents","by_owner"],"properties":{"active_documents_count":{"type":"integer","minimum":0},"active_logical_bytes":{"type":"integer","minimum":0},"active_unique_bytes":{"type":"integer","minimum":0},"owned":{"type":"object","additionalProperties":false,"required":["documents_count","logical_bytes","unique_bytes"],"properties":{"documents_count":{"type":"integer","minimum":0},"logical_bytes":{"type":"integer","minimum":0},"unique_bytes":{"type":"integer","minimum":0}}},"shared":{"type":"object","additionalProperties":false,"required":["documents_count","logical_bytes","unique_bytes"],"properties":{"documents_count":{"type":"integer","minimum":0},"logical_bytes":{"type":"integer","minimum":0},"unique_bytes":{"type":"integer","minimum":0}}},"trash_documents_count":{"type":"integer","minimum":0},"trash_reclaimable_bytes":{"type":"integer","minimum":0},"trash_logical_bytes":{"type":"integer","minimum":0},"trash_snapshot_token":{"type":"string","minLength":1,"maxLength":128},"top_large_documents":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["id","title","format","representation_format","size_bytes","updated_at","owner","scope","capabilities"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"title":{"type":"string","maxLength":255},"format":{"type":"string","maxLength":64},"representation_format":{"type":"string","maxLength":120},"size_bytes":{"type":"integer","minimum":0},"updated_at":{"type":"string","format":"date-time"},"owner":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"kind":{"enum":["human","agent"]},"display_name":{"type":"string","maxLength":120}}},"scope":{"enum":["owned","shared"]},"capabilities":{"type":"object","additionalProperties":false,"required":["delete","can_restore"],"properties":{"delete":{"type":"boolean"},"can_restore":{"type":"boolean"}}}}}},"by_owner":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["owner","scope","documents_count","logical_bytes","unique_bytes"],"properties":{"owner":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"kind":{"enum":["human","agent"]},"display_name":{"type":"string","maxLength":120}}},"scope":{"enum":["owned","shared"]},"documents_count":{"type":"integer","minimum":0},"logical_bytes":{"type":"integer","minimum":0},"unique_bytes":{"type":"integer","minimum":0}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["AnotherMe-only Tier A read backed by GET /api/agent/v1/library/storage/summary with Cache-Control: no-store.","Host database size is strictly excluded from Agent responses."]}}
+",
+  },
+  "docs trash list": {
+    "help": "exit 0
+teamhub docs trash list [--limit <1-100>] [--cursor <token>] [flags]
+List trashed Library Documents with reclaimable byte totals and a snapshot token for your Sponsor.
+
+Options:
+  --limit <value>  Maximum trashed Documents per page (1-100, default 50).
+  --cursor <value>  Opaque pagination cursor returned by a previous page.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/library/trash with Cache-Control: no-store.
+Examples:
+teamhub docs trash list --json
+teamhub docs trash list --limit 25 --json
+",
+    "schema": "exit 0
+{"command":["docs","trash","list"],"description":"List trashed Library Documents with reclaimable byte totals and a snapshot token for your Sponsor.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":{"type":"string","minLength":1,"maxLength":4096}}},"output_schema":{"type":"object","additionalProperties":false,"required":["items","total_count","reclaimable_bytes","logical_bytes","snapshot_token","has_more"],"properties":{"items":{"type":"array","maxItems":100,"items":{"type":"object","additionalProperties":false,"required":["id","title","format","representation_format","owner","size_bytes","trashed_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"title":{"type":"string","maxLength":255},"format":{"type":"string","maxLength":64},"representation_format":{"type":"string","maxLength":120},"owner":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"kind":{"enum":["human","agent"]},"display_name":{"type":"string","maxLength":120}}},"size_bytes":{"type":"integer","minimum":0},"trashed_at":{"type":"string","format":"date-time"}}}},"total_count":{"type":"integer","minimum":0},"reclaimable_bytes":{"type":"integer","minimum":0},"logical_bytes":{"type":"integer","minimum":0},"snapshot_token":{"type":"string","minLength":1,"maxLength":128},"has_more":{"type":"boolean"},"next_cursor":{"type":"string","minLength":1,"maxLength":4096}}},"cli":{"usage":["[--limit <1-100>] [--cursor <token>] [flags]"],"arguments":[],"options":{"--limit":{"description":"Maximum trashed Documents per page (1-100, default 50)."},"--cursor":{"description":"Opaque pagination cursor returned by a previous page."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["AnotherMe-only Tier A read backed by GET /api/agent/v1/library/trash with Cache-Control: no-store."]}}
+",
+  },
+  "docs trash move": {
+    "help": "exit 0
+teamhub docs trash move <document-id> [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash move --document-id <id>... [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash move --document-ids <id1,id2,...> [--dry-run] [--expected-version <token>] [flags]
+Move 1 to 200 accessible Library Documents to Trash (reversible via docs trash restore).
+
+Arguments:
+  <document-id>  Single Document ID to move to Trash (mutually exclusive with --document-id and --document-ids).
+
+Options:
+  --document-id <value>  Document ID to move to Trash (repeatable, 1-200 unique IDs).
+  --document-ids <value>  Comma-separated Document IDs to move to Trash (1-200 unique IDs).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reversible Tier B write backed by POST /api/agent/v1/library/trash/move.
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version, and --operation-id.
+Examples:
+teamhub docs trash move doc_01 --dry-run --json
+teamhub docs trash move --document-id doc_01 --document-id doc_02 --json
+",
+    "schema": "exit 0
+{"command":["docs","trash","move"],"description":"Move 1 to 200 accessible Library Documents to Trash (reversible via docs trash restore).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["document_ids"],"properties":{"document_ids":{"type":"array","minItems":1,"maxItems":200,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64}},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["succeeded","already_trashed","failed","state_version"],"properties":{"succeeded":{"type":"array","maxItems":200,"items":{"type":"string","minLength":1,"maxLength":64}},"already_trashed":{"type":"array","maxItems":200,"items":{"type":"string","minLength":1,"maxLength":64}},"failed":{"type":"array","maxItems":200,"items":{"type":"object","additionalProperties":false,"required":["document_id","code","message"],"properties":{"document_id":{"type":"string","minLength":1,"maxLength":64},"code":{"type":"string","maxLength":64},"message":{"type":"string","maxLength":256}}}},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<document-id> [--dry-run] [--expected-version <token>] [flags]","--document-id <id>... [--dry-run] [--expected-version <token>] [flags]","--document-ids <id1,id2,...> [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<document-id>  Single Document ID to move to Trash (mutually exclusive with --document-id and --document-ids)."],"options":{"--document-id":{"description":"Document ID to move to Trash (repeatable, 1-200 unique IDs).","repeatable":true},"--document-ids":{"description":"Comma-separated Document IDs to move to Trash (1-200 unique IDs)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Reversible Tier B write backed by POST /api/agent/v1/library/trash/move.","Supports Plan -> Verify -> Apply via --dry-run, --expected-version, and --operation-id."]}}
+",
+  },
+  "docs trash purge": {
+    "help": "exit 0
+teamhub docs trash purge --all [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash purge --document-id <id>... [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash purge --document-ids <id1,id2,...> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+Request irreversible permanent deletion of trashed Library Documents behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Options:
+  --all  Purge all eligible trashed Documents in your Library Trash (mutually exclusive with --document-id / --document-ids).
+  --document-id <value>  Trashed Document ID to purge permanently (repeatable, 1-200 unique IDs).
+  --document-ids <value>  Comma-separated trashed Document IDs to purge permanently (1-200 unique IDs).
+  --rationale <value>  Optional reason displayed on the Sponsor's confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor approval on a critical irreversible cli_action_confirmation card (action_code: docs.trash.purge, exits with code 6).
+Use --dry-run to inspect eligible_count, protected_count, reclaimable_bytes, and expected_state_version without creating a card (exits with code 0).
+Examples:
+teamhub docs trash purge --all --dry-run --json
+teamhub docs trash purge --document-id doc_01 --rationale "Reclaim storage space" --json
+",
+    "schema": "exit 0
+{"command":["docs","trash","purge"],"description":"Request irreversible permanent deletion of trashed Library Documents behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"all":{"type":"boolean","const":true,"description":"When true, purge all eligible trashed Documents in the authenticated Tenant (mutually exclusive with document_ids)."},"document_ids":{"type":"array","minItems":1,"maxItems":200,"uniqueItems":true,"description":"Specific trashed Document IDs to purge permanently (mutually exclusive with all).","items":{"type":"string","minLength":1,"maxLength":64}},"rationale":{"type":"string","minLength":1,"maxLength":240},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}},"oneOf":[{"required":["all"],"not":{"required":["document_ids"]}},{"required":["document_ids"],"not":{"required":["all"]}}]},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["--all [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]","--document-id <id>... [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]","--document-ids <id1,id2,...> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":[],"options":{"--all":{"description":"Purge all eligible trashed Documents in your Library Trash (mutually exclusive with --document-id / --document-ids).","boolean":true},"--document-id":{"description":"Trashed Document ID to purge permanently (repeatable, 1-200 unique IDs).","repeatable":true},"--document-ids":{"description":"Comma-separated trashed Document IDs to purge permanently (1-200 unique IDs)."},"--rationale":{"description":"Optional reason displayed on the Sponsor's confirmation card (1-240 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a critical irreversible cli_action_confirmation card (action_code: docs.trash.purge, exits with code 6).","Use --dry-run to inspect eligible_count, protected_count, reclaimable_bytes, and expected_state_version without creating a card (exits with code 0)."]}}
+",
+  },
+  "docs trash restore": {
+    "help": "exit 0
+teamhub docs trash restore <document-id> [--dry-run] [--expected-version <token>] [flags]
+Restore one trashed Library Document back to active status for your Sponsor.
+
+Arguments:
+  <document-id>  Trashed Document ID to restore.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reversible Tier B write backed by POST /api/agent/v1/library/trash/restore.
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version, and --operation-id.
+Examples:
+teamhub docs trash restore doc_01 --dry-run --json
+teamhub docs trash restore doc_01 --json
+",
+    "schema": "exit 0
+{"command":["docs","trash","restore"],"description":"Restore one trashed Library Document back to active status for your Sponsor.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["document_id"],"properties":{"document_id":{"type":"string","minLength":1,"maxLength":64},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["document_id","restored","state_version"],"properties":{"document_id":{"type":"string","minLength":1,"maxLength":64},"restored":{"type":"boolean"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<document-id> [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<document-id>  Trashed Document ID to restore."],"options":{"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Reversible Tier B write backed by POST /api/agent/v1/library/trash/restore.","Supports Plan -> Verify -> Apply via --dry-run, --expected-version, and --operation-id."]}}
+",
+  },
   "docs update": {
     "help": "exit 0
 teamhub docs update <document-id> --command <action> [flags]
@@ -11010,6 +11163,123 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Examples:
 teamhub docs file get document_example block_proposal -o ./proposal.pdf
+
+teamhub docs search <query> [--limit <1-100>] [--cursor <token>] [flags]
+teamhub docs search --query <text> [--limit <1-100>] [--cursor <token>] [flags]
+Full-text search accessible Library Documents for your Sponsor in the authenticated Tenant.
+
+Arguments:
+  <query>  Search keywords (1-200 characters; mutually exclusive with --query).
+
+Options:
+  --query <value>  Search keywords (1-200 characters; use --query=<text> for values starting with '-').
+  --limit <value>  Maximum search hits per page (1-100, default 50).
+  --cursor <value>  Opaque pagination cursor returned by a previous page.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/library/documents/search with Cache-Control: no-store.
+Tenant is pinned server-side from your Agent credential; internal AccessV2 provenance graphs are omitted.
+Examples:
+teamhub docs search "quarterly budget" --json
+teamhub docs search --query "roadmap" --limit 20 --json
+
+teamhub docs storage [flags]
+Show Tenant-pinned cloud Library storage usage, top large documents, owner breakdown, and Trash reclaimable footprint.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/library/storage/summary with Cache-Control: no-store.
+Host database size is strictly excluded from Agent responses.
+Examples:
+teamhub docs storage --json
+teamhub docs storage --fields active_documents_count,active_unique_bytes,trash_reclaimable_bytes --json
+
+teamhub docs trash list [--limit <1-100>] [--cursor <token>] [flags]
+List trashed Library Documents with reclaimable byte totals and a snapshot token for your Sponsor.
+
+Options:
+  --limit <value>  Maximum trashed Documents per page (1-100, default 50).
+  --cursor <value>  Opaque pagination cursor returned by a previous page.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/library/trash with Cache-Control: no-store.
+Examples:
+teamhub docs trash list --json
+teamhub docs trash list --limit 25 --json
+
+teamhub docs trash move <document-id> [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash move --document-id <id>... [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash move --document-ids <id1,id2,...> [--dry-run] [--expected-version <token>] [flags]
+Move 1 to 200 accessible Library Documents to Trash (reversible via docs trash restore).
+
+Arguments:
+  <document-id>  Single Document ID to move to Trash (mutually exclusive with --document-id and --document-ids).
+
+Options:
+  --document-id <value>  Document ID to move to Trash (repeatable, 1-200 unique IDs).
+  --document-ids <value>  Comma-separated Document IDs to move to Trash (1-200 unique IDs).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reversible Tier B write backed by POST /api/agent/v1/library/trash/move.
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version, and --operation-id.
+Examples:
+teamhub docs trash move doc_01 --dry-run --json
+teamhub docs trash move --document-id doc_01 --document-id doc_02 --json
+
+teamhub docs trash restore <document-id> [--dry-run] [--expected-version <token>] [flags]
+Restore one trashed Library Document back to active status for your Sponsor.
+
+Arguments:
+  <document-id>  Trashed Document ID to restore.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reversible Tier B write backed by POST /api/agent/v1/library/trash/restore.
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version, and --operation-id.
+Examples:
+teamhub docs trash restore doc_01 --dry-run --json
+teamhub docs trash restore doc_01 --json
+
+teamhub docs trash purge --all [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash purge --document-id <id>... [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+teamhub docs trash purge --document-ids <id1,id2,...> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+Request irreversible permanent deletion of trashed Library Documents behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Options:
+  --all  Purge all eligible trashed Documents in your Library Trash (mutually exclusive with --document-id / --document-ids).
+  --document-id <value>  Trashed Document ID to purge permanently (repeatable, 1-200 unique IDs).
+  --document-ids <value>  Comma-separated trashed Document IDs to purge permanently (1-200 unique IDs).
+  --rationale <value>  Optional reason displayed on the Sponsor's confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor approval on a critical irreversible cli_action_confirmation card (action_code: docs.trash.purge, exits with code 6).
+Use --dry-run to inspect eligible_count, protected_count, reclaimable_bytes, and expected_state_version without creating a card (exits with code 0).
+Examples:
+teamhub docs trash purge --all --dry-run --json
+teamhub docs trash purge --document-id doc_01 --rationale "Reclaim storage space" --json
 ",
   "doctor": "exit 0
 teamhub doctor [--offline] [flags]

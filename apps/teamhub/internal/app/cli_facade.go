@@ -68,6 +68,10 @@ type CliConfirmationSpec struct {
 	// Callers setting this must bind any caller-supplied expected_state_version
 	// in RequestFingerprint.
 	ExcludeExpectedStateVersionFromIdempotencyHash bool
+	// IdempotencyParams optionally overrides Params when computing the
+	// idempotency request hash so retries remain deterministic even when Params
+	// embeds server-resolved snapshots (such as trashed_at timestamps).
+	IdempotencyParams json.RawMessage
 }
 
 // CliPendingConfirmationResponse is the unified HTTP 200 receipt returned when

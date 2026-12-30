@@ -799,6 +799,12 @@ export const commandExamples: Record<string, string[]> = {
   gallery_restore: ["doc_ver_example_1"],
   gallery_restore_all: [],
   gallery_clear: ["--origin", "generated", "--rationale", "Declutter drafts"],
+  library_docs_search: ["quarterly budget", "--limit", "10"],
+  library_storage_summary: [],
+  library_trash_list: ["--limit", "10"],
+  library_trash_move: ["document_one"],
+  library_trash_restore: ["document_one"],
+  library_trash_purge: ["--all", "--rationale", "Reclaim storage space"],
   meetings_memo_get: ["capture_one"],
   meetings_memo_set: ["capture_one", "--content", "Private follow-up notes"],
   meetings_transcript_get: ["capture_one"],
@@ -1945,6 +1951,143 @@ export async function optionalAgentDomainMockResponse(
       expires_at: "2026-12-14T10:15:00Z",
       action_code: "meetings.hide",
       action_summary: "Hide meeting capture_one from your Meetings view",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/documents/search") {
+    return Response.json({
+      items: [
+        {
+          id: "document_one",
+          title: "Quarterly Budget Plan",
+          format: "blocknote",
+          representation_format: "markdown",
+          size_bytes: 4096,
+          updated_at: "2026-12-30T10:00:00Z",
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          creator: {
+            id: "actor_human_1",
+            kind: "human",
+            display_name: "Alice",
+          },
+          from: [
+            {
+              binding_kind: "room",
+              context_id: "room_one",
+              label: "Finance",
+            },
+          ],
+          capabilities: {
+            read: true,
+            write: true,
+            manage: true,
+            delete: true,
+            can_restore: true,
+            duplicate: true,
+            export: true,
+            comment: true,
+            use_as_context: true,
+          },
+          search_match: {
+            body_index_status: "ready",
+            body_snippet: "...quarterly budget forecast...",
+          },
+        },
+      ],
+      has_more: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/storage/summary") {
+    return Response.json({
+      active_documents_count: 12,
+      active_logical_bytes: 204800,
+      active_unique_bytes: 163840,
+      owned: {
+        documents_count: 10,
+        logical_bytes: 184320,
+        unique_bytes: 147456,
+      },
+      shared: {
+        documents_count: 2,
+        logical_bytes: 20480,
+        unique_bytes: 16384,
+      },
+      trash_documents_count: 2,
+      trash_reclaimable_bytes: 12288,
+      trash_logical_bytes: 16384,
+      trash_snapshot_token:
+        "trash_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      top_large_documents: [
+        {
+          id: "document_one",
+          title: "Quarterly Budget Plan",
+          format: "blocknote",
+          representation_format: "markdown",
+          size_bytes: 40960,
+          updated_at: "2026-12-30T10:00:00Z",
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          scope: "owned",
+          capabilities: { delete: true, can_restore: true },
+        },
+      ],
+      by_owner: [
+        {
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          scope: "owned",
+          documents_count: 10,
+          logical_bytes: 184320,
+          unique_bytes: 147456,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash") {
+    return Response.json({
+      items: [
+        {
+          id: "document_one",
+          title: "Old Draft",
+          format: "blocknote",
+          representation_format: "markdown",
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          size_bytes: 8192,
+          trashed_at: "2026-12-30T09:00:00Z",
+        },
+      ],
+      total_count: 1,
+      reclaimable_bytes: 8192,
+      logical_bytes: 8192,
+      snapshot_token:
+        "trash_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      has_more: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash/move") {
+    return Response.json({
+      succeeded: ["document_one"],
+      already_trashed: [],
+      failed: [],
+      state_version:
+        "ltrashv1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash/restore") {
+    return Response.json({
+      document_id: "document_one",
+      restored: true,
+      state_version:
+        "ltrashv1:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash/purge") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_docs_trash_purge_1",
+      room_id: "room_one",
+      message_id: "msg_docs_trash_purge_1",
+      expires_at: "2026-12-30T10:15:00Z",
+      action_code: "docs.trash.purge",
+      action_summary:
+        "Permanently purge 1 eligible Document(s) from all Library Trash Documents",
     });
   }
   const sawMock = await studioAlchemyWidgetsMockResponse(endpoint, request);

@@ -1737,4 +1737,12 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Stage1SensitiveWrite:     true,
 		RequiresConfirmationCard: true,
 	},
+
+	// Library Full-Text Search, Storage Summary, and Trash (AnotherMe-only, owner-scoped).
+	"library_docs_search":     {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false},
+	"library_storage_summary": {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false},
+	"library_trash_list":      {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false},
+	"library_trash_move":      {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"library_trash_restore":   {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"library_trash_purge":     {Tier: ActionTierC, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true, RequiresConfirmationCard: true},
 }

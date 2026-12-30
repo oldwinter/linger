@@ -374,6 +374,14 @@ var agentAPIRoutePolicyTable = map[string]agentAPIRoutePolicy{
 	http.MethodPost + " /api/agent/v1/library/gallery/restore":     actionRoutePolicy("gallery_restore"),
 	http.MethodPost + " /api/agent/v1/library/gallery/restore-all": actionRoutePolicy("gallery_restore_all"),
 	http.MethodPost + " /api/agent/v1/library/gallery/clear":       actionRoutePolicy("gallery_clear"),
+
+	// Library Full-Text Search, Storage Summary, and Trash (AnotherMe-only).
+	http.MethodGet + " /api/agent/v1/library/documents/search": actionRoutePolicy("library_docs_search"),
+	http.MethodGet + " /api/agent/v1/library/storage/summary":  actionRoutePolicy("library_storage_summary"),
+	http.MethodGet + " /api/agent/v1/library/trash":            actionRoutePolicy("library_trash_list"),
+	http.MethodPost + " /api/agent/v1/library/trash/move":      actionRoutePolicy("library_trash_move"),
+	http.MethodPost + " /api/agent/v1/library/trash/restore":   actionRoutePolicy("library_trash_restore"),
+	http.MethodPost + " /api/agent/v1/library/trash/purge":     actionRoutePolicy("library_trash_purge"),
 }
 
 func (p agentAPIRoutePolicy) allowsReadOnlySweep() bool {

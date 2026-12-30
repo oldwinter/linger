@@ -26,6 +26,7 @@ import {
 } from "../dry-run-contract.js";
 import { parseCliDurationMs } from "../duration.js";
 import { GLOBAL_OUTPUT_OPTIONS } from "../output-budget.js";
+import { validateObjectArgsAgainstInputSchema } from "./input-schema-guard.js";
 import {
   JSONRPC_ERROR,
   McpProtocolError,
@@ -680,13 +681,19 @@ function convertObjectArgsToArgv(
       readonly json?: string;
     }
   >;
+  const positionalNames = extractPositionalNames(def);
+  validateObjectArgsAgainstInputSchema(
+    def.inputSchema,
+    rawArgs,
+    allowedOptions,
+    positionalNames,
+  );
   const schemaProperties =
     def.inputSchema &&
     isPlainObject(def.inputSchema) &&
     isPlainObject(def.inputSchema.properties)
       ? def.inputSchema.properties
       : undefined;
-  const positionalNames = extractPositionalNames(def);
   const positionalsByIndex = new Map<number, string>();
   const explicitPositionals: string[] = [];
   let explicitPositionalsSeen = false;
@@ -804,7 +811,8 @@ function convertObjectArgsToArgv(
         propSchema?.type === "array"
       ) {
         const maxListLength =
-          normalizedKey === "segment_ids" &&
+          (normalizedKey === "segment_ids" ||
+            normalizedKey === "document_ids") &&
           typeof propSchema.maxItems === "number" &&
           Number.isInteger(propSchema.maxItems) &&
           propSchema.maxItems > 0 &&

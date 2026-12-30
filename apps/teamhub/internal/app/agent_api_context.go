@@ -80,8 +80,22 @@ func isAgentMeetingWorkspacePath(path string) bool {
 	}
 }
 
+func isAgentLibraryDocsPath(path string) bool {
+	switch path {
+	case "/api/agent/v1/library/documents/search",
+		"/api/agent/v1/library/storage/summary",
+		"/api/agent/v1/library/trash",
+		"/api/agent/v1/library/trash/move",
+		"/api/agent/v1/library/trash/restore",
+		"/api/agent/v1/library/trash/purge":
+		return true
+	default:
+		return false
+	}
+}
+
 func isStrictAgentAPINoStorePath(path string) bool {
-	return isAgentLibraryGalleryPath(path) || isAgentMeetingWorkspacePath(path)
+	return isAgentLibraryGalleryPath(path) || isAgentMeetingWorkspacePath(path) || isAgentLibraryDocsPath(path)
 }
 
 func (a *App) writeAgentTargetError(

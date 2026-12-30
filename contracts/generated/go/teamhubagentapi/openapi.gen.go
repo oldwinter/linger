@@ -1112,6 +1112,24 @@ func (e AgentKnowledgeSearchRequestScope) Valid() bool {
 	}
 }
 
+// Defines values for AgentLibraryActorKind.
+const (
+	AgentLibraryActorKindAgent AgentLibraryActorKind = "agent"
+	AgentLibraryActorKindHuman AgentLibraryActorKind = "human"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryActorKind enum.
+func (e AgentLibraryActorKind) Valid() bool {
+	switch e {
+	case AgentLibraryActorKindAgent:
+		return true
+	case AgentLibraryActorKindHuman:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentLibraryGalleryAuthorKind.
 const (
 	AgentLibraryGalleryAuthorKindAgent AgentLibraryGalleryAuthorKind = "agent"
@@ -1163,6 +1181,24 @@ func (e AgentLibraryGalleryOriginFilter) Valid() bool {
 	case AgentLibraryGalleryOriginFilterGenerated:
 		return true
 	case AgentLibraryGalleryOriginFilterUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLibraryStorageScope.
+const (
+	AgentLibraryStorageScopeOwned  AgentLibraryStorageScope = "owned"
+	AgentLibraryStorageScopeShared AgentLibraryStorageScope = "shared"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryStorageScope enum.
+func (e AgentLibraryStorageScope) Valid() bool {
+	switch e {
+	case AgentLibraryStorageScopeOwned:
+		return true
+	case AgentLibraryStorageScopeShared:
 		return true
 	default:
 		return false
@@ -7343,6 +7379,9 @@ type AgentApiErrorDetails struct {
 	// BlockingDecisionIds Pending or authorizing decision IDs blocking a Work Item close.
 	BlockingDecisionIds *[]string `json:"blocking_decision_ids,omitempty"`
 
+	// CurrentStateVersion Fresh optimistic-concurrency state version token observed by TeamHub when rejecting a stale expected_state_version with version_conflict.
+	CurrentStateVersion *string `json:"current_state_version,omitempty"`
+
 	// ExistingMessageId Identifier of the earlier visible Message in the same Run that matched a rejected duplicate_message send.
 	ExistingMessageId *string               `json:"existing_message_id,omitempty"`
 	InteractionId     *string               `json:"interaction_id,omitempty"`
@@ -8850,6 +8889,50 @@ type AgentKnowledgeSearchRequest struct {
 // AgentKnowledgeSearchRequestScope Return only one list with the whole result size, summaries (Wiki pages and Daily/Weekly reports) or originals (conversations, recordings, mail, documents, notes, the Profile). Omit to get both.
 type AgentKnowledgeSearchRequestScope string
 
+// AgentLibraryActor defines model for AgentLibraryActor.
+type AgentLibraryActor struct {
+	DisplayName string `json:"display_name"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Kind Kind of actor associated with a Library Document.
+	Kind AgentLibraryActorKind `json:"kind"`
+}
+
+// AgentLibraryActorKind Kind of actor associated with a Library Document.
+type AgentLibraryActorKind string
+
+// AgentLibraryDocumentCapabilities defines model for AgentLibraryDocumentCapabilities.
+type AgentLibraryDocumentCapabilities struct {
+	CanRestore   bool `json:"can_restore"`
+	Comment      bool `json:"comment"`
+	Delete       bool `json:"delete"`
+	Duplicate    bool `json:"duplicate"`
+	Export       bool `json:"export"`
+	Manage       bool `json:"manage"`
+	Read         bool `json:"read"`
+	UseAsContext bool `json:"use_as_context"`
+	Write        bool `json:"write"`
+}
+
+// AgentLibraryDocumentSearchResponse defines model for AgentLibraryDocumentSearchResponse.
+type AgentLibraryDocumentSearchResponse struct {
+	HasMore    bool                         `json:"has_more"`
+	Items      []AgentLibrarySearchDocument `json:"items"`
+	NextCursor *string                      `json:"next_cursor,omitempty"`
+}
+
+// AgentLibraryDocumentSource defines model for AgentLibraryDocumentSource.
+type AgentLibraryDocumentSource struct {
+	BindingKind string `json:"binding_kind"`
+
+	// ContextId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContextId Id      `json:"context_id"`
+	Label     string  `json:"label"`
+	PageKey   *string `json:"page_key,omitempty"`
+}
+
 // AgentLibraryGalleryAuthor defines model for AgentLibraryGalleryAuthor.
 type AgentLibraryGalleryAuthor struct {
 	DisplayName string `json:"display_name"`
@@ -9011,6 +9094,219 @@ type AgentLibraryGalleryRoomSummary struct {
 	Id         Id     `json:"id"`
 	ImageCount int    `json:"image_count"`
 	Name       string `json:"name"`
+}
+
+// AgentLibrarySearchDocument Sanitized Library Document search hit scoped to the calling AnotherMe's bound Human owner and authenticated Tenant. Never exposes AccessV2 provenance graphs, account_id, credentials, or host filesystem paths.
+type AgentLibrarySearchDocument struct {
+	Capabilities AgentLibraryDocumentCapabilities `json:"capabilities"`
+	Creator      AgentLibraryActor                `json:"creator"`
+	Format       string                           `json:"format"`
+	From         []AgentLibraryDocumentSource     `json:"from"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                   Id                       `json:"id"`
+	Owner                AgentLibraryActor        `json:"owner"`
+	RepresentationFormat string                   `json:"representation_format"`
+	SearchMatch          *AgentLibrarySearchMatch `json:"search_match,omitempty"`
+	SizeBytes            int64                    `json:"size_bytes"`
+	Title                string                   `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentLibrarySearchMatch defines model for AgentLibrarySearchMatch.
+type AgentLibrarySearchMatch struct {
+	BodyIndexStatus string  `json:"body_index_status"`
+	BodySnippet     *string `json:"body_snippet,omitempty"`
+}
+
+// AgentLibraryStorageLargeDocument defines model for AgentLibraryStorageLargeDocument.
+type AgentLibraryStorageLargeDocument struct {
+	Capabilities AgentLibraryStorageLargeDocumentCapabilities `json:"capabilities"`
+	Format       string                                       `json:"format"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                   Id                `json:"id"`
+	Owner                AgentLibraryActor `json:"owner"`
+	RepresentationFormat string            `json:"representation_format"`
+
+	// Scope Ownership visibility scope for Library storage attribution.
+	Scope     AgentLibraryStorageScope `json:"scope"`
+	SizeBytes int64                    `json:"size_bytes"`
+	Title     string                   `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentLibraryStorageLargeDocumentCapabilities defines model for AgentLibraryStorageLargeDocumentCapabilities.
+type AgentLibraryStorageLargeDocumentCapabilities struct {
+	CanRestore bool `json:"can_restore"`
+	Delete     bool `json:"delete"`
+}
+
+// AgentLibraryStorageOwnerBreakdown defines model for AgentLibraryStorageOwnerBreakdown.
+type AgentLibraryStorageOwnerBreakdown struct {
+	DocumentsCount int               `json:"documents_count"`
+	LogicalBytes   int64             `json:"logical_bytes"`
+	Owner          AgentLibraryActor `json:"owner"`
+
+	// Scope Ownership visibility scope for Library storage attribution.
+	Scope       AgentLibraryStorageScope `json:"scope"`
+	UniqueBytes int64                    `json:"unique_bytes"`
+}
+
+// AgentLibraryStorageScope Ownership visibility scope for Library storage attribution.
+type AgentLibraryStorageScope string
+
+// AgentLibraryStorageScopeBreakdown defines model for AgentLibraryStorageScopeBreakdown.
+type AgentLibraryStorageScopeBreakdown struct {
+	DocumentsCount int   `json:"documents_count"`
+	LogicalBytes   int64 `json:"logical_bytes"`
+	UniqueBytes    int64 `json:"unique_bytes"`
+}
+
+// AgentLibraryStorageSummaryResponse Tenant-pinned Library storage summary for the calling AnotherMe's bound Human owner. Intentionally omits host database_size_bytes.
+type AgentLibraryStorageSummaryResponse struct {
+	ActiveDocumentsCount  int                                 `json:"active_documents_count"`
+	ActiveLogicalBytes    int64                               `json:"active_logical_bytes"`
+	ActiveUniqueBytes     int64                               `json:"active_unique_bytes"`
+	ByOwner               []AgentLibraryStorageOwnerBreakdown `json:"by_owner"`
+	Owned                 AgentLibraryStorageScopeBreakdown   `json:"owned"`
+	Shared                AgentLibraryStorageScopeBreakdown   `json:"shared"`
+	TopLargeDocuments     []AgentLibraryStorageLargeDocument  `json:"top_large_documents"`
+	TrashDocumentsCount   int                                 `json:"trash_documents_count"`
+	TrashLogicalBytes     int64                               `json:"trash_logical_bytes"`
+	TrashReclaimableBytes int64                               `json:"trash_reclaimable_bytes"`
+	TrashSnapshotToken    string                              `json:"trash_snapshot_token"`
+}
+
+// AgentLibraryTrashItem defines model for AgentLibraryTrashItem.
+type AgentLibraryTrashItem struct {
+	Format string `json:"format"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                   Id                `json:"id"`
+	Owner                AgentLibraryActor `json:"owner"`
+	RepresentationFormat string            `json:"representation_format"`
+	SizeBytes            int64             `json:"size_bytes"`
+	Title                string            `json:"title"`
+
+	// TrashedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	TrashedAt Timestamp `json:"trashed_at"`
+}
+
+// AgentLibraryTrashListResponse defines model for AgentLibraryTrashListResponse.
+type AgentLibraryTrashListResponse struct {
+	HasMore          bool                    `json:"has_more"`
+	Items            []AgentLibraryTrashItem `json:"items"`
+	LogicalBytes     int64                   `json:"logical_bytes"`
+	NextCursor       *string                 `json:"next_cursor,omitempty"`
+	ReclaimableBytes int64                   `json:"reclaimable_bytes"`
+	SnapshotToken    string                  `json:"snapshot_token"`
+	TotalCount       int                     `json:"total_count"`
+}
+
+// AgentLibraryTrashMoveFailure defines model for AgentLibraryTrashMoveFailure.
+type AgentLibraryTrashMoveFailure struct {
+	Code string `json:"code"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id     `json:"document_id"`
+	Message    string `json:"message"`
+}
+
+// AgentLibraryTrashMoveRequest defines model for AgentLibraryTrashMoveRequest.
+type AgentLibraryTrashMoveRequest struct {
+	DocumentIds []Id `json:"document_ids"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without moving Documents to Trash.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryTrashMoveResponse defines model for AgentLibraryTrashMoveResponse.
+type AgentLibraryTrashMoveResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryTrashMoveResult defines model for AgentLibraryTrashMoveResult.
+type AgentLibraryTrashMoveResult struct {
+	// AlreadyTrashed Document IDs that were already in Library Trash (no-op).
+	AlreadyTrashed []Id                           `json:"already_trashed"`
+	Failed         []AgentLibraryTrashMoveFailure `json:"failed"`
+	StateVersion   string                         `json:"state_version"`
+
+	// Succeeded Document IDs newly transitioned from active to trashed by this call.
+	Succeeded []Id `json:"succeeded"`
+}
+
+// AgentLibraryTrashPurgeAllRequest defines model for AgentLibraryTrashPurgeAllRequest.
+type AgentLibraryTrashPurgeAllRequest struct {
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+
+	// PurgeAll When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids.
+	PurgeAll  bool    `json:"purge_all"`
+	Rationale *string `json:"rationale,omitempty"`
+}
+
+// AgentLibraryTrashPurgeRequest Request permanent purge of either all eligible trashed Documents in the authenticated Tenant (`purge_all: true`) or 1..200 specific trashed Document IDs (`document_ids`). The two modes are mutually exclusive.
+type AgentLibraryTrashPurgeRequest struct {
+	union json.RawMessage
+}
+
+// AgentLibraryTrashPurgeResponse defines model for AgentLibraryTrashPurgeResponse.
+type AgentLibraryTrashPurgeResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryTrashPurgeSelectedRequest defines model for AgentLibraryTrashPurgeSelectedRequest.
+type AgentLibraryTrashPurgeSelectedRequest struct {
+	// DocumentIds Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all.
+	DocumentIds []Id `json:"document_ids"`
+
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	Rationale            *string `json:"rationale,omitempty"`
+}
+
+// AgentLibraryTrashRestoreRequest defines model for AgentLibraryTrashRestoreRequest.
+type AgentLibraryTrashRestoreRequest struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without restoring the Document.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryTrashRestoreResponse defines model for AgentLibraryTrashRestoreResponse.
+type AgentLibraryTrashRestoreResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryTrashRestoreResult defines model for AgentLibraryTrashRestoreResult.
+type AgentLibraryTrashRestoreResult struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId   Id     `json:"document_id"`
+	Restored     bool   `json:"restored"`
+	StateVersion string `json:"state_version"`
 }
 
 // AgentListAgentAvatarsRequest Lists all active Sponsor-owned Agents (Another Me and General) with their avatars and primary colors.
@@ -16159,6 +16455,13 @@ type GetAgentNeedsYouInboxParams struct {
 	Limit          *int  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// SearchAgentLibraryDocumentsParams defines parameters for SearchAgentLibraryDocuments.
+type SearchAgentLibraryDocumentsParams struct {
+	Q      string  `form:"q" json:"q"`
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListAgentLibraryGalleryParams defines parameters for ListAgentLibraryGallery.
 type ListAgentLibraryGalleryParams struct {
 	Origin     *AgentLibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
@@ -16167,6 +16470,12 @@ type ListAgentLibraryGalleryParams struct {
 	HiddenOnly *bool                            `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
 	Cursor     *string                          `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit      *int                             `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListAgentLibraryTrashParams defines parameters for ListAgentLibraryTrash.
+type ListAgentLibraryTrashParams struct {
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // GetAgentCliLookAroundConfigParams defines parameters for GetAgentCliLookAroundConfig.
@@ -16506,6 +16815,15 @@ type RestoreAgentLibraryGalleryItemJSONRequestBody = AgentLibraryGalleryRestoreR
 
 // RestoreAllAgentLibraryGalleryItemsJSONRequestBody defines body for RestoreAllAgentLibraryGalleryItems for application/json ContentType.
 type RestoreAllAgentLibraryGalleryItemsJSONRequestBody = AgentLibraryGalleryRestoreAllRequest
+
+// MoveAgentLibraryDocumentsToTrashJSONRequestBody defines body for MoveAgentLibraryDocumentsToTrash for application/json ContentType.
+type MoveAgentLibraryDocumentsToTrashJSONRequestBody = AgentLibraryTrashMoveRequest
+
+// PurgeAgentLibraryTrashJSONRequestBody defines body for PurgeAgentLibraryTrash for application/json ContentType.
+type PurgeAgentLibraryTrashJSONRequestBody = AgentLibraryTrashPurgeRequest
+
+// RestoreAgentLibraryTrashDocumentJSONRequestBody defines body for RestoreAgentLibraryTrashDocument for application/json ContentType.
+type RestoreAgentLibraryTrashDocumentJSONRequestBody = AgentLibraryTrashRestoreRequest
 
 // RunAgentLocalArenaDebateJSONRequestBody defines body for RunAgentLocalArenaDebate for application/json ContentType.
 type RunAgentLocalArenaDebateJSONRequestBody = AgentLocalArenaDebateRequest
@@ -17549,6 +17867,254 @@ func (t AgentLibraryGalleryRestoreResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentLibraryGalleryRestoreResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryTrashMoveResult returns the union data inside the AgentLibraryTrashMoveResponse as a AgentLibraryTrashMoveResult
+func (t AgentLibraryTrashMoveResponse) AsAgentLibraryTrashMoveResult() (AgentLibraryTrashMoveResult, error) {
+	var body AgentLibraryTrashMoveResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryTrashMoveResult overwrites any union data inside the AgentLibraryTrashMoveResponse as the provided AgentLibraryTrashMoveResult
+func (t *AgentLibraryTrashMoveResponse) FromAgentLibraryTrashMoveResult(v AgentLibraryTrashMoveResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryTrashMoveResult performs a merge with any union data inside the AgentLibraryTrashMoveResponse, using the provided AgentLibraryTrashMoveResult
+func (t *AgentLibraryTrashMoveResponse) MergeAgentLibraryTrashMoveResult(v AgentLibraryTrashMoveResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryTrashMoveResponse as a AgentDryRunPlan
+func (t AgentLibraryTrashMoveResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryTrashMoveResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryTrashMoveResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryTrashMoveResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryTrashMoveResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryTrashMoveResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryTrashMoveResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryTrashPurgeAllRequest returns the union data inside the AgentLibraryTrashPurgeRequest as a AgentLibraryTrashPurgeAllRequest
+func (t AgentLibraryTrashPurgeRequest) AsAgentLibraryTrashPurgeAllRequest() (AgentLibraryTrashPurgeAllRequest, error) {
+	var body AgentLibraryTrashPurgeAllRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryTrashPurgeAllRequest overwrites any union data inside the AgentLibraryTrashPurgeRequest as the provided AgentLibraryTrashPurgeAllRequest
+func (t *AgentLibraryTrashPurgeRequest) FromAgentLibraryTrashPurgeAllRequest(v AgentLibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryTrashPurgeAllRequest performs a merge with any union data inside the AgentLibraryTrashPurgeRequest, using the provided AgentLibraryTrashPurgeAllRequest
+func (t *AgentLibraryTrashPurgeRequest) MergeAgentLibraryTrashPurgeAllRequest(v AgentLibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentLibraryTrashPurgeSelectedRequest returns the union data inside the AgentLibraryTrashPurgeRequest as a AgentLibraryTrashPurgeSelectedRequest
+func (t AgentLibraryTrashPurgeRequest) AsAgentLibraryTrashPurgeSelectedRequest() (AgentLibraryTrashPurgeSelectedRequest, error) {
+	var body AgentLibraryTrashPurgeSelectedRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryTrashPurgeSelectedRequest overwrites any union data inside the AgentLibraryTrashPurgeRequest as the provided AgentLibraryTrashPurgeSelectedRequest
+func (t *AgentLibraryTrashPurgeRequest) FromAgentLibraryTrashPurgeSelectedRequest(v AgentLibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryTrashPurgeSelectedRequest performs a merge with any union data inside the AgentLibraryTrashPurgeRequest, using the provided AgentLibraryTrashPurgeSelectedRequest
+func (t *AgentLibraryTrashPurgeRequest) MergeAgentLibraryTrashPurgeSelectedRequest(v AgentLibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryTrashPurgeRequest) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryTrashPurgeRequest) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentLibraryTrashPurgeResponse as a AgentCliPendingConfirmationResponse
+func (t AgentLibraryTrashPurgeResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentLibraryTrashPurgeResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentLibraryTrashPurgeResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentLibraryTrashPurgeResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentLibraryTrashPurgeResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryTrashPurgeResponse as a AgentDryRunPlan
+func (t AgentLibraryTrashPurgeResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryTrashPurgeResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryTrashPurgeResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryTrashPurgeResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryTrashPurgeResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryTrashPurgeResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryTrashPurgeResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryTrashRestoreResult returns the union data inside the AgentLibraryTrashRestoreResponse as a AgentLibraryTrashRestoreResult
+func (t AgentLibraryTrashRestoreResponse) AsAgentLibraryTrashRestoreResult() (AgentLibraryTrashRestoreResult, error) {
+	var body AgentLibraryTrashRestoreResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryTrashRestoreResult overwrites any union data inside the AgentLibraryTrashRestoreResponse as the provided AgentLibraryTrashRestoreResult
+func (t *AgentLibraryTrashRestoreResponse) FromAgentLibraryTrashRestoreResult(v AgentLibraryTrashRestoreResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryTrashRestoreResult performs a merge with any union data inside the AgentLibraryTrashRestoreResponse, using the provided AgentLibraryTrashRestoreResult
+func (t *AgentLibraryTrashRestoreResponse) MergeAgentLibraryTrashRestoreResult(v AgentLibraryTrashRestoreResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryTrashRestoreResponse as a AgentDryRunPlan
+func (t AgentLibraryTrashRestoreResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryTrashRestoreResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryTrashRestoreResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryTrashRestoreResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryTrashRestoreResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryTrashRestoreResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryTrashRestoreResponse) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

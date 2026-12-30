@@ -269,6 +269,7 @@ type App struct {
 	agentSideChats                    agentSideChatService
 	agentWikiPersonal                 agentWikiPersonalService
 	agentLibraryGallery               agentLibraryGalleryService
+	agentLibraryDocs                  agentLibraryDocsService
 	agentMeetingWorkspace             agentMeetingWorkspaceService
 	agentWikiMemory                   agentWikiMemoryService
 	agentStudio                       agentStudioService
@@ -704,6 +705,7 @@ func (a *App) initCore(cfg config.Config, deps Deps, pool *pgxpool.Pool, signing
 	a.registerSideChatCliActionHandlers()
 	a.registerWikiPersonalCliActionHandlers()
 	a.registerLibraryGalleryCliActionHandlers()
+	a.registerLibraryTrashCliActionHandlers()
 	a.registerMeetingWorkspaceCliActionHandlers()
 	a.registerWidgetCliActionHandlers()
 	a.registerBriefingCliActionHandlers()

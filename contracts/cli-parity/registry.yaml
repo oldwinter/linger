@@ -724,16 +724,26 @@ operations:
     path: /v0/documents/batch-trash
     operation_id: batchTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - move
+    server_action: library_trash_move
+    notes: AnotherMe-only Tenant-pinned soft-trash via POST /api/agent/v1/library/trash/move with --dry-run, --expected-version, and shared transactional idempotency.
   - method: DELETE
     path: /v0/documents/{documentId}
     operation_id: trashDocument
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - move
+    server_action: library_trash_move
+    notes: AnotherMe-only Tenant-pinned soft-trash via POST /api/agent/v1/library/trash/move (single or batch 1..200 document IDs).
   - method: GET
     path: /v0/documents/{documentId}
     operation_id: getDocument
@@ -887,9 +897,14 @@ operations:
     path: /v0/documents/{documentId}/restore
     operation_id: restoreDocument
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - restore
+    server_action: library_trash_restore
+    notes: AnotherMe-only Tenant-pinned restore from Library Trash via POST /api/agent/v1/library/trash/restore with --dry-run and optimistic concurrency.
   - method: POST
     path: /v0/documents/{documentId}/room-bindings/{roomId}/remove
     operation_id: removeDocumentFromRoom
@@ -1084,9 +1099,13 @@ operations:
     path: /v0/library/documents/search
     operation_id: searchLibraryDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - search
+    server_action: library_docs_search
+    notes: AnotherMe-only Tenant-pinned full-text search via GET /api/agent/v1/library/documents/search with Cache-Control no-store and sanitized snippets.
   - method: POST
     path: /v0/local-arena/debates
     operation_id: runLocalArenaDebate
@@ -3916,23 +3935,37 @@ operations:
     path: /v0/tenants/{tenantId}/library/trash
     operation_id: listLibraryTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - trash
+      - list
+    server_action: library_trash_list
+    notes: AnotherMe-only Tenant-pinned Library Trash listing via GET /api/agent/v1/library/trash with snapshot_token and reclaimable bytes.
   - method: POST
     path: /v0/tenants/{tenantId}/library/trash/purge
     operation_id: purgeLibraryTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - docs
+      - trash
+      - purge
+    server_action: library_trash_purge
+    notes: AnotherMe-only irreversible Trash purge gated by critical Sponsor cli_action_confirmation card (docs.trash.purge) with anti-TOCTOU snapshot/timestamp binding.
   - method: GET
     path: /v0/tenants/{tenantId}/storage/summary
     operation_id: getTenantStorageSummary
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Storage Manager UI breakdown of accessible Library documents, Trash reclaimable footprint, and helper attribution.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - storage
+    server_action: library_storage_summary
+    notes: AnotherMe-only Tenant-pinned storage summary via GET /api/agent/v1/library/storage/summary with IncludeDatabaseSize hardcoded false.
   - method: GET
     path: /v0/tenants/{tenantId}/me/shared-document-tree
     operation_id: getMySharedDocumentTree

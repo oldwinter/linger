@@ -61,6 +61,7 @@ import { eventsCommandDefinitions } from "./events-commands.js";
 import { compositeViewCommandDefinitions } from "./composite-view-commands.js";
 import { skillsCommandDefinitions } from "./skills-commands.js";
 import { galleryCommandDefinitions } from "./gallery-commands.js";
+import { libraryCommandDefinitions } from "./library-commands.js";
 import { meetingWorkspaceCommandDefinitions } from "./meeting-workspace-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
@@ -124,6 +125,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...compositeViewCommandDefinitions,
   ...skillsCommandDefinitions,
   ...galleryCommandDefinitions,
+  ...libraryCommandDefinitions,
   ...meetingWorkspaceCommandDefinitions,
 ];
 export interface DomainCommand {

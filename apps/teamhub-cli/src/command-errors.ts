@@ -496,6 +496,54 @@ function buildVersionConflictDryRunSuggestion(
       `teamhub meetings hide ${captureId} --dry-run --json`,
     );
   }
+  if (command === "docs trash move") {
+    const ids = Array.isArray(input?.document_ids)
+      ? input.document_ids.filter(
+          (id): id is string =>
+            typeof id === "string" && GALLERY_OPAQUE_ID_RE.test(id),
+        )
+      : [];
+    if (ids.length === 0) {
+      return sanitizeSuggestedCommand("teamhub docs trash list --json");
+    }
+    const candidate =
+      ids.length === 1
+        ? `teamhub docs trash move ${ids[0]} --dry-run --json`
+        : `teamhub docs trash move --document-ids ${ids.join(",")} --dry-run --json`;
+    return candidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
+      ? sanitizeSuggestedCommand(candidate)
+      : sanitizeSuggestedCommand("teamhub docs trash list --json");
+  }
+  if (command === "docs trash restore") {
+    const docId =
+      typeof input?.document_id === "string" ? input.document_id : undefined;
+    if (!docId || !GALLERY_OPAQUE_ID_RE.test(docId)) {
+      return sanitizeSuggestedCommand("teamhub docs trash list --json");
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub docs trash restore ${docId} --dry-run --json`,
+    );
+  }
+  if (command === "docs trash purge") {
+    if (input?.all === true || input?.purge_all === true) {
+      return sanitizeSuggestedCommand(
+        "teamhub docs trash purge --all --dry-run --json",
+      );
+    }
+    const ids = Array.isArray(input?.document_ids)
+      ? input.document_ids.filter(
+          (id): id is string =>
+            typeof id === "string" && GALLERY_OPAQUE_ID_RE.test(id),
+        )
+      : [];
+    if (ids.length === 0) {
+      return sanitizeSuggestedCommand("teamhub docs trash list --json");
+    }
+    const candidate = `teamhub docs trash purge --document-ids ${ids.join(",")} --dry-run --json`;
+    return candidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
+      ? sanitizeSuggestedCommand(candidate)
+      : sanitizeSuggestedCommand("teamhub docs trash list --json");
+  }
   return sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`);
 }
 
@@ -786,6 +834,7 @@ export function formatCommandError(
       "next_command",
       "base_version_id",
       "current_version_id",
+      "current_state_version",
       "document_id",
       "thread_id",
       "task_id",
@@ -902,6 +951,9 @@ export function renderCommandError(
       : "",
     typeof error.details?.current_version_id === "string"
       ? `Current version: ${singleLine(error.details.current_version_id)}`
+      : "",
+    typeof error.details?.current_state_version === "string"
+      ? `Current state version: ${singleLine(error.details.current_state_version)}`
       : "",
     typeof error.details?.operation_id === "string"
       ? `Operation ID: ${singleLine(error.details.operation_id)}`

@@ -267,6 +267,12 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/library/gallery/restore", nil, a.restoreAgentLibraryGalleryItem),
 		route(http.MethodPost, "/api/agent/v1/library/gallery/restore-all", nil, a.restoreAllAgentLibraryGalleryItems),
 		route(http.MethodPost, "/api/agent/v1/library/gallery/clear", nil, a.clearAgentLibraryGallery),
+		route(http.MethodGet, "/api/agent/v1/library/documents/search", teamhubagentapi.SearchAgentLibraryDocumentsParams{}, a.searchAgentLibraryDocuments),
+		route(http.MethodGet, "/api/agent/v1/library/storage/summary", nil, a.getAgentLibraryStorageSummary),
+		route(http.MethodGet, "/api/agent/v1/library/trash", teamhubagentapi.ListAgentLibraryTrashParams{}, a.listAgentLibraryTrash),
+		route(http.MethodPost, "/api/agent/v1/library/trash/move", nil, a.moveAgentLibraryDocumentsToTrash),
+		route(http.MethodPost, "/api/agent/v1/library/trash/restore", nil, a.restoreAgentLibraryTrashDocument),
+		route(http.MethodPost, "/api/agent/v1/library/trash/purge", nil, a.purgeAgentLibraryTrash),
 	}
 }
 

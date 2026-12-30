@@ -1,0 +1,232 @@
+search:
+  get:
+    tags: [Agent Business API]
+    operationId: searchAgentLibraryDocuments
+    summary: Full-text search accessible Library Documents for the calling AnotherMe's bound Human owner inside the authenticated Tenant.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: q
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 200
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 4096
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Sanitized Library Document search page for the bound Human owner.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryDocumentSearchResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+storageSummary:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentLibraryStorageSummary
+    summary: Retrieve Tenant-pinned Library storage breakdown and Trash footprint for the calling AnotherMe's bound Human owner without host database size.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Sanitized Library storage summary for the bound Human owner.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryStorageSummaryResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+trashList:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentLibraryTrash
+    summary: List paginated trashed Library Documents and reclaimable byte totals for the calling AnotherMe's bound Human owner.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 4096
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Sanitized Library Trash page for the bound Human owner.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+trashMove:
+  post:
+    tags: [Agent Business API]
+    operationId: moveAgentLibraryDocumentsToTrash
+    summary: Soft-trash 1 to 200 Tenant-pinned Library Documents atomically with optimistic concurrency and transactional idempotency.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashMoveRequest"
+    responses:
+      "200":
+        description: Soft-trash result or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashMoveResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+trashRestore:
+  post:
+    tags: [Agent Business API]
+    operationId: restoreAgentLibraryTrashDocument
+    summary: Restore one Tenant-pinned trashed Library Document to active status atomically with optimistic concurrency and transactional idempotency.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashRestoreRequest"
+    responses:
+      "200":
+        description: Restore result or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashRestoreResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+trashPurge:
+  post:
+    tags: [Agent Business API]
+    operationId: purgeAgentLibraryTrash
+    summary: Request irreversible permanent purge of trashed Library Documents behind a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashPurgeRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-docs.yaml#/components/schemas/AgentLibraryTrashPurgeResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

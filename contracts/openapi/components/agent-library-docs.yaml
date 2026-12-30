@@ -1,0 +1,586 @@
+components:
+  schemas:
+    AgentLibraryActorKind:
+      type: string
+      enum: [human, agent]
+      x-enum-varnames:
+        - AgentLibraryActorKindHuman
+        - AgentLibraryActorKindAgent
+      description: Kind of actor associated with a Library Document.
+
+    AgentLibraryActor:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - display_name
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        kind:
+          $ref: "#/components/schemas/AgentLibraryActorKind"
+        display_name:
+          type: string
+          maxLength: 120
+
+    AgentLibraryDocumentSource:
+      type: object
+      additionalProperties: false
+      required:
+        - binding_kind
+        - context_id
+        - label
+      properties:
+        binding_kind:
+          type: string
+          maxLength: 64
+        context_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        label:
+          type: string
+          maxLength: 200
+        page_key:
+          type: string
+          maxLength: 256
+
+    AgentLibraryDocumentCapabilities:
+      type: object
+      additionalProperties: false
+      required:
+        - read
+        - write
+        - manage
+        - delete
+        - can_restore
+        - duplicate
+        - export
+        - comment
+        - use_as_context
+      properties:
+        read:
+          type: boolean
+        write:
+          type: boolean
+        manage:
+          type: boolean
+        delete:
+          type: boolean
+        can_restore:
+          type: boolean
+        duplicate:
+          type: boolean
+        export:
+          type: boolean
+        comment:
+          type: boolean
+        use_as_context:
+          type: boolean
+
+    AgentLibrarySearchMatch:
+      type: object
+      additionalProperties: false
+      required:
+        - body_index_status
+      properties:
+        body_index_status:
+          type: string
+          maxLength: 64
+        body_snippet:
+          type: string
+          maxLength: 500
+
+    AgentLibrarySearchDocument:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized Library Document search hit scoped to the calling AnotherMe's
+        bound Human owner and authenticated Tenant. Never exposes AccessV2
+        provenance graphs, account_id, credentials, or host filesystem paths.
+      required:
+        - id
+        - title
+        - format
+        - representation_format
+        - size_bytes
+        - updated_at
+        - owner
+        - creator
+        - from
+        - capabilities
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          maxLength: 255
+        format:
+          type: string
+          maxLength: 64
+        representation_format:
+          type: string
+          maxLength: 120
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        owner:
+          $ref: "#/components/schemas/AgentLibraryActor"
+        creator:
+          $ref: "#/components/schemas/AgentLibraryActor"
+        from:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentLibraryDocumentSource"
+        capabilities:
+          $ref: "#/components/schemas/AgentLibraryDocumentCapabilities"
+        search_match:
+          $ref: "#/components/schemas/AgentLibrarySearchMatch"
+
+    AgentLibraryDocumentSearchResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - has_more
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentLibrarySearchDocument"
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          minLength: 1
+          maxLength: 4096
+
+    AgentLibraryStorageScope:
+      type: string
+      enum: [owned, shared]
+      x-enum-varnames:
+        - AgentLibraryStorageScopeOwned
+        - AgentLibraryStorageScopeShared
+      description: Ownership visibility scope for Library storage attribution.
+
+    AgentLibraryStorageScopeBreakdown:
+      type: object
+      additionalProperties: false
+      required:
+        - documents_count
+        - logical_bytes
+        - unique_bytes
+      properties:
+        documents_count:
+          type: integer
+          minimum: 0
+        logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        unique_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+
+    AgentLibraryStorageLargeDocumentCapabilities:
+      type: object
+      additionalProperties: false
+      required:
+        - delete
+        - can_restore
+      properties:
+        delete:
+          type: boolean
+        can_restore:
+          type: boolean
+
+    AgentLibraryStorageLargeDocument:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - format
+        - representation_format
+        - size_bytes
+        - updated_at
+        - owner
+        - scope
+        - capabilities
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          maxLength: 255
+        format:
+          type: string
+          maxLength: 64
+        representation_format:
+          type: string
+          maxLength: 120
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        owner:
+          $ref: "#/components/schemas/AgentLibraryActor"
+        scope:
+          $ref: "#/components/schemas/AgentLibraryStorageScope"
+        capabilities:
+          $ref: "#/components/schemas/AgentLibraryStorageLargeDocumentCapabilities"
+
+    AgentLibraryStorageOwnerBreakdown:
+      type: object
+      additionalProperties: false
+      required:
+        - owner
+        - scope
+        - documents_count
+        - logical_bytes
+        - unique_bytes
+      properties:
+        owner:
+          $ref: "#/components/schemas/AgentLibraryActor"
+        scope:
+          $ref: "#/components/schemas/AgentLibraryStorageScope"
+        documents_count:
+          type: integer
+          minimum: 0
+        logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        unique_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+
+    AgentLibraryStorageSummaryResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Tenant-pinned Library storage summary for the calling AnotherMe's bound
+        Human owner. Intentionally omits host database_size_bytes.
+      required:
+        - active_documents_count
+        - active_logical_bytes
+        - active_unique_bytes
+        - owned
+        - shared
+        - trash_documents_count
+        - trash_reclaimable_bytes
+        - trash_logical_bytes
+        - trash_snapshot_token
+        - top_large_documents
+        - by_owner
+      properties:
+        active_documents_count:
+          type: integer
+          minimum: 0
+        active_logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        active_unique_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        owned:
+          $ref: "#/components/schemas/AgentLibraryStorageScopeBreakdown"
+        shared:
+          $ref: "#/components/schemas/AgentLibraryStorageScopeBreakdown"
+        trash_documents_count:
+          type: integer
+          minimum: 0
+        trash_reclaimable_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        trash_logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        trash_snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+        top_large_documents:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/AgentLibraryStorageLargeDocument"
+        by_owner:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentLibraryStorageOwnerBreakdown"
+
+    AgentLibraryTrashItem:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - format
+        - representation_format
+        - owner
+        - size_bytes
+        - trashed_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          maxLength: 255
+        format:
+          type: string
+          maxLength: 64
+        representation_format:
+          type: string
+          maxLength: 120
+        owner:
+          $ref: "#/components/schemas/AgentLibraryActor"
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        trashed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentLibraryTrashListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total_count
+        - reclaimable_bytes
+        - logical_bytes
+        - snapshot_token
+        - has_more
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentLibraryTrashItem"
+        total_count:
+          type: integer
+          minimum: 0
+        reclaimable_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          minLength: 1
+          maxLength: 4096
+
+    AgentLibraryTrashMoveRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_ids
+      properties:
+        document_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without moving Documents to Trash.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryTrashMoveFailure:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+        - code
+        - message
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        code:
+          type: string
+          maxLength: 64
+        message:
+          type: string
+          maxLength: 256
+
+    AgentLibraryTrashMoveResult:
+      type: object
+      additionalProperties: false
+      required:
+        - succeeded
+        - already_trashed
+        - failed
+        - state_version
+      properties:
+        succeeded:
+          type: array
+          maxItems: 200
+          description: Document IDs newly transitioned from active to trashed by this call.
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        already_trashed:
+          type: array
+          maxItems: 200
+          description: Document IDs that were already in Library Trash (no-op).
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        failed:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentLibraryTrashMoveFailure"
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentLibraryTrashMoveResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryTrashMoveResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentLibraryTrashRestoreRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without restoring the Document.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryTrashRestoreResult:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+        - restored
+        - state_version
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        restored:
+          type: boolean
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentLibraryTrashRestoreResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryTrashRestoreResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentLibraryTrashPurgeAllRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - purge_all
+      properties:
+        purge_all:
+          type: boolean
+          const: true
+          description: When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids.
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryTrashPurgeSelectedRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_ids
+      properties:
+        document_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all.
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryTrashPurgeRequest:
+      description: >-
+        Request permanent purge of either all eligible trashed Documents in the
+        authenticated Tenant (`purge_all: true`) or 1..200 specific trashed
+        Document IDs (`document_ids`). The two modes are mutually exclusive.
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryTrashPurgeAllRequest"
+        - $ref: "#/components/schemas/AgentLibraryTrashPurgeSelectedRequest"
+
+    AgentLibraryTrashPurgeResponse:
+      oneOf:
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
