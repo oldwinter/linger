@@ -329,9 +329,7 @@ func resolveSponsorAgentForMemory(
 	if !statusAllowed || !row.AgentManagementID.Valid || row.AgentManagementID.String == "" {
 		return sponsorAgentMemoryTarget{}, ErrNotFound
 	}
-	isSponsor := row.CreatedByActorID == caller.ID ||
-		(row.AgentType == "anotherme" && row.RepresentedHumanActorID.Valid && row.RepresentedHumanActorID.String == caller.ID)
-	if !isSponsor {
+	if store.EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != caller.ID {
 		return sponsorAgentMemoryTarget{}, ErrMemoryForbidden
 	}
 	return sponsorAgentMemoryTarget{

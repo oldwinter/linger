@@ -68,7 +68,7 @@ ORDER BY target.id;
 SELECT target.id,target.tenant_id,target.kind,target.display_name,target.account_id
 FROM resolve_human_document_access_v2(sqlc.arg(account_id)::text,sqlc.arg(document_id)::text) access
 JOIN agent_registrations registration ON registration.tenant_id=access.tenant_id AND registration.status='active'
-  AND (registration.created_by_actor_id=access.actor_id OR registration.visibility_scope='workspace')
+  AND (COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=access.actor_id OR registration.visibility_scope='workspace')
 JOIN actors target ON target.id=registration.actor_id AND target.tenant_id=registration.tenant_id
 WHERE access.can_read AND target.id=ANY(sqlc.arg(actor_ids)::text[])
   AND EXISTS(SELECT 1 FROM resolve_agent_document_access_v2(registration.agent_management_id,sqlc.arg(document_id)::text) ordinary WHERE ordinary.can_read)

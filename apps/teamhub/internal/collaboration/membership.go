@@ -342,7 +342,8 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		if registrationErr != nil {
 			return roomMemberWrite{}, registrationErr
 		}
-		if registration.VisibilityScope != "workspace" && registration.CreatedByActorID != caller.ID {
+		if registration.VisibilityScope != "workspace" &&
+			store.EffectiveRegistrationOwner(registration.UserArtifactOwnerActorID, registration.RepresentedHumanActorID, registration.CreatedByActorID) != caller.ID {
 			return roomMemberWrite{}, ErrAgentSponsorRequired
 		}
 	}

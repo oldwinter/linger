@@ -481,7 +481,8 @@ const resolveCreationApprovalAgentSource = `-- name: ResolveCreationApprovalAgen
 SELECT room.tenant_id,agent.id AS agent_actor_id,agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,agent.account_id AS agent_account_id,
        agent.handle AS agent_handle,agent.created_at AS agent_created_at,
-       registration.agent_management_id,registration.created_by_actor_id,
+       registration.agent_management_id,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS created_by_actor_id,
        registration.visibility_scope
 FROM rooms room
 JOIN agent_registrations registration

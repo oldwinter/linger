@@ -20,8 +20,7 @@ WHERE registration.actor_id=$1 AND registration.tenant_id=$2
   AND registration.agent_type IN ('general','anotherme')
   AND caller.account_id=$3 AND caller.kind='human'
   AND (
-      registration.created_by_actor_id=caller.id
-      OR registration.represented_human_actor_id=caller.id
+      COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
       OR (registration.agent_type='general' AND registration.visibility_scope='workspace')
   )
 `
@@ -47,10 +46,12 @@ func (q *Queries) AuthorizeAgentSkillBinding(ctx context.Context, arg AuthorizeA
 
 const authorizeAgentSkillBindingRuntimeWrite = `-- name: AuthorizeAgentSkillBindingRuntimeWrite :one
 SELECT registration.actor_id,registration.tenant_id,
-       registration.created_by_actor_id AS caller_actor_id,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS caller_actor_id,
        sponsor.account_id AS caller_account_id
 FROM agent_registrations registration
-JOIN actors sponsor ON sponsor.id=registration.created_by_actor_id
+JOIN actors sponsor
+  ON sponsor.id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
+ AND sponsor.tenant_id=registration.tenant_id
 WHERE registration.agent_management_id=$1::text
   AND registration.tenant_id=$2::text
   AND registration.status='active'
@@ -95,7 +96,7 @@ WHERE registration.actor_id=$1 AND registration.tenant_id=$2
   AND registration.status='active'
   AND registration.agent_type IN ('general','anotherme')
   AND caller.account_id=$3 AND caller.kind='human'
-  AND registration.created_by_actor_id=caller.id
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
 `
 
 type AuthorizeAgentSkillBindingWriteParams struct {

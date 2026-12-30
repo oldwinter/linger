@@ -1,7 +1,7 @@
 -- name: GetRuntimeInteractionAuthority :one
--- The Sponsor and Runtime of a live Context's Agent, and whether the Run is
--- still running without a cancellation request.
-SELECT registration.created_by_actor_id,
+-- The effective Owner and Runtime of a live Context's Agent, and whether the
+-- Run is still running without a cancellation request.
+SELECT COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS sponsor_actor_id,
        registration.local_runtime_type,
        EXISTS(
          SELECT 1 FROM agent_local_runs run

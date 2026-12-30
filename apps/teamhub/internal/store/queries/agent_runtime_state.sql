@@ -1861,9 +1861,9 @@ SELECT item.id AS task_id,
        COALESCE(
            generation.coordinator_actor_id = participant.actor_id
            OR (
-               coordinator_reg.created_by_actor_id IS NOT NULL
-               AND participant_reg.created_by_actor_id IS NOT NULL
-               AND coordinator_reg.created_by_actor_id = participant_reg.created_by_actor_id
+               COALESCE(coordinator_reg.user_artifact_owner_actor_id, coordinator_reg.represented_human_actor_id, coordinator_reg.created_by_actor_id) IS NOT NULL
+               AND COALESCE(participant_reg.user_artifact_owner_actor_id, participant_reg.represented_human_actor_id, participant_reg.created_by_actor_id) IS NOT NULL
+               AND COALESCE(coordinator_reg.user_artifact_owner_actor_id, coordinator_reg.represented_human_actor_id, coordinator_reg.created_by_actor_id) = COALESCE(participant_reg.user_artifact_owner_actor_id, participant_reg.represented_human_actor_id, participant_reg.created_by_actor_id)
            ),
            false
        )::boolean AS same_sponsor
@@ -2476,7 +2476,7 @@ SELECT agent_actor.id AS agent_actor_id,
        context.session_updated_at,
        context.compaction_state,
        context.updated_at AS context_updated_at,
-       (coalesce(registration.created_by_actor_id = caller.id, false)
+       (coalesce(COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id, false)
          AND registration.agent_management_id IS NOT NULL
          AND room.archived_at IS NULL AND parent.archived_at IS NULL)::boolean AS can_manage_compaction
 FROM rooms room
@@ -2877,8 +2877,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
@@ -2942,8 +2941,7 @@ WHERE bucket.tenant_id = sqlc.arg(tenant_id)::text
           AND sqlc.arg(room_id)::text = ''
       )
       OR registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           bucket.room_id <> ''
           AND EXISTS (
@@ -3001,8 +2999,7 @@ WITH scoped_runs AS (
       )
       AND (
           registration.visibility_scope = 'workspace'
-          OR registration.created_by_actor_id = caller.id
-          OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+          OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
           OR (
               coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
               AND EXISTS (
@@ -3230,8 +3227,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
@@ -3272,8 +3268,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
@@ -3324,8 +3319,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
