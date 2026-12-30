@@ -2,9 +2,6 @@ import { isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
-import { isUnknownReferenceModelError } from "./hardening-lingerx.js";
-import type { HybridRouterRuntimeBridge } from "./runtime-bridge.js";
-import type { SavingsLedger } from "./savings-ledger.js";
 import {
   unavailableDecisionHealth,
   unavailableModelQueueHealth,
@@ -15,6 +12,20 @@ import {
   type ModelQueueControls,
   type ModelQueueHealth,
 } from "../companion-health.js";
+import {
+  authorizeAvailabilityEventRequest,
+  isPrivacyAirlockRoutingMode,
+  MAX_AVAILABILITY_EVENT_BODY_BYTES,
+  parseAvailabilityPushEvent,
+} from "./availability-events.js";
+import { isUnknownReferenceModelError } from "./hardening-lingerx.js";
+import type { HybridRouterRuntimeBridge } from "./runtime-bridge.js";
+import type { SavingsLedger } from "./savings-ledger.js";
+import {
+  MAX_TASK_TIER_DECIDE_BODY_BYTES,
+  parseTaskTierDecisionRequest,
+  type TaskTierRoutingDecision,
+} from "./task-tier-policy.js";
 import {
   hasAsciiControlChars,
   HybridRouterPayloadTooLargeError,
@@ -27,6 +38,7 @@ import {
 export interface HybridRouterRouteServices {
   readonly ledger: SavingsLedger;
   readonly runtimeBridge: HybridRouterRuntimeBridge;
+  readonly availabilityEventToken?: string;
   readonly getMemoryCompanionHealth?: () => MemoryCompanionHealth | undefined;
   readonly getModelQueueHealth?: (
     computerId?: string,
@@ -123,15 +135,13 @@ function parseQueueEndpoint(
 
 async function parseJsonBody(
   request: Request,
+  maxBytes: number = MAX_ROUTER_HTTP_BODY_BYTES,
 ): Promise<
   | { readonly ok: true; readonly data: unknown }
   | { readonly ok: false; readonly response: Response }
 > {
   try {
-    const data = await readBoundedRouterJson(
-      request,
-      MAX_ROUTER_HTTP_BODY_BYTES,
-    );
+    const data = await readBoundedRouterJson(request, maxBytes);
     return { ok: true, data };
   } catch (error) {
     if (error instanceof HybridRouterPayloadTooLargeError) {
@@ -149,6 +159,49 @@ async function parseJsonBody(
       ),
     };
   }
+}
+
+function parseOptionalQueryBool(
+  raw: string | undefined,
+  field: string,
+):
+  | { readonly ok: true; readonly value?: boolean }
+  | { readonly ok: false; readonly response: Response } {
+  if (raw === undefined) return { ok: true };
+  if (raw === "true") return { ok: true, value: true };
+  if (raw === "false") return { ok: true, value: false };
+  return {
+    ok: false,
+    response: jsonError(
+      400,
+      "invalid_request",
+      `${field} must be true or false`,
+    ),
+  };
+}
+
+function buildTaskTierDecisionResponse(
+  decision: TaskTierRoutingDecision,
+): Response {
+  const blocked = decision.selectedTarget === "blocked";
+  return Response.json(
+    {
+      ...decision,
+      ...(blocked
+        ? {
+            error: {
+              code: "task_tier_route_blocked",
+              message:
+                "Local execution is unavailable and cloud fallback is forbidden by active privacy or caller policy",
+            },
+          }
+        : {}),
+    },
+    {
+      status: blocked ? 503 : 200,
+      headers: { "cache-control": "no-store" },
+    },
+  );
 }
 
 /**
@@ -262,10 +315,21 @@ export function createHybridRouterApp(
       "localModelAvailable",
       "memoryArbiterYielded",
       "privacyAirlockEnabled",
+      "airGapped",
     ] as const) {
       if (body[field] !== undefined && typeof body[field] !== "boolean") {
         return jsonError(400, "invalid_request", `${field} must be a boolean`);
       }
+    }
+    if (
+      body.privacyAirlockMode !== undefined &&
+      !isPrivacyAirlockRoutingMode(body.privacyAirlockMode)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "privacyAirlockMode must be off, standard, or strict",
+      );
     }
     if (
       body.activeLocalModelId !== undefined &&
@@ -314,6 +378,12 @@ export function createHybridRouterApp(
         ...(typeof body.privacyAirlockEnabled === "boolean"
           ? { privacyAirlockEnabled: body.privacyAirlockEnabled }
           : {}),
+        ...(isPrivacyAirlockRoutingMode(body.privacyAirlockMode)
+          ? { privacyAirlockMode: body.privacyAirlockMode }
+          : {}),
+        ...(typeof body.airGapped === "boolean"
+          ? { airGapped: body.airGapped }
+          : {}),
         ...(body.activeLocalModelId === null ||
         typeof body.activeLocalModelId === "string"
           ? { activeLocalModelId: body.activeLocalModelId }
@@ -331,6 +401,102 @@ export function createHybridRouterApp(
         sanitizeRouterErrorMessage(error),
       );
     }
+  });
+
+  app.post(`${prefix}/availability-events`, async (context) => {
+    const auth = authorizeAvailabilityEventRequest(context.req.raw, {
+      ...(services.availabilityEventToken !== undefined
+        ? { expectedBearerToken: services.availabilityEventToken }
+        : {}),
+    });
+    if (!auth.ok) {
+      return jsonError(auth.status, auth.code, auth.message);
+    }
+    const parsedBody = await parseJsonBody(
+      context.req.raw,
+      MAX_AVAILABILITY_EVENT_BODY_BYTES,
+    );
+    if (!parsedBody.ok) return parsedBody.response;
+    const validated = parseAvailabilityPushEvent(parsedBody.data);
+    if (!validated.ok) {
+      return jsonError(400, validated.code, validated.message);
+    }
+    const result = services.runtimeBridge.publishAvailabilityEvent(
+      validated.event,
+      "event_push",
+    );
+    return context.json(
+      {
+        applied: result.applied,
+        ...(result.staleReason ? { stale_reason: result.staleReason } : {}),
+        ordering: {
+          generation: result.ordering.generation,
+          arbiter_generation: result.ordering.arbiterGeneration,
+          pushed_generation: result.ordering.pushedGeneration,
+          last_event_seq: result.ordering.lastEventSeq,
+          last_event_updated_at_ms: result.ordering.lastEventUpdatedAtMs,
+          yield_lease_expires_at_ms: result.ordering.yieldLeaseExpiresAtMs,
+        },
+        runtime_availability: result.availability,
+      },
+      200,
+    );
+  });
+
+  app.post(`${prefix}/task-tier/decide`, async (context) => {
+    const parsedBody = await parseJsonBody(
+      context.req.raw,
+      MAX_TASK_TIER_DECIDE_BODY_BYTES,
+    );
+    if (!parsedBody.ok) return parsedBody.response;
+    const validated = parseTaskTierDecisionRequest(parsedBody.data);
+    if (!validated.ok) {
+      return jsonError(400, "invalid_request", validated.message);
+    }
+    return buildTaskTierDecisionResponse(
+      services.runtimeBridge.decideTaskTierRoute(validated.input),
+    );
+  });
+
+  app.get(`${prefix}/task-tier/decide`, (context) => {
+    const airGapped = parseOptionalQueryBool(
+      context.req.query("air_gapped"),
+      "air_gapped",
+    );
+    if (!airGapped.ok) return airGapped.response;
+    const containsPrivateData = parseOptionalQueryBool(
+      context.req.query("contains_private_data"),
+      "contains_private_data",
+    );
+    if (!containsPrivateData.ok) return containsPrivateData.response;
+    const privacyAirlockEnabled = parseOptionalQueryBool(
+      context.req.query("privacy_airlock_enabled"),
+      "privacy_airlock_enabled",
+    );
+    if (!privacyAirlockEnabled.ok) return privacyAirlockEnabled.response;
+    const task = context.req.query("task");
+    const callerPolicy = context.req.query("caller_policy");
+    const privacyAirlockMode = context.req.query("privacy_airlock_mode");
+    const effort = context.req.query("effort");
+    const validated = parseTaskTierDecisionRequest({
+      ...(task !== undefined ? { task } : {}),
+      ...(callerPolicy !== undefined ? { callerPolicy } : {}),
+      ...(privacyAirlockMode !== undefined ? { privacyAirlockMode } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(airGapped.value !== undefined ? { airGapped: airGapped.value } : {}),
+      ...(containsPrivateData.value !== undefined
+        ? { containsPrivateData: containsPrivateData.value }
+        : {}),
+      ...(privacyAirlockEnabled.value !== undefined
+        ? { privacyAirlockEnabled: privacyAirlockEnabled.value }
+        : {}),
+    });
+    if (!validated.ok) {
+      return jsonError(400, "invalid_request", validated.message);
+    }
+    return buildTaskTierDecisionResponse(
+      services.runtimeBridge.decideTaskTierRoute(validated.input),
+    );
   });
 
   app.get(`${prefix}/companion-health`, (context) => {
