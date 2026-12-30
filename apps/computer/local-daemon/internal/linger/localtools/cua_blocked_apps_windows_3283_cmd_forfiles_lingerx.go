@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -10,9 +11,22 @@ import (
 const windowsForfilesProbeSentinel = "linger_forfiles_probe_target"
 
 var (
-	windowsForfilesFileVarPattern       = regexp.MustCompile(`(?i)@(?:path|file|fname|relpath|ext)\b`)
-	windowsForfilesQuotedFileVarPattern = regexp.MustCompile(`(?i)"@(?:path|file|fname|relpath|ext)\b"`)
+	windowsForfilesFileVarPattern       = regexp.MustCompile(`(?i)@(?:path|file|fname|relpath|ext)`)
+	windowsForfilesQuotedFileVarPattern = regexp.MustCompile(`(?i)"@(?:path|file|fname|relpath|ext)[^"]*"`)
+	// windowsForfilesHexEscapePattern matches TAB/LF/CR and printable ASCII
+	// 0x20-0x7E escapes decoded by Windows forfiles.exe /c (including 0x40 -> @).
+	windowsForfilesHexEscapePattern = regexp.MustCompile(`(?i)0x(?:09|0[ad]|[2-6][0-9a-f]|7[0-9a-e])`)
 )
+
+func decodeWindowsForfilesHexEscapes(raw string) string {
+	return windowsForfilesHexEscapePattern.ReplaceAllStringFunc(raw, func(m string) string {
+		v, err := strconv.ParseUint(m[2:], 16, 8)
+		if err != nil {
+			return m
+		}
+		return string(byte(v))
+	})
+}
 
 // foldWindowsInlineDoubleQuotes removes embedded ASCII double-quote delimiters
 // from a single Windows command/target word (such as `1P"a"ssword`,
@@ -348,7 +362,7 @@ func isDynamicWindowsCmdExecutableHead(tok string) bool {
 // with usebackq) so subcommands like `for /f %i in ('1Password') do echo %i`
 // are always inspected alongside the `do` body.
 func extractWindowsCmdForFSubcommand(raw string) (string, bool) {
-	s := strings.TrimLeft(strings.TrimSpace(raw), "@(")
+	s := strings.TrimLeft(strings.TrimSpace(unescapeWindowsCmdCarets(raw)), "@(,;=")
 	low := asciiLowerString(s)
 	// Locate `for /f` (or `for/f`) at start or after `if`/`(` prefixes outside quotes.
 	forStart := -1
