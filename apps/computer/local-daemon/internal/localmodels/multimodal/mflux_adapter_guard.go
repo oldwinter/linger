@@ -22,7 +22,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -246,20 +245,6 @@ func buildTrackedMultimodalCLIEnv(hostEnv, extraEnv []string, resolvedBin string
 		process.EnvDaemonPID+"="+strconv.Itoa(os.Getpid()),
 		process.EnvOperationID+"="+randomMultimodalOpID(),
 	)
-}
-
-func reapManagedCommandTree(cmd *exec.Cmd) {
-	deadline := time.Now().Add(defaultMultimodalLineageReapBudget)
-	reapManagedCommandPlatform(cmd, max(time.Until(deadline), 0))
-	if !process.WaitEmpty(cmd, 0) {
-		_ = process.Signal(cmd, syscall.SIGKILL)
-	}
-	_ = process.ReapLaunchLineage(cmd, max(time.Until(deadline), 0))
-	if !process.WaitEmpty(cmd, 0) {
-		_ = process.WaitEmpty(cmd, max(time.Until(deadline), 0))
-	}
-	process.Release(cmd)
-	releaseManagedCommandTracker(cmd, defaultMultimodalPipeWaitDelay)
 }
 
 func stopManagedProcess(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}, gracefulStopTimeout time.Duration) error {

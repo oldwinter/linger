@@ -323,6 +323,7 @@ type MFluxAdapter struct {
 	lookPath            func(string) (string, error)
 	extraPathDirs       []string
 	now                 func() time.Time
+	testPrepareTracker  func(*exec.Cmd, *managedCommandTracker)
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
@@ -570,6 +571,7 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	defer execCancel()
 
 	var lease *Lease
+	leaseTransferred := false
 	if a.arbiter != nil {
 		lease, err = a.arbiter.Acquire(execCtx, LeaseRequest{
 			Modality:           ModalityImage,
@@ -580,17 +582,23 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 		if err != nil {
 			return ImageGenerateResult{}, err
 		}
-		defer lease.Release()
+		defer func() {
+			if !leaseTransferred {
+				lease.Release()
+			}
+		}()
 	}
 
 	startedAt := a.now().UTC()
 	var imgBytes []byte
 	var contentType string
+	var cleanupSup *unconfirmedCommandCleanup
 	if a.attachedBaseURL != "" {
 		imgBytes, contentType, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized)
 	} else {
-		imgBytes, contentType, err = a.runOneShotCLI(execCtx, resolvedBin, preset, normalized)
+		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervised(execCtx, resolvedBin, preset, normalized)
 	}
+	leaseTransferred, err = applySupervisedCleanupOutcome(a.closeCtx, &a.mu, &a.closed, &a.inFlightWg, lease, ErrMFluxSidecarFailed, cleanupSup, err)
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
@@ -724,22 +732,32 @@ func (a *MFluxAdapter) runOneShotCLI(
 	preset ImagePreset,
 	req ImageGenerateRequest,
 ) ([]byte, string, error) {
+	raw, ct, sup, err := a.runOneShotCLISupervised(ctx, bin, preset, req)
+	return raw, ct, finalizeDirectOneShotCleanup(ErrMFluxSidecarFailed, sup, err)
+}
+
+func (a *MFluxAdapter) runOneShotCLISupervised(
+	ctx context.Context,
+	bin string,
+	preset ImagePreset,
+	req ImageGenerateRequest,
+) ([]byte, string, *unconfirmedCommandCleanup, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
 	if a.isClosed() {
-		return nil, "", errors.New("mflux adapter is closed")
+		return nil, "", nil, errors.New("mflux adapter is closed")
 	}
 
 	localModelPath := a.resolveLocalModelPath(preset)
 	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
 		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
-		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
+		return nil, "", nil, fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
 	}
 
 	tmpDir, err := createSecureTempDir("linger-mflux-*")
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: create temporary working directory: %w", ErrMFluxSidecarFailed, err)
+		return nil, "", nil, fmt.Errorf("%w: create temporary working directory: %w", ErrMFluxSidecarFailed, err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
@@ -748,7 +766,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 		ext := imageExtensionForMime(req.ReferenceImageMimeType)
 		refImagePath, err = writeExclusiveTempInputFile(tmpDir, "reference."+ext, req.ReferenceImageBytes)
 		if err != nil {
-			return nil, "", fmt.Errorf("%w: write reference image temp file: %w", ErrMFluxSidecarFailed, err)
+			return nil, "", nil, fmt.Errorf("%w: write reference image temp file: %w", ErrMFluxSidecarFailed, err)
 		}
 	}
 	const outputRelName = "output.png"
@@ -762,17 +780,15 @@ func (a *MFluxAdapter) runOneShotCLI(
 	cmd.Stderr = outputBuf
 	process.Prepare(cmd)
 	if a.isClosed() {
-		return nil, "", errors.New("mflux adapter is closed")
+		return nil, "", nil, errors.New("mflux adapter is closed")
 	}
-	tracker := prepareManagedCommandTracker(cmd)
-	startErr := process.Start(cmd)
-	afterStartManagedCommandTracker(cmd, tracker, outputBuf, startErr)
-	if startErr != nil {
-		return nil, "", fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, startErr)
+	if startErr := startManagedCommand(cmd, outputBuf, a.testPrepareTracker, process.Start); startErr != nil {
+		return nil, "", nil, fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, startErr)
 	}
 
 	exited := make(chan struct{})
 	waitErrCh := make(chan error, 1)
+	var cleanupSup *unconfirmedCommandCleanup
 
 	a.mu.Lock()
 	closedDuringStart := a.closed
@@ -783,7 +799,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 
 	go func() {
 		waitErr := waitManagedCommand(cmd)
-		reapManagedCommandTree(cmd)
+		_, cleanupSup = reapManagedCommandTreeSupervised(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
@@ -802,7 +818,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
 		<-exited
-		return nil, "", errors.New("mflux adapter closed during startup")
+		return nil, "", cleanupSup, errors.New("mflux adapter closed during startup")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
@@ -812,7 +828,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 	case waitErr := <-waitErrCh:
 		<-exited
 		if waitErr != nil && !waitErrSucceededAfterPipeDelay(waitErr, cmd, reqCtx.Err()) {
-			return nil, "", fmt.Errorf("%w: mflux CLI failed: %s", ErrMFluxSidecarFailed, formatCLIExitError(waitErr, outputBuf.String()))
+			return nil, "", cleanupSup, fmt.Errorf("%w: mflux CLI failed: %s", ErrMFluxSidecarFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
 	case <-reqCtx.Done():
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
@@ -823,18 +839,18 @@ func (a *MFluxAdapter) runOneShotCLI(
 		if ctx.Err() != nil {
 			cause = ctx.Err()
 		}
-		return nil, "", fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, cause)
+		return nil, "", cleanupSup, fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, cause)
 	}
 
 	raw, err := readSingleLinkConfinementOutput(tmpDir, outputRelName, MaxGeneratedImageBytes, ErrMFluxSidecarFailed)
 	if err != nil {
-		return nil, "", err
+		return nil, "", cleanupSup, err
 	}
 	detected, ok := detectImageMimeType(raw)
 	if !ok {
-		return nil, "", fmt.Errorf("%w: mflux output is not a valid PNG, JPEG, or WebP image", ErrMFluxSidecarFailed)
+		return nil, "", cleanupSup, fmt.Errorf("%w: mflux output is not a valid PNG, JPEG, or WebP image", ErrMFluxSidecarFailed)
 	}
-	return raw, detected, nil
+	return raw, detected, cleanupSup, nil
 }
 
 func (a *MFluxAdapter) invokeSidecar(

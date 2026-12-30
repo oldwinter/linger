@@ -334,6 +334,7 @@ type WanVideoAdapter struct {
 	lookPath            func(string) (string, error)
 	extraPathDirs       []string
 	now                 func() time.Time
+	testPrepareTracker  func(*exec.Cmd, *managedCommandTracker)
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
@@ -550,6 +551,7 @@ func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest
 	defer execCancel()
 
 	var lease *Lease
+	leaseTransferred := false
 	if a.arbiter != nil {
 		lease, err = a.arbiter.AcquireExclusive(execCtx, LeaseRequest{
 			Modality:           ModalityVideo,
@@ -561,11 +563,16 @@ func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest
 		if err != nil {
 			return VideoGenerateResult{}, err
 		}
-		defer lease.Release()
+		defer func() {
+			if !leaseTransferred {
+				lease.Release()
+			}
+		}()
 	}
 
 	startedAt := a.now().UTC()
-	videoBytes, contentType, err := a.runOneShotWorker(execCtx, preset, normalized)
+	videoBytes, contentType, cleanupSup, err := a.runOneShotWorkerSupervised(execCtx, preset, normalized)
+	leaseTransferred, err = applySupervisedCleanupOutcome(a.closeCtx, &a.mu, &a.closed, &a.inFlightWg, lease, ErrWanWorkerFailed, cleanupSup, err)
 	if err != nil {
 		return VideoGenerateResult{}, err
 	}
@@ -697,36 +704,46 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	preset VideoPreset,
 	req VideoGenerateRequest,
 ) ([]byte, string, error) {
+	raw, ct, sup, err := a.runOneShotWorkerSupervised(ctx, preset, req)
+	return raw, ct, finalizeDirectOneShotCleanup(ErrWanWorkerFailed, sup, err)
+}
+
+func (a *WanVideoAdapter) runOneShotWorkerSupervised(
+	ctx context.Context,
+	preset VideoPreset,
+	req VideoGenerateRequest,
+) ([]byte, string, *unconfirmedCommandCleanup, error) {
 	if a.attachedBaseURL != "" {
 		if a.isClosed() {
-			return nil, "", errors.New("wan video adapter is closed")
+			return nil, "", nil, errors.New("wan video adapter is closed")
 		}
-		return a.invokeWorker(ctx, a.attachedBaseURL, preset, req)
+		raw, ct, err := a.invokeWorker(ctx, a.attachedBaseURL, preset, req)
+		return raw, ct, nil, err
 	}
 
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
 	if a.isClosed() {
-		return nil, "", errors.New("wan video adapter is closed")
+		return nil, "", nil, errors.New("wan video adapter is closed")
 	}
 
 	bin, err := a.ResolveBinary()
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	modelDir, err := a.resolveVerifiedModelDir(preset)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
+		return nil, "", nil, fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 	}
 	if airgap.Enabled() && (modelDir == preset.UpstreamModel || !verifyLocalModelWeightsDir("", modelDir)) {
 		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "video_inference_weight_fetch", "huggingface.co")
-		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
+		return nil, "", nil, fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
 	}
 
 	tmpDir, err := createSecureTempDir("linger-wan-*")
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: create temporary working directory: %w", ErrWanWorkerFailed, err)
+		return nil, "", nil, fmt.Errorf("%w: create temporary working directory: %w", ErrWanWorkerFailed, err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
@@ -742,17 +759,15 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	cmd.Stderr = outputBuf
 	process.Prepare(cmd)
 	if a.isClosed() {
-		return nil, "", errors.New("wan video adapter is closed")
+		return nil, "", nil, errors.New("wan video adapter is closed")
 	}
-	tracker := prepareManagedCommandTracker(cmd)
-	startErr := process.Start(cmd)
-	afterStartManagedCommandTracker(cmd, tracker, outputBuf, startErr)
-	if startErr != nil {
-		return nil, "", fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, startErr)
+	if startErr := startManagedCommand(cmd, outputBuf, a.testPrepareTracker, process.Start); startErr != nil {
+		return nil, "", nil, fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, startErr)
 	}
 
 	exited := make(chan struct{})
 	waitErrCh := make(chan error, 1)
+	var cleanupSup *unconfirmedCommandCleanup
 
 	a.mu.Lock()
 	closedDuringStart := a.closed
@@ -763,7 +778,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 
 	go func() {
 		waitErr := waitManagedCommand(cmd)
-		reapManagedCommandTree(cmd)
+		_, cleanupSup = reapManagedCommandTreeSupervised(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
@@ -782,7 +797,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
 		<-exited
-		return nil, "", errors.New("wan video adapter closed during startup")
+		return nil, "", cleanupSup, errors.New("wan video adapter closed during startup")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
@@ -794,7 +809,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	case waitErr := <-waitErrCh:
 		<-exited
 		if waitErr != nil && !waitErrSucceededAfterPipeDelay(waitErr, cmd, reqCtx.Err()) {
-			return nil, "", fmt.Errorf("%w: wan video CLI failed: %s", ErrWanWorkerFailed, formatCLIExitError(waitErr, outputBuf.String()))
+			return nil, "", cleanupSup, fmt.Errorf("%w: wan video CLI failed: %s", ErrWanWorkerFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
 	case <-reqCtx.Done():
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
@@ -805,18 +820,18 @@ func (a *WanVideoAdapter) runOneShotWorker(
 		if ctx.Err() != nil {
 			cause = ctx.Err()
 		}
-		return nil, "", fmt.Errorf("%w: %w", ErrWanWorkerFailed, cause)
+		return nil, "", cleanupSup, fmt.Errorf("%w: %w", ErrWanWorkerFailed, cause)
 	}
 
 	raw, err := readSingleLinkConfinementOutput(tmpDir, outputRelName, MaxGeneratedVideoBytes, ErrWanWorkerFailed)
 	if err != nil {
-		return nil, "", err
+		return nil, "", cleanupSup, err
 	}
 	detected, ok := detectVideoMimeType(raw)
 	if !ok {
-		return nil, "", fmt.Errorf("%w: wan video CLI output is not a valid MP4 or WebM video", ErrWanWorkerFailed)
+		return nil, "", cleanupSup, fmt.Errorf("%w: wan video CLI output is not a valid MP4 or WebM video", ErrWanWorkerFailed)
 	}
-	return raw, detected, nil
+	return raw, detected, cleanupSup, nil
 }
 
 func (a *WanVideoAdapter) invokeWorker(
