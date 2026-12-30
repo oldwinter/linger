@@ -823,7 +823,7 @@ export function RoutinesPage() {
               </div>
             ) : null}
 
-            <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3 sm:ml-auto">
+            <div className="order-2 flex min-w-0 flex-wrap items-center gap-2 sm:order-3 sm:ml-auto">
               <Button
                 aria-label={t(m.refreshRoutines)}
                 disabled={routinesQuery.isFetching}
@@ -876,11 +876,11 @@ export function RoutinesPage() {
             {t(m.subtitle)}
           </p>
         </header>
-
         <div data-testid="automations-section-tabs">
           <SegmentedTabs
             items={sectionTabs}
             label={t(m.sectionTabsLabel)}
+            layout="responsive"
             onChange={setSectionTab}
             value={sectionTab}
           />

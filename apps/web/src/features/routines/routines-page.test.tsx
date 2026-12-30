@@ -20,6 +20,7 @@ import {
   tenantRoutinesQueryKey,
 } from "@/features/rooms/room-queries";
 import { submitWhenReady } from "@/features/rooms/task-sidebar/routine-preflight-test-runtime";
+import * as teachTask from "@/features/teach-task/entry";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -1208,6 +1209,41 @@ describe("RoutinesPage", () => {
     expect(openLink.className).toContain("min-w-0");
     const linkLabel = within(openLink).getByText(`Open ${ultraLongRoomName}`);
     expect(linkLabel.className).toContain("truncate");
+  });
+
+  it("wraps all three header actions and keeps Look Around keyboard accessible in the narrow grid", async () => {
+    vi.spyOn(teachTask, "useOptionalTeachTask").mockReturnValue({
+      isOpen: false,
+      openStudio: vi.fn(),
+      closeStudio: vi.fn(),
+    });
+    renderRoutinesPage();
+    await screen.findByText("Morning Briefing");
+
+    const header = within(screen.getByTestId("routines-page-header"));
+    const actions = header.getByTestId(
+      "global-new-routine-button",
+    ).parentElement;
+    expect(actions).toContainElement(
+      header.getByTestId("teach-task-automations-entry"),
+    );
+    expect(actions).toContainElement(
+      header.getByRole("button", { name: "Refresh automations" }),
+    );
+    expect.soft(actions).toHaveClass("flex-wrap");
+    expect.soft(actions).not.toHaveClass("shrink-0");
+
+    const tabs = within(screen.getByTestId("automations-section-tabs"));
+    expect.soft(tabs.getByRole("tablist")).toHaveClass("grid", "grid-cols-2");
+    const first = tabs.getByRole("tab", { name: "Automations" });
+    const last = tabs.getByRole("tab", { name: "Look Around" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "End" });
+    expect(last).toHaveFocus();
+    expect(last).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(last, { key: "Home" });
+    expect(first).toHaveFocus();
+    expect(first).toHaveAttribute("aria-selected", "true");
   });
 
   it("keeps the multi-row page header inside main content rather than portaling into Electron's 44px DesktopBarSlot", async () => {
