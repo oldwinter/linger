@@ -40,17 +40,19 @@ import {
 } from "./webhook-form-dialog";
 import {
   buildWebhookCallbackUrl,
+  createWebhookEndpoint,
   formatRedactedWhereRuleSummary,
   normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
   normalizeWebhookWhereRules,
+  rotateWebhookSecret,
+  updateWebhookEndpoint,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   webhooksListQueryOptions,
   webhooksQueryKey,
   type WebhookCreateRequest,
   type WebhookEndpoint,
-  type WebhookEndpointWithSecret,
   type WebhookUpdateRequest,
 } from "./webhook-queries";
 import { webhooksMessages as m } from "./webhooks.messages";
@@ -283,12 +285,7 @@ export function WebhooksManagementSection({
 
   const createMutation = useMutation({
     mutationFn: (body: WebhookCreateRequest) =>
-      teamHubData<WebhookEndpointWithSecret>(
-        client.api.POST("/v0/tenants/{tenantId}/webhooks", {
-          body,
-          params: { path: { tenantId } },
-        }),
-      ),
+      createWebhookEndpoint(client.api, tenantId, body),
     onError: (error) => {
       setFormError(error instanceof Error ? error.message : t(m.actionFailed));
     },
@@ -313,11 +310,11 @@ export function WebhooksManagementSection({
       body: WebhookUpdateRequest;
       noticeText: string;
     }) =>
-      teamHubData<WebhookEndpoint>(
-        client.api.PATCH("/v0/tenants/{tenantId}/webhooks/{hookId}", {
-          body: input.body,
-          params: { path: { hookId: input.hookId, tenantId } },
-        }),
+      updateWebhookEndpoint(
+        client.api,
+        tenantId,
+        input.hookId,
+        input.body,
       ).then((endpoint) => ({ endpoint, noticeText: input.noticeText })),
     onError: (error) => {
       const message =
@@ -342,14 +339,7 @@ export function WebhooksManagementSection({
 
   const rotateMutation = useMutation({
     mutationFn: (hookId: string) =>
-      teamHubData<WebhookEndpointWithSecret>(
-        client.api.POST(
-          "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
-          {
-            params: { path: { hookId, tenantId } },
-          },
-        ),
-      ),
+      rotateWebhookSecret(client.api, tenantId, hookId),
     onError: (error) => {
       setRotateError(
         error instanceof Error ? error.message : t(m.actionFailed),

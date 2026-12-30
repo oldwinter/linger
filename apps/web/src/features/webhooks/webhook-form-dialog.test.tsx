@@ -1049,72 +1049,194 @@ it("retains distinct operands across header/body path crossings, preserves tiny 
     view.unmount();
   }
 
-  // 3. Server-valid tiny decimal (0.1e-308 -> 1e-309 in JS) survives quick removal,
+  // 3. Server-valid numeric literals (0.1e-308, 1e-308, 9007199254740993) survive
+  // exact wire serialization across BOTH path-only Edit AND sibling quick removal,
   // and malformed non-empty path `invalid..path` renders no removal chip.
-  const runtimeCard = createTestTeamHubRuntime();
-  const tenantIdCard = runtimeCard.seed.tenant.id;
-  const tinyRule: WebhookWhereRule = { op: "eq", path: "code", value: 1e-309 };
-  const endpointCard: WebhookEndpoint = {
-    id: "wh_tiny_and_bad_path",
-    tenant_id: tenantIdCard,
-    name: "Tiny Decimal Hook",
-    owner_actor_id: "actor-1",
-    adapter: "github",
-    enabled: true,
-    filters: {
-      where: [
-        { op: "eq", path: "action", value: "opened" },
-        tinyRule,
-        { op: "eq", path: "invalid..path", value: "x" },
-      ],
-    },
-    secret_epoch: 1,
-    rate_limit_per_hour: 200,
-    created_by_actor_id: "actor-1",
-    created_at: "2026-12-04T10:00:00Z",
-    updated_at: "2026-12-04T11:00:00Z",
-    ingest_path: "/hooks/v1/wh_tiny_and_bad_path",
-  };
-  const patches: Record<string, unknown>[] = [];
-  runtimeCard.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
-    items: [endpointCard],
-  }));
-  runtimeCard.server.on(
-    "PATCH",
-    "/v0/tenants/{tenantId}/webhooks/{hookId}",
-    ({ body }) => {
-      patches.push(body as Record<string, unknown>);
-      return { ...endpointCard, filters: { where: [tinyRule] } };
-    },
-  );
+  for (const [idx, rawNumericLiteral] of [
+    "0.1e-308",
+    "1e-308",
+    "9007199254740993",
+  ].entries()) {
+    const runtimeNum = createTestTeamHubRuntime();
+    const tenantIdNum = runtimeNum.seed.tenant.id;
+    const hookId = `wh_exact_num_${idx}`;
+    const rawEndpointJson = `{"items":[{"id":"${hookId}","tenant_id":"${tenantIdNum}","name":"Exact Num ${idx}","owner_actor_id":"actor-1","adapter":"github","enabled":true,"filters":{"where":[{"op":"eq","path":"action","value":"opened"},{"op":"eq","path":"code","value":${rawNumericLiteral}},{"op":"eq","path":"invalid..path","value":"x"}]},"secret_epoch":1,"rate_limit_per_hour":200,"created_by_actor_id":"actor-1","created_at":"2026-12-04T10:00:00Z","updated_at":"2026-12-04T11:00:00Z","ingest_path":"/hooks/v1/${hookId}"}]}`;
 
-  render(
+    const rawPatchBodies: string[] = [];
+    runtimeNum.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/webhooks",
+      () =>
+        new Response(rawEndpointJson, {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        }),
+    );
+    runtimeNum.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      async ({ request }) => {
+        const text = await request.clone().text();
+        rawPatchBodies.push(text);
+        return new Response(
+          `{"id":"${hookId}","tenant_id":"${tenantIdNum}","name":"Exact Num ${idx}","owner_actor_id":"actor-1","adapter":"github","enabled":true,"filters":{"where":[{"op":"eq","path":"seq","value":${rawNumericLiteral}}]},"secret_epoch":1,"rate_limit_per_hour":200,"created_by_actor_id":"actor-1","created_at":"2026-12-04T10:00:00Z","updated_at":"2026-12-04T11:00:00Z","ingest_path":"/hooks/v1/${hookId}"}`,
+          {
+            headers: { "content-type": "application/json" },
+            status: 200,
+          },
+        );
+      },
+    );
+
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtimeNum}>
+          <MemoryRouter>
+            <AutomationsWebhooksTab tenantId={tenantIdNum} />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(`Exact Num ${idx}`)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Remove rule invalid..path" }),
+    ).toBeNull();
+
+    // A. Path-only Edit (`code` -> `seq`) preserves exact wire literal.
+    fireEvent.click(
+      screen.getByRole("button", { name: `Edit Exact Num ${idx}` }),
+    );
+    const editDialog = within(
+      await screen.findByRole("dialog", { name: "Edit webhook" }),
+    );
+    const pathInputs = editDialog.getAllByLabelText("JSON path");
+    expect(pathInputs).toHaveLength(2);
+    expect(editDialog.getAllByLabelText("Value")[1]).toHaveValue(
+      rawNumericLiteral,
+    );
+    fireEvent.change(pathInputs[1]!, { target: { value: "seq" } });
+    fireEvent.click(editDialog.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(rawPatchBodies).toHaveLength(1));
+    expect(rawPatchBodies[0]).toContain(
+      `{"op":"eq","path":"seq","value":${rawNumericLiteral}}`,
+    );
+    expect(rawPatchBodies[0]).not.toContain("1e-309");
+    expect(rawPatchBodies[0]).not.toContain("9007199254740992");
+
+    // B. Quick-removing sibling rule preserves exact wire literal too.
+    view.unmount();
+
+    const rawQuickBodies: string[] = [];
+    const runtimeQuick = createTestTeamHubRuntime();
+    const tenantIdQuick = runtimeQuick.seed.tenant.id;
+    const rawQuickJson = rawEndpointJson.replaceAll(tenantIdNum, tenantIdQuick);
+    runtimeQuick.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/webhooks",
+      () =>
+        new Response(rawQuickJson, {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        }),
+    );
+    runtimeQuick.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      async ({ request }) => {
+        rawQuickBodies.push(await request.clone().text());
+        return new Response(
+          `{"id":"${hookId}","tenant_id":"${tenantIdQuick}","name":"Exact Num ${idx}","owner_actor_id":"actor-1","adapter":"github","enabled":true,"filters":{"where":[{"op":"eq","path":"code","value":${rawNumericLiteral}}]},"secret_epoch":1,"rate_limit_per_hour":200,"created_by_actor_id":"actor-1","created_at":"2026-12-04T10:00:00Z","updated_at":"2026-12-04T11:00:00Z","ingest_path":"/hooks/v1/${hookId}"}`,
+          {
+            headers: { "content-type": "application/json" },
+            status: 200,
+          },
+        );
+      },
+    );
+
+    const viewQuick = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtimeQuick}>
+          <MemoryRouter>
+            <AutomationsWebhooksTab tenantId={tenantIdQuick} />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(`Exact Num ${idx}`)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule action" }));
+    const confirmDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirmDialog.getByRole("button", { name: "Remove rule" }));
+
+    await waitFor(() => expect(rawQuickBodies).toHaveLength(1));
+    expect(rawQuickBodies[0]).toBe(
+      `{"filter_patch":{"where":[{"op":"eq","path":"code","value":${rawNumericLiteral}}]}}`,
+    );
+    viewQuick.unmount();
+  }
+});
+
+it("does not truncate Payload text contains via UTF-16 maxLength so 300 emoji submit intact and 513 runes are blocked with an alert", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const onCreate = vi.fn();
+  const view = render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <TeamHubRuntimeProvider runtime={runtimeCard}>
-        <MemoryRouter>
-          <AutomationsWebhooksTab tenantId={tenantIdCard} />
-        </MemoryRouter>
-      </TeamHubRuntimeProvider>
+      <WebhookFormDialog
+        agents={[]}
+        api={runtime.client.api}
+        onClose={vi.fn()}
+        onCreate={onCreate}
+        rooms={[]}
+        tenantId={runtime.seed.tenant.id}
+      />
     </QueryClientProvider>,
   );
 
-  expect(await screen.findByText("Tiny Decimal Hook")).toBeVisible();
-  expect(
-    screen.queryByRole("button", { name: "Remove rule invalid..path" }),
-  ).toBeNull();
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Create inbound webhook" }),
+  );
+  const containsInput = dialog.getByLabelText<HTMLInputElement>(
+    "Payload text contains (optional)",
+  );
+  expect(containsInput.getAttribute("maxlength")).toBeNull();
 
-  fireEvent.click(screen.getByRole("button", { name: "Remove rule action" }));
-  const confirmDialog = within(await screen.findByRole("dialog"));
-  fireEvent.click(confirmDialog.getByRole("button", { name: "Remove rule" }));
-
-  await waitFor(() => expect(patches).toHaveLength(1));
-  expect(patches[0]).toEqual({
-    filter_patch: {
-      where: [tinyRule],
-    },
+  fireEvent.change(dialog.getByLabelText("Endpoint name"), {
+    target: { value: "Emoji Contains Hook" },
   });
+
+  // 513 emoji (> 512 runes) -> blocked with alert and zero onCreate calls.
+  const tooManyEmoji = "\u{1F600}".repeat(513);
+  fireEvent.change(containsInput, { target: { value: tooManyEmoji } });
+  fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+  expect(await dialog.findByRole("alert")).toBeVisible();
+  expect(onCreate).not.toHaveBeenCalled();
+
+  // 513 ASCII chars (> 512 runes) -> blocked with alert and zero onCreate calls.
+  fireEvent.change(containsInput, { target: { value: "a".repeat(513) } });
+  fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+  expect(await dialog.findByRole("alert")).toBeVisible();
+  expect(onCreate).not.toHaveBeenCalled();
+
+  // 300 emoji (600 UTF-16 units, 300 runes <= 512) -> submits all 300 emoji intact!
+  const validEmoji = "\u{1F600}".repeat(300);
+  fireEvent.change(containsInput, { target: { value: validEmoji } });
+  fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+  await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+  expect(onCreate.mock.calls[0]?.[0]?.filters?.contains).toBe(validEmoji);
+  view.unmount();
 });

@@ -12,8 +12,12 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  attachExactWhereValueLiteral,
+  attachExactWhereValuesLiterals,
   buildWebhookFilterPatch,
   DEFAULT_RATE_LIMIT_PER_HOUR,
+  exactWhereRuleValueLiteral,
+  exactWhereRuleValuesLiterals,
   isHeaderFilterPath,
   isValidFilterPath,
   isValidWhereScalar,
@@ -25,8 +29,7 @@ import {
   normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
   normalizeWebhookWherePath,
-  parseFilterScalarForPath,
-  parseScalarInput,
+  parseFilterScalarWithLiteral,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   WEBHOOK_ADAPTERS,
@@ -50,17 +53,25 @@ interface PreservedWhereOperand {
   readonly op: WebhookWhereOp;
   readonly isHeaderPath: boolean;
   readonly value?: WebhookWhereRule["value"];
+  readonly exactValueLiteral?: string;
   readonly values?: WebhookWhereRule["values"];
+  readonly exactValuesLiterals?: ReadonlyMap<number, string>;
 }
 
 function adaptPreservedScalarForPath(
+  path: string,
   item: unknown,
   targetIsHeader: boolean,
-): unknown {
-  if (!isValidWhereScalar(item)) return item;
-  if (targetIsHeader) return String(item);
-  if (typeof item !== "string" || item.trim().length === 0) return item;
-  return parseScalarInput(item);
+  exactLiteral?: string,
+): { readonly value: unknown; readonly literal?: string } {
+  if (!isValidWhereScalar(item)) return { value: item };
+  if (targetIsHeader) return { value: exactLiteral ?? String(item) };
+  if (typeof item !== "string" || item.trim().length === 0) {
+    return exactLiteral !== undefined
+      ? { literal: exactLiteral, value: item }
+      : { value: item };
+  }
+  return parseFilterScalarWithLiteral(path, item);
 }
 
 interface EditableWhereRuleDraft extends WhereRuleDraft {
@@ -154,9 +165,15 @@ export function WebhookFormDialog({
                 isHeaderPath: isHeaderFilterPath(source.path),
                 op: source.op,
                 ...(source.op === "in"
-                  ? { values: source.values }
+                  ? {
+                      exactValuesLiterals: exactWhereRuleValuesLiterals(source),
+                      values: source.values,
+                    }
                   : source.op !== "exists" && source.op !== "not_exists"
-                    ? { value: source.value }
+                    ? {
+                        exactValueLiteral: exactWhereRuleValueLiteral(source),
+                        value: source.value,
+                      }
                     : {}),
               },
             }
@@ -385,19 +402,43 @@ export function WebhookFormDialog({
         preserved !== undefined && preserved.op === draft.op;
       if (draft.op === "in") {
         let items: unknown[];
+        let itemLiterals: Map<number, string> | undefined;
         if (hasPreservedForOp && Array.isArray(preserved.values)) {
-          items =
-            preserved.isHeaderPath === targetIsHeader
-              ? [...preserved.values]
-              : preserved.values.map((item) =>
-                  adaptPreservedScalarForPath(item, targetIsHeader),
-                );
+          if (preserved.isHeaderPath === targetIsHeader) {
+            items = [...preserved.values];
+            if (preserved.exactValuesLiterals) {
+              itemLiterals = new Map(preserved.exactValuesLiterals);
+            }
+          } else {
+            items = [];
+            for (let i = 0; i < preserved.values.length; i += 1) {
+              const adapted = adaptPreservedScalarForPath(
+                path,
+                preserved.values[i],
+                targetIsHeader,
+                preserved.exactValuesLiterals?.get(i),
+              );
+              items.push(adapted.value);
+              if (adapted.literal !== undefined) {
+                itemLiterals ??= new Map<number, string>();
+                itemLiterals.set(i, adapted.literal);
+              }
+            }
+          }
         } else {
-          items = draft.valueText
+          items = [];
+          const rawItems = draft.valueText
             .split(",")
             .map((item) => item.trim())
-            .filter((item) => item.length > 0)
-            .map((item) => parseFilterScalarForPath(path, item));
+            .filter((item) => item.length > 0);
+          for (let i = 0; i < rawItems.length; i += 1) {
+            const parsed = parseFilterScalarWithLiteral(path, rawItems[i]!);
+            items.push(parsed.value);
+            if (parsed.literal !== undefined) {
+              itemLiterals ??= new Map<number, string>();
+              itemLiterals.set(i, parsed.literal);
+            }
+          }
         }
         if (
           items.length === 0 ||
@@ -407,31 +448,49 @@ export function WebhookFormDialog({
           setValidationError(t(m.errorFilterValuesRequired, { path }));
           return;
         }
+        attachExactWhereValuesLiterals(items, itemLiterals);
         normalizedWhere.push({ op: draft.op, path, values: items });
       } else {
         let scalar: unknown;
+        let scalarLiteral: string | undefined;
         if (hasPreservedForOp && preserved.value !== undefined) {
-          scalar =
-            preserved.isHeaderPath === targetIsHeader
-              ? preserved.value
-              : adaptPreservedScalarForPath(preserved.value, targetIsHeader);
+          if (preserved.isHeaderPath === targetIsHeader) {
+            scalar = preserved.value;
+            scalarLiteral = preserved.exactValueLiteral;
+          } else {
+            const adapted = adaptPreservedScalarForPath(
+              path,
+              preserved.value,
+              targetIsHeader,
+              preserved.exactValueLiteral,
+            );
+            scalar = adapted.value;
+            scalarLiteral = adapted.literal;
+          }
         } else {
           const valueRaw = draft.valueText.trim();
           if (!valueRaw) {
             setValidationError(t(m.errorFilterValueRequired, { path }));
             return;
           }
-          scalar = parseFilterScalarForPath(path, valueRaw);
+          const parsed = parseFilterScalarWithLiteral(path, valueRaw);
+          scalar = parsed.value;
+          scalarLiteral = parsed.literal;
         }
         if (!isValidWhereScalar(scalar)) {
           setValidationError(t(m.errorFilterValueRequired, { path }));
           return;
         }
-        normalizedWhere.push({
-          op: draft.op,
-          path,
-          value: scalar,
-        });
+        normalizedWhere.push(
+          attachExactWhereValueLiteral(
+            {
+              op: draft.op,
+              path,
+              value: scalar,
+            },
+            scalarLiteral,
+          ),
+        );
       }
     }
 
@@ -860,7 +919,6 @@ export function WebhookFormDialog({
                 <input
                   className="h-8 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={containsId}
-                  maxLength={512}
                   onChange={(event) => {
                     setValidationError(null);
                     setContainsText(event.target.value);

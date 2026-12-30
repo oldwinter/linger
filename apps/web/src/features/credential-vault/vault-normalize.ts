@@ -6,18 +6,31 @@ import type {
   CredentialVaultEntrySummary,
   CredentialVaultKind,
   CredentialVaultRevealedSecret,
+  CredentialVaultSaveInput,
   CredentialVaultStatus,
   DesktopCredentialVaultBridge,
 } from "./desktop-bridge";
 
 const bridgeKeys = new WeakMap<DesktopCredentialVaultBridge, number>();
 let nextBridgeKey = 1;
+const utf8Encoder = new TextEncoder();
 
 // Mirrors apps/computer/local-daemon/internal/credentialvault/store.go.
 const CONTACT_FIELD_KEY_RE = /^[a-z0-9_]{1,48}$/u;
+const MAX_TITLE_BYTES = 120;
 const MAX_CONTACT_FIELDS = 20;
-const MAX_FIELD_VALUE_CHARS = 4096;
-const MAX_NOTES_CHARS = 2048;
+const MAX_FIELD_VALUE_BYTES = 4096;
+const MAX_NOTES_BYTES = 2048;
+
+/** Canonicalizes a vault reference matching Go `strings.ToLower(strings.TrimSpace(...))`. */
+export function canonicalVaultRef(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+/** Returns the UTF-8 byte length of a string (matching Go's `len(s)`). */
+export function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
 
 // Preserves the raw un-scrubbed `available_fields` value from `bridge.list()`
 // so downstream reveal/edit validation can detect absent, empty, or malformed
@@ -127,6 +140,16 @@ function isValidContactFieldKey(key: string): boolean {
   return CONTACT_FIELD_KEY_RE.test(key);
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasDisallowedMultilineControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -135,6 +158,76 @@ function hasDisallowedMultilineControlChars(value: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Validates an outbound vault save draft against Go `SaveEntry` UTF-8 byte and
+ * contact-field count bounds before invoking the Desktop bridge so over-long
+ * contact fields, >20 contact keys, or >2048-byte notes are never silently
+ * dropped or corrupted.
+ */
+export function isValidVaultSaveInput(
+  input: CredentialVaultSaveInput,
+): boolean {
+  if (typeof input.title === "string") {
+    const trimmedTitle = input.title.trim();
+    if (
+      trimmedTitle.length > 0 &&
+      (utf8ByteLength(trimmedTitle) > MAX_TITLE_BYTES ||
+        hasControlChars(trimmedTitle))
+    ) {
+      return false;
+    }
+  }
+  if (typeof input.notes === "string") {
+    const trimmedNotes = input.notes.trim();
+    if (
+      utf8ByteLength(trimmedNotes) > MAX_NOTES_BYTES ||
+      hasDisallowedMultilineControlChars(trimmedNotes)
+    ) {
+      return false;
+    }
+  }
+  if (input.kind === "login") {
+    if (
+      typeof input.username === "string" &&
+      (utf8ByteLength(input.username.trim()) > MAX_FIELD_VALUE_BYTES ||
+        hasControlChars(input.username))
+    ) {
+      return false;
+    }
+    if (
+      typeof input.password === "string" &&
+      utf8ByteLength(input.password) > MAX_FIELD_VALUE_BYTES
+    ) {
+      return false;
+    }
+  }
+  if (input.kind === "contact" && input.contact_fields !== undefined) {
+    const normalizedKeys = new Set<string>();
+    for (const [rawKey, rawValue] of Object.entries(input.contact_fields)) {
+      if (typeof rawValue !== "string" || hasControlChars(rawKey)) {
+        return false;
+      }
+      const normKey = rawKey.trim().toLowerCase();
+      if (!isValidContactFieldKey(normKey)) {
+        return false;
+      }
+      const normVal = rawValue.trim();
+      if (normVal.length === 0) continue;
+      if (
+        utf8ByteLength(normVal) > MAX_FIELD_VALUE_BYTES ||
+        hasDisallowedMultilineControlChars(normVal)
+      ) {
+        return false;
+      }
+      normalizedKeys.add(normKey);
+    }
+    if (normalizedKeys.size > MAX_CONTACT_FIELDS) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Filters listed vault entries by kind and search query. */
@@ -233,6 +326,7 @@ export function normalizeVaultEntries(
       .available_fields;
     const entry: CredentialVaultEntrySummary = {
       ...item,
+      vault_ref: canonicalVaultRef(item.vault_ref),
       title: typeof item.title === "string" ? item.title : "",
       domains: Array.isArray(item.domains)
         ? item.domains.filter((d): d is string => typeof d === "string")
@@ -310,11 +404,11 @@ export function normalizeRevealedSecret(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   if (typeof record.vault_ref !== "string") return null;
-  const vaultRef = record.vault_ref.trim();
+  const vaultRef = canonicalVaultRef(record.vault_ref);
   if (vaultRef.length === 0) return null;
   if (!isVaultKind(record.kind)) return null;
   if (expected) {
-    if (vaultRef !== expected.vaultRef.trim()) return null;
+    if (vaultRef !== canonicalVaultRef(expected.vaultRef)) return null;
     if (!isVaultKind(expected.kind) || record.kind !== expected.kind) {
       return null;
     }
@@ -332,8 +426,18 @@ export function normalizeRevealedSecret(
   }
   if (
     typeof record.notes === "string" &&
-    (record.notes.length > MAX_NOTES_CHARS ||
+    (utf8ByteLength(record.notes) > MAX_NOTES_BYTES ||
       hasDisallowedMultilineControlChars(record.notes))
+  ) {
+    return null;
+  }
+  if (
+    record.kind === "login" &&
+    ((typeof record.username === "string" &&
+      (utf8ByteLength(record.username) > MAX_FIELD_VALUE_BYTES ||
+        hasControlChars(record.username))) ||
+      (typeof record.password === "string" &&
+        utf8ByteLength(record.password) > MAX_FIELD_VALUE_BYTES))
   ) {
     return null;
   }
@@ -360,7 +464,7 @@ export function normalizeRevealedSecret(
       if (
         record.kind === "contact" &&
         (!isValidContactFieldKey(key) ||
-          value.length > MAX_FIELD_VALUE_CHARS ||
+          utf8ByteLength(value) > MAX_FIELD_VALUE_BYTES ||
           hasDisallowedMultilineControlChars(value))
       ) {
         return null;
@@ -434,17 +538,41 @@ export function createRevealEpochTracker(): RevealEpochTracker {
   let all = 0;
   const byRef = new Map<string, number>();
   return {
-    snapshot: (vaultRef) => ({ all, ref: byRef.get(vaultRef) ?? 0 }),
-    isCurrent: (vaultRef, snap) =>
-      all === snap.all && (byRef.get(vaultRef) ?? 0) === snap.ref,
+    snapshot: (vaultRef) => {
+      const key = canonicalVaultRef(vaultRef);
+      return { all, ref: byRef.get(key) ?? 0 };
+    },
+    isCurrent: (vaultRef, snap) => {
+      const key = canonicalVaultRef(vaultRef);
+      return all === snap.all && (byRef.get(key) ?? 0) === snap.ref;
+    },
     invalidate: (vaultRef) => {
       if (vaultRef === undefined) {
         all += 1;
         return;
       }
-      byRef.set(vaultRef, (byRef.get(vaultRef) ?? 0) + 1);
+      const key = canonicalVaultRef(vaultRef);
+      byRef.set(key, (byRef.get(key) ?? 0) + 1);
     },
   };
+}
+
+/** Removes any revealed entries matching a canonicalized vault reference. */
+export function omitRevealedRef<T>(
+  prev: Readonly<Record<string, T>>,
+  vaultRef: string,
+): Readonly<Record<string, T>> {
+  const target = canonicalVaultRef(vaultRef);
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [k, v] of Object.entries(prev)) {
+    if (canonicalVaultRef(k) === target) {
+      changed = true;
+      continue;
+    }
+    next[k] = v;
+  }
+  return changed ? next : prev;
 }
 
 /** Computes remaining TOTP seconds for a revealed secret at the given timestamp. */

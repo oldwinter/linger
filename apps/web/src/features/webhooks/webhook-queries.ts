@@ -80,6 +80,199 @@ export const MAX_WHERE_RULES = 32;
 export const MAX_PICK_PATHS = 64;
 export const MAX_WHERE_VALUES_LEN = 64;
 const MAX_WHERE_VALUE_RUNES = 512;
+const MAX_EXACT_DECIMAL_EXPONENT = 308;
+const MAX_JSON_NUMBER_LITERAL_BYTES = 1024;
+const JSON_NUMBER_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
+
+// Preserves exact JSON numeric literals (e.g. `0.1e-308`, `9007199254740993`)
+// across HTTP JSON read/write boundaries without changing JS number types.
+const exactRuleValueSource = new WeakMap<object, string>();
+const exactArrayItemSources = new WeakMap<
+  readonly unknown[],
+  Map<number, string>
+>();
+
+interface JsonWithRawApi {
+  readonly rawJSON?: (text: string) => unknown;
+}
+
+class ExactJsonNumberBox {
+  readonly value: number;
+  readonly source: string;
+  constructor(value: number, source: string) {
+    this.value = value;
+    this.source = source;
+  }
+}
+
+/** Validates a JSON numeric literal against TeamHub's `isSafeWebhookJSONNumber`. */
+export function isSafeWebhookNumberLiteral(raw: string): boolean {
+  if (raw.length === 0 || raw.length > MAX_JSON_NUMBER_LITERAL_BYTES) {
+    return false;
+  }
+  if (!JSON_NUMBER_LITERAL_RE.test(raw)) return false;
+  const expIdx = raw.search(/[eE]/u);
+  if (expIdx >= 0) {
+    const exp = Number.parseInt(raw.slice(expIdx + 1), 10);
+    if (
+      !Number.isFinite(exp) ||
+      exp < -MAX_EXACT_DECIMAL_EXPONENT ||
+      exp > MAX_EXACT_DECIMAL_EXPONENT
+    ) {
+      return false;
+    }
+  }
+  return Number.isFinite(Number(raw));
+}
+
+function formatSubnormalAsGoSafeLiteral(value: number): string | null {
+  if (!Number.isFinite(value) || value === 0) return null;
+  const match = /^(-?)(\d)(?:\.(\d+))?[eE](-\d+)$/u.exec(String(value));
+  if (!match) return null;
+  const exp = Number.parseInt(match[4]!, 10);
+  if (exp >= -MAX_EXACT_DECIMAL_EXPONENT) return null;
+  const shift = -MAX_EXACT_DECIMAL_EXPONENT - exp;
+  return `${match[1]!}0.${"0".repeat(shift - 1)}${match[2]!}${match[3] ?? ""}e-308`;
+}
+
+/** Parses webhook JSON text while capturing exact non-canonical number literals. */
+export function parseWebhookJsonWithExactNumbers<T>(raw: unknown): T {
+  if (typeof raw !== "string") return raw as T;
+  if (raw.trim().length === 0) return undefined as T;
+  return JSON.parse(raw, ((
+    _key: string,
+    value: unknown,
+    context?: { readonly source?: string },
+  ): unknown => {
+    if (
+      typeof value === "number" &&
+      context &&
+      typeof context.source === "string" &&
+      context.source !== String(value)
+    ) {
+      return new ExactJsonNumberBox(value, context.source);
+    }
+    if (Array.isArray(value)) {
+      let entries: Map<number, string> | null = null;
+      for (let i = 0; i < value.length; i += 1) {
+        const elem: unknown = value[i];
+        if (elem instanceof ExactJsonNumberBox) {
+          entries ??= new Map<number, string>();
+          entries.set(i, elem.source);
+          value[i] = elem.value;
+        }
+      }
+      if (entries) exactArrayItemSources.set(value, entries);
+    } else if (
+      value &&
+      typeof value === "object" &&
+      !(value instanceof ExactJsonNumberBox)
+    ) {
+      const record = value as Record<string, unknown>;
+      for (const k of Object.keys(record)) {
+        const prop = record[k];
+        if (prop instanceof ExactJsonNumberBox) {
+          if (k === "value") exactRuleValueSource.set(record, prop.source);
+          record[k] = prop.value;
+        }
+      }
+    }
+    return value;
+  }) as (this: unknown, key: string, value: unknown) => unknown) as T;
+}
+
+/** Returns any exact numeric JSON literal associated with a where rule's scalar value. */
+export function exactWhereRuleValueLiteral(
+  rule: WebhookWhereRule,
+): string | undefined {
+  return exactRuleValueSource.get(rule);
+}
+
+/** Returns any exact numeric JSON literals indexed by element position for an `in` rule. */
+export function exactWhereRuleValuesLiterals(
+  rule: WebhookWhereRule,
+): ReadonlyMap<number, string> | undefined {
+  return Array.isArray(rule.values)
+    ? exactArrayItemSources.get(rule.values)
+    : undefined;
+}
+
+/** Attaches an exact numeric JSON literal onto a where rule object. */
+export function attachExactWhereValueLiteral(
+  rule: WebhookWhereRule,
+  literal: string | undefined,
+): WebhookWhereRule {
+  if (literal !== undefined) {
+    exactRuleValueSource.set(rule, literal);
+  }
+  return rule;
+}
+
+/** Attaches exact numeric JSON literals onto a where rule's `values` array. */
+export function attachExactWhereValuesLiterals(
+  values: unknown[],
+  literals: ReadonlyMap<number, string> | undefined,
+): unknown[] {
+  if (literals && literals.size > 0) {
+    exactArrayItemSources.set(values, new Map(literals));
+  }
+  return values;
+}
+
+/** Serializes webhook payloads preserving exact numeric JSON literals for Go TeamHub. */
+export function serializeWebhookRequestBody(body: unknown): string {
+  const rawJsonFn = (JSON as typeof JSON & JsonWithRawApi).rawJSON;
+  const fallbackTokens: [string, string][] = [];
+  const emitLiteral = (literal: string): unknown => {
+    if (typeof rawJsonFn === "function") {
+      return rawJsonFn(literal);
+    }
+    const token = `__LINGER_RAW_NUM_${fallbackTokens.length}__`;
+    fallbackTokens.push([JSON.stringify(token), literal]);
+    return token;
+  };
+  const resolveNumericLiteral = (
+    exact: string | undefined,
+    value: unknown,
+  ): string | null => {
+    if (exact !== undefined && isSafeWebhookNumberLiteral(exact)) {
+      return exact;
+    }
+    if (typeof value === "number") {
+      return formatSubnormalAsGoSafeLiteral(value);
+    }
+    return null;
+  };
+  let encoded = JSON.stringify(body, function (key, value) {
+    if (
+      key === "value" &&
+      this &&
+      typeof this === "object" &&
+      !Array.isArray(this)
+    ) {
+      const literal = resolveNumericLiteral(
+        exactRuleValueSource.get(this as object),
+        value,
+      );
+      if (literal !== null) return emitLiteral(literal);
+    }
+    if (Array.isArray(this)) {
+      const idx = Number(key);
+      if (Number.isInteger(idx) && idx >= 0) {
+        const literal = resolveNumericLiteral(
+          exactArrayItemSources.get(this)?.get(idx),
+          value,
+        );
+        if (literal !== null) return emitLiteral(literal);
+      }
+    }
+    return value;
+  });
+  for (const [quotedToken, literal] of fallbackTokens) {
+    encoded = encoded.replace(quotedToken, literal);
+  }
+  return encoded;
+}
 
 export function webhooksQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "webhooks"] as const;
@@ -93,14 +286,65 @@ export function webhooksListQueryOptions(api: TeamHubApi, tenantId: string) {
   return queryOptions({
     enabled: tenantId.length > 0,
     queryFn: () =>
-      teamHubData(
+      teamHubData<unknown>(
         api.GET("/v0/tenants/{tenantId}/webhooks", {
           params: { path: { tenantId }, query: { limit: 100 } },
+          parseAs: "text",
         }),
+      ).then((raw) =>
+        parseWebhookJsonWithExactNumbers<{ items?: WebhookEndpoint[] }>(raw),
       ),
     queryKey: webhooksQueryKey(tenantId),
     retry: false,
   });
+}
+
+export function createWebhookEndpoint(
+  api: TeamHubApi,
+  tenantId: string,
+  body: WebhookCreateRequest,
+): Promise<WebhookEndpointWithSecret> {
+  return teamHubData<unknown>(
+    api.POST("/v0/tenants/{tenantId}/webhooks", {
+      body,
+      bodySerializer: serializeWebhookRequestBody,
+      params: { path: { tenantId } },
+      parseAs: "text",
+    }),
+  ).then((raw) =>
+    parseWebhookJsonWithExactNumbers<WebhookEndpointWithSecret>(raw),
+  );
+}
+
+export function updateWebhookEndpoint(
+  api: TeamHubApi,
+  tenantId: string,
+  hookId: string,
+  body: WebhookUpdateRequest,
+): Promise<WebhookEndpoint> {
+  return teamHubData<unknown>(
+    api.PATCH("/v0/tenants/{tenantId}/webhooks/{hookId}", {
+      body,
+      bodySerializer: serializeWebhookRequestBody,
+      params: { path: { hookId, tenantId } },
+      parseAs: "text",
+    }),
+  ).then((raw) => parseWebhookJsonWithExactNumbers<WebhookEndpoint>(raw));
+}
+
+export function rotateWebhookSecret(
+  api: TeamHubApi,
+  tenantId: string,
+  hookId: string,
+): Promise<WebhookEndpointWithSecret> {
+  return teamHubData<unknown>(
+    api.POST("/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret", {
+      params: { path: { hookId, tenantId } },
+      parseAs: "text",
+    }),
+  ).then((raw) =>
+    parseWebhookJsonWithExactNumbers<WebhookEndpointWithSecret>(raw),
+  );
 }
 
 export function webhookDeliveriesQueryOptions(
@@ -188,11 +432,13 @@ function scalarToDisplayString(value: unknown): string {
 export function formatRuleValueForDraft(rule: WebhookWhereRule): string {
   if (rule.op === "exists" || rule.op === "not_exists") return "";
   if (rule.op === "in") {
-    return (Array.isArray(rule.values) ? rule.values : [])
-      .map(scalarToDisplayString)
+    const values = Array.isArray(rule.values) ? rule.values : [];
+    const literals = exactArrayItemSources.get(values);
+    return values
+      .map((item, idx) => literals?.get(idx) ?? scalarToDisplayString(item))
       .join(", ");
   }
-  return scalarToDisplayString(rule.value);
+  return exactRuleValueSource.get(rule) ?? scalarToDisplayString(rule.value);
 }
 
 export function isHeaderFilterPath(path: string): boolean {
@@ -219,11 +465,33 @@ export function parseFilterScalarForPath(
   path: string,
   raw: string,
 ): string | number | boolean {
+  return parseFilterScalarWithLiteral(path, raw).value;
+}
+
+/**
+ * Parses a filter rule scalar value and preserves exact numeric JSON literals
+ * for integers/decimals that lose precision in IEEE-754 float64 (e.g.
+ * `9007199254740993`).
+ */
+export function parseFilterScalarWithLiteral(
+  path: string,
+  raw: string,
+): { readonly value: string | number | boolean; readonly literal?: string } {
   const trimmed = raw.trim();
   if (isHeaderFilterPath(path)) {
-    return trimmed;
+    return { value: trimmed };
   }
-  return parseScalarInput(trimmed);
+  if (trimmed === "true") return { value: true };
+  if (trimmed === "false") return { value: false };
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && isSafeWebhookNumberLiteral(trimmed)) {
+      return String(num) !== trimmed
+        ? { literal: trimmed, value: num }
+        : { value: num };
+    }
+  }
+  return { value: trimmed };
 }
 
 function isValidWhereString(value: string): boolean {
@@ -311,15 +579,40 @@ function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
     );
   }
   if (op === "in") {
-    return (
-      (record.value === undefined || record.value === null) &&
-      Array.isArray(record.values) &&
-      record.values.length > 0 &&
-      record.values.length <= MAX_WHERE_VALUES_LEN &&
-      record.values.every(isValidWhereScalar)
-    );
+    if (
+      (record.value !== undefined && record.value !== null) ||
+      !Array.isArray(record.values) ||
+      record.values.length === 0 ||
+      record.values.length > MAX_WHERE_VALUES_LEN
+    ) {
+      return false;
+    }
+    const literals = exactArrayItemSources.get(record.values);
+    return record.values.every((item, idx) => {
+      if (!isValidWhereScalar(item)) return false;
+      const literal = literals?.get(idx);
+      if (
+        literal !== undefined &&
+        !isSafeWebhookNumberLiteral(literal) &&
+        item === 0
+      ) {
+        return false;
+      }
+      return true;
+    });
   }
-  return isValidWhereScalar(record.value) && hasNoWhereValues(record.values);
+  if (!isValidWhereScalar(record.value) || !hasNoWhereValues(record.values)) {
+    return false;
+  }
+  const valueLiteral = exactRuleValueSource.get(record);
+  if (
+    valueLiteral !== undefined &&
+    !isSafeWebhookNumberLiteral(valueLiteral) &&
+    record.value === 0
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Drops null, unknown-operator, or server-invalid where-filter entries. */
@@ -335,9 +628,7 @@ export function normalizeWebhookWhereRules(rules: unknown): WebhookWhereRule[] {
         ? normalizeWebhookWherePath(rule.path)
         : rule.path;
     if (canonicalPath === null) continue;
-    normalized.push(
-      canonicalizeWhereRule({ ...rule, op, path: canonicalPath }),
-    );
+    normalized.push(canonicalizeWhereRule(rule, op, canonicalPath));
   }
   return normalized;
 }
@@ -354,9 +645,7 @@ export function normalizeEditableWebhookWhereRules(
     if (!op) continue;
     const canonicalPath = normalizeWebhookWherePath(rule.path);
     if (!canonicalPath) continue;
-    normalized.push(
-      canonicalizeWhereRule({ ...rule, op, path: canonicalPath }),
-    );
+    normalized.push(canonicalizeWhereRule(rule, op, canonicalPath));
   }
   return normalized;
 }
@@ -367,29 +656,43 @@ export function normalizeWebhookPickFields(pick: unknown): string[] {
   return pick.filter((entry): entry is string => typeof entry === "string");
 }
 
-function canonicalizeWhereRule(rule: WebhookWhereRule): WebhookWhereRule {
-  const op = normalizeWebhookWhereOp(rule.op) ?? rule.op;
+function canonicalizeWhereRule(
+  rule: WebhookWhereRule,
+  resolvedOp?: WebhookWhereOp,
+  resolvedPath?: string,
+): WebhookWhereRule {
+  const op = resolvedOp ?? normalizeWebhookWhereOp(rule.op) ?? rule.op;
   const path =
-    typeof rule.path === "string"
+    resolvedPath ??
+    (typeof rule.path === "string"
       ? rule.path.trim().length > 0
         ? (normalizeWebhookWherePath(rule.path) ?? rule.path.trim())
         : rule.path
-      : "";
+      : "");
   if (op === "exists" || op === "not_exists") {
     return { op, path };
   }
   if (op === "in") {
+    const sourceValues = Array.isArray(rule.values) ? rule.values : [];
+    const clonedValues = [...sourceValues];
+    attachExactWhereValuesLiterals(
+      clonedValues,
+      exactArrayItemSources.get(sourceValues),
+    );
     return {
       op,
       path,
-      values: Array.isArray(rule.values) ? [...rule.values] : [],
+      values: clonedValues,
     };
   }
-  return {
-    op,
-    path,
-    value: rule.value,
-  };
+  return attachExactWhereValueLiteral(
+    {
+      op,
+      path,
+      value: rule.value,
+    },
+    exactRuleValueSource.get(rule),
+  );
 }
 
 function trimmedWebhookPickFields(pick: unknown): string[] {
@@ -430,7 +733,10 @@ export function buildWebhookFilterPatch(
     typeof next.contains === "string" ? next.contains.trim() : "";
 
   const patch: WebhookFilterPatch = {};
-  if (JSON.stringify(prevWhere) !== JSON.stringify(nextWhere)) {
+  if (
+    serializeWebhookRequestBody(prevWhere) !==
+    serializeWebhookRequestBody(nextWhere)
+  ) {
     patch.where = nextWhere.length > 0 ? nextWhere : null;
   }
   if (JSON.stringify(prevPick) !== JSON.stringify(nextPick)) {

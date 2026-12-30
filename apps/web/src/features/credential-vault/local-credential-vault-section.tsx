@@ -41,14 +41,17 @@ import {
 import { vaultErrorMessage } from "./vault-error";
 import {
   bridgeInstanceKey,
+  canonicalVaultRef,
   createRevealEpochTracker,
   filterVaultEntries,
   isBridgeActionRefused,
   isValidSavedVaultEntry,
+  isValidVaultSaveInput,
   liveTotpRemainingSeconds,
   normalizeRevealedSecret,
   normalizeVaultEntries,
   normalizeVaultStatus,
+  omitRevealedRef,
   rawEntryAvailableFields,
   type RevealEpochTracker,
   vaultBackendLabelMessage,
@@ -243,14 +246,10 @@ function LocalCredentialVaultSectionBody({
   );
 
   async function handleToggleReveal(entry: CredentialVaultEntrySummary) {
-    const vaultRef = entry.vault_ref;
+    const vaultRef = canonicalVaultRef(entry.vault_ref);
     if (!bridge || revealingIdsRef.current.has(vaultRef)) return;
     if (revealed[vaultRef]) {
-      setRevealed((prev) => {
-        const next = { ...prev };
-        delete next[vaultRef];
-        return next;
-      });
+      setRevealed((prev) => omitRevealedRef(prev, vaultRef));
       return;
     }
     revealingIdsRef.current.add(vaultRef);
@@ -340,8 +339,13 @@ function LocalCredentialVaultSectionBody({
 
   async function handleSaveEntry(input: CredentialVaultSaveInput) {
     if (!bridge) throw new Error(t(m.serviceUnavailable));
+    if (!isValidVaultSaveInput(input)) {
+      throw new Error(t(uxr.vaultSaveFailedFallback));
+    }
     const inputRef =
-      typeof input.vault_ref === "string" ? input.vault_ref.trim() : "";
+      typeof input.vault_ref === "string"
+        ? canonicalVaultRef(input.vault_ref)
+        : "";
     if (inputRef.length > 0) {
       revealEpochs().invalidate(inputRef);
     }
@@ -361,14 +365,9 @@ function LocalCredentialVaultSectionBody({
       );
     }
     if (!mountedRef.current) return saved;
-    const savedRef = saved.vault_ref;
+    const savedRef = canonicalVaultRef(saved.vault_ref);
     revealEpochs().invalidate(savedRef);
-    setRevealed((prev) => {
-      if (!prev[savedRef]) return prev;
-      const next = { ...prev };
-      delete next[savedRef];
-      return next;
-    });
+    setRevealed((prev) => omitRevealedRef(prev, savedRef));
     await loadVault({ force: true });
     return saved;
   }
@@ -381,7 +380,8 @@ function LocalCredentialVaultSectionBody({
       dialogOpen &&
       editingEntry !== null &&
       (targetVaultRef === undefined ||
-        editingEntry.vault_ref === targetVaultRef);
+        canonicalVaultRef(editingEntry.vault_ref) ===
+          canonicalVaultRef(targetVaultRef));
     if (shouldClose) {
       dialogSessionRef.current += 1;
       setDialogOpen(false);
@@ -405,11 +405,7 @@ function LocalCredentialVaultSectionBody({
       }
       invalidatePendingEdits(vaultRef);
       setConfirmDeleteRef(null);
-      setRevealed((prev) => {
-        const next = { ...prev };
-        delete next[vaultRef];
-        return next;
-      });
+      setRevealed((prev) => omitRevealedRef(prev, vaultRef));
       await loadVault({ force: true });
     } catch (cause) {
       if (mountedRef.current) {

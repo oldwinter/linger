@@ -807,6 +807,9 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
         "Cannot mix BigInt and other types, use explicit conversions",
         "Invalid array length",
         "Cannot use 'in' operator to search for 'x' in null",
+        "Cannot access 'vault' before initialization",
+        "getaddrinfo ENOTFOUND backend.internal",
+        "\u65e0\u6cd5\u6253\u5f00/data/customer/credentials.json",
       ] as const;
 
       for (const payload of unsafePayloads) {
@@ -891,6 +894,8 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
           ? [
               zhCN.secureForm.expiredReceipt,
               "\u8bf7\u9009\u62e9\u5141\u8bb8/\u62d2\u7edd/\u7a0d\u540e\u518d\u8bf4",
+              "Cannot access 'ERP' until the owner approves.",
+              "Cannot read property tax records before approval.",
             ]
           : [
               "Only the decision owner can answer ERP Production requests.",
@@ -898,6 +903,8 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
               "END of session reached; EDIT or EMAIL support.",
               "ERROR handling EVENT failed cleanly.",
               "\u8bf7\u9009\u62e9\u5141\u8bb8/\u62d2\u7edd/\u7a0d\u540e\u518d\u8bf4",
+              "Cannot access 'ERP' until the owner approves.",
+              "Cannot read property tax records before approval.",
             ];
       for (const businessMessage of businessMessages) {
         const businessErr = await readTeamHubError(

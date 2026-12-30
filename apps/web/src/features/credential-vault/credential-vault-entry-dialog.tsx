@@ -17,6 +17,7 @@ import type {
   CredentialVaultKind,
   CredentialVaultSaveInput,
 } from "./desktop-bridge";
+import { isValidVaultSaveInput } from "./vault-normalize";
 
 const CONTACT_FIELD_KEYS = [
   { key: "full_name", label: m.contactFullName, type: "text" },
@@ -182,6 +183,12 @@ export function CredentialVaultEntryDialog({
           }
         : {}),
     };
+
+    if (!isValidVaultSaveInput(input)) {
+      setError(t(uxr.vaultSaveFailedFallback));
+      savingRef.current = false;
+      return;
+    }
 
     setBusy(true);
     try {
@@ -576,7 +583,6 @@ export function CredentialVaultEntryDialog({
           <textarea
             className="min-h-16 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground focus:border-ring focus:outline-none"
             disabled={busy}
-            maxLength={2048}
             onChange={(event) => setNotes(event.target.value)}
             value={notes}
           />

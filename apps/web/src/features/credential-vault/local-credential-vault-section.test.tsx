@@ -1639,4 +1639,190 @@ describe("LocalCredentialVaultSection", () => {
     const editDialog = within(await screen.findByRole("dialog"));
     expect(editDialog.getByLabelText("Email")).toHaveValue("tax@example.org");
   });
+
+  it("blocks contact fields over 4096 UTF-8 bytes, notes over 2048 UTF-8 bytes, and >20 contact keys on both inbound reveal and outbound save", async () => {
+    const baseContact = makeEntries()[2]!;
+    const twentyCustomKeys = Array.from(
+      { length: 20 },
+      (_, idx) => `tax_${String(idx).padStart(2, "0")}`,
+    );
+    const twentyCustomFields = Object.fromEntries(
+      twentyCustomKeys.map((key) => [key, `val-${key}`]),
+    );
+    const cjkChar = "\u754c"; // 3 UTF-8 bytes
+    const overMaxFieldUtf8 = cjkChar.repeat(1366); // 4098 bytes (> 4096)
+    const maxFieldUtf8 = cjkChar.repeat(1365); // 4095 bytes (<= 4096)
+    const overMaxNotesUtf8 = cjkChar.repeat(683); // 2049 bytes (> 2048)
+
+    const entries: CredentialVaultEntrySummary[] = [
+      {
+        ...baseContact,
+        vault_ref: "vault_contact_utf8",
+        title: "UTF8 Contact",
+        available_fields: ["email", "address"],
+      },
+      {
+        ...baseContact,
+        vault_ref: "vault_contact_twenty",
+        title: "Twenty Field Contact",
+        available_fields: twentyCustomKeys,
+      },
+      {
+        ...baseContact,
+        vault_ref: "vault_contact_bad_reveal",
+        title: "Oversized Reveal Contact",
+        available_fields: ["email", "address"],
+      },
+    ];
+    const bridge = makeBridge(entries);
+    vi.mocked(bridge.reveal).mockImplementation(
+      async (vaultRef): Promise<CredentialVaultRevealedSecret> => {
+        if (vaultRef === "vault_contact_twenty") {
+          return {
+            vault_ref: vaultRef,
+            kind: "contact",
+            contact_fields: twentyCustomFields,
+          };
+        }
+        if (vaultRef === "vault_contact_bad_reveal") {
+          return {
+            vault_ref: vaultRef,
+            kind: "contact",
+            contact_fields: {
+              email: "ok@example.org",
+              address: overMaxFieldUtf8,
+            },
+          };
+        }
+        return {
+          vault_ref: vaultRef,
+          kind: "contact",
+          contact_fields: {
+            email: "utf8@example.org",
+            address: "100 Main St",
+          },
+          notes: "Safe note",
+        };
+      },
+    );
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("UTF8 Contact");
+
+    // 1. Inbound reveal with 4098-byte address fails closed on both Reveal and Edit.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal Oversized Reveal Contact" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText("ok@example.org")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit Oversized Reveal Contact" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 2. Outbound edit: 4098-byte address and 2049-byte notes stay open with alert and do NOT call bridge.save.
+    fireEvent.click(screen.getByRole("button", { name: "Edit UTF8 Contact" }));
+    const utf8Dialog = within(await screen.findByRole("dialog"));
+    const addressInput = utf8Dialog.getByLabelText<HTMLInputElement>("Address");
+    const notesInput = utf8Dialog.getByLabelText<HTMLTextAreaElement>(
+      "Private notes (optional)",
+    );
+    expect(notesInput.getAttribute("maxlength")).toBeNull();
+
+    fireEvent.change(addressInput, { target: { value: overMaxFieldUtf8 } });
+    fireEvent.click(utf8Dialog.getByRole("button", { name: "Save encrypted" }));
+    expect(await utf8Dialog.findByRole("alert")).toBeVisible();
+    expect(bridge.save).not.toHaveBeenCalled();
+    expect(addressInput.value).toBe(overMaxFieldUtf8);
+
+    // Fix address to 4095 bytes (valid), set notes to 2049 bytes (invalid) -> still blocked!
+    fireEvent.change(addressInput, { target: { value: maxFieldUtf8 } });
+    fireEvent.change(notesInput, { target: { value: overMaxNotesUtf8 } });
+    fireEvent.click(utf8Dialog.getByRole("button", { name: "Save encrypted" }));
+    expect(await utf8Dialog.findByRole("alert")).toBeVisible();
+    expect(bridge.save).not.toHaveBeenCalled();
+
+    // Fix notes to 2046 bytes -> saves cleanly!
+    fireEvent.change(notesInput, { target: { value: cjkChar.repeat(682) } });
+    fireEvent.click(utf8Dialog.getByRole("button", { name: "Save encrypted" }));
+    await waitFor(() => expect(bridge.save).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 3. Adding email to a contact with 20 existing custom fields (21st key) is blocked before bridge.save.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit Twenty Field Contact" }),
+    );
+    const twentyDialog = within(await screen.findByRole("dialog"));
+    fireEvent.change(twentyDialog.getByLabelText("Email"), {
+      target: { value: "twentyfirst@example.org" },
+    });
+    fireEvent.click(
+      twentyDialog.getByRole("button", { name: "Save encrypted" }),
+    );
+    expect(await twentyDialog.findByRole("alert")).toBeVisible();
+    expect(bridge.save).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog")).toBeVisible();
+  });
+
+  it("canonicalizes padded list vault_ref so a late pre-save Reveal never redisplays the old secret after Save", async () => {
+    let resolvePreSaveReveal!: (secret: CredentialVaultRevealedSecret) => void;
+    const paddedEntries = makeEntries().map((entry) =>
+      entry.vault_ref === "vault_erp_prod"
+        ? { ...entry, vault_ref: " vault_erp_prod " }
+        : entry,
+    );
+    const bridge = makeBridge(paddedEntries);
+    vi.mocked(bridge.list).mockResolvedValue(paddedEntries);
+    vi.mocked(bridge.reveal)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePreSaveReveal = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        vault_ref: "vault_erp_prod",
+        kind: "login",
+        username: "alice@acme.com",
+        password: "OldPaddedRefPassword!1",
+        notes: "Initial note",
+      });
+    vi.mocked(bridge.save).mockResolvedValueOnce({
+      ...makeEntries()[0]!,
+      vault_ref: "vault_erp_prod",
+    });
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("ERP Production");
+
+    // 1. Start Reveal and hold it.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+
+    // 2. Edit -> resolve canonical reveal -> save canonical vault_ref -> reload padded list.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.change(dialog.getByLabelText("Password"), {
+      target: { value: "RotatedPaddedRefPassword!2" },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Save encrypted" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(bridge.save).toHaveBeenCalledTimes(1);
+
+    // 3. Resolve the pre-save Reveal AFTER the post-save reload -> must NOT display old secret.
+    resolvePreSaveReveal({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "OldPaddedRefPassword!1",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("OldPaddedRefPassword!1")).toBeNull();
+  });
 });
