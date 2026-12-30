@@ -30,8 +30,11 @@ async function openPreferences(method: "PUT" | "DELETE") {
     template_id: "auto",
     length_mode: "standard",
   };
-  const pending = Promise.withResolvers<Response>();
-  const request = vi.fn(() => pending.promise);
+  let resolveRequest!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    resolveRequest = resolve;
+  });
+  const request = vi.fn(() => pending);
   runtime.server
     .on("GET", `${path}/templates` as TeamHubApiPath, () => ({
       items: ["auto", "review"].map((id) => ({
@@ -69,20 +72,20 @@ async function openPreferences(method: "PUT" | "DELETE") {
     fireEvent.click(within(remove.parentElement!).getByRole("combobox"));
     return screen.findByRole("option", { name: "review" });
   }
-  return { ...view, client, request, pending, trigger };
+  return { ...view, client, request, resolveRequest, trigger };
 }
 
 it.each(["PUT", "DELETE"] as const)(
   "sends a single series %s for same-tick actions and allows retry after failure",
   async (method) => {
-    const { request, pending, trigger } = await openPreferences(method);
+    const { request, resolveRequest, trigger } = await openPreferences(method);
     const action = await trigger();
     act(() => {
       action.click();
       action.click();
     });
     await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-    pending.resolve(teamHubErrorResponse(503, "MEMORY_UNAVAILABLE"));
+    resolveRequest(teamHubErrorResponse(503, "MEMORY_UNAVAILABLE"));
     expect(await screen.findByRole("alert")).toBeVisible();
     request.mockResolvedValueOnce(Response.json({}));
     fireEvent.click(await trigger());
@@ -94,13 +97,13 @@ it.each(["PUT", "DELETE"] as const)(
 it.each(["PUT", "DELETE"] as const)(
   "ignores a series %s failure after closing the manager",
   async (method) => {
-    const { request, pending, trigger, unmount, client } =
+    const { request, resolveRequest, trigger, unmount, client } =
       await openPreferences(method);
     fireEvent.click(await trigger());
     await waitFor(() => expect(request).toHaveBeenCalledOnce());
     unmount();
     const formatError = vi.spyOn(workspaceApi, "formatMeetingWorkspaceError");
-    pending.resolve(teamHubErrorResponse(503, "MEMORY_UNAVAILABLE"));
+    resolveRequest(teamHubErrorResponse(503, "MEMORY_UNAVAILABLE"));
     await waitFor(() => expect(client.isMutating()).toBe(0));
     expect(formatError).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();

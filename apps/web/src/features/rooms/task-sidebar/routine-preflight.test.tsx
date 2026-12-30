@@ -219,29 +219,34 @@ describe("Automation editor preflight", () => {
   it.each([
     {
       response: "null body",
+      value: undefined,
+      app: "Status unavailable",
+      computer: "Status unavailable",
+    },
+    {
+      response: "malformed slices",
+      value: "invalid",
       app: "Status unavailable",
       computer: "Status unavailable",
     },
     {
       response: "null slices",
+      value: null,
       app: "Not connected",
       computer: "No computer connected",
     },
     {
       response: "invalid rows",
+      value: [null, false],
       app: "Not connected",
       computer: "No computer connected",
     },
   ])(
     "distinguishes $response on render and recheck",
-    async ({ response, app, computer }) => {
+    async ({ value, app, computer }) => {
       const { runtime } = setup();
       const data = (field: string) =>
-        response === "null body"
-          ? null
-          : {
-              [field]: response === "null slices" ? null : [null, false],
-            };
+        value === undefined ? null : { [field]: value };
       runtime.server
         .on("GET", appsPath, () => data("connections"))
         .on("GET", channelsPath, () => data("bindings"))

@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   keepPreviousData,
@@ -566,6 +567,10 @@ export function tenantAgentWorkItemsQueryKey(
   return ["teamhub", tenantId, "work-items", "agent", agentActorId] as const;
 }
 
+function workItemRows(items: TeamHubWorkItem[]) {
+  return Array.isArray(items) ? items.filter(isRecord) : [];
+}
+
 export function tenantAgentWorkItemsQueryOptions(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
@@ -583,7 +588,7 @@ export function tenantAgentWorkItemsQueryOptions(
           }),
         ),
       );
-      const rawItems = Array.isArray(page.items) ? page.items : [];
+      const rawItems = workItemRows(page.items);
       if (rawItems.some((item) => item.tenant_id !== tenantId)) {
         throw new Error(translate(m.agentListTenantMismatch));
       }
@@ -626,7 +631,7 @@ export function tenantWorkItemsDashboardQueryOptions(
           }),
         ),
       );
-      const rawItems = Array.isArray(page.items) ? page.items : [];
+      const rawItems = workItemRows(page.items);
       if (rawItems.some((item) => item.tenant_id !== tenantId)) {
         throw new Error(translate(m.dashboardTenantMismatch));
       }

@@ -174,6 +174,29 @@ const DEFAULT_DRAWER_PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 150;
 const EMPTY_DRAWER_ENTRIES: readonly RearviewEntry[] = [];
 
+export function normalizeRearviewEntries(
+  rows: readonly RearviewEntry[],
+): readonly RearviewEntry[] {
+  if (!Array.isArray(rows)) return EMPTY_DRAWER_ENTRIES;
+  return rows
+    .filter(
+      (entry): entry is RearviewEntry =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof entry.i === "string",
+    )
+    .map((entry) => ({
+      i: entry.i,
+      c: typeof entry.c === "string" ? entry.c : "",
+      t: typeof entry.t === "string" ? entry.t : "",
+      m:
+        entry.m === REARVIEW_MARK_OK || entry.m === REARVIEW_MARK_ERROR
+          ? entry.m
+          : REARVIEW_MARK_UNKNOWN,
+      x: typeof entry.x?.roomId === "string" ? entry.x : undefined,
+    }));
+}
+
 export interface RearviewEntriesDrawerProps {
   readonly client: RearviewClient;
   readonly defaultShowRawChain?: boolean;
@@ -213,8 +236,8 @@ export function RearviewEntriesDrawer({
   const [pageState, setPageState] = useState<{
     readonly key: string;
     readonly entries: readonly RearviewEntry[];
-    readonly hasMore: boolean;
-  }>({ key: "", entries: EMPTY_DRAWER_ENTRIES, hasMore: false });
+    readonly nextOffset: number | null;
+  }>({ key: "", entries: EMPTY_DRAWER_ENTRIES, nextOffset: null });
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
   const loadingMoreInFlightRef = useRef(false);
@@ -265,8 +288,8 @@ export function RearviewEntriesDrawer({
         const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
         setPageState({
           key: requestKey,
-          entries: safeRows.slice(0, pageSize),
-          hasMore: safeRows.length > pageSize,
+          entries: normalizeRearviewEntries(safeRows.slice(0, pageSize)),
+          nextOffset: safeRows.length > pageSize ? pageSize : null,
         });
       } catch {
         if (requestSeqRef.current !== seq) return;
@@ -274,7 +297,7 @@ export function RearviewEntriesDrawer({
         setPageState({
           key: requestKey,
           entries: EMPTY_DRAWER_ENTRIES,
-          hasMore: false,
+          nextOffset: null,
         });
       }
     })();
@@ -282,14 +305,18 @@ export function RearviewEntriesDrawer({
 
   const loading = awaitingDebounce || pageState.key !== requestKey;
   const entries = pageState.entries;
-  const hasMore = pageState.key === requestKey && pageState.hasMore;
+  const nextOffset = pageState.key === requestKey ? pageState.nextOffset : null;
 
   const handleLoadMore = useCallback(() => {
-    if (loadingMoreInFlightRef.current || loadingMore || loading || !hasMore) {
+    if (
+      loadingMoreInFlightRef.current ||
+      loadingMore ||
+      loading ||
+      nextOffset === null
+    ) {
       return;
     }
     const seq = requestSeqRef.current;
-    const nextOffset = entries.length;
     loadingMoreInFlightRef.current = true;
     setLoadingMore(true);
     void (async () => {
@@ -304,7 +331,7 @@ export function RearviewEntriesDrawer({
         );
         if (requestSeqRef.current !== seq) return;
         const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
-        const page = safeRows.slice(0, pageSize);
+        const page = normalizeRearviewEntries(safeRows.slice(0, pageSize));
         setPageState((current) => {
           if (current.key !== requestKey) return current;
           const seen = new Set(current.entries.map((item) => item.i));
@@ -318,11 +345,12 @@ export function RearviewEntriesDrawer({
           return {
             key: requestKey,
             entries: merged,
-            hasMore: safeRows.length > pageSize,
+            nextOffset:
+              safeRows.length > pageSize ? nextOffset + pageSize : null,
           };
         });
       } catch {
-        // Keep hasMore intact on transient failures so Load More stays available for retry.
+        // Keep the same offset available for retry.
       } finally {
         if (requestSeqRef.current === seq) {
           loadingMoreInFlightRef.current = false;
@@ -332,9 +360,8 @@ export function RearviewEntriesDrawer({
     })();
   }, [
     client,
-    entries.length,
     filter,
-    hasMore,
+    nextOffset,
     ipcQuery,
     loading,
     loadingMore,
@@ -450,7 +477,7 @@ export function RearviewEntriesDrawer({
             >
               {t(m.drawerLoadingMoreAction)}
             </p>
-          ) : entries.length === 0 ? (
+          ) : entries.length === 0 && nextOffset === null ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
               {t(m.drawerEmptyMatch)}
             </p>
@@ -520,7 +547,7 @@ export function RearviewEntriesDrawer({
                   );
                 })}
               </ul>
-              {hasMore ? (
+              {nextOffset !== null ? (
                 <div className="mt-3 flex justify-center">
                   <Button
                     data-testid="rearview-drawer-load-more"

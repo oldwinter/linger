@@ -62,7 +62,11 @@ it.each(["upgrading_v2", "constructor", { id: "ready" }])(
     rerender(
       <ComputerDetail
         {...props}
-        computer={{ ...computer, status: "online" }}
+        computer={{
+          ...computer,
+          computer_id: "online-studio",
+          status: "online",
+        }}
       />,
     );
     expect(screen.getByText("Couldn't check")).toBeVisible();
