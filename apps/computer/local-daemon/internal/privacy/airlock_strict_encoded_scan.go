@@ -66,6 +66,7 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 	}
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
 	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
+	appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots)
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -321,21 +322,11 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			if len(tok) <= 64 && !strings.ContainsAny(tok, "+/=") && !hasProviderIDExplicitBinarySuffix3290(tok) {
 				suffixTrusted = nil
 			}
-			checks := 0
-			segStart := 0
-			for j := 0; j <= len(tok) && checks < maxProviderIDDelimChecks3338; j++ {
-				if j < len(tok) && tok[j] != '_' && tok[j] != '-' {
-					continue
-				}
-				if segStart > 0 && j-segStart >= 12 {
-					checks++
-					tryCandidateWithTracker(tok[segStart:j], suffixTrusted)
-				}
-				if j < len(tok) && len(tok)-j-1 >= 12 {
-					checks++
-					tryCandidateWithTracker(tok[j+1:], suffixTrusted)
-				}
-				segStart = j + 1
+			overflow := visitProviderIDShiftedCandidates3366(tok, func(cand string, _ int) {
+				tryCandidateWithTracker(cand, suffixTrusted)
+			})
+			if overflow && trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
 			}
 		}
 		if !hasSlash {
@@ -538,6 +529,9 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 					return out
 				}
 				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
+				if oversized {
+					return out
+				}
 			}
 			i = j
 			if i < n && s[i] == closeDelim {
@@ -588,6 +582,9 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 				return out
 			}
 			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
+			if oversized {
+				return out
+			}
 		}
 		i = j
 		if closeRune != 0 && i < n && s[i] >= 0x80 {

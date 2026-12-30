@@ -239,6 +239,7 @@ func isZeroWidthFormatRune3305(r rune) bool {
 		r == 0x17B4 ||
 		r == 0x17B5 ||
 		(r >= 0x180B && r <= 0x180F) ||
+		r == 0x2800 ||
 		r == 0x3164 ||
 		r == 0xFFA0 ||
 		(r >= 0xFE00 && r <= 0xFE0F) ||
@@ -256,8 +257,8 @@ func isUnicodeLineSeparatorRune3305(r rune) bool {
 }
 
 // normalizeConfusableASCIIRune3305 normalizes fullwidth ASCII, Zs spaces,
-// Braille Pattern Blank (U+2800), Unicode Dash_Punctuation / minus sign, AND
-// Unicode line/paragraph separators Zl (U+2028), Zp (U+2029), and NEL (U+0085).
+// Unicode Dash_Punctuation / minus sign, AND Unicode line/paragraph separators
+// Zl (U+2028), Zp (U+2029), and NEL (U+0085).
 func normalizeConfusableASCIIRune3305(r rune) (rune, bool) {
 	if r < 0x80 {
 		return r, false
@@ -265,7 +266,7 @@ func normalizeConfusableASCIIRune3305(r rune) (rune, bool) {
 	if r >= 0xFF01 && r <= 0xFF5E {
 		return r - 0xFEE0, true
 	}
-	if r == 0x0085 || r == 0x2028 || r == 0x2029 || r == 0x2800 {
+	if r == 0x0085 || r == 0x2028 || r == 0x2029 {
 		return ' ', true
 	}
 	if r == 0x2212 || unicode.Is(unicode.Pd, r) {

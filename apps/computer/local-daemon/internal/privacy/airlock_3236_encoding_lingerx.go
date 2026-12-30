@@ -602,33 +602,31 @@ func looksLikeStandaloneBase643236(raw string) bool {
 }
 
 // appendMultilineWrappedBase64Slots scans multi-line strings (including
-// prose-prefixed, space/tab-indented, Markdown blockquote '> '-prefixed, and
+// prose-prefixed, space/tab-indented, Markdown/code-prefixed, and
 // blank-line-separated wrapped base64 blocks) for runs of >=2 base64 lines,
-// joining and decoding each run with bounded budgets.
+// joining and decoding each run with fail-closed bounded budgets.
 func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if !strings.ContainsAny(raw, "\r\n") {
 		return
 	}
-	scanMultilineWrappedBase64Pass3338(raw, false, depth, trusted, slots)
-	if strings.Contains(raw, "\n\n") || strings.Contains(raw, "\r\n\r\n") || strings.Contains(raw, ">\n>") || strings.Contains(raw, ">\r\n>") {
+	if sawBlank := scanMultilineWrappedBase64Pass3338(raw, false, depth, trusted, slots); sawBlank {
 		scanMultilineWrappedBase64Pass3338(raw, true, depth, trusted, slots)
 	}
 }
 
-func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) bool {
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	var run []string
 	runBytes := 0
 	runsChecked := 0
-	consecBlanks := 0
 	bridgedBlank := false
-	runQuoted := false
+	sawBlank := false
+	var runPrefix uint8
 
 	flushRun := func() {
 		if len(run) < 2 {
 			run = run[:0]
 			runBytes = 0
-			consecBlanks = 0
 			bridgedBlank = false
 			return
 		}
@@ -637,7 +635,6 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		hadBlank := bridgedBlank
 		run = run[:0]
 		runBytes = 0
-		consecBlanks = 0
 		bridgedBlank = false
 
 		allOrdinaryProse := true
@@ -658,7 +655,7 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 				hasPadOrStdSym = true
 			}
 		}
-		if allOrdinaryProse && !isNarrowBase64Stack3338(lines, totalLen) {
+		if allOrdinaryProse && !isNarrowBase64Stack3366(lines, totalLen) {
 			return
 		}
 		if totalLen > maxEncoded {
@@ -667,7 +664,13 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			}
 			return
 		}
-		if totalLen < 12 || runsChecked >= 64 {
+		if totalLen < 12 {
+			return
+		}
+		if runsChecked >= 64 {
+			if trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
 			return
 		}
 		runsChecked++
@@ -711,21 +714,24 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			line = raw[start : start+nl]
 			start += nl + 1
 		}
-		trimmed := strings.Trim(line, " \t\r")
-		trimmed, quoted := stripMarkdownQuotePrefix3338(trimmed)
+		activePrefix := uint8(multilinePrefixNone3366)
+		if len(run) > 0 {
+			activePrefix = runPrefix
+		}
+		trimmed, prefixKind := stripMultilinePrefix3366(line, activePrefix)
 		if trimmed == "" {
-			if allowBlankLines && len(run) > 0 && consecBlanks < 2 && (!quoted || runQuoted) {
-				consecBlanks++
+			sawBlank = true
+			if allowBlankLines && len(run) > 0 && (prefixKind == multilinePrefixNone3366 || prefixKind == runPrefix) {
 				bridgedBlank = true
 				continue
 			}
 			flushRun()
 			continue
 		}
-		if len(run) > 0 && quoted != runQuoted {
+		if len(run) > 0 && prefixKind != runPrefix {
 			flushRun()
 		}
-		if !isCompactBase64Token(trimmed) {
+		if isMultilineRuleSeparator3366(trimmed) || !isCompactBase64Token(trimmed) {
 			flushRun()
 			continue
 		}
@@ -739,9 +745,8 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			continue
 		}
 		if len(run) == 0 {
-			runQuoted = quoted
+			runPrefix = prefixKind
 		}
-		consecBlanks = 0
 		run = append(run, trimmed)
 		runBytes += len(trimmed)
 		if strings.HasSuffix(trimmed, "=") {
@@ -749,4 +754,5 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		}
 	}
 	flushRun()
+	return sawBlank
 }

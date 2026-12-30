@@ -8,7 +8,6 @@ import (
 const (
 	authInnerFixpointMaxIters3305  = 4
 	authInnerFixpointMaxStates3305 = 64
-	authDelimMaxSuffixProbes3305   = 12
 	jsonNumberMaxDistinctEmit3305  = 16
 	jsonNumberMaxStreamingPII3305  = 16
 	maxSpaceSplitB64TokensAuth3305 = 256
@@ -116,17 +115,22 @@ func authTokenInspectDecodedText3305(lowerName, text string, depth int) bool {
 		return authTokenCheckSpaceSplitBase643305(lowerName, candidate, depth)
 	}
 
+	stateOverflow := false
 	for iter := 0; iter < authInnerFixpointMaxIters3305 && len(frontier) > 0; iter++ {
 		nextFrontier := make([]string, 0, len(frontier))
 		queuedNext := make(map[string]struct{}, len(frontier))
 		enqueue := func(s string) {
-			if s == "" || len(seen)+len(queuedNext) >= authInnerFixpointMaxStates3305 {
+			if s == "" {
 				return
 			}
 			if _, ok := seen[s]; ok {
 				return
 			}
 			if _, ok := queuedNext[s]; ok {
+				return
+			}
+			if len(seen)+len(queuedNext) >= authInnerFixpointMaxStates3305 {
+				stateOverflow = true
 				return
 			}
 			queuedNext[s] = struct{}{}
@@ -158,6 +162,9 @@ func authTokenInspectDecodedText3305(lowerName, text string, depth int) bool {
 				if dec, pctChanged, _ := lenientPercentDecode(cand, false); pctChanged && dec != cand {
 					enqueue(dec)
 				}
+			}
+			if stateOverflow {
+				return true
 			}
 		}
 		frontier = nextFrontier
@@ -231,6 +238,7 @@ func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) 
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	var toks []string
 	totalLen := 0
+	runsChecked := 0
 
 	flushRun := func() bool {
 		if len(toks) < 2 || totalLen < 12 {
@@ -246,6 +254,10 @@ func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) 
 		if runLen > maxEncoded {
 			return true
 		}
+		if runsChecked >= maxSpaceSplitB64AuthRuns3366 {
+			return true
+		}
+		runsChecked++
 		allOrdinaryProse := true
 		allWordOrSnake := true
 		hasPadOrStdSym := false
@@ -332,10 +344,13 @@ func authTokenCheckSpaceSplitBase643305(lowerName, candidate string, depth int) 
 			}
 			continue
 		}
-		if len(toks) < maxSpaceSplitB64TokensAuth3305 {
-			toks = append(toks, tok)
-			totalLen += len(tok)
+		if len(toks) >= maxSpaceSplitB64TokensAuth3305 {
+			if flushRun() {
+				return true
+			}
 		}
+		toks = append(toks, tok)
+		totalLen += len(tok)
 		if strings.HasSuffix(tok, "=") || (i < n && !isASCIIWhitespace(candidate[i])) {
 			if flushRun() {
 				return true

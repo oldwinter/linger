@@ -198,7 +198,7 @@ func collectTextFieldSlots(
 		}
 		slices.Sort(extraKeys)
 		for _, k := range extraKeys {
-			appendReadOnlyTextSlot(k, false, slots)
+			appendScalarInspectionSlots(k, 0, trusted, slots)
 			collectStringOrNestedSlots(typed, k, false, trusted, slots)
 		}
 	default:
@@ -365,7 +365,7 @@ func collectCacheControlSlots(m map[string]any, trusted opaqueTokenChecker, slot
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		appendReadOnlyTextSlot(k, false, slots)
+		appendScalarInspectionSlots(k, 0, trusted, slots)
 		collectReadOnlyNestedSlots(cc[k], trusted, slots)
 	}
 }
@@ -477,7 +477,7 @@ func collectReadOnlyNestedSlots(v any, trusted opaqueTokenChecker, slots *[]text
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			appendReadOnlyTextSlot(k, false, slots)
+			appendScalarInspectionSlots(k, 0, trusted, slots)
 			collectReadOnlyNestedSlots(typed[k], trusted, slots)
 		}
 	case []any:

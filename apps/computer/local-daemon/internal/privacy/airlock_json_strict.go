@@ -381,7 +381,7 @@ func registerJSONEncodedStringSlots(
 	}
 
 	for _, seg := range stream.segments {
-		appendReadOnlyInspectionSlots(seg.meta.shadowedStrings, slots)
+		appendReadOnlyInspectionSlots(seg.meta.shadowedStrings, slots, trusted)
 	}
 
 	for i := range segValues {
@@ -608,7 +608,12 @@ func registerMapKeyRenameSlot(
 	registerPromptStringValue(getKey, setKey, depth, trusted, slots, onCanonicalize)
 }
 
-func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot) {
+func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot, trustedOpt ...opaqueTokenChecker) {
+	var trusted opaqueTokenChecker
+	if len(trustedOpt) > 0 {
+		trusted = trustedOpt[0]
+	}
+	startIdx := len(*slots)
 	for _, s := range values {
 		if s == "" {
 			continue
@@ -618,6 +623,22 @@ func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot) {
 			get: func() string { return text },
 			set: func(string) {},
 		})
+		if unescaped, changed := unescapeJSONUnicodeEscapes(text); changed {
+			u := unescaped
+			*slots = append(*slots, textSlot{
+				get: func() string { return u },
+				set: func(string) {},
+			})
+			appendStringEncodedInspectionSlots(u, trusted, slots)
+		}
+		appendStringEncodedInspectionSlots(text, trusted, slots)
+		appendNestedJSONReadOnlySlots(text, 0, trusted, slots)
+		if trusted != nil && stringHasStrictOpaqueDataURI(text) {
+			trusted(strictDataURIRecordKind, "data_uri")
+		}
+	}
+	if trusted != nil && startIdx < len(*slots) {
+		recordStrictOpaqueDataURIs((*slots)[startIdx:], trusted)
 	}
 }
 
