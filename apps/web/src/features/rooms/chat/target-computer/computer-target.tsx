@@ -200,7 +200,7 @@ export function useComputerTarget({
   };
 }
 
-function shortId(id: string, computers: readonly Computer[] = []) {
+export function shortId(id: string, computers: readonly Computer[] = []) {
   let size = 8;
   while (
     size < id.length &&
