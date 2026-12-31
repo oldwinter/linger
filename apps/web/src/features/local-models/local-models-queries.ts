@@ -6,6 +6,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import { modelSourceQueryKey } from "./model-source-queries";
+import { normalizeHubSearchResponse } from "./hub-search-normalize";
 
 type Schemas = components["schemas"];
 export type LocalModelsView = Schemas["LocalModelsView"];
@@ -1615,23 +1616,26 @@ export function localModelsHubSearchQueryOptions(
   input: LocalModelsHubSearchQueryInput,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localModelsHubSearchPath, {
-          params: {
-            path: { computerId, tenantId },
-            query: {
-              q: input.query,
-              hub: input.hub,
-              format: input.format,
-              ...(input.modality && input.modality !== "all"
-                ? { modality: input.modality }
-                : {}),
-              limit: input.limit ?? 20,
+    queryFn: async ({ signal }) =>
+      normalizeHubSearchResponse(
+        await teamHubData(
+          client.api.GET(localModelsHubSearchPath, {
+            params: {
+              path: { computerId, tenantId },
+              query: {
+                q: input.query,
+                hub: input.hub,
+                format: input.format,
+                ...(input.modality && input.modality !== "all"
+                  ? { modality: input.modality }
+                  : {}),
+                limit: input.limit ?? 20,
+              },
             },
-          },
-          signal,
-        }),
+            signal,
+          }),
+        ),
+        computerId,
       ),
     queryKey: localModelsHubSearchQueryKey(tenantId, computerId, input),
     refetchOnWindowFocus: false,
