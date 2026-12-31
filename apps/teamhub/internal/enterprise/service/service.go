@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -231,6 +232,77 @@ func (s *Service) EffectiveSessionTTL(ctx context.Context, tenantID string, base
 		return policyMax
 	}
 	return baseTTL
+}
+
+// EffectiveSessionLifetimes returns the session idle TTL and absolute maximum
+// lifetime capped by the strictest (minimum) max_session_ttl_hours security
+// policy across tenantIDs and all active enterprise memberships of accountID
+// when enterprise mode is active.
+func (s *Service) EffectiveSessionLifetimes(
+	ctx context.Context,
+	accountID string,
+	tenantIDs []string,
+	baseIdleTTL, baseMaxLifetime time.Duration,
+) (idleTTL, maxLifetime time.Duration, err error) {
+	idleTTL = baseIdleTTL
+	maxLifetime = baseMaxLifetime
+	if maxLifetime > 0 && idleTTL > maxLifetime {
+		idleTTL = maxLifetime
+	}
+	if !s.ModeEnabled() || s.repo == nil {
+		return idleTTL, maxLifetime, nil
+	}
+	seen := make(map[string]struct{}, len(tenantIDs)+1)
+	candidates := make([]string, 0, len(tenantIDs)+1)
+	addTenant := func(tid string) {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			return
+		}
+		if _, exists := seen[tid]; exists {
+			return
+		}
+		seen[tid] = struct{}{}
+		candidates = append(candidates, tid)
+	}
+	for _, tid := range tenantIDs {
+		addTenant(tid)
+	}
+	if trimmedAccount := strings.TrimSpace(accountID); trimmedAccount != "" {
+		memberships, listErr := s.repo.ListMembershipsByAccount(ctx, trimmedAccount)
+		if listErr != nil {
+			return 0, 0, fmt.Errorf("list enterprise memberships for session ttl: %w", listErr)
+		}
+		for _, m := range memberships {
+			if m.Status == MemberStatusActive {
+				addTenant(m.TenantID)
+			}
+		}
+	}
+	slices.Sort(candidates)
+	for _, tid := range candidates {
+		pol, polErr := s.repo.GetSecurityPolicyByTenantID(ctx, tid)
+		if errors.Is(polErr, ErrNotFound) {
+			continue
+		}
+		if polErr != nil {
+			return 0, 0, fmt.Errorf("load enterprise security policy for tenant %s: %w", tid, polErr)
+		}
+		if pol.MaxSessionTTLHours <= 0 {
+			continue
+		}
+		policyMax := time.Duration(pol.MaxSessionTTLHours) * time.Hour
+		if idleTTL <= 0 || policyMax < idleTTL {
+			idleTTL = policyMax
+		}
+		if maxLifetime <= 0 || policyMax < maxLifetime {
+			maxLifetime = policyMax
+		}
+	}
+	if maxLifetime > 0 && idleTTL > maxLifetime {
+		idleTTL = maxLifetime
+	}
+	return idleTTL, maxLifetime, nil
 }
 
 // GetStatus returns organization identity, caller role, seat usage, and live license decision.

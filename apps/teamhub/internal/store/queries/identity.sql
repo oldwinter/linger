@@ -38,9 +38,17 @@ UPDATE auth_sessions
 SET expires_at = LEAST(clock_timestamp() + sqlc.arg(idle_ttl)::interval, created_at + sqlc.arg(max_lifetime)::interval)
 WHERE token_hash = sqlc.arg(token_hash)
   AND revoked_at IS NULL AND expires_at > clock_timestamp()
-  AND created_at + sqlc.arg(max_lifetime)::interval > clock_timestamp()
-  AND expires_at < created_at + sqlc.arg(max_lifetime)::interval
-  AND expires_at <= clock_timestamp() + sqlc.arg(idle_ttl)::interval - sqlc.arg(renewal_interval)::interval
+  AND (
+    (
+      created_at + sqlc.arg(max_lifetime)::interval > clock_timestamp()
+      AND expires_at < created_at + sqlc.arg(max_lifetime)::interval
+      AND expires_at <= clock_timestamp() + sqlc.arg(idle_ttl)::interval - sqlc.arg(renewal_interval)::interval
+    )
+    OR (
+      expires_at > LEAST(clock_timestamp() + sqlc.arg(idle_ttl)::interval, created_at + sqlc.arg(max_lifetime)::interval)
+      AND LEAST(clock_timestamp() + sqlc.arg(idle_ttl)::interval, created_at + sqlc.arg(max_lifetime)::interval) > created_at
+    )
+  )
 RETURNING expires_at;
 
 -- name: RevokeSession :exec

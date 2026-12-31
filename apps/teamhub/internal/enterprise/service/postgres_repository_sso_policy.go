@@ -372,6 +372,24 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 	if maxLife <= 0 {
 		maxLife = 30 * 24 * time.Hour
 	}
+	var strictestHours pgtype.Int4
+	if err := tx.QueryRow(ctx, `
+		SELECT MIN(p.max_session_ttl_hours)
+		FROM enterprise_security_policies p
+		WHERE p.max_session_ttl_hours > 0
+		  AND (
+		    p.tenant_id = $1
+		    OR p.tenant_id IN (SELECT a.tenant_id FROM actors a WHERE a.account_id = $2)
+		    OR p.tenant_id IN (SELECT m.tenant_id FROM enterprise_memberships m WHERE m.account_id = $2 AND m.status = 'active')
+		  )`, params.TenantID, accountID).Scan(&strictestHours); err != nil {
+		return AuthSessionResult{}, mapPGError(err)
+	}
+	if strictestHours.Valid && strictestHours.Int32 > 0 {
+		policyMax := time.Duration(strictestHours.Int32) * time.Hour
+		if policyMax < maxLife {
+			maxLife = policyMax
+		}
+	}
 	createdSess, err := q.CreateSession(ctx, store.CreateSessionParams{
 		ID:          idgen.New("session"),
 		AccountID:   accountID,
@@ -411,6 +429,39 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 		ExpiresAt:        createdSess.ExpiresAt.Time.UTC(),
 		Member:           finalMember,
 	}, nil
+}
+
+// ListMembershipsByAccount loads all enterprise memberships for accountID in
+// deterministic order.
+func (r *PostgresRepository) ListMembershipsByAccount(ctx context.Context, accountID string) ([]Member, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("database pool is not configured")
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT m.id, m.org_id, m.tenant_id, m.account_id, m.actor_id, a.email,
+		       m.role, m.status, m.seat_occupied, m.sso_provider_id, m.sso_subject,
+		       m.department, m.invited_by_account_id, m.joined_at, m.offboarded_at,
+		       m.offboarded_by_account_id, m.offboard_reason, m.created_at, m.updated_at
+		FROM enterprise_memberships m
+		JOIN accounts a ON a.id = m.account_id
+		WHERE m.account_id = $1
+		ORDER BY m.tenant_id ASC, m.id ASC`, accountID)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	var out []Member
+	for rows.Next() {
+		mem, scanErr := scanJoinedMember(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, mem)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPGError(err)
+	}
+	return out, nil
 }
 
 // GetSecurityPolicyByOrgID loads the organization security policy by orgID.
