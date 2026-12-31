@@ -1,23 +1,14 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { hasControlCharacters } from "@/lib/garden-payload-guards";
+
 type WikiGardenPublishApprovalItem =
   components["schemas"]["WikiGardenPublishApprovalItem"];
 type WikiGardenSnapshotSummary =
   components["schemas"]["WikiGardenSnapshotSummary"];
 
 const SINGLE_LEADING_SLASH_PATTERN = /^\/(?!\/|\\)/u;
-const HTTPS_USERINFO_PATTERN = /^https:\/\/[^/?#]*@/iu;
 const SYNTHETIC_PARSE_ORIGIN = "https://linger.invalid";
-
-function hasControlCharacters(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function parseHttpOrigin(candidate: string | undefined): string | null {
   if (typeof candidate !== "string") return null;
@@ -41,10 +32,10 @@ function readWindowOrigin(): string | undefined {
 
 /**
  * Validates a Public Garden snapshot `share_path` before rendering it into an
- * anchor `href` or copyable URL. Accepts only:
- * - a same-origin single-slash relative path without backslashes or control
- *   characters that resolves to the same origin, or
- * - a credential-free `https:` URL without backslashes or control characters.
+ * anchor `href` or copyable URL. Per the TeamHub OpenAPI contract
+ * (`share_path` is a same-origin relative route such as `/s/garden/:token`),
+ * accepts strictly a same-origin single-slash relative path without backslashes
+ * or control characters that resolves back to the same origin.
  */
 export function sanitizeWikiSharePath(
   raw: unknown,
@@ -54,37 +45,19 @@ export function sanitizeWikiSharePath(
   if (hasControlCharacters(raw)) return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.includes("\\")) return null;
+  if (!SINGLE_LEADING_SLASH_PATTERN.test(trimmed)) return null;
 
-  if (trimmed.startsWith("/")) {
-    if (!SINGLE_LEADING_SLASH_PATTERN.test(trimmed)) return null;
-    const baseOrigin =
-      parseHttpOrigin(origin) ??
-      parseHttpOrigin(readWindowOrigin()) ??
-      SYNTHETIC_PARSE_ORIGIN;
-    try {
-      const parsed = new URL(trimmed, baseOrigin);
-      if (parsed.origin !== baseOrigin || !parsed.pathname.startsWith("/")) {
-        return null;
-      }
-      const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-      return SINGLE_LEADING_SLASH_PATTERN.test(normalized) ? normalized : null;
-    } catch {
-      return null;
-    }
-  }
-
+  const baseOrigin =
+    parseHttpOrigin(origin) ??
+    parseHttpOrigin(readWindowOrigin()) ??
+    SYNTHETIC_PARSE_ORIGIN;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:") return null;
-    if (
-      parsed.username !== "" ||
-      parsed.password !== "" ||
-      HTTPS_USERINFO_PATTERN.test(trimmed)
-    ) {
+    const parsed = new URL(trimmed, baseOrigin);
+    if (parsed.origin !== baseOrigin || !parsed.pathname.startsWith("/")) {
       return null;
     }
-    if (!parsed.hostname) return null;
-    return parsed.toString();
+    const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    return SINGLE_LEADING_SLASH_PATTERN.test(normalized) ? normalized : null;
   } catch {
     return null;
   }
@@ -100,7 +73,6 @@ export function buildAbsoluteShareUrl(
 ): string | null {
   const safePath = sanitizeWikiSharePath(sharePath, origin);
   if (!safePath) return null;
-  if (safePath.startsWith("https://")) return safePath;
 
   const hasExplicitOrigin = origin !== undefined;
   const resolvedOrigin = hasExplicitOrigin

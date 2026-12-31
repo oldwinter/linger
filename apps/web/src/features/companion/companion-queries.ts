@@ -7,6 +7,7 @@ import {
   TeamHubError,
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
+import { normalizeSecretFindings } from "@/lib/garden-payload-guards";
 
 export type CompanionMode = components["schemas"]["CompanionMode"];
 export type CompanionStatus = components["schemas"]["CompanionStatusResponse"];
@@ -382,7 +383,7 @@ export function parseCompanionSecretBlocked(
       : fallbackCode;
   return {
     code,
-    findings: obj.findings as CompanionSecretFinding[],
+    findings: normalizeSecretFindings(obj.findings) as CompanionSecretFinding[],
     message: typeof obj.message === "string" ? obj.message : fallbackMessage,
   };
 }
@@ -608,8 +609,8 @@ export function formatCompanionBytes(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
 }
 
-export function shortKeyDigest(value: string | undefined): string {
-  const trimmed = value?.trim() ?? "";
+export function shortKeyDigest(value: unknown): string {
+  const trimmed = typeof value === "string" ? value.trim() : "";
   if (!trimmed) return "";
   if (trimmed.length <= 20) return trimmed;
   return `${trimmed.slice(0, 10)}…${trimmed.slice(-8)}`;

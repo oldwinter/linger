@@ -1,4 +1,5 @@
 import {
+  Alert02Icon,
   CheckmarkCircle02Icon,
   Copy01Icon,
   Delete02Icon,
@@ -21,10 +22,15 @@ import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { formatDateTime } from "@/lib/date-format";
+import {
+  isRejectedUrlInput,
+  sanitizeCompanionPublicUrl,
+} from "@/lib/garden-payload-guards";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
 import { downloadLocalGardenBundle } from "./companion-garden-export";
+import { companionGardenUrlMessages as urlM } from "./companion-garden-url.messages";
 import {
   bindCompanionGardenCustomDomain,
   invalidateCompanionQueries,
@@ -44,6 +50,67 @@ import {
 } from "./companion-ui";
 
 const COPY_FEEDBACK_MS = 1_800;
+
+interface SafeCompanionGardenEntry {
+  readonly bundle_sha256: string;
+  readonly custom_domain: string;
+  readonly custom_domain_status: CompanionGardenDeployment["custom_domain_status"];
+  readonly hasRejectedPublicUrl: boolean;
+  readonly page_count: number;
+  readonly published_at: string;
+  readonly safePublicUrl: string | null;
+  readonly slug: string;
+  readonly status: CompanionGardenDeployment["status"];
+  readonly title: string;
+  readonly updated_at: string;
+  readonly verification_token: string;
+}
+
+function normalizeCompanionGardens(
+  items: unknown,
+): readonly SafeCompanionGardenEntry[] {
+  if (!Array.isArray(items)) return [];
+  const normalized: SafeCompanionGardenEntry[] = [];
+  const seenSlugs = new Set<string>();
+  for (const entry of items) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const slug = typeof rec.slug === "string" ? rec.slug.trim() : "";
+    if (!slug || seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
+    const safePublicUrl = sanitizeCompanionPublicUrl(rec.public_url);
+    const domainStatus =
+      rec.custom_domain_status === "pending" ||
+      rec.custom_domain_status === "verified" ||
+      rec.custom_domain_status === "failed"
+        ? rec.custom_domain_status
+        : "none";
+    normalized.push({
+      bundle_sha256:
+        typeof rec.bundle_sha256 === "string" ? rec.bundle_sha256 : "",
+      custom_domain:
+        typeof rec.custom_domain === "string" ? rec.custom_domain : "",
+      custom_domain_status: domainStatus,
+      hasRejectedPublicUrl: isRejectedUrlInput(rec.public_url, safePublicUrl),
+      page_count:
+        typeof rec.page_count === "number" && Number.isFinite(rec.page_count)
+          ? rec.page_count
+          : 0,
+      published_at:
+        typeof rec.published_at === "string" ? rec.published_at : "",
+      safePublicUrl,
+      slug,
+      status: rec.status === "published" ? "published" : "unpublished",
+      title: typeof rec.title === "string" ? rec.title : "",
+      updated_at: typeof rec.updated_at === "string" ? rec.updated_at : "",
+      verification_token:
+        typeof rec.verification_token === "string"
+          ? rec.verification_token
+          : "",
+    });
+  }
+  return normalized;
+}
 
 function domainStatusLabel(
   status: CompanionGardenDeployment["custom_domain_status"],
@@ -247,16 +314,18 @@ export function CompanionGardenSection({
     }
   };
 
+  const copyPublicUrl = async (key: string, rawUrl: unknown) => {
+    const safeUrl = sanitizeCompanionPublicUrl(rawUrl);
+    if (!safeUrl) return;
+    await copyText(key, safeUrl);
+  };
+
   const hostedPublishDisabled =
     status.air_gapped ||
     status.mode === "local_only" ||
     publishMutation.isPending;
 
-  const gardens = Array.isArray(status.gardens)
-    ? status.gardens.filter((garden): garden is CompanionGardenDeployment =>
-        Boolean(garden && typeof garden === "object" && garden.slug),
-      )
-    : [];
+  const gardens = normalizeCompanionGardens(status.gardens);
 
   return (
     <CompanionSection
@@ -338,10 +407,19 @@ export function CompanionGardenSection({
                 domainDrafts[garden.slug] ?? garden.custom_domain ?? "";
               const domainInfo = domainResponses[garden.slug];
               const activeDomain =
-                domainInfo?.domain || garden.custom_domain || domainInput;
+                (typeof domainInfo?.domain === "string"
+                  ? domainInfo.domain
+                  : "") ||
+                garden.custom_domain ||
+                domainInput;
               const verificationToken =
-                domainInfo?.verification_token || garden.verification_token;
-              const cnameTarget = domainInfo?.cname_target || "";
+                (typeof domainInfo?.verification_token === "string"
+                  ? domainInfo.verification_token
+                  : "") || garden.verification_token;
+              const cnameTarget =
+                typeof domainInfo?.cname_target === "string"
+                  ? domainInfo.cname_target
+                  : "";
 
               return (
                 <li className="space-y-3 px-4 py-3" key={garden.slug}>
@@ -367,9 +445,9 @@ export function CompanionGardenSection({
                         </span>
                       </div>
                       <CompanionMetaRow>
-                        {garden.public_url ? (
+                        {garden.safePublicUrl ? (
                           <span className="truncate font-mono text-foreground">
-                            {garden.public_url}
+                            {garden.safePublicUrl}
                           </span>
                         ) : null}
                         <span>
@@ -387,16 +465,30 @@ export function CompanionGardenSection({
                           </span>
                         ) : null}
                       </CompanionMetaRow>
+                      {garden.hasRejectedPublicUrl ? (
+                        <div
+                          className="mt-1.5 flex items-start gap-1.5 rounded-md border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-2.5 py-1.5 text-xs text-[var(--app-status-danger-text)]"
+                          data-testid="companion-garden-unsafe-url-notice"
+                          role="alert"
+                        >
+                          <Icon
+                            className="mt-0.5 shrink-0"
+                            icon={Alert02Icon}
+                            size={13}
+                          />
+                          <span>{t(urlM.unsafePublicUrlNotice)}</span>
+                        </div>
+                      ) : null}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {garden.public_url ? (
+                      {garden.safePublicUrl ? (
                         <>
                           <Button
                             onClick={() =>
-                              void copyText(
+                              void copyPublicUrl(
                                 `url:${garden.slug}`,
-                                garden.public_url,
+                                garden.safePublicUrl,
                               )
                             }
                             size="compact"
@@ -418,7 +510,7 @@ export function CompanionGardenSection({
                           </Button>
                           <a
                             className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            href={garden.public_url}
+                            href={garden.safePublicUrl}
                             rel="noopener noreferrer"
                             target="_blank"
                           >
