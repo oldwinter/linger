@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync, readlinkSync } from "node:fs";
 import { lstat, readlink, rename } from "node:fs/promises";
 import path from "node:path";
 
@@ -599,6 +600,22 @@ export async function readBoundedStreamBytes(
   return Buffer.concat(chunks, totalBytes);
 }
 
+function isDarwinCanonicalSystemSymlinkSync(candidatePath: string): boolean {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  const allowedTargets = DARWIN_CANONICAL_SYMLINK_TARGETS.get(candidatePath);
+  if (!allowedTargets) {
+    return false;
+  }
+  try {
+    const linkTarget = readlinkSync(candidatePath);
+    return allowedTargets.has(linkTarget);
+  } catch {
+    return false;
+  }
+}
+
 async function isDarwinCanonicalSystemSymlink(
   candidatePath: string,
 ): Promise<boolean> {
@@ -614,6 +631,82 @@ async function isDarwinCanonicalSystemSymlink(
     return allowedTargets.has(linkTarget);
   } catch {
     return false;
+  }
+}
+
+/**
+ * Synchronously walks every existing component from filesystem root down to
+ * `directoryPath`, rejecting any symlink (except macOS canonical `/tmp`,
+ * `/var`, `/etc` OS root symlinks) and any non-directory ancestor.
+ */
+export function assertNoSymlinkAncestorsSync(
+  directoryPath: string,
+  label = "Target",
+): void {
+  const normalized = path.resolve(directoryPath);
+  const parsed = path.parse(normalized);
+  const relative = normalized.slice(parsed.root.length);
+  const segments = relative.split(path.sep).filter((seg) => seg.length > 0);
+
+  let current = parsed.root;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        break;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      if (isDarwinCanonicalSystemSymlinkSync(current)) {
+        continue;
+      }
+      throw new Error(`${label} directory must not be a symlink`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`${label} parent path must be a directory`);
+    }
+  }
+}
+
+/**
+ * Walks every existing component from filesystem root down to `directoryPath`,
+ * rejecting any symlink (except macOS canonical `/tmp`, `/var`, `/etc` OS root
+ * symlinks) and any non-directory ancestor.
+ */
+export async function assertNoSymlinkAncestors(
+  directoryPath: string,
+  label = "Target",
+): Promise<void> {
+  const normalized = path.resolve(directoryPath);
+  const parsed = path.parse(normalized);
+  const relative = normalized.slice(parsed.root.length);
+  const segments = relative.split(path.sep).filter((seg) => seg.length > 0);
+
+  let current = parsed.root;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = await lstat(current);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        break;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      if (await isDarwinCanonicalSystemSymlink(current)) {
+        continue;
+      }
+      throw new Error(`${label} directory must not be a symlink`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`${label} parent path must be a directory`);
+    }
   }
 }
 
