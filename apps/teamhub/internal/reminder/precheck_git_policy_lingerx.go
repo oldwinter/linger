@@ -276,6 +276,13 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 				}
 			}
 		}
+		if subcommand == "describe" && len(flagName) > 2 {
+			for _, banned := range []string{"--dirty", "--broken"} {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
+			}
+		}
 		if (subcommand == "show" || subcommand == "blame") && len(flagName) > 2 {
 			if isBannedGitShowOrBlameLongFlag(subcommand, flagName) {
 				return true
@@ -359,7 +366,7 @@ func isUnsafeGitPathOperand(arg string) bool {
 		return true
 	}
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
-	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") {
+	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") || strings.HasPrefix(normalized, "-") {
 		return true
 	}
 	if len(normalized) >= 2 && normalized[1] == ':' &&

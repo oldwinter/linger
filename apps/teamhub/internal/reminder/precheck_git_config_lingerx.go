@@ -566,6 +566,9 @@ func gitHistoryFlagsArePureMetadata(subArgs []string, requireExplicitNoPatch boo
 	skipNext := false
 	for _, arg := range subArgs {
 		if skipNext {
+			if arg == "--" {
+				return false
+			}
 			skipNext = false
 			continue
 		}
@@ -586,7 +589,7 @@ func gitHistoryFlagsArePureMetadata(subArgs []string, requireExplicitNoPatch boo
 			skipNext = true
 		}
 	}
-	return !requireExplicitNoPatch || seenNoPatch
+	return !skipNext && (!requireExplicitNoPatch || seenNoPatch)
 }
 
 func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPatch bool) {
@@ -657,7 +660,7 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if isGitLogNonPathValueFlag(arg) || isGitSeparatePathValueFlag(arg) || arg == "-L" {
+		if isGitSubcommandNonPathValueFlag(inv.subcommand, arg) || isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(inv.subcommand, arg) {
 			skipNext = true
 			continue
 		}

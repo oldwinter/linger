@@ -554,9 +554,8 @@ func collectGitFollowProbeFlags(subcommand string, subArgs []string) []string {
 			}
 			continue
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) ||
-			(subcommand != "blame" && isGitLogNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(subcommand, arg) {
 			if arg == "--glob" && !addedAll {
 				flags = append(flags, "--all")
 				addedAll = true
