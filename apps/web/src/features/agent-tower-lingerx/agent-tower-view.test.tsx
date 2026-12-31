@@ -35,9 +35,14 @@ import { tenantRoomActivityQueryKey } from "../rooms/room-queries";
 import { TeamHubRuntimeProvider } from "../teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import {
+  agentAvatarAppearance,
+  resolveAgentAvatarKey,
+} from "../rooms/members/agent-avatar";
 import AgentTowerView from "./agent-tower-view";
 import { plan } from "./plan";
 import { readCharacterMode, readFigureOverrides } from "./preferences";
+import { adapt } from "./tower-data-adapter";
 import * as tower from "./use-tower";
 import { clearLocalAuthenticatedStorage } from "../auth/local-authenticated-state";
 import type { StudioApprovalDrawer } from "../live-studio/studio-approval-drawer";
@@ -3800,9 +3805,7 @@ it("persists global Office Bots <-> Music Minis (81) mode, supports live 81 pick
     fireEvent.click(matchBtn);
 
     expect(readFigureOverrides("north")).toEqual({ a: "band_01" });
-    expect(localStorage.getItem("linger.agent-avatar-keys")).toContain(
-      "figure:band_01:",
-    );
+    expect(localStorage.getItem("linger.agent-avatar-keys")).toBeNull();
     expect(stage.updateScene.mock.calls.at(-1)?.[0].plan.slots[0]?.figure).toBe(
       "band_01",
     );
@@ -3891,5 +3894,167 @@ it("launches 1-click 81 Gallery from Tower HUD, suspends the stage without jumpi
     expect(stage.updateScene.mock.calls.at(-1)?.[0].focus.floor).toBeNull();
   } finally {
     unmount();
+  }
+});
+
+it("resets 81 Figure Picker back to derived default for agents without server avatarKey and never leaks into linger.agent-avatar-keys", () => {
+  const actorId = "agent-no-server-key";
+  const derivedAppearance = agentAvatarAppearance(
+    resolveAgentAvatarKey({ actorId, name: "Echo" }),
+  );
+  expect(derivedAppearance.kind).toBe("figure");
+  const defaultFigure =
+    derivedAppearance.kind === "figure" ? derivedAppearance.figure : "band_01";
+  const customFigure = defaultFigure === "band_01" ? "beat_02" : "band_01";
+
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout, clothes, simple, figures = {}) => {
+      const input = adapt({
+        agents: [
+          {
+            agent_management_id: "mgmt-echo",
+            actor: { id: actorId, display_name: "Echo" },
+            direct_room_id: "direct-echo",
+          },
+        ] as unknown as Parameters<typeof adapt>[0]["agents"],
+        rooms: [
+          {
+            id: "Design",
+            name: "Design",
+            kind: "room",
+            member_preview: [
+              { id: actorId, kind: "agent", display_name: "Echo" },
+            ],
+          },
+        ] as unknown as Parameters<typeof adapt>[0]["rooms"],
+        activity: {
+          runningRoomIds: ["Design"],
+          runningTasks: [
+            {
+              assignee_agent_id: "mgmt-echo",
+              room_id: "Design",
+              title: "Sculpting",
+            },
+          ] as unknown as Parameters<
+            typeof adapt
+          >[0]["activity"]["runningTasks"],
+          failedRooms: [],
+          failedRoomIds: [],
+        },
+        inbox: {
+          decisions: [],
+          waiting_work_items: [],
+          herdr_terminals: [],
+          due_tracking_items: [],
+          counts: { needs_you: 0, snoozed: 0 },
+        } as unknown as Parameters<typeof adapt>[0]["inbox"],
+        clothes,
+        figures,
+        simple,
+        home: "Home",
+        fallback: "Assistant",
+        untitled: "Room",
+      });
+      return {
+        building: plan(input, layout),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+      } as unknown as ReturnType<typeof tower.useTower>;
+    },
+  );
+
+  const view = () => (
+    <MemoryRouter initialEntries={["/t/north/studio#tower"]}>
+      <Routes>
+        <Route
+          path="/t/:tenantId/studio"
+          element={<AgentTowerView StudioApprovalDrawer={Drawer} />}
+        />
+      </Routes>
+    </MemoryRouter>
+  );
+
+  const first = render(view());
+  try {
+    // 1. Initial derived default figure (no roster/server avatarKey).
+    fireEvent.click(screen.getByTestId("tower-mode-minis"));
+    expect(stage.updateScene.mock.calls.at(-1)?.[0].plan.slots[0]?.figure).toBe(
+      defaultFigure,
+    );
+
+    click("Echo'1");
+    click("Change outfit");
+    const grid = screen.getByTestId("tower-figure-grid");
+    expect(within(grid).getByRole("button", { pressed: true })).toHaveAttribute(
+      "data-figure-id",
+      defaultFigure,
+    );
+    expect(screen.queryByRole("button", { name: "Default" })).toBeNull();
+
+    // 2. Select custom Music Mini -> updates stage, preview, and tenant-scoped preference only.
+    const customBtn = grid.querySelector<HTMLButtonElement>(
+      `button[data-figure-id="${customFigure}"]`,
+    );
+    expect(customBtn).not.toBeNull();
+    fireEvent.click(customBtn!);
+
+    expect(stage.updateScene.mock.calls.at(-1)?.[0].plan.slots[0]?.figure).toBe(
+      customFigure,
+    );
+    expect(
+      within(screen.getByTestId("tower-figure-grid")).getByRole("button", {
+        pressed: true,
+      }),
+    ).toHaveAttribute("data-figure-id", customFigure);
+    expect(readFigureOverrides("north")).toEqual({ [actorId]: customFigure });
+    expect(localStorage.getItem("linger.agent-avatar-keys")).toBeNull();
+
+    // 3. Click Default -> clears override, reverts both stage and picker to exact derived default, hides Default.
+    fireEvent.click(screen.getByRole("button", { name: "Default" }));
+    expect(readFigureOverrides("north")).toEqual({});
+    expect(
+      localStorage.getItem("lingerx:tower:outfits:figures:north"),
+    ).toBeNull();
+    expect(localStorage.getItem("linger.agent-avatar-keys")).toBeNull();
+    expect(stage.updateScene.mock.calls.at(-1)?.[0].plan.slots[0]?.figure).toBe(
+      defaultFigure,
+    );
+    expect(
+      within(screen.getByTestId("tower-figure-grid")).getByRole("button", {
+        pressed: true,
+      }),
+    ).toHaveAttribute("data-figure-id", defaultFigure);
+    expect(screen.queryByRole("button", { name: "Default" })).toBeNull();
+
+    // 4. Re-select custom figure, then sign out -> zero override survives and remount restores derived default.
+    const customBtnAgain = screen
+      .getByTestId("tower-figure-grid")
+      .querySelector<HTMLButtonElement>(
+        `button[data-figure-id="${customFigure}"]`,
+      );
+    expect(customBtnAgain).not.toBeNull();
+    fireEvent.click(customBtnAgain!);
+    expect(readFigureOverrides("north")).toEqual({ [actorId]: customFigure });
+    expect(localStorage.getItem("linger.agent-avatar-keys")).toBeNull();
+  } finally {
+    first.unmount();
+  }
+
+  clearLocalAuthenticatedStorage();
+  expect(
+    localStorage.getItem("lingerx:tower:outfits:figures:north"),
+  ).toBeNull();
+  expect(localStorage.getItem("linger.agent-avatar-keys")).toBeNull();
+  expect(readFigureOverrides("north")).toEqual({});
+
+  const second = render(view());
+  try {
+    expect(stage.updateScene.mock.calls.at(-1)?.[0].plan.slots[0]?.figure).toBe(
+      defaultFigure,
+    );
+  } finally {
+    second.unmount();
   }
 });

@@ -28,7 +28,6 @@ import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-linger
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
-import { figureKey, storeAgentAvatarKey } from "../rooms/members/agent-avatar";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import {
@@ -1357,7 +1356,6 @@ function Headquarters({
     const next = { ...figureOverrides };
     if (figureId) {
       next[actorId] = figureId;
-      storeAgentAvatarKey(actorId, figureKey(figureId));
     } else {
       delete next[actorId];
     }
