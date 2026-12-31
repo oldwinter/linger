@@ -1,21 +1,16 @@
-import { randomUUID } from "node:crypto";
-import {
-  lstat,
-  mkdir,
-  readFile,
-  rename,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
 import path from "node:path";
 
 import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import {
+  ConfinedFileTooLargeError,
+  readConfinedRegularFile,
+  writeConfinedFileAtomic,
+} from "../confined-file-io.js";
+import {
   assertOptionalBooleanField,
   assertOptionalRecordModelId,
-  assertSafeLedgerPaths,
   assertValidMonthYear,
   clampSafeIntCounter,
   quarantineCorruptLedgerFile,
@@ -827,22 +822,10 @@ export class SavingsLedger {
     const stateFileName = path.basename(targetPath);
     await this.#enqueueOperation(async () => {
       try {
-        await assertSafeLedgerPaths(targetPath);
-        const stat = await lstat(targetPath);
-        if (stat.size > MAX_LEDGER_FILE_BYTES) {
-          const quarantined = await quarantineCorruptLedgerFile(
-            targetPath,
-            this.#now(),
-          );
-          this.#logger.log("warn", "savings_ledger.oversized_state_reset", {
-            state_file: stateFileName,
-            size_bytes: stat.size,
-            ...(quarantined ? { quarantined_file: quarantined } : {}),
-          });
-          return;
-        }
-
-        const rawText = await readFile(targetPath, "utf8");
+        const { content: rawText } = await readConfinedRegularFile(targetPath, {
+          maxBytes: MAX_LEDGER_FILE_BYTES,
+          label: "Savings ledger stateFilePath",
+        });
         const parsed: unknown = JSON.parse(rawText);
         if (!isRecord(parsed) || !isRecord(parsed.months)) {
           const quarantined = await quarantineCorruptLedgerFile(
@@ -881,6 +864,18 @@ export class SavingsLedger {
         }
       } catch (error) {
         if (isNodeError(error, "ENOENT")) {
+          return;
+        }
+        if (error instanceof ConfinedFileTooLargeError) {
+          const quarantined = await quarantineCorruptLedgerFile(
+            targetPath,
+            this.#now(),
+          );
+          this.#logger.log("warn", "savings_ledger.oversized_state_reset", {
+            state_file: stateFileName,
+            size_bytes: error.sizeBytes,
+            ...(quarantined ? { quarantined_file: quarantined } : {}),
+          });
           return;
         }
         const quarantined =
@@ -1218,32 +1213,18 @@ export class SavingsLedger {
     if (!this.#stateFilePath) {
       return;
     }
-    const targetPath = this.#stateFilePath;
-    await assertSafeLedgerPaths(targetPath);
-
     const payload = `${JSON.stringify(this.#serializeState(), null, 2)}\n`;
     if (Buffer.byteLength(payload, "utf8") > MAX_LEDGER_FILE_BYTES) {
       throw new Error(
         `Serialized savings ledger exceeds limit of ${String(MAX_LEDGER_FILE_BYTES)} bytes`,
       );
     }
-    const dir = path.dirname(targetPath);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmpPath = path.join(
-      dir,
-      `.${path.basename(targetPath)}.${randomUUID()}.tmp`,
-    );
-    try {
-      await writeFile(tmpPath, payload, {
-        encoding: "utf8",
-        mode: 0o600,
-        flag: "wx",
-      });
-      await rename(tmpPath, targetPath);
-    } catch (error) {
-      await unlink(tmpPath).catch(() => undefined);
-      throw error;
-    }
+    await writeConfinedFileAtomic(this.#stateFilePath, payload, {
+      maxBytes: MAX_LEDGER_FILE_BYTES,
+      label: "Savings ledger stateFilePath",
+      dirMode: 0o700,
+      fileMode: 0o600,
+    });
   }
 }
 
