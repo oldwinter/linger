@@ -101,13 +101,6 @@ export function useVoiceDeleteConfirmLock(
   const seqRef = useRef(0);
   const scopeRef = useRef(`${tenantId}\0${computerId ?? ""}`);
 
-  const currentScope = `${tenantId}\0${computerId ?? ""}`;
-  if (scopeRef.current !== currentScope) {
-    scopeRef.current = currentScope;
-    seqRef.current += 1;
-    inFlightRef.current = null;
-  }
-
   useEffect(() => {
     return () => {
       seqRef.current += 1;
@@ -130,6 +123,12 @@ export function useVoiceDeleteConfirmLock(
     modelId: string,
   ): VoiceDeleteLockToken | null {
     if (!targetTenantId || !targetComputerId || !modelId) return null;
+    const targetScope = `${targetTenantId}\0${targetComputerId}`;
+    if (scopeRef.current !== targetScope) {
+      scopeRef.current = targetScope;
+      seqRef.current += 1;
+      inFlightRef.current = null;
+    }
     if (inFlightRef.current !== null) return null;
     const token: VoiceDeleteLockToken = {
       computerId: targetComputerId,
