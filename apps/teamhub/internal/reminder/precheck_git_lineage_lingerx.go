@@ -67,9 +67,8 @@ func hasDisallowedGitFollowRefFlag(subcommand string, subArgs []string) bool {
 		if isDisallowedGitFollowRefFlag(subcommand, arg) {
 			return true
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(subcommand == "log" && isGitLogNonPathValueFlag(arg)) ||
-			(subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(subcommand, arg) {
 			skipNext = true
 		}
 	}
@@ -129,9 +128,8 @@ func collectGitLineageRefFlags(subcommand string, subArgs []string) []string {
 		if isGitAllRefSelectorFlag(name) {
 			return []string{"--all"}
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(subcommand == "log" && isGitLogNonPathValueFlag(arg)) ||
-			(subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(subcommand, arg) {
 			skipNext = true
 		}
 	}
@@ -161,9 +159,8 @@ func collectGitLineageRenameFlags(inv parsedReadOnlyGitInvocation) (flags []stri
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(inv.subcommand == "log" && isGitLogNonPathValueFlag(arg)) ||
-			(inv.subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(inv.subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(inv.subcommand, arg) {
 			skipNext = true
 			continue
 		}
