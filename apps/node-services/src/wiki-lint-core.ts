@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -6,6 +5,13 @@ import { isMap, parse, parseDocument, stringify } from "yaml";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
+import {
+  isCanonicalPathStrictlyInsideRoot,
+  pinParentDir,
+  readConfinedRegularFile,
+  writeConfinedFileAtomic,
+  type PinnedParentDir,
+} from "./confined-file-io.js";
 import { redactSensitiveText } from "./sensitive-text.js";
 import {
   inferModelFamily,
@@ -27,6 +33,8 @@ const MAX_CONCERN_CHARS = 360;
 const MAX_SOURCE_REF_CHARS = 240;
 const MAX_CHECKED_BY_CHARS = 120;
 const MAX_PAGE_PROMPT_CHARS = 32_000;
+const MAX_WIKI_LINT_STATE_BYTES = 16 * 1024 * 1024;
+const MAX_WIKI_PAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_PAGES_PER_RUN = 50;
 
 const SKIPPED_BASENAMES = new Set([
@@ -909,7 +917,10 @@ export async function readWikiLintState(
   onLog?: WikiLintLogger,
 ): Promise<WikiLintStateFile> {
   try {
-    const raw = await fs.readFile(stateFilePath, "utf8");
+    const { content: raw } = await readConfinedRegularFile(stateFilePath, {
+      maxBytes: MAX_WIKI_LINT_STATE_BYTES,
+      label: "Wiki lint state",
+    });
     const parsed: unknown = JSON.parse(raw);
     if (
       isRecord(parsed) &&
@@ -961,8 +972,12 @@ export async function readWikiLintState(
   };
 }
 
-type PreWriteTargetVerification =
-  | { readonly ok: true }
+type ConfinedWikiPageRead =
+  | {
+      readonly ok: true;
+      readonly content: string;
+      readonly pinnedParent: PinnedParentDir;
+    }
   | {
       readonly ok: false;
       readonly reason:
@@ -972,74 +987,36 @@ type PreWriteTargetVerification =
         | "concurrent_modification";
     };
 
-async function verifyTargetPathWithinRoot(
-  canonicalWikiRoot: string,
+async function readConfinedWikiPage(
+  pinnedWikiRoot: PinnedParentDir,
   absolutePath: string,
-): Promise<PreWriteTargetVerification> {
-  let stat;
-  try {
-    stat = await fs.lstat(absolutePath);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return { ok: false, reason: "missing" };
-    }
-    throw error;
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    return { ok: false, reason: "not_regular_file" };
-  }
-  let realTarget: string;
-  try {
-    realTarget = await fs.realpath(absolutePath);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return { ok: false, reason: "missing" };
-    }
-    throw error;
-  }
-  const rel = path.relative(canonicalWikiRoot, realTarget);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+  expectedDiskSha256?: string,
+): Promise<ConfinedWikiPageRead> {
+  const resolved = path.resolve(absolutePath);
+  if (
+    !isCanonicalPathStrictlyInsideRoot(pinnedWikiRoot.parentDir, resolved) &&
+    !isCanonicalPathStrictlyInsideRoot(pinnedWikiRoot.canonicalPath, resolved)
+  ) {
     return { ok: false, reason: "outside_wiki_root" };
   }
-  return { ok: true };
-}
-
-async function verifyTargetFileBeforeWrite(
-  canonicalWikiRoot: string,
-  absolutePath: string,
-  expectedDiskSha256: string,
-): Promise<PreWriteTargetVerification> {
-  const pathCheck = await verifyTargetPathWithinRoot(
-    canonicalWikiRoot,
-    absolutePath,
-  );
-  if (!pathCheck.ok) return pathCheck;
-  let currentBytes: Buffer;
   try {
-    currentBytes = await fs.readFile(absolutePath);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return { ok: false, reason: "missing" };
+    const { content, pinnedParent } = await readConfinedRegularFile(resolved, {
+      maxBytes: MAX_WIKI_PAGE_BYTES,
+      label: "Wiki page",
+      confinedRoot: pinnedWikiRoot,
+    });
+    if (
+      expectedDiskSha256 !== undefined &&
+      sha256Hex(Buffer.from(content, "utf8")) !== expectedDiskSha256
+    ) {
+      return { ok: false, reason: "concurrent_modification" };
     }
-    throw error;
-  }
-  if (sha256Hex(currentBytes) !== expectedDiskSha256) {
-    return { ok: false, reason: "concurrent_modification" };
-  }
-  return { ok: true };
-}
-
-async function writeFileAtomically(
-  filePath: string,
-  content: string,
-): Promise<void> {
-  const dir = path.dirname(filePath);
-  const tmpPath = path.join(dir, `.wiki-lint-${randomUUID()}.tmp`);
-  try {
-    await fs.writeFile(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-    await fs.rename(tmpPath, filePath);
-  } finally {
-    await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    return { ok: true, content, pinnedParent };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: isNodeError(error, "ENOENT") ? "missing" : "not_regular_file",
+    };
   }
 }
 
@@ -1048,8 +1025,16 @@ export async function writeWikiLintState(
   filePath: string,
   state: WikiLintStateFile,
 ): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  await writeFileAtomically(filePath, `${JSON.stringify(state, null, 2)}\n`);
+  await writeConfinedFileAtomic(
+    filePath,
+    `${JSON.stringify(state, null, 2)}\n`,
+    {
+      maxBytes: MAX_WIKI_LINT_STATE_BYTES,
+      label: "Wiki lint state",
+      dirMode: 0o700,
+      fileMode: 0o600,
+    },
+  );
 }
 
 export interface WikiLintPageRunnerOptions {
@@ -1178,6 +1163,16 @@ async function invokeLintModel(
   );
 }
 
+const EMPTY_WIKI_LINT_RESULT: WikiLintRunResult = {
+  scannedPages: 0,
+  skippedUnchangedPages: 0,
+  lintedPages: 0,
+  updatedPages: 0,
+  warningsWritten: 0,
+  failedPages: 0,
+  localOnlySkipped: false,
+};
+
 /**
  * Incrementally scans a Wiki directory, skipping SHA-256 unchanged pages,
  * auditing changed pages with a heterogeneous model under a local-only privacy
@@ -1194,20 +1189,16 @@ export async function runWikiDirectoryLint(
   );
   const now = options.now ?? (() => new Date());
 
-  const candidatePaths = await listLintCandidatePages(options.wikiRoot);
-  if (candidatePaths.length === 0) {
-    return {
-      scannedPages: 0,
-      skippedUnchangedPages: 0,
-      lintedPages: 0,
-      updatedPages: 0,
-      warningsWritten: 0,
-      failedPages: 0,
-      localOnlySkipped: false,
-    };
+  let pinnedWikiRoot: PinnedParentDir;
+  try {
+    pinnedWikiRoot = await pinParentDir(options.wikiRoot, "Wiki root");
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return { ...EMPTY_WIKI_LINT_RESULT };
+    throw error;
   }
 
-  const canonicalWikiRoot = await fs.realpath(options.wikiRoot);
+  const candidatePaths = await listLintCandidatePages(options.wikiRoot);
+  if (candidatePaths.length === 0) return { ...EMPTY_WIKI_LINT_RESULT };
 
   const previousState = await readWikiLintState(
     options.stateFilePath,
@@ -1237,20 +1228,19 @@ export async function runWikiDirectoryLint(
     scannedPages += 1;
     const pageKey = canonicalFor(relativePath);
     const absolutePath = path.join(options.wikiRoot, relativePath);
-    const initialPathCheck = await verifyTargetPathWithinRoot(
-      canonicalWikiRoot,
+    const initialRead = await readConfinedWikiPage(
+      pinnedWikiRoot,
       absolutePath,
     );
-    if (!initialPathCheck.ok) {
+    if (!initialRead.ok) {
       options.onLog?.("wiki_lint_page_write_skipped", {
         page: pageKey,
-        reason: initialPathCheck.reason,
+        reason: initialRead.reason,
       });
       continue;
     }
-    const originalBytes = await fs.readFile(absolutePath);
-    const originalDiskSha256 = sha256Hex(originalBytes);
-    const originalMarkdown = originalBytes.toString("utf8");
+    const originalMarkdown = initialRead.content;
+    const originalDiskSha256 = sha256Hex(Buffer.from(originalMarkdown, "utf8"));
     const bodyHash = computeWikiLintBodyHash(originalMarkdown);
 
     const priorEntry =
@@ -1273,8 +1263,8 @@ export async function runWikiDirectoryLint(
         pageKey,
         originalMarkdown,
       );
-      const preWriteCheck = await verifyTargetFileBeforeWrite(
-        canonicalWikiRoot,
+      const preWriteCheck = await readConfinedWikiPage(
+        pinnedWikiRoot,
         absolutePath,
         originalDiskSha256,
       );
@@ -1286,7 +1276,12 @@ export async function runWikiDirectoryLint(
         continue;
       }
       if (linted.changed) {
-        await writeFileAtomically(absolutePath, linted.updatedMarkdown);
+        await writeConfinedFileAtomic(absolutePath, linted.updatedMarkdown, {
+          maxBytes: MAX_WIKI_PAGE_BYTES,
+          label: "Wiki page",
+          fileMode: 0o600,
+          pinnedParent: preWriteCheck.pinnedParent,
+        });
         updatedPages += 1;
       }
       warningsWritten += linted.warnings.length;

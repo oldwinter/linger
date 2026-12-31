@@ -1,10 +1,14 @@
-import type { BigIntStats } from "node:fs";
-import path from "node:path";
+import type { PinnedParentDir } from "../confined-file-io.js";
 import { truncateUtf16 } from "../text-truncate.js";
 import {
-  lstatSafeSingleLinkFileSync,
-  readSafeRegularFileSync,
-} from "./fs-safe-paths.js";
+  omlxFileFingerprint,
+  readConfinedOmlxApiKeyFileSync,
+  readConfinedOmlxDescriptorSync,
+  sameOmlxFileFingerprint,
+  statConfinedOmlxApiKeyFingerprintSync,
+  statConfinedOmlxDescriptorSync,
+  type OmlxFileFingerprint,
+} from "./omlx-descriptor-io.js";
 import { memoryLogger } from "./run-telemetry.js";
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = "Qwen3-Embedding-0.6B";
@@ -18,8 +22,6 @@ export const DEFAULT_LOCAL_QUERY_EMBED_TIMEOUT_MS = 4_000;
 export const DEFAULT_LOCAL_RERANK_TIMEOUT_MS = 4_000;
 /** Minimum interval between lazy `mtime` checks on `omlx-runtime.json`. */
 export const DEFAULT_OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS = 5_000;
-const MAX_OMLX_DESCRIPTOR_BYTES = 64 * 1024;
-const MAX_OMLX_API_KEY_FILE_BYTES = 8 * 1024;
 /**
  * Tuned for 24 GB Apple Silicon unified memory Macs running an active chat LLM
  * alongside pinned 0.6B retrieval models (~1.3 GiB combined): capping batch size
@@ -298,50 +300,11 @@ function normalizeRerankModel(
   return trimmed;
 }
 
-interface FileStatFingerprint {
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly size: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
-}
-
-function fileFingerprint(stat: BigIntStats): FileStatFingerprint {
-  return {
-    dev: stat.dev,
-    ino: stat.ino,
-    size: stat.size,
-    mtimeNs: stat.mtimeNs,
-    ctimeNs: stat.ctimeNs,
-  };
-}
-
-function sameFileFingerprint(
-  left: FileStatFingerprint | undefined,
-  right: FileStatFingerprint | undefined,
-): boolean {
-  return (
-    left !== undefined &&
-    right !== undefined &&
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
-}
-
-function readSafeApiKeyFile(keyFilePath: string): {
-  apiKey?: string;
-  fingerprint?: FileStatFingerprint;
-} {
-  if (!path.isAbsolute(keyFilePath)) return {};
-  const result = readSafeRegularFileSync(keyFilePath, {
-    maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
-  });
-  if (!result) return {};
-  const apiKey = result.bytes.toString("utf8").trim() || undefined;
-  return { apiKey, fingerprint: fileFingerprint(result.stat) };
+function readSafeApiKeyFile(
+  keyFilePath: string,
+  confinedRoot: PinnedParentDir,
+): { apiKey?: string; fingerprint?: OmlxFileFingerprint } {
+  return readConfinedOmlxApiKeyFileSync(keyFilePath, confinedRoot);
 }
 
 function sameDescriptor(
@@ -364,10 +327,11 @@ function sameDescriptor(
 function parseOMLXDescriptorContent(
   rawText: string,
   allowRemoteHost: boolean,
+  pinnedParent: PinnedParentDir,
 ): {
   descriptor?: OMLXRuntimeDescriptor;
   apiKeyFile?: string;
-  apiKeyFileFingerprint?: FileStatFingerprint;
+  apiKeyFileFingerprint?: OmlxFileFingerprint;
 } {
   let parsed: unknown;
   try {
@@ -387,12 +351,12 @@ function parseOMLXDescriptorContent(
 
   let apiKey = normalizeOptionalString(record.api_key);
   let apiKeyFile: string | undefined;
-  let apiKeyFileFingerprint: FileStatFingerprint | undefined;
+  let apiKeyFileFingerprint: OmlxFileFingerprint | undefined;
   if (!apiKey) {
     const candidateKeyFile = normalizeOptionalString(record.api_key_file);
     if (candidateKeyFile) {
       apiKeyFile = candidateKeyFile;
-      const keyResult = readSafeApiKeyFile(candidateKeyFile);
+      const keyResult = readSafeApiKeyFile(candidateKeyFile, pinnedParent);
       apiKey = keyResult.apiKey;
       apiKeyFileFingerprint = keyResult.fingerprint;
     }
@@ -428,15 +392,12 @@ export function readOMLXRuntimeDescriptor(
   descriptorPath: string,
   allowRemoteHost = false,
 ): OMLXRuntimeDescriptor | undefined {
-  const trimmed = descriptorPath.trim();
-  if (!trimmed) return undefined;
-  const result = readSafeRegularFileSync(trimmed, {
-    maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
-  });
+  const result = readConfinedOmlxDescriptorSync(descriptorPath);
   if (!result) return undefined;
   return parseOMLXDescriptorContent(
-    result.bytes.toString("utf8"),
+    result.content,
     allowRemoteHost,
+    result.pinnedParent,
   ).descriptor;
 }
 
@@ -452,9 +413,9 @@ export class OMLXDescriptorWatcher {
   readonly #now: () => number;
 
   #lastCheckAt = -1;
-  #lastFingerprint: FileStatFingerprint | undefined;
+  #lastFingerprint: OmlxFileFingerprint | undefined;
   #lastApiKeyFile: string | undefined;
-  #lastApiKeyFileFingerprint: FileStatFingerprint | undefined;
+  #lastApiKeyFileFingerprint: OmlxFileFingerprint | undefined;
   #descriptor: OMLXRuntimeDescriptor | undefined;
 
   constructor(options: {
@@ -490,44 +451,52 @@ export class OMLXDescriptorWatcher {
     this.#lastCheckAt = now;
 
     const previous = this.#descriptor;
+    let pinnedParent: PinnedParentDir | undefined;
     if (!force) {
-      const stat = lstatSafeSingleLinkFileSync(this.#descriptorPath);
-      if (
-        !stat ||
-        stat.size <= 0n ||
-        stat.size > BigInt(MAX_OMLX_DESCRIPTOR_BYTES)
-      ) {
+      const statResult = statConfinedOmlxDescriptorSync(this.#descriptorPath);
+      if (!statResult) {
         this.#clear();
         return { changed: previous !== undefined, descriptor: undefined };
       }
-      if (sameFileFingerprint(fileFingerprint(stat), this.#lastFingerprint)) {
-        if (!this.#lastApiKeyFile || !this.#descriptor) {
-          return { changed: false, descriptor: this.#descriptor };
-        }
-        const keyStat = lstatSafeSingleLinkFileSync(this.#lastApiKeyFile);
-        const keyFp =
-          keyStat &&
-          keyStat.size > 0n &&
-          keyStat.size <= BigInt(MAX_OMLX_API_KEY_FILE_BYTES)
-            ? fileFingerprint(keyStat)
-            : undefined;
-        if (sameFileFingerprint(keyFp, this.#lastApiKeyFileFingerprint)) {
+      pinnedParent = statResult.pinnedParent;
+      if (
+        sameOmlxFileFingerprint(
+          omlxFileFingerprint(statResult.stat, pinnedParent),
+          this.#lastFingerprint,
+        )
+      ) {
+        if (
+          !this.#lastApiKeyFile ||
+          !this.#descriptor ||
+          sameOmlxFileFingerprint(
+            statConfinedOmlxApiKeyFingerprintSync(
+              this.#lastApiKeyFile,
+              pinnedParent,
+            ),
+            this.#lastApiKeyFileFingerprint,
+          )
+        ) {
           return { changed: false, descriptor: this.#descriptor };
         }
       }
     }
 
-    const readResult = readSafeRegularFileSync(this.#descriptorPath, {
-      maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
-    });
+    const readResult = readConfinedOmlxDescriptorSync(
+      this.#descriptorPath,
+      pinnedParent,
+    );
     if (!readResult) {
       this.#clear();
       return { changed: previous !== undefined, descriptor: undefined };
     }
-    this.#lastFingerprint = fileFingerprint(readResult.stat);
+    this.#lastFingerprint = omlxFileFingerprint(
+      readResult.stat,
+      readResult.pinnedParent,
+    );
     const parsed = parseOMLXDescriptorContent(
-      readResult.bytes.toString("utf8"),
+      readResult.content,
       this.#allowRemoteHost,
+      readResult.pinnedParent,
     );
     this.#descriptor = parsed.descriptor;
     this.#lastApiKeyFile = parsed.apiKeyFile;

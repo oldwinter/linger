@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isRecord } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 import {
   AIRGAP_ERROR_CODE,
   AirgapBlockedError,
@@ -30,6 +30,7 @@ import {
   setGlobalDispatcher,
 } from "undici";
 
+import { pinParentDirSync } from "./confined-path-pin.js";
 import { readBodyWithLimit, type HttpHost } from "./http-host.js";
 
 const AIRGAP_PREFIX = "/internal/v1/local/airgap";
@@ -223,15 +224,19 @@ export function installNodeAirgapGlobalGuard(): void {
 
 function readDiskStamp(filePath: string): string {
   try {
-    const st = fs.statSync(filePath);
-    return `${String(st.ino)}:${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.size)}`;
+    const resolved = path.resolve(filePath);
+    const pinnedParent = pinParentDirSync(
+      path.dirname(resolved),
+      "Airgap state",
+    );
+    const st = fs.lstatSync(resolved, { bigint: true });
+    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1n) {
+      return "tampered";
+    }
+    return `${pinnedParent.canonicalPath}:${String(pinnedParent.dev)}:${String(pinnedParent.ino)}:${String(st.dev)}:${String(st.ino)}:${String(st.mtimeNs)}:${String(st.ctimeNs)}:${String(st.size)}`;
   } catch (err) {
-    const code =
-      err && typeof err === "object" && "code" in err
-        ? String((err as { code?: unknown }).code)
-        : "";
-    if (code === "ENOENT") return "missing";
-    return "error";
+    if (isNodeError(err, "ENOENT")) return "missing";
+    return "tampered";
   }
 }
 
@@ -249,6 +254,23 @@ function notifyAirgapListeners(): void {
 function refreshAirgapFromDiskIfChanged(): void {
   if (!stateFilePath) return;
   const stamp = readDiskStamp(stateFilePath);
+  if (stamp === "tampered") {
+    const prevEffective = airgapEnabled || airgapSyncState !== "synced";
+    const needsUpdate = lastDiskStamp !== stamp || !airgapEnabled;
+    lastDiskStamp = stamp;
+    if (!needsUpdate) return;
+    airgapEnabled = true;
+    airgapLocalEpoch += 1;
+    airgapSyncState = "synced";
+    airgapSource = "tampered_state_fail_closed";
+    airgapUpdatedAt = new Date().toISOString();
+    evictIdlePools();
+    const nextEffective = airgapEnabled || airgapSyncState !== "synced";
+    if (prevEffective !== nextEffective) {
+      notifyAirgapListeners();
+    }
+    return;
+  }
   if (stamp === lastDiskStamp) return;
   lastDiskStamp = stamp;
   if (stamp === "missing") return;
@@ -298,8 +320,9 @@ function ensureDiskWatcher(): void {
   const targetDir = path.dirname(stateFilePath);
   const targetName = path.basename(stateFilePath);
   try {
+    const pinnedDir = pinParentDirSync(targetDir, "Airgap state");
     const watcher = fs.watch(
-      targetDir,
+      pinnedDir.canonicalPath,
       { persistent: false },
       (_eventType, filename) => {
         if (!filename || String(filename) === targetName) {
