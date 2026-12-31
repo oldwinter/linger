@@ -963,10 +963,10 @@ export function ChannelsSettingsPage() {
     }
     const targetKey = `${location.key}:${openParam}`;
     if (scrolledTargetKeyRef.current === targetKey) return;
-    const escapedProvider = openParam.replace(/["\\]/g, "\\$&");
-    const target = cardsContainerRef.current?.querySelector(
-      `[data-channel-settings-provider="${escapedProvider}"]`,
-    );
+    const attr = "data-channel-settings-provider";
+    const target = Array.from(
+      cardsContainerRef.current?.querySelectorAll(`[${attr}]`) ?? [],
+    ).find((el) => el.getAttribute(attr) === openParam);
     if (!target) return;
     scrolledTargetKeyRef.current = targetKey;
     if (typeof target.scrollIntoView === "function") {
