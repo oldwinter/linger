@@ -86,10 +86,11 @@ export async function sendVoiceTurnToRoom(input: {
   } = input;
   const scope = {
     accountId: target.accountId,
+    memoryOnly: target.memoryOnly,
     roomId: target.roomId,
     tenantId: target.tenantId,
   };
-  if (hasPendingLocalQueueForVoiceRoom(scope)) {
+  if (!target.memoryOnly && hasPendingLocalQueueForVoiceRoom(scope)) {
     throw new Error(
       translate(modelRecoveryLingerxMessages.queueMixedOrderBlockedError),
     );
@@ -168,6 +169,7 @@ export function keepUnsentVoiceText(
   }
   const scope = {
     accountId: target.accountId,
+    memoryOnly: target.memoryOnly,
     roomId: target.roomId,
     tenantId: target.tenantId,
   };

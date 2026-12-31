@@ -166,6 +166,7 @@ export function useRoomMessageDelivery({
     async () => undefined,
   );
   const outboxAccountId = outboxScope.accountId;
+  const outboxMemoryOnly = Boolean(outboxScope.memoryOnly);
   const outboxRoomId = outboxScope.roomId;
   const outboxTenantId = outboxScope.tenantId;
   const activeScope = useRef(outboxScope);
@@ -263,6 +264,7 @@ export function useRoomMessageDelivery({
   useEffect(() => {
     const scope = {
       accountId: outboxAccountId,
+      ...(outboxMemoryOnly ? { memoryOnly: true } : {}),
       roomId: outboxRoomId,
       tenantId: outboxTenantId,
     };
@@ -412,6 +414,7 @@ export function useRoomMessageDelivery({
     clearReceipt,
     outbox,
     outboxAccountId,
+    outboxMemoryOnly,
     outboxRoomId,
     outboxTenantId,
     queryClient,
