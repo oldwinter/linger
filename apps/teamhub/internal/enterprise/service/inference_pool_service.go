@@ -17,15 +17,16 @@ import (
 )
 
 const (
-	inferenceNodeAPIKeyAAD      = "api_key"
-	inferenceTokenRandomBytes   = 32
-	defaultInferenceUsageLimit  = 100
-	maxInferenceUsageLimit      = 500
-	defaultNodeWeight           = 100
-	defaultNodeMaxConcurrency   = 16
-	defaultQuotaMaxConcurrency  = 4
-	maxInferenceTokenExpiryDays = 3650
-	defaultQuotaHydrateTimeout  = 10 * time.Second
+	inferenceNodeAPIKeyAAD         = "api_key"
+	inferenceTokenRandomBytes      = 32
+	defaultInferenceUsageLimit     = 100
+	maxInferenceUsageLimit         = 500
+	defaultNodeWeight              = 100
+	defaultNodeMaxConcurrency      = 16
+	defaultQuotaMaxConcurrency     = 4
+	maxInferenceTokenExpiryDays    = 3650
+	defaultQuotaHydrateTimeout     = 10 * time.Second
+	defaultInferencePersistTimeout = 5 * time.Second
 )
 
 // PoolConfigCustomizer customizes newly created per-org inference pools
@@ -876,12 +877,21 @@ func (s *Service) nodeToPoolConfig(node InferenceNode) (inferencepool.NodeConfig
 }
 
 func (s *Service) recordInferenceCompletion(ctx context.Context, org Organization, m inferencepool.CompletionMetrics) {
+	if s == nil || s.repo == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultInferencePersistTimeout)
+	defer cancel()
+
 	var errCount int64
 	if m.StatusCode >= 400 || m.StatusCode == 0 {
 		errCount = 1
 	}
 	totalTokens := m.Usage.EffectiveTotal()
-	_, _ = s.repo.AddInferenceUsageDaily(ctx, InferenceUsageDaily{
+	if _, err := s.repo.AddInferenceUsageDaily(persistCtx, InferenceUsageDaily{
 		OrgID:            org.ID,
 		TenantID:         org.TenantID,
 		UsageDate:        s.now().UTC(),
@@ -894,17 +904,30 @@ func (s *Service) recordInferenceCompletion(ctx context.Context, org Organizatio
 		CompletionTokens: m.Usage.CompletionTokens,
 		TotalTokens:      totalTokens,
 		TotalLatencyMs:   m.TotalDuration.Milliseconds(),
-	})
+	}); err != nil && s.logger != nil {
+		s.logger.Warn("enterprise.inference_usage_record_failed",
+			"org_id", org.ID,
+			"account_id", m.AccountID,
+			"node_id", m.NodeID,
+			"model", m.Model,
+			"error", err,
+		)
+	}
 
 	airgapLocked := s.cfg.Enterprise.StrictAirgap
-	if pol, err := s.repo.GetSecurityPolicyByOrgID(ctx, org.ID); err == nil {
+	if pol, err := s.repo.GetSecurityPolicyByOrgID(persistCtx, org.ID); err == nil {
 		airgapLocked = pol.AirgapZeroEgress
+	} else if !errors.Is(err, ErrNotFound) && s.logger != nil {
+		s.logger.Warn("enterprise.inference_policy_lookup_failed",
+			"org_id", org.ID,
+			"error", err,
+		)
 	}
 	outcome := "success"
 	if errCount > 0 {
 		outcome = "failure"
 	}
-	s.RecordEventBestEffort(ctx, AppendAuditInput{
+	s.RecordEventBestEffort(persistCtx, AppendAuditInput{
 		OrgID:      org.ID,
 		TenantID:   org.TenantID,
 		Category:   "inference",
