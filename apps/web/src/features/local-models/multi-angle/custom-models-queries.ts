@@ -41,26 +41,39 @@ export function localCustomModelsQueryKey(
   ] as const;
 }
 
+function isCustomModelRecord(value: unknown): value is LocalCustomModelView {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export function localCustomModelsQueryOptions(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
         client.api.GET(localCustomModelsPath, {
           params: { path: { computerId, tenantId } },
           signal,
         }),
-      ),
+      );
+      return {
+        ...data,
+        models: Array.isArray(data?.models)
+          ? data.models.filter(isCustomModelRecord)
+          : [],
+      };
+    },
     queryKey: localCustomModelsQueryKey(tenantId, computerId),
     refetchInterval: (query) => {
       const models = query.state.data?.models;
       if (
         Array.isArray(models) &&
         models.some(
-          (item) => item.state === "downloading" || item.state === "removing",
+          (item) =>
+            isCustomModelRecord(item) &&
+            (item.state === "downloading" || item.state === "removing"),
         )
       ) {
         return 1_500;
