@@ -40,10 +40,17 @@ import {
 import type { LocalHardwareAccelView } from "./hardware-accel-queries";
 import { localModelsMultiAngleMessages as m } from "./multi-angle.messages";
 import {
-  ACCEPTED_OCR_MIME_TYPES,
+  buildOcrLineKeys,
+  copyTextHonest,
+  extractBase64Payload,
+  formatOcrFileSize as formatFileSize,
   formatOcrProviderLabel,
+  inferOcrMimeType,
+  isAllowedOcrImageFile,
   type LocalOcrResponse,
   MAX_LIVE_OCR_FILE_BYTES,
+  normalizeLocalOcrResponse,
+  readFileAsDataUrl,
   runLocalComputerOcr,
 } from "./ocr-queries";
 
@@ -262,92 +269,6 @@ interface SelectedImageFile {
   readonly sizeBytes: number;
 }
 
-function formatFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  }
-  if (bytes >= 1024) {
-    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  }
-  return `${bytes} B`;
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read image file."));
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        resolve(reader.result);
-      } else {
-        reject(new Error("Unexpected image read result."));
-      }
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
-function isAllowedImageFile(file: File): boolean {
-  if (file.type && ACCEPTED_OCR_MIME_TYPES.has(file.type.toLowerCase())) {
-    return true;
-  }
-  return /\.(png|jpe?g|webp|bmp|tiff?)$/iu.test(file.name);
-}
-
-function inferMimeType(file: File): string {
-  if (file.type && ACCEPTED_OCR_MIME_TYPES.has(file.type.toLowerCase())) {
-    return file.type.toLowerCase();
-  }
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".webp")) return "image/webp";
-  if (lower.endsWith(".bmp")) return "image/bmp";
-  if (lower.endsWith(".tif") || lower.endsWith(".tiff")) return "image/tiff";
-  return "image/png";
-}
-
-function extractBase64Payload(dataUrl: string): string {
-  const commaIndex = dataUrl.indexOf(",");
-  return commaIndex >= 0 ? dataUrl.slice(commaIndex + 1) : dataUrl;
-}
-
-async function copyTextHonest(text: string): Promise<boolean> {
-  if (
-    typeof navigator !== "undefined" &&
-    navigator.clipboard &&
-    typeof navigator.clipboard.writeText === "function"
-  ) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback below.
-    }
-  }
-  if (
-    typeof document !== "undefined" &&
-    document.body &&
-    typeof document.execCommand === "function"
-  ) {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    textarea.style.pointerEvents = "none";
-    document.body.appendChild(textarea);
-    try {
-      textarea.select();
-      return Boolean(document.execCommand("copy"));
-    } catch {
-      return false;
-    } finally {
-      document.body.removeChild(textarea);
-    }
-  }
-  return false;
-}
-
 export function OcrTesterCard({
   computerId,
   hardwareAccel,
@@ -376,6 +297,8 @@ export function OcrTesterCard({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectionSeqRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const recognizingRef = useRef(false);
+  const scopeKeyRef = useRef(`${tenantId}:${computerId}`);
 
   const [selectedFile, setSelectedFile] = useState<SelectedImageFile | null>(
     null,
@@ -390,10 +313,30 @@ export function OcrTesterCard({
   const [copyError, setCopyError] = useState<string | null>(null);
 
   useEffect(() => {
+    const nextScope = `${tenantId}:${computerId}`;
+    if (scopeKeyRef.current !== nextScope) {
+      scopeKeyRef.current = nextScope;
+      selectionSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      recognizingRef.current = false;
+      setSelectedFile(null);
+      setResult(null);
+      setReadingFile(false);
+      setRecognizing(false);
+      setFileError(null);
+      setRunError(null);
+      setCopyError(null);
+      setCopied(false);
+    }
+  }, [computerId, tenantId]);
+
+  useEffect(() => {
     return () => {
       selectionSeqRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      recognizingRef.current = false;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -463,6 +406,7 @@ export function OcrTesterCard({
     selectionSeqRef.current += 1;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    recognizingRef.current = false;
     setSelectedFile(null);
     setResult(null);
     setReadingFile(false);
@@ -474,12 +418,22 @@ export function OcrTesterCard({
   }
 
   async function handleRunOcr() {
-    if (!selectedFile || readingFile || offline || readOnly) return;
+    if (
+      !selectedFile ||
+      readingFile ||
+      recognizingRef.current ||
+      recognizing ||
+      offline ||
+      readOnly
+    ) {
+      return;
+    }
     if (selectedFile.selectionSeq !== selectionSeqRef.current) return;
     const seq = selectedFile.selectionSeq;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    recognizingRef.current = true;
     setRecognizing(true);
     setRunError(null);
     setFileError(null);
@@ -487,7 +441,7 @@ export function OcrTesterCard({
     setCopied(false);
 
     try {
-      const response = await runLocalComputerOcr(
+      const raw: unknown = await runLocalComputerOcr(
         client,
         tenantId,
         computerId,
@@ -498,11 +452,13 @@ export function OcrTesterCard({
         },
         controller.signal,
       );
+      const response = normalizeLocalOcrResponse(raw);
       if (seq !== selectionSeqRef.current || controller.signal.aborted) {
         return;
       }
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
+        recognizingRef.current = false;
       }
       setRecognizing(false);
       setResult(response);
@@ -513,6 +469,7 @@ export function OcrTesterCard({
       }
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
+        recognizingRef.current = false;
       }
       setRecognizing(false);
       setRunError(
@@ -520,12 +477,18 @@ export function OcrTesterCard({
           ? error.message
           : t(m.ocrTesterRunFailed),
       );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        recognizingRef.current = false;
+      }
     }
   }
 
   function handleCancelOcr() {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    recognizingRef.current = false;
     setRecognizing(false);
     setRunError(null);
   }
@@ -534,7 +497,7 @@ export function OcrTesterCard({
     if (!file) return;
     const seq = invalidateSelectionAndAbort();
     setFileError(null);
-    if (!isAllowedImageFile(file)) {
+    if (!isAllowedOcrImageFile(file)) {
       setFileError(t(m.ocrTesterUnsupportedType));
       return;
     }
@@ -550,7 +513,7 @@ export function OcrTesterCard({
     try {
       const dataUrl = await readFileAsDataUrl(file);
       if (seq !== selectionSeqRef.current) return;
-      const mimeType = inferMimeType(file);
+      const mimeType = inferOcrMimeType(file);
       const base64 = extractBase64Payload(dataUrl);
       setReadingFile(false);
       setSelectedFile({
@@ -604,11 +567,20 @@ export function OcrTesterCard({
     setFileError(null);
   }
 
+  const safeResult = useMemo(
+    () => (result ? normalizeLocalOcrResponse(result) : null),
+    [result],
+  );
+  const ocrLineKeys = useMemo(
+    () => (safeResult ? buildOcrLineKeys(safeResult.lines) : []),
+    [safeResult],
+  );
+
   async function handleCopyText() {
-    if (!result?.text) return;
+    if (!safeResult?.text) return;
     const seq = selectionSeqRef.current;
     setCopyError(null);
-    const ok = await copyTextHonest(result.text);
+    const ok = await copyTextHonest(safeResult.text);
     if (seq !== selectionSeqRef.current) return;
     if (ok) {
       setCopied(true);
@@ -625,8 +597,7 @@ export function OcrTesterCard({
       ? liveOcr.active_provider
       : undefined;
   const probedOcrProvider =
-    (typeof result?.provider === "string" ? result.provider : undefined) ??
-    liveOcrProvider;
+    (safeResult?.provider ? safeResult.provider : undefined) ?? liveOcrProvider;
   const activeProviderLabel = probedOcrProvider
     ? formatOcrProviderLabel(probedOcrProvider, t)
     : hardwareAccel?.enabled === false
@@ -932,7 +903,7 @@ export function OcrTesterCard({
         </div>
       ) : null}
 
-      {result ? (
+      {safeResult ? (
         <div
           className="mt-4 rounded-xl border border-border/80 bg-background/70 p-3.5"
           data-ocr-result=""
@@ -945,20 +916,20 @@ export function OcrTesterCard({
               <span aria-hidden>·</span>
               <span>
                 {t(m.ocrTesterLatencyLabel, {
-                  ms: Math.round(result.latency_ms),
+                  ms: Math.round(safeResult.latency_ms),
                 })}
               </span>
               <span aria-hidden>·</span>
               <span>
-                {t(m.ocrTesterLineCount, { count: result.lines.length })}
+                {t(m.ocrTesterLineCount, { count: safeResult.lines.length })}
               </span>
               <span aria-hidden>·</span>
               <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                {formatOcrProviderLabel(result.provider, t)}
+                {formatOcrProviderLabel(safeResult.provider, t)}
               </span>
             </div>
 
-            {result.text ? (
+            {safeResult.text ? (
               <Button
                 onClick={() => void handleCopyText()}
                 size="compact"
@@ -974,12 +945,12 @@ export function OcrTesterCard({
             ) : null}
           </div>
 
-          {result.text ? (
+          {safeResult.text ? (
             <pre
               className="mt-2.5 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/25 px-3 py-2.5 font-sans text-xs leading-relaxed text-foreground"
               data-ocr-result-text=""
             >
-              {result.text}
+              {safeResult.text}
             </pre>
           ) : (
             <p className="mt-2.5 text-xs text-muted-foreground">
@@ -987,16 +958,16 @@ export function OcrTesterCard({
             </p>
           )}
 
-          {result.lines.length > 0 ? (
+          {safeResult.lines.length > 0 ? (
             <div className="mt-3">
               <p className="text-[11px] font-medium text-muted-foreground">
                 {t(m.ocrTesterLinesBreakdown)}
               </p>
               <ul className="mt-1.5 divide-y divide-border/50 rounded-lg border border-border/60 bg-card/60">
-                {result.lines.map((item, idx) => (
+                {safeResult.lines.map((item, idx) => (
                   <li
                     className="flex items-start justify-between gap-3 px-2.5 py-1.5 text-xs"
-                    key={`${idx}-${item.text.slice(0, 24)}`}
+                    key={ocrLineKeys[idx] ?? `line:${idx}`}
                   >
                     <span className="min-w-0 flex-1 break-words text-foreground">
                       {item.text}

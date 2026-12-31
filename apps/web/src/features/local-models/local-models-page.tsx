@@ -138,6 +138,7 @@ import {
   type LocalModelPendingSwitch,
 } from "./use-local-model-action";
 import { useLocalModelHandoff } from "./use-local-model-handoff";
+import { useMultimodalAction } from "./use-multimodal-action";
 import { prewarmDesktopPi } from "./desktop-pi-prewarm";
 import {
   actionErrorCopy,
@@ -156,13 +157,10 @@ import {
 import { formatSubscriptionNotice } from "./subscription-notice";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
-  actOnLocalComputerMultimodal,
   invalidateOfflineComputer,
   localModelsQueryKey,
   localModelsQueryOptions,
   localModelsRefreshMutationKey,
-  localMultimodalActionMutationKey,
-  localMultimodalStatusQueryKey,
   localMultimodalStatusQueryOptions,
   normalizeMultimodalStatus,
   refreshLocalComputerModels,
@@ -170,7 +168,6 @@ import {
   type LocalModelActionInput,
   type LocalModelsRefreshAccepted,
   type LocalModelsView,
-  type LocalMultimodalActionRequest,
 } from "./local-models-queries";
 import {
   blockedReason,
@@ -1664,45 +1661,16 @@ function Library({
     enabled: view.available && view.viewer_is_owner,
     tenantId,
   });
-  const [multimodalError, setMultimodalError] = useState<string | null>(null);
-  const [multimodalPendingKey, setMultimodalPendingKey] = useState<
-    string | null
-  >(null);
-  const multimodalAction = useMutation({
-    mutationFn: (request: LocalMultimodalActionRequest) =>
-      actOnLocalComputerMultimodal(client, tenantId, computerId, request),
-    mutationKey: localMultimodalActionMutationKey(tenantId, computerId),
-    onError: (error) => {
-      const reason =
-        error instanceof TeamHubError && error.message.trim()
-          ? error.message.trim()
-          : null;
-      setMultimodalError(
-        reason
-          ? t(m.multimodalManageActionFailed, { reason })
-          : t(m.multimodalManageFallbackError),
-      );
-    },
-    onMutate: (request) => {
-      setMultimodalError(null);
-      setMultimodalPendingKey(`${request.target_type}:${request.target_id}`);
-    },
-    onSettled: () => {
-      setMultimodalPendingKey(null);
-      void queryClient.invalidateQueries({
-        queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
-      });
-    },
-    onSuccess: (response) => {
-      const normalized = normalizeMultimodalStatus(response?.status);
-      if (normalized.computer_id === computerId) {
-        queryClient.setQueryData(
-          localMultimodalStatusQueryKey(tenantId, computerId),
-          normalized,
-        );
-      }
-    },
-  });
+  const { handleMultimodalAction, multimodalError, multimodalPendingKey } =
+    useMultimodalAction({
+      client,
+      computerId,
+      offline,
+      queryClient,
+      readOnly,
+      t,
+      tenantId,
+    });
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
   const { dispatch: dispatchModelAction, mutationKey } = useLocalModelAction({
@@ -2737,7 +2705,7 @@ function Library({
               hardwareAccel={hardwareAccelQuery.data}
               liveStatus={multimodalStatus}
               offline={offline}
-              onManageAction={(request) => multimodalAction.mutate(request)}
+              onManageAction={handleMultimodalAction}
               pendingTargetKey={multimodalPendingKey}
               readOnly={readOnly}
             />
@@ -2749,7 +2717,7 @@ function Library({
               hardwareAccel={hardwareAccelQuery.data}
               liveStatus={multimodalStatus}
               offline={offline}
-              onManageAction={(request) => multimodalAction.mutate(request)}
+              onManageAction={handleMultimodalAction}
               onOpenVisionModels={() => {
                 setSelectedAngle("chat_vision");
                 setVisionOnly(true);
@@ -2766,7 +2734,7 @@ function Library({
               hardwareAccel={hardwareAccelQuery.data}
               liveStatus={multimodalStatus}
               offline={offline}
-              onManageAction={(request) => multimodalAction.mutate(request)}
+              onManageAction={handleMultimodalAction}
               pendingTargetKey={multimodalPendingKey}
               readOnly={readOnly}
             />
@@ -3209,7 +3177,7 @@ function Library({
                 hideSummaryBar
                 liveStatus={multimodalStatus}
                 offline={offline}
-                onManageAction={(request) => multimodalAction.mutate(request)}
+                onManageAction={handleMultimodalAction}
                 pendingTargetKey={multimodalPendingKey}
                 readOnly={readOnly}
                 view={view}
@@ -3221,7 +3189,7 @@ function Library({
                   hardwareAccel={hardwareAccelQuery.data}
                   liveStatus={multimodalStatus}
                   offline={offline}
-                  onManageAction={(request) => multimodalAction.mutate(request)}
+                  onManageAction={handleMultimodalAction}
                   pendingTargetKey={multimodalPendingKey}
                   readOnly={readOnly}
                 />
