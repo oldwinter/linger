@@ -7,7 +7,11 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { CompanionGardenSection } from "./companion-garden-section";
-import type { CompanionStatus } from "./companion-queries";
+import { normalizeConflictList } from "./companion-payload-normalize";
+import {
+  companionConflictsQueryOptions,
+  type CompanionStatus,
+} from "./companion-queries";
 import { CompanionRecoveryDialog } from "./companion-recovery-dialog";
 import { CompanionRemoteSection } from "./companion-remote-section";
 import { CompanionSyncSection } from "./companion-sync-section";
@@ -200,6 +204,74 @@ describe("companion malformed payloads (#3530)", () => {
     await waitFor(() => expect(calls).toBe(2));
     expect(document.body.textContent).not.toMatch(
       /TypeError|trim is not a function|\[object Object\]/i,
+    );
+  });
+
+  it("normalizes conflict content objects and opens Compare & resolve diff dialog cleanly", async () => {
+    const normalized = normalizeConflictList([
+      null,
+      {
+        conflict_path: { bad: 3 },
+        created_at: "2026-12-13T08:00:00Z",
+        id: "c-diff",
+        local_content: { bad: 1 },
+        remote_content: { bad: 2 },
+        remote_device_id: { bad: 5 },
+        source_path: { bad: 4 },
+        status: "open",
+      },
+    ]);
+    expect(normalized).toHaveLength(1);
+    expect(normalized[0]?.local_content).toBe("");
+    expect(normalized[0]?.remote_content).toBe("");
+
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/companion/conflicts", () => ({
+        items: [
+          {
+            conflict_path: { bad: 3 },
+            created_at: "2026-12-13T08:00:00Z",
+            id: "c-diff",
+            local_content: { bad: 1 },
+            remote_content: { bad: 2 },
+            remote_device_id: { bad: 5 },
+            source_path: { bad: 4 },
+            status: "open",
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/companion/snapshots", () => ({
+        items: [],
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const fetched = await queryClient.fetchQuery(
+      companionConflictsQueryOptions(runtime.client, tenantId, "open"),
+    );
+    expect(fetched.items[0]?.local_content).toBe("");
+    expect(fetched.items[0]?.remote_content).toBe("");
+
+    mount(
+      runtime,
+      <CompanionSyncSection expert status={status()} tenantId={tenantId} />,
+    );
+
+    const compareButton = await screen.findByRole("button", {
+      name: /Compare & resolve/i,
+    });
+    fireEvent.click(compareButton);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: /Resolve lossless sync conflict/i,
+      }),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(
+      /TypeError|replace is not a function|\[object Object\]/i,
     );
   });
 });

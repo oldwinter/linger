@@ -19,6 +19,7 @@ import {
   normalizeSharedPanel,
   normalizeShare,
   normalizeShareList,
+  normalizeWidget,
 } from "./pinned-widget-normalize";
 import type { PinnedWidget } from "./pinned-widgets-api";
 
@@ -101,40 +102,48 @@ export function livePanelSharesQueryKey(tenantId: string, widgetId: string) {
   return ["teamhub", "pinned-widgets", tenantId, widgetId, "shares"] as const;
 }
 
-export function generateLivePanel(
+export async function generateLivePanel(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   body: GenerateLivePanelRequest,
 ): Promise<PinnedWidget> {
-  return teamHubData(
-    client.api.POST("/v0/tenants/{tenantId}/pinned-widgets/generate", {
-      params: { path: { tenantId } },
-      body,
-    }),
+  const created = normalizeWidget(
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/pinned-widgets/generate", {
+        params: { path: { tenantId } },
+        body,
+      }),
+    ),
   );
+  if (!created) {
+    throw new Error("Live Panel generation returned no payload.");
+  }
+  return created;
 }
 
-export function replyLivePanelBlock(
+export async function replyLivePanelBlock(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   body: LivePanelReplyRequest,
 ): Promise<LivePanelReplyResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.POST("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/reply", {
       params: { path: { tenantId, widgetId } },
       body,
     }),
   );
+  const widget = normalizeWidget(raw?.widget);
+  return widget ? { ...raw, widget } : raw;
 }
 
-export function refreshLivePanel(
+export async function refreshLivePanel(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   body: LivePanelRefreshRequest = {},
 ): Promise<LivePanelRefreshResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.POST(
       "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/refresh",
       {
@@ -143,16 +152,18 @@ export function refreshLivePanel(
       },
     ),
   );
+  const widget = normalizeWidget(raw?.widget);
+  return widget ? { ...raw, widget } : raw;
 }
 
-export function executeLivePanelAction(
+export async function executeLivePanelAction(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   actionId: string,
   body: LivePanelActionExecuteRequest = {},
 ): Promise<LivePanelActionExecuteResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.POST(
       "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute",
       {
@@ -161,6 +172,8 @@ export function executeLivePanelAction(
       },
     ),
   );
+  const widget = normalizeWidget(raw?.widget);
+  return widget ? { ...raw, widget } : raw;
 }
 
 export async function listLivePanelShares(

@@ -54,6 +54,7 @@ import { livePanelsMessages as lm } from "./live-panels.messages";
 import {
   isPlainRecord,
   normalizeSkillManifests,
+  safeString,
 } from "./pinned-widget-normalize";
 import {
   deletePinnedWidget,
@@ -619,7 +620,7 @@ function PinnedWidgetCardTile({
   const source = useMemo(() => {
     void themeKey;
     return hostedFragmentDocument(
-      widget.html_fragment,
+      safeString(widget.html_fragment),
       currentFragmentTheme(),
       appFontFaces(),
     );
@@ -1059,10 +1060,10 @@ function PinnedWidgetCardTile({
                 "inline-flex items-baseline gap-1 rounded-md border px-2 py-0.5 text-[11px] tabular-nums",
                 metricToneClasses(metric.tone),
               )}
-              key={`${metric.label}-${idx}`}
+              key={`${safeString(metric.label)}-${idx}`}
             >
-              <span className="opacity-80">{metric.label}</span>
-              <span className="font-semibold">{metric.value}</span>
+              <span className="opacity-80">{safeString(metric.label)}</span>
+              <span className="font-semibold">{safeString(metric.value)}</span>
             </span>
           ))}
         </div>
@@ -1076,8 +1077,8 @@ function PinnedWidgetCardTile({
           className="my-0"
           fullWidth
           source={source}
-          title={widget.title}
-          widgetHtml={widget.html_fragment}
+          title={safeString(widget.title)}
+          widgetHtml={safeString(widget.html_fragment)}
         />
       </div>
 

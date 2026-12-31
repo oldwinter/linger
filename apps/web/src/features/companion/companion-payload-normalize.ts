@@ -25,6 +25,16 @@ export function requirePlainRecord(value: unknown): Record<string, unknown> {
   return value;
 }
 
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+}
+
+function finiteNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
 export function normalizeConflict(
   value: unknown,
 ): CompanionSyncConflict | null {
@@ -33,9 +43,14 @@ export function normalizeConflict(
   if (!id) return null;
   return {
     ...value,
+    base_content: safeString(value.base_content),
     conflict_path: safeString(value.conflict_path),
     created_at: safeString(value.created_at),
     id,
+    local_content: safeString(value.local_content),
+    remote_content: safeString(value.remote_content),
+    remote_device_id: safeString(value.remote_device_id),
+    resolution: safeString(value.resolution),
     source_path: safeString(value.source_path),
     status: safeString(value.status),
     title: safeString(value.title),
@@ -59,11 +74,16 @@ export function normalizeSnapshot(
   if (!id) return null;
   return {
     ...value,
+    commit_id: safeString(value.commit_id),
     created_at: safeString(value.created_at),
+    device_id: safeString(value.device_id),
+    file_count: finiteNumber(value.file_count, 0),
+    head_commit_id: safeString(value.head_commit_id),
     id,
     kind: safeString(value.kind),
     source: safeString(value.source),
     summary: safeString(value.summary),
+    total_bytes: finiteNumber(value.total_bytes, 0),
   } as unknown as CompanionSnapshotSummary;
 }
 
@@ -81,12 +101,10 @@ export function normalizeRollback(value: unknown): CompanionRollbackResponse {
   const record = requirePlainRecord(value);
   return {
     ...record,
+    commit_id: safeString(record.commit_id),
     pre_rollback_snapshot_id: safeString(record.pre_rollback_snapshot_id),
-    restored_files:
-      typeof record.restored_files === "number" &&
-      Number.isFinite(record.restored_files)
-        ? record.restored_files
-        : 0,
+    restored_files: finiteNumber(record.restored_files, 0),
+    snapshot_id: safeString(record.snapshot_id),
   } as unknown as CompanionRollbackResponse;
 }
 
@@ -94,8 +112,12 @@ export function normalizeRelay(value: unknown): CompanionRelayStatus | null {
   if (!isPlainRecord(value)) return null;
   return {
     ...value,
+    lan_addresses: stringArray(value.lan_addresses),
+    manual_virtual_net_hosts: stringArray(value.manual_virtual_net_hosts),
     relay_url: safeString(value.relay_url),
+    spki_pins: stringArray(value.spki_pins),
     static_public_key: safeString(value.static_public_key),
+    tailscale_addresses: stringArray(value.tailscale_addresses),
   } as unknown as CompanionRelayStatus;
 }
 
@@ -135,6 +157,7 @@ export function normalizePairedPhones(items: unknown): SafePairedPhone[] {
 export interface SafeRecoveryPhrase {
   readonly mnemonic: string;
   readonly vault_id: string;
+  readonly verify_tag: string;
 }
 
 export function normalizeRecoveryPhrase(value: unknown): SafeRecoveryPhrase {
@@ -144,5 +167,6 @@ export function normalizeRecoveryPhrase(value: unknown): SafeRecoveryPhrase {
   return {
     mnemonic,
     vault_id: safeString(record.vault_id),
+    verify_tag: safeString(record.verify_tag),
   };
 }

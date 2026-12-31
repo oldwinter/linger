@@ -15,7 +15,6 @@ import {
 } from "@/features/teamhub/teamhub-client";
 
 import {
-  isPlainRecord,
   normalizeWidget,
   normalizeWidgetList,
 } from "./pinned-widget-normalize";
@@ -86,17 +85,23 @@ export function pinnedWidgetsQueryOptions(
   });
 }
 
-export function createPinnedWidget(
+export async function createPinnedWidget(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   body: CreatePinnedWidgetRequest,
 ): Promise<PinnedWidget> {
-  return teamHubData(
-    client.api.POST("/v0/tenants/{tenantId}/pinned-widgets", {
-      params: { path: { tenantId } },
-      body,
-    }),
+  const created = normalizeWidget(
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/pinned-widgets", {
+        params: { path: { tenantId } },
+        body,
+      }),
+    ),
   );
+  if (!created) {
+    throw new Error("Pinned widget creation returned no payload.");
+  }
+  return created;
 }
 
 export async function updatePinnedWidget(
@@ -184,18 +189,18 @@ export function upsertPinnedWidgetInCache(
   tenantId: string,
   widget: PinnedWidget,
 ): void {
+  const safeWidget = normalizeWidget(widget);
+  if (!safeWidget) return;
   queryClient.setQueryData<PinnedWidgetListResponse>(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
-      const prevItems = Array.isArray(current?.items)
-        ? current.items.filter((entry): entry is PinnedWidget =>
-            isPlainRecord(entry),
-          )
-        : [];
-      const exists = prevItems.some((item) => item.id === widget.id);
+      const prevItems = normalizeWidgetList(current?.items);
+      const exists = prevItems.some((item) => item.id === safeWidget.id);
       const nextItems = exists
-        ? prevItems.map((item) => (item.id === widget.id ? widget : item))
-        : [widget, ...prevItems];
+        ? prevItems.map((item) =>
+            item.id === safeWidget.id ? safeWidget : item,
+          )
+        : [safeWidget, ...prevItems];
       const desktopPinnedCount = nextItems.filter(
         (item) => item.desktop_pinned,
       ).length;
@@ -219,12 +224,7 @@ export function removePinnedWidgetFromCache(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
       if (!current) return current;
-      const prevItems = Array.isArray(current.items)
-        ? current.items.filter(
-            (entry): entry is PinnedWidget =>
-              Boolean(entry) && typeof entry === "object",
-          )
-        : [];
+      const prevItems = normalizeWidgetList(current.items);
       const nextItems = prevItems.filter((item) => item.id !== widgetId);
       return {
         ...current,

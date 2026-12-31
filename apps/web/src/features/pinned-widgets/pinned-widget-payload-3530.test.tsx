@@ -12,7 +12,13 @@ import { LivePanelCard } from "./live-panel-card";
 import { LivePanelShareDialog } from "./live-panel-share-dialog";
 import { LivePanelsSidebarTab } from "./live-panels-sidebar-tab";
 import type { LivePanelSpec } from "./live-panels-api";
-import type { PinnedWidget } from "./pinned-widgets-api";
+import {
+  createPinnedWidget,
+  pinnedWidgetsQueryKey,
+  upsertPinnedWidgetInCache,
+  type PinnedWidget,
+  type PinnedWidgetListResponse,
+} from "./pinned-widgets-api";
 import { PinnedWidgetsPage } from "./pinned-widgets-page";
 import { SharedLivePanelPage } from "./shared-live-panel-page";
 import TearOffCard, { setTearOffPreviewDelayMsForTest } from "./tear-off-card";
@@ -423,6 +429,243 @@ describe("pinned widget malformed payloads (#3530)", () => {
     );
 
     expect(screen.getByTestId("live-panel-card-lp_1")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("renders deep live panel blocks with malformed habit, chart, action, and todo fields", () => {
+    const widget = makeLiveWidget({
+      panel_spec: {
+        blocks: [
+          {
+            habits: [
+              null,
+              [],
+              {
+                best_streak: 2,
+                current_today: 1,
+                history: [{ completed: true, date: "2026-12-20", value: 1 }],
+                id: "h1",
+                name: { bad: 1 },
+                streak_days: 2,
+                target_per_day: 1,
+                unit: { bad: 2 },
+              },
+            ],
+            id: "blk-habit",
+            kind: "habit_tracker",
+            title: "Habits",
+          },
+          {
+            chart_type: "table",
+            id: "blk-chart",
+            kind: "chart",
+            points: [
+              null,
+              {
+                category: { bad: 1 },
+                label: { bad: 2 },
+                note: { bad: 3 },
+                value: 12,
+              },
+              {
+                category: "Ops",
+                label: "Tue",
+                note: "steady",
+                value: 18,
+              },
+            ],
+            title: "Trend",
+            unit: { bad: 4 },
+          },
+          {
+            actions: [
+              null,
+              {
+                action_kind: "refresh_panel",
+                description: { bad: 2 },
+                id: "a1",
+                label: { bad: 1 },
+                safety_level: "read_only",
+              },
+            ],
+            id: "blk-action",
+            kind: "action_bar",
+            title: "Actions",
+          },
+          {
+            id: "blk-todo",
+            items: [
+              null,
+              {
+                done: false,
+                due_label: { bad: 2 },
+                id: "t1",
+                priority: "high",
+                text: { bad: 1 },
+              },
+            ],
+            kind: "todo_list",
+            title: "Todos",
+          },
+        ],
+        subtitle: "Deep check",
+        template_kind: "custom",
+        version: 1,
+      } as unknown as LivePanelSpec,
+    });
+
+    render(
+      providers(
+        createTestTeamHubRuntime(),
+        <LivePanelCard
+          rooms={[]}
+          routines={[]}
+          skills={[]}
+          tenantId="tenant-1"
+          widget={widget}
+        />,
+      ),
+    );
+
+    expect(screen.getByTestId("live-panel-block-blk-habit")).toBeTruthy();
+    expect(screen.getByTestId("live-panel-block-blk-chart")).toBeTruthy();
+    expect(screen.getByTestId("live-panel-block-blk-action")).toBeTruthy();
+    expect(screen.getByTestId("live-panel-block-blk-todo")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("renders block reply popover cleanly when reply prompt and answer are objects", () => {
+    const widget = makeLiveWidget({
+      panel_spec: {
+        blocks: [
+          {
+            body: "Daily notes",
+            id: "blk-note",
+            kind: "markdown_note",
+            replies: [
+              null,
+              [],
+              {
+                answer: { bad: 2 },
+                assistant_source: "structured",
+                created_at: { bad: 3 },
+                id: "r1",
+                mode: "answer",
+                prompt: { bad: 1 },
+              },
+            ],
+            title: { bad: 4 },
+          },
+        ],
+        subtitle: "Replies",
+        template_kind: "custom",
+        version: 1,
+      } as unknown as LivePanelSpec,
+    });
+
+    render(
+      providers(
+        createTestTeamHubRuntime(),
+        <LivePanelCard
+          rooms={[]}
+          routines={[]}
+          skills={[]}
+          tenantId="tenant-1"
+          widget={widget}
+        />,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("live-panel-reply-trigger-blk-note"));
+    expect(screen.getByTestId("live-panel-block-reply-blk-note")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("normalizes createPinnedWidget and upsertPinnedWidgetInCache payloads before PinnedWidgetsPage renders", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const queryClient = createQueryClient();
+
+    runtime.server
+      .on("POST", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+        created_at: "2026-12-20T09:00:00Z",
+        desktop_pinned: false,
+        html_fragment: null,
+        id: "created-raw",
+        owner_actor_id: "actor-1",
+        size_preset: "medium",
+        source_message_id: "msg-1",
+        source_room_id: "room-1",
+        summary_json: {
+          headline: { bad: 3 },
+          metrics: [null, { label: { bad: 1 }, value: { bad: 2 } }],
+        },
+        tenant_id: tenantId,
+        title: { bad: 4 },
+        updated_at: "2026-12-20T09:00:00Z",
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({ items: [] }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({ items: [] }));
+
+    const created = await createPinnedWidget(runtime.client, tenantId, {
+      html_fragment: "<div>ok</div>",
+      source_message_id: "msg-1",
+      source_room_id: "room-1",
+      title: "Draft",
+    });
+    expect(created.html_fragment).toBe("");
+    expect(created.title).toBe("");
+
+    upsertPinnedWidgetInCache(queryClient, tenantId, created);
+    upsertPinnedWidgetInCache(
+      queryClient,
+      tenantId,
+      makeWidget({
+        html_fragment: { bad: 1 } as unknown as string,
+        id: "direct-raw-cache",
+        summary_json: {
+          metrics: [{ label: { bad: 1 }, value: { bad: 2 } }],
+        } as never,
+        title: { bad: 2 } as unknown as string,
+      }),
+    );
+
+    const cached = queryClient.getQueryData<PinnedWidgetListResponse>(
+      pinnedWidgetsQueryKey(tenantId),
+    );
+    expect(cached?.items.map((item) => item.id)).toEqual([
+      "direct-raw-cache",
+      "created-raw",
+    ]);
+    for (const item of cached?.items ?? []) {
+      expect(typeof item.html_fragment).toBe("string");
+      expect(typeof item.title).toBe("string");
+      for (const metric of item.summary_json?.metrics ?? []) {
+        expect(typeof metric.label).toBe("string");
+        expect(typeof metric.value).toBe("string");
+      }
+    }
+
+    render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Pinned live cards")).toBeTruthy();
     expect(document.body.textContent).not.toContain("[object Object]");
   });
 });
