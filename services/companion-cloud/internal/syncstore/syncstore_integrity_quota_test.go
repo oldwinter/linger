@@ -147,7 +147,7 @@ func registerUserAndVault(t *testing.T, env *syncTestEnv, tag string) (*auth.Aut
 		t.Fatalf("register %s: %v", email, err)
 	}
 	vaultID := fmt.Sprintf("vault_%s_%s", tag, randSuffix[:12])
-	if _, err := env.syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := env.syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		HeaderVersion:        1,
 		WrappedVMKPassphrase: "wrapped-pass",
 		WrappedVMKRecovery:   "wrapped-rec",
@@ -157,6 +157,10 @@ func registerUserAndVault(t *testing.T, env *syncTestEnv, tag string) (*auth.Aut
 	}
 	return reg, vaultID
 }
+
+// defaultTestVaultHeaderBytes matches the persisted byte length of the header
+// written by registerUserAndVault ("{}" + "wrapped-pass" + "wrapped-rec" + "key-check").
+const defaultTestVaultHeaderBytes int64 = 2 + 12 + 11 + 9
 
 func warmDBPool(ctx context.Context, db *storage.DB, conns int) {
 	if db.Driver() != storage.DriverPostgres {
@@ -204,7 +208,10 @@ func countFilesUnder(t *testing.T, dir string) []string {
 
 func totalUserStorageBytes(t *testing.T, ctx context.Context, db *storage.DB, userID string) int64 {
 	t.Helper()
-	var blobBytes, commitBytes, snapBytes int64
+	var vaultBytes, blobBytes, commitBytes, snapBytes int64
+	if err := db.QueryRow(ctx, vaultHeaderBytesQuery(db.Driver()), userID).Scan(&vaultBytes); err != nil {
+		t.Fatalf("sum sync_vaults: %v", err)
+	}
 	if err := db.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blobs WHERE user_id = ?`, userID).Scan(&blobBytes); err != nil {
 		t.Fatalf("sum sync_blobs: %v", err)
 	}
@@ -219,7 +226,7 @@ func totalUserStorageBytes(t *testing.T, ctx context.Context, db *storage.DB, us
 	if err := db.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM sync_snapshots WHERE user_id = ?`, userID).Scan(&snapBytes); err != nil {
 		t.Fatalf("sum sync_snapshots: %v", err)
 	}
-	return blobBytes + commitBytes + snapBytes
+	return vaultBytes + blobBytes + commitBytes + snapBytes
 }
 
 func TestPutBlob4A_ConcurrentOverwriteConflictAndIdempotentDedup(t *testing.T) {
@@ -413,14 +420,14 @@ func TestPutBlob4A_ConcurrentOverwriteConflictAndIdempotentDedup(t *testing.T) {
 			if len(vaultFiles) != 1 {
 				t.Fatalf("expected 1 blob file (unused duplicate attempt cleaned up), found %d: %v", len(vaultFiles), vaultFiles)
 			}
-			if used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID); used != int64(len(payload)) {
-				t.Fatalf("storage usage = %d, want %d", used, len(payload))
+			if used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID); used != defaultTestVaultHeaderBytes+int64(len(payload)) {
+				t.Fatalf("storage usage = %d, want %d", used, defaultTestVaultHeaderBytes+int64(len(payload)))
 			}
 		})
 	})
 
 	// Retry at 100% quota must deduplicate identical bytes and return ErrBlobConflict for mismatched bytes.
-	forEachSyncBackend(t, 68, func(t *testing.T, env *syncTestEnv) {
+	forEachSyncBackend(t, defaultTestVaultHeaderBytes+68, func(t *testing.T, env *syncTestEnv) {
 		ctx := context.Background()
 		reg, vaultID := registerUserAndVault(t, env, "4a_full_quota")
 		payload := bytes.Repeat([]byte("Q"), 68)
@@ -446,7 +453,7 @@ func TestPutBlob4A_ConcurrentOverwriteConflictAndIdempotentDedup(t *testing.T) {
 }
 
 func TestPutBlob4B_QuotaRollbackNeverDeletesCommittedBlob(t *testing.T) {
-	forEachSyncBackend(t, 100, func(t *testing.T, env *syncTestEnv) {
+	forEachSyncBackend(t, defaultTestVaultHeaderBytes+100, func(t *testing.T, env *syncTestEnv) {
 		ctx := context.Background()
 
 		t.Run("quota_rollback_preserves_concurrent_committed_blob", func(t *testing.T) {
@@ -600,7 +607,7 @@ func TestPutBlob4B_QuotaRollbackNeverDeletesCommittedBlob(t *testing.T) {
 }
 
 func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
-	forEachSyncBackend(t, 100, func(t *testing.T, env *syncTestEnv) {
+	forEachSyncBackend(t, defaultTestVaultHeaderBytes+100, func(t *testing.T, env *syncTestEnv) {
 		ctx := context.Background()
 		warmDBPool(ctx, env.db, 16)
 
@@ -620,7 +627,7 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 					<-start
 					_, err := env.syncSvc.CreateSnapshot(ctx, reg.User.ID, config.PlanFree, vaultID, CreateSnapshotRequest{
 						ServerSeq:          int64(idx + 1),
-						CommitID:           fmt.Sprintf("cmt_snap_%d", idx),
+						CommitID:           fmt.Sprintf("cmt_snap_%02d", idx),
 						ManifestCiphertext: strings.Repeat("M", 60),
 					})
 					switch {
@@ -636,9 +643,10 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 			close(start)
 			wg.Wait()
 
+			wantUsed := defaultTestVaultHeaderBytes + int64(len("cmt_snap_00")+60)
 			used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID)
-			if succeeded.Load() != 1 || quotaErrs.Load() != workers-1 || used != 60 {
-				t.Fatalf("CreateSnapshot race: succeeded=%d quotaErrs=%d used=%d (want 1/%d/60)", succeeded.Load(), quotaErrs.Load(), used, workers-1)
+			if succeeded.Load() != 1 || quotaErrs.Load() != workers-1 || used != wantUsed {
+				t.Fatalf("CreateSnapshot race: succeeded=%d quotaErrs=%d used=%d (want 1/%d/%d)", succeeded.Load(), quotaErrs.Load(), used, workers-1, wantUsed)
 			}
 		})
 
@@ -671,15 +679,43 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 			close(start)
 			wg.Wait()
 
+			wantUsed := defaultTestVaultHeaderBytes + 60
 			used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID)
-			if succeeded.Load() != 1 || quotaErrs.Load() != workers-1 || used != 60 {
-				t.Fatalf("PutBlob race: succeeded=%d quotaErrs=%d used=%d (want 1/%d/60)", succeeded.Load(), quotaErrs.Load(), used, workers-1)
+			if succeeded.Load() != 1 || quotaErrs.Load() != workers-1 || used != wantUsed {
+				t.Fatalf("PutBlob race: succeeded=%d quotaErrs=%d used=%d (want 1/%d/%d)", succeeded.Load(), quotaErrs.Load(), used, workers-1, wantUsed)
 			}
 			vaultFiles := countFilesUnder(t, filepath.Join(env.blobRoot, "sync-blobs", userStorageScope(reg.User.ID), vaultID))
 			if len(vaultFiles) != 1 {
 				t.Fatalf("expected exactly 1 committed blob file (all rejected attempt keys cleaned up), found %d: %v", len(vaultFiles), vaultFiles)
 			}
 		})
+
+		t.Run("append_commit_with_snapshot_meta_bills_both_rows", func(t *testing.T) {
+			reg, vaultID := registerUserAndVault(t, env, "4c_cmt_snapmeta")
+			// Commit ciphertext (10B) + blob_refs ("[]", 2B) + device_id + commit_id + snapshot_meta (50B)
+			// PLUS sync_snapshots row exceeds the remaining 100B quota!
+			meta := json.RawMessage(`{"note":"` + strings.Repeat("S", 39) + `"}`) // 50 bytes
+			_, _, err := env.syncSvc.AppendCommit(ctx, reg.User.ID, config.PlanFree, reg.Device.ID, vaultID, AppendCommitRequest{
+				ExpectedParentCommitID: "",
+				CommitID:               "cmt_meta_over",
+				CiphertextCommit:       strings.Repeat("A", 10),
+				SnapshotMeta:           meta,
+			})
+			if !errors.Is(err, ErrStorageQuotaExceeded) {
+				t.Fatalf("expected ErrStorageQuotaExceeded when commit+snapshot_meta exceeds quota, got %v", err)
+			}
+			if used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID); used != defaultTestVaultHeaderBytes {
+				t.Fatalf("usage after rejected commit = %d, want %d", used, defaultTestVaultHeaderBytes)
+			}
+		})
+	})
+
+	// Multi-vault AppendCommit concurrency: 10 vault headers (34B + 9*4B = 70B) + 140B headroom = 210B quota;
+	// each commit (~95B including device_id + commit_id) fits once, never twice.
+	forEachSyncBackend(t, defaultTestVaultHeaderBytes+9*4+140, func(t *testing.T, env *syncTestEnv) {
+		ctx := context.Background()
+		warmDBPool(ctx, env.db, 16)
+		const quotaLimit = defaultTestVaultHeaderBytes + 9*4 + 140
 
 		t.Run("concurrent_append_commit_multi_vault", func(t *testing.T) {
 			reg, vault0 := registerUserAndVault(t, env, "4c_cmt")
@@ -688,7 +724,7 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 			vaults[0] = vault0
 			for i := 1; i < workers; i++ {
 				vid := fmt.Sprintf("%s_extra_%d", vault0, i)
-				if _, err := env.syncSvc.PutHeader(ctx, reg.User.ID, vid, VaultHeaderRequest{
+				if _, err := env.syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vid, VaultHeaderRequest{
 					WrappedVMKPassphrase: "w",
 					KeyCheck:             "k",
 				}); err != nil {
@@ -727,39 +763,22 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 			wg.Wait()
 
 			used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID)
-			if succeeded.Load() != 1 || quotaErrs.Load() != workers-1 || used > 100 {
-				t.Fatalf("AppendCommit race: succeeded=%d quotaErrs=%d used=%d (want 1/%d and <=100)", succeeded.Load(), quotaErrs.Load(), used, workers-1)
-			}
-		})
-
-		t.Run("append_commit_with_snapshot_meta_bills_both_rows", func(t *testing.T) {
-			reg, vaultID := registerUserAndVault(t, env, "4c_cmt_snapmeta")
-			// Commit ciphertext (10B) + blob_refs ("[]", 2B) + snapshot_meta (50B) = 62B for sync_commits
-			// PLUS 50B for sync_snapshots = 112B > 100B quota!
-			meta := json.RawMessage(`{"note":"` + strings.Repeat("S", 39) + `"}`) // 50 bytes
-			_, _, err := env.syncSvc.AppendCommit(ctx, reg.User.ID, config.PlanFree, reg.Device.ID, vaultID, AppendCommitRequest{
-				ExpectedParentCommitID: "",
-				CommitID:               "cmt_meta_over",
-				CiphertextCommit:       strings.Repeat("A", 10),
-				SnapshotMeta:           meta,
-			})
-			if !errors.Is(err, ErrStorageQuotaExceeded) {
-				t.Fatalf("expected ErrStorageQuotaExceeded when commit+snapshot_meta exceeds 100B quota, got %v", err)
-			}
-			if used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID); used != 0 {
-				t.Fatalf("usage after rejected commit = %d, want 0", used)
+			if succeeded.Load() != 1 || quotaErrs.Load() != workers-1 || used > quotaLimit {
+				t.Fatalf("AppendCommit race: succeeded=%d quotaErrs=%d used=%d (want 1/%d and <=%d)", succeeded.Load(), quotaErrs.Load(), used, workers-1, quotaLimit)
 			}
 		})
 	})
 
 	// Mixed concurrent PutBlob + CreateSnapshot + AppendCommit across multiple vaults of the same user.
-	forEachSyncBackend(t, 150, func(t *testing.T, env *syncTestEnv) {
+	const mixedHeaderBytes = defaultTestVaultHeaderBytes + 4
+	const mixedQuota = mixedHeaderBytes + 150
+	forEachSyncBackend(t, mixedQuota, func(t *testing.T, env *syncTestEnv) {
 		ctx := context.Background()
 		warmDBPool(ctx, env.db, 20)
 
 		reg, vaultA := registerUserAndVault(t, env, "4c_mixed")
 		vaultB := vaultA + "_b"
-		if _, err := env.syncSvc.PutHeader(ctx, reg.User.ID, vaultB, VaultHeaderRequest{
+		if _, err := env.syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultB, VaultHeaderRequest{
 			WrappedVMKPassphrase: "w",
 			KeyCheck:             "k",
 		}); err != nil {
@@ -813,7 +832,7 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 				_, _, err := env.syncSvc.AppendCommit(ctx, reg.User.ID, config.PlanFree, reg.Device.ID, targetVault, AppendCommitRequest{
 					ExpectedParentCommitID: "",
 					CommitID:               fmt.Sprintf("mix_cmt_%d", idx),
-					CiphertextCommit:       strings.Repeat("K", 48), // +2B "[]" = 50B
+					CiphertextCommit:       strings.Repeat("K", 48), // +2B "[]" + ids
 				})
 				var conflict *CommitConflictError
 				switch {
@@ -829,11 +848,11 @@ func TestQuota4C_ConcurrentSerializationStrictEnforcement(t *testing.T) {
 		wg.Wait()
 
 		used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID)
-		if used > 150 {
-			t.Fatalf("mixed concurrent writers bypassed 150B quota: used=%d (blobOK=%d snapOK=%d commitOK=%d)", used, blobOK.Load(), snapOK.Load(), commitOK.Load())
+		if used > mixedQuota {
+			t.Fatalf("mixed concurrent writers bypassed %dB quota: used=%d (blobOK=%d snapOK=%d commitOK=%d)", mixedQuota, used, blobOK.Load(), snapOK.Load(), commitOK.Load())
 		}
-		if used == 0 {
-			t.Fatal("expected at least one mixed concurrent writer to succeed")
+		if used <= mixedHeaderBytes {
+			t.Fatalf("expected at least one mixed concurrent writer to succeed beyond %dB headers, got used=%d", mixedHeaderBytes, used)
 		}
 		userBlobFiles := countFilesUnder(t, filepath.Join(env.blobRoot, "sync-blobs", userStorageScope(reg.User.ID)))
 		if int32(len(userBlobFiles)) != blobOK.Load() {
