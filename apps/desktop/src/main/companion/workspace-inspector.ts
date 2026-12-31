@@ -13,6 +13,7 @@ import {
 import { hasControlChars } from "../navigation.js";
 import {
   isDisallowedWindowsWorkspaceRoot,
+  isProtectedHomeWorkspacePath,
   normalizeWorkspacePath,
 } from "../workspace-grants.js";
 import {
@@ -380,52 +381,49 @@ function tryRealpath(p: string): string {
 
 export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
   const trimmed = dirReal.trim();
-  if (!trimmed || hasControlChars(dirReal)) return true;
-  // Reject device, UNC, ADS, drive-relative, and disallowed Windows roots first.
-  if (isDisallowedWindowsWorkspaceRoot(trimmed)) return true;
-
-  // Reject sensitive credential directories and .git on both the requested path
-  // (e.g. ~/.config/gh symlinked to a dotfiles checkout) and its resolved realpath.
-  if (hasSensitiveDirectorySegment(trimmed)) return true;
-
-  const rawTmpDir = os.tmpdir();
-  const tmpReal = normalizeWorkspacePath(
-    tryRealpath(rawTmpDir),
-    process.platform,
-  );
-  const allowedTempBasesLower = [
-    tmpReal.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase(),
-    rawTmpDir.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase(),
-  ];
-
-  // Check raw POSIX-style system paths before path.resolve can prepend a drive
-  // letter on Windows, so `/etc` and `/var` stay blocked on every platform.
   if (
-    trimmed.startsWith("/") &&
-    !trimmed.startsWith("//") &&
-    isDisallowedPosixSystemPath(trimmed, allowedTempBasesLower)
+    !trimmed ||
+    hasControlChars(dirReal) ||
+    isDisallowedWindowsWorkspaceRoot(trimmed) ||
+    hasSensitiveDirectorySegment(trimmed) ||
+    isProtectedHomeWorkspacePath(trimmed)
   ) {
     return true;
   }
-
+  const rawTmp = os.tmpdir();
+  const tmpReal = normalizeWorkspacePath(tryRealpath(rawTmp), process.platform);
+  const tempBases = [tmpReal, rawTmp].map((p) =>
+    p.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase(),
+  );
+  if (
+    trimmed.startsWith("/") &&
+    !trimmed.startsWith("//") &&
+    isDisallowedPosixSystemPath(trimmed, tempBases)
+  ) {
+    return true;
+  }
   const resolvedRaw = tryRealpath(trimmed);
-  if (isDisallowedWindowsWorkspaceRoot(resolvedRaw)) return true;
   const normalized = normalizeWorkspacePath(resolvedRaw, process.platform);
-  if (isDisallowedWindowsWorkspaceRoot(normalized)) return true;
-  const parsedRoot = path.parse(normalized).root;
-  if (normalized === parsedRoot) return true;
-
-  const fold = (value: string) =>
-    isCaseInsensitivePlatform(process.platform) ? value.toLowerCase() : value;
+  if (
+    isDisallowedWindowsWorkspaceRoot(resolvedRaw) ||
+    isDisallowedWindowsWorkspaceRoot(normalized) ||
+    normalized === path.parse(normalized).root
+  ) {
+    return true;
+  }
+  const fold = (v: string) =>
+    isCaseInsensitivePlatform(process.platform) ? v.toLowerCase() : v;
   const homeReal = normalizeWorkspacePath(
     tryRealpath(os.homedir()),
     process.platform,
   );
-  if (fold(normalized) === fold(homeReal)) return true;
-  if (fold(normalized) === fold(tmpReal)) return true;
-
-  if (hasSensitiveDirectorySegment(normalized)) return true;
-  return isDisallowedPosixSystemPath(normalized, allowedTempBasesLower);
+  return (
+    fold(normalized) === fold(homeReal) ||
+    fold(normalized) === fold(tmpReal) ||
+    hasSensitiveDirectorySegment(normalized) ||
+    isProtectedHomeWorkspacePath(normalized, { homeDir: homeReal }) ||
+    isDisallowedPosixSystemPath(normalized, tempBases)
+  );
 }
 
 export async function discoverWorkspaceRoots(options: {

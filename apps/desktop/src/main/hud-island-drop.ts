@@ -11,6 +11,8 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  canonicalizeSegmentForSecurityCheck,
+  hasWindowsAdsPath,
   isHardlinkedRegularFile,
   isValidOpenedRegularFileIdentity,
   isValidPreOpenRegularFileIdentity,
@@ -34,6 +36,9 @@ const BLOCKED_DROP_BASENAMES = new Set<string>([
   "..",
   "credential.json",
   "credentials.json",
+  "owner.json",
+  "user.env",
+  "private.env",
   ".env",
   ".envrc",
   ".netrc",
@@ -96,7 +101,8 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
 };
 
 function isSensitiveDropFilename(filename: string): boolean {
-  const lower = filename.toLowerCase();
+  const canonical = canonicalizeSegmentForSecurityCheck(filename);
+  const lower = canonical.toLowerCase();
   if (!lower || BLOCKED_DROP_BASENAMES.has(lower)) return true;
   if (lower.startsWith(".env.")) return true;
   const ext = path.extname(lower);
@@ -199,6 +205,27 @@ export type DropFileValidationResult =
       readonly reason: "unsafe_path" | "too_large" | "unreadable";
     };
 
+function canonicalizePathSegmentsForCompare(
+  normalized: string,
+  platform: NodeJS.Platform,
+): string {
+  const slashNormalized = normalized.replace(/\\/gu, "/");
+  const hasLeadingSlash = slashNormalized.startsWith("/");
+  const parts = slashNormalized.split("/");
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.length === 0) continue;
+    if (i === 0 && platform === "win32" && /^[A-Za-z]:$/u.test(part)) {
+      out.push(part);
+      continue;
+    }
+    const cleaned = canonicalizeSegmentForSecurityCheck(part);
+    if (cleaned.length > 0) out.push(cleaned);
+  }
+  return `${hasLeadingSlash ? "/" : ""}${out.join("/")}`;
+}
+
 function normalizePathForCompare(
   filePath: string,
   platform: NodeJS.Platform,
@@ -209,9 +236,10 @@ function normalizePathForCompare(
     platform === "win32" && isAbsolutePlatformPath(stripped, "win32")
       ? path.win32.normalize(stripped)
       : path.resolve(stripped);
+  const canonical = canonicalizePathSegmentsForCompare(normalized, platform);
   return isCaseInsensitivePlatform(platform)
-    ? normalized.toLowerCase()
-    : normalized;
+    ? canonical.toLowerCase()
+    : canonical;
 }
 
 function isInsideOrEqual(
@@ -222,8 +250,7 @@ function isInsideOrEqual(
   const normCandidate = normalizePathForCompare(candidate, platform);
   const normRoot = normalizePathForCompare(blockedRoot, platform);
   if (normCandidate === normRoot) return true;
-  const sep = platform === "win32" ? path.win32.sep : path.sep;
-  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  const prefix = normRoot.endsWith("/") ? normRoot : `${normRoot}/`;
   return normCandidate.startsWith(prefix);
 }
 
@@ -246,12 +273,18 @@ export function validateDropFilePath(
   const maxBytes = options.maxBytes ?? MAX_DROP_FILE_BYTES;
   const homeDir = options.homeDir ?? os.homedir();
 
+  const isAbsoluteForHost =
+    process.platform === "win32"
+      ? isAbsolutePlatformPath(filePath, "win32")
+      : path.isAbsolute(filePath);
   if (
     typeof filePath !== "string" ||
     filePath.length === 0 ||
     filePath.includes("\0") ||
-    (platform === "win32" && isWindowsDeviceNamespacePath(filePath)) ||
-    !path.isAbsolute(filePath)
+    (platform === "win32" &&
+      (isWindowsDeviceNamespacePath(filePath) ||
+        hasWindowsAdsPath(filePath, "win32"))) ||
+    !isAbsoluteForHost
   ) {
     return { ok: false, reason: "unsafe_path" };
   }
@@ -283,19 +316,27 @@ export function validateDropFilePath(
   } catch {
     return { ok: false, reason: "unreadable" };
   }
-  if (platform === "win32" && isWindowsDeviceNamespacePath(resolvedPath)) {
+  if (
+    platform === "win32" &&
+    (isWindowsDeviceNamespacePath(resolvedPath) ||
+      hasWindowsAdsPath(resolvedPath, "win32"))
+  ) {
     return { ok: false, reason: "unsafe_path" };
   }
 
   const platformPath = platform === "win32" ? path.win32 : path;
+  const homePath =
+    platform === "win32" && isAbsolutePlatformPath(homeDir, "win32")
+      ? path.win32
+      : path;
   const blockedRoots: string[] = [
     ...HOME_SENSITIVE_SUBPATHS.map((sub) =>
-      path.join(homeDir, ...sub.split("/")),
+      homePath.join(homeDir, ...sub.split("/")),
     ),
-    path.join(homeDir, ".netrc"),
-    path.join(homeDir, ".npmrc"),
-    path.join(homeDir, ".pypirc"),
-    path.join(homeDir, ".git-credentials"),
+    homePath.join(homeDir, ".netrc"),
+    homePath.join(homeDir, ".npmrc"),
+    homePath.join(homeDir, ".pypirc"),
+    homePath.join(homeDir, ".git-credentials"),
     "/Applications/LingerX.app",
     "/System",
     "/etc/shadow",
@@ -344,7 +385,10 @@ export function validateDropFilePath(
   }
 
   const filename = path.basename(resolvedPath);
-  if (isSensitiveDropFilename(filename)) {
+  if (
+    isSensitiveDropFilename(path.basename(filePath)) ||
+    isSensitiveDropFilename(filename)
+  ) {
     return { ok: false, reason: "unsafe_path" };
   }
 

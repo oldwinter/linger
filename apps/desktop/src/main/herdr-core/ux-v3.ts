@@ -40,8 +40,10 @@ import {
 } from "./types.js";
 import {
   hasContainedRegularFile,
+  inspectContainedRegularFileStat,
   readBoundedRegularFileUtf8,
-  withRegularFile,
+  readContainedFilePrefix,
+  withContainedRegularFile,
 } from "./ux-v3-file-io.js";
 
 const execFileAsync = promisify(execFile);
@@ -120,6 +122,7 @@ export interface HerdrCoreArchiveEntry {
 
 interface InternalArchiveRecord extends HerdrCoreArchiveEntry {
   readonly source_path?: string;
+  readonly source_root?: string;
 }
 
 export interface HerdrCoreMutesPinsSnapshot {
@@ -1301,38 +1304,47 @@ export class HerdrCoreUxV3Service {
     const safeLimit = Math.min(200, Math.max(1, limit || 60));
     const page =
       entry.source_path && before !== 0
-        ? await withRegularFile(entry.source_path, async (fh, size) => {
-            const end = Math.min(before ?? size, size);
-            const items: Record<string, unknown>[] = [];
-            let start = 0;
-            let earliest = 0;
-            for await (const { offset, line } of reverseArchiveLines(fh, end)) {
-              if (!line.startsWith("{")) continue;
-              try {
-                const parsed = JSON.parse(line) as Record<string, unknown>;
-                const rawText = extractPastLineText(parsed);
-                if (!rawText) continue;
-                // Only advertise earlier history after seeing an actual extra item.
-                if (items.length === safeLimit) {
-                  start = earliest;
-                  break;
+        ? entry.source_root
+          ? await withContainedRegularFile(
+              entry.source_root,
+              entry.source_path,
+              async (fh, size) => {
+                const end = Math.min(before ?? size, size);
+                const items: Record<string, unknown>[] = [];
+                let start = 0;
+                let earliest = 0;
+                for await (const { offset, line } of reverseArchiveLines(
+                  fh,
+                  end,
+                )) {
+                  if (!line.startsWith("{")) continue;
+                  try {
+                    const parsed = JSON.parse(line) as Record<string, unknown>;
+                    const rawText = extractPastLineText(parsed);
+                    if (!rawText) continue;
+                    // Only advertise earlier history after seeing an actual extra item.
+                    if (items.length === safeLimit) {
+                      start = earliest;
+                      break;
+                    }
+                    earliest = offset;
+                    items.push({
+                      id: `arc.${offset}`,
+                      kind: parsed.type === "user" ? "user" : "assistant",
+                      time:
+                        typeof parsed.timestamp === "string"
+                          ? parsed.timestamp
+                          : entry.archived_at,
+                      text: redactSensitiveText(rawText),
+                    });
+                  } catch {
+                    // Skip malformed JSONL lines without losing the byte boundary.
+                  }
                 }
-                earliest = offset;
-                items.push({
-                  id: `arc.${offset}`,
-                  kind: parsed.type === "user" ? "user" : "assistant",
-                  time:
-                    typeof parsed.timestamp === "string"
-                      ? parsed.timestamp
-                      : entry.archived_at,
-                  text: redactSensitiveText(rawText),
-                });
-              } catch {
-                // Skip malformed JSONL lines without losing the byte boundary.
-              }
-            }
-            return { start, end, items: items.reverse() };
-          })
+                return { start, end, items: items.reverse() };
+              },
+            )
+          : null
         : null;
     if (entry.source_path && before !== 0 && !page) return null;
     const start = page?.start ?? 0;
@@ -1455,7 +1467,9 @@ export class HerdrCoreUxV3Service {
     rootDir: string,
     agent: "claude" | "pi",
   ): Promise<InternalArchiveRecord[]> {
-    const projects = await readdir(rootDir, { withFileTypes: true }).catch(
+    const rootReal = await realpath(rootDir).catch(() => null);
+    if (!rootReal) return [];
+    const projects = await readdir(rootReal, { withFileTypes: true }).catch(
       () => [],
     );
     const candidates: {
@@ -1466,30 +1480,17 @@ export class HerdrCoreUxV3Service {
     }[] = [];
     for (const proj of projects) {
       if (!proj.isDirectory() || proj.isSymbolicLink()) continue;
-      const subDir = path.join(rootDir, proj.name);
-      const files = await readdir(subDir, { withFileTypes: true }).catch(
-        () => [],
-      );
+      const files = await readdir(path.join(rootReal, proj.name), {
+        withFileTypes: true,
+      }).catch(() => []);
       for (const f of files) {
         if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl")) {
           continue;
         }
-        const fullPath = path.join(subDir, f.name);
-        const linfo = await lstat(fullPath).catch(() => null);
-        if (
-          !linfo ||
-          !linfo.isFile() ||
-          linfo.isSymbolicLink() ||
-          isHardlinkedRegularFile(linfo)
-        ) {
-          continue;
-        }
-        candidates.push({
-          fullPath,
-          relPath: path.join(proj.name, f.name),
-          mtimeMs: linfo.mtimeMs,
-          size: linfo.size,
-        });
+        const relPath = path.join(proj.name, f.name);
+        const info = await inspectContainedRegularFileStat(rootReal, relPath);
+        if (!info) continue;
+        candidates.push({ ...info, relPath });
         if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
       }
       if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
@@ -1498,6 +1499,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
+        rootReal,
         c.fullPath,
         c.relPath,
         agent,
@@ -1510,8 +1512,11 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanCodexSessions(): Promise<InternalArchiveRecord[]> {
-    const rootDir = path.join(this.#homeDir, ".codex", "sessions");
-    const years = await readdir(rootDir, { withFileTypes: true }).catch(
+    const rootReal = await realpath(
+      path.join(this.#homeDir, ".codex", "sessions"),
+    ).catch(() => null);
+    if (!rootReal) return [];
+    const years = await readdir(rootReal, { withFileTypes: true }).catch(
       () => [],
     );
     const candidates: {
@@ -1522,20 +1527,20 @@ export class HerdrCoreUxV3Service {
     }[] = [];
     for (const y of years) {
       if (!y.isDirectory() || y.isSymbolicLink()) continue;
-      const months = await readdir(path.join(rootDir, y.name), {
+      const months = await readdir(path.join(rootReal, y.name), {
         withFileTypes: true,
       }).catch(() => []);
       for (const m of months) {
         if (!m.isDirectory() || m.isSymbolicLink()) continue;
-        const days = await readdir(path.join(rootDir, y.name, m.name), {
+        const days = await readdir(path.join(rootReal, y.name, m.name), {
           withFileTypes: true,
         }).catch(() => []);
         for (const d of days) {
           if (!d.isDirectory() || d.isSymbolicLink()) continue;
-          const dayDir = path.join(rootDir, y.name, m.name, d.name);
-          const files = await readdir(dayDir, { withFileTypes: true }).catch(
-            () => [],
-          );
+          const files = await readdir(
+            path.join(rootReal, y.name, m.name, d.name),
+            { withFileTypes: true },
+          ).catch(() => []);
           for (const f of files) {
             if (
               !f.isFile() ||
@@ -1544,22 +1549,13 @@ export class HerdrCoreUxV3Service {
             ) {
               continue;
             }
-            const fullPath = path.join(dayDir, f.name);
-            const linfo = await lstat(fullPath).catch(() => null);
-            if (
-              !linfo ||
-              !linfo.isFile() ||
-              linfo.isSymbolicLink() ||
-              isHardlinkedRegularFile(linfo)
-            ) {
-              continue;
-            }
-            candidates.push({
-              fullPath,
-              relPath: path.join(y.name, m.name, d.name, f.name),
-              mtimeMs: linfo.mtimeMs,
-              size: linfo.size,
-            });
+            const relPath = path.join(y.name, m.name, d.name, f.name);
+            const info = await inspectContainedRegularFileStat(
+              rootReal,
+              relPath,
+            );
+            if (!info) continue;
+            candidates.push({ ...info, relPath });
             if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
           }
           if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
@@ -1572,6 +1568,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
+        rootReal,
         c.fullPath,
         c.relPath,
         "codex",
@@ -1585,8 +1582,11 @@ export class HerdrCoreUxV3Service {
 
   async #scanAgySessions(): Promise<InternalArchiveRecord[]> {
     if (!this.#agyHomeDir) return [];
-    const rootDir = path.join(this.#agyHomeDir, "brain");
-    const convDirs = await readdir(rootDir, { withFileTypes: true }).catch(
+    const rootReal = await realpath(path.join(this.#agyHomeDir, "brain")).catch(
+      () => null,
+    );
+    if (!rootReal) return [];
+    const convDirs = await readdir(rootReal, { withFileTypes: true }).catch(
       () => [],
     );
     const candidates: {
@@ -1603,28 +1603,16 @@ export class HerdrCoreUxV3Service {
         "logs",
         "transcript.jsonl",
       );
-      const fullPath = path.join(rootDir, relPath);
-      const linfo = await lstat(fullPath).catch(() => null);
-      if (
-        !linfo ||
-        !linfo.isFile() ||
-        linfo.isSymbolicLink() ||
-        isHardlinkedRegularFile(linfo)
-      ) {
-        continue;
-      }
-      candidates.push({
-        fullPath,
-        relPath,
-        mtimeMs: linfo.mtimeMs,
-        size: linfo.size,
-      });
+      const info = await inspectContainedRegularFileStat(rootReal, relPath);
+      if (!info) continue;
+      candidates.push({ ...info, relPath });
       if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
     }
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
+        rootReal,
         c.fullPath,
         c.relPath,
         "agy",
@@ -1637,6 +1625,7 @@ export class HerdrCoreUxV3Service {
   }
 
   async #inspectPastCandidate(
+    rootReal: string,
     fullPath: string,
     relPath: string,
     agent: "claude" | "codex" | "pi" | "agy",
@@ -1644,15 +1633,20 @@ export class HerdrCoreUxV3Service {
     size: number,
   ): Promise<InternalArchiveRecord | null> {
     const cached = this.#pastSessionMetaCache.get(fullPath);
-    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    if (
+      cached &&
+      cached.mtimeMs === mtimeMs &&
+      cached.size === size &&
+      cached.record.source_root === rootReal
+    ) {
       this.#putPastMetaLru(fullPath, cached);
       return cached.record;
     }
-    const headBuf = await withRegularFile(fullPath, async (fh, size) => {
-      const buf = Buffer.alloc(Math.min(MAX_PAST_SESSION_PROBE_BYTES, size));
-      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-      return buf.subarray(0, bytesRead);
-    });
+    const headBuf = await readContainedFilePrefix(
+      rootReal,
+      fullPath,
+      MAX_PAST_SESSION_PROBE_BYTES,
+    );
     if (!headBuf) return null;
 
     const meta = extractPastSessionMetadata(agent, relPath, headBuf);
@@ -1686,6 +1680,7 @@ export class HerdrCoreUxV3Service {
       updated_at: mtimeIso,
       read_only: true,
       source_path: fullPath,
+      source_root: rootReal,
     };
     this.#putPastMetaLru(fullPath, { mtimeMs, size, record });
     return record;
@@ -2768,7 +2763,7 @@ export class HerdrCoreUxV3Service {
 function stripInternalArchive(
   rec: InternalArchiveRecord,
 ): HerdrCoreArchiveEntry {
-  const { source_path: _ignored, ...publicFields } = rec;
+  const { source_path: _p, source_root: _r, ...publicFields } = rec;
   return publicFields;
 }
 
