@@ -209,7 +209,7 @@ func isPipedPowerShellExecSink(seg windowsShellSegment) (string, bool) {
 				flagPart, inlineVal, hasColon := strings.Cut(normTok[1:], ":")
 				lowFlag := asciiLowerString(flagPart)
 				switch {
-				case isUnambiguousOptionPrefix(lowFlag, "membername", 2):
+				case isUnambiguousOptionPrefix(lowFlag, "membername", 1):
 					val := inlineVal
 					if !hasColon && i+1 < len(toks) {
 						i++
@@ -290,7 +290,9 @@ func isPowerShellScriptBlockType(typeLow string) bool {
 
 func isPowerShellRunspaceType(typeLow string) bool {
 	switch typeLow {
-	case "powershell", "management.automation.powershell", "system.management.automation.powershell":
+	case "powershell", "management.automation.powershell", "system.management.automation.powershell",
+		"runspacefactory", "runspaces.runspacefactory", "management.automation.runspaces.runspacefactory", "system.management.automation.runspaces.runspacefactory",
+		"initialsessionstate", "runspaces.initialsessionstate", "management.automation.runspaces.initialsessionstate", "system.management.automation.runspaces.initialsessionstate":
 		return true
 	default:
 		return false
@@ -339,6 +341,12 @@ func hasPowerShellDynamicExecPrimitive(raw string) bool {
 	if strings.Contains(low, "::") {
 		if strings.Contains(low, "scriptblock") ||
 			strings.Contains(low, "powershell") ||
+			strings.Contains(low, "runspacefactory") ||
+			strings.Contains(low, "initialsessionstate") ||
+			strings.Contains(low, "visualbasic") ||
+			strings.Contains(low, "interaction") ||
+			strings.Contains(low, "::shell") ||
+			strings.Contains(low, "codedomprovider") ||
 			strings.Contains(low, "process") ||
 			strings.Contains(low, "activator") ||
 			strings.Contains(low, "gettypefromprogid") ||
@@ -358,6 +366,14 @@ func hasPowerShellDynamicExecPrimitive(raw string) bool {
 		strings.Contains(low, "invokecommand") ||
 		strings.Contains(low, "addscript") ||
 		strings.Contains(low, "addcommand") ||
+		strings.Contains(low, "createrunspace") ||
+		strings.Contains(low, "createpipeline") ||
+		strings.Contains(low, "createnestedpipeline") ||
+		strings.Contains(low, "runspacefactory") ||
+		strings.Contains(low, "csharpcodeprovider") ||
+		strings.Contains(low, "vbcodeprovider") ||
+		strings.Contains(low, "codedomprovider") ||
+		strings.Contains(low, "compileassemblyfrom") ||
 		strings.Contains(low, "startinfo") ||
 		strings.Contains(low, "shellexecute") ||
 		strings.Contains(low, "new-object") ||
@@ -366,6 +382,14 @@ func hasPowerShellDynamicExecPrimitive(raw string) bool {
 		strings.Contains(low, "getmember") ||
 		strings.Contains(low, "getconstructor") ||
 		strings.Contains(low, "invokemember") ||
+		strings.Contains(low, "gettypeinfo") ||
+		strings.Contains(low, "declaredmethods") ||
+		strings.Contains(low, "getdeclaredmethod") ||
+		strings.Contains(low, "declaredconstructors") ||
+		strings.Contains(low, "runtimereflectionextensions") ||
+		strings.Contains(low, "introspectionextensions") ||
+		strings.Contains(low, "getruntimemethod") ||
+		strings.Contains(low, "createdelegate") ||
 		strings.Contains(low, "wbemscripting") ||
 		strings.Contains(low, "managementclass") ||
 		strings.Contains(low, "wmiclass") {
@@ -412,7 +436,7 @@ func analyzePowerShellExecCallArgs(argsRaw string, isShellCommand bool, depth in
 	return out
 }
 
-func analyzePowerShellStaticCalls(s, low string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
+func analyzePowerShellStaticCalls(s, low string, dotIdx *psDotMethodIndex, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	var out []*permission.Desktop
 	handled := false
 	for searchFrom := 0; searchFrom < len(low); {
@@ -460,13 +484,31 @@ func analyzePowerShellStaticCalls(s, low string, depth int, allowTailFallback bo
 				}
 			case isPowerShellRunspaceType(typeLow):
 				handled = true
-				if methodLow == "create" || methodLow == "new" || isDynMethod || isQuotedOrExpr {
-					_, _, hasAddScript := findPowerShellDotMethodCall(s, low, "addscript", searchFrom)
-					_, _, hasAddCmd := findPowerShellDotMethodCall(s, low, "addcommand", searchFrom)
+				if strings.Contains(typeLow, "runspacefactory") || strings.Contains(typeLow, "initialsessionstate") {
+					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell RunspaceFactory execution"))
+				} else if methodLow == "create" || methodLow == "new" || isDynMethod || isQuotedOrExpr {
+					hasAddScript := dotIdx.hasMethodAfter("addscript", searchFrom)
+					hasAddCmd := dotIdx.hasMethodAfter("addcommand", searchFrom)
 					if !hasAddScript && !hasAddCmd {
 						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell runspace instantiation"))
 					}
 				}
+			case isPowerShellVisualBasicInteractionType(typeLow):
+				if methodLow == "shell" && hasParen {
+					handled = true
+					closeIdx := findBalancedPowerShellClose(s, openParen, '(', ')')
+					if closeIdx <= openParen {
+						out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell VisualBasic Interaction::Shell call"))
+					} else {
+						out = append(out, analyzePowerShellExecCallArgs(s[openParen+1:closeIdx], false, depth, allowTailFallback)...)
+					}
+				} else if isDynMethod || isQuotedOrExpr || methodLow == "shell" {
+					handled = true
+					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell VisualBasic Interaction static invocation"))
+				}
+			case isPowerShellCodeDomOrCompilerType(typeLow):
+				handled = true
+				out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell CodeDom dynamic compiler instantiation"))
 			case isPowerShellDangerousProcessType(typeLow):
 				if methodLow == "new" {
 					handled = true
@@ -531,9 +573,18 @@ func analyzePowerShellStaticCalls(s, low string, depth int, allowTailFallback bo
 		case methodLow == "new" && hasParen:
 			handled = true
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell type-variable ::new() instantiation"))
-		case methodLow == "createinstance" || methodLow == "gettypefromprogid" || methodLow == "gettypefromclsid" || methodLow == "gettype":
+		case methodLow == "shell" && hasParen:
 			handled = true
-			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell type-variable Activator/COM call"))
+			closeIdx := findBalancedPowerShellClose(s, openParen, '(', ')')
+			if closeIdx <= openParen {
+				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell type-variable ::Shell call"))
+			} else {
+				out = append(out, analyzePowerShellExecCallArgs(s[openParen+1:closeIdx], false, depth, allowTailFallback)...)
+			}
+		case methodLow == "createinstance" || methodLow == "gettypefromprogid" || methodLow == "gettypefromclsid" || methodLow == "gettype" ||
+			methodLow == "createrunspace" || methodLow == "createrunspacepool" || methodLow == "createprovider":
+			handled = true
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell type-variable Activator/COM/Runspace call"))
 		case isQuotedOrExpr:
 			handled = true
 			out = append(out, windowsFailClosedBlockedAppDesktop("quoted PowerShell type-variable static method call"))
@@ -542,24 +593,20 @@ func analyzePowerShellStaticCalls(s, low string, depth int, allowTailFallback bo
 	return out, handled
 }
 
-func analyzePowerShellNewObjectAndCOM(s, low string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
+func analyzePowerShellNewObjectAndCOM(s, low string, dotIdx *psDotMethodIndex, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	var out []*permission.Desktop
 	handled := false
 
 	// Inspect direct `.ShellExecute(...)` calls even across statement splits.
-	for pos := 0; pos < len(low); {
-		openParen, nextFrom, ok := findPowerShellDotMethodCall(s, low, "shellexecute", pos)
-		if !ok {
-			break
-		}
-		pos = nextFrom
+	for _, ci := range dotIdx.byName["shellexecute"] {
+		call := dotIdx.calls[ci]
 		handled = true
-		closeIdx := findBalancedPowerShellClose(s, openParen, '(', ')')
-		if closeIdx <= openParen {
+		closeIdx := findBalancedPowerShellClose(s, call.openParen, '(', ')')
+		if closeIdx <= call.openParen {
 			out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell COM ShellExecute call"))
 			continue
 		}
-		out = append(out, analyzePowerShellExecCallArgs(s[openParen+1:closeIdx], false, depth, allowTailFallback)...)
+		out = append(out, analyzePowerShellExecCallArgs(s[call.openParen+1:closeIdx], false, depth, allowTailFallback)...)
 	}
 
 	if !strings.Contains(low, "new-object") {
@@ -713,155 +760,46 @@ func analyzePowerShellNewObjectAndCOM(s, low string, depth int, allowTailFallbac
 				continue
 			}
 			lowType := asciiLowerString(strings.TrimSpace(foldedType))
-			if isPowerShellDangerousProcessType(lowType) || lowType == "system.management.managementclass" || lowType == "management.managementclass" || lowType == "managementclass" {
+			if isPowerShellDangerousProcessType(lowType) || isPowerShellCodeDomOrCompilerType(lowType) || isPowerShellRunspaceType(lowType) ||
+				lowType == "system.management.managementclass" || lowType == "management.managementclass" || lowType == "managementclass" {
 				handled = true
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell New-Object Process instantiation"))
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell New-Object Process/CodeDom instantiation"))
 			}
 		}
-	}
-	return out, handled
-}
-
-func analyzePowerShellDotExecMethods(s, low string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
-	var out []*permission.Desktop
-	handled := false
-
-	// 1. $ExecutionContext.InvokeCommand.{InvokeScript,NewScriptBlock,ExpandString}
-	for _, meth := range []string{"invokescript", "newscriptblock", "expandstring"} {
-		for pos := 0; pos < len(low); {
-			openParen, nextFrom, ok := findPowerShellDotMethodCall(s, low, meth, pos)
-			if !ok {
-				break
-			}
-			pos = nextFrom
-			handled = true
-			closeIdx := findBalancedPowerShellClose(s, openParen, '(', ')')
-			if closeIdx <= openParen {
-				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell InvokeCommand."+meth+" call"))
-				continue
-			}
-			args := splitPowerShellTopLevelCommas(s[openParen+1 : closeIdx])
-			if len(args) != 1 {
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell InvokeCommand."+meth+" multi-arg call"))
-				continue
-			}
-			out = append(out, analyzePowerShellExecCallArgs(args[0], true, depth, allowTailFallback)...)
-		}
-	}
-	if !handled && strings.Contains(low, "invokecommand") && strings.Contains(low, "executioncontext") {
-		handled = true
-		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell ExecutionContext.InvokeCommand access"))
-	}
-
-	// 2. [PowerShell]::Create().AddScript(...) / .AddCommand(...)
-	for _, meth := range []string{"addscript", "addcommand"} {
-		for pos := 0; pos < len(low); {
-			openParen, nextFrom, ok := findPowerShellDotMethodCall(s, low, meth, pos)
-			if !ok {
-				break
-			}
-			pos = nextFrom
-			handled = true
-			closeIdx := findBalancedPowerShellClose(s, openParen, '(', ')')
-			if closeIdx <= openParen {
-				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell "+meth+" call"))
-				continue
-			}
-			isScript := meth == "addscript"
-			args := splitPowerShellTopLevelCommas(s[openParen+1 : closeIdx])
-			if len(args) == 0 {
-				out = append(out, windowsFailClosedBlockedAppDesktop("empty PowerShell "+meth+" call"))
-				continue
-			}
-			folded, static := foldPowerShellStringExpr(args[0])
-			if !static {
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell "+meth+" argument"))
-				continue
-			}
-			if isScript {
-				out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(folded, depth+1, allowTailFallback)...)
-			} else {
-				var cmdArgs []string
-				hasDynArg := false
-				for aPos := closeIdx + 1; aPos < len(low); {
-					aOpen, aNext, aOK := findPowerShellDotMethodCall(s, low, "addargument", aPos)
-					if !aOK {
-						break
-					}
-					aPos = aNext
-					aClose := findBalancedPowerShellClose(s, aOpen, '(', ')')
-					if aClose <= aOpen {
-						hasDynArg = true
-						break
-					}
-					if aFold, aStatic := foldPowerShellStringExpr(s[aOpen+1 : aClose]); aStatic {
-						cmdArgs = append(cmdArgs, aFold)
-					} else {
-						hasDynArg = true
-					}
-				}
-				if hasDynArg && (windowsStructuredLauncherKindForExe(folded) != winStructuredLauncherNone ||
-					windowsWrapperKindForExe(folded) != winWrapperNone ||
-					isWindowsIndirectLauncher(folded)) {
-					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell AddCommand argument"))
-				}
-				if subCands, subHandled := analyzeWindowsUnwrappedTargetWithFallback(folded, cmdArgs, nil, depth+1, allowTailFallback); subHandled {
-					out = append(out, subCands...)
-				} else {
-					out = append(out, windowsDesktopCandidatesFromString(folded, true)...)
-				}
-			}
-		}
-	}
-
-	// 3. ProcessStartInfo `.StartInfo.FileName = <expr>` (or `.StartInfo = ...`).
-	if siIdx := strings.Index(low, ".startinfo"); siIdx >= 0 {
-		handled = true
-		rem := s[siIdx+len(".startinfo"):]
-		if eqIdx := strings.IndexByte(rem, '='); eqIdx >= 0 {
-			rhs := strings.TrimSpace(rem[eqIdx+1:])
-			if folded, static := foldPowerShellStringExpr(rhs); static {
-				out = append(out, windowsDesktopCandidatesFromString(folded, true)...)
-			} else {
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Process StartInfo assignment"))
-			}
-		} else {
-			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Process StartInfo access"))
-		}
-	}
-
-	if hasPowerShellDynamicDotMemberCall(s) {
-		handled = true
-		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell dot member invocation"))
 	}
 	return out, handled
 }
 
 // analyzePowerShellDynamicExecPrimitives inspects PowerShell dynamic script,
-// runspace, .NET Process, type-variable static, and COM execution primitives
-// (P1-7), folding static string expressions and failing closed on dynamic ones.
+// runspace, .NET Process, type-variable static, CodeDom, reflection, and COM
+// execution primitives in a single O(N) dot-call pass.
 func analyzePowerShellDynamicExecPrimitives(raw string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if !hasPowerShellDynamicExecPrimitive(raw) {
 		return nil, false
 	}
 	s := unescapePowerShellBackticks(normalizePowerShellCommandText(raw))
 	low := asciiLowerString(s)
+	dotIdx := indexPowerShellDotMethodCalls(s)
 	var out []*permission.Desktop
 	handled := false
 
-	if cands, ok := analyzePowerShellStaticCalls(s, low, depth, allowTailFallback); ok {
+	if cands, ok := analyzePowerShellExtraDotNet3453(low); ok {
 		out = append(out, cands...)
 		handled = true
 	}
-	if cands, ok := analyzePowerShellDotExecMethods(s, low, depth, allowTailFallback); ok {
+	if cands, ok := analyzePowerShellStaticCalls(s, low, &dotIdx, depth, allowTailFallback); ok {
 		out = append(out, cands...)
 		handled = true
 	}
-	if cands, ok := analyzePowerShellNewObjectAndCOM(s, low, depth, allowTailFallback); ok {
+	if cands, ok := analyzePowerShellDotExecMethodsIndexed(s, low, &dotIdx, depth, allowTailFallback); ok {
 		out = append(out, cands...)
 		handled = true
 	}
-	if cands, ok := analyzePowerShellDotNetReflection(s, low); ok {
+	if cands, ok := analyzePowerShellNewObjectAndCOM(s, low, &dotIdx, depth, allowTailFallback); ok {
+		out = append(out, cands...)
+		handled = true
+	}
+	if cands, ok := analyzePowerShellDotNetReflection(s, low, &dotIdx); ok {
 		out = append(out, cands...)
 		handled = true
 	}
@@ -873,8 +811,8 @@ func analyzePowerShellDynamicExecPrimitives(raw string, depth int, allowTailFall
 }
 
 // analyzePowerShellExtraPrimitivesAndSplat dispatches Invoke-Command, alias/
-// Add-Type/job/dynamic primitives, and splatted indirect launcher invocations
-// from a single hook in analyzeWindowsShellSegmentWithFallback.
+// PSProvider/Add-Type/job/dynamic primitives, and splatted indirect launcher
+// invocations from a single hook in analyzeWindowsShellSegmentWithFallback.
 func analyzePowerShellExtraPrimitivesAndSplat(headExe string, argv []string, quoted []bool, rawText string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	var out []*permission.Desktop
 	handled := false
@@ -887,6 +825,12 @@ func analyzePowerShellExtraPrimitivesAndSplat(headExe string, argv []string, quo
 	if isWindowsPowerShellAliasCreationCmdlet(headExe) {
 		if aliasCands, ok := analyzePowerShellAliasCreationRaw(rawText); ok {
 			out = append(out, aliasCands...)
+			handled = true
+		}
+	}
+	if isWindowsPowerShellProviderItemCmdlet(headExe) {
+		if provCands, ok := analyzePowerShellProviderItemRaw(rawText, depth, allowTailFallback); ok {
+			out = append(out, provCands...)
 			handled = true
 		}
 	}

@@ -34,6 +34,12 @@ var windowsIndirectLauncherTokens = map[string]bool{
 	"start":                    true,
 	"bash":                     true,
 	"sh":                       true,
+	"dash":                     true,
+	"zsh":                      true,
+	"ksh":                      true,
+	"mksh":                     true,
+	"ash":                      true,
+	"busybox":                  true,
 	"git-bash":                 true,
 	"gitbash":                  true,
 	"wsl":                      true,
@@ -167,7 +173,7 @@ func isWindowsExtensionlessPathLauncherBase(base string) bool {
 	switch base {
 	case "pwsh", "powershell", "windowspowershell", "powershell_ise", "powershellise",
 		"wt", "windowsterminal", "windowsterminalpreview",
-		"cmd", "bash", "sh", "git-bash", "wsl",
+		"cmd", "bash", "sh", "dash", "zsh", "ksh", "mksh", "ash", "busybox", "git-bash", "wsl",
 		"conhost", "pcalua", "tar", "ssh", "sftp", "scp", "sudo",
 		"forfiles", "wscript", "cscript", "mshta", "explorer",
 		"rundll32", "regsvr32", "pcwrun", "runas", "msiexec":
@@ -246,19 +252,27 @@ func splitWindowsLeadingExePathAndArgs(raw string) (exePath string, rest string,
 }
 
 func extractWindowsLeadingExeToken(trimmed string) string {
-	if exePath, _, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok {
-		return foldWindowsInlineDoubleQuotes(exePath)
+	hasPathSep := strings.ContainsAny(trimmed, `\/`)
+	hasSpace := strings.ContainsAny(trimmed, " \t\r\n")
+	if !hasPathSep && !hasSpace && strings.ContainsAny(trimmed, "()") && !strings.ContainsRune(trimmed, '"') {
+		return ""
+	}
+	if !hasSpace && !strings.ContainsAny(trimmed, `"'^`+"`") {
+		return trimmed
+	}
+	if hasPathSep || hasSpace {
+		if exePath, _, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok {
+			return foldWindowsInlineDoubleQuotes(exePath)
+		}
 	}
 	if strings.ContainsRune(trimmed, '"') {
 		if segs := splitWindowsShellCommandSegments(trimmed, winShellDialectCmd); len(segs) > 0 && len(segs[0].argv) > 0 {
 			return stripWindowsShellEscapes(foldWindowsInlineDoubleQuotes(segs[0].argv[0]))
 		}
 	}
-	firstTok := trimmed
-	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
-		firstTok = fields[0]
-	}
-	return stripWindowsShellEscapes(firstTok)
+	// Scan only the first shell token (stopping at the first unquoted
+	// whitespace) so long unspaced or trailing payloads are not fully tokenized.
+	return stripWindowsShellEscapes(scanFirstWindowsShellToken(trimmed))
 }
 
 func normalizeWindowsLauncherBase(raw string) string {
@@ -776,8 +790,8 @@ func windowsExtraCandidatesFromStringDepth(raw string, expandCanonical bool, dep
 			out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, expandCanonical)...)
 		}
 	}
-	if strings.ContainsAny(trimmed, " \t") && (isWindowsIndirectLauncher(trimmed) || isPosixExternalWrapper(extractWindowsLeadingExeToken(trimmed)) || isPosixScriptInterpreter(extractWindowsLeadingExeToken(trimmed))) {
-		if exePath, rest, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok && rest != "" && (isWindowsIndirectLauncher(exePath) || isPosixExternalWrapper(exePath) || isPosixScriptInterpreter(exePath)) {
+	if strings.ContainsAny(trimmed, " \t") && (isWindowsIndirectLauncher(trimmed) || isPosixExternalWrapper(extractWindowsLeadingExeToken(trimmed)) || isPosixScriptInterpreter(extractWindowsLeadingExeToken(trimmed)) || isPosixGitCommand(extractWindowsLeadingExeToken(trimmed))) {
+		if exePath, rest, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok && rest != "" && (isWindowsIndirectLauncher(exePath) || isPosixExternalWrapper(exePath) || isPosixScriptInterpreter(exePath) || isPosixGitCommand(exePath)) {
 			if subCands, handled := analyzeWindowsCommandInvocation(exePath, []string{rest}, depth+1); handled {
 				out = append(out, subCands...)
 				return out
@@ -785,7 +799,7 @@ func windowsExtraCandidatesFromStringDepth(raw string, expandCanonical bool, dep
 			out = append(out, extractWindowsCommandArgCandidates(rest, true, depth+1)...)
 			return out
 		}
-		if isPosixExternalWrapper(extractWindowsLeadingExeToken(trimmed)) || isPosixScriptInterpreter(extractWindowsLeadingExeToken(trimmed)) {
+		if isPosixExternalWrapper(extractWindowsLeadingExeToken(trimmed)) || isPosixScriptInterpreter(extractWindowsLeadingExeToken(trimmed)) || isPosixGitCommand(extractWindowsLeadingExeToken(trimmed)) {
 			if posixCands, ok := analyzePosixShellCommandStringWithFallback(trimmed, depth+1, true); ok {
 				out = append(out, posixCands...)
 				return out

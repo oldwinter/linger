@@ -376,7 +376,9 @@ func isTailFallbackLauncherOrWrapperToken(cleaned string) bool {
 		isWindowsPowerShellIEXCmdlet(cleaned) ||
 		windowsWrapperKindForExe(cleaned) != winWrapperNone ||
 		isPosixScriptInterpreter(cleaned) ||
-		isPosixExternalWrapper(cleaned)
+		isPosixExternalWrapper(cleaned) ||
+		isPosixGitCommand(cleaned) ||
+		isWindowsMshtaLauncher(cleaned)
 }
 
 func hasRemainingWindowsLauncherOrWrapper(tokens []string) bool {
@@ -445,6 +447,20 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 			}
 			*budget--
 			if cands, ok := analyzePosixExternalWrapperWithFallback(cleaned, tail, 0, false); ok {
+				out = append(out, cands...)
+			}
+			continue
+		}
+		if isPosixGitCommand(cleaned) {
+			*budget--
+			if cands, ok := analyzePosixGitArgsWithFallback(tail, 0, false); ok {
+				out = append(out, cands...)
+			}
+			continue
+		}
+		if isWindowsMshtaLauncher(cleaned) {
+			*budget--
+			if cands, ok := analyzeWindowsMshtaArgsWithFallback(tail, 0, false); ok {
 				out = append(out, cands...)
 			}
 			continue

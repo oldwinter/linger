@@ -588,6 +588,7 @@ func hasPowerShellInlineCommandParens(raw string) bool {
 				isWindowsPowerShellInvokeCommandCmdlet(head) ||
 				isWindowsPowerShellCimWmiCmdlet(head) ||
 				isWindowsPowerShellAliasCreationCmdlet(head) ||
+				isWindowsPowerShellProviderItemCmdlet(head) ||
 				isWindowsPowerShellJobCmdlet(head) ||
 				isWindowsPowerShellAddTypeCmdlet(head) ||
 				normalizeWindowsLauncherBase(head) == "forfiles" ||

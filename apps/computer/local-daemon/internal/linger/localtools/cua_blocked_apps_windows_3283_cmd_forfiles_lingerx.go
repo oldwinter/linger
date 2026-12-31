@@ -386,80 +386,13 @@ func stripPosixXargsExecWrappers(cmdArgv []string) (remaining []string, sawDynam
 		switch low {
 		case "eval":
 			return nil, true
-		case "env":
-			expanded, dyn := expandPosixEnvArgs(cur[1:])
-			if dyn || len(expanded) == 0 {
+		case "busybox":
+			cur = cur[1:]
+			if len(cur) > 0 && strings.TrimSpace(cur[0]) == "--" {
+				cur = cur[1:]
+			}
+			if len(cur) == 0 {
 				return nil, true
-			}
-			cur = expanded
-		case "command", "builtin", "nohup":
-			cur = cur[1:]
-			for len(cur) > 0 {
-				t := strings.TrimSpace(cur[0])
-				if t == "--" {
-					cur = cur[1:]
-					break
-				}
-				if strings.HasPrefix(t, "-") {
-					cur = cur[1:]
-					continue
-				}
-				break
-			}
-		case "exec":
-			next := skipPosixExecPrefix(cur, 0)
-			cur = cur[next:]
-		case "time":
-			cur = cur[1:]
-			if len(cur) > 0 && strings.TrimSpace(cur[0]) == "-p" {
-				cur = cur[1:]
-			}
-		case "nice":
-			cur = cur[1:]
-			for len(cur) > 0 {
-				t := strings.TrimSpace(cur[0])
-				if t == "--" {
-					cur = cur[1:]
-					break
-				}
-				if t == "-n" && len(cur) > 1 {
-					cur = cur[2:]
-					continue
-				}
-				if strings.HasPrefix(t, "-") {
-					cur = cur[1:]
-					continue
-				}
-				break
-			}
-		case "timeout":
-			cur = cur[1:]
-			for len(cur) > 0 && strings.HasPrefix(strings.TrimSpace(cur[0]), "-") {
-				t := strings.TrimSpace(cur[0])
-				if (t == "-k" || t == "-s" || t == "--kill-after" || t == "--signal") && len(cur) > 1 {
-					cur = cur[2:]
-					continue
-				}
-				cur = cur[1:]
-			}
-			// Skip duration argument.
-			if len(cur) > 0 {
-				cur = cur[1:]
-			}
-		case "stdbuf":
-			cur = cur[1:]
-			for len(cur) > 0 && strings.HasPrefix(strings.TrimSpace(cur[0]), "-") {
-				t := strings.TrimSpace(cur[0])
-				if (t == "-i" || t == "-o" || t == "-e") && len(cur) > 1 {
-					cur = cur[2:]
-					continue
-				}
-				cur = cur[1:]
-			}
-		case "setsid":
-			cur = cur[1:]
-			for len(cur) > 0 && strings.HasPrefix(strings.TrimSpace(cur[0]), "-") {
-				cur = cur[1:]
 			}
 		default:
 			return cur, false
@@ -578,9 +511,23 @@ func analyzePosixXargsSegment(argv []string, prevPipedOut bool, depth int, allow
 		return out
 	}
 	targetExe := stripped[0]
-	if strings.ContainsRune(targetExe, '$') || (replaceStr != "" && strings.Contains(targetExe, replaceStr)) {
+	if strings.ContainsRune(targetExe, '$') || tokenHasPosixCommandGlob(targetExe) || (replaceStr != "" && strings.Contains(targetExe, replaceStr)) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs target executable"))
 		return out
+	}
+	if hasInput && isPosixGitCommand(targetExe) {
+		unsafeGit := len(stripped) == 1
+		for _, ga := range stripped[1:] {
+			t := strings.TrimSpace(ga)
+			if t == "-c" || strings.HasPrefix(t, "-c") || t == "--config-env" || strings.HasPrefix(t, "--config-env=") {
+				unsafeGit = true
+				break
+			}
+		}
+		if unsafeGit {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs git command target"))
+			return out
+		}
 	}
 	isIndirect := normalizeWindowsLauncherBase(targetExe) == "forfiles" ||
 		windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone ||

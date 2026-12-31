@@ -18,45 +18,6 @@ func isPosixStdinDevicePath(raw string) bool {
 	}
 }
 
-// extractPosixHereDocMarker removes unquoted `<<` / `<<-` / `0<<` / `0<<-`
-// here-doc redirection tokens and their delimiter word from argv, reporting
-// whether a here-doc feeds stdin to this command.
-func extractPosixHereDocMarker(argv []string, quoted []bool) (cleanArgv []string, cleanQuoted []bool, hasHereDoc bool) {
-	found := false
-	for i, tok := range argv {
-		if i < len(quoted) && quoted[i] {
-			continue
-		}
-		if tok == "<<" || tok == "<<-" || tok == "0<<" || tok == "0<<-" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return argv, quoted, false
-	}
-	cleanArgv = make([]string, 0, len(argv))
-	if len(quoted) > 0 {
-		cleanQuoted = make([]bool, 0, len(quoted))
-	}
-	for i := 0; i < len(argv); i++ {
-		tok := argv[i]
-		isQ := i < len(quoted) && quoted[i]
-		if !isQ && (tok == "<<" || tok == "<<-" || tok == "0<<" || tok == "0<<-") {
-			hasHereDoc = true
-			if i+1 < len(argv) {
-				i++
-			}
-			continue
-		}
-		cleanArgv = append(cleanArgv, tok)
-		if len(quoted) > 0 {
-			cleanQuoted = append(cleanQuoted, isQ)
-		}
-	}
-	return cleanArgv, cleanQuoted, hasHereDoc
-}
-
 func hasPosixProcessSubArg(argv []string) bool {
 	for _, tok := range argv {
 		if strings.Contains(tok, "<(") {
@@ -68,8 +29,7 @@ func hasPosixProcessSubArg(argv []string) bool {
 
 func hasPosixInputFileRedir(argv []string) bool {
 	for _, tok := range argv {
-		if tok == "<" || tok == "0<" || (strings.HasPrefix(tok, "<") && !strings.HasPrefix(tok, "<<") && !strings.HasPrefix(tok, "<(")) ||
-			(strings.HasPrefix(tok, "0<") && !strings.HasPrefix(tok, "0<<")) {
+		if isPosixInputRedirToken(tok) {
 			return true
 		}
 	}
@@ -77,7 +37,7 @@ func hasPosixInputFileRedir(argv []string) bool {
 }
 
 // analyzePosixSourceOrProcSub fails closed when `source`/`.` or any shell/
-// script interpreter consumes a process substitution `<(...)`, stdin device
+// script interpreter consumes a process substitution `<(...)`, stdin/FD device
 // path, or dynamic file path.
 func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut bool, hasHereDoc bool, hasHereStr bool) []*permission.Desktop {
 	if len(argv) == 0 {
@@ -93,7 +53,7 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX source/dot execution")}
 		}
 		for _, a := range argv[1:] {
-			if isPosixStdinDevicePath(a) || strings.ContainsRune(a, '$') || strings.Contains(a, "<(") {
+			if isPosixFDOrStdinDevicePath(a) || strings.ContainsRune(a, '$') || strings.Contains(a, "<(") {
 				return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX source/dot target")}
 			}
 		}
@@ -101,7 +61,7 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 	}
 
 	isExecConsumer := isWindowsPosixShellWrapper(head) ||
-		base == "dash" || base == "zsh" || base == "ash" || base == "ksh" ||
+		base == "dash" || base == "zsh" || base == "ash" || base == "ksh" || base == "mksh" ||
 		isPosixScriptInterpreter(head) ||
 		isWindowsCmdLauncher(head) ||
 		isWindowsPowerShellLauncher(head) ||
@@ -114,6 +74,14 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 	}
 	if hasPosixInputFileRedir(argv[1:]) && isStdinExecutingCommand(argv) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX redirected stdin execution"))
+	}
+	if !hasHereStr && isExecConsumer {
+		for _, a := range argv[1:] {
+			if isPosixNonZeroFDDevicePath(a) {
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX non-zero fd script execution"))
+				break
+			}
+		}
 	}
 	return out
 }
@@ -291,22 +259,34 @@ func extractPosixVarMutations(segArgv []string) (tainted []string, appends map[s
 		return nil, nil, false, false
 	}
 	sawAppend := false
+	sawArrayElem := false
 	for _, tok := range segArgv {
 		if _, _, ok := extractPosixAppendAssignment(tok); ok {
 			sawAppend = true
+			continue
+		}
+		if _, ok := extractPosixArrayElemAssignName(tok); ok {
+			sawArrayElem = true
 			continue
 		}
 		if !isPosixEnvAssignment(tok) {
 			return nil, nil, false, false
 		}
 	}
-	if !sawAppend {
+	if !sawAppend && !sawArrayElem {
 		return nil, nil, false, false
 	}
-	appends = make(map[string]string, len(segArgv))
+	if sawAppend {
+		appends = make(map[string]string, len(segArgv))
+	}
 	for _, tok := range segArgv {
 		if name, val, ok := extractPosixAppendAssignment(tok); ok {
 			appends[name] = val
+			if name == "HOME" {
+				mutatedHome = true
+			}
+		} else if name, ok := extractPosixArrayElemAssignName(tok); ok {
+			tainted = append(tainted, name)
 			if name == "HOME" {
 				mutatedHome = true
 			}
@@ -357,88 +337,6 @@ func tokenHasBraceExpansionSyntax(tok string) bool {
 		}
 	}
 	return false
-}
-
-// rawSegHeadHasUnquotedBraceExpansion reports whether the executable word of
-// a raw POSIX segment (after optional leading grouping tokens or `VAR=VAL`
-// environment assignments) contains an unquoted bash brace expansion
-// (`{1P,}assword`, `1{P,p}assword`) while allowing quoted literals and
-// non-command arguments such as `echo {a,b}`.
-func rawSegHeadHasUnquotedBraceExpansion(rawSeg string) bool {
-	s := strings.TrimSpace(rawSeg)
-	if !strings.ContainsRune(s, '{') {
-		return false
-	}
-	for {
-		s = strings.TrimSpace(s)
-		if strings.HasPrefix(s, "{ ") || strings.HasPrefix(s, "{\t") || strings.HasPrefix(s, "( ") || strings.HasPrefix(s, "(\t") {
-			s = s[2:]
-			continue
-		}
-		// Scan the next word respecting quotes and backslash escapes.
-		inQuote := byte(0)
-		braceDepth := 0
-		hasUnquotedBraceExpand := false
-		end := len(s)
-		for i := 0; i < len(s); i++ {
-			ch := s[i]
-			if inQuote == '\'' {
-				if ch == '\'' {
-					inQuote = 0
-				}
-				continue
-			}
-			if inQuote == '"' {
-				if ch == '\\' && i+1 < len(s) {
-					i++
-					continue
-				}
-				if ch == '"' {
-					inQuote = 0
-				}
-				continue
-			}
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == '\'' || ch == '"' {
-				inQuote = ch
-				continue
-			}
-			if (ch == ' ' || ch == '\t') && braceDepth == 0 {
-				end = i
-				break
-			}
-			switch ch {
-			case '{':
-				if i == 0 || s[i-1] != '$' {
-					braceDepth++
-				}
-			case '}':
-				if braceDepth > 0 {
-					braceDepth--
-					if braceDepth == 0 && hasUnquotedBraceExpand {
-						return true
-					}
-				}
-			case ',':
-				if braceDepth == 1 {
-					hasUnquotedBraceExpand = true
-				}
-			case '.':
-				if braceDepth == 1 && i+1 < len(s) && s[i+1] == '.' {
-					hasUnquotedBraceExpand = true
-				}
-			}
-		}
-		word := s[:end]
-		if end < len(s) && isPosixEnvAssignment(word) {
-			s = s[end:]
-			continue
-		}
-		return false
-	}
 }
 
 // decodePosixAnsiCQuoted decodes a POSIX ANSI-C $'...' literal starting at

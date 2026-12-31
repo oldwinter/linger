@@ -43,9 +43,46 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			}
 			continue
 		}
-		if ch == '\'' || ch == '"' {
+		if ch == '\'' {
 			inQuote = ch
 			continue
+		}
+		if ch == '"' {
+			endQ := i + 1
+			for endQ < n {
+				if trimmed[endQ] == '\\' && endQ+1 < n {
+					endQ += 2
+					continue
+				}
+				if trimmed[endQ] == '"' {
+					break
+				}
+				endQ++
+			}
+			bodyEnd := min(endQ, n)
+			out = append(out, inspectPerlInterpolatedString(trimmed[i+1:bodyEnd], depth, allowTailFallback)...)
+			i = endQ
+			continue
+		}
+		if ch == '(' && i+2 < n && trimmed[i+1] == '?' {
+			braceIdx := -1
+			if trimmed[i+2] == '{' {
+				braceIdx = i + 2
+			} else if i+3 < n && trimmed[i+2] == '?' && trimmed[i+3] == '{' {
+				braceIdx = i + 3
+			}
+			if braceIdx > 0 {
+				closeBrace := findBalancedPerlBlock(trimmed, braceIdx, '{', '}')
+				if closeBrace <= braceIdx {
+					out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX perl regex code assertion"))
+					break
+				}
+				if code := strings.TrimSpace(trimmed[braceIdx+1 : closeBrace]); code != "" {
+					out = append(out, analyzePosixPerlCode(code, depth+1, allowTailFallback)...)
+				}
+				i = closeBrace
+				continue
+			}
 		}
 		if ch == '`' {
 			end := i + 1
@@ -91,7 +128,13 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				case "q", "qq", "qw", "qr":
 					delimPos := skipASCIIHorizSpace(trimmed, end)
 					if delimPos < n && !(delimPos+1 < n && trimmed[delimPos] == '=' && trimmed[delimPos+1] == '>') {
-						if _, afterClose, _, ok := skipPerlDelimitedBody(trimmed, delimPos); ok {
+						if inner, afterClose, openD, ok := skipPerlDelimitedBody(trimmed, delimPos); ok {
+							if word == "qq" || (word == "qr" && openD != '\'') {
+								out = append(out, inspectPerlInterpolatedString(inner, depth, allowTailFallback)...)
+							}
+							if word == "qr" {
+								out = append(out, inspectPerlRegexCodeAssertions(inner, depth, allowTailFallback)...)
+							}
 							i = afterClose - 1
 							continue
 						}
@@ -99,7 +142,11 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				case "m":
 					delimPos := skipASCIIHorizSpace(trimmed, end)
 					if delimPos < n && !(delimPos+1 < n && trimmed[delimPos] == '=' && trimmed[delimPos+1] == '>') {
-						if _, afterClose, _, ok := skipPerlDelimitedBody(trimmed, delimPos); ok {
+						if inner, afterClose, openD, ok := skipPerlDelimitedBody(trimmed, delimPos); ok {
+							out = append(out, inspectPerlRegexCodeAssertions(inner, depth, allowTailFallback)...)
+							if openD != '\'' {
+								out = append(out, inspectPerlInterpolatedString(inner, depth, allowTailFallback)...)
+							}
 							for afterClose < n && ((trimmed[afterClose] >= 'a' && trimmed[afterClose] <= 'z') || (trimmed[afterClose] >= 'A' && trimmed[afterClose] <= 'Z')) {
 								afterClose++
 							}
@@ -114,12 +161,23 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 							if hasEval {
 								out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX perl s///e eval substitution"))
 							}
+							if word == "s" && afterFlags > delimPos {
+								substSlice := trimmed[delimPos:afterFlags]
+								out = append(out, inspectPerlRegexCodeAssertions(substSlice, depth, allowTailFallback)...)
+								if trimmed[delimPos] != '\'' {
+									out = append(out, inspectPerlInterpolatedString(substSlice, depth, allowTailFallback)...)
+								}
+							}
 							i = afterFlags - 1
 							continue
 						}
 					}
 				case "system", "exec", "readpipe":
-					argStart := skipASCIIHorizSpace(trimmed, end)
+					argStart, sawGap := skipPerlCallGap(trimmed, end)
+					if argStart+1 < n && trimmed[argStart] == '=' && trimmed[argStart+1] == '>' {
+						i = end - 1
+						continue
+					}
 					if argStart < n && trimmed[argStart] == '(' {
 						closeIdx := findBalancedParensSimple(trimmed, argStart)
 						if closeIdx <= argStart {
@@ -133,7 +191,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 						continue
 					}
 					noSpaceArg := argStart == end && argStart < n && strings.IndexByte(`"'$@`, trimmed[argStart]) >= 0
-					if (argStart > end && argStart < n && trimmed[argStart] != '/') || noSpaceArg {
+					if (sawGap && argStart < n && trimmed[argStart] != '/') || noSpaceArg {
 						// Parenthesis-less `system "1Password"`, `system"1Password"`, or `exec $x`.
 						stmtEnd := argStart
 						q := byte(0)
@@ -169,7 +227,10 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 						continue
 					}
 				case "qx":
-					delimPos := skipASCIIHorizSpace(trimmed, end)
+					delimPos := end
+					for delimPos < n && (trimmed[delimPos] == ' ' || trimmed[delimPos] == '\t' || trimmed[delimPos] == '\r' || trimmed[delimPos] == '\n') {
+						delimPos++
+					}
 					if delimPos < n && !isASCIIIdentChar(trimmed[delimPos]) {
 						inner, afterClose, openD, ok := skipPerlDelimitedBody(trimmed, delimPos)
 						if !ok {
@@ -187,7 +248,11 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				case "eval":
 					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX perl eval execution"))
 				case "open":
-					argStart := skipASCIIHorizSpace(trimmed, end)
+					argStart, _ := skipPerlCallGap(trimmed, end)
+					if argStart+1 < n && trimmed[argStart] == '=' && trimmed[argStart+1] == '>' {
+						i = end - 1
+						continue
+					}
 					out = append(out, analyzePosixPerlOpenCall(trimmed[argStart:], depth, allowTailFallback)...)
 				}
 			}
@@ -208,13 +273,13 @@ func analyzePosixPerlArgs(args []string, depth int, allowTailFallback bool) []*p
 			continue
 		}
 		if tok == "--" {
-			if i+1 < len(args) && isPosixStdinDevicePath(args[i+1]) {
+			if i+1 < len(args) && isPosixFDOrStdinDevicePath(args[i+1]) {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX perl stdin script execution"))
 			}
 			break
 		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			if isPosixStdinDevicePath(tok) {
+			if isPosixFDOrStdinDevicePath(tok) {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX perl stdin script execution"))
 			} else {
 				out = append(out, windowsDesktopCandidatesFromString(tok, true)...)
@@ -280,6 +345,22 @@ func skipSedRegexAddress(s string, start int, delim byte) int {
 				i++
 			}
 			for i < len(s) && s[i] != ']' {
+				if s[i] == '\\' && i+1 < len(s) && s[i+1] == delim {
+					i += 2
+					continue
+				}
+				if s[i] == '[' && i+1 < len(s) && (s[i+1] == ':' || s[i+1] == '=' || s[i+1] == '.') {
+					classDelim := s[i+1]
+					i += 2
+					for i+1 < len(s) && !(s[i] == classDelim && s[i+1] == ']') {
+						i++
+					}
+					if i+1 < len(s) {
+						i += 2
+						continue
+					}
+					break
+				}
 				i++
 			}
 			continue
@@ -471,7 +552,7 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 				hasFile = true
 				if i+1 < len(args) {
 					i++
-					if isPosixStdinDevicePath(args[i]) {
+					if isPosixFDOrStdinDevicePath(args[i]) {
 						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
 					} else {
 						out = append(out, windowsDesktopCandidatesFromString(args[i], true)...)
@@ -480,7 +561,7 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 			case strings.HasPrefix(tok, "--file="):
 				hasFile = true
 				val := strings.TrimPrefix(tok, "--file=")
-				if isPosixStdinDevicePath(val) {
+				if isPosixFDOrStdinDevicePath(val) {
 					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
 				} else {
 					out = append(out, windowsDesktopCandidatesFromString(val, true)...)
@@ -512,7 +593,7 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 						i++
 						val = args[i]
 					}
-					if isPosixStdinDevicePath(val) {
+					if isPosixFDOrStdinDevicePath(val) {
 						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
 					} else {
 						out = append(out, windowsDesktopCandidatesFromString(val, true)...)
