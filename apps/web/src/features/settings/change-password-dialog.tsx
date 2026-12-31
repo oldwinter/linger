@@ -11,8 +11,10 @@ import {
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { accountSettingsMessages } from "./account-settings.messages";
 
@@ -170,7 +172,10 @@ export function ChangePasswordDialog({
             className="mt-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
             role="alert"
           >
-            {mutation.error.message}
+            {formatSafeUiError(
+              mutation.error,
+              t(teamHubErrorMessages.internal),
+            )}
           </p>
         ) : null}
       </form>

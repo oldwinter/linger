@@ -1,17 +1,25 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import {
+  TeamHubError,
+  type TeamHubClient,
+} from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubAgentSkillBinding,
+  TeamHubLocalSkillCandidate,
+  TeamHubLocalSkillImportResult,
+  TeamHubSkillManifest,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
-import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
+import type { Translate } from "@/i18n/language";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   agentSkillBindingsQueryOptions,
   deleteAgentSkillBinding,
   putAgentSkillBinding,
 } from "./skills-queries";
+import { skillsMessages as m } from "./skills.messages";
 
 export const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -25,19 +33,195 @@ export const nonEmptyString = (v: unknown): string | undefined =>
 export const finiteNumber = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) ? v : 0;
 
-const RUNTIME_ERROR_NAME_RE =
-  /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/;
-
 /**
  * Sanitizes Skill mutation errors so uncaught JS runtime exceptions and raw
  * host/errno/path details never reach `role="alert"`.
  */
 export function safeSkillError(error: unknown, fallback: string): string {
-  if (error instanceof Error && RUNTIME_ERROR_NAME_RE.test(error.name)) {
-    return fallback;
+  return formatSafeUiError(error, fallback);
+}
+
+/**
+ * Normalizes raw `skill-manifests` entries so null/missing names, versions, or
+ * metadata fields never crash `.localeCompare` or JSX rendering.
+ */
+export function normalizeSkillManifests(
+  items: unknown,
+): TeamHubSkillManifest[] {
+  if (!Array.isArray(items)) return [];
+  return items.flatMap((entry): TeamHubSkillManifest[] => {
+    if (!isPlainObject(entry)) return [];
+    const skillId = nonEmptyString(entry.skill_id);
+    if (!skillId) return [];
+    const packageName = nonEmptyString(entry.package_name);
+    const name = nonEmptyString(entry.name) ?? packageName ?? skillId;
+    return [
+      {
+        ...entry,
+        access_scope:
+          entry.access_scope === "platform" || entry.access_scope === "owner"
+            ? entry.access_scope
+            : "tenant",
+        availability: entry.availability === "disabled" ? "disabled" : "active",
+        created_at: safeString(entry.created_at),
+        description: safeString(entry.description),
+        file_count: finiteNumber(entry.file_count),
+        manifest_version: safeString(entry.manifest_version),
+        name,
+        package_name: packageName ?? name,
+        package_sha256: safeString(entry.package_sha256),
+        size_bytes: finiteNumber(entry.size_bytes),
+        skill_id: skillId,
+      } as TeamHubSkillManifest,
+    ];
+  });
+}
+
+/**
+ * Normalizes raw local `skill-scans` candidates so null/missing `name` or
+ * metadata fields never crash sorting, filtering, or rendering.
+ */
+export function normalizeLocalSkillCandidates(
+  items: unknown,
+): TeamHubLocalSkillCandidate[] {
+  if (!Array.isArray(items)) return [];
+  return items.flatMap((entry): TeamHubLocalSkillCandidate[] => {
+    if (!isPlainObject(entry)) return [];
+    const hasStringName = typeof entry.name === "string";
+    const rawName = hasStringName ? entry.name : undefined;
+    const rawRef = nonEmptyString(entry.candidate_ref);
+    if (!hasStringName && !rawRef) return [];
+    const name = hasStringName ? rawName! : rawRef!;
+    const candidateRef = rawRef ?? nonEmptyString(rawName) ?? "";
+    return [
+      {
+        ...entry,
+        candidate_ref: candidateRef,
+        description: safeString(entry.description),
+        error_code: nonEmptyString(entry.error_code),
+        error_detail: nonEmptyString(entry.error_detail),
+        file_count: finiteNumber(entry.file_count),
+        importability:
+          hasStringName && entry.importability === "ready"
+            ? "ready"
+            : "unsupported",
+        manifest_excerpt: nonEmptyString(entry.manifest_excerpt),
+        name,
+        native_source: nonEmptyString(entry.native_source),
+        package_sha256: safeString(entry.package_sha256),
+        risk_flags: Array.isArray(entry.risk_flags)
+          ? entry.risk_flags.filter(
+              (flag): flag is string => typeof flag === "string",
+            )
+          : [],
+        size_bytes: finiteNumber(entry.size_bytes),
+      } as TeamHubLocalSkillCandidate,
+    ];
+  });
+}
+
+/** Fail-closed validation of `POST .../skill-manifests` responses. */
+export function parsePublishedSkillManifest(
+  raw: unknown,
+): TeamHubSkillManifest | null {
+  if (!isPlainObject(raw)) return null;
+  const skillId = nonEmptyString(raw.skill_id);
+  const manifestVersion = nonEmptyString(raw.manifest_version);
+  const packageName =
+    nonEmptyString(raw.package_name) ?? nonEmptyString(raw.name);
+  if (!skillId || !manifestVersion || !packageName) return null;
+  return {
+    ...raw,
+    manifest_version: manifestVersion,
+    name: nonEmptyString(raw.name) ?? packageName,
+    package_name: packageName,
+    skill_id: skillId,
+  } as TeamHubSkillManifest;
+}
+
+/** Fail-closed validation of `POST .../skill-packages` or `PUT .../skill-bindings` responses. */
+export function parseAgentSkillBinding(
+  raw: unknown,
+): TeamHubAgentSkillBinding | null {
+  if (!isPlainObject(raw) || !isPlainObject(raw.skill)) return null;
+  const skillId = nonEmptyString(raw.skill.skill_id);
+  const manifestVersion = nonEmptyString(raw.skill.manifest_version);
+  if (!skillId || !manifestVersion) return null;
+  return raw as unknown as TeamHubAgentSkillBinding;
+}
+
+/** Fail-closed validation of `POST .../skill-imports` responses. */
+export function parseLocalSkillImportResult(
+  raw: unknown,
+): TeamHubLocalSkillImportResult | null {
+  if (!isPlainObject(raw)) return null;
+  const manifest = parsePublishedSkillManifest(raw.manifest);
+  if (!manifest) return null;
+  return {
+    ...raw,
+    manifest,
+    updated_existing: Boolean(raw.updated_existing),
+  };
+}
+
+/** Localizes read-only/unsupported local Skill reasons with unsafe-detail sanitization. */
+export function localizedUnsupportedLocalSkillReason(
+  candidate: TeamHubLocalSkillCandidate,
+  t: Translate,
+): string {
+  switch (candidate.error_code) {
+    case "LOCAL_SKILL_BINARY_UNSUPPORTED":
+      return t(m.localReasonBinary);
+    case "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":
+      return t(m.localReasonSecretFile);
+    case "LOCAL_SKILL_SYMLINK_UNSUPPORTED":
+      return t(m.localReasonSymlink);
+    case "LOCAL_SKILL_UNSAFE_PATH":
+      return t(m.localReasonUnsafePath);
+    case "LOCAL_SKILL_NATIVE_ONLY":
+      return t(m.localReasonNativeOnly);
+    default:
+      return candidate.error_detail
+        ? formatSafeUiError(
+            { message: candidate.error_detail },
+            t(m.localReasonReadOnly),
+          )
+        : t(m.localReasonReadOnly);
   }
-  const message = error instanceof Error ? error.message.trim() : "";
-  return message && !hasUnsafeErrorDetail(message) ? message : fallback;
+}
+
+/** Maps structured local Skill import error codes and sanitizes unknown/runtime errors. */
+export function localizedLocalSkillImportError(
+  error: unknown,
+  skillName: string,
+  t: Translate,
+): string {
+  if (error instanceof TeamHubError) {
+    switch (error.code) {
+      case "LOCAL_SKILL_CAPABILITY_UNAVAILABLE":
+        return t(m.localImportUpgradeRequired);
+      case "SKILL_ALREADY_EXISTS":
+        return t(m.localImportConflictError, { name: skillName });
+      case "LOCAL_SKILL_SCRIPTS_CONFIRMATION_REQUIRED":
+        return t(m.localImportScriptsRequiredError, { name: skillName });
+      case "LOCAL_SKILL_CHANGED":
+        return t(m.localImportChangedError, { name: skillName });
+      case "PAYLOAD_TOO_LARGE":
+      case "LOCAL_SKILL_LIMIT_EXCEEDED":
+        return t(m.localImportTooLargeError, { name: skillName });
+      case "LOCAL_SKILL_BINARY_UNSUPPORTED":
+        return t(m.localReasonBinary);
+      case "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":
+        return t(m.localReasonSecretFile);
+      case "LOCAL_SKILL_SYMLINK_UNSUPPORTED":
+        return t(m.localReasonSymlink);
+      case "LOCAL_SKILL_UNSAFE_PATH":
+        return t(m.localReasonUnsafePath);
+      default:
+        return formatSafeUiError(error, t(m.localImportFailed));
+    }
+  }
+  return formatSafeUiError(error, t(m.localImportFailed));
 }
 
 /**

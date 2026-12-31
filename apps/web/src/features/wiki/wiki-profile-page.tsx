@@ -16,6 +16,7 @@ import { accountProfileQueryOptions } from "@/features/settings/account-profile-
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubPersonalProfileDocument,
@@ -24,6 +25,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { WikiProfileIntro } from "./wiki-get-started";
 import {
   useAnotherMeActorId,
@@ -311,9 +313,11 @@ export function WikiProfilePage() {
   const profile = useQuery(personalProfileQueryOptions(client, tenantId));
   const account = useQuery(accountProfileQueryOptions(client, tenantId));
   // The Actor ID seeds the initials tint, so this avatar matches the rail's.
-  const actorId = useQuery(
-    teamHubIdentityQueryOptions(client),
-  ).data?.actors.find((actor) => actor.tenant_id === tenantId)?.id;
+  const identityActors = useQuery(teamHubIdentityQueryOptions(client)).data
+    ?.actors;
+  const actorId = Array.isArray(identityActors)
+    ? identityActors.find((actor) => actor?.tenant_id === tenantId)?.id
+    : undefined;
   const anotherMe = useAnotherMeActorId(tenantId);
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -361,7 +365,9 @@ export function WikiProfilePage() {
   const saveError =
     save.error instanceof TeamHubError && save.error.status === 409
       ? t(m.profileChanged)
-      : (save.error?.message ?? null);
+      : save.error
+        ? formatSafeUiError(save.error, t(teamHubErrorMessages.internal))
+        : null;
   if (profile.isPending || account.isPending)
     return (
       <p
@@ -376,7 +382,10 @@ export function WikiProfilePage() {
     return (
       <div className="flex flex-col items-start gap-3" role="alert">
         <p className="text-sm text-app-danger">
-          {profile.error?.message ?? account.error?.message}
+          {formatSafeUiError(
+            profile.error ?? account.error,
+            t(teamHubErrorMessages.unavailable),
+          )}
         </p>
         <Button
           size="compact"
@@ -390,15 +399,32 @@ export function WikiProfilePage() {
         </Button>
       </div>
     );
-  const current = profile.data.current;
-  const building = Boolean(profile.data.building_since);
-  const person = account.data;
+  const profileData =
+    profile.data &&
+    typeof profile.data === "object" &&
+    !Array.isArray(profile.data)
+      ? profile.data
+      : null;
+  const current = profileData?.current;
+  const building = Boolean(profileData?.building_since);
+  const person =
+    account.data &&
+    typeof account.data === "object" &&
+    !Array.isArray(account.data)
+      ? account.data
+      : null;
+  const personName = typeof person?.name === "string" ? person.name : "";
+  const personAvatar =
+    typeof person?.avatar_image === "string" ? person.avatar_image : "";
   const parts = current ? profileArticleParts(current.profile, t) : [];
   // The infobox title already names the person.
   const details = [
-    { key: "organization", label: m.organization, value: person.organization },
-    { key: "email", label: m.email, value: person.email },
-  ].filter((detail) => detail.value);
+    { key: "organization", label: m.organization, value: person?.organization },
+    { key: "email", label: m.email, value: person?.email },
+  ].filter(
+    (detail): detail is { key: string; label: typeof m.email; value: string } =>
+      typeof detail.value === "string" && detail.value.length > 0,
+  );
   return (
     <div className="wiki-profile mx-auto w-full max-w-[1000px] pb-4">
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_320px] xl:gap-8">
@@ -408,23 +434,23 @@ export function WikiProfilePage() {
         >
           <div className="flex items-center gap-3 border-b border-border px-4 py-3.5">
             <div className="wiki-profile-infobox-avatar shrink-0">
-              {person.avatar_image ? (
+              {personAvatar ? (
                 <img
-                  alt={t(commonMessages.avatar, { name: person.name ?? "" })}
+                  alt={t(commonMessages.avatar, { name: personName })}
                   className="size-10 rounded-lg object-cover"
-                  src={person.avatar_image}
+                  src={personAvatar}
                 />
               ) : (
                 <ActorAvatar
                   actorId={actorId}
                   kind="human"
-                  name={person.name ?? ""}
+                  name={personName}
                   size="md"
                 />
               )}
             </div>
             <h2 className="wiki-profile-infobox-title min-w-0 truncate">
-              {person.name}
+              {personName}
             </h2>
           </div>
           <dl className="divide-y divide-border/70">

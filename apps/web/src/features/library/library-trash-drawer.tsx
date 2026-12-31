@@ -25,6 +25,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 import { formatBytes } from "@/lib/format-bytes";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   libraryDocumentsTenantQueryKey,
@@ -61,20 +62,6 @@ function isTrashSnapshotConflict(cause: unknown): boolean {
   if (!cause || typeof cause !== "object") return false;
   const record = cause as { status?: unknown; code?: unknown };
   return record.status === 409 || record.code === "LIBRARY_TRASH_CHANGED";
-}
-
-const RUNTIME_ERROR_NAMES = new Set([
-  "Error",
-  "EvalError",
-  "RangeError",
-  "ReferenceError",
-  "SyntaxError",
-  "TypeError",
-  "URIError",
-]);
-
-function isRuntimeException(cause: unknown): boolean {
-  return cause instanceof Error && RUNTIME_ERROR_NAMES.has(cause.name);
 }
 
 function purgeCounts(result: unknown): {
@@ -319,11 +306,7 @@ export function LibraryTrashDrawer({
     } catch (cause) {
       if (!mountedRef.current) return;
       setError(
-        isRuntimeException(cause)
-          ? t(m.restoreFailed, { title: item.title })
-          : cause instanceof Error
-            ? cause.message
-            : t(m.restoreFailed, { title: item.title }),
+        formatSafeUiError(cause, t(m.restoreFailed, { title: item.title })),
       );
     } finally {
       mutationInFlightRef.current = false;
@@ -500,11 +483,7 @@ export function LibraryTrashDrawer({
               : t(m.trashSnapshotChanged),
         );
       } else {
-        const reason = isRuntimeException(failureCause)
-          ? t(m.trashPurgeFailed)
-          : failureCause instanceof Error
-            ? failureCause.message
-            : t(m.trashPurgeFailed);
+        const reason = formatSafeUiError(failureCause, t(m.trashPurgeFailed));
         setError(
           purgedTotal > 0 || processedIds.size > 0
             ? t(
@@ -677,7 +656,7 @@ export function LibraryTrashDrawer({
               className="py-10 text-center text-sm text-app-danger"
               role="alert"
             >
-              {trash.error.message || t(m.trashUnavailable)}
+              {formatSafeUiError(trash.error, t(m.trashUnavailable))}
             </p>
           ) : items.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">

@@ -14,12 +14,14 @@ import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { documentQueryKey } from "@/features/rooms/room-queries";
 import type { TeamHubDocumentHistoryEntry } from "@/features/teamhub/teamhub-types";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { diffDocumentLines } from "./document-history-diff";
 import { historyRevisionMarkdown } from "./document-history-revision";
@@ -102,8 +104,8 @@ export function UnifiedDocumentTimelineDialog({
     selectedHistoryContent.data,
   ]);
   const restore = useMutation({
-    mutationFn: (historyEntryId: string) =>
-      teamHubData(
+    mutationFn: async (historyEntryId: string) => {
+      const result = await teamHubData(
         client.api.POST(
           "/v0/documents/{documentId}/history/{historyEntryId}/restore",
           {
@@ -112,7 +114,17 @@ export function UnifiedDocumentTimelineDialog({
             },
           },
         ),
-      ),
+      );
+      if (
+        !result ||
+        typeof result !== "object" ||
+        Array.isArray(result) ||
+        (result.status !== "restored" && result.status !== "already_current")
+      ) {
+        throw new Error(translate(teamHubErrorMessages.internal));
+      }
+      return result;
+    },
     onSettled: () => {
       restorePendingRef.current = false;
     },
@@ -135,7 +147,8 @@ export function UnifiedDocumentTimelineDialog({
   });
 
   function handleConfirmRestore() {
-    if (!selectedHistory || restorePendingRef.current) return;
+    if (!selectedHistory || restorePendingRef.current || restore.isPending)
+      return;
     restorePendingRef.current = true;
     restore.mutate(selectedHistory.id);
   }
@@ -239,7 +252,10 @@ export function UnifiedDocumentTimelineDialog({
         >
           {restore.error ? (
             <p className="px-5 py-3 text-sm text-app-danger" role="alert">
-              {restore.error.message}
+              {formatSafeUiError(
+                restore.error,
+                t(teamHubErrorMessages.internal),
+              )}
             </p>
           ) : null}
         </ModalDialog>
@@ -261,8 +277,25 @@ function useHistoryMarkdown(
           params: { path: { historyEntryId: entry.id } },
         }),
       );
+      if (
+        !content ||
+        typeof content !== "object" ||
+        Array.isArray(content) ||
+        !content.history_entry ||
+        typeof content.history_entry !== "object" ||
+        Array.isArray(content.history_entry) ||
+        typeof content.history_entry.id !== "string"
+      ) {
+        throw new Error(translate(m.revisionIntegrityFailed));
+      }
       if (content.history_entry.id !== entry.id) {
         throw new Error(translate(m.revisionInconsistent));
+      }
+      if (
+        typeof content.state_bytes !== "string" ||
+        typeof content.state_bytes_sha256 !== "string"
+      ) {
+        throw new Error(translate(m.revisionInvalid));
       }
       return historyRevisionMarkdown(
         content.state_bytes,
@@ -353,7 +386,7 @@ function HistoryPreview({
           </div>
         ) : error ? (
           <p className="p-8 text-center text-sm text-app-danger" role="alert">
-            {error.message}
+            {formatSafeUiError(error, t(m.revisionIntegrityFailed))}
           </p>
         ) : diff?.some((line) => line.kind !== "equal") ? (
           <HistoryDiff lines={diff} />
@@ -387,7 +420,10 @@ function HistoryPreview({
             ) : null}
             {restoreError ? (
               <p className="text-sm text-app-danger" role="alert">
-                {restoreError.message}
+                {formatSafeUiError(
+                  restoreError,
+                  t(teamHubErrorMessages.internal),
+                )}
               </p>
             ) : null}
           </div>
@@ -490,7 +526,7 @@ function TimelineList({
   if (error) {
     return (
       <p className="py-12 text-center text-sm text-app-danger" role="alert">
-        {error.message}
+        {formatSafeUiError(error, t(teamHubErrorMessages.unavailable))}
       </p>
     );
   }

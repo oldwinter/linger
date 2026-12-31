@@ -39,6 +39,7 @@ import type { TeamHubSkillManifest } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   formatLocalSkillSourceLabel,
@@ -66,6 +67,14 @@ import {
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import {
+  isPlainObject,
+  nonEmptyString,
+  normalizeSkillManifests,
+  normalizeTenantAgents,
+  parseAgentBindingsSnapshot,
+  safeString,
+} from "./skills-settings-resilience";
 import { localSkillsA11yMessages as lx } from "./local-skills-a11y.messages";
 import { skillsMessages as m } from "./skills.messages";
 import { rehearsalMessages as r } from "./rehearsal/rehearsal.messages";
@@ -248,11 +257,10 @@ function ScopedAgentSkillsManager({
     ? identityQuery.data.actors.find((actor) => actor?.tenant_id === tenantId)
         ?.id
     : undefined;
-  const agents = Array.isArray(agentsQuery.data?.items)
-    ? agentsQuery.data.items.filter((item): item is NonNullable<typeof item> =>
-        Boolean(item && typeof item === "object" && item.actor),
-      )
-    : [];
+  const agents = useMemo(
+    () => normalizeTenantAgents(agentsQuery.data?.items),
+    [agentsQuery.data?.items],
+  );
   const agent = agents.find((item) => item.actor.id === agentId);
   const canEdit = Boolean(
     !agent?.created_by?.id ||
@@ -288,19 +296,35 @@ function ScopedAgentSkillsManager({
   const allAgentSkills = useMemo(
     () =>
       Array.isArray(agent?.skill_bindings)
-        ? agent.skill_bindings.filter(
-            (skill): skill is NonNullable<typeof skill> =>
-              Boolean(skill && typeof skill === "object"),
-          )
+        ? agent.skill_bindings.flatMap((skill) => {
+            if (!isPlainObject(skill)) return [];
+            const skillId = nonEmptyString(skill.skill_id);
+            if (!skillId) return [];
+            return [
+              {
+                ...skill,
+                description: safeString(skill.description),
+                manifest_version: safeString(skill.manifest_version),
+                name: nonEmptyString(skill.name) ?? skillId,
+                skill_id: skillId,
+              },
+            ];
+          })
         : [],
     [agent?.skill_bindings],
+  );
+  const bindingsSnapshot = useMemo(
+    () => parseAgentBindingsSnapshot(bindingsQuery.data),
+    [bindingsQuery.data],
   );
   const explicitBindings = useMemo(
     () =>
       Array.isArray(bindingsQuery.data?.items)
         ? bindingsQuery.data.items.filter(
             (item): item is NonNullable<typeof item> =>
-              Boolean(item && typeof item === "object" && item.skill?.skill_id),
+              isPlainObject(item) &&
+              isPlainObject(item.skill) &&
+              Boolean(nonEmptyString(item.skill.skill_id)),
           )
         : [],
     [bindingsQuery.data?.items],
@@ -318,13 +342,7 @@ function ScopedAgentSkillsManager({
   );
 
   const manifests = useMemo(
-    () =>
-      Array.isArray(manifestsQuery.data)
-        ? manifestsQuery.data.filter(
-            (manifest): manifest is TeamHubSkillManifest =>
-              Boolean(manifest && typeof manifest === "object"),
-          )
-        : [],
+    () => normalizeSkillManifests(manifestsQuery.data),
     [manifestsQuery.data],
   );
   const manifestsBySkillVersion = useMemo(
@@ -344,7 +362,8 @@ function ScopedAgentSkillsManager({
       const existing = map.get(manifest.skill_id);
       if (
         !existing ||
-        Date.parse(manifest.created_at) >= Date.parse(existing.created_at)
+        (Date.parse(manifest.created_at) || 0) >=
+          (Date.parse(existing.created_at) || 0)
       ) {
         map.set(manifest.skill_id, manifest);
       }
@@ -468,35 +487,41 @@ function ScopedAgentSkillsManager({
 
   const toggleMutation = useMutation({
     mutationFn: async (skillId: string) => {
-      const current = bindingsQuery.data;
-      const binding = current?.items.find(
+      const snapshot = parseAgentBindingsSnapshot(bindingsQuery.data);
+      const binding = snapshot?.items.find(
         (item) => item.skill.skill_id === skillId,
       );
-      if (!current || !binding) throw new Error(t(m.loadSkillsFailed));
-      return putAgentSkillBinding(client, tenantId, agentId, skillId, {
-        config: binding.config,
-        enabled: !binding.enabled,
-        expected_binding_version: current.binding_version,
-        manifest_version: binding.skill.manifest_version,
-      });
+      if (!snapshot || !binding) throw new Error(t(m.loadSkillsFailed));
+      const saved = await putAgentSkillBinding(
+        client,
+        tenantId,
+        agentId,
+        skillId,
+        {
+          config: isPlainObject(binding.config) ? binding.config : {},
+          enabled: !binding.enabled,
+          expected_binding_version: snapshot.bindingVersion,
+          manifest_version: safeString(binding.skill.manifest_version),
+        },
+      );
+      if (!isPlainObject(saved)) throw new Error(t(m.bindingActionFailed));
+      return saved;
     },
     onSuccess: async () => {
       setActionError(null);
       await invalidateSkillQueries(queryClient, tenantId, agentId);
     },
     onError: (error) => {
-      setActionError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      setActionError(formatSafeUiError(error, t(m.bindingActionFailed)));
     },
     onSettled: releaseMutationLock,
   });
 
   const bindFromLibraryMutation = useMutation({
     mutationFn: async (manifest: TeamHubSkillManifest) => {
-      const current = bindingsQuery.data;
-      if (!current) throw new Error(t(m.loadSkillsFailed));
-      return putAgentSkillBinding(
+      const snapshot = parseAgentBindingsSnapshot(bindingsQuery.data);
+      if (!snapshot) throw new Error(t(m.loadSkillsFailed));
+      const saved = await putAgentSkillBinding(
         client,
         tenantId,
         agentId,
@@ -504,33 +529,33 @@ function ScopedAgentSkillsManager({
         {
           config: {},
           enabled: true,
-          expected_binding_version: current.binding_version,
+          expected_binding_version: snapshot.bindingVersion,
           manifest_version: manifest.manifest_version,
         },
       );
+      if (!isPlainObject(saved)) throw new Error(t(m.bindingActionFailed));
+      return saved;
     },
     onSuccess: async () => {
       setActionError(null);
       await invalidateSkillQueries(queryClient, tenantId, agentId);
     },
     onError: (error) => {
-      setActionError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      setActionError(formatSafeUiError(error, t(m.bindingActionFailed)));
     },
     onSettled: releaseMutationLock,
   });
 
   const unbindMutation = useMutation({
     mutationFn: async (skillId: string) => {
-      const current = bindingsQuery.data;
-      if (!current) throw new Error(t(m.loadSkillsFailed));
+      const snapshot = parseAgentBindingsSnapshot(bindingsQuery.data);
+      if (!snapshot) throw new Error(t(m.loadSkillsFailed));
       return deleteAgentSkillBinding(
         client,
         tenantId,
         agentId,
         skillId,
-        current.binding_version,
+        snapshot.bindingVersion,
       );
     },
     onSuccess: async () => {
@@ -540,8 +565,7 @@ function ScopedAgentSkillsManager({
       await invalidateSkillQueries(queryClient, tenantId, agentId);
     },
     onError: (error) => {
-      const msg =
-        error instanceof Error ? error.message : t(m.bindingActionFailed);
+      const msg = formatSafeUiError(error, t(m.bindingActionFailed));
       setUnbindError(msg);
       setActionError(msg);
     },
@@ -556,17 +580,25 @@ function ScopedAgentSkillsManager({
       readonly config: Record<string, unknown>;
       readonly skillId: string;
     }) => {
-      const current = bindingsQuery.data;
-      const binding = current?.items.find(
+      const snapshot = parseAgentBindingsSnapshot(bindingsQuery.data);
+      const binding = snapshot?.items.find(
         (item) => item.skill.skill_id === skillId,
       );
-      if (!current || !binding) throw new Error(t(m.loadSkillsFailed));
-      return putAgentSkillBinding(client, tenantId, agentId, skillId, {
-        config,
-        enabled: binding.enabled,
-        expected_binding_version: current.binding_version,
-        manifest_version: binding.skill.manifest_version,
-      });
+      if (!snapshot || !binding) throw new Error(t(m.loadSkillsFailed));
+      const saved = await putAgentSkillBinding(
+        client,
+        tenantId,
+        agentId,
+        skillId,
+        {
+          config,
+          enabled: binding.enabled,
+          expected_binding_version: snapshot.bindingVersion,
+          manifest_version: safeString(binding.skill.manifest_version),
+        },
+      );
+      if (!isPlainObject(saved)) throw new Error(t(m.bindingActionFailed));
+      return saved;
     },
     onSuccess: async () => {
       setConfigError(null);
@@ -575,9 +607,7 @@ function ScopedAgentSkillsManager({
       await invalidateSkillQueries(queryClient, tenantId, agentId);
     },
     onError: (error) => {
-      setConfigError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      setConfigError(formatSafeUiError(error, t(m.bindingActionFailed)));
     },
     onSettled: releaseMutationLock,
   });
@@ -1230,13 +1260,13 @@ function ScopedAgentSkillsManager({
                 currentActorId &&
                 agent &&
                 canEdit &&
-                bindingsQuery.data &&
+                bindingsSnapshot &&
                 inspectedBinding
                   ? {
                       actorId: currentActorId,
                       agentName: agent.actor.display_name,
                       binding: inspectedBinding,
-                      revision: bindingsQuery.data.binding_version,
+                      revision: bindingsSnapshot.bindingVersion,
                       versions: manifests
                         .filter(
                           (v) =>
