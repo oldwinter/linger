@@ -25,6 +25,15 @@ var ErrForbidden = errors.New("Agent access credential operation is forbidden")
 type Principal struct {
 	CredentialID, TenantID, AgentActorID, AgentID, AgentType string
 	UserArtifactOwnerActorID, SponsorActorID                 string
+	// SponsorAccountID holds the Human Sponsor's account ID when resolved.
+	SponsorAccountID string
+	// EnterpriseOrgID, EnterpriseRole, EnterpriseAccountID, and EnterpriseEmail
+	// carry the strictest active enterprise membership associated with this Agent
+	// when enterprise memberships exist for the tenant.
+	EnterpriseOrgID     string
+	EnterpriseRole      string
+	EnterpriseAccountID string
+	EnterpriseEmail     string
 	// PlacementBound reports whether the authenticated credential is bound to a
 	// Local Computer placement (assignment_revision IS NOT NULL) or a Run Token.
 	PlacementBound bool
@@ -143,21 +152,42 @@ func RevalidatePrincipalInTx(ctx context.Context, tx interface {
 	if principal.RunToken != nil || strings.HasPrefix(principal.CredentialID, runTokenIDPrefix) {
 		return revalidateRunTokenInTx(ctx, tx, principal)
 	}
-	var valid bool
-	err := tx.QueryRow(ctx, `SELECT true FROM agent_access_credentials credential JOIN agent_registrations registration
+	var agentType, userArtifactOwnerActorID, representedHumanActorID, createdByActorID, computerID string
+	err := tx.QueryRow(ctx, `SELECT registration.agent_type,
+ COALESCE(registration.user_artifact_owner_actor_id,''),
+ COALESCE(registration.represented_human_actor_id,''),
+ registration.created_by_actor_id,
+ COALESCE(registration.computer_id,'')
+ FROM agent_access_credentials credential JOIN agent_registrations registration
  ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
  AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
  WHERE credential.id=$1 AND credential.tenant_id=$2 AND credential.agent_actor_id=$3
  AND credential.agent_management_id=$4
  AND `+LiveSQL+` AND `+activeEnterpriseMembershipSQL("registration")+` AND ($5::bytea IS NULL OR credential.token_hash=$5)
- FOR SHARE OF credential,registration`, principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, principal.tokenHash).Scan(&valid)
+ FOR SHARE OF credential,registration`, principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, principal.tokenHash).Scan(
+		&agentType, &userArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &computerID,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
 	}
 	if err != nil {
 		return Principal{}, err
 	}
-	return principal, nil
+	verified := principal
+	if verified.AgentType == "" {
+		verified.AgentType = agentType
+	}
+	if verified.UserArtifactOwnerActorID == "" {
+		verified.UserArtifactOwnerActorID = userArtifactOwnerActorID
+	}
+	bindPrincipalSponsorActorID(&verified, representedHumanActorID, createdByActorID)
+	if err := hydrateEnterpriseIdentityInTx(ctx, tx, &verified, representedHumanActorID, createdByActorID, computerID); err != nil {
+		if errors.Is(err, ErrAuditorForbidden) {
+			return verified, err
+		}
+		return Principal{}, err
+	}
+	return verified, nil
 }
 
 type Issued struct {
@@ -386,6 +416,9 @@ func Authenticate(ctx context.Context, pool *pgxpool.Pool, token string) (Princi
 	defer tx.Rollback(ctx)
 	principal, err := AuthenticateInTx(ctx, tx, token)
 	if err != nil {
+		if errors.Is(err, ErrAuditorForbidden) {
+			return principal, err
+		}
 		return Principal{}, err
 	}
 	return principal, tx.Commit(ctx)
@@ -432,16 +465,18 @@ func AuthenticateInTx(ctx context.Context, tx pgx.Tx, token string) (Principal, 
 	}
 	digest := sha256.Sum256([]byte(token))
 	var p Principal
-	var representedHumanActorID, createdByActorID string
+	var representedHumanActorID, createdByActorID, computerID string
 	err := tx.QueryRow(ctx, `SELECT credential.id,registration.tenant_id,registration.actor_id,
  registration.agent_management_id,registration.agent_type,COALESCE(registration.user_artifact_owner_actor_id,''),
- COALESCE(registration.represented_human_actor_id,''),registration.created_by_actor_id,credential.assignment_revision IS NOT NULL
+ COALESCE(registration.represented_human_actor_id,''),registration.created_by_actor_id,
+ COALESCE(registration.computer_id,''),credential.assignment_revision IS NOT NULL
  FROM agent_access_credentials credential JOIN agent_registrations registration
  ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
  AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
  WHERE credential.token_hash=$1 AND `+LiveSQL+` AND `+activeEnterpriseMembershipSQL("registration")+`
  FOR SHARE OF credential,registration`, digest[:]).Scan(
-		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &p.PlacementBound)
+		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID,
+		&representedHumanActorID, &createdByActorID, &computerID, &p.PlacementBound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
 	}
@@ -451,6 +486,12 @@ func AuthenticateInTx(ctx context.Context, tx pgx.Tx, token string) (Principal, 
 	bindPrincipalSponsorActorID(&p, representedHumanActorID, createdByActorID)
 	p.tokenHash = append([]byte(nil), digest[:]...)
 	if err := validateExpectedIdentity(ctx, p); err != nil {
+		return Principal{}, err
+	}
+	if err := hydrateEnterpriseIdentityInTx(ctx, tx, &p, representedHumanActorID, createdByActorID, computerID); err != nil {
+		if errors.Is(err, ErrAuditorForbidden) {
+			return p, err
+		}
 		return Principal{}, err
 	}
 	return p, nil
