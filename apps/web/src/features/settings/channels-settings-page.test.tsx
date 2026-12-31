@@ -802,4 +802,82 @@ describe("ChannelsSettingsPage", () => {
       "More channels (2)",
     );
   });
+
+  it("blocks duplicate concurrent WeChat verify-code submissions on same-tick double-click and unlocks on retry (#3000)", async () => {
+    let rejectFirstVerify!: (error: Error) => void;
+    let verifyPostCount = 0;
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn((path: string) => {
+        if (path === "/v0/channels/{provider}/pairings") {
+          return Promise.resolve({
+            data: {
+              pairing_id: "pair_double_click",
+              provider: "wechat",
+              status: "need_verify_code",
+              qr_code_url: "https://ilinkai.weixin.qq.com/qr/double-click",
+            },
+          });
+        }
+        if (path === "/v0/channels/pairings/{pairingId}/verify-code") {
+          verifyPostCount += 1;
+          if (verifyPostCount === 1) {
+            return new Promise((_, reject) => {
+              rejectFirstVerify = reject;
+            });
+          }
+          return Promise.resolve({
+            data: {
+              pairing_id: "pair_double_click",
+              provider: "wechat",
+              status: "confirmed",
+            },
+          });
+        }
+        return Promise.resolve({ data: {} });
+      }),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    renderPage(api, "/t/tenant-qa/settings/channels?open=wechat");
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+    fireEvent.click(weChatSwitch);
+
+    const codeInput = await screen.findByPlaceholderText("Verification code");
+    fireEvent.change(codeInput, { target: { value: "123456" } });
+    const verifyButton = screen.getByRole("button", { name: "Verify" });
+
+    // Same-tick double-click must send only a single verify-code POST.
+    fireEvent.click(verifyButton);
+    fireEvent.click(verifyButton);
+    expect(verifyPostCount).toBe(1);
+
+    // After failure, the lock releases so the user can retry cleanly.
+    rejectFirstVerify(new Error("Temporary network error"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Verify" })).toBeEnabled(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(verifyPostCount).toBe(2));
+  });
 });

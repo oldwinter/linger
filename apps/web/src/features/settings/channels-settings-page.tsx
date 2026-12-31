@@ -188,11 +188,17 @@ function ChannelPairingSessionBody({
     null,
   );
   const [verifying, setVerifying] = useState(false);
+  const verifyingRef = useRef(false);
   const mountedRef = useRef(true);
   const activePairingIdRef = useRef<string | undefined>(undefined);
   const verifyControllerRef = useRef<AbortController | undefined>(undefined);
 
   function updateSession(next: IMChannelPairingSession) {
+    if (activePairingIdRef.current !== next.pairing_id) {
+      verifyControllerRef.current?.abort();
+      verifyingRef.current = false;
+      setVerifying(false);
+    }
     activePairingIdRef.current = next.pairing_id;
     setSession(next);
   }
@@ -201,6 +207,7 @@ function ChannelPairingSessionBody({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      verifyingRef.current = false;
       verifyControllerRef.current?.abort();
     };
   }, []);
@@ -303,7 +310,9 @@ function ChannelPairingSessionBody({
   async function submitVerification(input: string) {
     const trimmed = input.trim();
     const submittedPairingId = pairingId;
-    if (!trimmed || !submittedPairingId || verifying) return false;
+    if (!trimmed || !submittedPairingId || verifying || verifyingRef.current)
+      return false;
+    verifyingRef.current = true;
     verifyControllerRef.current?.abort();
     const controller = new AbortController();
     verifyControllerRef.current = controller;
@@ -352,6 +361,9 @@ function ChannelPairingSessionBody({
       }
       return false;
     } finally {
+      if (verifyControllerRef.current === controller) {
+        verifyingRef.current = false;
+      }
       if (
         mountedRef.current &&
         !controller.signal.aborted &&
@@ -886,27 +898,15 @@ export function ChannelsSettingsPage() {
   const safeBindings = Array.isArray(data?.bindings)
     ? data.bindings.filter(Boolean)
     : [];
-  const telegramBinding = safeBindings.find(
-    (binding) => binding.provider === "telegram",
-  );
-  const discordBinding = safeBindings.find(
-    (binding) => binding.provider === "discord",
-  );
-  const feishuBinding = safeBindings.find(
-    (binding) => binding.provider === "feishu",
-  );
-  const slackBinding = safeBindings.find(
-    (binding) => binding.provider === "slack",
-  );
-  const dingtalkBinding = safeBindings.find(
-    (binding) => binding.provider === "dingtalk",
-  );
-  const matrixBinding = safeBindings.find(
-    (binding) => binding.provider === "matrix",
-  );
-  const mattermostBinding = safeBindings.find(
-    (binding) => binding.provider === "mattermost",
-  );
+  const bindingByProvider = (provider: string) =>
+    safeBindings.find((binding) => binding.provider === provider);
+  const telegramBinding = bindingByProvider("telegram");
+  const discordBinding = bindingByProvider("discord");
+  const feishuBinding = bindingByProvider("feishu");
+  const slackBinding = bindingByProvider("slack");
+  const dingtalkBinding = bindingByProvider("dingtalk");
+  const matrixBinding = bindingByProvider("matrix");
+  const mattermostBinding = bindingByProvider("mattermost");
   const showTelegram = Boolean(supportedProviders?.has("telegram"));
   const showDiscord = Boolean(supportedProviders?.has("discord"));
   const showFeishu = Boolean(supportedProviders?.has("feishu"));

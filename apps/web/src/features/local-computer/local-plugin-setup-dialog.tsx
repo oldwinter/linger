@@ -6,7 +6,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -15,6 +15,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
+  TeamHubPluginCapability,
   TeamHubPluginConfigureRequest,
   TeamHubPluginConfigureView,
   TeamHubPluginEnvKeySpec,
@@ -25,6 +26,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { sanitizeCompanionPublicUrl } from "@/lib/garden-payload-guards";
 
 import { CommandLine, RuntimeSetupSteps } from "./computer-app-setup-dialog";
 import { Hint } from "./computer-hint";
@@ -111,6 +113,56 @@ function localPluginErrorText(
   return t(computersMessages.acpErrorGeneric);
 }
 
+function safeString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function normalizeAllowedEnv(raw: unknown): TeamHubPluginEnvKeySpec[] {
+  if (!Array.isArray(raw)) return [];
+  const specs: TeamHubPluginEnvKeySpec[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const key = safeString(record.key).trim();
+    if (!key) continue;
+    const label = safeString(record.label).trim() || key;
+    const placeholder =
+      typeof record.placeholder === "string" ? record.placeholder : undefined;
+    specs.push({
+      key,
+      label,
+      required: Boolean(record.required),
+      secret: Boolean(record.secret),
+      ...(placeholder !== undefined ? { placeholder } : {}),
+    });
+  }
+  return specs;
+}
+
+function normalizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string");
+}
+
+function normalizeCapabilities(raw: unknown): TeamHubPluginCapability[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is TeamHubPluginCapability => typeof item === "string",
+  );
+}
+
+function normalizeChannels(
+  raw: unknown,
+): TeamHubLocalComputerPlugin["channels"] {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter(
+    (
+      item,
+    ): item is NonNullable<TeamHubLocalComputerPlugin["channels"]>[number] =>
+      Boolean(item) && typeof item === "object" && !Array.isArray(item),
+  );
+}
+
 export function PluginSetupDialog({
   computer,
   plugin,
@@ -119,8 +171,37 @@ export function PluginSetupDialog({
 }: PluginSetupDialogProps) {
   const t = useT();
   const formId = useId();
-  const configuredSet = new Set(plugin.configured_env_keys);
-  const setup = needsRuntimeSetup(plugin);
+  const allowedEnv = normalizeAllowedEnv(plugin.allowed_env);
+  const configuredEnvKeys = normalizeStringArray(plugin.configured_env_keys);
+  const configuredSet = new Set(configuredEnvKeys);
+  const pluginName = safeString(plugin.name) || safeString(plugin.id);
+  const pluginDescription =
+    typeof plugin.description === "string" ? plugin.description : undefined;
+  const pluginInstallHint =
+    typeof plugin.install_hint === "string" ? plugin.install_hint : undefined;
+  const pluginMessage =
+    typeof plugin.message === "string" ? plugin.message : undefined;
+  const pluginIconSvg =
+    typeof plugin.icon_svg === "string" ? plugin.icon_svg : undefined;
+  const computerDisplayName =
+    safeString(computer.display_name) || safeString(computer.computer_id);
+  const safeDocsUrl = sanitizeCompanionPublicUrl(plugin.docs_url);
+  const safeSubscriptionUrl = sanitizeCompanionPublicUrl(
+    plugin.subscription_url,
+  );
+  const normalizedPlugin: TeamHubLocalComputerPlugin = {
+    ...plugin,
+    allowed_env: allowedEnv,
+    capabilities: normalizeCapabilities(plugin.capabilities),
+    channels: normalizeChannels(plugin.channels),
+    configured_env_keys: configuredEnvKeys,
+    description: pluginDescription,
+    icon_svg: pluginIconSvg,
+    install_hint: pluginInstallHint,
+    message: pluginMessage,
+    name: pluginName,
+  };
+  const setup = needsRuntimeSetup(normalizedPlugin);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [removing, setRemoving] = useState<TeamHubPluginEnvKeySpec | null>(
     null,
@@ -128,20 +209,25 @@ export function PluginSetupDialog({
   const [visibleKeys, setVisibleKeys] = useState<Record<string, boolean>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const hasSecrets = plugin.allowed_env.some((field) => field.secret);
-  const primarySpecs = plugin.allowed_env.filter(
+  useEffect(() => {
+    savingRef.current = false;
+  }, [computer.computer_id, plugin.id]);
+
+  const hasSecrets = allowedEnv.some((field) => field.secret);
+  const primarySpecs = allowedEnv.filter(
     (spec) => spec.required || spec.secret,
   );
-  const advancedSpecs = plugin.allowed_env.filter(
+  const advancedSpecs = allowedEnv.filter(
     (spec) => !spec.required && !spec.secret,
   );
-  const isRuntime = hasAcpRuntimeCapability(plugin);
-  const ready = pluginRuntimeStatus(plugin) === "ready";
+  const isRuntime = hasAcpRuntimeCapability(normalizedPlugin);
+  const ready = pluginRuntimeStatus(normalizedPlugin) === "ready";
   // Saved values never enter the form. Empty input always preserves them.
   const env = Object.fromEntries<string>(
-    plugin.allowed_env.flatMap(({ key }) => {
+    allowedEnv.flatMap(({ key }) => {
       const value = drafts[key]?.trim();
       return value ? [[key, value]] : [];
     }),
@@ -149,18 +235,22 @@ export function PluginSetupDialog({
   const changed = Object.keys(env).length > 0;
   const checkOnly = ready && !changed;
   const clearingRequired =
-    plugin.enabled && removing?.required && isStandaloneRuntime(plugin);
-  const blocked = runtimeBlockedByPolicy(computer, plugin);
+    plugin.enabled &&
+    removing?.required &&
+    isStandaloneRuntime(normalizedPlugin);
+  const blocked = runtimeBlockedByPolicy(computer, normalizedPlugin);
   // The owner consents to the contents this dialog opened with.
   const [reviewed] = useState(plugin.fingerprint);
   const replaced = plugin.fingerprint !== reviewed;
   const locked = computer.status !== "online" || replaced;
 
   async function save(request: TeamHubPluginConfigureRequest) {
-    if (saving || locked || (blocked && request.enabled)) return;
+    if (savingRef.current || saving || locked || (blocked && request.enabled))
+      return;
+    savingRef.current = true;
     setErrorMessage(null);
     // A CLI may already be signed in locally. Let its probe decide first.
-    const missing = plugin.allowed_env.find(
+    const missing = allowedEnv.find(
       (spec) =>
         spec.required &&
         !configuredSet.has(spec.key) &&
@@ -178,8 +268,8 @@ export function PluginSetupDialog({
       });
       if (
         request.enabled &&
-        isStandaloneRuntime(plugin) &&
-        view.plugin.status === "authentication_required"
+        isStandaloneRuntime(normalizedPlugin) &&
+        view?.plugin?.status === "authentication_required"
       ) {
         setErrorMessage(authError);
         return;
@@ -188,28 +278,29 @@ export function PluginSetupDialog({
     } catch (error) {
       setErrorMessage(localPluginErrorText(error, t, authError));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
 
   const linkField = primarySpecs.find((spec) => spec.secret) ?? primarySpecs[0];
   const links =
-    plugin.docs_url || isRuntime ? (
+    safeDocsUrl || safeSubscriptionUrl || isRuntime ? (
       <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
-        {plugin.docs_url ? (
+        {safeDocsUrl ? (
           <a
             className="hover:text-foreground"
-            href={plugin.docs_url}
+            href={safeDocsUrl}
             rel="noopener noreferrer"
             target="_blank"
           >
             {t(computersMessages.acpGetKeyLink)}
           </a>
         ) : null}
-        {plugin.subscription_url ? (
+        {safeSubscriptionUrl ? (
           <a
             className="hover:text-foreground"
-            href={plugin.subscription_url}
+            href={safeSubscriptionUrl}
             rel="noopener noreferrer"
             target="_blank"
           >
@@ -378,7 +469,7 @@ export function PluginSetupDialog({
         title={
           <span className="flex min-w-0 items-center gap-2">
             {isRuntime ? (
-              <PluginLogo active={ready} iconSvg={plugin.icon_svg} size={16} />
+              <PluginLogo active={ready} iconSvg={pluginIconSvg} size={16} />
             ) : null}
             <span className="truncate">
               {setup
@@ -386,9 +477,9 @@ export function PluginSetupDialog({
                     plugin.installed
                       ? computersMessages.signInToApp
                       : computersMessages.setUpApp,
-                    { app: plugin.name },
+                    { app: pluginName },
                   )
-                : t(computersMessages.acpDialogTitle, { plugin: plugin.name })}
+                : t(computersMessages.acpDialogTitle, { plugin: pluginName })}
             </span>
           </span>
         }
@@ -404,44 +495,36 @@ export function PluginSetupDialog({
           {isRuntime ? (
             <RuntimeSetupSteps
               icon={
-                <PluginLogo
-                  active={ready}
-                  iconSvg={plugin.icon_svg}
-                  size={14}
-                />
+                <PluginLogo active={ready} iconSvg={pluginIconSvg} size={14} />
               }
-              name={plugin.name}
+              name={pluginName}
               installed={plugin.installed}
               ready={ready}
-              installCommand={
-                plugin.installed ? undefined : plugin.install_hint
-              }
+              installCommand={plugin.installed ? undefined : pluginInstallHint}
             />
-          ) : plugin.description ? (
-            <p className="text-sm text-muted-foreground">
-              {plugin.description}
-            </p>
+          ) : pluginDescription ? (
+            <p className="text-sm text-muted-foreground">{pluginDescription}</p>
           ) : null}
           {plugin.installed &&
           plugin.status === "authentication_required" &&
-          plugin.allowed_env.length === 0 &&
-          plugin.install_hint ? (
-            <CommandLine command={plugin.install_hint} />
+          allowedEnv.length === 0 &&
+          pluginInstallHint ? (
+            <CommandLine command={pluginInstallHint} />
           ) : null}
 
-          {!plugin.installed && plugin.install_hint ? (
+          {!plugin.installed && pluginInstallHint ? (
             <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 p-3.5">
               <p className="text-sm font-medium text-foreground">
                 {t(computersMessages.acpInstallTitle, {
-                  computer: computer.display_name,
+                  computer: computerDisplayName,
                 })}
               </p>
               <p className="text-xs text-muted-foreground">
                 {t(computersMessages.acpInstallHint, {
-                  computer: computer.display_name,
+                  computer: computerDisplayName,
                 })}
               </p>
-              <CommandLine command={plugin.install_hint} />
+              <CommandLine command={pluginInstallHint} />
             </div>
           ) : null}
 
@@ -464,12 +547,12 @@ export function PluginSetupDialog({
                 ? t(computersMessages.acpPackageChanged)
                 : (errorMessage ?? t(computersMessages.acpExecutionBlocked))}
             </p>
-          ) : plugin.status === "error" && plugin.message ? (
+          ) : plugin.status === "error" && pluginMessage ? (
             <p
               className="rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3.5 py-2.5 font-mono text-xs text-muted-foreground"
               role="status"
             >
-              {plugin.message}
+              {pluginMessage}
             </p>
           ) : null}
         </form>
@@ -511,7 +594,7 @@ export function PluginSetupDialog({
               clearingRequired
                 ? computersMessages.acpDisableOnRemoval
                 : computersMessages.acpRemovalNotice,
-              { plugin: plugin.name },
+              { plugin: pluginName },
             )}
           </p>
         </ModalDialog>

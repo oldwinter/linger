@@ -488,4 +488,179 @@ describe("PluginSetupDialog", () => {
       "The plugin rejected these credentials.",
     );
   });
+
+  it.each([
+    ["data URI", "data:text/html,<script>alert(1)</script>"],
+    ["file URI", "file:///etc/passwd"],
+    ["javascript URI", "javascript:alert(1)"],
+    ["vbscript URI", "vbscript:msgbox(1)"],
+    ["blob URI", "blob:https://example.com/123"],
+    ["plain http URL", "http://insecure.example/key"],
+    ["protocol-relative URL", "//evil.example/key"],
+    ["WHATWG scheme without slashes", "https:evil.example/key"],
+    ["WHATWG single-slash authority", "https:/evil.example/key"],
+    ["WHATWG triple-slash authority", "https:///evil.example/key"],
+    ["WHATWG triple-slash with @", "https:///@evil.example/key"],
+    ["WHATWG scheme with @", "https:@evil.example/key"],
+    ["embedded credentials", "https://user:pass@evil.example/key"],
+    ["backslash in authority", "https://good.example\\@evil.example/key"],
+    ["newline control char", "https://docs.example.com/key\nInjected: 1"],
+    ["NUL control char", "https://docs.example.com/key\u0000"],
+    ["DEL control char", "https://docs.example.com/key\u007f"],
+    ["C1 control char", "https://docs.example.com/key\u0085"],
+    ["object payload", { nested: 1 }],
+    ["numeric payload", 12345],
+    ["null payload", null],
+    ["whitespace string", "   "],
+  ])(
+    "omits unsafe docs_url and subscription_url (%s) without echoing payload",
+    (_label, unsafeValue) => {
+      const plugin = {
+        ...dshHarness,
+        docs_url: unsafeValue as unknown as string,
+        subscription_url: unsafeValue as unknown as string,
+      };
+      render(
+        <PluginSetupDialog
+          computer={sampleComputer([plugin])}
+          plugin={plugin}
+          onSave={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(screen.queryByRole("link")).toBeNull();
+      if (typeof unsafeValue === "string" && unsafeValue.trim()) {
+        expect(document.body.textContent ?? "").not.toContain(
+          unsafeValue.trim(),
+        );
+      }
+    },
+  );
+
+  it("renders benign https docs_url and subscription_url with noopener noreferrer", () => {
+    const plugin: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      docs_url: "https://docs.example.com/key",
+      subscription_url: "https://billing.example.com/plan",
+    };
+    render(
+      <PluginSetupDialog
+        computer={sampleComputer([plugin])}
+        plugin={plugin}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const docsLink = screen.getByRole("link", { name: "Get a key \u2197" });
+    expect(docsLink).toHaveAttribute("href", "https://docs.example.com/key");
+    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(docsLink).toHaveAttribute("target", "_blank");
+
+    const planLink = screen.getByRole("link", { name: "Subscription \u2197" });
+    expect(planLink).toHaveAttribute(
+      "href",
+      "https://billing.example.com/plan",
+    );
+    expect(planLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(planLink).toHaveAttribute("target", "_blank");
+  });
+
+  it("renders safely when allowed_env and sibling fields are null or malformed", () => {
+    const malformedCases = [
+      {
+        ...dshHarness,
+        enabled: false,
+        allowed_env:
+          null as unknown as TeamHubLocalComputerPlugin["allowed_env"],
+        configured_env_keys: null as unknown as string[],
+        capabilities:
+          null as unknown as TeamHubLocalComputerPlugin["capabilities"],
+        description: { nested: 1 } as unknown as string,
+        name: { nested: 2 } as unknown as string,
+        message: { nested: 3 } as unknown as string,
+        install_hint: { nested: 4 } as unknown as string,
+      },
+      {
+        ...dshHarness,
+        enabled: false,
+        allowed_env: [
+          null,
+          undefined,
+          42,
+          { name: 123 },
+          { key: 123 },
+          {
+            key: "SAFE_KEY",
+            label: 999,
+            required: true,
+            secret: true,
+            placeholder: { nested: 5 },
+          },
+        ] as unknown as TeamHubLocalComputerPlugin["allowed_env"],
+      },
+    ];
+
+    for (const malformed of malformedCases) {
+      cleanup();
+      render(
+        <PluginSetupDialog
+          computer={sampleComputer([malformed])}
+          plugin={malformed}
+          onSave={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(screen.getByRole("dialog")).toBeVisible();
+    }
+    expect(screen.getByLabelText("SAFE_KEY")).toBeVisible();
+  });
+
+  it("prevents duplicate concurrent onSave calls on same-tick double-click and unlocks after error", async () => {
+    let rejectFirst!: (error: Error) => void;
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce({
+        plugin: { ...dshHarness, enabled: true, status: "ready" },
+      });
+    const onClose = vi.fn();
+    const plugin: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      enabled: false,
+    };
+
+    render(
+      <PluginSetupDialog
+        computer={sampleComputer([plugin])}
+        plugin={plugin}
+        onSave={onSave}
+        onClose={onClose}
+      />,
+    );
+
+    const submitButton = screen.getByRole("button", { name: "Save & enable" });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    rejectFirst(
+      new TeamHubError({
+        code: "LOCAL_PLUGIN_PROBE_FAILED",
+        message: "temporary failure",
+        status: 502,
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save & enable" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(onSave).toHaveBeenCalledTimes(2);
+  });
 });
