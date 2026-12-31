@@ -128,8 +128,11 @@ func TestRetractedQuoteLingerX(t *testing.T) {
 	if countRows(t, env, "SELECT count(*) FROM message_pins WHERE message_id=$1", source.ID) != 0 {
 		t.Fatal("withdrawn pin retained")
 	}
-	if countRows(t, env, "SELECT count(*) FROM document_context_bindings WHERE document_id=$1 AND room_id=$2 AND status='active'", source.Attachments[0].DocumentID, room.ID) != 1 {
-		t.Fatal("standalone Room document binding was removed")
+	if countRows(t, env, "SELECT count(*) FROM document_context_bindings WHERE document_id=$1 AND room_id=$2 AND status='suspended'", source.Attachments[0].DocumentID, room.ID) != 1 {
+		t.Fatal("withdrawn-only Room document binding was not suspended")
+	}
+	if countRows(t, env, "SELECT count(*) FROM documents WHERE id=$1 AND status='active'", source.Attachments[0].DocumentID) != 1 {
+		t.Fatal("owner Document was unexpectedly removed")
 	}
 	if countRows(t, env, "SELECT count(*) FROM room_events WHERE room_id=$1 AND resource_id=$2 AND event_type='document.created' AND payload->>'kind'='message.hidden'", room.ID, source.Attachments[0].DocumentID) != 1 {
 		t.Fatal("upload event not hidden")

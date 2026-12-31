@@ -97,11 +97,29 @@ func activeEnterpriseMembershipSQL(regAlias string) string {
    AND em.actor_id IN (` + regAlias + `.created_by_actor_id,` + regAlias + `.represented_human_actor_id,` + regAlias + `.user_artifact_owner_actor_id)
    AND em.status<>'active'
 ) AND NOT EXISTS (
+ SELECT 1 FROM actors a
+ JOIN enterprise_memberships em
+   ON em.tenant_id=a.tenant_id AND em.account_id=a.account_id
+ WHERE a.tenant_id=` + regAlias + `.tenant_id
+   AND a.id IN (` + regAlias + `.created_by_actor_id,` + regAlias + `.represented_human_actor_id,` + regAlias + `.user_artifact_owner_actor_id)
+   AND a.account_id IS NOT NULL
+   AND em.status<>'active'
+) AND NOT EXISTS (
  SELECT 1 FROM local_computers lc
  JOIN enterprise_memberships em
    ON em.tenant_id=lc.owner_tenant_id AND em.actor_id=lc.owner_actor_id
  WHERE lc.computer_id=` + regAlias + `.computer_id
    AND lc.owner_tenant_id=` + regAlias + `.tenant_id
+   AND em.status<>'active'
+) AND NOT EXISTS (
+ SELECT 1 FROM local_computers lc
+ JOIN actors a
+   ON a.tenant_id=lc.owner_tenant_id AND a.id=lc.owner_actor_id
+ JOIN enterprise_memberships em
+   ON em.tenant_id=a.tenant_id AND em.account_id=a.account_id
+ WHERE lc.computer_id=` + regAlias + `.computer_id
+   AND lc.owner_tenant_id=` + regAlias + `.tenant_id
+   AND a.account_id IS NOT NULL
    AND em.status<>'active'
 )`
 }
@@ -298,8 +316,11 @@ func (s *Service) issueManaged(ctx context.Context, agentID, label string, expec
 	// with a placement move, which commits its new assignment under this lock.
 	var actorID, tenantID, computerID, workspaceGrantID string
 	var assignmentRevision int64
-	err = tx.QueryRow(ctx, `SELECT actor_id,tenant_id,COALESCE(computer_id,''),COALESCE(workspace_grant_id,''),assignment_revision
- FROM agent_registrations WHERE agent_management_id=$1 AND status='active' FOR SHARE`, agentID).Scan(
+	err = tx.QueryRow(ctx, `SELECT registration.actor_id,registration.tenant_id,COALESCE(registration.computer_id,''),COALESCE(registration.workspace_grant_id,''),registration.assignment_revision
+ FROM agent_registrations registration
+ WHERE registration.agent_management_id=$1 AND registration.status='active'
+   AND `+activeEnterpriseMembershipSQL("registration")+`
+ FOR SHARE OF registration`, agentID).Scan(
 		&actorID, &tenantID, &computerID, &workspaceGrantID, &assignmentRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Issued{}, false, ErrForbidden

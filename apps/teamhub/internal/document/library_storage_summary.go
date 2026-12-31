@@ -174,11 +174,45 @@ func queryTrashSummaryTx(ctx context.Context, tx pgx.Tx, actorID, tenantID strin
 	return out, nil
 }
 
-// activeStorageSummarySQL resolves accessible active Documents once via
-// resolve_human_documents_access_v2 and computes totals, Top 20 large Documents,
-// and per-owner breakdowns in a single set-based pass with no correlated SubPlans.
+// activeStorageSummarySQL resolves accessible active Documents once with strict
+// root-Room participation, enterprise membership, and withdrawn-attachment
+// exclusion, computing totals, Top 20 large Documents, and per-owner breakdowns
+// in a single set-based pass with no correlated SubPlans.
 const activeStorageSummarySQL = `
-	WITH accessible_base AS MATERIALIZED (
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id, actor.tenant_id, actor.account_id
+		FROM actors actor
+		LEFT JOIN enterprise_memberships em_actor
+		  ON em_actor.tenant_id = actor.tenant_id
+		 AND em_actor.actor_id = actor.id
+		 AND em_actor.status IN ('suspended', 'offboarded')
+		LEFT JOIN enterprise_memberships em_acct
+		  ON em_acct.tenant_id = actor.tenant_id
+		 AND em_acct.account_id = actor.account_id
+		 AND em_acct.status IN ('suspended', 'offboarded')
+		WHERE actor.id = $1::text
+		  AND actor.tenant_id = $2::text
+		  AND actor.account_id = $3::text
+		  AND actor.kind = 'human'
+		  AND em_actor.id IS NULL
+		  AND em_acct.id IS NULL
+	),` + strictHumanGrantedCTEsSQL + `,
+	wiki_pages AS MATERIALIZED (
+		SELECT DISTINCT page.document_id
+		FROM document_context_bindings page
+		WHERE EXISTS (SELECT 1 FROM granted)
+		  AND page.tenant_id = $2::text
+		  AND page.binding_kind = 'wiki_page'
+	),
+	tenant_versions AS MATERIALIZED (
+		SELECT ver.id,
+		       ver.content_object_id,
+		       ver.size_bytes::bigint AS size_bytes
+		FROM document_versions ver
+		WHERE EXISTS (SELECT 1 FROM granted)
+		  AND ver.tenant_id = $2::text
+	),
+	accessible_base AS MATERIALIZED (
 		SELECT document.id,
 		       document.tenant_id,
 		       document.title,
@@ -191,20 +225,27 @@ const activeStorageSummarySQL = `
 		       document.owner_actor_kind,
 		       GREATEST(document.updated_at, body.updated_at) AS effective_updated_at,
 		       (document.owner_actor_id = $1::text) AS is_owned,
-		       access.content_role,
+		       CASE
+		           WHEN wp.document_id IS NOT NULL THEN 'viewer'
+		           WHEN access.role_rank = 4 THEN 'owner'
+		           WHEN access.role_rank = 3 THEN 'manager'
+		           WHEN access.role_rank = 2 THEN 'editor'
+		           ELSE 'viewer'
+		       END::text AS content_role,
 		       ver.id AS version_id,
 		       ver.content_object_id AS version_content_object_id,
-		       ver.size_bytes::bigint AS version_size_bytes,
+		       ver.size_bytes AS version_size_bytes,
 		       octet_length(body.state)::bigint AS body_size_bytes
-		FROM resolve_human_documents_access_v2($3) access
+		FROM granted access
 		JOIN documents document
 		  ON document.id = access.document_id
 		 AND document.tenant_id = $2::text
 		 AND document.status = 'active'
 		 AND document.purged_at IS NULL
-		LEFT JOIN document_versions ver
+		LEFT JOIN wiki_pages wp
+		  ON wp.document_id = document.id
+		LEFT JOIN tenant_versions ver
 		  ON ver.id = document.current_version_id
-		 AND ver.tenant_id = $2::text
 		LEFT JOIN document_bodies body
 		  ON body.document_id = document.id
 	), accessible_assets AS MATERIALIZED (
@@ -310,15 +351,6 @@ const activeStorageSummarySQL = `
 		JOIN top_docs td ON td.id = b.document_id AND td.tenant_id = b.tenant_id
 		WHERE b.binding_kind = 'wiki_page'
 		GROUP BY b.document_id
-	), top_owned_agents AS (
-		SELECT reg.actor_id
-		FROM agent_registrations reg
-		WHERE reg.tenant_id = $2
-		  AND COALESCE(
-		      reg.user_artifact_owner_actor_id,
-		      reg.represented_human_actor_id,
-		      reg.created_by_actor_id
-		  ) = $1
 	), top_json AS (
 		SELECT COALESCE(jsonb_agg(
 			jsonb_build_object(
@@ -342,7 +374,7 @@ const activeStorageSummarySQL = `
 		FROM top_docs d
 		JOIN actors owner ON owner.id = d.owner_actor_id AND owner.tenant_id = d.tenant_id
 		LEFT JOIN top_wiki_flags wf ON wf.document_id = d.id
-		LEFT JOIN top_owned_agents oa ON oa.actor_id = d.owner_actor_id
+		LEFT JOIN owned_agents oa ON oa.actor_id = d.owner_actor_id
 	), owner_logical AS (
 		SELECT d.owner_actor_id,
 		       BOOL_OR(d.is_owned) AS is_owned,

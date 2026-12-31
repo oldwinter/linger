@@ -383,6 +383,7 @@ func (s *Service) issueRunTokenInTx(ctx context.Context, tx pgx.Tx, signingKey [
  FROM agent_registrations reg
  LEFT JOIN actors actor ON actor.id = reg.actor_id AND actor.tenant_id = reg.tenant_id
  WHERE reg.agent_management_id = $1 AND reg.status = 'active'
+   AND `+activeEnterpriseMembershipSQL("reg")+`
  FOR SHARE OF reg`, agentID).Scan(
 		&actorID, &tenantID, &agentType, &computerID, &workspaceGrantID, &assignmentRevision, &agentDisplayName,
 	)

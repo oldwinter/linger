@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 // LibraryTrashAgentIdempotencyOperation returns the shared idempotency
@@ -199,18 +200,24 @@ func inspectTrashMoveDocumentTx(
 	accountID, tenantID, documentID string,
 	forUpdate bool,
 ) (libraryTrashMoveDocRow, error) {
-	query := `SELECT document.tenant_id, actor.id, document.status, document.title, document.updated_at
+	query := `SELECT document.tenant_id, principal.id, (` + effectiveDocumentOwnerSQL + `)::boolean,
+		document.status, document.title, document.updated_at
 		FROM documents document
-		JOIN actors actor ON actor.tenant_id=document.tenant_id AND actor.account_id=$2 AND actor.kind='human'
-		LEFT JOIN LATERAL resolve_human_document_access_v2($2, document.id) access ON true
+		JOIN actors principal ON principal.tenant_id=document.tenant_id AND principal.account_id=$2 AND principal.kind='human'
 		WHERE document.id=$1 AND document.tenant_id=$3 AND document.purged_at IS NULL
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
-		      WHERE em.tenant_id=actor.tenant_id
-		        AND em.account_id=actor.account_id
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.actor_id=principal.id
 		        AND em.status IN ('suspended', 'offboarded')
 		  )
-		  AND (document.owner_actor_id=actor.id OR access.content_role IN ('owner','manager'))
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND principal.account_id IS NOT NULL
+		        AND em.account_id=principal.account_id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM document_context_bindings page
 		      WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
@@ -220,14 +227,30 @@ func inspectTrashMoveDocumentTx(
 		query += ` FOR UPDATE OF document`
 	}
 	row := libraryTrashMoveDocRow{ID: documentID}
+	var isEffectiveOwner bool
 	err := tx.QueryRow(ctx, query, documentID, accountID, tenantID).Scan(
-		&row.TenantID, &row.ActorID, &row.Status, &row.Title, &row.UpdatedAt,
+		&row.TenantID, &row.ActorID, &isEffectiveOwner, &row.Status, &row.Title, &row.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return row, nil
 	}
 	if err != nil {
 		return libraryTrashMoveDocRow{}, err
+	}
+	if !isEffectiveOwner {
+		access, accessErr := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+			AccountID:  accountID,
+			DocumentID: documentID,
+		})
+		if errors.Is(accessErr, pgx.ErrNoRows) {
+			return libraryTrashMoveDocRow{ID: documentID}, nil
+		}
+		if accessErr != nil {
+			return libraryTrashMoveDocRow{}, accessErr
+		}
+		if access.ContentRole != "owner" && access.ContentRole != "manager" {
+			return libraryTrashMoveDocRow{ID: documentID}, nil
+		}
 	}
 	row.Accessible = true
 	return row, nil
@@ -246,6 +269,13 @@ func inspectTrashRestoreDocumentTx(
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.actor_id=principal.id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND principal.account_id IS NOT NULL
 		        AND em.account_id=principal.account_id
 		        AND em.status IN ('suspended', 'offboarded')
 		  )
@@ -384,6 +414,9 @@ func (s *Service) moveAgentLibraryDocumentsToTrashOnce(
 		ExpectedStateVersion:    input.ExpectedStateVersion,
 	})
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+		return MoveAgentLibraryDocumentsToTrashResult{}, err
+	}
+	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return MoveAgentLibraryDocumentsToTrashResult{}, err
 	}
 	if replay, found, err := idempotency.Lookup(ctx, tx, idemKey, reqHash); errors.Is(err, idempotency.ErrConflict) {
@@ -556,6 +589,9 @@ func (s *Service) restoreAgentLibraryTrashDocumentOnce(
 		ExpectedStateVersion:    input.ExpectedStateVersion,
 	})
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+		return RestoreAgentLibraryTrashResult{}, err
+	}
+	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return RestoreAgentLibraryTrashResult{}, err
 	}
 	if replay, found, err := idempotency.Lookup(ctx, tx, idemKey, reqHash); errors.Is(err, idempotency.ErrConflict) {
