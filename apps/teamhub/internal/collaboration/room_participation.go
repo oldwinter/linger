@@ -3,11 +3,14 @@ package collaboration
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -15,13 +18,32 @@ import (
 var ErrRoomParticipationLeft = errors.New("rejoin the Room before sending messages")
 
 // SetRoomParticipation leaves or rejoins an ordinary Room. Repeating the
-// current status changes nothing.
+// current status changes nothing. Leaving atomically isolates the caller's
+// AnotherMe Agents in the Room and its active child Side Chats; rejoining
+// clears left_at, advances membership event floors so departure-gap events
+// never backfill to AnotherMe, and reactivates suspended Meta Contexts.
 func (s *Service) SetRoomParticipation(ctx context.Context, accountID, roomID string, input httpapi.RoomParticipationRequest) (httpapi.Room, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
 	defer tx.Rollback(ctx)
+	model, err := s.setRoomParticipationTx(ctx, tx, accountID, roomID, input)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return httpapi.Room{}, err
+	}
+	return model, nil
+}
+
+func (s *Service) setRoomParticipationTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID, roomID string,
+	input httpapi.RoomParticipationRequest,
+) (httpapi.Room, error) {
 	queries := s.queries.WithTx(tx)
 	if err := roomcreation.LockMembership(ctx, queries, roomID); err != nil {
 		return httpapi.Room{}, err
@@ -46,21 +68,7 @@ func (s *Service) SetRoomParticipation(ctx context.Context, accountID, roomID st
 	}
 	nextLeft := input.Status == "left"
 	if hasLeft.Bool != nextLeft {
-		seq, err := roomevent.Append(ctx, queries, roomevent.Input{
-			TenantID: room.TenantID, RoomID: roomID, EventType: "room.participation.changed",
-			ActorID: caller.ID, ResourceID: caller.ID,
-			Payload: map[string]any{"kind": "room.participation.changed", "actor_id": caller.ID, "status": input.Status},
-		})
-		if err != nil {
-			return httpapi.Room{}, err
-		}
-		if err := queries.SetRoomParticipation(ctx, store.SetRoomParticipationParams{RoomID: roomID, ActorID: caller.ID, RoomSeq: seq, HasLeft: nextLeft}); err != nil {
-			return httpapi.Room{}, err
-		}
-		if err := queries.SetThreadParticipationReadStates(ctx, store.SetThreadParticipationReadStatesParams{RoomID: roomID, ActorID: caller.ID, HasLeft: nextLeft}); err != nil {
-			return httpapi.Room{}, err
-		}
-		if err := queries.SetSideChatParticipationReadStates(ctx, store.SetSideChatParticipationReadStatesParams{RoomID: roomID, ActorID: caller.ID, HasLeft: nextLeft}); err != nil {
+		if err := applyRoomParticipationChangeTx(ctx, queries, room, caller, input.Status, nextLeft); err != nil {
 			return httpapi.Room{}, err
 		}
 	}
@@ -70,10 +78,169 @@ func (s *Service) SetRoomParticipation(ctx context.Context, accountID, roomID st
 	}
 	model := roomModel(room, creator)
 	model.Participation = &input.Status
-	if err := tx.Commit(ctx); err != nil {
-		return httpapi.Room{}, err
-	}
 	return model, nil
+}
+
+func applyRoomParticipationChangeTx(
+	ctx context.Context,
+	queries *store.Queries,
+	room store.Room,
+	caller store.Actor,
+	status httpapi.RoomParticipationStatus,
+	nextLeft bool,
+) error {
+	childSideChatIDs, err := queries.ListActiveSideChatIDsForParticipation(ctx, store.ListActiveSideChatIDsForParticipationParams{
+		ParentRoomID: room.ID,
+		HumanActorID: caller.ID,
+	})
+	if err != nil {
+		return err
+	}
+	if len(childSideChatIDs) > 0 {
+		if err := roomcreation.LockMemberships(ctx, queries, childSideChatIDs...); err != nil {
+			return err
+		}
+	}
+	anotherMeIDs, err := queries.ListHumanAnotherMeActorIDs(ctx, store.ListHumanAnotherMeActorIDsParams{
+		TenantID:     room.TenantID,
+		HumanActorID: caller.ID,
+	})
+	if err != nil {
+		return err
+	}
+	anotherMeIDs = slices.Compact(slices.Sorted(slices.Values(anotherMeIDs)))
+	if len(anotherMeIDs) > 0 {
+		if err := tenantmembership.LockAgents(ctx, queries, anotherMeIDs...); err != nil {
+			return err
+		}
+	}
+	allScopeRoomIDs := slices.Compact(slices.Sorted(slices.Values(append([]string{room.ID}, childSideChatIDs...))))
+	lockedByAgent := make(map[string][]store.GetRoomMemberForUpdateRow, len(anotherMeIDs))
+	if len(anotherMeIDs) > 0 {
+		for _, rID := range allScopeRoomIDs {
+			for _, agentID := range anotherMeIDs {
+				locked, lockErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+					RoomID: rID, ActorID: agentID,
+				})
+				if errors.Is(lockErr, pgx.ErrNoRows) {
+					continue
+				}
+				if lockErr != nil {
+					return lockErr
+				}
+				lockedByAgent[agentID] = append(lockedByAgent[agentID], locked)
+			}
+		}
+		if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, anotherMeIDs, allScopeRoomIDs); err != nil {
+			return err
+		}
+	}
+	if !nextLeft {
+		childThreads, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+			TenantID:      room.TenantID,
+			ParentRoomIds: allScopeRoomIDs,
+		})
+		if threadErr != nil {
+			return threadErr
+		}
+		lockDeliveryIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(allScopeRoomIDs), childThreads...))))
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: room.TenantID,
+			RoomIds:  lockDeliveryIDs,
+		}); err != nil {
+			return err
+		}
+	}
+	seq, err := roomevent.Append(ctx, queries, roomevent.Input{
+		TenantID: room.TenantID, RoomID: room.ID, EventType: "room.participation.changed",
+		ActorID: caller.ID, ResourceID: caller.ID,
+		Payload: map[string]any{"kind": "room.participation.changed", "actor_id": caller.ID, "status": status},
+	})
+	if err != nil {
+		return err
+	}
+	if err := setActorParticipationStates(ctx, queries, room.ID, caller.ID, caller.ID, seq, nextLeft, true); err != nil {
+		return err
+	}
+	if !nextLeft {
+		if err := queries.AdvanceRoomParticipationEventFloors(ctx, store.AdvanceRoomParticipationEventFloorsParams{
+			RoomID:       room.ID,
+			RoomSeq:      seq,
+			ActorID:      caller.ID,
+			HumanActorID: caller.ID,
+		}); err != nil {
+			return err
+		}
+	}
+	for _, agentID := range anotherMeIDs {
+		memberships := lockedByAgent[agentID]
+		inParent := false
+		memberRoomIDs := make([]string, 0, len(memberships))
+		for _, m := range memberships {
+			memberRoomIDs = append(memberRoomIDs, m.RoomID)
+			if m.RoomID == room.ID {
+				inParent = true
+			}
+		}
+		if err := setActorParticipationStates(ctx, queries, room.ID, agentID, caller.ID, seq, nextLeft, inParent); err != nil {
+			return err
+		}
+		if nextLeft {
+			for _, m := range memberships {
+				if err := agentruntimestate.SuspendRoomContextsForMembershipRevocation(ctx, queries, agentID, m.RoomID, m.MembershipEpochID); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if len(memberRoomIDs) == 0 {
+			continue
+		}
+		if err := queries.AdvanceRoomParticipationEventFloors(ctx, store.AdvanceRoomParticipationEventFloorsParams{
+			RoomID:       room.ID,
+			RoomSeq:      seq,
+			ActorID:      agentID,
+			HumanActorID: caller.ID,
+		}); err != nil {
+			return err
+		}
+		if err := queries.ReactivateSuspendedMetaContextsForParticipation(ctx, store.ReactivateSuspendedMetaContextsForParticipationParams{
+			AgentActorID: agentID,
+			RoomIds:      memberRoomIDs,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setActorParticipationStates(
+	ctx context.Context,
+	queries *store.Queries,
+	roomID, actorID, humanActorID string,
+	roomSeq int64,
+	hasLeft, inParentRoom bool,
+) error {
+	if inParentRoom {
+		if err := queries.SetRoomParticipation(ctx, store.SetRoomParticipationParams{
+			RoomID: roomID, ActorID: actorID, RoomSeq: roomSeq, HasLeft: hasLeft,
+		}); err != nil {
+			return err
+		}
+		if err := queries.SetThreadParticipationReadStates(ctx, store.SetThreadParticipationReadStatesParams{
+			RoomID: roomID, ActorID: actorID, HasLeft: hasLeft,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := queries.SetSideChatParticipationReadStates(ctx, store.SetSideChatParticipationReadStatesParams{
+		RoomID: roomID, ActorID: actorID, HasLeft: hasLeft,
+	}); err != nil {
+		return err
+	}
+	return queries.SetBtwSideChatParticipationReadStates(ctx, store.SetBtwSideChatParticipationReadStatesParams{
+		ActorID: actorID, HasLeft: hasLeft, RoomID: roomID, HumanActorID: humanActorID,
+	})
 }
 
 // CanParticipateInRoom rechecks active membership before exposing local

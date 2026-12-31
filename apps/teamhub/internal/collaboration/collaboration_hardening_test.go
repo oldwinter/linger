@@ -76,6 +76,7 @@ type hardeningFakeTx struct {
 	anotherMeByUser map[string]string
 	boundDocs       []string
 	childThreads    []string
+	btwSideChats    []store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow
 	deletionMembers []store.ListRoomMembersForDeletionRow
 	pendingDecision map[string]bool
 	registrationErr error
@@ -322,6 +323,12 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		return &fakeRows{}, nil
 	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
+	case strings.Contains(sql, "-- name: ListActiveBtwSideChatIDsByParentRoomAndMember "):
+		rows := make([][]any, 0, len(tx.btwSideChats))
+		for _, item := range tx.btwSideChats {
+			rows = append(rows, []any{item.ID, item.OwnedByActor})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListActiveChildThreadIDsByParentRooms "):
 		rows := make([][]any, 0, len(tx.childThreads))
 		for _, id := range tx.childThreads {
