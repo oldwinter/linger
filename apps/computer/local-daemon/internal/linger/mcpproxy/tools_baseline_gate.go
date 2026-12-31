@@ -413,11 +413,7 @@ func (g *proxyBaselineGuard) handleToolsListResponse(
 		return
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		copyHeaders(writer.Header(), response.Header)
-		writer.WriteHeader(response.StatusCode)
-		if _, err := io.Copy(writer, response.Body); err != nil && observed != nil {
-			observed.interrupted = true
-		}
+		writeProxiedResponse(writer, response, responseMedia, observed)
 		return
 	}
 	if hasUnexpectedContentEncoding(response.Header) ||
