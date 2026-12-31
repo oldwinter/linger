@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/httpx"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 	"golang.org/x/crypto/curve25519"
@@ -51,6 +53,8 @@ const (
 	MaxPendingHostChallenges = 4096
 	// MaxPendingEnvelopesPerPair caps unacknowledged pending envelopes per (sender, recipient).
 	MaxPendingEnvelopesPerPair = 20
+	// MaxPendingEnvelopesPerSender caps total unacknowledged pending envelopes across all recipients for one sender account.
+	MaxPendingEnvelopesPerSender = 100
 )
 
 const (
@@ -77,10 +81,12 @@ var (
 	ErrInviteUsed           = errors.New("invite already claimed")
 	ErrInviteRevoked        = errors.New("invite revoked")
 	ErrPeerRevoked          = errors.New("peer relationship has been revoked by recipient")
+	ErrPeerNotFound         = errors.New("recipient peer host not found")
 	ErrEnvelopeNotFound     = errors.New("envelope not found")
 	ErrEnvelopeForbidden    = errors.New("envelope belongs to another host")
 	ErrEnvelopeExists       = errors.New("envelope id already exists")
 	ErrMailboxQuotaExceeded = errors.New("pending envelope quota exceeded for sender and recipient")
+	ErrStorageQuotaExceeded = errors.New("storage quota exceeded")
 )
 
 // HostChallengeRequest starts a cryptographic Proof-of-Possession handshake to bind host_id.
@@ -199,15 +205,21 @@ type hostBindChallenge struct {
 // Service manages blind peer invite rendezvous, ciphertext envelopes, and peer revocations.
 type Service struct {
 	db         *storage.DB
+	cfg        config.Config
 	now        func() time.Time
 	mu         sync.Mutex
 	challenges map[string]hostBindChallenge
 }
 
 // NewService constructs a clean-room peerrelay Service backed by db.
-func NewService(db *storage.DB) *Service {
+func NewService(db *storage.DB, cfgs ...config.Config) *Service {
+	cfg := config.DefaultConfig()
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
 	return &Service{
 		db:         db,
+		cfg:        cfg,
 		now:        func() time.Time { return time.Now().UTC() },
 		challenges: map[string]hostBindChallenge{},
 	}
@@ -443,6 +455,9 @@ func (s *Service) BindHost(ctx context.Context, userID, hostID, publicKeyB64, ch
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	return s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if _, err := lockUserForPeerRelayTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		res, insErr := tx.Exec(ctx,
 			`INSERT INTO peer_hosts (host_id, owner_user_id, public_key, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?)
@@ -718,12 +733,10 @@ func (s *Service) DepositEnvelope(ctx context.Context, userID string, req Deposi
 		return nil, ErrInvalidInput
 	}
 
-	if err := s.ensureOrBindHost(ctx, userID, senderHost, req.SenderPublicKey, req.ChallengeID, req.ProofB64); err != nil {
-		return nil, err
-	}
-
-	if s.IsPeerBlocked(ctx, recipientHost, senderHost) {
-		return nil, ErrPeerRevoked
+	if strings.TrimSpace(req.ChallengeID) != "" || strings.TrimSpace(req.ProofB64) != "" {
+		if err := s.BindHost(ctx, userID, senderHost, req.SenderPublicKey, req.ChallengeID, req.ProofB64); err != nil {
+			return nil, err
+		}
 	}
 
 	envID := strings.TrimSpace(req.EnvelopeID)
@@ -747,8 +760,37 @@ func (s *Service) DepositEnvelope(ctx context.Context, userID string, req Deposi
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
 	expStr := now.Add(ttl).Format(time.RFC3339Nano)
+	incomingBilledBytes := int64(len(cipherB64)) + int64(len(envID))
 
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		// Global companion-cloud lock DAG: users -> peer_hosts(ORDER BY host_id ASC) -> peer_trust_blocks / peer_envelopes.
+		dbPlan, lockErr := lockUserForPeerRelayTx(ctx, tx, userID)
+		if lockErr != nil {
+			return lockErr
+		}
+		owners, lockErr := lockPeerHostsOrderedTx(ctx, tx, senderHost, recipientHost)
+		if lockErr != nil {
+			return lockErr
+		}
+		if owners[senderHost] != userID {
+			return ErrHostNotOwned
+		}
+		if _, exists := owners[recipientHost]; !exists {
+			return ErrPeerNotFound
+		}
+
+		var blockedCount int
+		if bErr := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM peer_trust_blocks
+			 WHERE owner_host_id = ? AND revoked_peer_host_id = ?`,
+			recipientHost, senderHost,
+		).Scan(&blockedCount); bErr != nil {
+			return bErr
+		}
+		if blockedCount > 0 {
+			return ErrPeerRevoked
+		}
+
 		var pendingCount int
 		if qErr := tx.QueryRow(ctx,
 			`SELECT COUNT(*) FROM peer_envelopes
@@ -763,6 +805,23 @@ func (s *Service) DepositEnvelope(ctx context.Context, userID string, req Deposi
 		if pendingCount >= MaxPendingEnvelopesPerPair {
 			return ErrMailboxQuotaExceeded
 		}
+
+		var (
+			senderPendingCount int
+			senderPendingBytes int64
+		)
+		if qErr := tx.QueryRow(ctx, pendingEnvelopeBilledBytesQuery(tx.Driver()), userID, nowStr).Scan(&senderPendingCount, &senderPendingBytes); qErr != nil {
+			return qErr
+		}
+		if senderPendingCount >= MaxPendingEnvelopesPerSender {
+			return ErrMailboxQuotaExceeded
+		}
+		quota := s.cfg.QuotaFor(effectivePlanForDeposit(ctx, userID, dbPlan))
+		if quota.StorageQuotaBytes >= 0 &&
+			(senderPendingBytes > quota.StorageQuotaBytes || incomingBilledBytes > quota.StorageQuotaBytes-senderPendingBytes) {
+			return ErrStorageQuotaExceeded
+		}
+
 		_, insErr := tx.Exec(ctx,
 			`INSERT INTO peer_envelopes (
 				envelope_id, sender_user_id, sender_host_id, recipient_host_id,
@@ -884,13 +943,26 @@ func (s *Service) RevokePeer(ctx context.Context, userID string, req RevokePeerR
 	if !isValidHostID(ownerHost) || !isValidHostID(peerHost) || ownerHost == peerHost {
 		return nil, ErrInvalidInput
 	}
-	if err := s.ensureOrBindHost(ctx, userID, ownerHost, req.OwnerPublicKey, req.ChallengeID, req.ProofB64); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.ChallengeID) != "" || strings.TrimSpace(req.ProofB64) != "" {
+		if err := s.BindHost(ctx, userID, ownerHost, req.OwnerPublicKey, req.ChallengeID, req.ProofB64); err != nil {
+			return nil, err
+		}
 	}
 
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	var purged int64
 	err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		// Global companion-cloud lock DAG: users -> peer_hosts(ORDER BY host_id ASC) -> peer_trust_blocks / peer_envelopes.
+		if _, lockErr := lockUserForPeerRelayTx(ctx, tx, userID); lockErr != nil {
+			return lockErr
+		}
+		owners, lockErr := lockPeerHostsOrderedTx(ctx, tx, ownerHost, peerHost)
+		if lockErr != nil {
+			return lockErr
+		}
+		if owners[ownerHost] != userID {
+			return ErrHostNotOwned
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO peer_trust_blocks (owner_host_id, owner_user_id, revoked_peer_host_id, revoked_at)
 			 VALUES (?, ?, ?, ?)
@@ -930,14 +1002,115 @@ func (s *Service) UnblockPeer(ctx context.Context, userID, ownerHost, peerHost s
 	if !isValidHostID(ownerHost) || !isValidHostID(peerHost) {
 		return ErrInvalidInput
 	}
-	if err := s.ensureHostOwnedBy(ctx, userID, ownerHost); err != nil {
+	return s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if _, lockErr := lockUserForPeerRelayTx(ctx, tx, userID); lockErr != nil {
+			return lockErr
+		}
+		owners, lockErr := lockPeerHostsOrderedTx(ctx, tx, ownerHost, peerHost)
+		if lockErr != nil {
+			return lockErr
+		}
+		if owners[ownerHost] != userID {
+			return ErrHostNotOwned
+		}
+		_, err := tx.Exec(ctx,
+			`DELETE FROM peer_trust_blocks WHERE owner_host_id = ? AND owner_user_id = ? AND revoked_peer_host_id = ?`,
+			ownerHost, userID, peerHost,
+		)
 		return err
+	})
+}
+
+func lockUserForPeerRelayTx(ctx context.Context, tx *storage.Tx, userID string) (string, error) {
+	var plan string
+	err := tx.QueryRow(ctx,
+		`SELECT plan FROM users WHERE id = ?`+tx.ForUpdateSuffix(),
+		userID,
+	).Scan(&plan)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrHostNotOwned
+		}
+		return "", err
 	}
-	_, err := s.db.Exec(ctx,
-		`DELETE FROM peer_trust_blocks WHERE owner_host_id = ? AND owner_user_id = ? AND revoked_peer_host_id = ?`,
-		ownerHost, userID, peerHost,
-	)
-	return err
+	return plan, nil
+}
+
+func lockPeerHostsOrderedTx(ctx context.Context, tx *storage.Tx, hostIDs ...string) (map[string]string, error) {
+	unique := make([]string, 0, len(hostIDs))
+	seen := make(map[string]struct{}, len(hostIDs))
+	for _, h := range hostIDs {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		unique = append(unique, h)
+	}
+	owners := make(map[string]string, len(unique))
+	if len(unique) == 0 {
+		return owners, nil
+	}
+	sort.Strings(unique)
+
+	placeholders := make([]string, len(unique))
+	args := make([]any, len(unique))
+	for i, h := range unique {
+		placeholders[i] = "?"
+		args[i] = h
+	}
+	query := `SELECT host_id, owner_user_id FROM peer_hosts WHERE host_id IN (` +
+		strings.Join(placeholders, ", ") + `) ORDER BY host_id ASC` + tx.ForUpdateSuffix()
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var hostID, ownerID string
+		if scanErr := rows.Scan(&hostID, &ownerID); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		owners[hostID] = ownerID
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return owners, nil
+}
+
+func effectivePlanForDeposit(ctx context.Context, userID, dbPlan string) string {
+	if p, ok := auth.PrincipalFromContext(ctx); ok && p.UserID == userID && p.Plan != "" {
+		if dbPlan == config.PlanFree || p.Plan == config.PlanFree {
+			return config.PlanFree
+		}
+		return p.Plan
+	}
+	return dbPlan
+}
+
+func pendingEnvelopeBilledBytesQuery(driver storage.Driver) string {
+	if driver == storage.DriverPostgres {
+		return `SELECT COUNT(*), COALESCE(SUM(
+			OCTET_LENGTH(ciphertext_b64) + OCTET_LENGTH(envelope_id)
+		), 0) FROM peer_envelopes
+		WHERE sender_user_id = ?
+		  AND acked_at IS NULL
+		  AND expires_at > ?`
+	}
+	return `SELECT COUNT(*), COALESCE(SUM(
+		LENGTH(CAST(ciphertext_b64 AS BLOB)) + LENGTH(CAST(envelope_id AS BLOB))
+	), 0) FROM peer_envelopes
+	WHERE sender_user_id = ?
+	  AND acked_at IS NULL
+	  AND expires_at > ?`
 }
 
 func (s *Service) ensureHostOwnedBy(ctx context.Context, userID, hostID string) error {
@@ -1153,7 +1326,7 @@ func (s *Service) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusForbidden, "HOST_FORBIDDEN", err.Error())
 	case errors.Is(err, ErrPeerRevoked):
 		httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", err.Error())
-	case errors.Is(err, ErrInviteNotFound), errors.Is(err, ErrEnvelopeNotFound):
+	case errors.Is(err, ErrInviteNotFound), errors.Is(err, ErrEnvelopeNotFound), errors.Is(err, ErrPeerNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 	case errors.Is(err, ErrInviteExists):
 		httpx.WriteError(w, http.StatusConflict, "INVITE_EXISTS", err.Error())
@@ -1161,6 +1334,8 @@ func (s *Service) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusConflict, "ENVELOPE_EXISTS", err.Error())
 	case errors.Is(err, ErrMailboxQuotaExceeded):
 		httpx.WriteError(w, http.StatusTooManyRequests, "MAILBOX_QUOTA_EXCEEDED", err.Error())
+	case errors.Is(err, ErrStorageQuotaExceeded):
+		httpx.WriteError(w, http.StatusPaymentRequired, "STORAGE_QUOTA_EXCEEDED", err.Error())
 	case errors.Is(err, ErrInviteUsed):
 		httpx.WriteError(w, http.StatusConflict, "INVITE_ALREADY_USED", err.Error())
 	case errors.Is(err, ErrInviteRevoked):

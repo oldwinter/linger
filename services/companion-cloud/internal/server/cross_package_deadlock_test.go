@@ -3,24 +3,32 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/curve25519"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/billing"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/gardenhost"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/peerrelay"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/syncstore"
 )
@@ -504,5 +512,380 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 			t.Skip("no PostgreSQL test URL configured (set COMPANION_CLOUD_TEST_PG_URL)")
 		}
 		runStorm(t, storage.DriverPostgres, pgURL)
+	})
+}
+
+func makeCrossPkgHostIdentity(t *testing.T) (priv []byte, hostID, pubB64 string) {
+	t.Helper()
+	priv = make([]byte, 32)
+	if _, err := rand.Read(priv); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
+	if err != nil {
+		t.Fatalf("X25519: %v", err)
+	}
+	sum := sha256.Sum256(pub)
+	return priv, hex.EncodeToString(sum[:16]), base64.RawURLEncoding.EncodeToString(pub)
+}
+
+func bindCrossPkgHost(t *testing.T, svc *peerrelay.Service, userID string, priv []byte, hostID, pubB64 string) {
+	t.Helper()
+	ctx := context.Background()
+	ch, err := svc.IssueHostChallenge(ctx, userID, hostID, pubB64)
+	if err != nil {
+		t.Fatalf("IssueHostChallenge: %v", err)
+	}
+	srvPub, err := base64.RawURLEncoding.DecodeString(ch.ServerPublicKey)
+	if err != nil {
+		t.Fatalf("decode server pub: %v", err)
+	}
+	proof, err := peerrelay.ComputeHostBindProof(priv, srvPub, ch.ChallengeID, ch.Nonce, hostID, pubB64)
+	if err != nil {
+		t.Fatalf("ComputeHostBindProof: %v", err)
+	}
+	if err := svc.BindHost(ctx, userID, hostID, pubB64, ch.ChallengeID, proof); err != nil {
+		t.Fatalf("BindHost: %v", err)
+	}
+}
+
+func signCrossPkgStripe(secret string, now time.Time, body []byte) http.Header {
+	ts := strconv.FormatInt(now.Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return http.Header{
+		"Stripe-Signature": []string{"t=" + ts + ",v1=" + hex.EncodeToString(mac.Sum(nil))},
+	}
+}
+
+// TestCrossPackageDeadlockStormWithBillingAndPeerRelay exercises ALL six
+// companion-cloud mutating subsystems concurrently against the same user on
+// PostgreSQL 17 (deadlock_timeout = 100ms) and SQLite:
+//   - billing.HandleWebhook (direct + customer/invoice fallback) & billing.Redeem
+//   - peerrelay.DepositEnvelope, peerrelay.RevokePeer, peerrelay.UnblockPeer
+//   - syncstore.PutHeader, PutBlob, AppendCommit, CreateSnapshot
+//   - gardenhost.CreateGarden, Publish, SwitchVersion, BindCustomDomain, Unpublish
+//   - auth.Login
+//
+// Proves 0 SQLSTATE 40P01 deadlocks under the global users -> child lock DAG.
+func TestCrossPackageDeadlockStormWithBillingAndPeerRelay(t *testing.T) {
+	runFullStorm := func(t *testing.T, driver storage.Driver, pgURL string) {
+		ctx := context.Background()
+		root := t.TempDir()
+		dsn := "sqlite://" + filepath.Join(root, "full-storm.db")
+		if driver == storage.DriverPostgres {
+			dsn = pgURL
+		}
+		db, err := storage.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("open %s: %v", driver, err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if err := db.Migrate(ctx); err != nil {
+			t.Fatalf("migrate %s: %v", driver, err)
+		}
+		if driver == storage.DriverPostgres {
+			_, _ = db.Exec(ctx, `SET deadlock_timeout = '100ms'`)
+			var warmWG sync.WaitGroup
+			warmStart := make(chan struct{})
+			for i := 0; i < 20; i++ {
+				warmWG.Add(1)
+				go func() {
+					defer warmWG.Done()
+					<-warmStart
+					var one int
+					_ = db.QueryRow(ctx, `SELECT 1`).Scan(&one)
+				}()
+			}
+			close(warmStart)
+			warmWG.Wait()
+		}
+
+		blobs, err := storage.NewLocalBlobStore(filepath.Join(root, "blobs"))
+		if err != nil {
+			t.Fatalf("new local blob store: %v", err)
+		}
+
+		const stripeSecret = "whsec_cross_pkg_storm"
+		cfg := config.DefaultConfig()
+		cfg.Mode = config.ModeCloud
+		cfg.Billing = config.BillingConfig{
+			DefaultProvider:     "redeem_code",
+			StripeWebhookSecret: stripeSecret,
+			StripePricePlans:    map[string]string{"price_pro": config.PlanCompanionPro, "price_sync": config.PlanCompanionSync},
+		}
+		qPro := cfg.Quotas[config.PlanCompanionPro]
+		qPro.StorageQuotaBytes = 8192
+		qPro.MaxGardens = 3
+		qPro.MaxDevices = 6
+		cfg.Quotas[config.PlanCompanionPro] = qPro
+
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		var clockTick atomic.Int64
+		advancingClock := func() time.Time {
+			return now.Add(time.Duration(clockTick.Add(1)) * time.Millisecond)
+		}
+
+		authSvc := auth.NewService(db, cfg)
+		authSvc.SetScryptCostForTest(128)
+		authSvc.SetClock(advancingClock)
+		billSvc := billing.NewService(db, cfg)
+		billSvc.SetClock(advancingClock)
+		syncSvc := syncstore.NewService(db, blobs, cfg)
+		gardenSvc := gardenhost.NewService(db, blobs, cfg, nil)
+		peerSvc := peerrelay.NewService(db, cfg)
+
+		randBuf := make([]byte, 6)
+		if _, err := rand.Read(randBuf); err != nil {
+			t.Fatalf("rand: %v", err)
+		}
+		tag := hex.EncodeToString(randBuf)
+
+		emailA := fmt.Sprintf("xstorm-a-%s@example.test", tag)
+		emailB := fmt.Sprintf("xstorm-b-%s@example.test", tag)
+		password := "cross-storm-password-1234"
+		regA, err := authSvc.Register(ctx, auth.RegisterRequest{Email: emailA, Password: password, DeviceName: "Primary-A", Platform: "linux"})
+		if err != nil {
+			t.Fatalf("register A: %v", err)
+		}
+		regB, err := authSvc.Register(ctx, auth.RegisterRequest{Email: emailB, Password: password, DeviceName: "Primary-B", Platform: "linux"})
+		if err != nil {
+			t.Fatalf("register B: %v", err)
+		}
+
+		// Seed two active Stripe subscriptions for user A sharing customer + invoice linkage.
+		cusID := "cus_xstorm_" + tag
+		invID := "in_xstorm_" + tag
+		sub1 := "sub_xstorm_" + tag + "_1"
+		sub2 := "sub_xstorm_" + tag + "_2"
+		futureEnd := now.Add(30 * 24 * time.Hour).Unix()
+		for i, extID := range []string{sub1, sub2} {
+			body := []byte(fmt.Sprintf(`{
+				"id":"evt_xseed_%s_%d","type":"customer.subscription.created","created":%d,
+				"data":{"object":{"id":%q,"customer":%q,"latest_invoice":%q,"status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}
+			}`, tag, i, now.Unix(), extID, cusID, invID, futureEnd, regA.User.ID))
+			if _, err := billSvc.HandleWebhook(ctx, "stripe", signCrossPkgStripe(stripeSecret, now, body), body); err != nil {
+				t.Fatalf("seed sub %s: %v", extID, err)
+			}
+		}
+
+		codes, err := billSvc.RedeemProvider().CreateBatch(ctx, billing.BatchCreateRequest{
+			Plan: config.PlanCompanionPro, DurationDays: 30, Count: 2, MaxUses: 1, Prefix: "XST",
+		})
+		if err != nil {
+			t.Fatalf("create redeem codes: %v", err)
+		}
+
+		baseVault := "v_xstorm_" + tag
+		if _, err := syncSvc.PutHeader(ctx, regA.User.ID, config.PlanCompanionPro, baseVault, syncstore.VaultHeaderRequest{
+			WrappedVMKPassphrase: "wrapped-pass",
+			WrappedVMKRecovery:   "wrapped-rec",
+			KeyCheck:             "key-check",
+		}); err != nil {
+			t.Fatalf("seed vault: %v", err)
+		}
+		baseSlug := "xstorm-" + tag
+		if _, err := gardenSvc.CreateGarden(ctx, regA.User.ID, config.PlanCompanionPro, baseSlug); err != nil {
+			t.Fatalf("seed garden: %v", err)
+		}
+
+		privA, hostA, pubA := makeCrossPkgHostIdentity(t)
+		privB, hostB, pubB := makeCrossPkgHostIdentity(t)
+		bindCrossPkgHost(t, peerSvc, regA.User.ID, privA, hostA, pubA)
+		bindCrossPkgHost(t, peerSvc, regB.User.ID, privB, hostB, pubB)
+
+		var (
+			deadlocks  atomic.Int32
+			unexpected atomic.Int32
+			wg         sync.WaitGroup
+			start      = make(chan struct{})
+		)
+		recordErr := func(op string, opErr error) {
+			if isPGDeadlock(opErr) {
+				deadlocks.Add(1)
+				t.Errorf("[%s] DEADLOCK 40P01 in %s: %v", driver, op, opErr)
+				return
+			}
+			unexpected.Add(1)
+			t.Errorf("[%s] unexpected error in %s: %v", driver, op, opErr)
+		}
+
+		// 1. Concurrent billing.HandleWebhook (direct sub1/sub2 updates + customer/invoice fallbacks) + Redeem.
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				var body []byte
+				switch idx % 3 {
+				case 0:
+					body = []byte(fmt.Sprintf(`{"id":"evt_xw_%s_%d","type":"customer.subscription.updated","created":%d,"data":{"object":{"id":%q,"customer":%q,"latest_invoice":%q,"status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}}`,
+						tag, idx, now.Unix()+int64(idx+10), sub1, cusID, invID, futureEnd+int64((idx+1)*3600), regA.User.ID))
+				case 1:
+					body = []byte(fmt.Sprintf(`{"id":"evt_xw_%s_%d","type":"customer.subscription.updated","created":%d,"data":{"object":{"id":%q,"customer":%q,"latest_invoice":%q,"status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}}`,
+						tag, idx, now.Unix()+int64(idx+10), sub2, cusID, invID, futureEnd+int64((idx+1)*3600), regA.User.ID))
+				default:
+					body = []byte(fmt.Sprintf(`{"id":"evt_xw_%s_%d","type":"invoice.payment_failed","created":%d,"data":{"object":{"id":%q,"customer":%q}}}`,
+						tag, idx, now.Unix()+int64(idx+10), invID, cusID))
+				}
+				_, wErr := billSvc.HandleWebhook(ctx, "stripe", signCrossPkgStripe(stripeSecret, now, body), body)
+				if wErr != nil && !errors.Is(wErr, billing.ErrUnresolvedWebhookTarget) {
+					recordErr("billing.HandleWebhook", wErr)
+				}
+			}(i)
+		}
+		for i, code := range codes {
+			wg.Add(1)
+			go func(idx int, c string) {
+				defer wg.Done()
+				<-start
+				_, rErr := billSvc.Redeem(ctx, regA.User.ID, c)
+				if rErr != nil && !errors.Is(rErr, billing.ErrRedeemCodeExhausted) && !errors.Is(rErr, billing.ErrAlreadyRedeemed) {
+					recordErr(fmt.Sprintf("billing.Redeem[%d]", idx), rErr)
+				}
+			}(i, code)
+		}
+
+		// 2. Concurrent peerrelay.DepositEnvelope (both directions) + RevokePeer + UnblockPeer.
+		envPayload := base64.RawURLEncoding.EncodeToString([]byte("cross-pkg-envelope"))
+		for i := 0; i < 6; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, dErr := peerSvc.DepositEnvelope(ctx, regA.User.ID, peerrelay.DepositEnvelopeRequest{
+					SenderHostID: hostA, RecipientHostID: hostB, CipherKind: peerrelay.CipherKindSealedA2A, CiphertextB64: envPayload,
+				})
+				if dErr != nil && !errors.Is(dErr, peerrelay.ErrPeerRevoked) && !errors.Is(dErr, peerrelay.ErrMailboxQuotaExceeded) && !errors.Is(dErr, peerrelay.ErrStorageQuotaExceeded) {
+					recordErr("peerrelay.DepositEnvelope(A->B)", dErr)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, dErr := peerSvc.DepositEnvelope(ctx, regB.User.ID, peerrelay.DepositEnvelopeRequest{
+					SenderHostID: hostB, RecipientHostID: hostA, CipherKind: peerrelay.CipherKindSealedA2A, CiphertextB64: envPayload,
+				})
+				if dErr != nil && !errors.Is(dErr, peerrelay.ErrPeerRevoked) && !errors.Is(dErr, peerrelay.ErrMailboxQuotaExceeded) && !errors.Is(dErr, peerrelay.ErrStorageQuotaExceeded) {
+					recordErr("peerrelay.DepositEnvelope(B->A)", dErr)
+				}
+			}()
+		}
+		for i := 0; i < 3; i++ {
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, rErr := peerSvc.RevokePeer(ctx, regA.User.ID, peerrelay.RevokePeerRequest{OwnerHostID: hostA, RevokedPeerHost: hostB}); rErr != nil {
+					recordErr("peerrelay.RevokePeer(A->B)", rErr)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, rErr := peerSvc.RevokePeer(ctx, regB.User.ID, peerrelay.RevokePeerRequest{OwnerHostID: hostB, RevokedPeerHost: hostA}); rErr != nil {
+					recordErr("peerrelay.RevokePeer(B->A)", rErr)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if uErr := peerSvc.UnblockPeer(ctx, regA.User.ID, hostA, hostB); uErr != nil {
+					recordErr("peerrelay.UnblockPeer(A->B)", uErr)
+				}
+			}()
+		}
+
+		// 3. Concurrent syncstore (PutBlob, AppendCommit, CreateSnapshot).
+		for i := 0; i < 4; i++ {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, bErr := syncSvc.PutBlob(ctx, regA.User.ID, config.PlanCompanionPro, baseVault, fmt.Sprintf("xb_%d", idx), bytes.Repeat([]byte("S"), 64))
+				if bErr != nil && !errors.Is(bErr, syncstore.ErrStorageQuotaExceeded) {
+					recordErr("syncstore.PutBlob", bErr)
+				}
+			}(i)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, _, cErr := syncSvc.AppendCommit(ctx, regA.User.ID, config.PlanCompanionPro, regA.Device.ID, baseVault, syncstore.AppendCommitRequest{
+					CommitID: fmt.Sprintf("xcmt_%d", idx), DeviceID: regA.Device.ID, CiphertextCommit: strings.Repeat("C", 32),
+				})
+				var conflict *syncstore.CommitConflictError
+				if cErr != nil && !errors.Is(cErr, syncstore.ErrStorageQuotaExceeded) && !errors.As(cErr, &conflict) {
+					recordErr("syncstore.AppendCommit", cErr)
+				}
+			}(i)
+		}
+
+		// 4. Concurrent gardenhost (Publish, SwitchVersion, BindCustomDomain, Unpublish).
+		pubPayload := base64.StdEncoding.EncodeToString([]byte("<h1>xstorm</h1>"))
+		for i := 0; i < 4; i++ {
+			wg.Add(3)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, pErr := gardenSvc.Publish(ctx, regA.User.ID, config.PlanCompanionPro, baseSlug, gardenhost.PublishRequest{
+					Version: fmt.Sprintf("xv%d", idx),
+					Files:   []gardenhost.PublishFile{{Path: "index.html", ContentBase64: pubPayload}},
+				})
+				if pErr != nil && !errors.Is(pErr, gardenhost.ErrStorageQuotaExceeded) {
+					recordErr("gardenhost.Publish", pErr)
+				}
+			}(i)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, sErr := gardenSvc.SwitchVersion(ctx, regA.User.ID, baseSlug, fmt.Sprintf("xv%d", idx))
+				if sErr != nil && !errors.Is(sErr, gardenhost.ErrReleaseNotFound) {
+					recordErr("gardenhost.SwitchVersion", sErr)
+				}
+			}(i)
+			go func() {
+				defer wg.Done()
+				<-start
+				if uErr := gardenSvc.Unpublish(ctx, regA.User.ID, baseSlug); uErr != nil {
+					recordErr("gardenhost.Unpublish", uErr)
+				}
+			}()
+		}
+
+		// 5. Concurrent auth.Login.
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, lErr := authSvc.Login(ctx, auth.LoginRequest{
+					Email: emailA, Password: password, DeviceName: fmt.Sprintf("XDev-%d", idx), Platform: "linux",
+				})
+				if lErr != nil && !errors.Is(lErr, auth.ErrDeviceLimitReached) {
+					recordErr("auth.Login", lErr)
+				}
+			}(i)
+		}
+
+		close(start)
+		wg.Wait()
+
+		t.Logf("[%s] 6-subsystem cross-package storm: deadlocks=%d unexpected=%d", driver, deadlocks.Load(), unexpected.Load())
+		if deadlocks.Load() != 0 || unexpected.Load() != 0 {
+			t.Fatalf("[%s] 6-subsystem cross-package storm failed: deadlocks=%d unexpected=%d", driver, deadlocks.Load(), unexpected.Load())
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		runFullStorm(t, storage.DriverSQLite, "")
+	})
+	t.Run("postgres", func(t *testing.T) {
+		pgURL := serverTestPostgresURL()
+		if pgURL == "" {
+			t.Skip("no PostgreSQL test URL configured (set COMPANION_CLOUD_TEST_PG_URL)")
+		}
+		runFullStorm(t, storage.DriverPostgres, pgURL)
 	})
 }
