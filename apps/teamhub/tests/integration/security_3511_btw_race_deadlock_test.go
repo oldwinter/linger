@@ -346,6 +346,84 @@ func TestSecurity3511DeterministicBtwCreateVsDeleteRoomMember(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("direct_delete_btw_while_delete_member_waits_on_child_lock", func(t *testing.T) {
+		suffix := baseSuffix + "-direct-del"
+		groupRoomID := createPrivateRoom(t, env, alice, "3511 Direct Del "+suffix, "3511-dd-"+suffix)
+		if st, body := putRoomMember(t, env, alice, groupRoomID, "actor_acme_official", "member"); st != http.StatusOK {
+			t.Fatalf("add workspace agent=%d %s", st, body)
+		}
+		if st, body := putRoomMember(t, env, alice, groupRoomID, "actor_acme_bob", "member"); st != http.StatusOK {
+			t.Fatalf("add bob=%d %s", st, body)
+		}
+		st, _, seedBody := env.request(bob, http.MethodPost, "/v0/rooms/"+groupRoomID+"/side-chats", map[string]any{
+			"kind":                  "btw",
+			"target_agent_actor_id": "actor_acme_official",
+		}, "")
+		if st != http.StatusCreated {
+			t.Fatalf("seed /btw=%d %s", st, seedBody)
+		}
+		var seededBtw struct {
+			ID string `json:"id"`
+		}
+		decode(t, seedBody, &seededBtw)
+
+		deadlocksBefore := currentDatabaseDeadlocks3511(t, env)
+
+		blockerTx, err := env.pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin blocker tx: %v", err)
+		}
+		defer func() { _ = blockerTx.Rollback(ctx) }()
+		agentLockKey := "agent-authority|actor_acme_official"
+		if _, err := blockerTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, agentLockKey); err != nil {
+			t.Fatalf("hold agent lock: %v", err)
+		}
+
+		type reqResult struct {
+			status int
+			body   []byte
+		}
+		// Bob directly deletes the /btw Room via DELETE /v0/rooms/:btw, which takes
+		// room-membership|<btw> and pauses on agent-authority|actor_acme_official.
+		directDelDone := make(chan reqResult, 1)
+		go func() {
+			st, _, body := env.request(bob, http.MethodDelete, "/v0/rooms/"+seededBtw.ID, nil, "")
+			directDelDone <- reqResult{status: st, body: body}
+		}()
+		if !waitForAdvisoryWaiter3511(t, env, agentLockKey, 1, 10*time.Second) {
+			t.Fatalf("timed out waiting for direct DELETE /v0/rooms/%s to block on %s", seededBtw.ID, agentLockKey)
+		}
+
+		// Alice removes Bob from the parent Room: DeleteRoomMember sees seededBtw
+		// and blocks on room-membership|<btw> until direct deletion commits.
+		memberDelDone := make(chan reqResult, 1)
+		go func() {
+			st, _, body := env.request(alice, http.MethodDelete, "/v0/rooms/"+groupRoomID+"/members/actor_acme_bob", nil, "")
+			memberDelDone <- reqResult{status: st, body: body}
+		}()
+		childLockKey := "room-membership|" + seededBtw.ID
+		if !waitForAdvisoryWaiter3511(t, env, childLockKey, 1, 10*time.Second) {
+			t.Fatalf("timed out waiting for DeleteRoomMember to block on %s", childLockKey)
+		}
+
+		if err := blockerTx.Rollback(ctx); err != nil {
+			t.Fatalf("release blocker tx: %v", err)
+		}
+
+		directRes := <-directDelDone
+		memberRes := <-memberDelDone
+		if directRes.status != http.StatusNoContent {
+			t.Errorf("direct DELETE /v0/rooms/%s status=%d want 204 body=%s", seededBtw.ID, directRes.status, directRes.body)
+		}
+		if memberRes.status != http.StatusNoContent {
+			t.Errorf("DeleteRoomMember after concurrent direct /btw delete status=%d want 204 body=%s", memberRes.status, memberRes.body)
+		}
+		assertNoOrphanBtwAfterRemoval3511(t, env, bob, groupRoomID, "actor_acme_official", seededBtw.ID, suffix)
+		if delta := currentDatabaseDeadlocks3511(t, env) - deadlocksBefore; delta != 0 {
+			t.Errorf("pg_stat_database.deadlocks delta = %d, want 0", delta)
+		}
+	})
 }
 
 // TestSecurity3511ConcurrencyStormBtwCreateVsDeleteAndLeave drives natural

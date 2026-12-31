@@ -18,6 +18,7 @@ type sideChatLockFakeTx struct {
 	pgx.Tx
 	events      []string
 	roomsByID   map[string]store.Room
+	stdChats    []string
 	btwPlans    [][]store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow
 	btwPlanCall int
 }
@@ -70,7 +71,11 @@ func (tx *sideChatLockFakeTx) QueryRow(_ context.Context, sql string, args ...an
 func (tx *sideChatLockFakeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
 	switch {
 	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
-		return &fakeRows{}, nil
+		rows := make([][]any, 0, len(tx.stdChats))
+		for _, id := range tx.stdChats {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListActiveBtwSideChatIDsByParentRoomAndMember "):
 		tx.events = append(tx.events, fmt.Sprintf("list_btw:%d", tx.btwPlanCall))
 		idx := tx.btwPlanCall
@@ -158,25 +163,122 @@ func TestLockSideChatParentAndChildRoomsEnforcesVerifiedParentBeforeChild(t *tes
 
 func TestDeleteRoomMemberTxRefreshesBtwPlanAfterLockingChildren(t *testing.T) {
 	t.Parallel()
-	tx := &sideChatLockFakeTx{
-		btwPlans: [][]store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow{
-			{{ID: "btw_vanished", OwnedByActor: true}},
-			nil,
-		},
-	}
-	svc := &Service{queries: store.New(tx)}
-	_, err := svc.deleteRoomMemberTx(t.Context(), tx, "acct_owner", "room_parent", "actor_bob")
-	if !errors.Is(err, ErrRoomOwnerRequired) {
-		t.Fatalf("err=%v want ErrRoomOwnerRequired", err)
-	}
-	want := []string{
-		"advisory:room-membership|room_parent",
-		"list_btw:0",
-		"advisory:room-membership|btw_vanished",
-		"list_btw:1",
-		"get_room_owner_authority:room_parent",
-	}
-	if !slices.Equal(tx.events, want) {
-		t.Fatalf("events=%v want %v", tx.events, want)
-	}
+	t.Run("non-empty to empty skips vanished cabin after child lock", func(t *testing.T) {
+		tx := &sideChatLockFakeTx{
+			btwPlans: [][]store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow{
+				{{ID: "btw_vanished", OwnedByActor: true}},
+				nil,
+			},
+		}
+		svc := &Service{queries: store.New(tx)}
+		_, err := svc.deleteRoomMemberTx(t.Context(), tx, "acct_owner", "room_parent", "actor_bob")
+		if !errors.Is(err, ErrRoomOwnerRequired) {
+			t.Fatalf("err=%v want ErrRoomOwnerRequired", err)
+		}
+		want := []string{
+			"advisory:room-membership|room_parent",
+			"list_btw:0",
+			"advisory:room-membership|btw_vanished",
+			"list_btw:1",
+			"get_room_owner_authority:room_parent",
+		}
+		if !slices.Equal(tx.events, want) {
+			t.Fatalf("events=%v want %v", tx.events, want)
+		}
+	})
+
+	t.Run("empty to non-empty locks newly discovered cabins in sorted order after standard child lock", func(t *testing.T) {
+		tx := &sideChatLockFakeTx{
+			stdChats: []string{"sc_1"},
+			btwPlans: [][]store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow{
+				nil,
+				{
+					{ID: "btw_z", OwnedByActor: true},
+					{ID: "btw_a", OwnedByActor: false},
+				},
+				{
+					{ID: "btw_z", OwnedByActor: true},
+					{ID: "btw_a", OwnedByActor: false},
+				},
+			},
+		}
+		svc := &Service{queries: store.New(tx)}
+		_, err := svc.deleteRoomMemberTx(t.Context(), tx, "acct_owner", "room_parent", "actor_bob")
+		if !errors.Is(err, ErrRoomOwnerRequired) {
+			t.Fatalf("err=%v want ErrRoomOwnerRequired", err)
+		}
+		want := []string{
+			"advisory:room-membership|room_parent",
+			"list_btw:0",
+			"advisory:room-membership|sc_1",
+			"list_btw:1",
+			"advisory:room-membership|btw_a",
+			"advisory:room-membership|btw_z",
+			"list_btw:2",
+			"get_room_owner_authority:room_parent",
+		}
+		if !slices.Equal(tx.events, want) {
+			t.Fatalf("events=%v want %v", tx.events, want)
+		}
+	})
+
+	t.Run("empty to non-empty without standard children still refreshes and locks discovered cabins", func(t *testing.T) {
+		tx := &sideChatLockFakeTx{
+			btwPlans: [][]store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow{
+				nil,
+				{{ID: "btw_late", OwnedByActor: true}},
+				{{ID: "btw_late", OwnedByActor: true}},
+			},
+		}
+		plan, childIDs, err := lockAndRefreshBtwSideChatCleanupPlan(t.Context(), store.New(tx), "room_parent", "actor_bob", nil)
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		if !slices.Equal(plan.ownedIDs, []string{"btw_late"}) || len(plan.memberIDs) != 0 {
+			t.Fatalf("plan=%+v want ownedIDs=[btw_late]", plan)
+		}
+		if !slices.Equal(childIDs, []string{"btw_late"}) {
+			t.Fatalf("childIDs=%v want [btw_late]", childIDs)
+		}
+		want := []string{
+			"list_btw:0",
+			"list_btw:1",
+			"advisory:room-membership|btw_late",
+			"list_btw:2",
+		}
+		if !slices.Equal(tx.events, want) {
+			t.Fatalf("events=%v want %v", tx.events, want)
+		}
+	})
+
+	t.Run("non-empty to changed drops vanished cabin and locks newly discovered cabin", func(t *testing.T) {
+		tx := &sideChatLockFakeTx{
+			btwPlans: [][]store.ListActiveBtwSideChatIDsByParentRoomAndMemberRow{
+				{{ID: "btw_vanished", OwnedByActor: true}},
+				{{ID: "btw_added", OwnedByActor: true}},
+				{{ID: "btw_added", OwnedByActor: true}},
+			},
+		}
+		plan, childIDs, err := lockAndRefreshBtwSideChatCleanupPlan(t.Context(), store.New(tx), "room_parent", "actor_bob", []string{"sc_1"})
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		if !slices.Equal(plan.ownedIDs, []string{"btw_added"}) || len(plan.memberIDs) != 0 {
+			t.Fatalf("plan=%+v want ownedIDs=[btw_added]", plan)
+		}
+		if !slices.Equal(childIDs, []string{"btw_added", "sc_1"}) {
+			t.Fatalf("childIDs=%v want [btw_added sc_1]", childIDs)
+		}
+		want := []string{
+			"list_btw:0",
+			"advisory:room-membership|btw_vanished",
+			"advisory:room-membership|sc_1",
+			"list_btw:1",
+			"advisory:room-membership|btw_added",
+			"list_btw:2",
+		}
+		if !slices.Equal(tx.events, want) {
+			t.Fatalf("events=%v want %v", tx.events, want)
+		}
+	})
 }

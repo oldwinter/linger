@@ -538,24 +538,9 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 	if err != nil {
 		return 0, err
 	}
-	btwPlan, err := loadBtwSideChatCleanupPlan(ctx, queries, roomID, targetActorID)
+	btwPlan, childLockIDs, err := lockAndRefreshBtwSideChatCleanupPlan(ctx, queries, roomID, targetActorID, sideChatIDs)
 	if err != nil {
 		return 0, err
-	}
-	childLockIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(sideChatIDs), btwPlan.allIDs()...))))
-	if len(childLockIDs) > 0 {
-		if err := roomcreation.LockMemberships(ctx, queries, childLockIDs...); err != nil {
-			return 0, err
-		}
-		if len(btwPlan.ownedIDs) > 0 || len(btwPlan.memberIDs) > 0 {
-			// Refresh under the parent and child membership locks so a /btw
-			// cabin deleted directly while waiting on its child lock is skipped
-			// instead of failing BeginRoomDeletion with ErrNoRows.
-			btwPlan, err = loadBtwSideChatCleanupPlan(ctx, queries, roomID, targetActorID)
-			if err != nil {
-				return 0, err
-			}
-		}
 	}
 	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
 		ID: roomID, AccountID: textValue(accountID),
