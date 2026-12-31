@@ -505,7 +505,7 @@ func appendScalarInspectionSlots(raw string, depth int, trusted opaqueTokenCheck
 }
 
 func appendNestedJSONReadOnlySlots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if !looksLikeJSONContainerOrString(raw) {
+	if !looksLikeJSONContainerOrString(raw) || (trusted != nil && trusted(strictDoSAbortedQueryKind, "")) {
 		return
 	}
 	if depth >= maxNestedJSONStringDepth {

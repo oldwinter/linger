@@ -660,12 +660,6 @@ func tryEmbeddedBase64Token3386(tok string, nextByte byte, tryCandidate func(str
 	return false
 }
 
-// probeGluedEmbeddedBase643386 delegates to probeGluedEmbeddedBase643432 for
-// full '=', compound prefix+suffix ('-'/'_'), and >8-char prefix probing.
-func probeGluedEmbeddedBase643386(tok string, nextByte byte, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
-	probeGluedEmbeddedBase643432(tok, nextByte, tryCandidate, trusted)
-}
-
 // isNarrowBase64Stack3386 extends width 1..8 stacks to uniform width 5..32
 // stacks (>=8 lines/tokens, >=60 total chars) so wide TitleCase binary stacks
 // (such as 10x "Aovzabcde\n" or 10x "Aovzabcde ") are evaluated structurally.
