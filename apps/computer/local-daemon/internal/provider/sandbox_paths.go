@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // appendManagedRuntimeToolReadOnlyPaths adds Daemon-bound CLI and helper paths
@@ -49,6 +51,33 @@ func appendCodexManagedReadOnlyPaths(readOnlyPaths []string, goos, runtimeHomePa
 	}
 	for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
 		readOnlyPaths = appendExistingReadOnlyPath(readOnlyPaths, filepath.Join(cleanHome, rel))
+	}
+	return readOnlyPaths
+}
+
+// appendBYORManagedReadOnlyPaths appends Linger-managed BYOR lockdown
+// configuration paths under runtimeHomePath to ReadOnlyPaths on platforms
+// whose OS sandbox supports per-file read-only rules inside a writable
+// directory without stripping parent directory rights:
+//
+//   - darwin (Seatbelt) and windows (NTFS DACL): seal managed lockdown config
+//     paths returned by localworkspace.BYORManagedReadOnlyPaths while
+//     preserving sibling runtime writes inside runtimeHomePath.
+//   - linux (Landlock): intentionally omitted in non-readOnlySweep mode because
+//     Landlock's addAllowedTree omits every strict ancestor of any excluded
+//     ReadOnlyPaths entry, which strips writeDir | readDir from runtimeHomePath
+//     and its nested provider/home config directories. Read-only sweeps seal
+//     the entire runtimeHomePath.
+func appendBYORManagedReadOnlyPaths(readOnlyPaths []string, goos, providerType, runtimeHomePath string) []string {
+	if goos == "linux" {
+		return readOnlyPaths
+	}
+	cleanHome, ok := cleanAbsoluteSandboxCandidate(runtimeHomePath)
+	if !ok {
+		return readOnlyPaths
+	}
+	for _, managed := range localworkspace.BYORManagedReadOnlyPaths(providerType, cleanHome) {
+		readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, managed)
 	}
 	return readOnlyPaths
 }

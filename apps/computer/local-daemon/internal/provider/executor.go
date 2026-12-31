@@ -703,8 +703,7 @@ func (e Executor) checkQuotaCooldown(ctx context.Context, spec OperationSpec, pi
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc, pinned pinnedOperationIdentity) (*Execution, error) {
 	var ownedPiOverlayDir string
 	var piExtGwOverlayDir string
-	var ownedDSHOverlayDir string
-	var releaseDSHOverlayDir func() error
+	var dshOverlayStage *dshReadOnlyStage
 	var dshManagedProfileLease *localworkspace.DSHManagedProfileLease
 	var keepDSHLeaseForUnconfirmedExit atomic.Bool
 	var dshOverlayPatchPath string
@@ -717,17 +716,6 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			if spec.GitGateway != nil && spec.GitGateway.Release != nil {
 				spec.GitGateway.Release()
-			}
-			if dshOverlayPatchPath != "" {
-				_ = os.Remove(dshOverlayPatchPath)
-			}
-			if dshBridgeModulePath != "" {
-				_ = os.Remove(dshBridgeModulePath)
-			}
-			if releaseDSHOverlayDir != nil {
-				_ = releaseDSHOverlayDir()
-			} else if ownedDSHOverlayDir != "" {
-				_ = os.RemoveAll(ownedDSHOverlayDir)
 			}
 			// If shutdown ended with ExitUnconfirmed, ownership of the active
 			// generation lease was handed off to the native exit reaper so GC
@@ -744,6 +732,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	defer func() {
 		if !startedSuccessfully {
 			releaseGateway()
+			if dshOverlayStage != nil {
+				_ = dshOverlayStage.Close()
+			}
 		}
 	}()
 
@@ -1045,21 +1036,19 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				}
 			}
 			byorOpts.DSHOuterOSSandbox = operationUsesRunSandbox(spec.OperationKind) && (runtime.GOOS == "darwin" || e.SandboxHelper != "")
-			if operationTemp != nil && operationTemp.Path != "" {
-				byorOpts.DSHOverlayPatchDir = operationTemp.Path
-			} else {
-				overlayBase := ""
-				if strings.TrimSpace(e.StateDirectory) != "" {
-					overlayBase = filepath.Join(e.StateDirectory, "operation-tmp")
-				}
-				overlayDir, releaseOverlay, mkErr := localworkspace.PrivateTempRoot(overlayBase, "linger-dsh-overlay-*")
-				if mkErr != nil {
-					return nil, mkErr
-				}
-				ownedDSHOverlayDir = overlayDir
-				releaseDSHOverlayDir = releaseOverlay
-				byorOpts.DSHOverlayPatchDir = overlayDir
+			var opTempPath string
+			if operationTemp != nil {
+				opTempPath = operationTemp.Path
 			}
+			stage, stageErr := prepareDSHReadOnlyStage(opTempPath, e.TempBase, e.StateDirectory)
+			if stageErr != nil {
+				if operationTemp != nil {
+					_ = operationTemp.Close()
+				}
+				return nil, stageErr
+			}
+			dshOverlayStage = stage
+			byorOpts.DSHOverlayPatchDir = stage.Path()
 		}
 		if spec.ExternalGateway != nil {
 			switch spec.Provider {
@@ -1136,6 +1125,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if spec.Provider == "dsh" {
 			dshOverlayPatchPath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHOverlayPatchEnvKey)
 			dshBridgeModulePath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHBridgeModuleEnvKey)
+			if hardenErr := hardenDSHReadOnlyStageFiles(dshOverlayPatchPath, dshBridgeModulePath); hardenErr != nil {
+				_ = runtimeHome.Close()
+				if operationTemp != nil {
+					_ = operationTemp.Close()
+				}
+				return nil, hardenErr
+			}
 		}
 		environment = localworkspace.ApplyIsolatedVars(environment, byorOverrides)
 	}
@@ -1223,12 +1219,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		logger = localDiagnosticLogger(runtimeHome.Path, spec, environment)
 	}
 	logger.Info("runtime.operation.start", "operation_id", spec.TaskID, "kind", spec.OperationKind)
-	var retainProcessTemp func() (func() error, error)
 	operationTempPath := ""
 	if operationTemp != nil {
-		retainProcessTemp = operationTemp.Retain
 		operationTempPath = operationTemp.Path
 	}
+	retainProcessTemp := combineRetainProcessTemps(operationTemp, dshOverlayStage)
 	runtimeHomePathForProfile := ""
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
@@ -1282,13 +1277,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
-	if spec.Provider == "dsh" && sandboxPolicy != nil {
-		if dshOverlayPatchPath != "" {
-			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)
-		}
-		if dshBridgeModulePath != "" {
-			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshBridgeModulePath)
-		}
+	if spec.Provider == "dsh" {
+		sealDSHReadOnlyStagePaths(sandboxPolicy, dshOverlayStage, dshOverlayPatchPath, dshBridgeModulePath)
 	}
 	if spec.Provider == "pi" && sandboxPolicy != nil {
 		if piSourceAgentDir != "" {
@@ -1373,6 +1363,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if operationTemp != nil {
 			_ = operationTemp.Close()
 		}
+		if dshOverlayStage != nil {
+			_ = dshOverlayStage.Close()
+		}
 		return nil, fmt.Errorf("create %s provider: %w", spec.Provider, err)
 	}
 	startedSuccessfully = true
@@ -1405,6 +1398,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			if operationTemp != nil {
 				if err := operationTemp.Close(); err != nil {
 					logger.Warn("Operation temp cleanup failed", "path", operationTemp.Path, "error", err)
+				}
+			}
+			if dshOverlayStage != nil {
+				if err := dshOverlayStage.Close(); err != nil {
+					logger.Warn("DSH overlay stage cleanup failed", "path", dshOverlayStage.Path(), "error", err)
 				}
 			}
 			resultCh <- result
