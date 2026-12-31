@@ -30,7 +30,11 @@ export function useDraftRoomIds(
           keys = read();
         } else {
           const { scope, key, hasText } = change;
-          if (scope.accountId !== accountId || scope.tenantId !== tenantId)
+          if (
+            scope.memoryOnly ||
+            scope.accountId !== accountId ||
+            scope.tenantId !== tenantId
+          )
             return;
           const { roomId } = scope;
           const drafts = keys.get(roomId);

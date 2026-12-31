@@ -51,7 +51,7 @@ export function useRoomMessageInteractions(input: {
   const pendingMentions = useRef<TeamHubActorRef[]>([]);
   const activeScope = useRef<string | null>(null);
   const { canCompose } = input;
-  const scopeKey = `${input.accountId ?? ""}\u0000${input.tenantId}\u0000${input.roomId}\u0000${input.threadId ?? ""}`;
+  const scopeKey = `${input.accountId ?? ""}\u0000${input.tenantId}\u0000${input.roomId}\u0000${input.threadId ?? ""}\u0000${input.memoryOnly ? "1" : "0"}`;
   useLayoutEffect(() => {
     activeScope.current = canCompose ? scopeKey : null;
     const pending = pendingMentions.current;

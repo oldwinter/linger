@@ -15,7 +15,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type ComponentProps,
 } from "react";
 import { Link } from "react-router";
 
@@ -41,8 +40,6 @@ import {
 import { useRoomLocalSkillOptions } from "@/features/skills/skills-queries";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
-import { teamHubData } from "@/features/teamhub/teamhub-api";
-import { translate } from "@/i18n/language";
 import { channelName } from "@/i18n/channel-name";
 import { useT } from "@/i18n/use-translation";
 
@@ -82,7 +79,8 @@ import {
   resolveQueuedSubmissionRoute,
   writeRoomComposerDraft,
 } from "../room-drafts";
-import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
+import { useHasStoredLocalQueue } from "../use-room-draft-store";
+import { roomMessagesQueryKey } from "../room-queries";
 import { useRoomComposeWarmup } from "../use-room-presence";
 import { latestRuntimeUsageEvent } from "../runtime-status/runtime-presentation-events";
 import {
@@ -130,6 +128,7 @@ import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
+import { resolveRoomDocumentLink } from "./resolve-room-document-link";
 import { findTimelineMessageElement } from "./use-room-timeline-scroll";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
@@ -484,8 +483,12 @@ export function RoomChatComposerSection({
     directAgentPeer?.id,
   );
   const latestRoomRun = agentStreaming.runStatuses.at(-1);
+  const hasStoredQueue = useHasStoredLocalQueue(
+    localQueueScope,
+    !draftScope.memoryOnly,
+  );
   // prettier-ignore
-  const shouldMountRecovery = shouldMountModelRecoverySlot(draftScope.memoryOnly, hasLocalQueueItems, !draftScope.memoryOnly && hasStoredLocalQueue(localQueueScope), currentRunFailed, latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
+  const shouldMountRecovery = shouldMountModelRecoverySlot(draftScope.memoryOnly, hasLocalQueueItems, hasStoredQueue, currentRunFailed, latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
   const peekSuppressedWithQueue =
     peekSuppressed ||
     queuedMessages.visibleItems.length > 0 ||
@@ -532,6 +535,7 @@ export function RoomChatComposerSection({
       !directPeerState.blockedPlugin && offersVoiceMaterials
         ? {
             accountId: draftScope.accountId,
+            memoryOnly: draftScope.memoryOnly,
             roomId,
             roomName: voiceRoomName,
             tenantId,
@@ -542,6 +546,7 @@ export function RoomChatComposerSection({
       directAgentPeer,
       directPeerState.blockedPlugin,
       draftScope.accountId,
+      draftScope.memoryOnly,
       offersVoiceMaterials,
       roomId,
       tenantId,
@@ -622,18 +627,22 @@ export function RoomChatComposerSection({
     () => editRecoveryScopeKey(editRecoveryScope),
     [editRecoveryScope],
   );
+  const draftScopeIdentity = `${editRecoveryScopeKeyValue}\u0000${draftScope.memoryOnly ? "1" : "0"}`;
   const liveDraftByScopeRef = useRef<{ body: string; scopeKey: string }>({
     body: initialDraft.body,
-    scopeKey: editRecoveryScopeKeyValue,
+    scopeKey: draftScopeIdentity,
   });
   useLayoutEffect(() => {
-    if (liveDraftByScopeRef.current.scopeKey !== editRecoveryScopeKeyValue) {
+    if (liveDraftByScopeRef.current.scopeKey !== draftScopeIdentity) {
+      const nextDraft = readRoomComposerDraft(draftScope);
       liveDraftByScopeRef.current = {
-        body: readRoomComposerDraft(draftScope).body,
-        scopeKey: editRecoveryScopeKeyValue,
+        body: nextDraft.body,
+        scopeKey: draftScopeIdentity,
       };
+      setLiveDraftBody(nextDraft.body);
+      setHasDocuments(nextDraft.documentContexts.length > 0);
     }
-  }, [draftScope, editRecoveryScopeKeyValue]);
+  }, [draftScope, draftScopeIdentity]);
   const canComposeInRoom =
     room.participation !== "left" &&
     !room.channel &&
@@ -713,7 +722,7 @@ export function RoomChatComposerSection({
     if (!recoveredEditEntry || recoveredEditEntry.status !== "pending") return;
     const stored = readRoomComposerDraft(draftScope);
     const liveBody =
-      liveDraftByScopeRef.current.scopeKey === editRecoveryScopeKeyValue
+      liveDraftByScopeRef.current.scopeKey === draftScopeIdentity
         ? liveDraftByScopeRef.current.body
         : stored.body;
     const effectiveDraftBody = liveBody.trim() ? liveBody : stored.body;
@@ -722,7 +731,7 @@ export function RoomChatComposerSection({
       const nextBody = recoveredEditEntry.editedText;
       liveDraftByScopeRef.current = {
         body: nextBody,
-        scopeKey: editRecoveryScopeKeyValue,
+        scopeKey: draftScopeIdentity,
       };
       setLiveDraftBody(nextBody);
       writeRoomComposerDraft(draftScope, {
@@ -745,8 +754,8 @@ export function RoomChatComposerSection({
   }, [
     canComposeInRoom,
     draftScope,
+    draftScopeIdentity,
     editRecoveryScope,
-    editRecoveryScopeKeyValue,
     interactions.composerRef,
     recoveredEditEntry,
   ]);
@@ -756,14 +765,14 @@ export function RoomChatComposerSection({
       if (!canComposeInRoom) return;
       const stored = readRoomComposerDraft(draftScope);
       const liveBody =
-        liveDraftByScopeRef.current.scopeKey === editRecoveryScopeKeyValue
+        liveDraftByScopeRef.current.scopeKey === draftScopeIdentity
           ? liveDraftByScopeRef.current.body
           : stored.body;
       const baseBody = liveBody.trim() ? liveBody : stored.body;
       const nextBody = appendRecoveredDraftText(baseBody, recoveredText);
       liveDraftByScopeRef.current = {
         body: nextBody,
-        scopeKey: editRecoveryScopeKeyValue,
+        scopeKey: draftScopeIdentity,
       };
       setLiveDraftBody(nextBody);
       writeRoomComposerDraft(draftScope, {
@@ -777,8 +786,8 @@ export function RoomChatComposerSection({
     [
       canComposeInRoom,
       draftScope,
+      draftScopeIdentity,
       editRecoveryScope,
-      editRecoveryScopeKeyValue,
       interactions.composerRef,
     ],
   );
@@ -859,11 +868,11 @@ export function RoomChatComposerSection({
       setPendingHighRiskSend(null);
       liveDraftByScopeRef.current = {
         body: nextBody,
-        scopeKey: editRecoveryScopeKeyValue,
+        scopeKey: draftScopeIdentity,
       };
       interactions.composerRef.current?.replaceBody(nextBody);
     },
-    [editRecoveryScopeKeyValue, interactions.composerRef],
+    [draftScopeIdentity, interactions.composerRef],
   );
 
   useRoomAirlockReceiptAttribution({
@@ -1763,7 +1772,12 @@ export function RoomChatComposerSection({
         {directAgentPeer && routinesEnabled && mode && (
           <Suspense fallback={null}>
             <MeetingRoutine
-              key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
+              key={JSON.stringify([
+                draftScope.accountId,
+                tenantId,
+                roomId,
+                Boolean(draftScope.memoryOnly),
+              ])}
               suggest={offerRoutine}
               onDismiss={() => interactions.composerRef.current?.focus()}
               busy={busy}
@@ -1828,7 +1842,12 @@ export function RoomChatComposerSection({
           documentOptions={boundDocumentOptions}
           documentOptionsReady={roomDocuments.isSuccess}
           draftDocumentIssues={draftDocumentIssues}
-          key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
+          key={JSON.stringify([
+            draftScope.accountId,
+            tenantId,
+            roomId,
+            Boolean(draftScope.memoryOnly),
+          ])}
           blockQuotes={
             interactions.stageBlockQuote && !room.side_chat_of_room_id
               ? {
@@ -1870,7 +1889,7 @@ export function RoomChatComposerSection({
             onComposeWarmupDraftChange(draft.body);
             liveDraftByScopeRef.current = {
               body: draft.body,
-              scopeKey: editRecoveryScopeKeyValue,
+              scopeKey: draftScopeIdentity,
             };
             setLiveDraftBody(draft.body);
             setHasDocuments(draft.documentContexts.length > 0);
@@ -2112,75 +2131,6 @@ export function RoomChatComposerSection({
   );
 }
 
-type RoomDocumentLink = Parameters<
-  NonNullable<ComponentProps<typeof MessageComposer>["resolveDocumentLink"]>
->[0];
-
-// A pasted Document link becomes a reference only when it is an active,
-// context-usable Document of this Tenant, bound to this Room when requested.
-async function resolveRoomDocumentLink(
-  { client, queryClient, roomId, tenantId }: RoomChatData,
-  link: RoomDocumentLink,
-) {
-  if (link.tenantId !== tenantId) {
-    throw new Error(translate(composerMessages.documentCannotBeShared));
-  }
-  try {
-    const document = await teamHubData(
-      client.api.GET("/v0/documents/{documentId}", {
-        params: { path: { documentId: link.documentId } },
-      }),
-    );
-    if (
-      document.id !== link.documentId ||
-      document.tenant_id !== tenantId ||
-      document.status !== "active" ||
-      !document.capabilities.use_as_context
-    ) {
-      throw new Error(translate(composerMessages.documentNotEligibleForRoom));
-    }
-    if (link.bindToRoom) {
-      const bound = await teamHubData(
-        client.api.PUT("/v0/rooms/{roomId}/documents/{documentId}", {
-          params: {
-            path: { roomId, documentId: document.id },
-          },
-        }),
-      );
-      if (
-        bound.id !== document.id ||
-        bound.tenant_id !== tenantId ||
-        !(
-          Array.isArray(bound.from) &&
-          bound.from.some(
-            (source) =>
-              source.binding_kind === "room" && source.context_id === roomId,
-          )
-        )
-      ) {
-        throw new Error(
-          translate(composerMessages.documentBindingNotEstablished),
-        );
-      }
-      await queryClient.invalidateQueries({
-        queryKey: roomDocumentsQueryKey(tenantId, roomId),
-      });
-    }
-    return {
-      documentId: document.id,
-      name: document.title,
-      tenantId,
-      updatedAt: document.updated_at,
-    };
-  } catch (error) {
-    if (error instanceof Error && error.message.trim()) {
-      throw error;
-    }
-    throw new Error(translate(composerMessages.documentCannotBeShared), {
-      cause: error,
-    });
-  }
-}
 interface ChannelViewOnlyBannerProps {
   channel: string;
   roomName: string;

@@ -347,6 +347,7 @@ export const MessageComposer = forwardRef<
           scope.tenantId,
           scope.roomId,
           scope.threadId,
+          Boolean(scope.memoryOnly),
         ])
       }
       ref={ref}
@@ -711,7 +712,7 @@ function useMessageComposer(
     voice.voiceMode.entered,
   ]);
   const focusScopeKey = historyScope
-    ? `${historyScope.accountId}:${historyScope.tenantId}:${historyScope.roomId}:${historyScope.threadId ?? ""}`
+    ? `${historyScope.accountId}:${historyScope.tenantId}:${historyScope.roomId}:${historyScope.threadId ?? ""}:${historyScope.memoryOnly ? "1" : "0"}`
     : "";
   const slashQuery = picker.skillQuery ?? picker.slashCommandQuery;
   const [templateQuery, setTemplateQuery] = useState<typeof slashQuery>(null);

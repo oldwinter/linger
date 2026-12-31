@@ -16,6 +16,7 @@ import {
   VoiceMaterialsProvider,
 } from "./chat/voice-mode/voice-materials-context";
 import { useOptionalVoiceModeSession } from "./chat/voice-mode/voice-mode-session";
+import { isMemoryOnlyRoom } from "./room-drafts";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { readPanelSidebarWidth } from "./task-sidebar/panel-width";
 
@@ -42,9 +43,12 @@ export function RoomCollaborationScope({
     voiceRoomId !== room.id &&
     voice?.session?.target.tenantId === tenantId;
   const targetRoomId = remote ? voiceRoomId : room.id;
+  const memoryOnly = remote
+    ? Boolean(voice?.session?.target.memoryOnly)
+    : isMemoryOnlyRoom(room);
   const scope = useMemo(
-    () => ({ accountId, roomId: targetRoomId, tenantId }),
-    [accountId, targetRoomId, tenantId],
+    () => ({ accountId, memoryOnly, roomId: targetRoomId, tenantId }),
+    [accountId, memoryOnly, targetRoomId, tenantId],
   );
   return (
     <VoiceMaterialsProvider

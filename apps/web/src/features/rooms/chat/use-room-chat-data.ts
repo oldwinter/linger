@@ -18,7 +18,7 @@ import type {
 
 import { requireRoomRouteParam } from "../room-route-params";
 import { useRoomOutletContext } from "../room-connectivity";
-import { readRoomComposerDraft } from "../room-drafts";
+import { isMemoryOnlyRoom, readRoomComposerDraft } from "../room-drafts";
 import {
   roomMembersQueryOptions,
   roomDocumentsQueryOptions,
@@ -125,14 +125,16 @@ export function useRoomChatData() {
     enabled: room.participation !== "left",
     retry: false,
   });
+  const memoryOnly = isMemoryOnlyRoom(room);
   const draftDocumentIds = useMemo(
     () =>
       readRoomComposerDraft({
         accountId: identity.account.id,
+        memoryOnly,
         roomId,
         tenantId,
       }).documentReferences.map((reference) => reference.documentId),
-    [identity.account.id, roomId, tenantId],
+    [identity.account.id, memoryOnly, roomId, tenantId],
   );
   const {
     documents: composerDocuments,

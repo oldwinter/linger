@@ -10,6 +10,7 @@ import {
   draftKeysByRoom,
   draftStorageEntries,
   hasStoredLocalQueue,
+  isMemoryOnlyRoom,
   readRoomComposerDraft,
 } from "../room-drafts";
 import { teamHubIdentityQueryOptions } from "../room-queries";
@@ -104,7 +105,7 @@ export function IdleSideChatsDialog({
           (item) =>
             selected.has(item.id) &&
             isIdleSideChat(item, freshProtection) &&
-            !hasUnsentWork(item.id),
+            !hasUnsentWork(item.id, isMemoryOnlyRoom(item)),
         )
         .map((item) => item.id);
       if (!remaining.length) {
@@ -136,10 +137,15 @@ export function IdleSideChatsDialog({
     ]),
   };
   const items = activeStandardSideChats(chats.data?.items ?? [], parentId);
-  function hasUnsentWork(roomId: string) {
+  function hasUnsentWork(roomId: string, memoryOnly = false) {
     const accountId = identity.data?.account.id;
     if (!accountId) return true;
-    const draft = readRoomComposerDraft({ accountId, tenantId, roomId });
+    const draft = readRoomComposerDraft({
+      accountId,
+      memoryOnly,
+      tenantId,
+      roomId,
+    });
     return Boolean(
       draft.body ||
       draft.blockQuote ||
@@ -147,19 +153,22 @@ export function IdleSideChatsDialog({
       draft.contextMessages?.length ||
       draft.voiceMaterials?.length ||
       hasComposerAttachmentDraft(`${accountId}:${tenantId}:${roomId}`) ||
-      hasStoredLocalQueue(
-        {
-          accountId,
-          tenantId,
-          roomId: parentId,
-          sideChatId: roomId,
-        },
-        false,
-      ),
+      (!memoryOnly &&
+        hasStoredLocalQueue(
+          {
+            accountId,
+            tenantId,
+            roomId: parentId,
+            sideChatId: roomId,
+          },
+          false,
+        )),
     );
   }
   const idle = items.filter(
-    (item) => isIdleSideChat(item, protection) && !hasUnsentWork(item.id),
+    (item) =>
+      isIdleSideChat(item, protection) &&
+      !hasUnsentWork(item.id, isMemoryOnlyRoom(item)),
   );
   const loading =
     identity.isPending ||
@@ -191,8 +200,12 @@ export function IdleSideChatsDialog({
                 tenantId,
               );
               const ids = idle
-                .map((item) => item.id)
-                .filter((id) => !drafts.has(id) && !hasUnsentWork(id));
+                .filter(
+                  (item) =>
+                    !drafts.has(item.id) &&
+                    !hasUnsentWork(item.id, isMemoryOnlyRoom(item)),
+                )
+                .map((item) => item.id);
               if (ids.length)
                 archive.mutate({
                   ids,

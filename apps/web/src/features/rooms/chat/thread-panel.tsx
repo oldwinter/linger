@@ -121,7 +121,11 @@ import {
 import { createLocalMessageId } from "./use-room-message-delivery";
 import { useRoomTimelineScroll } from "./use-room-timeline-scroll";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
-import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
+import {
+  isMemoryOnlyRoom,
+  readRoomComposerDraft,
+  writeRoomComposerDraft,
+} from "../room-drafts";
 import { QuoteExpiredNotice } from "./retracted-quote-lingerx/notice";
 import { roomChatPath } from "../room-routes";
 import { panelTabTitle } from "../task-sidebar/panel-tab-title";
@@ -371,16 +375,21 @@ function ThreadPanelContent({
   const { filePreviewError, previewMessageFile } = useMessageFilePreview(
     navigation.openMessageFile,
   );
-  const draftScope = {
-    accountId,
-    memoryOnly:
-      parentRoom.data?.memory_excluded === true ||
-      parentRoom.data?.side_chat_kind === "btw",
-    roomId: parentRoomId,
-    tenantId,
-    threadId: rootMessage.id,
-  };
-  const [initialDraft] = useState(() => readRoomComposerDraft(draftScope));
+  const memoryOnly = isMemoryOnlyRoom(parentRoom.data);
+  const draftScope = useMemo(
+    () => ({
+      accountId,
+      memoryOnly,
+      roomId: parentRoomId,
+      tenantId,
+      threadId: rootMessage.id,
+    }),
+    [accountId, memoryOnly, parentRoomId, rootMessage.id, tenantId],
+  );
+  const initialDraft = useMemo(
+    () => readRoomComposerDraft(draftScope),
+    [draftScope],
+  );
   const messagesQuery = useInfiniteQuery({
     ...roomMessagesInfiniteQueryOptions(client, tenantId, threadRoomId ?? ""),
     enabled: Boolean(threadRoomId),
@@ -429,9 +438,7 @@ function ThreadPanelContent({
     membershipRoomId: parentRoomId,
     outboxScope: {
       accountId,
-      memoryOnly:
-        parentRoom.data?.memory_excluded === true ||
-        parentRoom.data?.side_chat_kind === "btw",
+      memoryOnly,
       roomId: threadRoomId ?? "",
       tenantId,
     },

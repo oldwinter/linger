@@ -15,7 +15,7 @@ import type { AgentMemoryActivityEvent } from "./activity-group/activity-group-m
 
 import { useDesktopComputer } from "../../local-computer/desktop-computer";
 import { useT } from "@/i18n/use-translation";
-import { readRoomComposerDraft } from "../room-drafts";
+import { isMemoryOnlyRoom, readRoomComposerDraft } from "../room-drafts";
 import {
   anotherMeQueryOptions,
   roomDocumentsQueryKey,
@@ -118,8 +118,7 @@ export function useRoomChatConversationState({
     pages: onboarding.pages,
   });
   const firstMessageId = orderedMessages[0]?.id;
-  const memoryOnly =
-    room.memory_excluded === true || room.side_chat_kind === "btw";
+  const memoryOnly = isMemoryOnlyRoom(room);
   const draftScope = useMemo(
     () => ({
       accountId: identity.account.id,

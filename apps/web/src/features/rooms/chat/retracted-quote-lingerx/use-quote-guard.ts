@@ -141,17 +141,28 @@ export function useQuoteGuard(
   }, [restored]);
 
   const { roomId: draftRoomId, threadId } = draftScope;
+  const memoryOnly = Boolean(draftScope.memoryOnly);
   useLayoutEffect(() => {
     if (!client || !accountId || !roomId) return;
-    const currentScope = { accountId, tenantId, roomId: draftRoomId, threadId };
+    const currentScope: RoomDraftScope = {
+      accountId,
+      memoryOnly,
+      roomId: draftRoomId,
+      tenantId,
+      threadId,
+    };
     const draftKey = roomComposerDraftKey(currentScope);
     local.current = readRoomComposerDraft(currentScope);
     const stopDraft = subscribeRoomComposerDrafts((change) => {
-      if (!change || change.key === draftKey)
+      if (
+        !change ||
+        (change.key === draftKey &&
+          Boolean(change.scope.memoryOnly) === memoryOnly)
+      )
         local.current = readRoomComposerDraft(currentScope);
     });
     // A storage event can also be a manual edit. Verify before removing
-    // anything from the active composer.
+    // anything from the active composer. Memory-only rooms never share storage.
     function onStorage(event: StorageEvent) {
       if (
         event.key === draftKey &&
@@ -160,7 +171,7 @@ export function useQuoteGuard(
       )
         refresh();
     }
-    window.addEventListener("storage", onStorage);
+    if (!memoryOnly) window.addEventListener("storage", onStorage);
     const marker = quoteKey({ tenantId, roomId });
     const messages = roomMessagesQueryKey(tenantId, roomId);
     const keys = [
@@ -201,10 +212,19 @@ export function useQuoteGuard(
     return () => {
       unsubscribe();
       stopDraft();
-      window.removeEventListener("storage", onStorage);
+      if (!memoryOnly) window.removeEventListener("storage", onStorage);
       local.current = undefined;
     };
-  }, [cache, client, tenantId, roomId, accountId, draftRoomId, threadId]);
+  }, [
+    cache,
+    client,
+    tenantId,
+    roomId,
+    accountId,
+    draftRoomId,
+    threadId,
+    memoryOnly,
+  ]);
 
   const expiredQuoteId =
     notice?.roomId === roomId &&
