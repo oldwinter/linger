@@ -1,0 +1,39 @@
+{
+  "capturedAt": "2026-12-28T21:37:17.537Z",
+  "viewport": "1440x900",
+  "drawCalls": {
+    "officeBotsOverview": 191,
+    "officeBotsFocusedFloorMultiDeskFigurines": 173,
+    "musicMinisOverview": 237
+  },
+  "frameTimingMs": {
+    "musicMinisP50": 16.7,
+    "musicMinisP95": 16.8,
+    "measuredFrames": 45
+  },
+  "figureCache": {
+    "glbRequestsInitialMinisLoad": 3,
+    "glbRequestsOnRepeatToggle": 0,
+    "repeatToggleCacheHitRate": 1
+  },
+  "webglContexts": {
+    "galleryOpenIdleDrawCalls500ms": 0,
+    "galleryOpenActiveRenderLoops": 1,
+    "postUnmountActiveContexts": 0,
+    "contextsCreated": 2,
+    "contextsLostCleanly": 2,
+    "unitForcedGcLeakCheck": "0/8"
+  },
+  "narrowHud900x720": {
+    "viewportWidth": 900,
+    "modeTop": 61,
+    "galleryTop": 61,
+    "sameRow": true,
+    "clipped": false,
+    "topOverlayHeight": 76
+  },
+  "errors": {
+    "consoleErrors": [],
+    "pageErrors": []
+  }
+}
