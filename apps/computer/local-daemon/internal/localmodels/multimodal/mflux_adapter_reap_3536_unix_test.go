@@ -465,12 +465,34 @@ func TestIssue3536_Tight30msDeadlineZeroOverrunAndDetachedSetsidReap(t *testing.
 			Env: withFakeGoRaceSlice([]string{
 				"LINGER_TEST_HARDENING_HELPER=1",
 				"LINGER_TEST_HARDENING_MODE=hang_after_setsid",
+				"LINGER_TEST_IGNORE_SIGTERM=1",
 				"LINGER_TEST_READY_FILE=" + readyFile,
 				"LINGER_TEST_HOLD_FILE=" + holdFile,
 			}),
 		})
 		if err != nil {
 			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+
+		// Keep the worker alive past 30ms on fast low-PID runners (SIGTERM
+		// ignored during the 250ms graceful-stop window) and gate process.Release
+		// until Close(30ms) returns so a scheduler pause after SIGKILL cannot
+		// let teardown finish before Close observes DeadlineExceeded.
+		releaseGate := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockRelease := func() {
+			releaseOnce.Do(func() { close(releaseGate) })
+		}
+		t.Cleanup(func() {
+			unblockRelease()
+			_ = os.Remove(holdFile)
+			_ = adapter.Close(context.Background())
+		})
+		adapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
+			tr.releaseCmdFn = func(c *exec.Cmd) {
+				<-releaseGate
+				process.Release(c)
+			}
 		}
 
 		genDone := make(chan error, 1)
@@ -495,7 +517,11 @@ func TestIssue3536_Tight30msDeadlineZeroOverrunAndDetachedSetsidReap(t *testing.
 		if elapsed >= 90*time.Millisecond {
 			t.Fatalf("Close(30ms) took %v, want strict 30ms bound (<90ms)", elapsed)
 		}
+		if st := arbiter.Status(); st.ActiveLeases != 1 {
+			t.Fatalf("expected active arbiter lease to remain held while Close(30ms) timed out, got %+v", st)
+		}
 
+		unblockRelease()
 		_ = os.Remove(holdFile)
 		if finalErr := adapter.Close(context.Background()); finalErr != nil {
 			t.Fatalf("final Close(background) failed: %v", finalErr)
