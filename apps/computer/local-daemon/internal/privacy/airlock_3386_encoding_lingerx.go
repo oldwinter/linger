@@ -47,7 +47,22 @@ func isLowerCamelPlusAcronym3386(tok string) bool {
 		}
 	}
 	// Pattern 2: [a-z]{2,4}[A-Z][a-z]{2,5} (len 5..7) where the trailing
-	// TitleCase word has length >= 3 and contains a vowel (e.g. httpReq, dbConn).
+	// TitleCase word has length >= 3 and contains a vowel (e.g. httpReq, dbConn),
+	// OR [a-z]{3,12}[A-Z][a-z]{1,2} (len 5..15) where the lowercase stem has a
+	// vowel and ends with a standard 2..3-char TitleCase abbreviation (e.g.
+	// nowFn, errCh, logFn, serviceCtx, clientCfg).
+	if n >= 5 && n <= 15 && hasStemVowel && i >= 3 && i <= 12 && (n-i == 2 || n-i == 3) {
+		allTailLower := true
+		for j := i + 1; j < n; j++ {
+			if tok[j] < 'a' || tok[j] > 'z' {
+				allTailLower = false
+				break
+			}
+		}
+		if allTailLower {
+			return true
+		}
+	}
 	if n >= 5 && n <= 7 && i <= 4 && n-i >= 3 {
 		hasTailVowel := isASCIIVowelOrY3290(tok[i])
 		for j := i + 1; j < n; j++ {
@@ -265,7 +280,9 @@ func isBenignPathSegmentToken3386(seg string) bool {
 		return true
 	}
 	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) || isHexDigestToken(seg) ||
-		isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) || isLowercaseBenignPathSlug(seg) {
+		isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) || isLowercaseBenignPathSlug(seg) ||
+		isCamelCaseCodeIdentifier(seg) || isSafeSnakeCaseCodeIdentifier3305(seg) ||
+		isUpperSnakeCaseIdentifier(seg) || isBenignLowerKebabBEMSlug3502(seg) {
 		return true
 	}
 	if allASCIIBase10(seg) && len(seg) <= 10 {
@@ -274,10 +291,9 @@ func isBenignPathSegmentToken3386(seg string) bool {
 	if len(seg) >= 16 {
 		return false
 	}
-	if isBenignAllUpperPathSeg3445(seg) || isUpperSnakeCaseIdentifier(seg) ||
-		isSafeSnakeCaseCodeIdentifier3305(seg) || isCamelCaseCodeIdentifier(seg) ||
+	if isBenignAllUpperPathSeg3445(seg) ||
 		isBenignStructuredAlphaWord3386(seg) || isSingleCaseWordDigitToken3378(seg) ||
-		isSimpleStructuredIdentToken3378(seg) {
+		isSimpleStructuredIdentToken3378(seg) || isBenignAcronymLowerPascal3502(seg) {
 		return true
 	}
 	// Allow structured filenames/slugs whose '.', '-', '_' separated sub-parts
@@ -304,20 +320,31 @@ func isBenignPathSegmentToken3386(seg string) bool {
 // in Strict mode if interior '=' runs exceed maxInteriorEqSlashBounds3386 or
 // non-benign slashes exceed maxNonBenignSlashCount3378.
 func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
+	probeEmbeddedSlashBase64WithHint3502(tok, wholeDecoded, false, false, tryCandidate, trusted)
+}
+
+func probeEmbeddedSlashBase64WithHint3502(tok string, wholeDecoded, hasBenignHint, benignHint bool, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
 	var slashPosBuf [maxNonBenignSlashCount3378 + 1]int
 	slashPos := slashPosBuf[:0]
 	slashCount := 0
+	lastURLSym := -1
 	segStart := 0
-
-	for j := 0; j <= len(tok); j++ {
-		if j < len(tok) && tok[j] != '/' {
-			continue
+	n := len(tok)
+	for j := 0; j <= n; j++ {
+		if j < n {
+			ch := tok[j]
+			if ch != '/' {
+				if ch == '-' || ch == '_' {
+					lastURLSym = j
+				}
+				continue
+			}
 		}
 		seg := tok[segStart:j]
 		if len(seg) >= 12 && seg != tok {
 			if strings.HasSuffix(seg, "=") {
 				segNext := byte(0)
-				if j < len(tok) {
+				if j < n {
 					segNext = '/'
 				}
 				tryEmbeddedBase64Token3386(seg, segNext, tryCandidate)
@@ -325,7 +352,7 @@ func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate fu
 				tryCandidate(seg)
 			}
 		}
-		if j < len(tok) {
+		if j < n {
 			if len(slashPos) < cap(slashPos) {
 				slashPos = append(slashPos, j)
 			}
@@ -337,13 +364,23 @@ func probeEmbeddedSlashBase643386(tok string, wholeDecoded bool, tryCandidate fu
 		return
 	}
 
-	benignPath := !strings.ContainsAny(tok, "+=") && looksLikeBenignSlashToken(tok)
+	var benignPath bool
+	if hasBenignHint {
+		benignPath = benignHint
+	} else {
+		benignPath = !strings.ContainsAny(tok, "+=") && looksLikeBenignSlashToken(tok)
+	}
 	if benignPath {
 		if wholeDecoded {
 			return
 		}
 		limit := min(len(slashPos), maxSlashProbesLeft3378)
 		for _, j := range slashPos[:limit] {
+			if lastURLSym > j {
+				// Suffix still mixes '/' with '-'/'_' (invalid Base64 alphabet);
+				// individual segments were already inspected above.
+				continue
+			}
 			if suffix := tok[j+1:]; len(suffix) >= 12 && suffix != tok && !strings.HasPrefix(suffix, "/") {
 				if isSyntacticallyDecodableBase643378(suffix) && tryCandidate(suffix) {
 					return
@@ -689,11 +726,11 @@ func isNarrowBase64Stack3386(lines []string, totalLen int) bool {
 			allSingleCaseWordDigit = false
 		}
 	}
-	if maxLen <= 3 {
-		return true
-	}
 	if allSingleCaseWordDigit {
 		return false
+	}
+	if maxLen <= 3 {
+		return true
 	}
 	if maxLen == 4 {
 		return totalLen >= 32

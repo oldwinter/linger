@@ -19,9 +19,13 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 	run := runBacking[:0]
 	runBytes := 0
 	var stream *prose4Stream3464
+	var pCollapse *periodicCollapse3502
 	lineDirty := false
 
 	flushRun := func() {
+		if pCollapse != nil {
+			pCollapse.reset()
+		}
 		if stream != nil && stream.active {
 			if stream.hasViolation() {
 				var witnessLen int
@@ -102,13 +106,34 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 				continue
 			}
 		}
+		if c == '<' {
+			if htmlTok, htmlNext, htmlSlash, htmlOK := parseHTMLTagWrappedToken3502(raw, i); htmlOK {
+				c0 := htmlTok[0]
+				alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+				if (alnum0 || (!isMultilineRuleSeparator3366(htmlTok) && !isCodeCommentOrOperatorToken3366(htmlTok))) &&
+					!(htmlSlash && (isMediaTypeShape(htmlTok) || looksLikeBenignSlashToken(htmlTok))) {
+					if stream != nil && stream.active {
+						leaveStreamWithTail()
+					}
+					i = htmlNext
+					run = append(run, htmlTok)
+					runBytes += len(htmlTok)
+					if htmlTok[len(htmlTok)-1] == '=' {
+						flushRun()
+					}
+					continue
+				}
+			}
+		}
 		if closeCh := simpleWrapClose3432(c); closeCh != 0 && i+2 < n {
 			if i+6 >= chunkEnd && i+6 <= n {
 				chunkStart = i
 				chunkEnd = i + copy(chunk[:], raw[i:])
 			}
+			isBrktOpen := isBracketOpen3502(c)
 			if isDelimTokByte3432(chunk[i+1-chunkStart]) {
-				if stream != nil && stream.active && i+5 < n && chunk[i+5-chunkStart] == closeCh {
+				if stream != nil && stream.active && i+5 < n &&
+					(chunk[i+5-chunkStart] == closeCh || (isBrktOpen && isBracketClose3502(chunk[i+5-chunkStart]))) {
 					wrapSlice := raw[i : i+6]
 					if cTok, cInv, cNonP, cVw, hit := stream.lookupWrapCache(wrapSlice); hit && !(cInv == 0 && stream.prevZeroInv) {
 						stream.recordToken(i, wrapSlice, cTok, cInv, cNonP, cVw)
@@ -137,7 +162,7 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 					j++
 					eqCount++
 				}
-				if j < n && raw[j] == closeCh {
+				if j < n && (raw[j] == closeCh || (isBrktOpen && isBracketClose3502(raw[j]))) {
 					tok := raw[i+1 : j]
 					c0 := tok[0]
 					alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
@@ -204,7 +229,30 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 							if stream == nil {
 								stream = &prose4Stream3464{}
 							}
-							stream.enter(run)
+							if !stream.enter(run) {
+								if pCollapse == nil {
+									pCollapse = &periodicCollapse3502{}
+								}
+								pCollapse.record(tokStartPos, tok)
+							}
+						} else if len(run) > 64 {
+							if pCollapse == nil {
+								pCollapse = &periodicCollapse3502{}
+							}
+							if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, tokStartPos, tok); collapsed {
+								if runBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+									run = run[:len(run)-1]
+									runBytes -= len(tok)
+									var added int
+									run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
+									runBytes += added
+									pCollapse.reset()
+									i = nextSkip
+									chunkStart, chunkEnd = 0, 0
+									continue
+								}
+							}
+							pCollapse.record(tokStartPos, tok)
 						}
 						continue
 					}
@@ -296,24 +344,17 @@ func detectTokenAndAssignmentSecrets3464(input string, enableHighEntropy bool, m
 
 func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
 	var findings []Finding
-	var chunk [4096]byte
-	chunkStart, chunkEnd := 0, 0
 	lineStart := 0
 	lineFindingsBefore := 0
 	n := len(input)
 	for i := 0; i < n; {
-		if i < chunkStart || i >= chunkEnd {
-			chunkStart = i
-			chunkEnd = i + copy(chunk[:], input[i:])
-		}
-		c := chunk[i-chunkStart]
+		c := input[i]
 		if !isTokenWordByte(c) {
 			i++
 			if c == '\n' {
 				if len(findings) == lineFindingsBefore {
 					if nextI := skipRepeatedNoOpUnit3464(input, lineStart, i); nextI > i {
 						i = nextI
-						chunkStart, chunkEnd = 0, 0
 					}
 				}
 				lineStart = i
@@ -322,17 +363,51 @@ func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bo
 			continue
 		}
 		start := i
+		hasDot := c == '.'
+		hasUpper := c >= 'A' && c <= 'Z'
+		hasDash := c == '-'
+		hasUnder := c == '_'
+		i++
 		for i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], input[i:])
-			}
-			if !isTokenWordByte(chunk[i-chunkStart]) {
+			ch := input[i]
+			if !isTokenWordByte(ch) {
 				break
+			}
+			switch {
+			case ch == '.':
+				hasDot = true
+			case ch >= 'A' && ch <= 'Z':
+				hasUpper = true
+			case ch == '-':
+				hasDash = true
+			case ch == '_':
+				hasUnder = true
 			}
 			i++
 		}
-		if i-start >= 5 || (i+2 < n && (i >= chunkEnd || chunk[i-chunkStart] == ':') && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/') {
+		tokLen := i - start
+		if tokLen >= 5 || (i+2 < n && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/') {
+			// Ultra-fast skip for pure lowercase/digit/underscore non-URL atoms
+			// (such as config_section_key_00001, enabled, and short dotted
+			// filenames like item_0000.json) directly on immutable string bytes
+			// (zero raceread calls under -race).
+			if !hasUpper && !hasDash && tokLen >= 5 && !(i+2 < n && input[i] == ':') {
+				c0 := input[start]
+				last := input[i-1] | 0x20
+				maybeKnown := tokLen >= 15 && (c0 == 's' || c0 == 'p' || c0 == 'r' || c0 == 'g' || c0 == 'x')
+				maybeBearer := (tokLen == 5 || tokLen == 6) && c0 == 'b'
+				maybeCredField := tokLen >= 6 && tokLen <= 64 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') &&
+					!(i < n && (input[i] == '\n' || input[i] == '\r'))
+				if !maybeKnown && !maybeBearer && !maybeCredField {
+					if tokLen < 15 {
+						continue
+					}
+					if !hasDot && (!enableHighEntropy || tokLen < minEntropyLen ||
+						(hasUnder && (isSafeLowerSnakeCaseFast3502(input[start:i]) || isSafeSnakeCaseCodeIdentifier3305(input[start:i])))) {
+						continue
+					}
+				}
+			}
 			findings = inspectTokenAndAssignmentAtom3464(input, start, i, enableHighEntropy, minEntropyLen, minEntropy, findings)
 		}
 	}

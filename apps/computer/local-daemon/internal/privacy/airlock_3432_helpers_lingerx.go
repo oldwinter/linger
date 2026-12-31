@@ -380,6 +380,9 @@ func isBenignGluedSegment3432(seg string, nextByte byte) bool {
 	if seg == "" {
 		return true
 	}
+	if strings.IndexByte(seg, '/') >= 0 {
+		return !strings.ContainsAny(seg, "+=") && looksLikeBenignSlashToken(seg)
+	}
 	if isAllUpperMultiSegExplicitBinary3445(seg) {
 		return false
 	}
@@ -388,11 +391,12 @@ func isBenignGluedSegment3432(seg string, nextByte byte) bool {
 		isBenignCLIFlagToken3366(seg) || isSafeSnakeCaseCodeIdentifier3305(seg) ||
 		isUpperSnakeCaseIdentifier(seg) || isISO8601DateHourPrefix3432(seg) ||
 		(isLowercaseBenignPathSlug(seg) && !hasEdgeOrConsecutiveSlugSep(seg)) ||
+		isBenignLowerKebabBEMSlug3502(seg) ||
 		isBenignTrailingEqToken3386(seg, nextByte) || isBenignKeyValueToken3432(seg) ||
 		isBenignHyphenUnderscoreToken3432(seg) || isHyphenatedTitleCaseHeaderName3445(seg) {
 		return true
 	}
-	return !strings.ContainsAny(seg, "+=") && strings.IndexByte(seg, '/') >= 0 && looksLikeBenignSlashToken(seg)
+	return false
 }
 
 func probeTrimExcessEq3432(s string, tryCandidate func(string) bool) {

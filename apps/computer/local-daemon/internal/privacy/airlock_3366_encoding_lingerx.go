@@ -105,7 +105,7 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 			return true
 		}
 		if hasDigitOrSym {
-			return true
+			return !isBenignShortLowerWordDigitStack3502(lines, decoded)
 		}
 		if allLowerOnly && isLowCardBenignLower23Stack3464(lines, decoded) {
 			return false
@@ -114,7 +114,7 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 	}
 	if maxLen == 3 {
 		if hasDigitOrSym {
-			return true
+			return !isBenignShortLowerWordDigitStack3502(lines, decoded)
 		}
 		if allLowerOnly {
 			if isLowCardBenignLower23Stack3464(lines, decoded) {
@@ -142,7 +142,7 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 	if allSingleCaseWordDigit {
 		return false
 	}
-	if hasDigitOrSym {
+	if hasDigitOrSym && !hasStandaloneDigitsOnlyInNarrow3502(lines) {
 		return true
 	}
 	if len(decoded) < 24 || utf8.Valid(decoded) {
@@ -240,13 +240,7 @@ func isBenignStructuredAlphaWord3378(tok string) bool {
 }
 
 func isSpaceSplitBenignWordOrIdent3366(tok string) bool {
-	return isOrdinaryProseWord(tok) || isAllUpperASCIIWord(tok) ||
-		isUpperSnakeCaseIdentifier(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) ||
-		isCamelCaseCodeIdentifier(tok) ||
-		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) ||
-		allASCIIBase10(tok) || isUUIDShape(tok) || isPureHexString(tok) ||
-		isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
-		isBenignCLIFlagToken3366(tok)
+	return isSpaceSplitBenignWordOrIdentFast3502(tok)
 }
 
 func isSingleCaseOrTitleAlpha3366(s string) bool {
@@ -514,12 +508,19 @@ func shouldTrustSpaceSplitBinary3366(
 	if len(decoded) < 8 || len(run) < 2 {
 		return false
 	}
-	if hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
+	if hasBinaryFileMagic(decoded) {
 		return true
+	}
+	if hasExplicitControlHeavyBinary3265(decoded) {
+		if !(allWordOrIdent && !hasPadOrStdSym && !isNarrowBase64Stack3386(run, sumTokenLens3432(run)) &&
+			isBenignAllWordOrIdentControlExemption3502(run, decoded)) {
+			return true
+		}
 	}
 	if isBenignPlusCodeRun3366(run) || isBenignKeywordLedPlusCodeRun3445(run) ||
 		isBenignURLDelimRun3432(run) || isISO8601TimestampRun3432(run) ||
-		isBenignHTTPHeaderDelimRun3445(run) || isBenignRootSlashDirectiveRun3464(run) {
+		isBenignHTTPHeaderDelimRun3445(run) || isBenignRootSlashDirectiveRun3464(run) ||
+		isBenignStandaloneSlashRun3502(run) {
 		return false
 	}
 	if (!allOrdinaryProse || isLikelyHorizontalNarrowBinaryProse3366(run)) &&
@@ -530,7 +531,8 @@ func shouldTrustSpaceSplitBinary3366(
 		return false
 	}
 	if hasPadOrStdSym {
-		if isBenignSpaceSplitTrailingEqRun3386(run, nextByte, decoded) {
+		if isBenignSpaceSplitTrailingEqRun3386(run, nextByte, decoded) ||
+			isBenignStandalonePlusProseRun3502(run) {
 			return false
 		}
 		proseCount := 0
@@ -581,12 +583,37 @@ func shouldTrustSpaceSplitBinary3366(
 		nonPrintable++
 	}
 	invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
-	return invalidUTF8*3 >= len(decoded)*2 && nonPrintable*4 >= len(decoded)*3
+	if invalidUTF8*3 >= len(decoded)*2 && nonPrintable*4 >= len(decoded)*3 {
+		return true
+	}
+	// Uniform random / encrypted / compressed binary split across >=8
+	// non-benign Base64-like tokens (>=64 decoded bytes) has ~45% invalid UTF-8
+	// and ~61.7% non-printable bytes; block fail-closed while preserving benign
+	// structured code/table/CSV runs.
+	if len(decoded) >= minBinaryBase64AutoBlockBytes && len(run) >= 8 &&
+		invalidUTF8*3 >= len(decoded) && nonPrintable*2 >= len(decoded) {
+		nonBenign := 0
+		for _, tok := range run {
+			if !isSpaceSplitBenignWordOrIdent3366(tok) &&
+				!isBenignStructuredAlphaWord3386(tok) &&
+				!isSimpleStructuredIdentToken3378(tok) &&
+				!isBenignStructuredCSVToken3502(tok) {
+				nonBenign++
+			}
+		}
+		if nonBenign >= 8 && nonBenign*2 >= len(run) {
+			return true
+		}
+	}
+	return false
 }
 
 func isCodeCommentOrOperatorToken3366(tok string) bool {
 	if tok == "" {
 		return false
+	}
+	if len(tok) == 2 && tok[1] == '=' && (tok[0] == '+' || tok[0] == '-' || tok[0] == '/') {
+		return true
 	}
 	c0 := tok[0]
 	if c0 != '/' && c0 != '+' && c0 != '-' && c0 != '=' && c0 != '_' {

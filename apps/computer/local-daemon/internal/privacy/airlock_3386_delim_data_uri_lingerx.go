@@ -225,6 +225,10 @@ func stripMultilineLineWrapper3386(trimmed string) string {
 	for layer := 0; layer < maxWrappedNestDepth3445; layer++ {
 		var next string
 		switch {
+		case len(cur) >= 7 && cur[0] == '<' && cur[len(cur)-1] == '>':
+			if inner, ok := unwrapHTMLTagLine3502(cur); ok {
+				next = inner
+			}
 		case len(cur) >= 4 && strings.HasPrefix(cur, `\"`) && strings.HasSuffix(cur, `\"`):
 			next = cur[2 : len(cur)-2]
 		case len(cur) >= 4 && ((strings.HasPrefix(cur, "**") && strings.HasSuffix(cur, "**")) ||
@@ -233,15 +237,13 @@ func stripMultilineLineWrapper3386(trimmed string) string {
 		case len(cur) >= 7 && ((strings.HasPrefix(cur, "\u201c") && strings.HasSuffix(cur, "\u201d")) ||
 			(strings.HasPrefix(cur, "\u2018") && strings.HasSuffix(cur, "\u2019"))):
 			next = cur[3 : len(cur)-3]
-		case len(cur) >= 3:
+		}
+		if next == "" && len(cur) >= 3 {
 			open, closeB := cur[0], cur[len(cur)-1]
 			paired := (open == '"' && closeB == '"') ||
 				(open == '\'' && closeB == '\'') ||
 				(open == '`' && closeB == '`') ||
-				(open == '(' && closeB == ')') ||
-				(open == '[' && closeB == ']') ||
-				(open == '{' && closeB == '}') ||
-				(open == '<' && closeB == '>') ||
+				(isBracketOpen3502(open) && isBracketClose3502(closeB)) ||
 				(open == '*' && closeB == '*') ||
 				(open == '~' && closeB == '~')
 			if paired {

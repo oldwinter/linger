@@ -317,6 +317,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 	budgetExhausted := false
 	plusBudget := maxPlusAffixProbesPerString3464
 	var benignTokCache benignRunCache3464
+	benignTokCacheCount := 0
 
 	tryCandidateWithTracker := func(cand string, candTrusted opaqueTokenChecker) bool {
 		if len(cand) < 12 {
@@ -332,6 +333,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if isOrdinaryProseWord(cand) || isUUIDShape(cand) || isGitSHAShape(cand) ||
 			isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) ||
 			isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) ||
+			isBenignLowerKebabBEMSlug3502(cand) || isBenignCLIFlagToken3366(cand) ||
 			isISO8601DateHourPrefix3432(cand) || isBenignKeyValueToken3432(cand) {
 			return false
 		}
@@ -377,70 +379,118 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		return tryCandidateWithTracker(cand, trusted)
 	}
 
-	var chunk [4096]byte
-	chunkStart := 0
-	chunkEnd := 0
 	lineStart := 0
-	lineSlotsBefore := len(*slots)
-	lineCandsBefore := candidates
-	lineDecBefore := totalDecoded
-	linePlusBefore := plusBudget
+	lineDirty := false
+	localExhausted := false
+	nextAbortCheck := 4096
 	n := len(raw)
 	for i := 0; i < n; {
-		if i < chunkStart || i >= chunkEnd {
+		if i >= nextAbortCheck {
 			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 				return
 			}
-			chunkStart = i
-			chunkEnd = i + copy(chunk[:], raw[i:])
+			nextAbortCheck = i + 4096
 		}
-		c := chunk[i-chunkStart]
+		c := raw[i]
 		if !isEmbeddedBase64Byte(c) {
 			i++
 			if c == '\n' {
-				if !budgetExhausted && len(*slots) == lineSlotsBefore && candidates == lineCandsBefore &&
-					totalDecoded == lineDecBefore && plusBudget == linePlusBefore {
+				if !localExhausted && !lineDirty {
 					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
 						i = nextI
-						chunkStart, chunkEnd = 0, 0
 					}
 				}
 				lineStart = i
-				lineSlotsBefore = len(*slots)
-				lineCandsBefore = candidates
-				lineDecBefore = totalDecoded
-				linePlusBefore = plusBudget
+				lineDirty = false
 			}
 			continue
 		}
 		start := i
+		slashCnt, dashCnt, underCnt := 0, 0, 0
+		hasPlus := false
+		hasEq := false
+		hasUpper := false
+		segStart := i
+		maxSlashSegLen := 0
+		lastURLSym := -1
 		for i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			if !isEmbeddedBase64Byte(chunk[i-chunkStart]) {
+			ch := raw[i]
+			if !isEmbeddedBase64Byte(ch) {
 				break
+			}
+			switch {
+			case ch == '/':
+				if i-segStart > maxSlashSegLen {
+					maxSlashSegLen = i - segStart
+				}
+				segStart = i + 1
+				slashCnt++
+			case ch == '-':
+				dashCnt++
+				lastURLSym = i - start
+			case ch == '_':
+				underCnt++
+				lastURLSym = i - start
+			case ch == '+':
+				hasPlus = true
+			case ch == '=':
+				hasEq = true
+			case ch >= 'A' && ch <= 'Z':
+				hasUpper = true
 			}
 			i++
 		}
+		if i-segStart > maxSlashSegLen {
+			maxSlashSegLen = i - segStart
+		}
+		hasSlash := slashCnt > 0
+		hasDash := dashCnt > 0
+		hasUnder := underCnt > 0
 		tok := raw[start:i]
 		if len(tok) < 12 {
 			continue
 		}
 		if len(tok) > maxEncoded {
 			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
+			lineDirty = true
 			continue
 		}
-		if budgetExhausted {
+		if localExhausted {
 			continue
 		}
-		hasSlash := strings.IndexByte(tok, '/') >= 0
 		nextByte := byte(0)
 		if i < len(raw) {
 			nextByte = raw[i]
 		}
-		if !hasSlash && benignTokCache.contains(tok, nextByte) {
+		if benignTokCacheCount > 0 && benignTokCache.contains(tok, nextByte) {
+			continue
+		}
+		// P0-6: BEFORE path/identifier whitelists exempt short '-', '_', or
+		// '/'-delimited tokens (e.g. R6_seg4/ssn415_{-,_,/} and
+		// R6_seg3_slash/{aws,ssn415}), strip uniform delimiters and decode for
+		// known secrets and binary magic.
+		if (slashCnt >= 2 || dashCnt >= 2 || underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder))) &&
+			needsShortSegProbe3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq) {
+			slotsPre := len(*slots)
+			if probeDelimitedShortSegSecretsFast3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {
+				lineDirty = true
+				if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+					return
+				}
+			}
+			if len(*slots) != slotsPre {
+				lineDirty = true
+			}
+		}
+		// Fast path for pure lowercase snake_case identifiers with no '=', '+',
+		// '/', or '-' (e.g. 16,000 unique config_section_key_NNNNN keys).
+		if !hasSlash && !hasPlus && !hasEq && !hasDash && !hasUpper && hasUnder &&
+			(isSafeLowerSnakeCaseFast3502(tok) || isSafeSnakeCaseCodeIdentifier3305(tok)) {
+			continue
+		}
+		mixedBase64Alphabet := hasSlash && (hasDash || hasUnder) && !hasPlus && !hasEq
+		benignSlash := hasSlash && !hasPlus && !hasEq && (isFastLowerSlashPath3502(tok) || looksLikeBenignSlashToken3502(tok))
+		if benignSlash && mixedBase64Alphabet && maxSlashSegLen < 12 && len(tok)-1-lastURLSym < 12 {
 			continue
 		}
 		slotsBefore := len(*slots)
@@ -448,12 +498,12 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		decBefore := totalDecoded
 		plusBefore := plusBudget
 		wholeDecoded := false
-		if len(tok) != len(raw) {
+		if !mixedBase64Alphabet && len(tok) != len(raw) {
 			wholeDecoded = tryEmbeddedBase64Token3386(tok, nextByte, tryCandidate)
 		}
-		if isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
+		if !hasSlash && (hasDash || hasUnder) && isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
 			suffixTrusted := trusted
-			if len(tok) <= 64 && !strings.ContainsAny(tok, "+/=") && !hasProviderIDExplicitBinarySuffix3290(tok) {
+			if len(tok) <= 64 && !hasPlus && !hasEq && !hasProviderIDExplicitBinarySuffix3290(tok) {
 				suffixTrusted = nil
 			}
 			overflow := visitProviderIDShiftedCandidates3366(tok, func(cand string, _ int) {
@@ -463,23 +513,38 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 				recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			}
 		}
-		probeGluedEmbeddedBase64Budgeted3464(tok, nextByte, tryCandidate, trusted, &plusBudget, len(raw))
+		if !benignSlash && (hasEq || hasDash || hasUnder || hasPlus) {
+			probeGluedEmbeddedBase64Budgeted3464(tok, nextByte, tryCandidate, trusted, &plusBudget, len(raw))
+		}
+		localExhausted = budgetExhausted
 		if !hasSlash {
-			if !budgetExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
+			if !localExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
 				benignTokCache.record(tok, nextByte)
+				benignTokCacheCount++
+			} else {
+				lineDirty = true
 			}
 			continue
 		}
-		if strings.HasPrefix(tok, "/") {
+		if !mixedBase64Alphabet && strings.HasPrefix(tok, "/") {
 			if noLead := strings.TrimLeft(tok, "/"); len(noLead) >= 12 && noLead != tok {
 				if tryCandidate(noLead) {
 					wholeDecoded = true
 				}
 			}
 		}
-		probeEmbeddedSlashBase643378(tok, wholeDecoded, tryCandidate, trusted)
+		if !(benignSlash && maxSlashSegLen < 12 && (wholeDecoded || ((hasDash || hasUnder) && len(tok)-1-lastURLSym < 12))) {
+			probeEmbeddedSlashBase64WithHint3502(tok, wholeDecoded, true, benignSlash, tryCandidate, trusted)
+		}
+		localExhausted = budgetExhausted
 		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 			return
+		}
+		if !localExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
+			benignTokCache.record(tok, nextByte)
+			benignTokCacheCount++
+		} else {
+			lineDirty = true
 		}
 	}
 }
@@ -821,64 +886,4 @@ func isMediaTypeShape(s string) bool {
 		}
 	}
 	return true
-}
-
-func isStdBase64TokenByte(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-		c == '+' || c == '/' || c == '='
-}
-
-func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) []Finding {
-	if len(input) < minLen || strings.IndexByte(input, '/') < 0 {
-		return nil
-	}
-	var findings []Finding
-	n := len(input)
-	for pos := 0; pos < n; {
-		rel := strings.IndexByte(input[pos:], '/')
-		if rel < 0 {
-			break
-		}
-		slash := pos + rel
-		start := slash
-		for start > pos && isStdBase64TokenByte(input[start-1]) {
-			start--
-		}
-		end := slash + 1
-		for end < n && isStdBase64TokenByte(input[end]) {
-			end++
-		}
-		pos = end
-		raw := input[start:end]
-		trimmed := strings.TrimRight(raw, "=")
-		if len(raw)-len(trimmed) > 2 || strings.ContainsRune(trimmed, '=') {
-			continue
-		}
-		candidate := trimmed
-		candStart := start
-		if strings.HasPrefix(candidate, "/") {
-			noLead := strings.TrimLeft(candidate, "/")
-			candStart += len(candidate) - len(noLead)
-			candidate = noLead
-		}
-		if len(candidate) < minLen {
-			continue
-		}
-		if isBenignSlashPath(input, start, end, raw) {
-			continue
-		}
-		if hasHighEntropyShapeSampled(candidate, minEntropy) {
-			findings = append(findings, Finding{
-				Start:      candStart,
-				End:        candStart + len(candidate),
-				Category:   CategorySecret,
-				Label:      "HIGH_ENTROPY_SECRET",
-				Value:      candidate,
-				Risk:       RiskHigh,
-				Confidence: 0.85,
-				Source:     SourceDeterministic,
-			})
-		}
-	}
-	return findings
 }

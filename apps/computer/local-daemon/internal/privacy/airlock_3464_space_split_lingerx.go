@@ -19,6 +19,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	var noPlusBacking [16]string
 	noPlusScratch := noPlusBacking[:0]
 	var benignCache benignRunCache3464
+	var pCollapse *periodicCollapse3502
 	var rawScratch []byte
 	var decodeScratch []byte
 	runBytes := 0
@@ -30,6 +31,8 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	totalDecoded := 0
 	budgetExhausted := false
 	runCharged := false
+	runTrustBinHit := false
+	runDecodedBytes := 0
 
 	inspectCandidateSlice := func(sub []string, subLen int, nextByte byte, forcePrecheck bool) {
 		if len(sub) < 2 || subLen < 12 || budgetExhausted {
@@ -59,7 +62,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					structAlpha = isBenignStructuredAlphaWord3386(tok)
 					if !structAlpha {
 						singleCase = isSingleCaseWordDigitToken3378(tok)
-						simpleIdent = isSimpleStructuredIdentToken3378(tok)
+						simpleIdent = isSimpleStructuredIdentToken3378(tok) || isBenignStructuredCSVToken3502(tok)
 					}
 				}
 				prevTok = tok
@@ -120,6 +123,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			isBenignKeywordLedPlusCodeRun3445(sub) ||
 			isBenignSpaceSplitTrailingEqRunShape3445(sub, nextByte) ||
 			isBenignHTTPHeaderDelimRun3445(sub) || isBenignRootSlashDirectiveRun3464(sub) ||
+			isBenignStandaloneSlashRun3502(sub) ||
 			(allWordOrIdent && !hasPadOrStdSym && !narrow) ||
 			(allWordOrIdentAfterLeadBullet && !hasPadOrStdSymAfterLeadBullet && !narrow) || benignStructuredRun
 		if !precheckBenign && !runCharged {
@@ -149,13 +153,23 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		if !isAuditable && !isUTF16 {
 			_, isUTF32 = decodeUTF32TextIfLikely(decoded)
 		}
+		effectiveHasPadOrStd := hasPadOrStdSym
+		effectiveAllWordOrIdent := allWordOrIdent || benignStructuredRun
+		if leadBullet && allWordOrIdentAfterLeadBullet && !hasPadOrStdSymAfterLeadBullet && !narrow {
+			effectiveHasPadOrStd = false
+			effectiveAllWordOrIdent = true
+		}
 		trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
 			((forcePrecheck && (hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded))) ||
-				(!forcePrecheck && shouldTrustSpaceSplitBinary3366(sub, nextByte, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)))
+				(!forcePrecheck && shouldTrustSpaceSplitBinary3366(sub, nextByte, decoded, effectiveHasPadOrStd, effectiveAllWordOrIdent, allOrdinaryProse)))
 
 		if precheckBenign {
-			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
-				appendStrippedPrintableBase64Slot3378(decoded, depth, slots)
+			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin {
+				if hasPrintableTextRun3366(decoded) {
+					inspectDecodedBase64Bytes(string(rawScratch), decoded, depth, nil, slots)
+				} else {
+					appendStrippedPrintableBase64Slot3378(decoded, depth, slots)
+				}
 				return
 			}
 			if !runCharged {
@@ -169,6 +183,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			}
 		}
 
+		runDecodedBytes += len(decoded)
 		totalDecoded += len(decoded)
 		if totalDecoded > maxMultimodalBase64InspectBytes {
 			budgetExhausted = true
@@ -178,7 +193,11 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 
 		runTrusted := opaqueTokenChecker(nil)
 		if trustBin && trusted != nil {
-			recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", len(raw))
+			runTrustBinHit = true
+			if recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", len(raw)) {
+				budgetExhausted = true
+				return
+			}
 		} else if isAuditable || isUTF16 || isUTF32 {
 			runTrusted = trusted
 		}
@@ -193,6 +212,8 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			return
 		}
 		runCharged = false
+		runTrustBinHit = false
+		runDecodedBytes = 0
 		if isBenignPlusCodeRun3366(full) || isBenignKeywordLedPlusCodeRun3445(full) {
 			inspectCandidateSlice(full, fullLen, nextByte, false)
 			return
@@ -262,6 +283,18 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				}
 			}
 			if !budgetExhausted {
+				if leadEnd, tailLen, pascalCount := findPascalSuffix3502(full); pascalCount > 0 {
+					if leadEnd > 0 && tailLen >= 12 {
+						inspectCandidateSlice(full[leadEnd:], tailLen, nextByte, true)
+					}
+					if pascalCount >= 2 && !budgetExhausted {
+						if filt, filtLen, ok := filterPascalInterleaved3502(full, leadEnd); ok {
+							inspectCandidateSlice(filt, filtLen, nextByte, true)
+						}
+					}
+				}
+			}
+			if !budgetExhausted {
 				if pStart, pEnd, ok := findProseTrimBounds3386(full); ok {
 					spans, nSpans := buildTrimmedSubSliceSpans3386(full, pStart, pStart, pStart, pEnd)
 					for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
@@ -287,10 +320,18 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			for trimEnd > trimStart && isSpaceSplitBenignWordOrIdent3366(full[trimEnd-1]) && !strings.ContainsAny(full[trimEnd-1], "+/=") {
 				trimEnd--
 			}
+			// Never leave a dangling standalone "+" operator at the end after
+			// trimming its right-hand prose word (e.g. "... image + prompt").
+			for trimEnd < len(full) && trimEnd > trimStart && full[trimEnd-1] == "+" {
+				trimEnd--
+			}
+		}
+		stopRetries := func() bool {
+			return budgetExhausted || (fullLen >= 4096 && (runTrustBinHit || runDecodedBytes >= fullLen*2))
 		}
 		if trimStart > 0 || trimStartExt > 0 || trimEnd < len(full) {
 			spans, nSpans := buildTrimmedSubSliceSpans3386(full, trimStart, trimStartAfterWord, trimStartExt, trimEnd)
-			for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
+			for idx := 0; idx < nSpans && !stopRetries(); idx++ {
 				sub := full[spans[idx].start:spans[idx].end]
 				subNext := byte(0)
 				if spans[idx].end == len(full) {
@@ -298,7 +339,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				}
 				inspectCandidateSlice(sub, sumTokenLens3432(sub), subNext, false)
 			}
-			if isDecodableBase64Slices3366(full, fullLen) {
+			if !stopRetries() && isDecodableBase64Slices3366(full, fullLen) {
 				inspectCandidateSlice(full, fullLen, nextByte, false)
 			}
 		} else {
@@ -307,9 +348,21 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		if !budgetExhausted && len(full) >= 3 && isBenignHTTPHeaderDelimRun3445(full) {
 			inspectCandidateSlice(full[1:], fullLen-len(full[0]), nextByte, true)
 		}
-		if !budgetExhausted {
+		if !stopRetries() {
+			if leadEnd, tailLen, pascalCount := findPascalSuffix3502(full); pascalCount > 0 {
+				if leadEnd > 0 && tailLen >= 12 {
+					inspectCandidateSlice(full[leadEnd:], tailLen, nextByte, true)
+				}
+				if pascalCount >= 2 && !stopRetries() {
+					if filt, filtLen, ok := filterPascalInterleaved3502(full, leadEnd); ok {
+						inspectCandidateSlice(filt, filtLen, nextByte, true)
+					}
+				}
+			}
+		}
+		if !stopRetries() {
 			if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, nextByte); pCount > 0 {
-				for idx := 0; idx < pCount && !budgetExhausted; idx++ {
+				for idx := 0; idx < pCount && !stopRetries(); idx++ {
 					sub := full[pSpans[idx].start:pSpans[idx].end]
 					subNext := byte(0)
 					if pSpans[idx].end == len(full) {
@@ -349,6 +402,9 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	}
 
 	flushRun := func() {
+		if pCollapse != nil {
+			pCollapse.reset()
+		}
 		nextByte := runNextByte
 		hasPlus := runHasPlus
 		rStart := runStartPos
@@ -393,52 +449,45 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		}
 	}
 
-	var chunk [4096]byte
-	chunkStart, chunkEnd := 0, 0
 	lineStart := 0
-	lineSlotsBefore := len(*slots)
-	lineRunsBefore := runsChecked
-	lineDecBefore := totalDecoded
+	lineDirty := false
+	localExhausted := false
 	n := len(raw)
-	for i := 0; i < n && !budgetExhausted; {
-		if i >= chunkEnd {
-			chunkStart = i
-			chunkEnd = i + copy(chunk[:], raw[i:])
-		}
-		c := chunk[i-chunkStart]
+	for i := 0; i < n && !localExhausted; {
+		c := raw[i]
 		if c == ' ' || c == '\t' {
 			i++
 			continue
 		}
 		if c == '\n' || c == '\r' || !isEmbeddedBase64Byte(c) {
 			if len(run) >= 2 && runBytes >= 12 {
+				slotsPre := len(*slots)
+				runsPre := runsChecked
+				decPre := totalDecoded
 				flushRun()
-			} else {
+				localExhausted = budgetExhausted
+				if localExhausted || len(*slots) != slotsPre || runsChecked != runsPre || totalDecoded != decPre {
+					lineDirty = true
+				}
+			} else if len(run) > 0 {
 				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
 			}
 			i++
 			if c == '\n' {
-				if !budgetExhausted && len(*slots) == lineSlotsBefore && runsChecked == lineRunsBefore && totalDecoded == lineDecBefore {
+				if !localExhausted && !lineDirty {
 					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
 						i = nextI
-						chunkStart, chunkEnd = 0, 0
 					}
 				}
 				lineStart = i
-				lineSlotsBefore = len(*slots)
-				lineRunsBefore = runsChecked
-				lineDecBefore = totalDecoded
+				lineDirty = false
 			}
 			continue
 		}
 		start := i
 		hasSlash := false
 		for i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			ch := chunk[i-chunkStart]
+			ch := raw[i]
 			if !isEmbeddedBase64Byte(ch) {
 				break
 			}
@@ -450,11 +499,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		tok := raw[start:i]
 		var afterCh byte
 		if i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			afterCh = chunk[i-chunkStart]
+			afterCh = raw[i]
 		}
 		if i < n && afterCh != ' ' && afterCh != '\t' && afterCh != '\n' && afterCh != '\r' {
 			if tok[len(tok)-1] == '=' && isCompactBase64Token(tok) && len(tok) > strings.Count(tok, "=") {
@@ -467,8 +512,15 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				runNextByte = afterCh
 			}
 			if len(run) >= 2 && runBytes >= 12 {
+				slotsPre := len(*slots)
+				runsPre := runsChecked
+				decPre := totalDecoded
 				flushRun()
-			} else {
+				localExhausted = budgetExhausted
+				if localExhausted || len(*slots) != slotsPre || runsChecked != runsPre || totalDecoded != decPre {
+					lineDirty = true
+				}
+			} else if len(run) > 0 {
 				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
 			}
 			continue
@@ -476,8 +528,15 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		if !isCompactBase64Token(tok) || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
 			(hasSlash && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
 			if len(run) >= 2 && runBytes >= 12 {
+				slotsPre := len(*slots)
+				runsPre := runsChecked
+				decPre := totalDecoded
 				flushRun()
-			} else {
+				localExhausted = budgetExhausted
+				if localExhausted || len(*slots) != slotsPre || runsChecked != runsPre || totalDecoded != decPre {
+					lineDirty = true
+				}
+			} else if len(run) > 0 {
 				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
 			}
 			continue
@@ -493,8 +552,15 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		runBytes += len(tok)
 		if tok[len(tok)-1] == '=' {
 			if len(run) >= 2 && runBytes >= 12 {
+				slotsPre := len(*slots)
+				runsPre := runsChecked
+				decPre := totalDecoded
 				flushRun()
-			} else {
+				localExhausted = budgetExhausted
+				if localExhausted || len(*slots) != slotsPre || runsChecked != runsPre || totalDecoded != decPre {
+					lineDirty = true
+				}
+			} else if len(run) > 0 {
 				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
 			}
 		} else if len(run) == 16 && len(tok) <= 64 && run[0] == tok && (afterCh == ' ' || afterCh == '\t') {
@@ -539,10 +605,30 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 						runBytes += keep * len(tok)
 						runEndPos = pos
 						i = pos
-						chunkStart, chunkEnd = 0, 0
 					}
 				}
 			}
+		} else if len(run) >= 32 && (afterCh == ' ' || afterCh == '\t') {
+			if pCollapse == nil {
+				pCollapse = &periodicCollapse3502{}
+			}
+			if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, start, tok); collapsed {
+				if runBytes+skippedBytes > maxEncoded && !pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+					budgetExhausted = true
+					recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
+					break
+				}
+				run = run[:len(run)-1]
+				runBytes -= len(tok)
+				var added int
+				run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
+				runBytes += added
+				runEndPos = nextSkip
+				pCollapse.reset()
+				i = nextSkip
+				continue
+			}
+			pCollapse.record(start, tok)
 		}
 	}
 	if len(run) >= 2 && runBytes >= 12 && !budgetExhausted {

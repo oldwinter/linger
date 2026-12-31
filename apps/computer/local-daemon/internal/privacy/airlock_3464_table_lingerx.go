@@ -7,7 +7,11 @@ import "strings"
 // overwriting slot 7 on >=9-column tables, flagging overflow columns >64 that
 // carry non-benign Base64 tokens so callers fail closed.
 func splitMultilineTableCells3464(rawLine string, cells *[maxMultilineTableCols3464]string) (count int, isTable bool, overflowHasB64 bool) {
-	hi := len(rawLine)
+	n := len(rawLine)
+	if n == 0 {
+		return 0, false, false
+	}
+	hi := n
 	for hi > 0 && (rawLine[hi-1] == '\r' || rawLine[hi-1] == ' ' || rawLine[hi-1] == '\t') {
 		hi--
 	}
@@ -28,19 +32,32 @@ func splitMultilineTableCells3464(rawLine string, cells *[maxMultilineTableCols3
 	if hi > lo && rawLine[hi-1] == '|' {
 		hi--
 	}
-	rest := rawLine[lo:hi]
-	if strings.IndexByte(rest, '|') < 0 {
+	if lo >= hi {
 		return 0, false, false
 	}
-	for {
-		pipe := strings.IndexByte(rest, '|')
-		var seg string
-		if pipe < 0 {
-			seg = rest
-		} else {
-			seg = rest[:pipe]
+	hasInnerPipe := false
+	for k := lo; k < hi; k++ {
+		if rawLine[k] == '|' {
+			hasInnerPipe = true
+			break
 		}
-		cell := strings.Trim(seg, " \t")
+	}
+	if !hasInnerPipe {
+		return 0, false, false
+	}
+	segStart := lo
+	for k := lo; k <= hi; k++ {
+		if k < hi && rawLine[k] != '|' {
+			continue
+		}
+		cs, ce := segStart, k
+		for cs < ce && (rawLine[cs] == ' ' || rawLine[cs] == '\t') {
+			cs++
+		}
+		for ce > cs && (rawLine[ce-1] == ' ' || rawLine[ce-1] == '\t') {
+			ce--
+		}
+		cell := rawLine[cs:ce]
 		if count < maxMultilineTableCols3464 {
 			cells[count] = cell
 			count++
@@ -51,23 +68,22 @@ func splitMultilineTableCells3464(rawLine string, cells *[maxMultilineTableCols3
 				overflowHasB64 = true
 			}
 		}
-		if pipe < 0 {
-			break
-		}
-		rest = rest[pipe+1:]
+		segStart = k + 1
 	}
 	return count, count >= 2, overflowHasB64
 }
 
 type multilineTableTracker3464 struct {
-	cols          [maxMultilineTableCols3464][]string
-	colBytes      [maxMultilineTableCols3464]int
-	colPeeked     [maxMultilineTableCols3464]bool
-	usedCols      int
-	overflowRows  int
-	active        bool
-	lastRow       string
-	sameRowStreak int
+	cols            [maxMultilineTableCols3464][]string
+	colBytes        [maxMultilineTableCols3464]int
+	colPeeked       [maxMultilineTableCols3464]bool
+	colHasNonBenign [maxMultilineTableCols3464]bool
+	usedCols        int
+	overflowRows    int
+	active          bool
+	mode            uint8 // 0=none, 1=pipe, 2=tsv
+	lastRow         string
+	sameRowStreak   int
 }
 
 func (t *multilineTableTracker3464) flushCol(idx int, flushFn func([]string, int)) {
@@ -77,12 +93,14 @@ func (t *multilineTableTracker3464) flushCol(idx int, flushFn func([]string, int
 		t.cols[idx] = lines[:0]
 		t.colBytes[idx] = 0
 		t.colPeeked[idx] = false
+		t.colHasNonBenign[idx] = false
 		flushFn(lines, total)
 		return
 	}
 	t.cols[idx] = t.cols[idx][:0]
 	t.colBytes[idx] = 0
 	t.colPeeked[idx] = false
+	t.colHasNonBenign[idx] = false
 }
 
 func (t *multilineTableTracker3464) flushAll(stop *bool, flushFn func([]string, int)) {
@@ -100,6 +118,7 @@ func (t *multilineTableTracker3464) flushAll(stop *bool, flushFn func([]string, 
 	t.usedCols = 0
 	t.overflowRows = 0
 	t.active = false
+	t.mode = 0
 	t.lastRow = ""
 	t.sameRowStreak = 0
 }
@@ -154,12 +173,22 @@ func (t *multilineTableTracker3464) feedRow(
 			t.flushCol(c, flushFn)
 			continue
 		}
-		unwrapped := stripMultilineLineWrapperFast3432(cell)
-		if isMultilineRuleSeparator3366(unwrapped) || !isCompactBase64Token(unwrapped) ||
-			(strings.IndexByte(unwrapped, '/') >= 0 && (isMediaTypeShape(unwrapped) || looksLikeBenignSlashToken(unwrapped))) ||
-			(len(unwrapped) >= 7 && skipToken != nil && skipToken(unwrapped)) {
-			t.flushCol(c, flushFn)
-			continue
+		var unwrapped string
+		plainAlnum := isPlainShortAlnumLine3445(cell)
+		if plainAlnum {
+			unwrapped = cell
+		} else {
+			unwrapped = stripMultilineLineWrapperFast3432(cell)
+			if isMultilineRuleSeparator3366(unwrapped) || !isCompactBase64Token(unwrapped) ||
+				(strings.IndexByte(unwrapped, '/') >= 0 && (isMediaTypeShape(unwrapped) || looksLikeBenignSlashToken(unwrapped))) ||
+				(len(unwrapped) >= 7 && skipToken != nil && skipToken(unwrapped)) {
+				t.flushCol(c, flushFn)
+				continue
+			}
+		}
+		if !t.colHasNonBenign[c] && !isSimpleLowerWordDigitToken3378(unwrapped) && !isOrdinaryProseWord(unwrapped) && !allASCIIBase10(unwrapped) &&
+			!isSimpleStructuredIdentToken3378(unwrapped) && !isSafeSnakeCaseCodeIdentifier3305(unwrapped) {
+			t.colHasNonBenign[c] = true
 		}
 		t.cols[c] = append(t.cols[c], unwrapped)
 		t.colBytes[c] += len(unwrapped)
@@ -167,14 +196,14 @@ func (t *multilineTableTracker3464) feedRow(
 			t.flushCol(c, flushFn)
 			continue
 		}
-		if strings.HasSuffix(unwrapped, "=") {
+		if !plainAlnum && strings.HasSuffix(unwrapped, "=") {
 			t.flushCol(c, flushFn)
 			continue
 		}
-		// Early peek at row 64 so non-benign large multi-column tables trip
-		// Strict fail-closed / fast-abort immediately without truncating
-		// benign columns whose secrets might appear later.
-		if !t.colPeeked[c] && len(t.cols[c]) == 64 && t.colBytes[c] >= 48 {
+		// Early peek at row 64 ONLY for columns containing non-benign tokens
+		// so non-benign large multi-column tables fast-abort immediately
+		// without burning redundant flushes on benign 64-col tables.
+		if t.colHasNonBenign[c] && !t.colPeeked[c] && len(t.cols[c]) == 64 && t.colBytes[c] >= 48 {
 			t.colPeeked[c] = true
 			if !isFastBenignProse4Stack3464(t.cols[c]) {
 				flushFn(t.cols[c], t.colBytes[c])

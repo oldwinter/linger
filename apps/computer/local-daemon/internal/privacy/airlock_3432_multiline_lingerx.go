@@ -164,6 +164,33 @@ func stripMultilinePrefix3432(rawLine string, activeHasPrefix bool) (rest string
 			}
 			hasPrefix = true
 			activeKind = multilinePrefixHash3378
+		case c0 == ';':
+			lo++
+			for lo < hi && rawLine[lo] == ';' {
+				lo++
+			}
+			for lo < hi && (rawLine[lo] == ' ' || rawLine[lo] == '\t') {
+				lo++
+			}
+			hasPrefix = true
+			activeKind = multilinePrefixComment3386
+		case c0 == '%':
+			j := lo + 1
+			for j < hi && rawLine[j] == '%' {
+				j++
+			}
+			if j < hi && (rawLine[j] == ' ' || rawLine[j] == '\t') {
+				for j < hi && (rawLine[j] == ' ' || rawLine[j] == '\t') {
+					j++
+				}
+				lo = j
+				hasPrefix = true
+				activeKind = multilinePrefixComment3386
+			} else if j == hi && activeKind == multilinePrefixComment3386 {
+				return "", true
+			} else {
+				return rawLine[lo:hi], hasPrefix
+			}
 		case c0 == '|':
 			lo++
 			for lo < hi && (rawLine[lo] == ' ' || rawLine[lo] == '\t') {

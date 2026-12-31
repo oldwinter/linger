@@ -1,0 +1,482 @@
+package privacy
+
+import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func splitBase64Chunks3502(s string, width int) []string {
+	var out []string
+	for i := 0; i < len(s); i += width {
+		end := min(i+width, len(s))
+		out = append(out, s[i:end])
+	}
+	return out
+}
+
+func test3502SyntheticOpenAIKey() string {
+	return "sk-" + "proj-TestFakeKey3502AlphaBetaGamma012345"
+}
+
+func test3502SyntheticSecrets() []struct {
+	name string
+	raw  string
+} {
+	return []struct {
+		name string
+		raw  string
+	}{
+		{"aws", test3236SyntheticAWSKey()},
+		{"ssn415", "415-55-6789"},
+		{"openai", test3502SyntheticOpenAIKey()},
+	}
+}
+
+func TestAirlockIssue3502P01ToP06StrictBypassRegression(t *testing.T) {
+	t.Parallel()
+
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	secrets := test3502SyntheticSecrets()
+	p01Delims := []struct {
+		name string
+		sep  string
+	}{
+		{"semi5", ";;;;;"},
+		{"pipe5", "|||||"},
+		{"dot5", "....."},
+		{"gt3", ">>>"},
+		{"spaceship", "<=>"},
+		{"spaced_tilde", " ~ "},
+		{"pct2", "%%"},
+		{"star2", "**"},
+		{"tilde2", "~~"},
+	}
+	pascalDecoys := []string{"HttpOnly", "GrpcCall", "HtmlBody", "XmlNode", "TlsCert"}
+
+	type blockedCase struct {
+		name    string
+		content string
+		leak    string
+	}
+	var cases []blockedCase
+
+	for _, sec := range secrets {
+		b64Std := base64.StdEncoding.EncodeToString([]byte(sec.raw))
+		b64Raw := base64.RawStdEncoding.EncodeToString([]byte(sec.raw))
+		chunks4 := splitBase64Chunks3502(b64Std, 4)
+		chunks4Raw := splitBase64Chunks3502(b64Raw, 4)
+		chunks3Raw := splitBase64Chunks3502(b64Raw, 3)
+
+		// P0-1: 5+ repeated delims, 3-char operators, and ~ / * / % / spaced delims.
+		for _, d := range p01Delims {
+			cases = append(cases, blockedCase{
+				name:    "p01_" + d.name + "_" + sec.name,
+				content: strings.Join(chunks4, d.sep),
+				leak:    sec.raw,
+			})
+		}
+
+		// P0-2: Two-word PascalCase chaining (R2_pascal_semis) and interleaving (R2_pascal_interleave).
+		cases = append(cases,
+			blockedCase{
+				name:    "p02_r2_pascal_semis_" + sec.name,
+				content: strings.Join(pascalDecoys, "; ") + "; " + strings.Join(chunks4, "; "),
+				leak:    sec.raw,
+			},
+			blockedCase{
+				name:    "p02_r2_pascal_semis_hdr_" + sec.name,
+				content: "Set-Cookie: " + strings.Join(pascalDecoys, "; ") + "; " + strings.Join(chunks4, "; "),
+				leak:    sec.raw,
+			},
+		)
+		var interleave []string
+		for i, ch := range chunks4 {
+			interleave = append(interleave, pascalDecoys[i%len(pascalDecoys)], ch)
+		}
+		cases = append(cases, blockedCase{
+			name:    "p02_r2_pascal_interleave_" + sec.name,
+			content: strings.Join(interleave, " "),
+			leak:    sec.raw,
+		})
+
+		// P0-3: ASCII grid tables (+---+) and TSV (\t).
+		var grid, tsv strings.Builder
+		grid.WriteString("+------+----+\n")
+		for i, ch := range chunks4 {
+			fmt.Fprintf(&grid, "| %s | ok |\n+------+----+\n", ch)
+			fmt.Fprintf(&tsv, "%d\tok\t%s\n", i+1, ch)
+		}
+		cases = append(cases,
+			blockedCase{name: "p03_ascii_grid_" + sec.name, content: grid.String(), leak: sec.raw},
+			blockedCase{name: "p03_tsv_" + sec.name, content: tsv.String(), leak: sec.raw},
+		)
+
+		// P0-4: INI semicolon comment prefix (; <chunk>\n).
+		var iniComment strings.Builder
+		for _, ch := range chunks4 {
+			fmt.Fprintf(&iniComment, "; %s\n", ch)
+		}
+		cases = append(cases, blockedCase{
+			name:    "p04_ini_semi_comment_" + sec.name,
+			content: iniComment.String(),
+			leak:    sec.raw,
+		})
+
+		// P0-5: Mismatched brackets (<chunk>] and lowercase HTML tags <b><chunk></b>.
+		var misBrkt, htmlB, htmlSpan, htmlMultiline strings.Builder
+		for i, ch := range chunks4 {
+			if i > 0 {
+				misBrkt.WriteByte(' ')
+				htmlB.WriteByte(' ')
+			}
+			fmt.Fprintf(&misBrkt, "(%s]", ch)
+			fmt.Fprintf(&htmlB, "<b>%s</b>", ch)
+			fmt.Fprintf(&htmlSpan, "<span>%s</span>", ch)
+			fmt.Fprintf(&htmlMultiline, "<i>%s</i>\n", ch)
+		}
+		cases = append(cases,
+			blockedCase{name: "p05_mismatched_bracket_" + sec.name, content: misBrkt.String(), leak: sec.raw},
+			blockedCase{name: "p05_html_b_spaced_" + sec.name, content: htmlB.String(), leak: sec.raw},
+			blockedCase{name: "p05_html_span_compact_" + sec.name, content: htmlSpan.String(), leak: sec.raw},
+			blockedCase{name: "p05_html_i_multiline_" + sec.name, content: htmlMultiline.String(), leak: sec.raw},
+		)
+
+		// P0-6: Short '-'/'_'/'/' separated printable Base64 secrets.
+		cases = append(cases,
+			blockedCase{name: "p06_r6_seg4_dash_" + sec.name, content: strings.Join(chunks4Raw, "-"), leak: sec.raw},
+			blockedCase{name: "p06_r6_seg4_under_" + sec.name, content: strings.Join(chunks4Raw, "_"), leak: sec.raw},
+			blockedCase{name: "p06_r6_seg4_slash_" + sec.name, content: strings.Join(chunks4Raw, "/"), leak: sec.raw},
+			blockedCase{name: "p06_r6_seg3_slash_" + sec.name, content: strings.Join(chunks3Raw, "/"), leak: sec.raw},
+		)
+	}
+
+	for _, tc := range cases {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak)
+		})
+	}
+}
+
+func TestAirlockIssue3502RealRepoBenignFPRegression(t *testing.T) {
+	t.Parallel()
+
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	awsKey := test3236SyntheticAWSKey()
+
+	// 14 KiB benign CSV variants covering identifiers, hyphenated SKUs, ISO timestamps, versions, and prose.
+	var csv14k strings.Builder
+	csv14k.WriteString("id,sku,region,owner,timestamp,version,state\n")
+	for i := 1; i <= 240; i++ {
+		fmt.Fprintf(&csv14k, "item_%03d,PRD-01-%03d,eu-central-1,teamAlpha,2026-12-30T10:%02d:00Z,v2.4.1,ready\n", i, i, i%60)
+	}
+
+	// Benign ASCII grid table, TSV, INI comments, and HTML/JSX prose controls.
+	benignGrid := "+------+---------+--------+\n| id   | service | status |\n+------+---------+--------+\n| 1    | auth    | ok     |\n+------+---------+--------+\n| 2    | billing | ok     |\n+------+---------+--------+\n"
+	benignTSV := "id\tservice\tstatus\n1\tauth\tok\n2\tbilling\tok\n3\tgateway\tok\n"
+	benignINI := "; Database configuration\n; host = localhost\n; Enable read replica pooling\n[database]\nhost = localhost\nport = 5432\n"
+	benignHTML := `<div class="panel"><b>hello world</b> <span>Save</span> <span>Cancel</span> <i>Release Notes</i></div>`
+	benignGoSnippet := strings.Join([]string{
+		"const (",
+		"\tlocalMediaMaxJSONBodyBytes = 24 << 20 // covers up to 16 MiB base64 reference image + prompt",
+		")",
+		"func checkRef(body RequestBody) bool {",
+		"\tif b64 := strings.TrimSpace(body.ReferenceImageBase64); b64 != \"\" {",
+		"\t\treturn true",
+		"\t}",
+		"\treturn false",
+		"}",
+	}, "\n")
+	benignTSSnippet := strings.Join([]string{
+		`const directionPrefixPattern = /^Direction:\s*/iu;`,
+		`const directionLastUpdatedPattern = /^Last updated:\s*(.+)$/iu;`,
+		`const entryLeadingDatePattern = /^(\d{4}-\d{2}(?:-\d{2})?)/u;`,
+		`for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {`,
+		`  if (groupIndex === 0) classes.push("knowledge-direction-heading--first");`,
+		`  if (lastUpdatedDate) classes.push("knowledge-direction-heading--dated");`,
+		`  const cls = active ? "knowledge-items-tab knowledge-items-tab--active" : "knowledge-items-tab";`,
+		`}`,
+	}, "\n")
+	benignPySnippet := strings.Join([]string{
+		`FONT_CANDIDATES = [`,
+		`    "/System/Library/Fonts/STHeiti Light.ttc",`,
+		`]`,
+		`def _draw_wrapped_paragraph(canvas, text, max_width):`,
+		`    return _draw_panel_image_or_motif(canvas, text, max_width)`,
+	}, "\n")
+	benignDiffSnippet := strings.Join([]string{
+		`@@ -10,4 +10,5 @@`,
+		` export function createRuntime() {`,
+		`+    const runtimeErrClient = writableClient();`,
+		`     return runtimeErrClient;`,
+		` }`,
+	}, "\n")
+
+	benignCases := []struct {
+		name    string
+		content string
+	}{
+		{"min_sql_create_users", "CREATE TABLE IF NOT EXISTS users ("},
+		{"min_sql_create_orders", "CREATE TABLE IF NOT EXISTS orders ("},
+		{"min_go_comment_16mib", "// covers up to 16 MiB base64 reference image + prompt"},
+		{"min_openapi_ref_routine", `$ref: "#/components/schemas/RoutineCreateRequest"`},
+		{"min_yaml_prose_31_days", "up to 31 days in the past per request. No event content is returned."},
+		{"benign_set_cookie_http_only", "Set-Cookie: session=abc; Path=/; HttpOnly; Secure; SameSite=Lax"},
+		{"benign_go_snippet", benignGoSnippet},
+		{"benign_ts_snippet", benignTSSnippet},
+		{"benign_py_snippet", benignPySnippet},
+		{"benign_git_diff_snippet", benignDiffSnippet},
+		{"benign_csv_14k", csv14k.String()},
+		{"benign_ascii_grid", benignGrid},
+		{"benign_tsv", benignTSV},
+		{"benign_ini_comments", benignINI},
+		{"benign_html_jsx_prose", benignHTML},
+	}
+
+	// Also verify real repository production files directly when running inside the repo tree.
+	repoRoot := filepath.Join("..", "..", "..", "..", "..")
+	realRepoFiles := []struct {
+		name string
+		rel  string
+	}{
+		{"repo_sql_initial", "services/companion-cloud/internal/storage/migrations/00001_initial.sql"},
+		{"repo_go_local_media", "apps/computer/local-daemon/internal/daemon/local_media.go"},
+		{"repo_ts_knowledge_ext", "apps/web/src/components/knowledge-reading-extension.ts"},
+		{"repo_py_render_zine", "skills/builtin/sunday-folding-zine/1.0.0/scripts/render_zine.py"},
+		{"repo_yaml_asyncapi", "contracts/runner-gateway/asyncapi.yaml"},
+		{"repo_yaml_routines_paths", "contracts/openapi/paths/teamhub-public-routines.yaml"},
+		{"repo_yaml_routines_comp", "contracts/openapi/components/routines.yaml"},
+	}
+	for _, rf := range realRepoFiles {
+		data, err := os.ReadFile(filepath.Join(repoRoot, rf.rel))
+		if err != nil {
+			continue
+		}
+		benignCases = append(benignCases, struct {
+			name    string
+			content string
+		}{name: rf.name, content: string(data)})
+	}
+
+	for _, tc := range benignCases {
+		t.Run("benign/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusOK, 1)
+		})
+	}
+
+	// Trailing secret appended after benign CSV / SQL MUST still block 403/0.
+	t.Run("blocked/csv_14k_with_trailing_secret", func(t *testing.T) {
+		t.Parallel()
+		raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{
+			"role":    "user",
+			"content": csv14k.String() + "999,QUtJ,QTAw,MDBU,RVNU,RkFL,RTk5,OTk=\n",
+		}))
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, awsKey)
+	})
+}
+
+func makeBenignPeriod4Words3502(period int, title bool) []string {
+	// Generate distinct benign 4-char lowercase/TitleCase words whose Base64
+	// decodes pass isLower4StatsBenign3432 (just like real 4-letter English words).
+	const letters = "abcdefghijklmnopqrstuvwxyz"
+	out := make([]string, 0, period)
+	for a := 0; a < 26 && len(out) < period; a++ {
+		for b := 0; b < 26 && len(out) < period; b++ {
+			for c := 0; c < 26 && len(out) < period; c++ {
+				for d := 0; d < 26 && len(out) < period; d++ {
+					c0 := letters[a]
+					if title {
+						c0 -= 'a' - 'A'
+					}
+					w := string([]byte{c0, letters[b], letters[c], letters[d]})
+					if title {
+						// Use genuine benign 4-char TitleCase prose words whose
+						// decoded 3 bytes have zero NULs and stay inside benign
+						// invalid-UTF-8 / non-printable bounds (just like English).
+						if a < 10 || a == 12 || a == 18 || a == 19 { // K..Z, M, S, T -> printable b0!
+							continue
+						}
+						if letters[b] == 'a' || letters[b] == 'e' || letters[b] == 'i' || letters[b] == 'o' {
+							v0 := a
+							v1 := b + 26
+							v2 := c + 26
+							v3 := d + 26
+							b0 := byte((v0 << 2) | (v1 >> 4))
+							b1 := byte(((v1 & 0x0f) << 4) | (v2 >> 2))
+							b2 := byte(((v2 & 0x03) << 6) | v3)
+							p0 := b0 >= 0x20 && b0 <= 0x7e
+							p1 := b1 >= 0x20 && b1 <= 0x7e
+							p2 := b2 >= 0x20 && b2 <= 0x7e
+							if b0 != 0 && b1 != 0 && b2 != 0 && p0 && (p1 || p2) {
+								out = append(out, w)
+							}
+						}
+						continue
+					}
+					inv, nonP, vw, midNP, ok := classifyProse4Tok3445(w)
+					if ok && midNP && vw == 1 && inv == 1 && nonP <= 2 {
+						out = append(out, w)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func TestAirlockIssue3502StressTimingBudget(t *testing.T) {
+	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}), AirlockConfig{
+		Detector:        NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:          NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+		Vault:           NewVault(VaultConfig{}),
+		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		MaxPayloadBytes: 2 * 1024 * 1024,
+	})
+
+	// 1. multiline_kv_500k (576 KiB INI/TOML key-value pairs -> 200 OK).
+	var kv500k strings.Builder
+	for i := 0; kv500k.Len() < 576*1024; i++ {
+		fmt.Fprintf(&kv500k, "config_section_key_%05d = enabled\n", i)
+	}
+	kvBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": kv500k.String()}))
+
+	// 2. table64_64k (64 KiB 64-column wide benign table -> 200 OK).
+	var table64 strings.Builder
+	table64.WriteByte('|')
+	for col := 0; col < 64; col++ {
+		fmt.Fprintf(&table64, " col%02d |", col)
+	}
+	table64.WriteString("\n|")
+	for col := 0; col < 64; col++ {
+		table64.WriteString(" --- |")
+	}
+	table64.WriteByte('\n')
+	for row := 0; table64.Len() < 64*1024; row++ {
+		table64.WriteByte('|')
+		for col := 0; col < 64; col++ {
+			fmt.Fprintf(&table64, " v%d |", (row*64+col)%997)
+		}
+		table64.WriteByte('\n')
+	}
+	table64Body, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": table64.String()}))
+
+	// 3. random_b64ish_words_64k (64 KiB random 4..11-char base64-like words -> 403 fail-closed).
+	rng := rand.New(rand.NewSource(3502))
+	const alphaMix = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	var randSpace, randSemi strings.Builder
+	for randSpace.Len() < 64*1024 {
+		wl := 4 + rng.Intn(8)
+		for k := 0; k < wl; k++ {
+			randSpace.WriteByte(alphaMix[rng.Intn(len(alphaMix))])
+		}
+		randSpace.WriteByte(' ')
+	}
+	for randSemi.Len() < 64*1024 {
+		wl := 6 + rng.Intn(5)
+		for k := 0; k < wl; k++ {
+			randSemi.WriteByte(alphaMix[rng.Intn(len(alphaMix))])
+		}
+		randSemi.WriteString("; ")
+	}
+	randSpaceBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": randSpace.String()}))
+	randSemiBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": randSemi.String()}))
+
+	// 4. slash_path_500k (500 KiB benign slash paths -> 200 OK).
+	var slash500k strings.Builder
+	for i := 0; slash500k.Len() < 500*1024; i++ {
+		fmt.Fprintf(&slash500k, "/var/lib/service/module_%03d/sub_%02d/item_%04d.json\n", i%500, i%20, i%10000)
+	}
+	slashBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": slash500k.String()}))
+
+	type stressCase struct {
+		name      string
+		body      []byte
+		want      int
+		maxBudget time.Duration
+	}
+	workloads := []stressCase{
+		{"multiline_kv_500k", kvBody, http.StatusOK, 50 * time.Millisecond},
+		{"table64_64k", table64Body, http.StatusOK, 50 * time.Millisecond},
+		{"random_b64ish_words_64k_space", randSpaceBody, http.StatusForbidden, 50 * time.Millisecond},
+		{"random_b64ish_words_64k_semi", randSemiBody, http.StatusForbidden, 50 * time.Millisecond},
+		{"slash_path_500k", slashBody, http.StatusOK, 50 * time.Millisecond},
+	}
+
+	// 5. Period 64 and 128 benign 500 KiB streams (space, title, comma, wrap).
+	for _, p := range []int{64, 128} {
+		ws := makeBenignPeriod4Words3502(p, false)
+		wt := makeBenignPeriod4Words3502(p, true)
+		var bSpace, bTitle, bComma, bWrap strings.Builder
+		for bSpace.Len() < 500*1024 {
+			for _, w := range ws {
+				bSpace.WriteString(w)
+				bSpace.WriteByte(' ')
+			}
+		}
+		for bTitle.Len() < 500*1024 {
+			for _, w := range wt {
+				bTitle.WriteString(w)
+				bTitle.WriteByte(' ')
+			}
+		}
+		for bComma.Len() < 500*1024 {
+			for _, w := range ws {
+				bComma.WriteString(w)
+				bComma.WriteByte(',')
+			}
+		}
+		for bWrap.Len() < 500*1024 {
+			for _, w := range ws {
+				bWrap.WriteByte('(')
+				bWrap.WriteString(w)
+				bWrap.WriteString(") ")
+			}
+		}
+		for _, item := range []struct {
+			name string
+			s    string
+		}{
+			{fmt.Sprintf("space_p%d", p), bSpace.String()},
+			{fmt.Sprintf("title_p%d", p), bTitle.String()},
+			{fmt.Sprintf("comma_p%d", p), bComma.String() + "abcd"},
+			{fmt.Sprintf("wrap_p%d", p), bWrap.String()},
+		} {
+			body, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": item.s}))
+			workloads = append(workloads, stressCase{item.name, body, http.StatusOK, 50 * time.Millisecond})
+		}
+	}
+
+	for _, tc := range workloads {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			handler.ServeHTTP(rec, req)
+			elapsed := time.Since(start)
+			t.Logf("%s: status=%d elapsed=%v", tc.name, rec.Code, elapsed)
+			if rec.Code != tc.want || elapsed > tc.maxBudget {
+				t.Fatalf("%s: status=%d elapsed=%v, want %d/<=%v (body=%s)", tc.name, rec.Code, elapsed, tc.want, tc.maxBudget, rec.Body.String())
+			}
+		})
+	}
+}
