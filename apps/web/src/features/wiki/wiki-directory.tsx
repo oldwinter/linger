@@ -52,6 +52,7 @@ import {
 import { HighlightedText } from "@/features/search/search-highlight";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
 import {
   isWikiCollection,
@@ -504,7 +505,12 @@ export function WikiDirectory({
                 role="alert"
                 className="flex flex-col items-start gap-2 px-2 py-2 text-sm text-app-danger"
               >
-                <p>{documents.error.message}</p>
+                <p>
+                  {formatSafeUiError(
+                    documents.error,
+                    t(m.documentsUnavailable),
+                  )}
+                </p>
                 <Button
                   onClick={() => void documents.refetch()}
                   size="compact"

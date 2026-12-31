@@ -19,6 +19,7 @@ import type {
   TeamHubDocumentTreeSummary,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { documentFileName } from "./document-display-name";
 import { documentAfterRemoval } from "./document-tree-order";
@@ -74,6 +75,7 @@ export function useMyDocumentsDocumentActions({
   const [trashingDocument, setTrashingDocument] =
     useState<TeamHubDocumentTreeSummary | null>(null);
   const [trashPending, setTrashPending] = useState(false);
+  const duplicatingIdsRef = useRef<Set<string>>(new Set());
   const deletingIdsRef = useRef<Set<string>>(new Set());
   const activeUndoToastIdRef = useRef<string | null>(null);
   const undoSnapshotsRef = useRef<Map<string, readonly UndoQueueEntry[]>>(
@@ -106,6 +108,8 @@ export function useMyDocumentsDocumentActions({
     document: TeamHubDocumentTreeSummary,
     targetFolderId?: string,
   ) {
+    if (duplicatingIdsRef.current.has(document.id)) return;
+    duplicatingIdsRef.current.add(document.id);
     setError(null);
     try {
       const duplicate = await teamHubData(
@@ -114,6 +118,15 @@ export function useMyDocumentsDocumentActions({
           body: targetFolderId ? { target_folder_id: targetFolderId } : {},
         }),
       );
+      if (
+        !duplicate ||
+        typeof duplicate !== "object" ||
+        Array.isArray(duplicate) ||
+        typeof duplicate.id !== "string" ||
+        duplicate.id.trim().length === 0
+      ) {
+        throw new Error(t(m.documentNotDuplicated));
+      }
       await Promise.all([
         onChanged(),
         queryClient.invalidateQueries({
@@ -124,11 +137,9 @@ export function useMyDocumentsDocumentActions({
         `/t/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(duplicate.id)}`,
       );
     } catch (duplicateError) {
-      setError(
-        duplicateError instanceof Error
-          ? duplicateError.message
-          : t(m.documentNotDuplicated),
-      );
+      setError(formatSafeUiError(duplicateError, t(m.documentNotDuplicated)));
+    } finally {
+      duplicatingIdsRef.current.delete(document.id);
     }
   }
 
@@ -140,15 +151,20 @@ export function useMyDocumentsDocumentActions({
           params: { path: { documentId: summary.id } },
         }),
       );
+      if (
+        !document ||
+        typeof document !== "object" ||
+        Array.isArray(document) ||
+        typeof document.id !== "string" ||
+        document.id.trim().length === 0
+      ) {
+        throw new Error(t(m.documentNotExported));
+      }
       const filename = documentFileName(document);
       const content = await client.downloadLatestDocument(document.id);
       triggerArtifactDownload(content.blob, filename);
     } catch (exportError) {
-      setError(
-        exportError instanceof Error
-          ? exportError.message
-          : t(m.documentNotExported),
-      );
+      setError(formatSafeUiError(exportError, t(m.documentNotExported)));
     }
   }
 
@@ -326,11 +342,7 @@ export function useMyDocumentsDocumentActions({
       if (!options?.skipDialogReopen) {
         setTrashingDocument(document);
       }
-      setError(
-        trashError instanceof Error
-          ? trashError.message
-          : t(m.documentNotTrashed),
-      );
+      setError(formatSafeUiError(trashError, t(m.documentNotTrashed)));
     } finally {
       deletingIdsRef.current.delete(document.id);
       if (deletingIdsRef.current.size === 0) {

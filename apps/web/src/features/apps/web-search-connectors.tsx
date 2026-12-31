@@ -29,6 +29,7 @@ import { formatLocale, type Translation } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { webSearchBackendFreeTier } from "@/features/web-search/web-search-backend-text";
 
 import { WEB_SEARCH_FILTER } from "./app-groups";
@@ -84,7 +85,9 @@ export function WebSearchSection({
         </p>
       ) : list.error ? (
         <div className="flex items-center gap-3 py-3" role="alert">
-          <p className="text-sm text-app-danger">{list.error.message}</p>
+          <p className="text-sm text-app-danger">
+            {formatSafeUiError(list.error, t(m.connectorsUnavailable))}
+          </p>
           <Button onClick={() => void list.refetch()} size="compact">
             {t(commonMessages.retry)}
           </Button>
@@ -289,7 +292,7 @@ function KeySection({
           </Button>
           {!confirmRemoveOpen && remove.error ? (
             <p className="text-xs text-app-danger" role="alert">
-              {remove.error.message}
+              {formatSafeUiError(remove.error, t(m.connectionActionFailed))}
             </p>
           ) : null}
         </div>
@@ -330,7 +333,7 @@ function KeySection({
         >
           {remove.error ? (
             <p className="px-5 py-4 text-sm text-app-danger" role="alert">
-              {remove.error.message}
+              {formatSafeUiError(remove.error, t(m.connectionActionFailed))}
             </p>
           ) : null}
         </ModalDialog>
@@ -406,7 +409,7 @@ function DefaultSection({
       ) : null}
       {change.error ? (
         <p className="text-xs text-app-danger" role="alert">
-          {change.error.message}
+          {formatSafeUiError(change.error, t(m.connectionActionFailed))}
         </p>
       ) : null}
     </section>

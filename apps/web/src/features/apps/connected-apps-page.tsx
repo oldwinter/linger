@@ -27,6 +27,7 @@ import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
@@ -502,9 +503,10 @@ export function ConnectedAppsPage() {
         ) : !searchFilter && (apps.error || connections.error) ? (
           <div className="py-10 text-center" role="alert">
             <p className="text-sm text-app-danger">
-              {apps.error?.message ??
-                connections.error?.message ??
-                t(m.connectorsUnavailable)}
+              {formatSafeUiError(
+                apps.error ?? connections.error,
+                t(m.connectorsUnavailable),
+              )}
             </p>
             <Button
               className="mt-3"

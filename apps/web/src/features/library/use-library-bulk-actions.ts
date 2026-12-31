@@ -17,6 +17,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { writeClipboardText } from "@/lib/clipboard";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   type LibraryFolder,
@@ -373,11 +374,12 @@ export function useLibraryBulkActions({
       setOutcome(describeOutcome(active.kind, documentIds.length, []));
     } catch (cause) {
       setConflictError(
-        cause instanceof Error
-          ? cause.message
-          : translate(
-              active.kind === "move" ? m.itemNotMoved : m.documentNotDeleted,
-            ),
+        formatSafeUiError(
+          cause,
+          translate(
+            active.kind === "move" ? m.itemNotMoved : m.documentNotDeleted,
+          ),
+        ),
       );
     } finally {
       try {
@@ -454,11 +456,15 @@ export function useLibraryBulkActions({
             body: { document_ids: chunk.map((doc) => doc.id) },
           }),
         );
-        for (const id of res.succeeded ?? []) {
+        if (!res || typeof res !== "object" || Array.isArray(res)) {
+          failed.push(...chunk);
+          continue;
+        }
+        for (const id of Array.isArray(res.succeeded) ? res.succeeded : []) {
           succeeded.add(id);
           removeRecentDocument(accountId, tenantId, id);
         }
-        for (const failure of res.failed ?? []) {
+        for (const failure of Array.isArray(res.failed) ? res.failed : []) {
           const doc = byId.get(failure.document_id);
           if (doc) failed.push(doc);
         }

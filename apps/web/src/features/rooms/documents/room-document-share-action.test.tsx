@@ -155,6 +155,74 @@ describe("Send a Document to a Room", () => {
       ),
     ).toBeVisible();
   });
+
+  it("blocks same-tick double-click via sync ref lock, redacts 500 ENOENT, fails closed on 200 OK null, and allows retry", async () => {
+    const runtime = await testRuntime();
+    let calls = 0;
+    let releaseFirst!: () => void;
+    runtime.server.on("POST", MESSAGES_PATH, async ({ params }) => {
+      calls += 1;
+      if (calls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return teamHubErrorResponse(
+          500,
+          "STORAGE_UNAVAILABLE",
+          "ENOENT: open /var/run/secret.sock",
+        );
+      }
+      if (calls === 2) {
+        return new Response("null", {
+          headers: { "Content-Type": "application/json" },
+          status: 200,
+        });
+      }
+      return Response.json(sentMessage(params.roomId!), { status: 201 });
+    });
+    renderAction(runtime);
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+    );
+    const roomItem = await screen.findByRole("menuitem", {
+      name: "product-v0",
+    });
+
+    // Same-tick double-click -> strictly 1 POST, ENOENT redacted.
+    fireEvent.click(roomItem);
+    fireEvent.click(roomItem);
+    await waitFor(() => expect(calls).toBe(1));
+    releaseFirst();
+    const alert1 = await screen.findByRole("alert");
+    expect(alert1).toHaveTextContent(
+      "The Document could not be sent to the Room.",
+    );
+    expect(alert1.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+    expect(calls).toBe(1);
+
+    // 2nd attempt: 200 OK null -> fail-closed localized fallback, no TypeError.
+    await waitFor(() => expect(roomItem).toBeEnabled());
+    fireEvent.click(roomItem);
+    await waitFor(() => expect(calls).toBe(2));
+    const alert2 = await screen.findByRole("alert");
+    expect(alert2).toHaveTextContent(
+      "The Document could not be sent to the Room.",
+    );
+    expect(alert2.textContent).not.toMatch(/TypeError|Cannot read properties/i);
+
+    // 3rd attempt: lock released cleanly so retry succeeds.
+    await waitFor(() => expect(roomItem).toBeEnabled());
+    fireEvent.click(roomItem);
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
+    expect(calls).toBe(3);
+  });
 });
 
 async function testRuntime() {

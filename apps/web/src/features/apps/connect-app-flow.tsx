@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { DialogCloseButton, ModalDialog } from "@/components/ui/modal-dialog";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -159,9 +160,7 @@ export function ConnectAppStatus({
         <FeishuConnectGuide className={className} error={connection.error} />
       ) : connection.error && !isComposioKeyRejected(connection.error) ? (
         <p className={cn("text-xs text-app-danger", className)} role="alert">
-          {connection.error instanceof Error
-            ? connection.error.message
-            : t(m.connectionNotStarted)}
+          {formatSafeUiError(connection.error, t(m.connectionNotStarted))}
         </p>
       ) : null}
       {connection.blockedConnectUrl ? (
@@ -196,7 +195,13 @@ function ConnectAppSetupDialog({
   setupApp: TeamHubExternalApp;
 }) {
   const t = useT();
-  const appTitle = t(m.connectApp, { app: setupApp.display_name });
+  const appDisplayName =
+    typeof setupApp.display_name === "string" && setupApp.display_name.trim()
+      ? setupApp.display_name
+      : typeof setupApp.key === "string"
+        ? setupApp.key
+        : "";
+  const appTitle = t(m.connectApp, { app: appDisplayName });
   const keyForm = useComposioKeyForm({
     onCancel: flow.closeSetup,
     onSaved: flow.keySaved,
@@ -217,7 +222,7 @@ function ConnectAppSetupDialog({
           <span className="flex min-w-0 items-center gap-2.5">
             <AppLogoTile
               appKey={setupApp.key}
-              name={setupApp.display_name}
+              name={appDisplayName}
               small
               url={setupApp.logo_url}
             />

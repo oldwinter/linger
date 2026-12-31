@@ -68,9 +68,17 @@ export function AppManageDialog({
   const connectFlow = useConnectAppFlow();
   const safeConnections = Array.isArray(connections)
     ? connections.filter((conn): conn is TeamHubExternalConnection =>
-        Boolean(conn && typeof conn === "object"),
+        Boolean(
+          conn && typeof conn === "object" && typeof conn.id === "string",
+        ),
       )
     : [];
+  const appDisplayName =
+    typeof app.display_name === "string" && app.display_name.trim()
+      ? app.display_name
+      : typeof app.key === "string"
+        ? app.key
+        : "";
   const established = establishedExternalConnections(safeConnections);
   // Accounts that need reconnecting or confirming stay listed so the Human
   // can repair them.
@@ -101,7 +109,7 @@ export function AppManageDialog({
         closeOnBackdrop
         onClose={onClose}
         size="md"
-        title={app.display_name}
+        title={appDisplayName}
       >
         <div className="px-5 py-4">
           {setupError || failedConnect ? (
@@ -120,8 +128,8 @@ export function AppManageDialog({
             <Button
               aria-label={
                 established.length
-                  ? t(m.addAnotherAccount, { app: app.display_name })
-                  : t(m.connectApp, { app: app.display_name })
+                  ? t(m.addAnotherAccount, { app: appDisplayName })
+                  : t(m.connectApp, { app: appDisplayName })
               }
               disabled={!canAuthorize || connectFlow.connection.isPending}
               onClick={() =>
@@ -246,15 +254,15 @@ function ConnectionRow({
         : connection.status === "failed" || Boolean(reauthorizationError)
           ? m.authorizationFailed
           : null;
-  const account = connection.identity_label ?? connection.provider;
+  const account = safeConnectionAccount(connection);
 
   return (
     <div className="flex min-h-[58px] flex-wrap items-center gap-3 py-2.5">
       <div className="min-w-[180px] flex-1">
         <p className="truncate text-sm font-medium text-foreground">
           {accountIdentityText(
-            connection.provider,
-            connection.identity_label,
+            safeConnectionProvider(connection),
+            safeConnectionIdentityLabel(connection),
             t,
           ) ?? t(m.authorizationInProgress)}
         </p>
@@ -473,14 +481,24 @@ function ConnectionWritePolicies({
   });
   const grantedAgents = (
     Array.isArray(access.data?.agents) ? access.data.agents : []
-  ).filter((item) => Boolean(item && typeof item === "object" && item.granted));
+  ).filter((item) =>
+    Boolean(
+      item &&
+      typeof item === "object" &&
+      typeof item.agent_actor_id === "string" &&
+      item.granted,
+    ),
+  );
+  const candidateDefaultPolicy = updateDefault.isPending
+    ? updateDefault.variables.policy
+    : connection.default_write_policy;
   const rawDefaultPolicy: string =
-    (updateDefault.isPending
-      ? updateDefault.variables.policy
-      : connection.default_write_policy) || "auto";
+    typeof candidateDefaultPolicy === "string" && candidateDefaultPolicy
+      ? candidateDefaultPolicy
+      : "auto";
   const hasKnownDefaultPolicy = isKnownWritePolicy(rawDefaultPolicy);
   const isMutating = updateDefault.isPending || update.isPending;
-  const account = connection.identity_label ?? connection.provider;
+  const account = safeConnectionAccount(connection);
 
   return (
     <div className="basis-full pt-2">
@@ -606,7 +624,15 @@ function ConnectionWritePolicies({
                   {t(m.authorizedAgents)}
                 </span>
                 {grantedAgents.map((agent) => {
-                  const agentPolicy: string = agent.write_policy || "auto";
+                  const agentName =
+                    typeof agent.agent_display_name === "string" &&
+                    agent.agent_display_name.trim()
+                      ? agent.agent_display_name
+                      : agent.agent_actor_id;
+                  const agentPolicy: string =
+                    typeof agent.write_policy === "string" && agent.write_policy
+                      ? agent.write_policy
+                      : "auto";
                   const hasKnownAgentPolicy = isKnownWritePolicy(agentPolicy);
                   return (
                     <div
@@ -614,11 +640,11 @@ function ConnectionWritePolicies({
                       key={agent.agent_actor_id}
                     >
                       <span className="truncate text-xs font-medium text-foreground">
-                        {agent.agent_display_name}
+                        {agentName}
                       </span>
                       <Select
                         aria-label={t(m.writePolicyForAgent, {
-                          agent: agent.agent_display_name,
+                          agent: agentName,
                         })}
                         className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                         disabled={isMutating}
@@ -731,9 +757,9 @@ function AutoReminders({
       updateInFlightRef.current = false;
     },
   });
-  const enabled = update.isPending
-    ? update.variables
-    : connection.auto_reminders;
+  const enabled = Boolean(
+    update.isPending ? update.variables : connection.auto_reminders,
+  );
 
   return (
     <div className="basis-full pt-2.5">
@@ -748,7 +774,7 @@ function AutoReminders({
         </span>
         <input
           aria-label={t(m.autoRemindersFor, {
-            account: connection.identity_label ?? connection.provider,
+            account: safeConnectionAccount(connection),
           })}
           checked={enabled}
           className="agent-connector-switch"
@@ -831,10 +857,10 @@ export function DisconnectConnectionDialog({
       closeOnBackdrop={!disconnect.isPending}
       description={
         accountIdentityText(
-          connection.provider,
-          connection.identity_label,
+          safeConnectionProvider(connection),
+          safeConnectionIdentityLabel(connection),
           t,
-        ) ?? connection.provider
+        ) ?? safeConnectionProvider(connection)
       }
       onClose={requestClose}
       size="md"
@@ -903,6 +929,23 @@ function ConnectionStatus({
             : m.statusDisconnecting,
       )}
     </StatusPill>
+  );
+}
+
+function safeConnectionProvider(connection: TeamHubExternalConnection) {
+  return typeof connection.provider === "string" ? connection.provider : "";
+}
+
+function safeConnectionIdentityLabel(connection: TeamHubExternalConnection) {
+  return typeof connection.identity_label === "string"
+    ? connection.identity_label
+    : undefined;
+}
+
+function safeConnectionAccount(connection: TeamHubExternalConnection) {
+  return (
+    safeConnectionIdentityLabel(connection) ??
+    safeConnectionProvider(connection)
   );
 }
 

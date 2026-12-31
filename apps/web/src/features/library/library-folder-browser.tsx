@@ -22,6 +22,7 @@ import { formatLocale } from "@/i18n/language";
 import { RichMessage, useT, useTranslation } from "@/i18n/use-translation";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 import { formatBytes } from "@/lib/format-bytes";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import type { PendingDocumentUpload } from "./library-upload-queue";
 import { libraryMessages as m } from "./library.messages";
@@ -401,11 +402,7 @@ export function NewFolderDialog({
     try {
       await onCreate(trimmed);
     } catch (createError) {
-      setError(
-        createError instanceof Error
-          ? createError.message
-          : t(m.folderNotCreated),
-      );
+      setError(formatSafeUiError(createError, t(m.folderNotCreated)));
       setPending(false);
     } finally {
       submittingRef.current = false;
@@ -529,7 +526,7 @@ export function RenameFolderDialog({
         </label>
         {error ? (
           <p className="mt-3 text-sm text-app-danger" role="alert">
-            {error}
+            {formatSafeUiError({ message: error }, t(m.folderNotRenamed))}
           </p>
         ) : null}
       </form>
@@ -583,7 +580,7 @@ export function DeleteFolderDialog({
     >
       {error ? (
         <p className="px-5 py-4 text-sm text-app-danger" role="alert">
-          {error}
+          {formatSafeUiError({ message: error }, t(m.folderNotDeleted))}
         </p>
       ) : null}
     </ModalDialog>

@@ -71,7 +71,9 @@ export function UnifiedDocumentTimelineDialog({
   });
   const historyItems = Array.isArray(history.data?.items)
     ? history.data.items.filter((entry): entry is TeamHubDocumentHistoryEntry =>
-        Boolean(entry && typeof entry.id === "string"),
+        Boolean(
+          entry && typeof entry === "object" && typeof entry.id === "string",
+        ),
       )
     : [];
   const selectedHistory =
@@ -478,22 +480,24 @@ function HistoryDiff({
   );
 }
 
+function safeActorDisplayName(actor: unknown): string {
+  if (!actor || typeof actor !== "object") return "";
+  const displayName = (actor as { display_name?: unknown }).display_name;
+  return typeof displayName === "string" ? displayName.trim() : "";
+}
+
 function historyActors(entry: TeamHubDocumentHistoryEntry, t: Translate) {
-  const contributors = Array.isArray(entry.contributors)
-    ? entry.contributors.filter((actor): actor is NonNullable<typeof actor> =>
-        Boolean(actor && typeof actor.display_name === "string"),
-      )
-    : [];
-  const actors =
-    contributors.length > 0
-      ? contributors
-      : entry.created_by
-        ? [entry.created_by]
-        : [];
-  return actors
-    .map((actor) => actor.display_name)
-    .filter(Boolean)
-    .join(t(m.listSeparator));
+  const contributors: string[] = [];
+  if (Array.isArray(entry.contributors)) {
+    for (const actor of entry.contributors) {
+      const name = safeActorDisplayName(actor);
+      if (name.length > 0) contributors.push(name);
+    }
+  }
+  if (contributors.length > 0) {
+    return contributors.join(t(m.listSeparator));
+  }
+  return safeActorDisplayName(entry.created_by);
 }
 
 function TimelineList({
@@ -535,42 +539,51 @@ function TimelineList({
   }
   return (
     <ul>
-      {items.map((item) => (
-        <li key={item.id}>
-          <button
-            aria-pressed={onSelect ? item.id === selectedId : undefined}
-            className={`flex w-full items-start gap-3 rounded-lg px-2 py-3 text-left transition-colors duration-300 ${
-              item.id === selectedId ? "bg-accent" : "hover:bg-muted/70"
-            }`}
-            disabled={!onSelect}
-            onClick={() => onSelect?.(item.id)}
-            type="button"
-          >
-            {item.created_by ? (
-              <ActorAvatar
-                actorId={item.created_by.id}
-                kind={item.created_by.kind}
-                name={item.created_by.display_name}
-                size="xs"
-              />
-            ) : null}
-            <span className="min-w-0">
-              <strong className="block truncate text-sm font-medium text-app-ink">
-                {formatDateTime(
-                  item.created_at,
-                  checkpointDate,
-                  formatLocale(language),
-                )}
-              </strong>
-              {item.created_by?.display_name ? (
-                <span className="mt-0.5 block text-xs text-app-muted">
-                  {item.created_by.display_name}
-                </span>
+      {items.map((item) => {
+        const createdBy =
+          item.created_by && typeof item.created_by === "object"
+            ? item.created_by
+            : null;
+        const creatorName = safeActorDisplayName(createdBy);
+        return (
+          <li key={item.id}>
+            <button
+              aria-pressed={onSelect ? item.id === selectedId : undefined}
+              className={`flex w-full items-start gap-3 rounded-lg px-2 py-3 text-left transition-colors duration-300 ${
+                item.id === selectedId ? "bg-accent" : "hover:bg-muted/70"
+              }`}
+              disabled={!onSelect}
+              onClick={() => onSelect?.(item.id)}
+              type="button"
+            >
+              {createdBy ? (
+                <ActorAvatar
+                  actorId={
+                    typeof createdBy.id === "string" ? createdBy.id : undefined
+                  }
+                  kind={createdBy.kind === "agent" ? "agent" : "human"}
+                  name={creatorName}
+                  size="xs"
+                />
               ) : null}
-            </span>
-          </button>
-        </li>
-      ))}
+              <span className="min-w-0">
+                <strong className="block truncate text-sm font-medium text-app-ink">
+                  {formatDateTime(
+                    item.created_at,
+                    checkpointDate,
+                    formatLocale(language),
+                  )}
+                </strong>
+                {creatorName ? (
+                  <span className="mt-0.5 block text-xs text-app-muted">
+                    {creatorName}
+                  </span>
+                ) : null}
+              </span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }

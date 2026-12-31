@@ -1,13 +1,16 @@
 import { materializeRoomDocument } from "@linger/document-model";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +18,7 @@ import { UnifiedDocumentTimelineDialog } from "@/features/rooms/documents/unifie
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubDocumentHistoryEntry,
+  TeamHubDocumentPlacementNode,
   TeamHubDocumentTreeSummary,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -25,8 +29,15 @@ import {
   useCopyToMyDocuments,
 } from "./copy-to-my-documents-dialog";
 import type { LibraryRowDocument } from "./library-document-results";
+import {
+  DeleteFolderDialog,
+  NewFolderDialog,
+  RenameFolderDialog,
+} from "./library-folder-browser";
 import { LibraryTrashDrawer } from "./library-trash-drawer";
 import { useDocumentRename } from "./use-document-rename";
+import { useLibraryBulkActions } from "./use-library-bulk-actions";
+import { useMyDocumentsDocumentActions } from "./use-my-documents-document-actions";
 
 afterEach(() => {
   cleanup();
@@ -408,5 +419,290 @@ describe("Documents & Library resilience (timeline, rename, copy lock, trash red
     const purgeAlert = await within(drawer).findByRole("alert");
     expect(purgeAlert).toHaveTextContent("Could not clear Trash.");
     expect(purgeAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+  });
+
+  it("renders UnifiedDocumentTimelineDialog without crashing when created_by.display_name is a malformed object", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const state = await materializeRoomDocument({
+      materializationId: "history-malformed-creator",
+      schemaVersion: 1,
+      sourceBytes: new TextEncoder().encode("# Spec\n\nStill readable."),
+      sourceKind: "markdown",
+    });
+    const malformedActor = {
+      display_name: { bad: true } as unknown as string,
+      id: "actor-malformed",
+      kind: "human" as const,
+      tenant_id: TENANT_ID,
+    };
+    const entry: TeamHubDocumentHistoryEntry = {
+      contributors: [malformedActor],
+      created_at: "2026-12-20T12:01:00.000Z",
+      created_by: malformedActor,
+      document_id: "doc-timeline-bad",
+      id: "history-bad-creator",
+      persisted_seq: 1,
+      revision_id: "rev-1",
+      trigger: "manual",
+    };
+    runtime.server.on("GET", "/v0/documents/{documentId}/history", () => ({
+      items: [entry],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/document-history/{historyEntryId}/content",
+      () => ({
+        asset_manifest: [],
+        full_state_fingerprint: state.bytesSha256,
+        history_entry: entry,
+        state_bytes: bytesToBase64(state.stateBytes),
+        state_bytes_sha256: state.bytesSha256,
+        state_vector: "",
+      }),
+    );
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <UnifiedDocumentTimelineDialog
+          client={runtime.client}
+          documentId="doc-timeline-bad"
+          onClose={vi.fn()}
+          tenantId={TENANT_ID}
+        />
+      </QueryClientProvider>,
+    );
+
+    const list = screen.getByRole("complementary");
+    const buttons = await within(list).findAllByRole("button");
+    expect(buttons).toHaveLength(1);
+    expect(list.textContent).not.toContain("[object Object]");
+  });
+
+  it("validates 200 OK null duplicate response, enforces sync lock, and redacts ENOENT across useMyDocumentsDocumentActions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let duplicateCalls = 0;
+    let releaseFirst!: () => void;
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/duplicates",
+      async () => {
+        duplicateCalls += 1;
+        if (duplicateCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return new Response("null", {
+            headers: { "Content-Type": "application/json" },
+            status: 200,
+          });
+        }
+        return teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", ENOENT_DETAIL);
+      },
+    );
+    runtime.server.on("GET", "/v0/documents/{documentId}", () =>
+      teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", ENOENT_DETAIL),
+    );
+    runtime.server.on("DELETE", "/v0/documents/{documentId}", () =>
+      teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", ENOENT_DETAIL),
+    );
+
+    const queryClient = createQueryClient();
+    const setError = vi.fn();
+    function Wrapper({ children }: { readonly children: ReactNode }) {
+      return (
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {children}
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>
+      );
+    }
+
+    const doc: TeamHubDocumentTreeSummary = {
+      can_edit_native_content: true,
+      capabilities: {
+        comment: true,
+        delete: true,
+        duplicate: true,
+        export: true,
+        manage: true,
+        read: true,
+        use_as_context: true,
+        write: true,
+      },
+      format: "blocknote",
+      id: "doc-dup-1",
+      owner: {
+        display_name: "Owner",
+        id: "actor-owner",
+        kind: "human",
+        tenant_id: TENANT_ID,
+      },
+      representation_format: "markdown",
+      status: "active",
+      title: "Spec.md",
+      updated_at: "2026-12-10T00:00:00Z",
+    };
+
+    const { result } = renderHook(
+      () =>
+        useMyDocumentsDocumentActions({
+          items: [],
+          onChanged: vi.fn(async () => undefined),
+          setError,
+          tenantId: TENANT_ID,
+        }),
+      { wrapper: Wrapper },
+    );
+
+    // Same-tick double duplicate -> strictly 1 POST, 200 OK null fails closed with no TypeError.
+    let firstDup!: Promise<void>;
+    let secondDup!: Promise<void>;
+    await act(async () => {
+      firstDup = result.current.duplicateDocument(doc);
+      secondDup = result.current.duplicateDocument(doc);
+      await secondDup;
+    });
+    expect(duplicateCalls).toBe(1);
+    await act(async () => {
+      releaseFirst();
+      await firstDup;
+    });
+    expect(setError).toHaveBeenLastCalledWith(
+      "The document could not be duplicated.",
+    );
+
+    // Retry duplicate hits 500 ENOENT -> redacted localized fallback.
+    await act(async () => {
+      await result.current.duplicateDocument(doc);
+    });
+    expect(duplicateCalls).toBe(2);
+    expect(setError).toHaveBeenLastCalledWith(
+      "The document could not be duplicated.",
+    );
+
+    // Export and trash 500 ENOENT -> redacted localized fallbacks.
+    await act(async () => {
+      await result.current.exportDocument(doc);
+    });
+    expect(setError).toHaveBeenLastCalledWith(
+      "The document could not be exported.",
+    );
+
+    await act(async () => {
+      await result.current.trashDocument(doc);
+    });
+    expect(setError).toHaveBeenLastCalledWith(
+      "The document could not be moved to trash.",
+    );
+  });
+
+  it("redacts ENOENT on NewFolderDialog, RenameFolderDialog, DeleteFolderDialog, and useLibraryBulkActions", async () => {
+    const onCreate = vi.fn().mockRejectedValueOnce(new Error(ENOENT_DETAIL));
+    render(
+      <NewFolderDialog
+        defaultName="Notes"
+        onCancel={vi.fn()}
+        onCreate={onCreate}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    const newFolderAlert = await screen.findByRole("alert");
+    expect(newFolderAlert).toHaveTextContent(
+      "The folder could not be created.",
+    );
+    expect(newFolderAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+    cleanup();
+
+    render(
+      <RenameFolderDialog
+        error={ENOENT_DETAIL}
+        name="Notes"
+        onCancel={vi.fn()}
+        onChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+    const renameAlert = screen.getByRole("alert");
+    expect(renameAlert).toHaveTextContent("The folder could not be renamed.");
+    expect(renameAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+    cleanup();
+
+    render(
+      <DeleteFolderDialog
+        error={ENOENT_DETAIL}
+        name="Notes"
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+        pending={false}
+      />,
+    );
+    const deleteAlert = screen.getByRole("alert");
+    expect(deleteAlert).toHaveTextContent("The folder could not be deleted.");
+    expect(deleteAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+    cleanup();
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/me/library/documents/trash",
+      () => teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", ENOENT_DETAIL),
+    );
+    const doc: TeamHubDocumentTreeSummary = {
+      can_edit_native_content: true,
+      capabilities: {
+        comment: true,
+        delete: true,
+        duplicate: true,
+        export: true,
+        manage: true,
+        read: true,
+        use_as_context: true,
+        write: true,
+      },
+      format: "blocknote",
+      id: "doc-bulk-1",
+      owner: {
+        display_name: "Owner",
+        id: "actor-owner",
+        kind: "human",
+        tenant_id: TENANT_ID,
+      },
+      representation_format: "markdown",
+      status: "active",
+      title: "Bulk.md",
+      updated_at: "2026-12-10T00:00:00Z",
+    };
+    const placement: TeamHubDocumentPlacementNode = {
+      created_at: doc.updated_at,
+      document: doc,
+      document_id: doc.id,
+      id: "placement-bulk-1",
+      node_kind: "document",
+      sort_key: doc.id,
+      updated_at: doc.updated_at,
+    };
+    const { result } = renderHook(() =>
+      useLibraryBulkActions({
+        client: runtime.client,
+        documents: [doc],
+        items: [placement],
+        onChanged: vi.fn(async () => undefined),
+        resetKey: "owned:",
+        tenantId: TENANT_ID,
+      }),
+    );
+
+    act(() => result.current.toggle(doc.id));
+    act(() => result.current.beginTrash());
+    await act(async () => {
+      await result.current.trash();
+    });
+    expect(result.current.conflictError).toBe(
+      "The document could not be deleted.",
+    );
   });
 });
