@@ -15,6 +15,7 @@ import {
 } from "@/features/teamhub/teamhub-client";
 
 import {
+  isPlainRecord,
   normalizeWidget,
   normalizeWidgetList,
 } from "./pinned-widget-normalize";
@@ -187,9 +188,8 @@ export function upsertPinnedWidgetInCache(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
       const prevItems = Array.isArray(current?.items)
-        ? current.items.filter(
-            (entry): entry is PinnedWidget =>
-              Boolean(entry) && typeof entry === "object",
+        ? current.items.filter((entry): entry is PinnedWidget =>
+            isPlainRecord(entry),
           )
         : [];
       const exists = prevItems.some((item) => item.id === widget.id);

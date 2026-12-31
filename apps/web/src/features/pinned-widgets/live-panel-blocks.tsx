@@ -21,6 +21,7 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
+import { isPlainRecord, safeString as safeText } from "@/lib/payload-records";
 
 import { LivePanelBlockReplyPopover } from "./live-panel-block-reply";
 import {
@@ -98,17 +99,11 @@ export interface LivePanelBlockRendererProps {
   readonly onDismissApproval?: () => void;
 }
 
-function safeText(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
 function filterObjects<T>(
   raw: readonly (T | null | undefined)[] | null | undefined,
 ): T[] {
   return Array.isArray(raw)
-    ? raw.filter(
-        (entry): entry is T => Boolean(entry) && typeof entry === "object",
-      )
+    ? raw.filter((entry): entry is T => isPlainRecord(entry))
     : [];
 }
 

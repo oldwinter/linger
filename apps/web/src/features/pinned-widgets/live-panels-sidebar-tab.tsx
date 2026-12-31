@@ -88,7 +88,11 @@ export function LivePanelsSidebarTab({
   );
 
   const allLivePanels = useMemo(
-    () => (widgetsQuery.data?.items ?? []).filter(isLivePanel),
+    () =>
+      (Array.isArray(widgetsQuery.data?.items)
+        ? widgetsQuery.data.items
+        : []
+      ).filter(isLivePanel),
     [widgetsQuery.data?.items],
   );
 

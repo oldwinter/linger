@@ -120,6 +120,13 @@ export function normalizeLivePanelSpec(
 ): LivePanelSpec {
   const blocks = objectArray(spec?.blocks).map((block) => ({
     ...block,
+    actions: objectArray(block.actions),
+    filter_tags: Array.isArray(block.filter_tags)
+      ? block.filter_tags
+          .filter((tag): tag is string => typeof tag === "string")
+          .map((tag) => tag.trim())
+          .filter((tag) => tag.length > 0)
+      : undefined,
     habits: objectArray(block.habits).map((habit) => ({
       ...habit,
       history: objectArray(habit.history),
@@ -142,6 +149,7 @@ export function normalizeLivePanelSpec(
       label: safeString(point.label),
       note: safeString(point.note),
     })),
+    replies: objectArray(block.replies),
     source_label: safeString(block.source_label),
     subtitle: safeString(block.subtitle),
     title: safeString(block.title),

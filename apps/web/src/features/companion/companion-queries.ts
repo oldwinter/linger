@@ -10,6 +10,7 @@ import {
 import { normalizeSecretFindings } from "@/lib/garden-payload-guards";
 
 import {
+  CompanionPayloadError,
   normalizeConflictList,
   normalizeRecoveryPhrase,
   normalizeRelay,
@@ -586,7 +587,7 @@ export async function bindCompanionGardenCustomDomain(
   );
   const responseSlug = safeString(data.slug);
   if (!responseSlug) {
-    throw new Error("Companion response was not a usable record.");
+    throw new CompanionPayloadError();
   }
   return {
     ...data,

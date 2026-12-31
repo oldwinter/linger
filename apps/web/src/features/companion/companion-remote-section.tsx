@@ -38,7 +38,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
-import { safeString } from "@/lib/payload-records";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
@@ -223,7 +223,7 @@ export function CompanionRemoteSection({
   const phones = Array.isArray(phonesQuery.data?.items)
     ? phonesQuery.data.items.filter(
         (phone): phone is NonNullable<typeof phone> =>
-          Boolean(phone && typeof phone === "object" && phone.id),
+          isPlainRecord(phone) && Boolean(phone.id),
       )
     : [];
 

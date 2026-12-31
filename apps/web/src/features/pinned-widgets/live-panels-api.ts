@@ -15,6 +15,7 @@ import {
 import { hasControlCharacters } from "@/lib/garden-payload-guards";
 
 import {
+  isPlainRecord,
   normalizeSharedPanel,
   normalizeShare,
   normalizeShareList,
@@ -216,9 +217,7 @@ function parseSecretBlocked(
         ? root.findings
         : [];
   const findings: CompanionSecretFinding[] = rawFindings
-    .filter((item): item is Record<string, unknown> =>
-      Boolean(item && typeof item === "object"),
-    )
+    .filter(isPlainRecord)
     .map((item) => ({
       file: typeof item.file === "string" ? item.file : "panel.json",
       line: typeof item.line === "number" ? item.line : 1,
@@ -325,7 +324,7 @@ export async function readSharedLivePanel(
     redirect: "error",
     referrerPolicy: "no-referrer",
   });
-  if (!result.data || typeof result.data !== "object") {
+  if (!isPlainRecord(result.data)) {
     throw new Error("Shared Live Panel read returned no payload.");
   }
   return normalizeSharedPanel(result.data);

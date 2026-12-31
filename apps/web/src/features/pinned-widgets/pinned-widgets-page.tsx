@@ -51,7 +51,10 @@ import {
   type LivePanelTemplateKind,
 } from "./live-panels-api";
 import { livePanelsMessages as lm } from "./live-panels.messages";
-import { normalizeSkillManifests } from "./pinned-widget-normalize";
+import {
+  isPlainRecord,
+  normalizeSkillManifests,
+} from "./pinned-widget-normalize";
 import {
   deletePinnedWidget,
   describePinnedWidgetError,
@@ -231,7 +234,9 @@ export function PinnedWidgetsPage() {
     }
   }
 
-  const items = wallQuery.data?.items ?? [];
+  const items = Array.isArray(wallQuery.data?.items)
+    ? wallQuery.data.items
+    : [];
   const closingAllRef = useRef(false);
   const maxWidgets = wallQuery.data?.max_widgets ?? MAX_PINNED_WIDGETS;
   const maxDesktop =
@@ -626,7 +631,7 @@ function PinnedWidgetCardTile({
   );
 
   const metrics = Array.isArray(widget.summary_json?.metrics)
-    ? widget.summary_json.metrics.filter(Boolean)
+    ? widget.summary_json.metrics.filter(isPlainRecord)
     : [];
   const headline =
     typeof widget.summary_json?.headline === "string"
