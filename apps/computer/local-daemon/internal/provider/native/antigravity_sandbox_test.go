@@ -1368,3 +1368,87 @@ func TestAntigravityReadOnlySweepKeychainProjectedCopyAndChildEnv(t *testing.T) 
 		})
 	}
 }
+
+func TestBuildAntigravityNormalPolicyCrossOSMatrix(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	workDir := filepath.Join(root, "workspace")
+	hookDir := filepath.Join(root, "hooks")
+	opTemp := filepath.Join(root, "op-temp")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	appDataDir := localworkspace.AntigravityAppDataDir(runtimeHome)
+	for _, dir := range []string{workDir, hookDir, opTemp, appDataDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settingsPath := filepath.Join(appDataDir, localworkspace.AntigravitySettingsFile)
+	if err := os.WriteFile(settingsPath, []byte(`{"theme":"dark"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acpLogPath := localworkspace.AntigravityACPLogPath(runtimeHome)
+
+	base := sandbox.Policy{
+		ReadOnlySweep: false,
+		ReadOnlyPaths: []string{filepath.Join(root, "tool-bin")},
+		WritablePaths: []string{workDir, runtimeHome, opTemp},
+	}
+	baseROBefore := slices.Clone(base.ReadOnlyPaths)
+	baseWritableBefore := slices.Clone(base.WritablePaths)
+
+	for _, goos := range []string{"darwin", "windows", "linux"} {
+		t.Run(goos+"_with_settings_json", func(t *testing.T) {
+			got := buildAntigravityNormalPolicyForOS(goos, base, runtimeHome, hookDir, nil)
+			if got.ReadOnlySweep {
+				t.Fatalf("goos=%s unexpectedly set ReadOnlySweep=true", goos)
+			}
+			if !slices.Contains(got.ReadOnlyPaths, hookDir) {
+				t.Fatalf("goos=%s ReadOnlyPaths missing hookDir %q: %v", goos, hookDir, got.ReadOnlyPaths)
+			}
+			if !slices.Contains(got.WritablePaths, acpLogPath) {
+				t.Fatalf("goos=%s WritablePaths missing acp.log %q: %v", goos, acpLogPath, got.WritablePaths)
+			}
+			wantSettingsSealed := goos != "linux"
+			if slices.Contains(got.ReadOnlyPaths, settingsPath) != wantSettingsSealed {
+				t.Fatalf("goos=%s settings.json sealed = %v, want %v (ReadOnlyPaths=%v)", goos, slices.Contains(got.ReadOnlyPaths, settingsPath), wantSettingsSealed, got.ReadOnlyPaths)
+			}
+			if goos == "linux" {
+				for _, roPath := range got.ReadOnlyPaths {
+					if antigravityPathContains(runtimeHome, roPath) {
+						t.Fatalf("goos=linux normal ReadOnlyPaths must not place descendant %q inside writable RuntimeHome %q: %v", roPath, runtimeHome, got.ReadOnlyPaths)
+					}
+				}
+			}
+		})
+	}
+
+	if !slices.Equal(base.ReadOnlyPaths, baseROBefore) || !slices.Equal(base.WritablePaths, baseWritableBefore) {
+		t.Fatalf("buildAntigravityNormalPolicyForOS mutated base policy slices")
+	}
+
+	t.Run("absent_settings_json_not_added", func(t *testing.T) {
+		emptyHome := filepath.Join(root, "empty-runtime-home")
+		if err := os.MkdirAll(localworkspace.AntigravityAppDataDir(emptyHome), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		absentSettings := filepath.Join(localworkspace.AntigravityAppDataDir(emptyHome), localworkspace.AntigravitySettingsFile)
+		for _, goos := range []string{"darwin", "windows", "linux"} {
+			got := buildAntigravityNormalPolicyForOS(goos, base, emptyHome, hookDir, nil)
+			if slices.Contains(got.ReadOnlyPaths, absentSettings) {
+				t.Fatalf("goos=%s added absent settings.json %q to ReadOnlyPaths: %v", goos, absentSettings, got.ReadOnlyPaths)
+			}
+		}
+	})
+
+	t.Run("empty_runtime_home_seals_hook_dir_only", func(t *testing.T) {
+		for _, goos := range []string{"darwin", "windows", "linux"} {
+			got := buildAntigravityNormalPolicyForOS(goos, base, "", hookDir, nil)
+			if !slices.Contains(got.ReadOnlyPaths, hookDir) {
+				t.Fatalf("goos=%s ReadOnlyPaths missing hookDir %q: %v", goos, hookDir, got.ReadOnlyPaths)
+			}
+			if slices.Contains(got.ReadOnlyPaths, settingsPath) {
+				t.Fatalf("goos=%s unexpectedly sealed settingsPath with empty runtimeHome: %v", goos, got.ReadOnlyPaths)
+			}
+		}
+	})
+}
