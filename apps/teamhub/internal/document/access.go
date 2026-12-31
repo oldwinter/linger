@@ -46,41 +46,6 @@ func resolve_human_document_access_v2(
 	})
 }
 
-// RecomputeRoomMemberRevocationAccess invalidates the actor's access to every
-// active Document whose authority may change when a Room membership is revoked.
-func RecomputeRoomMemberRevocationAccess(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, roomID, actorID, initiatedByActorID string,
-) error {
-	rows, err := tx.Query(ctx, `SELECT binding.document_id
-		FROM document_context_bindings binding
-		JOIN documents document ON document.id=binding.document_id
-			AND document.tenant_id=$1 AND document.status='active'
-		WHERE binding.tenant_id=$1 AND binding.binding_kind='room'
-		  AND binding.room_id=$2 AND binding.status='active'
-		ORDER BY binding.document_id
-		FOR KEY SHARE OF document`, tenantID, roomID)
-	if err != nil {
-		return err
-	}
-	documentIDs := make([]string, 0)
-	for rows.Next() {
-		var documentID string
-		if err := rows.Scan(&documentID); err != nil {
-			rows.Close()
-			return err
-		}
-		documentIDs = append(documentIDs, documentID)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
-}
-
 // LockTaskBoundDocuments takes the advisory Document locks for every Document
 // bound to a Work Item. Work Item writes that also take delivery Accounts call
 // it before those Account locks.
@@ -430,20 +395,28 @@ func actorsWithoutWriteAccess(
 		SELECT DISTINCT t.id AS actor_id
 		FROM unnest($3::text[]) AS t(id)
 		JOIN actors a ON a.id=t.id AND a.tenant_id=$1
-		WHERE a.kind <> 'human'
-		   OR (
-		       NOT EXISTS (
-		           SELECT 1 FROM enterprise_memberships em
-		           WHERE em.tenant_id=a.tenant_id AND em.actor_id=a.id
-		             AND em.status IN ('suspended', 'offboarded')
-		       )
-		       AND NOT EXISTS (
-		           SELECT 1 FROM enterprise_memberships em
-		           WHERE em.tenant_id=a.tenant_id AND a.account_id IS NOT NULL
-		             AND em.account_id=a.account_id
-		             AND em.status IN ('suspended', 'offboarded')
-		       )
-		   )
+		LEFT JOIN agent_registrations ag
+		  ON ag.actor_id=a.id AND ag.tenant_id=a.tenant_id
+		LEFT JOIN actors ag_owner
+		  ON ag_owner.id=COALESCE(ag.represented_human_actor_id, ag.user_artifact_owner_actor_id, ag.created_by_actor_id)
+		 AND ag_owner.tenant_id=a.tenant_id
+		 AND ag_owner.kind='human'
+		WHERE (
+		      a.kind <> 'human'
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=a.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=a.id OR (a.account_id IS NOT NULL AND em.account_id=a.account_id))
+		      )
+		  )
+		  AND (
+		      ag_owner.id IS NULL
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=ag_owner.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=ag_owner.id OR (ag_owner.account_id IS NOT NULL AND em.account_id=ag_owner.account_id))
+		      )
+		  )
 	), all_requested_actors AS (
 		SELECT DISTINCT id AS actor_id FROM unnest($3::text[]) AS t(id)
 	), doc_state AS (
@@ -540,13 +513,30 @@ func actorsWithoutWriteAccess(
 		  ON member.room_id=access_room.id AND member.tenant_id=binding.tenant_id
 		JOIN target_actors target ON target.actor_id=member.actor_id
 		JOIN actors member_actor ON member_actor.id=target.actor_id AND member_actor.tenant_id=doc.tenant_id
+		LEFT JOIN agent_registrations member_reg
+		  ON member_reg.actor_id=member_actor.id AND member_reg.tenant_id=member_actor.tenant_id
 		WHERE NOT doc.is_wiki_page
 		  AND (room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR room.owner_human_actor_id=member_actor.id)
 		  AND (access_room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR access_room.owner_human_actor_id=member_actor.id)
 		  AND room_actor_participating(access_room.id, target.actor_id)
+		  AND (
+		      member_reg.actor_id IS NULL
+		      OR member_reg.agent_type <> 'anotherme'
+		      OR member_reg.represented_human_actor_id IS NULL
+		      OR (
+		          (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		          AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		          AND EXISTS (
+		              SELECT 1 FROM active_room_members owner_member
+		              WHERE owner_member.room_id=access_room.id AND owner_member.tenant_id=access_room.tenant_id
+		                AND owner_member.actor_id=member_reg.represented_human_actor_id
+		          )
+		          AND room_actor_participating(access_room.id, member_reg.represented_human_actor_id)
+		      )
+		  )
 		  AND (member_actor.kind <> 'human' OR NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
-		      WHERE em.tenant_id=member_actor.tenant_id AND em.status IN ('suspended', 'offboarded')
+		      WHERE em.tenant_id=member_actor.tenant_id AND em.status <> 'active'
 		        AND (em.actor_id=member_actor.id OR (member_actor.account_id IS NOT NULL AND em.account_id=member_actor.account_id))
 		  ))
 		UNION
@@ -632,21 +622,27 @@ func currentActorAccess(
 	err := tx.QueryRow(ctx, `WITH active_actor AS (
 		SELECT a.id, a.tenant_id, a.kind
 		FROM actors a
+		LEFT JOIN agent_registrations ag
+		  ON ag.actor_id=a.id AND ag.tenant_id=a.tenant_id
+		LEFT JOIN actors ag_owner
+		  ON ag_owner.id=COALESCE(ag.represented_human_actor_id, ag.user_artifact_owner_actor_id, ag.created_by_actor_id)
+		 AND ag_owner.tenant_id=a.tenant_id
+		 AND ag_owner.kind='human'
 		WHERE a.id=$3 AND a.tenant_id=$2
 		  AND (
 		      a.kind <> 'human'
-		      OR (
-		          NOT EXISTS (
-		              SELECT 1 FROM enterprise_memberships em
-		              WHERE em.tenant_id=a.tenant_id AND em.actor_id=a.id
-		                AND em.status IN ('suspended', 'offboarded')
-		          )
-		          AND NOT EXISTS (
-		              SELECT 1 FROM enterprise_memberships em
-		              WHERE em.tenant_id=a.tenant_id AND a.account_id IS NOT NULL
-		                AND em.account_id=a.account_id
-		                AND em.status IN ('suspended', 'offboarded')
-		          )
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=a.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=a.id OR (a.account_id IS NOT NULL AND em.account_id=a.account_id))
+		      )
+		  )
+		  AND (
+		      ag_owner.id IS NULL
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=ag_owner.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=ag_owner.id OR (ag_owner.account_id IS NOT NULL AND em.account_id=ag_owner.account_id))
 		      )
 		  )
 	), wiki_page AS (
@@ -727,12 +723,29 @@ func currentActorAccess(
 		 AND (access_room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR access_room.owner_human_actor_id=member_actor.id)
 		JOIN active_room_members member ON member.room_id=access_room.id
 		 AND member.tenant_id=binding.tenant_id AND member.actor_id=$3
+		LEFT JOIN agent_registrations member_reg
+		  ON member_reg.actor_id=member_actor.id AND member_reg.tenant_id=member_actor.tenant_id
 		WHERE binding.document_id=$1 AND binding.tenant_id=$2 AND binding.status='active'
 		 AND binding.binding_kind='room'
 		 AND room_actor_participating(access_room.id, $3)
+		 AND (
+		     member_reg.actor_id IS NULL
+		     OR member_reg.agent_type <> 'anotherme'
+		     OR member_reg.represented_human_actor_id IS NULL
+		     OR (
+		         (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		         AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		         AND EXISTS (
+		             SELECT 1 FROM active_room_members owner_member
+		             WHERE owner_member.room_id=access_room.id AND owner_member.tenant_id=access_room.tenant_id
+		               AND owner_member.actor_id=member_reg.represented_human_actor_id
+		         )
+		         AND room_actor_participating(access_room.id, member_reg.represented_human_actor_id)
+		     )
+		 )
 		 AND (member_actor.kind <> 'human' OR NOT EXISTS (
 		     SELECT 1 FROM enterprise_memberships em
-		     WHERE em.tenant_id=member_actor.tenant_id AND em.status IN ('suspended', 'offboarded')
+		     WHERE em.tenant_id=member_actor.tenant_id AND em.status <> 'active'
 		       AND (em.actor_id=member_actor.id OR (member_actor.account_id IS NOT NULL AND em.account_id=member_actor.account_id))
 		 ))
 		UNION ALL
@@ -770,41 +783,6 @@ func currentActorAccess(
 	FROM active_actor JOIN sources ON true`,
 		documentID, tenantID, actorID).Scan(&access.CanRead, &access.CanWrite)
 	return access, err
-}
-
-// RecomputeRoomMemberAdmissionAccess invalidates a newly active member's
-// access to every Document bound to the Room.
-func RecomputeRoomMemberAdmissionAccess(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, roomID, actorID, initiatedByActorID string,
-) error {
-	rows, err := tx.Query(ctx, `SELECT binding.document_id
-		FROM document_context_bindings binding
-		JOIN documents document ON document.id=binding.document_id
-		 AND document.tenant_id=binding.tenant_id AND document.status='active'
-		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		 AND room.deletion_started_at IS NULL
-		WHERE binding.tenant_id=$1 AND binding.room_id=$2
-		 AND binding.binding_kind='room' AND binding.status='active'
-		ORDER BY binding.document_id`, tenantID, roomID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var documentIDs []string
-	for rows.Next() {
-		var documentID string
-		if err := rows.Scan(&documentID); err != nil {
-			return err
-		}
-		documentIDs = append(documentIDs, documentID)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	rows.Close()
-	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
 }
 
 // invalidateBindingAccess invalidates the access of every Actor that a changed

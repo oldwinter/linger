@@ -147,7 +147,62 @@ func principalCreationAuthority(ctx context.Context, tx pgx.Tx, input CreateAgen
 	}
 	var allowed bool
 	if input.TargetKind == "room" {
-		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM active_room_members member JOIN rooms room ON room.id=member.room_id AND room.tenant_id=member.tenant_id AND room.deletion_started_at IS NULL WHERE member.actor_id=$1 AND member.tenant_id=$2 AND member.room_id=$3)`, p.AgentActorID, p.TenantID, input.TargetID).Scan(&allowed)
+		err := tx.QueryRow(ctx, `SELECT EXISTS(
+			SELECT 1
+			FROM agent_registrations reg
+			JOIN rooms room
+			  ON room.id = $3
+			 AND room.tenant_id = $2
+			 AND room.deleted_at IS NULL
+			 AND room.deletion_started_at IS NULL
+			JOIN rooms access_room
+			  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+			 AND access_room.tenant_id = $2
+			 AND access_room.parent_room_id IS NULL
+			 AND access_room.deleted_at IS NULL
+			 AND access_room.deletion_started_at IS NULL
+			JOIN active_room_members member
+			  ON member.room_id = access_room.id
+			 AND member.tenant_id = $2
+			 AND member.actor_id = $1
+			WHERE reg.actor_id = $1
+			  AND reg.tenant_id = $2
+			  AND reg.status = 'active'
+			  AND room_actor_participating(access_room.id, $1)
+			  AND (
+			      room.side_chat_kind <> 'btw'
+			      OR (
+			          member.room_id = room.id
+			          AND (reg.agent_type <> 'anotherme' OR room.owner_human_actor_id = reg.represented_human_actor_id)
+			      )
+			  )
+			  AND (
+			      access_room.side_chat_kind <> 'btw'
+			      OR reg.agent_type <> 'anotherme'
+			      OR access_room.owner_human_actor_id = reg.represented_human_actor_id
+			  )
+			  AND (
+			      reg.agent_type <> 'anotherme'
+			      OR (
+			          EXISTS (
+			              SELECT 1
+			              FROM active_room_members owner_member
+			              WHERE owner_member.room_id = access_room.id
+			                AND owner_member.tenant_id = $2
+			                AND owner_member.actor_id = reg.represented_human_actor_id
+			          )
+			          AND room_actor_participating(access_room.id, reg.represented_human_actor_id)
+			      )
+			  )
+			  AND (
+			      reg.visibility_scope <> 'sponsor'
+			      OR COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id) IS NULL
+			      OR room_actor_participating(
+			          access_room.id,
+			          COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id)
+			      )
+			  )
+		)`, p.AgentActorID, p.TenantID, input.TargetID).Scan(&allowed)
 		if err != nil {
 			return a, err
 		}

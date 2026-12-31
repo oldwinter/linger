@@ -824,16 +824,30 @@ func (q *Queries) ListCurrentDocumentCommentHumanReferenceActorsForAgent(ctx con
 const listCurrentDocumentCommentRoomReferenceActorsForHuman = `-- name: ListCurrentDocumentCommentRoomReferenceActorsForHuman :many
 SELECT target.id,target.tenant_id,target.kind,target.display_name,target.account_id
 FROM document_context_bindings binding
-JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-  AND room.deletion_started_at IS NULL
 JOIN actors caller ON caller.tenant_id=binding.tenant_id
   AND caller.account_id=$1::text AND caller.kind='human'
+  AND NOT EXISTS (
+    SELECT 1 FROM enterprise_memberships em
+    WHERE em.tenant_id=caller.tenant_id
+      AND em.status<>'active'
+      AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id))
+  )
+JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+JOIN rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+  AND access_room.tenant_id=binding.tenant_id
+  AND access_room.parent_room_id IS NULL
+  AND access_room.deleted_at IS NULL
+  AND access_room.deletion_started_at IS NULL
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
 JOIN active_room_members caller_membership
-  ON caller_membership.room_id=binding.room_id
+  ON caller_membership.room_id=access_room.id
  AND caller_membership.tenant_id=binding.tenant_id
  AND caller_membership.actor_id=caller.id
 JOIN active_room_members target_membership
-  ON target_membership.room_id=binding.room_id
+  ON target_membership.room_id=access_room.id
  AND target_membership.tenant_id=binding.tenant_id
 JOIN actors target ON target.id=target_membership.actor_id
  AND target.tenant_id=target_membership.tenant_id
@@ -841,6 +855,8 @@ WHERE binding.document_id=$2::text
   AND binding.binding_kind='room' AND binding.status='active'
   AND binding.room_id=$3::text
   AND target.id=ANY($4::text[])
+  AND room_actor_participating(access_room.id, caller.id)
+  AND room_actor_participating(access_room.id, target.id)
   AND (
     target.kind<>'agent'
     OR EXISTS (
@@ -901,13 +917,25 @@ func (q *Queries) ListCurrentDocumentCommentRoomReferenceActorsForHuman(ctx cont
 
 const listCurrentRoomDocumentCommentReferenceActors = `-- name: ListCurrentRoomDocumentCommentReferenceActors :many
 SELECT actor.id,actor.tenant_id,actor.kind,actor.display_name,actor.account_id
-FROM actors actor
+FROM rooms room
+JOIN rooms access_room
+  ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
 JOIN active_room_members membership
-  ON membership.tenant_id=actor.tenant_id
- AND membership.room_id=$1::text
- AND membership.actor_id=actor.id
-WHERE actor.tenant_id=$2::text
+  ON membership.tenant_id=access_room.tenant_id
+ AND membership.room_id=access_room.id
+JOIN actors actor
+  ON actor.id=membership.actor_id
+ AND actor.tenant_id=membership.tenant_id
+WHERE room.id=$1::text
+  AND room.tenant_id=$2::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
   AND actor.id=ANY($3::text[])
+  AND room_actor_participating(access_room.id, actor.id)
   AND (
     actor.kind<>'agent'
     OR EXISTS (

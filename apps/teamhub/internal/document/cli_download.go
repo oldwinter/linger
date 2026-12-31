@@ -56,6 +56,11 @@ func (s *Service) ListAgentFilesWithInput(ctx context.Context, input ListAgentFi
 	if err != nil {
 		return nil, err
 	}
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok {
+		if principal.TenantID != input.TenantID || principal.AgentID != input.AgentID {
+			return nil, ErrNotFound
+		}
+	}
 	if s == nil || s.pool == nil || input.TenantID == "" || input.AgentID == "" || input.Limit < 1 || input.Limit > 500 {
 		return nil, ErrInvalidInput
 	}
@@ -73,7 +78,7 @@ func (s *Service) ListAgentFilesWithInput(ctx context.Context, input ListAgentFi
   FROM registration
   JOIN documents document ON document.tenant_id=registration.tenant_id
   JOIN LATERAL resolve_agent_document_access_v2($2,document.id) agent_access
-    ON agent_access.tenant_id=document.tenant_id AND agent_access.can_read
+    ON agent_access.tenant_id=document.tenant_id AND agent_access.actor_id=registration.actor_id AND agent_access.can_read
   LEFT JOIN document_versions version ON version.id=document.current_version_id
   CROSS JOIN LATERAL (
     SELECT EXISTS(SELECT 1 FROM document_direct_collaborators collaborator
@@ -186,13 +191,21 @@ func (s *Service) downloadAgentFile(ctx context.Context, tenantID, agentID, docu
 	if tenantID == "" || agentID == "" || documentID == "" {
 		return AgentFileDownload{}, ErrInvalidInput
 	}
+	principal, hasPrincipal := agentcredential.PrincipalFromContext(ctx)
+	if hasPrincipal && (principal.TenantID != tenantID || principal.AgentID != agentID) {
+		return AgentFileDownload{}, ErrNotFound
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return AgentFileDownload{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var role string
-	err = tx.QueryRow(ctx, `SELECT content_role FROM resolve_agent_document_access_v2($1,$2) WHERE tenant_id=$3 AND can_read`, agentID, documentID, tenantID).Scan(&role)
+	if hasPrincipal {
+		err = tx.QueryRow(ctx, `SELECT content_role FROM resolve_agent_document_access_v2($1,$2) WHERE tenant_id=$3 AND actor_id=$4 AND can_read`, agentID, documentID, tenantID, principal.AgentActorID).Scan(&role)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT content_role FROM resolve_agent_document_access_v2($1,$2) WHERE tenant_id=$3 AND can_read`, agentID, documentID, tenantID).Scan(&role)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AgentFileDownload{}, ErrNotFound
 	}

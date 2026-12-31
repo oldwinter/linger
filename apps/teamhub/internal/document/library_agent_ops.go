@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -200,6 +201,12 @@ func inspectTrashMoveDocumentTx(
 	accountID, tenantID, documentID string,
 	forUpdate bool,
 ) (libraryTrashMoveDocRow, error) {
+	principal, hasPrincipal := agentcredential.PrincipalFromContext(ctx)
+	if hasPrincipal {
+		if principal.TenantID != tenantID || !principal.AllowsDocumentTarget(documentID) || principal.IsReadOnlySweep() {
+			return libraryTrashMoveDocRow{ID: documentID}, nil
+		}
+	}
 	query := `SELECT document.tenant_id, principal.id, (` + effectiveDocumentOwnerSQL + `)::boolean,
 		document.status, document.title, document.updated_at
 		FROM documents document
@@ -209,14 +216,14 @@ func inspectTrashMoveDocumentTx(
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=principal.tenant_id
 		        AND em.actor_id=principal.id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=principal.tenant_id
 		        AND principal.account_id IS NOT NULL
 		        AND em.account_id=principal.account_id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM document_context_bindings page
@@ -237,7 +244,7 @@ func inspectTrashMoveDocumentTx(
 	if err != nil {
 		return libraryTrashMoveDocRow{}, err
 	}
-	if !isEffectiveOwner {
+	if row.Status == "active" {
 		access, accessErr := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
 			AccountID:  accountID,
 			DocumentID: documentID,
@@ -251,6 +258,25 @@ func inspectTrashMoveDocumentTx(
 		if access.ContentRole != "owner" && access.ContentRole != "manager" {
 			return libraryTrashMoveDocRow{ID: documentID}, nil
 		}
+		if hasPrincipal {
+			var agentRole string
+			agentErr := tx.QueryRow(ctx, `SELECT content_role
+				FROM resolve_agent_document_access_v2($1, $2)
+				WHERE tenant_id = $3 AND actor_id = $4 AND can_read`,
+				principal.AgentID, documentID, tenantID, principal.AgentActorID,
+			).Scan(&agentRole)
+			if errors.Is(agentErr, pgx.ErrNoRows) {
+				return libraryTrashMoveDocRow{ID: documentID}, nil
+			}
+			if agentErr != nil {
+				return libraryTrashMoveDocRow{}, agentErr
+			}
+			if agentRole != "owner" && agentRole != "manager" {
+				return libraryTrashMoveDocRow{ID: documentID}, nil
+			}
+		}
+	} else if !isEffectiveOwner {
+		return libraryTrashMoveDocRow{ID: documentID}, nil
 	}
 	row.Accessible = true
 	return row, nil
@@ -262,6 +288,11 @@ func inspectTrashRestoreDocumentTx(
 	accountID, tenantID, documentID string,
 	forUpdate bool,
 ) (actorID, ownerActorID, status, title string, updatedAt time.Time, err error) {
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok {
+		if principal.TenantID != tenantID || !principal.AllowsDocumentTarget(documentID) || principal.IsReadOnlySweep() {
+			return "", "", "", "", time.Time{}, ErrNotFound
+		}
+	}
 	query := `SELECT principal.id, document.owner_actor_id, document.status, document.title, document.updated_at
 		FROM documents document
 		JOIN actors principal ON principal.tenant_id=document.tenant_id AND principal.account_id=$2 AND principal.kind='human'
@@ -270,14 +301,14 @@ func inspectTrashRestoreDocumentTx(
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=principal.tenant_id
 		        AND em.actor_id=principal.id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=principal.tenant_id
 		        AND principal.account_id IS NOT NULL
 		        AND em.account_id=principal.account_id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND ` + effectiveDocumentOwnerSQL
 	if forUpdate {
@@ -415,6 +446,11 @@ func (s *Service) moveAgentLibraryDocumentsToTrashOnce(
 	})
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return MoveAgentLibraryDocumentsToTrashResult{}, err
+	}
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok {
+		if principal.TenantID != input.TenantID || agentcredential.RevalidateInTx(ctx, tx, principal) != nil {
+			return MoveAgentLibraryDocumentsToTrashResult{}, ErrNotFound
+		}
 	}
 	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return MoveAgentLibraryDocumentsToTrashResult{}, err
@@ -590,6 +626,11 @@ func (s *Service) restoreAgentLibraryTrashDocumentOnce(
 	})
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RestoreAgentLibraryTrashResult{}, err
+	}
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok {
+		if principal.TenantID != input.TenantID || agentcredential.RevalidateInTx(ctx, tx, principal) != nil {
+			return RestoreAgentLibraryTrashResult{}, ErrNotFound
+		}
 	}
 	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return RestoreAgentLibraryTrashResult{}, err

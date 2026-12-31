@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -68,7 +69,7 @@ func (s *Service) setRoomParticipationTx(
 	}
 	nextLeft := input.Status == "left"
 	if hasLeft.Bool != nextLeft {
-		if err := applyRoomParticipationChangeTx(ctx, queries, room, caller, input.Status, nextLeft); err != nil {
+		if err := applyRoomParticipationChangeTx(ctx, tx, queries, room, caller, input.Status, nextLeft); err != nil {
 			return httpapi.Room{}, err
 		}
 	}
@@ -83,6 +84,7 @@ func (s *Service) setRoomParticipationTx(
 
 func applyRoomParticipationChangeTx(
 	ctx context.Context,
+	tx pgx.Tx,
 	queries *store.Queries,
 	room store.Room,
 	caller store.Actor,
@@ -151,6 +153,9 @@ func applyRoomParticipationChangeTx(
 			return err
 		}
 	}
+	if err := document.LockRoomScopeBoundDocuments(ctx, tx, room.TenantID, allScopeRoomIDs); err != nil {
+		return err
+	}
 	seq, err := roomevent.Append(ctx, queries, roomevent.Input{
 		TenantID: room.TenantID, RoomID: room.ID, EventType: "room.participation.changed",
 		ActorID: caller.ID, ResourceID: caller.ID,
@@ -209,6 +214,38 @@ func applyRoomParticipationChangeTx(
 			RoomIds:      memberRoomIDs,
 		}); err != nil {
 			return err
+		}
+	}
+	if err := recomputeParticipationDocumentAccessTx(
+		ctx, tx, room.TenantID, caller.ID, allScopeRoomIDs, anotherMeIDs, lockedByAgent, nextLeft,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+func recomputeParticipationDocumentAccessTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, callerID string,
+	allScopeRoomIDs, anotherMeIDs []string,
+	lockedByAgent map[string][]store.GetRoomMemberForUpdateRow,
+	nextLeft bool,
+) error {
+	recompute := document.RecomputeRoomMemberAdmissionAccess
+	if nextLeft {
+		recompute = document.RecomputeRoomMemberRevocationAccess
+	}
+	for _, scopeRoomID := range allScopeRoomIDs {
+		if err := recompute(ctx, tx, tenantID, scopeRoomID, callerID, callerID); err != nil {
+			return err
+		}
+	}
+	for _, agentID := range anotherMeIDs {
+		for _, m := range lockedByAgent[agentID] {
+			if err := recompute(ctx, tx, tenantID, m.RoomID, agentID, callerID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

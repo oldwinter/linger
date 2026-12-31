@@ -150,13 +150,29 @@ func resolveMentionRoomID(
 	err := tx.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1
 		FROM document_context_bindings binding
-		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		  AND room.deletion_started_at IS NULL
-		JOIN active_room_members member ON member.room_id=binding.room_id
-		  AND member.tenant_id=binding.tenant_id AND member.actor_id=$4
-		WHERE binding.document_id=$1 AND binding.tenant_id=$2
-		  AND binding.binding_kind='room' AND binding.status='active'
-		  AND binding.room_id=$3
+		JOIN rooms room
+		  ON room.id = binding.room_id
+		 AND room.tenant_id = binding.tenant_id
+		 AND room.deleted_at IS NULL
+		 AND room.deletion_started_at IS NULL
+		 AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = $4)
+		JOIN rooms access_room
+		  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+		 AND access_room.tenant_id = binding.tenant_id
+		 AND access_room.parent_room_id IS NULL
+		 AND access_room.deleted_at IS NULL
+		 AND access_room.deletion_started_at IS NULL
+		 AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = $4)
+		JOIN active_room_members member
+		  ON member.room_id = access_room.id
+		 AND member.tenant_id = binding.tenant_id
+		 AND member.actor_id = $4
+		WHERE binding.document_id = $1
+		  AND binding.tenant_id = $2
+		  AND binding.binding_kind = 'room'
+		  AND binding.status = 'active'
+		  AND binding.room_id = $3
+		  AND room_actor_participating(access_room.id, $4)
 	)`, documentID, tenantID, currentContext.ContextID, actorID).Scan(&allowed)
 	if err != nil {
 		return "", err

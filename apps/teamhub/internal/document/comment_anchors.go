@@ -29,11 +29,42 @@ func (s *CommentService) Reanchor(ctx context.Context, input ReanchorInput) (Res
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
+	locked, err := queries.GetRoomDocumentCommentReanchorAuthority(ctx, store.GetRoomDocumentCommentReanchorAuthorityParams{
+		AccountID: input.AccountID, ThreadID: input.ThreadID,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, locked.TenantID, legacyRoomID(locked.RoomID), locked.DocumentID, true); err != nil {
+		return Result{}, err
+	}
 	authority, err := queries.GetRoomDocumentCommentReanchorAuthority(ctx, store.GetRoomDocumentCommentReanchorAuthorityParams{
 		AccountID: input.AccountID, ThreadID: input.ThreadID,
 	})
 	if err != nil {
 		return Result{}, err
+	}
+	if authority.ThreadID != locked.ThreadID ||
+		authority.DocumentID != locked.DocumentID ||
+		authority.TenantID != locked.TenantID ||
+		authority.RoomID != locked.RoomID ||
+		authority.ActorID != locked.ActorID ||
+		authority.AnchorStatus != locked.AnchorStatus ||
+		authority.ResolvedAt.Valid != locked.ResolvedAt.Valid {
+		return Result{}, pgx.ErrNoRows
+	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.AccountID, authority.ActorID); err != nil {
+		return Result{}, err
+	}
+	strictAccess, err := queries.ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  input.AccountID,
+		DocumentID: authority.DocumentID,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if !strictAccess.CanRead || !strictAccess.CanComment {
+		return Result{}, pgx.ErrNoRows
 	}
 	if (authority.AnchorStatus != "pending" && authority.AnchorStatus != "orphaned") || authority.ResolvedAt.Valid {
 		return Result{}, ErrCommentConflict
@@ -70,6 +101,12 @@ func (s *CommentService) Reanchor(ctx context.Context, input ReanchorInput) (Res
 		ActorID: authority.ActorID, ActorKind: "human",
 	}, nil)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.ActorID, ActorKind: "human", AccountID: input.AccountID,
+	}); err != nil {
 		return Result{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -122,21 +159,34 @@ func (s *CommentService) AttachSelectionAnchor(ctx context.Context, input Anchor
 	// No Thread row lock: the Runtime's save attaches the anchor through the
 	// document_bodies trigger, which updates this Thread row on the Runtime's
 	// connection while this transaction waits for the reply.
-	var documentID, actorID, anchorStatus string
+	var tenantID, documentID, actorID, anchorStatus string
 	var anchor CommentAnchorChange
-	err = tx.QueryRow(ctx, `SELECT thread.document_id,caller.id,thread.anchor_status,
+	err = tx.QueryRow(ctx, `SELECT thread.tenant_id,thread.document_id,caller.id,thread.anchor_status,
 		thread.anchor_quoted_text,thread.anchor_block_id,thread.anchor_context_before,thread.anchor_context_after
 		FROM room_document_comment_threads thread
 		JOIN documents document ON document.id=thread.document_id AND document.tenant_id=thread.tenant_id
 		 AND document.status='active' AND document.format='blocknote'
 		JOIN actors caller ON caller.tenant_id=thread.tenant_id AND caller.account_id=$1 AND caller.kind='human'
-		JOIN LATERAL resolve_human_document_access_v2($1,thread.document_id) access ON access.can_read AND access.can_comment
+		JOIN LATERAL resolve_human_document_access_v2($1,thread.document_id) access ON access.tenant_id=thread.tenant_id AND access.can_read AND access.can_comment
 		WHERE thread.id=$2 AND thread.anchor_status IN ('pending','attached') AND thread.resolved_at IS NULL
 		  AND thread.anchor_kind='selection'`, input.AccountID, input.ThreadID).Scan(
-		&documentID, &actorID, &anchorStatus,
+		&tenantID, &documentID, &actorID, &anchorStatus,
 		&anchor.QuotedText, &anchor.BlockID, &anchor.ContextBefore, &anchor.ContextAfter)
 	if err != nil {
 		return AnchorAttachmentResult{}, err
+	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, tenantID, input.AccountID, actorID); err != nil {
+		return AnchorAttachmentResult{}, err
+	}
+	strictAccess, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  input.AccountID,
+		DocumentID: documentID,
+	})
+	if err != nil {
+		return AnchorAttachmentResult{}, err
+	}
+	if !strictAccess.CanRead || !strictAccess.CanComment {
+		return AnchorAttachmentResult{}, pgx.ErrNoRows
 	}
 	if anchorStatus == "attached" {
 		// A saved body already references the Thread, for example an earlier
