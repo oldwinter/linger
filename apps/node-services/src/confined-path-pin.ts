@@ -1,11 +1,16 @@
 import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readlinkSync,
   realpathSync,
   type BigIntStats,
 } from "node:fs";
-import { lstat, mkdir, readlink, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, readlink, realpath } from "node:fs/promises";
 import path from "node:path";
 
 import { isNodeError } from "@linger/service-kit";
@@ -68,6 +73,26 @@ export function hasAsciiControlChars(value: string): boolean {
     }
   }
   return false;
+}
+
+export function hasTraversalSegment(rawPath: string): boolean {
+  return rawPath.split(/[/\\]+/u).includes("..");
+}
+
+export function isCanonicalPathStrictlyInsideRoot(
+  rootCanonicalPath: string,
+  candidatePath: string,
+): boolean {
+  const rel = path.relative(rootCanonicalPath, candidatePath);
+  if (rel.length === 0 || rel === "." || rel === "..") {
+    return false;
+  }
+  return (
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith("../") &&
+    !rel.startsWith("..\\") &&
+    !path.isAbsolute(rel)
+  );
 }
 
 export function parseConfinedFilePath(
@@ -521,5 +546,211 @@ export function verifyLinuxFdConfinementSync(
   }
   if (!isAllowedLinuxFdTarget(fdLink, expectedCanonicalPath, options.mode)) {
     throw new Error(`${label} open file descriptor escaped confined path`);
+  }
+}
+
+/**
+ * Resolves and validates that `filePath` is an absolute, traversal-free path
+ * strictly confined inside `confinedRoot`, without issuing any filesystem
+ * syscalls against paths outside `confinedRoot`.
+ */
+export async function resolveConfinedFileUnderRoot(
+  filePath: string,
+  confinedRoot: PinnedParentDir,
+  label: string,
+): Promise<{
+  readonly resolvedPath: string;
+  readonly parentDir: string;
+  readonly baseName: string;
+  readonly pinnedParent: PinnedParentDir;
+}> {
+  if (typeof filePath !== "string") {
+    throw new Error(`${label} path must be a non-empty string`);
+  }
+  const trimmed = filePath.trim();
+  if (
+    trimmed.length === 0 ||
+    hasAsciiControlChars(trimmed) ||
+    !path.isAbsolute(trimmed) ||
+    hasTraversalSegment(trimmed)
+  ) {
+    throw new Error(`${label} path must be a valid confined absolute path`);
+  }
+  await verifyParentConfinement(confinedRoot.parentDir, confinedRoot, label);
+  const parsed = parseConfinedFilePath(trimmed, label);
+  const lexicallyInside =
+    isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.parentDir,
+      parsed.resolvedPath,
+    ) ||
+    isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.canonicalPath,
+      parsed.resolvedPath,
+    );
+  if (!lexicallyInside) {
+    throw new Error(`${label} path escapes confined directory`);
+  }
+  let pinnedParent: PinnedParentDir;
+  if (
+    parsed.parentDir === confinedRoot.parentDir ||
+    parsed.parentDir === confinedRoot.canonicalPath
+  ) {
+    await verifyParentConfinement(parsed.parentDir, confinedRoot, label);
+    pinnedParent = confinedRoot;
+  } else {
+    pinnedParent = await pinParentDir(parsed.parentDir, label);
+    if (
+      !isCanonicalPathStrictlyInsideRoot(
+        confinedRoot.canonicalPath,
+        pinnedParent.canonicalPath,
+      )
+    ) {
+      throw new Error(`${label} path escapes confined directory`);
+    }
+    await verifyParentConfinement(confinedRoot.parentDir, confinedRoot, label);
+  }
+  if (
+    !isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.canonicalPath,
+      path.join(pinnedParent.canonicalPath, parsed.baseName),
+    )
+  ) {
+    throw new Error(`${label} path escapes confined directory`);
+  }
+  return { ...parsed, pinnedParent };
+}
+
+/** Synchronous mirror of `resolveConfinedFileUnderRoot`. */
+export function resolveConfinedFileUnderRootSync(
+  filePath: string,
+  confinedRoot: PinnedParentDir,
+  label: string,
+): {
+  readonly resolvedPath: string;
+  readonly parentDir: string;
+  readonly baseName: string;
+  readonly pinnedParent: PinnedParentDir;
+} {
+  if (typeof filePath !== "string") {
+    throw new Error(`${label} path must be a non-empty string`);
+  }
+  const trimmed = filePath.trim();
+  if (
+    trimmed.length === 0 ||
+    hasAsciiControlChars(trimmed) ||
+    !path.isAbsolute(trimmed) ||
+    hasTraversalSegment(trimmed)
+  ) {
+    throw new Error(`${label} path must be a valid confined absolute path`);
+  }
+  verifyParentConfinementSync(confinedRoot.parentDir, confinedRoot, label);
+  const parsed = parseConfinedFilePath(trimmed, label);
+  const lexicallyInside =
+    isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.parentDir,
+      parsed.resolvedPath,
+    ) ||
+    isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.canonicalPath,
+      parsed.resolvedPath,
+    );
+  if (!lexicallyInside) {
+    throw new Error(`${label} path escapes confined directory`);
+  }
+  let pinnedParent: PinnedParentDir;
+  if (
+    parsed.parentDir === confinedRoot.parentDir ||
+    parsed.parentDir === confinedRoot.canonicalPath
+  ) {
+    verifyParentConfinementSync(parsed.parentDir, confinedRoot, label);
+    pinnedParent = confinedRoot;
+  } else {
+    pinnedParent = pinParentDirSync(parsed.parentDir, label);
+    if (
+      !isCanonicalPathStrictlyInsideRoot(
+        confinedRoot.canonicalPath,
+        pinnedParent.canonicalPath,
+      )
+    ) {
+      throw new Error(`${label} path escapes confined directory`);
+    }
+    verifyParentConfinementSync(confinedRoot.parentDir, confinedRoot, label);
+  }
+  if (
+    !isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.canonicalPath,
+      path.join(pinnedParent.canonicalPath, parsed.baseName),
+    )
+  ) {
+    throw new Error(`${label} path escapes confined directory`);
+  }
+  return { ...parsed, pinnedParent };
+}
+
+/**
+ * Enforces POSIX mode on an already-pinned directory via an `O_DIRECTORY |
+ * O_NOFOLLOW` descriptor verified against `(dev, ino)` so symlinks are never
+ * followed by `chmod`.
+ */
+export async function hardenConfinedDirMode(
+  pinned: PinnedParentDir,
+  dirMode: number,
+  label = "Target",
+): Promise<void> {
+  if (process.platform === "win32") {
+    return;
+  }
+  await verifyParentConfinement(pinned.parentDir, pinned, label);
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_DIRECTORY ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await open(pinned.canonicalPath, flags);
+  try {
+    const fdStat = await handle.stat({ bigint: true });
+    if (
+      !fdStat.isDirectory() ||
+      fdStat.dev !== pinned.dev ||
+      fdStat.ino !== pinned.ino
+    ) {
+      throw new Error(`${label} parent directory identity changed`);
+    }
+    await handle.chmod(dirMode);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Synchronous mirror of `hardenConfinedDirMode`. */
+export function hardenConfinedDirModeSync(
+  pinned: PinnedParentDir,
+  dirMode: number,
+  label = "Target",
+): void {
+  if (process.platform === "win32") {
+    return;
+  }
+  verifyParentConfinementSync(pinned.parentDir, pinned, label);
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_DIRECTORY ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(pinned.canonicalPath, flags);
+  try {
+    const fdStat = fstatSync(fd, { bigint: true });
+    if (
+      !fdStat.isDirectory() ||
+      fdStat.dev !== pinned.dev ||
+      fdStat.ino !== pinned.ino
+    ) {
+      throw new Error(`${label} parent directory identity changed`);
+    }
+    fchmodSync(fd, dirMode);
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure while unwinding.
+    }
   }
 }

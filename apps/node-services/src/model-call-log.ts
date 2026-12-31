@@ -1,7 +1,14 @@
-import { appendFile, mkdir, readdir, rm, stat } from "node:fs/promises";
+import { lstat, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { JsonLogger } from "@linger/service-kit/node";
+
+import {
+  appendConfinedFile,
+  ensureConfinedParentDir,
+  verifyParentConfinement,
+  type PinnedParentDir,
+} from "./confined-file-io.js";
 
 /** How long a work's record is kept after its last write. */
 const RETENTION_MS = 3 * 24 * 60 * 60_000;
@@ -74,7 +81,7 @@ export function createModelCallLog(options: {
 }): ModelCallLog {
   const now = options.now ?? Date.now;
   let writes: Promise<void> = Promise.resolve();
-  let created = false;
+  let pinnedDir: PinnedParentDir | undefined;
   let warned = false;
   let prunedAt = 0;
   const write = (key: string, record: Record<string, unknown>): void => {
@@ -82,15 +89,29 @@ export function createModelCallLog(options: {
     const line = `${JSON.stringify({ at: new Date(now()).toISOString(), ...record })}\n`;
     writes = writes
       .then(async () => {
-        if (!created) {
-          await mkdir(options.directory, { recursive: true, mode: 0o700 });
-          created = true;
+        if (!pinnedDir) {
+          pinnedDir = await ensureConfinedParentDir(
+            options.directory,
+            "Model call log",
+            0o700,
+          );
+        } else {
+          await verifyParentConfinement(
+            options.directory,
+            pinnedDir,
+            "Model call log",
+          );
         }
         if (now() - prunedAt >= PRUNE_INTERVAL_MS) {
           prunedAt = now();
-          await prune(options.directory, now());
+          await prune(options.directory, pinnedDir, now());
         }
-        await appendFile(file, line, { mode: 0o600 });
+        await appendConfinedFile(file, line, {
+          label: "Model call log",
+          dirMode: 0o700,
+          fileMode: 0o600,
+          pinnedParent: pinnedDir,
+        });
       })
       .catch((error: unknown) => {
         if (warned) return;
@@ -137,11 +158,46 @@ export function workOf(key: string): string {
   return work.slice(0, 160) || "call";
 }
 
-async function prune(directory: string, now: number): Promise<void> {
+async function prune(
+  directory: string,
+  pinnedDir: PinnedParentDir,
+  now: number,
+): Promise<void> {
+  await verifyParentConfinement(directory, pinnedDir, "Model call log");
   for (const name of await readdir(directory)) {
     if (!name.endsWith(".jsonl")) continue;
     const file = join(directory, name);
-    const { mtimeMs } = await stat(file);
-    if (now - mtimeMs > RETENTION_MS) await rm(file, { force: true });
+    let entryStat;
+    try {
+      entryStat = await lstat(file, { bigint: true });
+    } catch {
+      continue;
+    }
+    if (
+      entryStat.isSymbolicLink() ||
+      !entryStat.isFile() ||
+      entryStat.nlink !== 1n
+    ) {
+      continue;
+    }
+    if (now - Number(entryStat.mtimeMs) <= RETENTION_MS) continue;
+    await verifyParentConfinement(directory, pinnedDir, "Model call log");
+    let recheck;
+    try {
+      recheck = await lstat(file, { bigint: true });
+    } catch {
+      continue;
+    }
+    if (
+      recheck.isSymbolicLink() ||
+      !recheck.isFile() ||
+      recheck.nlink !== 1n ||
+      recheck.dev !== entryStat.dev ||
+      recheck.ino !== entryStat.ino
+    ) {
+      continue;
+    }
+    await verifyParentConfinement(directory, pinnedDir, "Model call log");
+    await unlink(file).catch(() => undefined);
   }
 }

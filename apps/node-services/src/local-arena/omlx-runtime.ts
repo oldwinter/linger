@@ -73,7 +73,10 @@ function normalizeOptionalString(value: unknown): string | undefined {
   return trimmed;
 }
 
-function readPrivateKeyFile(filePath: string): {
+function readPrivateKeyFile(
+  filePath: string,
+  confinedRoot?: PinnedParentDir,
+): {
   readonly key?: string;
   readonly dev: bigint;
   readonly ino: bigint;
@@ -90,6 +93,7 @@ function readPrivateKeyFile(filePath: string): {
       maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
       allowEmpty: false,
       label: "oMLX API key file",
+      ...(confinedRoot ? { confinedRoot } : {}),
     });
     const raw = read.content.trim();
     const identity: KeyFileStatIdentity = {
@@ -203,12 +207,16 @@ const EMPTY_KEY_FILE_IDENTITY: KeyFileStatIdentity = {
   size: -1n,
 };
 
-function readKeyFileIdentity(filePath: string): KeyFileStatIdentity {
+function readKeyFileIdentity(
+  filePath: string,
+  confinedRoot?: PinnedParentDir,
+): KeyFileStatIdentity {
   try {
     const { stat } = statConfinedRegularFileSync(filePath, {
       maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
       allowEmpty: false,
       label: "oMLX API key file",
+      ...(confinedRoot ? { confinedRoot } : {}),
     });
     return {
       dev: stat.dev,
@@ -239,6 +247,7 @@ function sameKeyFileIdentity(
 function parseDescriptorContent(
   raw: string,
   assertLoopback: (rawUrl: string) => URL,
+  pinnedParent: PinnedParentDir,
 ): {
   readonly state: LocalArenaOmlxDescriptorState;
   readonly apiKeyFile?: string;
@@ -314,7 +323,7 @@ function parseDescriptorContent(
   const apiKeyFile = normalizeOptionalString(parsed.api_key_file);
   let apiKeyFileIdentity = EMPTY_KEY_FILE_IDENTITY;
   if (!apiKey && apiKeyFile) {
-    const read = readPrivateKeyFile(apiKeyFile);
+    const read = readPrivateKeyFile(apiKeyFile, pinnedParent);
     apiKey = read.key;
     apiKeyFileIdentity = {
       dev: read.dev,
@@ -356,12 +365,12 @@ export function inspectLocalArenaOmlxDescriptor(
   const trimmed = descriptorPath?.trim() ?? "";
   if (!trimmed || hasControlChars(trimmed)) return { kind: "absent" };
   try {
-    const { content } = readConfinedRegularFileSync(trimmed, {
+    const { content, pinnedParent } = readConfinedRegularFileSync(trimmed, {
       maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
       allowEmpty: false,
       label: "oMLX descriptor",
     });
-    return parseDescriptorContent(content, assertLoopback).state;
+    return parseDescriptorContent(content, assertLoopback, pinnedParent).state;
   } catch {
     return { kind: "absent" };
   }
@@ -473,7 +482,7 @@ export class ArenaOmlxDescriptorCache {
         !this.#lastApiKeyFile ||
         this.#state.kind !== "omlx" ||
         sameKeyFileIdentity(
-          readKeyFileIdentity(this.#lastApiKeyFile),
+          readKeyFileIdentity(this.#lastApiKeyFile, pinnedParent),
           this.#lastApiKeyFileIdentity,
         );
       if (
@@ -554,7 +563,11 @@ export class ArenaOmlxDescriptorCache {
     pinnedParent: PinnedParentDir,
     now: number,
   ): LocalArenaOmlxDescriptorState {
-    const parsed = parseDescriptorContent(raw, this.#assertLoopback);
+    const parsed = parseDescriptorContent(
+      raw,
+      this.#assertLoopback,
+      pinnedParent,
+    );
     this.#state = parsed.state;
     this.#lastCheckAt = now;
     this.#lastParentCanonicalPath = pinnedParent.canonicalPath;

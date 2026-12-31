@@ -19,17 +19,20 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  appendConfinedFile,
   ConfinedFileTooLargeError,
   pinParentDir,
   pinParentDirSync,
   readConfinedRegularFile,
   readConfinedRegularFileSync,
   renameConfinedSiblingFile,
+  statConfinedRegularFileSync,
   verifyLinuxFdConfinement,
   verifyLinuxFdConfinementSync,
   verifyParentConfinement,
   verifyParentConfinementSync,
   writeConfinedFileAtomic,
+  writeConfinedFileAtomicSync,
 } from "./confined-file-io.js";
 
 const fsHooks = vi.hoisted(() => ({
@@ -401,6 +404,208 @@ describe.skipIf(process.platform === "win32")(
           readConfinedRegularFileSync(fifoPath, { maxBytes: 1024 }),
         ).toThrow(/regular file/i);
       }
+      expect(countOpenFds() - fdsBefore).toBe(0);
+    });
+
+    it("enforces confinedRoot containment for sync/async reads and stats without touching outside paths", async () => {
+      const baseDir = await makeTempDir();
+      const stateDir = path.join(baseDir, "state");
+      const nestedDir = path.join(stateDir, "sub");
+      const siblingPrefixDir = path.join(baseDir, "state-evil");
+      const outsideDir = path.join(baseDir, "outside");
+      await mkdir(nestedDir, { recursive: true });
+      await mkdir(siblingPrefixDir, { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+
+      const sameDirKey = path.join(stateDir, "omlx.key");
+      const nestedKey = path.join(nestedDir, "nested.key");
+      const siblingKey = path.join(siblingPrefixDir, "secret.key");
+      const outsideKey = path.join(outsideDir, "git-credentials");
+      await writeFile(sameDirKey, "same-dir-key\n", { mode: 0o600 });
+      await writeFile(nestedKey, "nested-dir-key\n", { mode: 0o600 });
+      await writeFile(siblingKey, "sibling-secret\n", { mode: 0o600 });
+      await writeFile(outsideKey, "outside-secret\n", { mode: 0o600 });
+
+      const symlinkSub = path.join(stateDir, "linked-sub");
+      await symlink(outsideDir, symlinkSub);
+
+      const pinnedRoot = pinParentDirSync(stateDir, "State");
+
+      // Benign: direct child and non-symlink nested child both succeed.
+      expect(
+        readConfinedRegularFileSync(sameDirKey, {
+          maxBytes: 1024,
+          confinedRoot: pinnedRoot,
+        }).content,
+      ).toBe("same-dir-key\n");
+      expect(
+        (
+          await readConfinedRegularFile(nestedKey, {
+            maxBytes: 1024,
+            confinedRoot: pinnedRoot,
+          })
+        ).content,
+      ).toBe("nested-dir-key\n");
+      expect(
+        statConfinedRegularFileSync(sameDirKey, {
+          maxBytes: 1024,
+          confinedRoot: pinnedRoot,
+        }).stat.isFile(),
+      ).toBe(true);
+
+      // Negative: outside absolute, sibling prefix spoof, .. traversal, relative, symlink subdir.
+      const rejectedPaths = [
+        outsideKey,
+        siblingKey,
+        path.join(stateDir, "..", "outside", "git-credentials"),
+        "omlx.key",
+        "../outside/git-credentials",
+        path.join(symlinkSub, "git-credentials"),
+      ];
+      for (const badPath of rejectedPaths) {
+        expect(() =>
+          readConfinedRegularFileSync(badPath, {
+            maxBytes: 1024,
+            confinedRoot: pinnedRoot,
+          }),
+        ).toThrow(/confined|symlink/i);
+        expect(() =>
+          statConfinedRegularFileSync(badPath, {
+            maxBytes: 1024,
+            confinedRoot: pinnedRoot,
+          }),
+        ).toThrow(/confined|symlink/i);
+        await expect(
+          readConfinedRegularFile(badPath, {
+            maxBytes: 1024,
+            confinedRoot: pinnedRoot,
+          }),
+        ).rejects.toThrow(/confined|symlink/i);
+      }
+    });
+
+    it("protects writeConfinedFileAtomicSync and appendConfinedFile against hardlinks, symlinks, FIFOs, and fd escapes with 0 FD leaks", async () => {
+      const baseDir = await makeTempDir();
+      const workDir = path.join(baseDir, "work");
+      const outsideDir = path.join(baseDir, "outside");
+      await mkdir(workDir, { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+
+      const victimSync = path.join(outsideDir, "victim-sync.conf");
+      const victimAppend = path.join(outsideDir, "victim-append.log");
+      await writeFile(victimSync, "SYNC_VICTIM_INTACT\n", "utf8");
+      await writeFile(victimAppend, "APPEND_VICTIM_INTACT\n", "utf8");
+
+      const hardSync = path.join(workDir, "hard-sync.json");
+      const symSync = path.join(workDir, "sym-sync.json");
+      const fifoSync = path.join(workDir, "fifo-sync.json");
+      await link(victimSync, hardSync);
+      await symlink(victimSync, symSync);
+      execFileSync("mkfifo", [fifoSync], { windowsHide: true });
+
+      const hardAppend = path.join(workDir, "hard-append.jsonl");
+      const symAppend = path.join(workDir, "sym-append.jsonl");
+      const fifoAppend = path.join(workDir, "fifo-append.jsonl");
+      await link(victimAppend, hardAppend);
+      await symlink(victimAppend, symAppend);
+      execFileSync("mkfifo", [fifoAppend], { windowsHide: true });
+
+      const fdsBefore = countOpenFds();
+
+      // Sync atomic write rejects hardlink/symlink/FIFO without modifying victims or blocking.
+      expect(() =>
+        writeConfinedFileAtomicSync(hardSync, "OVERWRITE", { label: "Sync" }),
+      ).toThrow(/hard-?link/i);
+      expect(() =>
+        writeConfinedFileAtomicSync(symSync, "OVERWRITE", { label: "Sync" }),
+      ).toThrow(/symlink/i);
+      const fifoSyncStart = performance.now();
+      expect(() =>
+        writeConfinedFileAtomicSync(fifoSync, "OVERWRITE", { label: "Sync" }),
+      ).toThrow(/regular file/i);
+      expect(performance.now() - fifoSyncStart).toBeLessThan(50);
+      expect(await readFile(victimSync, "utf8")).toBe("SYNC_VICTIM_INTACT\n");
+
+      // Benign sync atomic write creates 0o600 file and replaces cleanly.
+      const cleanSync = path.join(workDir, "clean-sync.json");
+      writeConfinedFileAtomicSync(cleanSync, '{"v":1}\n', {
+        label: "Sync",
+        fileMode: 0o600,
+      });
+      writeConfinedFileAtomicSync(cleanSync, '{"v":2}\n', {
+        label: "Sync",
+        fileMode: 0o600,
+      });
+      expect(await readFile(cleanSync, "utf8")).toBe('{"v":2}\n');
+      expect(fs.lstatSync(cleanSync).mode & 0o777).toBe(0o600);
+
+      // Async confined append rejects hardlink/symlink/FIFO/Linux fd escape without writing bytes.
+      await expect(
+        appendConfinedFile(hardAppend, "LEAK\n", { label: "Append" }),
+      ).rejects.toThrow(/hard-?link/i);
+      await expect(
+        appendConfinedFile(symAppend, "LEAK\n", { label: "Append" }),
+      ).rejects.toThrow(/symlink/i);
+      const fifoAppendStart = performance.now();
+      await expect(
+        appendConfinedFile(fifoAppend, "LEAK\n", { label: "Append" }),
+      ).rejects.toThrow(/regular file/i);
+      expect(performance.now() - fifoAppendStart).toBeLessThan(50);
+
+      // Even with a live non-blocking reader attached to the FIFO, append rejects with 0 bytes written.
+      const readerFd = fs.openSync(
+        fifoAppend,
+        fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0),
+      );
+      try {
+        await expect(
+          appendConfinedFile(fifoAppend, "LIVE_READER_SECRET_LEAK\n", {
+            label: "Append",
+          }),
+        ).rejects.toThrow(/regular file/i);
+        const probeBuf = Buffer.alloc(64);
+        let leakedBytes = 0;
+        try {
+          leakedBytes = fs.readSync(
+            readerFd,
+            probeBuf,
+            0,
+            probeBuf.length,
+            null,
+          );
+        } catch {
+          leakedBytes = 0;
+        }
+        expect(leakedBytes).toBe(0);
+      } finally {
+        fs.closeSync(readerFd);
+      }
+      expect(await readFile(victimAppend, "utf8")).toBe(
+        "APPEND_VICTIM_INTACT\n",
+      );
+
+      // Linux /proc/self/fd escape check aborts append BEFORE writing any bytes.
+      const cleanAppend = path.join(workDir, "clean-append.jsonl");
+      await writeFile(cleanAppend, "line-0\n", { mode: 0o600 });
+      await expect(
+        appendConfinedFile(cleanAppend, "SHOULD_NOT_APPEND\n", {
+          label: "Append",
+          linuxFdCheck: {
+            platform: "linux",
+            readlink: async () => "/outside/escaped.jsonl",
+          },
+        }),
+      ).rejects.toThrow(/escaped confined path/i);
+      expect(await readFile(cleanAppend, "utf8")).toBe("line-0\n");
+
+      // Benign multi-append preserves order without overwriting byte 0.
+      await appendConfinedFile(cleanAppend, "line-1\n", { label: "Append" });
+      await appendConfinedFile(cleanAppend, "line-2\n", { label: "Append" });
+      expect(await readFile(cleanAppend, "utf8")).toBe(
+        "line-0\nline-1\nline-2\n",
+      );
+      expect(fs.lstatSync(cleanAppend).mode & 0o777).toBe(0o600);
+
       expect(countOpenFds() - fdsBefore).toBe(0);
     });
   },
