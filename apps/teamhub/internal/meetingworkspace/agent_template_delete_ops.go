@@ -126,6 +126,27 @@ WHERE tenant_id = $1
   AND owner_actor_id = $2
 FOR UPDATE`
 
+	resetExactDefaultTemplateFromPreferencesSQL = `UPDATE public.meeting_workspace_preferences
+SET default_template_id = 'auto',
+    favorite_template_ids = COALESCE(
+        (
+            SELECT jsonb_agg(elem)
+            FROM jsonb_array_elements(favorite_template_ids) AS elem
+            WHERE elem #>> '{}' <> $3
+        ),
+        '[]'::jsonb
+    ),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND default_template_id = $3`
+
+	countRemainingPreferencesDefaultForTemplateSQL = `SELECT count(*)
+FROM public.meeting_workspace_preferences
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND default_template_id = $3`
+
 	listSeriesRefsForTemplateForUpdateSQL = `SELECT calendar_series_id, length_mode
 FROM public.meeting_series_template_defaults
 WHERE tenant_id = $1
@@ -389,7 +410,15 @@ func (s *Service) DeleteTemplateAgent(
 			return &VersionConflictError{CurrentStateVersion: liveVersion}
 		}
 
-		// 2. Lock meeting_workspace_preferences FOR UPDATE (if row exists).
+		// 2. Lock meeting_workspace_preferences FOR UPDATE if a row exists.
+		// When the owner has never saved preferences (pgx.ErrNoRows), we
+		// intentionally avoid inserting a spurious preferences row: every
+		// meeting_workspace_preferences writer (v0/Agent UpdatePreferences,
+		// SetTemplateFavorite, UpsertSpeaker, DeleteTemplate*) acquires the
+		// same cross-replica PreferencesLockKey advisory xact lock first, AND
+		// v0/Agent UpdatePreferences additionally lock custom templates
+		// FOR SHARE before writing, so no concurrent writer can insert a row
+		// referencing templateID while this transaction holds both locks.
 		var prefLocked int
 		if err := tx.QueryRow(ctx, lockPreferencesForUpdateSQL, tenantID, ownerActorID).Scan(&prefLocked); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("lock preferences for delete TOCTOU: %w", err)
@@ -426,12 +455,26 @@ func (s *Service) DeleteTemplateAgent(
 		} else if err != nil {
 			return fmt.Errorf("delete custom template: %w", err)
 		}
-		if err := q.ResetDeletedTemplateFromPreferences(ctx, store.ResetDeletedTemplateFromPreferencesParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			TemplateID:   templateID,
-		}); err != nil {
-			return fmt.Errorf("clean template from preferences: %w", err)
+		// Belt-and-suspenders: reset meeting_workspace_preferences ONLY when
+		// the approved cascade digest bound default_in_preferences=true, verify
+		// RowsAffected == 1, and always assert zero remaining preferences rows
+		// referencing templateID before commit (so an absent preferences row is
+		// never created and an unbound default can never be silently cleared).
+		if isDefault {
+			tag, err := tx.Exec(ctx, resetExactDefaultTemplateFromPreferencesSQL, tenantID, ownerActorID, templateID)
+			if err != nil {
+				return fmt.Errorf("clean template from preferences: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return &VersionConflictError{CurrentStateVersion: liveVersion}
+			}
+		}
+		var remainingPrefs int64
+		if err := tx.QueryRow(ctx, countRemainingPreferencesDefaultForTemplateSQL, tenantID, ownerActorID, templateID).Scan(&remainingPrefs); err != nil {
+			return fmt.Errorf("verify remaining preferences for template: %w", err)
+		}
+		if remainingPrefs != 0 {
+			return &VersionConflictError{CurrentStateVersion: liveVersion}
 		}
 
 		// Belt-and-suspenders: delete ONLY the exact locked series default IDs

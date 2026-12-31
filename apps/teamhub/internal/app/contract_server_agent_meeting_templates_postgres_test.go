@@ -999,3 +999,197 @@ func TestAgentMeetingTemplatesPostgresConcurrentV0WritersSerialization(t *testin
 		t.Fatal("v0 PutSeriesDefault did not finish after PreferencesLockKey release")
 	}
 }
+
+func TestAgentMeetingTemplatesPostgresAbsentPreferencesRowReproAndRace(t *testing.T) {
+	t.Parallel()
+
+	f := newTemplatesPGFixture(t, "abspref")
+	ctx := t.Context()
+
+	countPrefsRows := func() int64 {
+		t.Helper()
+		var n int64
+		if err := f.pool.QueryRow(ctx,
+			`SELECT COUNT(*) FROM public.meeting_workspace_preferences WHERE tenant_id = $1 AND owner_actor_id = $2`,
+			f.actor1.tenantID, f.actor1.humanActorID,
+		).Scan(&n); err != nil {
+			t.Fatalf("count meeting_workspace_preferences: %v", err)
+		}
+		return n
+	}
+
+	// Part A (Sequential repro with 0 rows initially in meeting_workspace_preferences):
+	// Owner has never saved preferences -> create Tier C delete card (default_in_preferences=false) ->
+	// v0 UpdatePreferences inserts the first preferences row pointing default_template_id to the template ->
+	// Sponsor approval MUST fail closed with state_conflict, preserving both the template and default_template_id.
+	if got := countPrefsRows(); got != 0 {
+		t.Fatalf("expected 0 initial preferences rows for fresh owner, got %d", got)
+	}
+	wCreate := doAgentMeetingRequest(f.handler, http.MethodPost, "/api/agent/v1/meetings/templates", "th_agent_tpl_pg_a1",
+		`{"slug":"absent_pref_seq","name_en":"Absent Pref Seq"}`, nil)
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("create absent_pref_seq = %d %s", wCreate.Code, wCreate.Body.String())
+	}
+	var tplSeq teamhubagentapi.AgentMeetingSummaryTemplate
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &tplSeq); err != nil {
+		t.Fatal(err)
+	}
+	if got := countPrefsRows(); got != 0 {
+		t.Fatalf("expected 0 preferences rows after create, got %d", got)
+	}
+
+	wDelCard := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplSeq.Id, "th_agent_tpl_pg_a1",
+		`{"expected_state_version":"`+tplSeq.StateVersion+`","rationale":"Delete before owner saves preferences","operation_id":"op_absent_pref_seq"}`, nil)
+	if wDelCard.Code != http.StatusOK {
+		t.Fatalf("delete card = %d %s", wDelCard.Code, wDelCard.Body.String())
+	}
+	pendingSeq := decodePendingConfirmation(t, wDelCard.Body.Bytes())
+	if got := countPrefsRows(); got != 0 {
+		t.Fatalf("expected 0 preferences rows after opening delete card, got %d", got)
+	}
+
+	tplSeqID := tplSeq.Id
+	if _, err := f.mw.UpdatePreferences(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.UpdatePreferencesInput{
+		DefaultTemplateID: &tplSeqID,
+	}); err != nil {
+		t.Fatalf("v0 UpdatePreferences first insert: %v", err)
+	}
+	if got := countPrefsRows(); got != 1 {
+		t.Fatalf("expected 1 preferences row after first v0 UpdatePreferences, got %d", got)
+	}
+
+	if _, err := f.typedCards.DecideDecision(ctx, f.actor1.accountID, pendingSeq.ApprovalRequestID, typedcard.DecisionAnswerCommand{
+		ExpectedVersion: 1,
+		Decision:        "approve",
+	}); err != nil {
+		t.Fatalf("DecideDecision(approve absent pref drift): %v", err)
+	}
+	if _, err := f.typedCards.RunDecision(ctx, pendingSeq.ApprovalRequestID); err != nil {
+		t.Fatalf("RunDecision(approve absent pref drift): %v", err)
+	}
+	statusSeq, resSeq := f.readDecisionStatusAndResult(t, pendingSeq.ApprovalRequestID)
+	if statusSeq != "failed" || !strings.Contains(resSeq, "state_conflict") {
+		t.Fatalf("expected failed state_conflict on absent-pref drift, got status=%q result=%s", statusSeq, resSeq)
+	}
+	if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplSeq.Id); err != nil {
+		t.Fatalf("template was unexpectedly deleted after absent-pref drift conflict: %v", err)
+	}
+	prefsAfterSeq, err := f.mw.GetPreferencesAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID)
+	if err != nil || prefsAfterSeq.DefaultTemplateID != tplSeq.Id {
+		t.Fatalf("default_template_id must remain %q after conflict, got prefs=%+v err=%v", tplSeq.Id, prefsAfterSeq, err)
+	}
+
+	// Part B (Concurrent repro with 0 rows initially in meeting_workspace_preferences):
+	// 12 rounds racing first-ever v0 UpdatePreferences(default_template_id = tpl.ID) against DeleteTemplateAgent.
+	// Every round MUST linearize cleanly with zero silent resets and zero spurious preferences rows.
+	var prefFirstCount, delFirstCount int
+	for i := range 12 {
+		if _, err := f.pool.Exec(ctx,
+			`DELETE FROM public.meeting_workspace_preferences WHERE tenant_id = $1 AND owner_actor_id = $2`,
+			f.actor1.tenantID, f.actor1.humanActorID,
+		); err != nil {
+			t.Fatalf("round %d clear preferences: %v", i, err)
+		}
+		if got := countPrefsRows(); got != 0 {
+			t.Fatalf("round %d expected 0 preferences rows before race, got %d", i, got)
+		}
+
+		tpl, err := f.mw.CreateTemplate(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.CreateTemplateInput{
+			Slug:   fmt.Sprintf("absent_pref_race_%d", i),
+			NameEn: fmt.Sprintf("Absent Pref Race %d", i),
+		})
+		if err != nil {
+			t.Fatalf("round %d CreateTemplate: %v", i, err)
+		}
+		insp, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID)
+		if err != nil || insp.IsDefaultInPreferences {
+			t.Fatalf("round %d InspectTemplateAgent: insp=%+v err=%v", i, insp, err)
+		}
+
+		start := make(chan struct{})
+		var (
+			prefErr error
+			delRes  meetingworkspace.TemplateDeleteResult
+			delErr  error
+			wg      sync.WaitGroup
+		)
+		tplIDCopy := tpl.ID
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, prefErr = f.mw.UpdatePreferences(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.UpdatePreferencesInput{
+				DefaultTemplateID: &tplIDCopy,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			delRes, delErr = f.mw.DeleteTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID, insp.StateVersion, insp.CascadeDigest)
+		}()
+		close(start)
+		wg.Wait()
+
+		switch {
+		case prefErr == nil && errors.Is(delErr, meetingworkspace.ErrVersionConflict):
+			prefFirstCount++
+			if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID); err != nil {
+				t.Fatalf("round %d: template deleted despite ErrVersionConflict: %v", i, err)
+			}
+			if got := countPrefsRows(); got != 1 {
+				t.Fatalf("round %d: expected 1 preferences row when UpdatePreferences won, got %d", i, got)
+			}
+			prefsAfter, err := f.mw.GetPreferencesAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID)
+			if err != nil || prefsAfter.DefaultTemplateID != tpl.ID {
+				t.Fatalf("round %d: default_template_id lost after conflict: prefs=%+v err=%v", i, prefsAfter, err)
+			}
+		case delErr == nil && errors.Is(prefErr, meetingworkspace.ErrInvalidInput):
+			delFirstCount++
+			if delRes.DefaultReset || delRes.SeriesDefaultsRemoved != 0 || delRes.SummaryConfigsReset != 0 {
+				t.Fatalf("round %d: unexpected cascade counts when delete won first: %+v", i, delRes)
+			}
+			if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID); !errors.Is(err, meetingworkspace.ErrNotFound) {
+				t.Fatalf("round %d: deleted template still exists: err=%v", i, err)
+			}
+			if got := countPrefsRows(); got != 0 {
+				t.Fatalf("round %d: delete must not create a spurious preferences row and failed UpdatePreferences must not persist one, got %d rows", i, got)
+			}
+		default:
+			t.Fatalf("round %d: non-linearizable absent-pref race outcome prefErr=%v delErr=%v delRes=%+v", i, prefErr, delErr, delRes)
+		}
+	}
+	t.Logf("absent-pref race linearizations across 12 rounds: prefFirst=%d delFirst=%d", prefFirstCount, delFirstCount)
+
+	// Part C: Deleting a non-default template when a preferences row ALREADY exists
+	// must NOT execute an unnecessary UPDATE or mutate preferences updated_at / state_version.
+	autoID := "auto"
+	seededPrefs, err := f.mw.UpdatePreferences(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.UpdatePreferencesInput{
+		DefaultTemplateID: &autoID,
+	})
+	if err != nil {
+		t.Fatalf("seed existing auto preferences: %v", err)
+	}
+	beforePrefVer := meetingworkspace.PreferencesStateVersion(seededPrefs)
+	tplOther, err := f.mw.CreateTemplate(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.CreateTemplateInput{
+		Slug:   "absent_pref_unrelated",
+		NameEn: "Unrelated Template",
+	})
+	if err != nil {
+		t.Fatalf("create unrelated template: %v", err)
+	}
+	inspOther, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplOther.ID)
+	if err != nil || inspOther.IsDefaultInPreferences {
+		t.Fatalf("inspect unrelated template: insp=%+v err=%v", inspOther, err)
+	}
+	delOther, err := f.mw.DeleteTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplOther.ID, inspOther.StateVersion, inspOther.CascadeDigest)
+	if err != nil || delOther.DefaultReset {
+		t.Fatalf("delete unrelated template: res=%+v err=%v", delOther, err)
+	}
+	afterPrefs, err := f.mw.GetPreferencesAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID)
+	if err != nil {
+		t.Fatalf("read preferences after unrelated delete: %v", err)
+	}
+	if afterVer := meetingworkspace.PreferencesStateVersion(afterPrefs); afterVer != beforePrefVer {
+		t.Fatalf("non-default delete unexpectedly mutated preferences state_version: before=%s after=%s", beforePrefVer, afterVer)
+	}
+}
