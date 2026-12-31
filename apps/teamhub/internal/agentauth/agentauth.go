@@ -505,7 +505,11 @@ func userArtifactOwnerAction(action string) bool {
 		"library_docs_search", "library_storage_summary", "library_trash_list",
 		"library_trash_move", "library_trash_restore", "library_trash_purge",
 		"meetings_memo_get", "meetings_memo_set", "meetings_transcript_get", "meetings_transcript_edit",
-		"meetings_speaker_set", "meetings_speaker_delete", "meetings_hide":
+		"meetings_speaker_set", "meetings_speaker_delete", "meetings_hide",
+		"meetings_preferences_get", "meetings_preferences_set",
+		"meetings_templates_list", "meetings_templates_create", "meetings_templates_update",
+		"meetings_templates_delete", "meetings_templates_favorite",
+		"meetings_series_defaults_set", "meetings_series_defaults_delete":
 		return true
 	}
 	return false

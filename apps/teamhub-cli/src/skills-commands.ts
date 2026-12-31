@@ -61,6 +61,18 @@ const MCP_META_TOOL_NAMES = new Set([
   "invoke_capability",
 ]);
 
+const MEETING_TEMPLATE_PREF_COMMANDS = [
+  "meetings preferences get",
+  "meetings preferences set",
+  "meetings series-defaults delete",
+  "meetings series-defaults set",
+  "meetings templates create",
+  "meetings templates delete",
+  "meetings templates favorite",
+  "meetings templates list",
+  "meetings templates update",
+] as const;
+
 /**
  * Commands blocked inside a Task Context by `TaskContextAllowed: false` in
  * `apps/teamhub/internal/agentauth/action_policy.go` (in addition to commands
@@ -98,6 +110,7 @@ const TASK_CONTEXT_BLOCKED_COMMANDS = new Set([
   "meetings hide",
   "meetings memo get",
   "meetings memo set",
+  ...MEETING_TEMPLATE_PREF_COMMANDS,
   "meetings speakers delete",
   "meetings speakers set",
   "meetings transcript edit",
@@ -414,6 +427,7 @@ const ANOTHERME_ONLY_COMMANDS = new Set([
   "meetings hide",
   "meetings memo get",
   "meetings memo set",
+  ...MEETING_TEMPLATE_PREF_COMMANDS,
   "meetings speakers delete",
   "meetings speakers set",
   "meetings transcript edit",
@@ -528,6 +542,7 @@ const HUMAN_OWNER_REQUIRED_COMMANDS = new Set([
   "meetings hide",
   "meetings memo get",
   "meetings memo set",
+  ...MEETING_TEMPLATE_PREF_COMMANDS,
   "meetings regenerate",
   "meetings speakers delete",
   "meetings speakers set",

@@ -1894,7 +1894,7 @@ func templateFromRow(row store.MeetingSummaryTemplate) (Template, error) {
 	if vars == nil {
 		vars = []string{}
 	}
-	return Template{
+	tpl := Template{
 		ID:         row.ID,
 		Slug:       row.Slug,
 		IsBuiltin:  false,
@@ -1911,7 +1911,16 @@ func templateFromRow(row store.MeetingSummaryTemplate) (Template, error) {
 		PromptInstructions: row.PromptInstructions,
 		AllowedVariables:   vars,
 		DefaultLengthMode:  LengthMode(row.DefaultLengthMode),
-	}, nil
+	}
+	if row.CreatedAt.Valid {
+		ts := row.CreatedAt.Time.UTC()
+		tpl.CreatedAt = &ts
+	}
+	if row.UpdatedAt.Valid {
+		ts := row.UpdatedAt.Time.UTC()
+		tpl.UpdatedAt = &ts
+	}
+	return tpl, nil
 }
 
 func quickNotesFallbackSummary(raw []byte) (title string, summary string) {

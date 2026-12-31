@@ -73,10 +73,13 @@ func isAgentMeetingWorkspacePath(path string) bool {
 		"/api/agent/v1/meetings/transcript/edits",
 		"/api/agent/v1/meetings/speakers/set",
 		"/api/agent/v1/meetings/speakers/delete",
-		"/api/agent/v1/meetings/hide":
+		"/api/agent/v1/meetings/hide",
+		"/api/agent/v1/meetings/preferences",
+		"/api/agent/v1/meetings/templates":
 		return true
 	default:
-		return false
+		return strings.HasPrefix(path, "/api/agent/v1/meetings/templates/") ||
+			strings.HasPrefix(path, "/api/agent/v1/meetings/series-defaults/")
 	}
 }
 

@@ -271,6 +271,7 @@ type App struct {
 	agentLibraryGallery               agentLibraryGalleryService
 	agentLibraryDocs                  agentLibraryDocsService
 	agentMeetingWorkspace             agentMeetingWorkspaceService
+	agentMeetingTemplates             agentMeetingTemplatesService
 	agentWikiMemory                   agentWikiMemoryService
 	agentStudio                       agentStudioService
 	agentLifeAlchemy                  agentLifeAlchemyService
@@ -707,6 +708,7 @@ func (a *App) initCore(cfg config.Config, deps Deps, pool *pgxpool.Pool, signing
 	a.registerLibraryGalleryCliActionHandlers()
 	a.registerLibraryTrashCliActionHandlers()
 	a.registerMeetingWorkspaceCliActionHandlers()
+	a.registerMeetingTemplateCliActionHandlers()
 	a.registerWidgetCliActionHandlers()
 	a.registerBriefingCliActionHandlers()
 	a.localHealthOrchestrator = a.newLocalHealthOrchestrator()

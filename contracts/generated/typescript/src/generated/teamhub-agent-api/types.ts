@@ -428,6 +428,101 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/meetings/preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the bound Human owner's Meeting Workspace preferences. */
+    get: operations["getAgentMeetingPreferences"];
+    /** Update the bound Human owner's Meeting Workspace preferences with optimistic-concurrency and dry-run support. */
+    put: operations["updateAgentMeetingPreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/templates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List the 6 bilingual built-in summary templates, owner custom templates, and recurring series defaults. */
+    get: operations["listAgentMeetingTemplates"];
+    put?: never;
+    /** Create an owner-scoped custom meeting summary template with variable allowlist and dry-run support. */
+    post: operations["createAgentMeetingTemplate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/templates/{templateId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Request Sponsor confirmation to permanently delete an owner-scoped custom summary template (Tier C). */
+    delete: operations["deleteAgentMeetingTemplate"];
+    options?: never;
+    head?: never;
+    /** Update an owner-scoped custom summary template (built-in templates are immutable and return 403). */
+    patch: operations["updateAgentMeetingTemplate"];
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/templates/{templateId}/favorite": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Pin or unpin any built-in or owner-scoped custom summary template as a favorite. */
+    put: operations["setAgentMeetingTemplateFavorite"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/series-defaults/{calendarSeriesId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Set the default summary template and length mode for a recurring calendar series. */
+    put: operations["setAgentMeetingSeriesDefault"];
+    post?: never;
+    /** Remove the default summary template override for a recurring calendar series. */
+    delete: operations["deleteAgentMeetingSeriesDefault"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/personal-profile/query": {
     parameters: {
       query?: never;
@@ -5730,6 +5825,168 @@ export interface components {
     };
     AgentMeetingHideResponse:
       | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
+    /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    AgentMeetingSummaryLengthMode: "concise" | "standard" | "detailed";
+    AgentMeetingAutoFormatPreference: {
+      instructions: string;
+      variables: string[];
+    };
+    AgentMeetingWorkspacePreferences: {
+      auto_summarize_meetings: boolean;
+      default_template_id: string;
+      default_length_mode: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      auto_format_preference: components["schemas"]["AgentMeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["AgentMeetingSelfSpeakerProfile"];
+      allowed_template_variables: string[];
+      updated_at?: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mpref1:...) for optimistic-concurrency updates. */
+      state_version: string;
+    };
+    AgentMeetingWorkspacePreferencesUpdateRequest: {
+      auto_summarize_meetings?: boolean;
+      default_template_id?: string;
+      default_length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      auto_format_preference?: components["schemas"]["AgentMeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["AgentMeetingSelfSpeakerProfile"];
+      /** @description When true (mutually exclusive with self_speaker_profile), clears the stored self speaker profile. */
+      clear_self_speaker_profile?: boolean;
+      /** @description When true, authorizes and returns a canonical dry-run plan without mutating preferences. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mpref1:...) from a prior read or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingWorkspacePreferencesUpdateResponse:
+      | components["schemas"]["AgentMeetingWorkspacePreferences"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingLocalizedText: {
+      en: string;
+      zh_cn: string;
+    };
+    AgentMeetingSummaryTemplateSection: {
+      key: string;
+      heading_en: string;
+      heading_zh_cn?: string;
+      guidance?: string;
+    };
+    AgentMeetingSummaryTemplate: {
+      id: string;
+      slug: string;
+      is_builtin: boolean;
+      is_favorite: boolean;
+      name: components["schemas"]["AgentMeetingLocalizedText"];
+      description: components["schemas"]["AgentMeetingLocalizedText"];
+      sections: components["schemas"]["AgentMeetingSummaryTemplateSection"][];
+      prompt_instructions: string;
+      allowed_variables: string[];
+      default_length_mode: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      created_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mtpl1:...) for optimistic-concurrency updates and deletion. */
+      state_version: string;
+    };
+    AgentMeetingSeriesTemplateDefault: {
+      calendar_series_id: string;
+      template_id: string;
+      length_mode: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      updated_at: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mser1:...) for optimistic-concurrency series default updates. */
+      state_version: string;
+    };
+    AgentMeetingSummaryTemplateListResponse: {
+      items: components["schemas"]["AgentMeetingSummaryTemplate"][];
+      series_defaults: components["schemas"]["AgentMeetingSeriesTemplateDefault"][];
+      allowed_template_variables: string[];
+      /** @description Deterministic state version digest across templates and recurring series defaults. */
+      state_version: string;
+    };
+    AgentMeetingSummaryTemplateCreateRequest: {
+      slug: string;
+      name_en: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["AgentMeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+      /** @description When true, authorizes and validates the template without persisting it. */
+      dry_run?: boolean;
+      /** @description Optional slug state version token (mtplslug1:...) from a prior dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateDeleteRequest: {
+      rationale?: string;
+      /** @description When true, computes the deletion preview and expected_state_version without creating a confirmation card. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mtpl1:...) from a prior list or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSummaryTemplateUpdateRequest: {
+      name_en?: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["AgentMeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+      /** @description When true, authorizes and previews the template patch without modifying stored state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mtpl1:...) from a prior read or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateUpdateResponse:
+      | components["schemas"]["AgentMeetingSummaryTemplate"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSummaryTemplateFavoriteRequest: {
+      is_favorite: boolean;
+      /** @description When true, authorizes and previews the favorite toggle without mutating state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mtpl1:...) from a prior list or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateFavoriteResponse:
+      | components["schemas"]["AgentMeetingSummaryTemplate"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSeriesDefaultSetRequest: {
+      template_id: string;
+      length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      /** @description When true, validates the template reference and previews the series default without mutating state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mser1:...) for this recurring series default. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSeriesDefaultSetResponse:
+      | components["schemas"]["AgentMeetingSeriesTemplateDefault"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSeriesDefaultDeleteRequest: {
+      /** @description When true, previews removal of the recurring series default without mutating state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mser1:...) for this recurring series default. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSeriesDefaultDeleteResult: {
+      calendar_series_id: string;
+      deleted: boolean;
+    };
+    AgentMeetingSeriesDefaultDeleteResponse:
+      | components["schemas"]["AgentMeetingSeriesDefaultDeleteResult"]
       | components["schemas"]["AgentDryRunPlan"];
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;
@@ -13140,6 +13397,298 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentMeetingHideResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentMeetingPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current owner-scoped Meeting Workspace preferences and state version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingWorkspacePreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentMeetingPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingWorkspacePreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Meeting Workspace preferences or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingWorkspacePreferencesUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentMeetingTemplates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped meeting summary templates and recurring calendar series defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentMeetingTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentDryRunPlan"];
+        };
+      };
+      /** @description Created owner-scoped custom meeting summary template. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentMeetingTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentMeetingTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated custom summary template or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentMeetingTemplateFavorite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateFavoriteRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated template favorite state or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateFavoriteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentMeetingSeriesDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSeriesDefaultSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved recurring series default or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSeriesDefaultSetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentMeetingSeriesDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSeriesDefaultDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Series default removal result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSeriesDefaultDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

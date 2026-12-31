@@ -1066,6 +1066,90 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "meetings_hide",
     });
 
+    // Anarlog Meeting Workspace Slice 2 parity (P0-5b: 9 endpoints mapped — 2 Tier A, 6 Tier B, 1 Tier C).
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/me/meetings/preferences"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["meetings", "preferences", "get"],
+      server_action: "meetings_preferences_get",
+    });
+    expect(
+      byKey.get("PUT /v0/tenants/{tenantId}/me/meetings/preferences"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "preferences", "set"],
+      server_action: "meetings_preferences_set",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/me/meetings/templates"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["meetings", "templates", "list"],
+      server_action: "meetings_templates_list",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/me/meetings/templates"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "templates", "create"],
+      server_action: "meetings_templates_create",
+    });
+    expect(
+      byKey.get(
+        "PATCH /v0/tenants/{tenantId}/me/meetings/templates/{templateId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "templates", "update"],
+      server_action: "meetings_templates_update",
+    });
+    expect(
+      byKey.get(
+        "DELETE /v0/tenants/{tenantId}/me/meetings/templates/{templateId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["meetings", "templates", "delete"],
+      server_action: "meetings_templates_delete",
+    });
+    expect(
+      byKey.get(
+        "PUT /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "templates", "favorite"],
+      server_action: "meetings_templates_favorite",
+    });
+    expect(
+      byKey.get(
+        "PUT /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "series-defaults", "set"],
+      server_action: "meetings_series_defaults_set",
+    });
+    expect(
+      byKey.get(
+        "DELETE /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "series-defaults", "delete"],
+      server_action: "meetings_series_defaults_delete",
+    });
+
     // Library Full-Text Search, Cloud Storage Summary, and Trash parity (P0-4).
     expect(byKey.get("GET /v0/library/documents/search")).toMatchObject({
       status: "mapped",

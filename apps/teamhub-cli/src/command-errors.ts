@@ -308,6 +308,8 @@ function safeWaitApprovalSuggestedCommand(
 }
 
 const GALLERY_OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+const MEETING_TEMPLATE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
+const MEETING_SERIES_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,255}$/u;
 const MEETING_SPEAKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,255}$/u;
 const GALLERY_VALID_ORIGINS = new Set(["all", "generated", "uploaded"]);
@@ -495,6 +497,59 @@ function buildVersionConflictDryRunSuggestion(
     return sanitizeSuggestedCommand(
       `teamhub meetings hide ${captureId} --dry-run --json`,
     );
+  }
+  if (command === "meetings preferences set") {
+    return sanitizeSuggestedCommand("teamhub meetings preferences get --json");
+  }
+  if (
+    command === "meetings templates create" ||
+    command === "meetings templates update" ||
+    command === "meetings series-defaults set"
+  ) {
+    return sanitizeSuggestedCommand("teamhub meetings templates list --json");
+  }
+  if (command === "meetings templates delete") {
+    const templateId =
+      typeof input?.template_id === "string" ? input.template_id : undefined;
+    if (!templateId || !MEETING_TEMPLATE_ID_RE.test(templateId)) {
+      return sanitizeSuggestedCommand("teamhub meetings templates list --json");
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings templates delete ${templateId} --dry-run --json`,
+    );
+  }
+  if (command === "meetings templates favorite") {
+    const templateId =
+      typeof input?.template_id === "string" ? input.template_id : undefined;
+    const flag =
+      input?.is_favorite === true
+        ? "--favorite"
+        : input?.is_favorite === false
+          ? "--no-favorite"
+          : undefined;
+    if (!templateId || !MEETING_TEMPLATE_ID_RE.test(templateId) || !flag) {
+      return sanitizeSuggestedCommand("teamhub meetings templates list --json");
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings templates favorite ${templateId} ${flag} --dry-run --json`,
+    );
+  }
+  if (command === "meetings series-defaults delete") {
+    const seriesId =
+      typeof input?.calendar_series_id === "string"
+        ? input.calendar_series_id
+        : undefined;
+    if (
+      !seriesId ||
+      seriesId.includes("..") ||
+      !MEETING_SERIES_ID_RE.test(seriesId)
+    ) {
+      return sanitizeSuggestedCommand("teamhub meetings templates list --json");
+    }
+    const candidate = `teamhub meetings series-defaults delete ${seriesId} --dry-run --json`;
+    return candidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
+      ? sanitizeSuggestedCommand(candidate)
+      : sanitizeSuggestedCommand("teamhub meetings templates list --json");
   }
   if (command === "docs trash move") {
     const ids = Array.isArray(input?.document_ids)

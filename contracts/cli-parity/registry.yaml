@@ -3672,65 +3672,110 @@ operations:
     path: /v0/tenants/{tenantId}/me/meetings/preferences
     operation_id: getMeetingWorkspacePreferences
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace preferences UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - preferences
+      - get
+    server_action: meetings_preferences_get
+    notes: Reads the bound Human owner's Meeting Workspace preferences (auto-summarize, default template/length, Auto format, and self speaker profile) with state_version.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/preferences
     operation_id: updateMeetingWorkspacePreferences
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace preferences UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - preferences
+      - set
+    server_action: meetings_preferences_set
+    notes: Updates the bound Human owner's Meeting Workspace preferences with --dry-run, --expected-version TOCTOU checks, and --operation-id idempotency.
   - method: GET
     path: /v0/tenants/{tenantId}/me/meetings/templates
     operation_id: listMeetingSummaryTemplates
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace summary templates UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - templates
+      - list
+    server_action: meetings_templates_list
+    notes: Lists built-in bilingual summary templates, custom owner templates, and recurring calendar series defaults with deterministic state_version tokens.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/templates
     operation_id: createMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template creation UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - create
+    server_action: meetings_templates_create
+    notes: Creates an owner-scoped custom meeting summary template with allowlisted variable validation, --dry-run, --expected-version, and --operation-id.
   - method: PATCH
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
     operation_id: updateMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template update UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - update
+    server_action: meetings_templates_update
+    notes: Updates an owner-scoped custom meeting summary template (built-in templates immutable) with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
     operation_id: deleteMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template deletion UI endpoint.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - meetings
+      - templates
+      - delete
+    server_action: meetings_templates_delete
+    notes: Requests Sponsor cli_action_confirmation (meetings.templates.delete, exit code 6) to permanently delete a custom summary template with TOCTOU verification and cascading reference cleanup.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite
     operation_id: setMeetingSummaryTemplateFavorite
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace template pin/favorite UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - favorite
+    server_action: meetings_templates_favorite
+    notes: Pins or unpins a built-in or custom meeting summary template as favorite with --dry-run, --expected-version, and --operation-id.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
     operation_id: putMeetingSeriesTemplateDefault
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - series-defaults
+      - set
+    server_action: meetings_series_defaults_set
+    notes: Sets the default summary template and optional length mode for a recurring calendar series with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
     operation_id: deleteMeetingSeriesTemplateDefault
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - series-defaults
+      - delete
+    server_action: meetings_series_defaults_delete
+    notes: Removes a recurring calendar series default summary template override with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}
     operation_id: hideMeeting

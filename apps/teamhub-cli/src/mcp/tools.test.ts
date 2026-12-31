@@ -2125,4 +2125,173 @@ describe("MCP progressive discovery and governed invocation", () => {
       { document_ids: ["doc_2"], operation_id: expect.any(String) },
     ]);
   });
+
+  it("P0-5b: supports Meeting Workspace templates, preferences, and series-defaults via MCP object args and enforces input-schema-guard", async () => {
+    const received: Array<{
+      method: string;
+      url: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const method =
+          input instanceof Request ? input.method : (init?.method ?? "GET");
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+        received.push({ method, url: urlText, body });
+        if (
+          urlText.endsWith("/api/agent/v1/meetings/templates") &&
+          method === "POST"
+        ) {
+          return Response.json(
+            {
+              id: "mstpl_mcp_1",
+              slug: body.slug,
+              is_builtin: false,
+              is_favorite: false,
+              name: { en: body.name_en, zh_cn: "" },
+              description: { en: "", zh_cn: "" },
+              sections: body.sections ?? [],
+              prompt_instructions: "",
+              allowed_variables: body.allowed_variables ?? [],
+              default_length_mode: "concise",
+              state_version: "mtpl1:mstpl_mcp_1:0123456789abcdef",
+            },
+            { status: 201 },
+          );
+        }
+        if (
+          urlText.endsWith(
+            "/api/agent/v1/meetings/templates/one_on_one/favorite",
+          )
+        ) {
+          return Response.json({
+            id: "one_on_one",
+            slug: "one_on_one",
+            is_builtin: true,
+            is_favorite: body.is_favorite === true,
+            name: { en: "1:1", zh_cn: "" },
+            description: { en: "", zh_cn: "" },
+            sections: [],
+            prompt_instructions: "",
+            allowed_variables: [],
+            default_length_mode: "standard",
+            state_version: "mtpl1:one_on_one:fedcba9876543210",
+          });
+        }
+        if (
+          urlText.endsWith("/api/agent/v1/meetings/templates/mstpl_mcp_1") &&
+          method === "DELETE"
+        ) {
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_tpl_del_1",
+            room_id: "room_one",
+            message_id: "msg_mcp_tpl_del_1",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "meetings.templates.delete",
+            action_summary: "Permanently delete custom template mstpl_mcp_1",
+          });
+        }
+        throw new Error(`Unexpected URL: ${method} ${urlText}`);
+      },
+    );
+
+    // 1. Guard rejects boolean=false and conflicting/missing favorite selectors before any HTTP call.
+    const invalidCalls: ReadonlyArray<{
+      command: string;
+      args: Record<string, unknown>;
+    }> = [
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", favorite: false },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", no_favorite: false },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", favorite: true, no_favorite: true },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one" },
+      },
+      {
+        command: "meetings preferences set",
+        args: { auto_summarize: false },
+      },
+      {
+        command: "meetings preferences set",
+        args: { clear_self_speaker_profile: false },
+      },
+    ];
+    for (let i = 0; i < invalidCalls.length; i += 1) {
+      const item = invalidCalls[i]!;
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 500 + i,
+          method: "tools/call",
+          params: {
+            name: "invoke_capability",
+            arguments: item,
+          },
+        }),
+      )) as { error?: { code: number; message: string } };
+      expect(raw.error?.code, JSON.stringify(item)).toBe(
+        JSONRPC_ERROR.INVALID_PARAMS,
+      );
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // 2. Object args with `sections_json` array of objects and `allowed_variables` array convert cleanly.
+    const created = await callTool("invoke_capability", {
+      command: "meetings templates create",
+      args: {
+        slug: "mcp_sync",
+        name_en: "MCP Sync",
+        sections_json: [{ key: "decisions", heading_en: "Decisions" }],
+        allowed_variables: ["meeting_title", "attendees"],
+        default_length: "concise",
+      },
+    });
+    expect(created.isError).toBe(false);
+    expect(received[0]?.body).toMatchObject({
+      slug: "mcp_sync",
+      name_en: "MCP Sync",
+      sections: [{ key: "decisions", heading_en: "Decisions" }],
+      allowed_variables: ["meeting_title", "attendees"],
+      default_length_mode: "concise",
+    });
+
+    // 3. Valid `meetings templates favorite` with `no_favorite: true` passes guard and sends `is_favorite: false`.
+    const unpinned = await callTool("invoke_capability", {
+      command: "meetings templates favorite",
+      args: { template_id: "one_on_one", no_favorite: true },
+    });
+    expect(unpinned.isError).toBe(false);
+    expect(received[1]?.body).toMatchObject({ is_favorite: false });
+
+    // 4. Tier C `meetings templates delete` maps exit-code 6 to MCP `approval_required` receipt.
+    const delCard = await callTool("invoke_capability", {
+      command: "meetings templates delete",
+      args: { template_id: "mstpl_mcp_1", rationale: "Retired" },
+    });
+    expect(delCard.isError).toBe(false);
+    expect(delCard.parsed).toMatchObject({
+      status: "approval_required",
+      exit_code: 6,
+      request_id: "dec_mcp_tpl_del_1",
+      action: "meetings.templates.delete",
+      next_action: "wait_for_approval",
+    });
+  });
 });
