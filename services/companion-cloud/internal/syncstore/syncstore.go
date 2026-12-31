@@ -31,6 +31,7 @@ var (
 	ErrBlobNotFound         = errors.New("blob not found")
 	ErrBlobConflict         = errors.New("blob already exists with different content")
 	ErrBlobTooLarge         = errors.New("blob exceeds maximum object size")
+	ErrEmptyBlob            = errors.New("blob payload must not be empty")
 	ErrStorageQuotaExceeded = errors.New("storage quota exceeded")
 	ErrSnapshotNotFound     = errors.New("snapshot not found")
 	ErrInvalidIdentifier    = errors.New("invalid identifier")
@@ -504,6 +505,9 @@ func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID
 		return nil, ErrInvalidIdentifier
 	}
 	size := int64(len(data))
+	if size == 0 {
+		return nil, ErrEmptyBlob
+	}
 	if size > s.cfg.MaxBlobBytes {
 		return nil, ErrBlobTooLarge
 	}
@@ -519,11 +523,26 @@ func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID
 		return dupRes, err
 	}
 
+	attemptKey, err := blobAttemptStorageKey(userID, vaultID, blobID, dataHash)
+	if err != nil {
+		return nil, fmt.Errorf("generate blob storage key: %w", err)
+	}
+	billedBytes, billedOverflow := blobQuotaBytes(size, vaultID, blobID, attemptKey)
+	if billedOverflow {
+		quota := s.cfg.QuotaFor(userPlan)
+		if quota.StorageQuotaBytes >= 0 {
+			return nil, &QuotaExceededError{
+				QuotaBytes:     quota.StorageQuotaBytes,
+				RequestedBytes: math.MaxInt64,
+			}
+		}
+	}
+
 	// Best-effort pre-write quota check before writing bytes to disk/S3. If a
 	// concurrent writer committed this exact blob right after the fast path,
 	// re-check the existing row so idempotent retries still succeed at 100%
 	// quota and conflicting payloads fail with ErrBlobConflict.
-	if err := s.checkStorageQuota(ctx, nil, userID, userPlan, size); err != nil {
+	if err := s.checkStorageQuota(ctx, nil, userID, userPlan, billedBytes); err != nil {
 		if errors.Is(err, ErrStorageQuotaExceeded) {
 			if dupRes, found, dupErr := s.checkExistingBlob(ctx, userID, vaultID, blobID, size, dataHash, data); found || dupErr != nil {
 				return dupRes, dupErr
@@ -532,10 +551,6 @@ func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID
 		return nil, err
 	}
 
-	attemptKey, err := blobAttemptStorageKey(userID, vaultID, blobID, dataHash)
-	if err != nil {
-		return nil, fmt.Errorf("generate blob storage key: %w", err)
-	}
 	if err := s.blobs.Put(ctx, attemptKey, data); err != nil {
 		return nil, fmt.Errorf("persist blob: %w", err)
 	}
@@ -582,7 +597,7 @@ func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID
 		if !errors.Is(qErr, sql.ErrNoRows) {
 			return qErr
 		}
-		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, size); err != nil {
+		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, billedBytes); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx,
@@ -1497,6 +1512,8 @@ func (s *Service) writeSyncError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", err.Error())
 	case errors.Is(err, ErrBlobTooLarge):
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BLOB_TOO_LARGE", err.Error())
+	case errors.Is(err, ErrEmptyBlob):
+		httpx.WriteError(w, http.StatusBadRequest, "EMPTY_BLOB", err.Error())
 	case errors.Is(err, ErrInvalidIdentifier):
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_IDENTIFIER", err.Error())
 	default:
@@ -1581,6 +1598,32 @@ func vaultHeaderBytesQuery(driver storage.Driver) string {
 	), 0) FROM sync_vaults WHERE user_id = ?`
 }
 
+func blobQuotaBytes(sizeBytes int64, vaultID, blobID, storageKey string) (int64, bool) {
+	return sumNonNegativeInt64(
+		sizeBytes,
+		int64(len(vaultID)),
+		int64(len(blobID)),
+		int64(len(storageKey)),
+	)
+}
+
+func blobBytesQuery(driver storage.Driver) string {
+	if driver == storage.DriverPostgres {
+		return `SELECT COALESCE(SUM(
+			size_bytes +
+			OCTET_LENGTH(vault_id) +
+			OCTET_LENGTH(blob_id) +
+			OCTET_LENGTH(storage_key)
+		), 0) FROM sync_blobs WHERE user_id = ?`
+	}
+	return `SELECT COALESCE(SUM(
+		size_bytes +
+		LENGTH(CAST(vault_id AS BLOB)) +
+		LENGTH(CAST(blob_id AS BLOB)) +
+		LENGTH(CAST(storage_key AS BLOB))
+	), 0) FROM sync_blobs WHERE user_id = ?`
+}
+
 func sumNonNegativeInt64(values ...int64) (int64, bool) {
 	var total int64
 	for _, v := range values {
@@ -1614,7 +1657,7 @@ func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID,
 	if err := queryRow(vaultHeaderBytesQuery(driver), userID).Scan(&vaultBytes); err != nil {
 		return err
 	}
-	if err := queryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blobs WHERE user_id = ?`, userID).Scan(&blobBytes); err != nil {
+	if err := queryRow(blobBytesQuery(driver), userID).Scan(&blobBytes); err != nil {
 		return err
 	}
 	if err := queryRow(

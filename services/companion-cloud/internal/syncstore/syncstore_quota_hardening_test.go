@@ -269,7 +269,7 @@ func TestP1_1_CreateSnapshotCommitIDValidationAndBilling(t *testing.T) {
 
 func TestP1_2_PutHeaderQuotaCapVaultLimitAndConcurrency(t *testing.T) {
 	// Subtests 1-3: quota enforcement at 100%, header growth vs same/smaller rotation, and header size cap.
-	const quotaBytes int64 = defaultTestVaultHeaderBytes + 66 // 100B exact total quota
+	quotaBytes := defaultTestVaultHeaderBytes + blobRowMetadataBytes(sampleTestVaultID("p12_quota"), "blob_fill_100") + 66
 	forEachSyncBackend(t, quotaBytes, func(t *testing.T, env *syncTestEnv) {
 		ctx := context.Background()
 		reg, vaultID := registerUserAndVault(t, env, "p12_quota")
@@ -412,9 +412,9 @@ func TestP1_2_PutHeaderQuotaCapVaultLimitAndConcurrency(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("UTF-8 header update within quota failed: %v", err)
 		}
-		// Confirm SQL accounting matches Go len() byte-for-byte (89 + 2 = 91B, NOT rune count 90B).
-		if used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID); used != 91 {
-			t.Fatalf("UTF-8 SQL byte accounting = %d, want 91", used)
+		// Confirm SQL accounting matches Go len() byte-for-byte (freed 21B, added 10B vault, then +2B UTF-8 delta = quotaBytes - 9).
+		if used := totalUserStorageBytes(t, ctx, env.db, reg.User.ID); used != quotaBytes-9 {
+			t.Fatalf("UTF-8 SQL byte accounting = %d, want %d", used, quotaBytes-9)
 		}
 	})
 

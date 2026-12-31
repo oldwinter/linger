@@ -220,7 +220,9 @@ func TestSyncHTTPQuota402AndBlobTooLarge413(t *testing.T) {
 	cfg.DatabaseURL = "sqlite://" + filepath.Join(root, "companion.db")
 	cfg.MaxBlobBytes = 512
 	q := cfg.Quotas[config.PlanFree]
-	q.StorageQuotaBytes = 400
+	// Vault header (6B) + 300B blob row (300B + 156B metadata = 456B) = 462B <= 600B;
+	// adding a second 200B blob row (356B) exceeds 600B -> 402.
+	q.StorageQuotaBytes = 600
 	cfg.Quotas[config.PlanFree] = q
 
 	app, err := New(ctx, cfg)
@@ -284,7 +286,8 @@ func TestSecurityRegressionsIssue1093EndToEndHTTP(t *testing.T) {
 	cfg.DataDir = root
 	cfg.DatabaseURL = "sqlite://" + filepath.Join(root, "companion.db")
 	proQuota := cfg.Quotas[config.PlanCompanionPro]
-	proQuota.StorageQuotaBytes = 2048
+	// Two 900B single-file releases bill ~2422B (content + manifest_json + file metadata); 3rd exceeds 3000B -> 402.
+	proQuota.StorageQuotaBytes = 3000
 	cfg.Quotas[config.PlanCompanionPro] = proQuota
 
 	app, err := New(ctx, cfg)

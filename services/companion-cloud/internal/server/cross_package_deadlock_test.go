@@ -78,7 +78,9 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 		}
 
 		const (
-			storageQuota int64 = 500
+			// Each 200B single-file garden publish bills ~511B (content + manifest_json + 64B file metadata),
+			// so 1100B allows strictly 2 garden publishes and still tightly bounds concurrent syncstore writers.
+			storageQuota int64 = 1100
 			maxGardens   int   = 2
 			maxDevices   int   = 4
 		)
@@ -281,7 +283,7 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 			}(i)
 		}
 
-		// 6. Concurrent gardenhost.Publish (200B bundles against 500B quota -> strictly <= 2 succeed).
+		// 6. Concurrent gardenhost.Publish (200B content / ~511B billed against 1100B quota -> strictly <= 2 succeed).
 		pubPayload := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("P"), 200))
 		for i := 0; i < 6; i++ {
 			wg.Add(1)
@@ -338,6 +340,20 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 			LENGTH(CAST(wrapped_vmk_recovery AS BLOB)) +
 			LENGTH(CAST(key_check AS BLOB))
 		), 0) FROM sync_vaults WHERE user_id = ?`
+		blobExpr := `SELECT COALESCE(SUM(
+			size_bytes +
+			LENGTH(CAST(vault_id AS BLOB)) +
+			LENGTH(CAST(blob_id AS BLOB)) +
+			LENGTH(CAST(storage_key AS BLOB))
+		), 0) FROM sync_blobs WHERE user_id = ?`
+		gardenBilledExpr := `SELECT COALESCE(SUM(
+			r.total_bytes +
+			LENGTH(CAST(r.manifest_json AS BLOB)) +
+			CAST(r.file_count AS BIGINT) * 64
+		), 0)
+		 FROM garden_releases r
+		 JOIN gardens g ON g.id = r.garden_id
+		 WHERE g.user_id = ?`
 		if driver == storage.DriverPostgres {
 			vaultExpr = `SELECT COALESCE(SUM(
 				OCTET_LENGTH(kdf_params_json) +
@@ -345,12 +361,26 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 				OCTET_LENGTH(wrapped_vmk_recovery) +
 				OCTET_LENGTH(key_check)
 			), 0) FROM sync_vaults WHERE user_id = ?`
+			blobExpr = `SELECT COALESCE(SUM(
+				size_bytes +
+				OCTET_LENGTH(vault_id) +
+				OCTET_LENGTH(blob_id) +
+				OCTET_LENGTH(storage_key)
+			), 0) FROM sync_blobs WHERE user_id = ?`
+			gardenBilledExpr = `SELECT COALESCE(SUM(
+				r.total_bytes +
+				OCTET_LENGTH(r.manifest_json) +
+				CAST(r.file_count AS BIGINT) * 64
+			), 0)
+			 FROM garden_releases r
+			 JOIN gardens g ON g.id = r.garden_id
+			 WHERE g.user_id = ?`
 		}
 		var vaultBytes, blobBytes, commitBytes, snapBytes int64
 		if err := db.QueryRow(ctx, vaultExpr, reg.User.ID).Scan(&vaultBytes); err != nil {
 			t.Fatalf("sum sync_vaults: %v", err)
 		}
-		if err := db.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blobs WHERE user_id = ?`, reg.User.ID).Scan(&blobBytes); err != nil {
+		if err := db.QueryRow(ctx, blobExpr, reg.User.ID).Scan(&blobBytes); err != nil {
 			t.Fatalf("sum sync_blobs: %v", err)
 		}
 		if err := db.QueryRow(ctx,
@@ -370,7 +400,7 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 				syncUsed, storageQuota, vaultBytes, blobBytes, commitBytes, snapBytes)
 		}
 
-		var gardenBytes int64
+		var gardenBytes, gardenBilledBytes int64
 		if err := db.QueryRow(ctx,
 			`SELECT COALESCE(SUM(r.total_bytes), 0)
 			 FROM garden_releases r
@@ -379,8 +409,11 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 		).Scan(&gardenBytes); err != nil {
 			t.Fatalf("sum garden_releases: %v", err)
 		}
-		if gardenBytes > storageQuota {
-			t.Fatalf("garden storage exceeded quota: used=%d > %d", gardenBytes, storageQuota)
+		if err := db.QueryRow(ctx, gardenBilledExpr, reg.User.ID).Scan(&gardenBilledBytes); err != nil {
+			t.Fatalf("sum garden_releases billed: %v", err)
+		}
+		if gardenBilledBytes > storageQuota {
+			t.Fatalf("garden billed storage exceeded quota: used=%d > %d (content=%d)", gardenBilledBytes, storageQuota, gardenBytes)
 		}
 
 		var gardenCount, activeDevices int

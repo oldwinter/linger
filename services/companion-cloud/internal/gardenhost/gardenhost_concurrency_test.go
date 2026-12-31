@@ -146,7 +146,9 @@ func countGardenFiles(t *testing.T, dir string) []string {
 }
 
 func TestP1_3_GardenPublishConcurrentStorageQuota(t *testing.T) {
-	forEachGardenBackend(t, 100, 3, func(t *testing.T, env *gardenBackendEnv) {
+	// Each single-file 60B index.html release bills 60B content + ~247B manifest_json + 64B file metadata (~371B),
+	// so 500B permits strictly 1 concurrent publish and rejects the rest.
+	forEachGardenBackend(t, 500, 3, func(t *testing.T, env *gardenBackendEnv) {
 		ctx := context.Background()
 		warmGardenPool(ctx, env.db, 16)
 
