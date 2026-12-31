@@ -27,6 +27,13 @@ export const DRY_RUN_SUPPORTED_COMMANDS: ReadonlySet<string> = new Set([
   "meetings speakers set",
   "meetings speakers delete",
   "meetings hide",
+  "meetings preferences set",
+  "meetings templates create",
+  "meetings templates update",
+  "meetings templates delete",
+  "meetings templates favorite",
+  "meetings series-defaults set",
+  "meetings series-defaults delete",
 ]);
 
 export const dryRunCommandOptions: Readonly<Record<string, CommandOption>> = {

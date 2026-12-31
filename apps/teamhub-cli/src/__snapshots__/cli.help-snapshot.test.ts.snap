@@ -4658,6 +4658,58 @@ teamhub meetings memo set cap_01 --file ./memo.md --expected-version mmemo1:0:0 
 {"command":["meetings","memo","set"],"description":"Save your Sponsor's private Markdown memo for one meeting capture with atomic CAS optimistic locking.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["capture_id","content"],"properties":{"capture_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"content":{"type":"string","maxLength":100000},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["capture_id","memo_markdown","version","state_version"],"properties":{"capture_id":{"type":"string","minLength":1,"maxLength":64},"memo_markdown":{"type":"string","maxLength":100000},"version":{"type":"integer","minimum":0},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<capture-id> (--content <text> | --file <path|->) [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<capture-id>  Exact capture_id from teamhub meetings list."],"options":{"--content":{"description":"Inline Markdown memo text; exclusive with --file (outside code, \\\\n, \\\\t and \\\\\\\\ are decoded)."},"--file":{"description":"Read UTF-8 memo Markdown from a regular file or - for stdin; exclusive with --content."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by POST /api/agent/v1/meetings/memo (putAgentMeetingMemo).","Supports --dry-run, --expected-version (mmemo1:...), and transactional --operation-id replay."]}}
 ",
   },
+  "meetings preferences get": {
+    "help": "exit 0
+teamhub meetings preferences get [flags]
+Read your Sponsor's Meeting Workspace preferences (auto-summarize, default template/length, Auto format, and self speaker profile).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/meetings/preferences (getAgentMeetingPreferences) with Cache-Control: no-store.
+Returns state_version (mpref1:...) for optimistic-locking updates via teamhub meetings preferences set.
+Examples:
+teamhub meetings preferences get --json
+",
+    "schema": "exit 0
+{"command":["meetings","preferences","get"],"description":"Read your Sponsor's Meeting Workspace preferences (auto-summarize, default template/length, Auto format, and self speaker profile).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["auto_summarize_meetings","default_template_id","default_length_mode","auto_format_preference","allowed_template_variables","state_version"],"properties":{"auto_summarize_meetings":{"type":"boolean"},"default_template_id":{"type":"string","minLength":1,"maxLength":128},"default_length_mode":{"enum":["concise","standard","detailed"]},"auto_format_preference":{"type":"object","additionalProperties":false,"required":["instructions","variables"],"properties":{"instructions":{"type":"string","maxLength":2000},"variables":{"type":"array","maxItems":7,"items":{"type":"string","minLength":1,"maxLength":64}}}},"self_speaker_profile":{"type":"object","additionalProperties":false,"properties":{"display_name":{"type":"string","maxLength":120},"default_speaker_id":{"type":"string","maxLength":64},"wiki_contact_id":{"type":"string","maxLength":256}}},"allowed_template_variables":{"type":"array","items":{"type":"string"}},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["AnotherMe-only Tier A read backed by GET /api/agent/v1/meetings/preferences (getAgentMeetingPreferences) with Cache-Control: no-store.","Returns state_version (mpref1:...) for optimistic-locking updates via teamhub meetings preferences set."]}}
+",
+  },
+  "meetings preferences set": {
+    "help": "exit 0
+teamhub meetings preferences set [--auto-summarize | --no-auto-summarize] [--default-template <id>] [--default-length <concise|standard|detailed>] [--auto-format-instructions <text> [--auto-format-variables <csv>]] [--self-display-name <name>] [--self-speaker-id <id>] [--self-wiki-contact-id <id>] [--clear-self-speaker-profile] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Update your Sponsor's Meeting Workspace preferences with optimistic-concurrency and dry-run planning.
+
+Options:
+  --auto-summarize  Enable automatic post-meeting summarization (mutually exclusive with --no-auto-summarize).
+  --no-auto-summarize  Disable automatic post-meeting summarization (mutually exclusive with --auto-summarize).
+  --default-template <value>  Default summary template ID (built-in slug such as auto/one_on_one or custom template ID).
+  --default-length <value>  Default summary length mode: concise, standard, or detailed.
+  --auto-format-instructions <value>  Custom Auto-template formatting instructions (0-2000 characters; empty string clears instructions).
+  --auto-format-variables <value>  Comma-separated allowlisted {{variable}} names permitted in --auto-format-instructions.
+  --self-display-name <value>  Default display name for your Sponsor's self speaker profile (0-120 characters).
+  --self-speaker-id <value>  Default diarized speaker_id for your Sponsor's self speaker profile (e.g. speaker_0).
+  --self-wiki-contact-id <value>  Personal Wiki contact page key linked to your Sponsor's self speaker profile.
+  --clear-self-speaker-profile  Clear the stored self speaker profile (mutually exclusive with --self-* flags).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/preferences (updateAgentMeetingPreferences).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mpref1:...), and --operation-id.
+Examples:
+teamhub meetings preferences set --default-template decisions_actions --default-length concise --dry-run --json
+teamhub meetings preferences set --no-auto-summarize --expected-version mpref1:0123456789abcdef --json
+",
+    "schema": "exit 0
+{"command":["meetings","preferences","set"],"description":"Update your Sponsor's Meeting Workspace preferences with optimistic-concurrency and dry-run planning.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"auto_summarize":{"type":"boolean","const":true},"no_auto_summarize":{"type":"boolean","const":true},"default_template":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},"default_length":{"enum":["concise","standard","detailed"]},"auto_format_instructions":{"type":"string","maxLength":2000},"auto_format_variables":{"type":"array","maxItems":7,"items":{"enum":["meeting_title","meeting_date","attendees","duration","length_mode","output_language","memo_outline"]}},"self_display_name":{"type":"string","maxLength":120},"self_speaker_id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"},"self_wiki_contact_id":{"type":"string","maxLength":256},"clear_self_speaker_profile":{"type":"boolean","const":true},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["auto_summarize_meetings","default_template_id","default_length_mode","auto_format_preference","allowed_template_variables","state_version"],"properties":{"auto_summarize_meetings":{"type":"boolean"},"default_template_id":{"type":"string","minLength":1,"maxLength":128},"default_length_mode":{"enum":["concise","standard","detailed"]},"auto_format_preference":{"type":"object","additionalProperties":false,"required":["instructions","variables"],"properties":{"instructions":{"type":"string","maxLength":2000},"variables":{"type":"array","maxItems":7,"items":{"type":"string","minLength":1,"maxLength":64}}}},"self_speaker_profile":{"type":"object","additionalProperties":false,"properties":{"display_name":{"type":"string","maxLength":120},"default_speaker_id":{"type":"string","maxLength":64},"wiki_contact_id":{"type":"string","maxLength":256}}},"allowed_template_variables":{"type":"array","items":{"type":"string"}},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[--auto-summarize | --no-auto-summarize] [--default-template <id>] [--default-length <concise|standard|detailed>] [--auto-format-instructions <text> [--auto-format-variables <csv>]] [--self-display-name <name>] [--self-speaker-id <id>] [--self-wiki-contact-id <id>] [--clear-self-speaker-profile] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":[],"options":{"--auto-summarize":{"description":"Enable automatic post-meeting summarization (mutually exclusive with --no-auto-summarize).","boolean":true},"--no-auto-summarize":{"description":"Disable automatic post-meeting summarization (mutually exclusive with --auto-summarize).","boolean":true},"--default-template":{"description":"Default summary template ID (built-in slug such as auto/one_on_one or custom template ID)."},"--default-length":{"description":"Default summary length mode: concise, standard, or detailed."},"--auto-format-instructions":{"description":"Custom Auto-template formatting instructions (0-2000 characters; empty string clears instructions)."},"--auto-format-variables":{"description":"Comma-separated allowlisted {{variable}} names permitted in --auto-format-instructions."},"--self-display-name":{"description":"Default display name for your Sponsor's self speaker profile (0-120 characters)."},"--self-speaker-id":{"description":"Default diarized speaker_id for your Sponsor's self speaker profile (e.g. speaker_0)."},"--self-wiki-contact-id":{"description":"Personal Wiki contact page key linked to your Sponsor's self speaker profile."},"--clear-self-speaker-profile":{"description":"Clear the stored self speaker profile (mutually exclusive with --self-* flags).","boolean":true},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/preferences (updateAgentMeetingPreferences).","Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mpref1:...), and --operation-id."]}}
+",
+  },
   "meetings regenerate": {
     "help": "exit 0
 teamhub meetings regenerate <capture-id> [flags]
@@ -4675,6 +4727,60 @@ Idempotent: returns pending when queued or already running, and ready when the s
 ",
     "schema": "exit 0
 {"command":["meetings","regenerate"],"description":"Queue summary regeneration for one unavailable personal meeting.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["capture_id"],"properties":{"capture_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","description":"Exact capture_id from teamhub meetings list."}},"additionalProperties":false,"description":"Queue regeneration of one unavailable personal meeting summary."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["capture_id","summary_status"],"properties":{"capture_id":{"type":"string","minLength":1,"description":"Meeting capture session ID."},"summary_status":{"type":"string","enum":["ready","pending","unavailable"],"description":"Current summary generation state: ready, pending, or unavailable."}},"additionalProperties":false,"description":"Meeting summary regeneration status."},"cli":{"usage":["teamhub meetings regenerate <capture-id> [flags]"],"arguments":["<capture-id>  Exact capture_id from teamhub meetings list."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Idempotent: returns pending when queued or already running, and ready when the summary is already written."]}}
+",
+  },
+  "meetings series-defaults delete": {
+    "help": "exit 0
+teamhub meetings series-defaults delete <calendar-series-id> [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Remove the custom summary template override for a recurring calendar series.
+
+Arguments:
+  <calendar-series-id>  Recurring calendar series ID whose override should be removed.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by DELETE /api/agent/v1/meetings/series-defaults/{calendarSeriesId} (deleteAgentMeetingSeriesDefault).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mser1:...), and --operation-id.
+Examples:
+teamhub meetings series-defaults delete cal_weekly_eng --dry-run --json
+teamhub meetings series-defaults delete cal_weekly_eng --json
+",
+    "schema": "exit 0
+{"command":["meetings","series-defaults","delete"],"description":"Remove the custom summary template override for a recurring calendar series.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["calendar_series_id"],"properties":{"calendar_series_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,255}$"},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["calendar_series_id","deleted"],"properties":{"calendar_series_id":{"type":"string","minLength":1,"maxLength":256},"deleted":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<calendar-series-id> [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<calendar-series-id>  Recurring calendar series ID whose override should be removed."],"options":{"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by DELETE /api/agent/v1/meetings/series-defaults/{calendarSeriesId} (deleteAgentMeetingSeriesDefault).","Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mser1:...), and --operation-id."]}}
+",
+  },
+  "meetings series-defaults set": {
+    "help": "exit 0
+teamhub meetings series-defaults set <calendar-series-id> --template <template-id> [--length <concise|standard|detailed>] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Set the default summary template and optional length mode for a recurring calendar series.
+
+Arguments:
+  <calendar-series-id>  Recurring calendar series ID (1-256 safe ASCII characters).
+
+Options:
+  --template <value>  Built-in or custom summary template ID to apply by default for this series.
+  --length <value>  Optional summary length mode override: concise, standard, or detailed.
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/series-defaults/{calendarSeriesId} (setAgentMeetingSeriesDefault).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mser1:...), and --operation-id.
+Examples:
+teamhub meetings series-defaults set cal_weekly_eng --template decisions_actions --length concise --dry-run --json
+teamhub meetings series-defaults set cal_weekly_eng --template one_on_one --json
+",
+    "schema": "exit 0
+{"command":["meetings","series-defaults","set"],"description":"Set the default summary template and optional length mode for a recurring calendar series.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["calendar_series_id","template"],"properties":{"calendar_series_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,255}$"},"template":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},"length":{"enum":["concise","standard","detailed"]},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["calendar_series_id","template_id","length_mode","updated_at","state_version"],"properties":{"calendar_series_id":{"type":"string","minLength":1,"maxLength":256},"template_id":{"type":"string","minLength":1,"maxLength":128},"length_mode":{"enum":["concise","standard","detailed"]},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<calendar-series-id> --template <template-id> [--length <concise|standard|detailed>] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<calendar-series-id>  Recurring calendar series ID (1-256 safe ASCII characters)."],"options":{"--template":{"description":"Built-in or custom summary template ID to apply by default for this series."},"--length":{"description":"Optional summary length mode override: concise, standard, or detailed."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/series-defaults/{calendarSeriesId} (setAgentMeetingSeriesDefault).","Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mser1:...), and --operation-id."]}}
 ",
   },
   "meetings speakers delete": {
@@ -4733,6 +4839,163 @@ teamhub meetings speakers set cap_01 speaker_1 --display-name "Me" --self --json
 ",
     "schema": "exit 0
 {"command":["meetings","speakers","set"],"description":"Bind a meeting speaker label to a display name, optional Personal Wiki contact, or self speaker profile.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["capture_id","speaker_id","display_name"],"properties":{"capture_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"speaker_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"},"display_name":{"type":"string","minLength":1,"maxLength":120},"wiki_contact_id":{"type":"string","minLength":1,"maxLength":256},"contact_document_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"self":{"type":"boolean"},"no_save_self_profile":{"type":"boolean"},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["capture_id","speaker","state_version"],"properties":{"capture_id":{"type":"string","minLength":1,"maxLength":64},"speaker":{"type":"object","additionalProperties":false,"required":["speaker_id","fallback_label","display_name","is_self","segment_count"],"properties":{"speaker_id":{"type":"string","minLength":1,"maxLength":64},"fallback_label":{"type":"string"},"display_name":{"type":"string","maxLength":120},"wiki_contact_id":{"type":"string","maxLength":256},"contact_document_id":{"type":"string","minLength":1,"maxLength":64},"is_self":{"type":"boolean"},"segment_count":{"type":"integer","minimum":0},"updated_at":{"type":"string","format":"date-time"}}},"self_speaker_profile":{"type":"object","additionalProperties":false,"properties":{"display_name":{"type":"string","maxLength":120},"default_speaker_id":{"type":"string","maxLength":64},"wiki_contact_id":{"type":"string","maxLength":256}}},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<capture-id> <speaker-id> --display-name <name> [--wiki-contact-id <id>] [--contact-document-id <id>] [--self] [--no-save-self-profile] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<capture-id>  Exact capture_id from teamhub meetings list.","<speaker-id>  Lowercase speaker identifier (e.g. speaker_0)."],"options":{"--display-name":{"description":"Required display name for this speaker (1-120 characters)."},"--wiki-contact-id":{"description":"Optional Personal Wiki contact page key to link."},"--contact-document-id":{"description":"Optional owner Personal Wiki contact Document ID."},"--self":{"description":"Mark this speaker as the Sponsor (also saves self_speaker_profile unless --no-save-self-profile is set).","boolean":true},"--no-save-self-profile":{"description":"With --self, keep the self binding local to this meeting without updating self_speaker_profile.","boolean":true},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by POST /api/agent/v1/meetings/speakers/set (upsertAgentMeetingSpeaker).","Supports --dry-run, --expected-version (mspk1:...), and transactional --operation-id replay."]}}
+",
+  },
+  "meetings templates create": {
+    "help": "exit 0
+teamhub meetings templates create --slug <slug> --name-en <text> [--name-zh-cn <text>] [--description-en <text>] [--description-zh-cn <text>] [--sections-json <json-array>] [--prompt <text>] [--allowed-variables <csv>] [--default-length <concise|standard|detailed>] [--favorite] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Create an owner-scoped custom meeting summary template with allowlisted variable validation.
+
+Options:
+  --slug <value>  Unique lowercase slug (1-64 chars, cannot collide with built-in or existing template slugs).
+  --name-en <value>  English template display name (1-120 characters).
+  --name-zh-cn <value>  Optional Simplified Chinese display name (0-120 chars).
+  --description-en <value>  Optional English description (0-500 characters).
+  --description-zh-cn <value>  Optional Simplified Chinese description (0-500 characters).
+  --sections-json <value>  Optional JSON array of up to 12 section objects ({key, heading_en, heading_zh_cn?, guidance?}).
+  --prompt <value>  Optional custom prompt instructions (0-4000 characters; any {{placeholder}} must be in --allowed-variables).
+  --allowed-variables <value>  Comma-separated allowlisted placeholders (meeting_title, meeting_date, attendees, duration, length_mode, output_language, memo_outline).
+  --default-length <value>  Default length mode: concise, standard (default), or detailed.
+  --favorite  Pin the created template as a favorite immediately.
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by POST /api/agent/v1/meetings/templates (createAgentMeetingTemplate).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mtplslug1:...), and --operation-id.
+Examples:
+teamhub meetings templates create --slug weekly_standup --name-en "Weekly Standup" --default-length concise --dry-run --json
+teamhub meetings templates create --slug eng_sync --name-en "Engineering Sync" --sections-json '[{"key":"decisions","heading_en":"Decisions"}]' --json
+
+JSON fields of --sections-json:
+  key            required; string, 1 to 64 characters.
+  heading_en     required; string, 1 to 120 characters.
+  heading_zh_cn  optional; string, at most 120 characters.
+  guidance       optional; string, at most 500 characters.
+",
+    "schema": "exit 0
+{"command":["meetings","templates","create"],"description":"Create an owner-scoped custom meeting summary template with allowlisted variable validation.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["slug","name_en"],"properties":{"slug":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"},"name_en":{"type":"string","minLength":1,"maxLength":120},"name_zh_cn":{"type":"string","maxLength":120},"description_en":{"type":"string","maxLength":500},"description_zh_cn":{"type":"string","maxLength":500},"sections_json":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["key","heading_en"],"properties":{"key":{"type":"string","minLength":1,"maxLength":64},"heading_en":{"type":"string","minLength":1,"maxLength":120},"heading_zh_cn":{"type":"string","maxLength":120},"guidance":{"type":"string","maxLength":500}}}},"prompt":{"type":"string","maxLength":4000},"allowed_variables":{"type":"array","maxItems":7,"items":{"enum":["meeting_title","meeting_date","attendees","duration","length_mode","output_language","memo_outline"]}},"default_length":{"enum":["concise","standard","detailed"]},"favorite":{"type":"boolean","const":true},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","slug","is_builtin","is_favorite","name","description","sections","prompt_instructions","allowed_variables","default_length_mode","state_version"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"slug":{"type":"string","minLength":1,"maxLength":64},"is_builtin":{"type":"boolean"},"is_favorite":{"type":"boolean"},"name":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"description":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"sections":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["key","heading_en"],"properties":{"key":{"type":"string","minLength":1,"maxLength":64},"heading_en":{"type":"string","minLength":1,"maxLength":120},"heading_zh_cn":{"type":"string","maxLength":120},"guidance":{"type":"string","maxLength":500}}}},"prompt_instructions":{"type":"string","maxLength":4000},"allowed_variables":{"type":"array","items":{"type":"string"}},"default_length_mode":{"enum":["concise","standard","detailed"]},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["--slug <slug> --name-en <text> [--name-zh-cn <text>] [--description-en <text>] [--description-zh-cn <text>] [--sections-json <json-array>] [--prompt <text>] [--allowed-variables <csv>] [--default-length <concise|standard|detailed>] [--favorite] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":[],"options":{"--slug":{"description":"Unique lowercase slug (1-64 chars, cannot collide with built-in or existing template slugs)."},"--name-en":{"description":"English template display name (1-120 characters)."},"--name-zh-cn":{"description":"Optional Simplified Chinese display name (0-120 chars)."},"--description-en":{"description":"Optional English description (0-500 characters)."},"--description-zh-cn":{"description":"Optional Simplified Chinese description (0-500 characters)."},"--sections-json":{"description":"Optional JSON array of up to 12 section objects ({key, heading_en, heading_zh_cn?, guidance?})."},"--prompt":{"description":"Optional custom prompt instructions (0-4000 characters; any {{placeholder}} must be in --allowed-variables)."},"--allowed-variables":{"description":"Comma-separated allowlisted placeholders (meeting_title, meeting_date, attendees, duration, length_mode, output_language, memo_outline)."},"--default-length":{"description":"Default length mode: concise, standard (default), or detailed."},"--favorite":{"description":"Pin the created template as a favorite immediately.","boolean":true},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by POST /api/agent/v1/meetings/templates (createAgentMeetingTemplate).","Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mtplslug1:...), and --operation-id."]}}
+",
+  },
+  "meetings templates delete": {
+    "help": "exit 0
+teamhub meetings templates delete <template-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Request permanent deletion of an owner-scoped custom meeting summary template behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <template-id>  Custom summary template ID to permanently delete (built-in templates cannot be deleted).
+
+Options:
+  --rationale <value>  Optional reason shown on the Sponsor's confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier C action backed by DELETE /api/agent/v1/meetings/templates/{templateId} (deleteAgentMeetingTemplate).
+Requires explicit Sponsor approval on a cli_action_confirmation card (action_code: meetings.templates.delete, exits with code 6).
+Use --dry-run to inspect cascading preference/series-default cleanup and expected_state_version (mtpl1:...) without opening a card (exits with code 0).
+Examples:
+teamhub meetings templates delete mstpl_01 --dry-run --json
+teamhub meetings templates delete mstpl_01 --rationale "Retired quarterly format" --json
+",
+    "schema": "exit 0
+{"command":["meetings","templates","delete"],"description":"Request permanent deletion of an owner-scoped custom meeting summary template behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["template_id"],"properties":{"template_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},"rationale":{"type":"string","minLength":1,"maxLength":240},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<template-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<template-id>  Custom summary template ID to permanently delete (built-in templates cannot be deleted)."],"options":{"--rationale":{"description":"Optional reason shown on the Sponsor's confirmation card (1-240 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier C action backed by DELETE /api/agent/v1/meetings/templates/{templateId} (deleteAgentMeetingTemplate).","Requires explicit Sponsor approval on a cli_action_confirmation card (action_code: meetings.templates.delete, exits with code 6).","Use --dry-run to inspect cascading preference/series-default cleanup and expected_state_version (mtpl1:...) without opening a card (exits with code 0)."]}}
+",
+  },
+  "meetings templates favorite": {
+    "help": "exit 0
+teamhub meetings templates favorite <template-id> (--favorite | --no-favorite) [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Pin or unpin any built-in or custom meeting summary template as a favorite.
+
+Arguments:
+  <template-id>  Built-in or custom summary template ID to pin or unpin.
+
+Options:
+  --favorite  Pin this template as a favorite (mutually exclusive with --no-favorite).
+  --no-favorite  Unpin this template from favorites (mutually exclusive with --favorite).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/templates/{templateId}/favorite (setAgentMeetingTemplateFavorite).
+Works on both built-in templates and owner custom templates; supports --dry-run, --expected-version (mtpl1:...), and --operation-id.
+Examples:
+teamhub meetings templates favorite one_on_one --favorite --dry-run --json
+teamhub meetings templates favorite mstpl_01 --no-favorite --json
+",
+    "schema": "exit 0
+{"command":["meetings","templates","favorite"],"description":"Pin or unpin any built-in or custom meeting summary template as a favorite.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["template_id"],"properties":{"template_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},"favorite":{"type":"boolean","const":true,"description":"Pin this template as a favorite (mutually exclusive with no_favorite)."},"no_favorite":{"type":"boolean","const":true,"description":"Unpin this template from favorites (mutually exclusive with favorite)."},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}},"oneOf":[{"required":["favorite"],"properties":{"favorite":{"const":true}},"not":{"required":["no_favorite"]}},{"required":["no_favorite"],"properties":{"no_favorite":{"const":true}},"not":{"required":["favorite"]}}]},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","slug","is_builtin","is_favorite","name","description","sections","prompt_instructions","allowed_variables","default_length_mode","state_version"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"slug":{"type":"string","minLength":1,"maxLength":64},"is_builtin":{"type":"boolean"},"is_favorite":{"type":"boolean"},"name":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"description":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"sections":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["key","heading_en"],"properties":{"key":{"type":"string","minLength":1,"maxLength":64},"heading_en":{"type":"string","minLength":1,"maxLength":120},"heading_zh_cn":{"type":"string","maxLength":120},"guidance":{"type":"string","maxLength":500}}}},"prompt_instructions":{"type":"string","maxLength":4000},"allowed_variables":{"type":"array","items":{"type":"string"}},"default_length_mode":{"enum":["concise","standard","detailed"]},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<template-id> (--favorite | --no-favorite) [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<template-id>  Built-in or custom summary template ID to pin or unpin."],"options":{"--favorite":{"description":"Pin this template as a favorite (mutually exclusive with --no-favorite).","boolean":true},"--no-favorite":{"description":"Unpin this template from favorites (mutually exclusive with --favorite).","boolean":true},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/templates/{templateId}/favorite (setAgentMeetingTemplateFavorite).","Works on both built-in templates and owner custom templates; supports --dry-run, --expected-version (mtpl1:...), and --operation-id."]}}
+",
+  },
+  "meetings templates list": {
+    "help": "exit 0
+teamhub meetings templates list [flags]
+List the 6 built-in bilingual summary templates, your Sponsor's custom templates, and recurring calendar series defaults.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/meetings/templates (listAgentMeetingTemplates) with Cache-Control: no-store.
+Each template and series default carries a deterministic state_version token for optimistic-concurrency updates.
+Examples:
+teamhub meetings templates list --json
+teamhub meetings templates list --fields items,series_defaults --json
+",
+    "schema": "exit 0
+{"command":["meetings","templates","list"],"description":"List the 6 built-in bilingual summary templates, your Sponsor's custom templates, and recurring calendar series defaults.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["items","series_defaults","allowed_template_variables","state_version"],"properties":{"items":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","slug","is_builtin","is_favorite","name","description","sections","prompt_instructions","allowed_variables","default_length_mode","state_version"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"slug":{"type":"string","minLength":1,"maxLength":64},"is_builtin":{"type":"boolean"},"is_favorite":{"type":"boolean"},"name":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"description":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"sections":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["key","heading_en"],"properties":{"key":{"type":"string","minLength":1,"maxLength":64},"heading_en":{"type":"string","minLength":1,"maxLength":120},"heading_zh_cn":{"type":"string","maxLength":120},"guidance":{"type":"string","maxLength":500}}}},"prompt_instructions":{"type":"string","maxLength":4000},"allowed_variables":{"type":"array","items":{"type":"string"}},"default_length_mode":{"enum":["concise","standard","detailed"]},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}}},"series_defaults":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["calendar_series_id","template_id","length_mode","updated_at","state_version"],"properties":{"calendar_series_id":{"type":"string","minLength":1,"maxLength":256},"template_id":{"type":"string","minLength":1,"maxLength":128},"length_mode":{"enum":["concise","standard","detailed"]},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}}},"allowed_template_variables":{"type":"array","items":{"type":"string"}},"state_version":{"type":"string","minLength":1,"maxLength":256}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["AnotherMe-only Tier A read backed by GET /api/agent/v1/meetings/templates (listAgentMeetingTemplates) with Cache-Control: no-store.","Each template and series default carries a deterministic state_version token for optimistic-concurrency updates."]}}
+",
+  },
+  "meetings templates update": {
+    "help": "exit 0
+teamhub meetings templates update <template-id> [--name-en <text>] [--name-zh-cn <text>] [--description-en <text>] [--description-zh-cn <text>] [--sections-json <json-array>] [--prompt <text>] [--allowed-variables <csv>] [--default-length <concise|standard|detailed>] [--favorite | --no-favorite] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Update an owner-scoped custom meeting summary template (built-in templates are immutable).
+
+Arguments:
+  <template-id>  Custom summary template ID from teamhub meetings templates list.
+
+Options:
+  --name-en <value>  Updated English display name (1-120 characters).
+  --name-zh-cn <value>  Updated Simplified Chinese display name (0-120 characters).
+  --description-en <value>  Updated English description (0-500 characters).
+  --description-zh-cn <value>  Updated Simplified Chinese description (0-500 characters).
+  --sections-json <value>  Updated JSON array of up to 12 section objects ({key, heading_en, heading_zh_cn?, guidance?}).
+  --prompt <value>  Updated custom prompt instructions (0-4000 characters).
+  --allowed-variables <value>  Updated comma-separated allowlisted placeholders (meeting_title, meeting_date, attendees, duration, length_mode, output_language, memo_outline).
+  --default-length <value>  Updated default length mode: concise, standard, or detailed.
+  --favorite  Pin this template as a favorite (mutually exclusive with --no-favorite).
+  --no-favorite  Unpin this template from favorites (mutually exclusive with --favorite).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PATCH /api/agent/v1/meetings/templates/{templateId} (updateAgentMeetingTemplate).
+Built-in templates fail closed with HTTP 403 operation_forbidden; supports --dry-run, --expected-version (mtpl1:...), and --operation-id.
+Examples:
+teamhub meetings templates update mstpl_01 --name-en "Updated Sync" --dry-run --json
+teamhub meetings templates update mstpl_01 --default-length detailed --expected-version mtpl1:mstpl_01:0123456789abcdef --json
+
+JSON fields of --sections-json:
+  key            required; string, 1 to 64 characters.
+  heading_en     required; string, 1 to 120 characters.
+  heading_zh_cn  optional; string, at most 120 characters.
+  guidance       optional; string, at most 500 characters.
+",
+    "schema": "exit 0
+{"command":["meetings","templates","update"],"description":"Update an owner-scoped custom meeting summary template (built-in templates are immutable).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["template_id"],"properties":{"template_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},"name_en":{"type":"string","minLength":1,"maxLength":120},"name_zh_cn":{"type":"string","maxLength":120},"description_en":{"type":"string","maxLength":500},"description_zh_cn":{"type":"string","maxLength":500},"sections_json":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["key","heading_en"],"properties":{"key":{"type":"string","minLength":1,"maxLength":64},"heading_en":{"type":"string","minLength":1,"maxLength":120},"heading_zh_cn":{"type":"string","maxLength":120},"guidance":{"type":"string","maxLength":500}}}},"prompt":{"type":"string","maxLength":4000},"allowed_variables":{"type":"array","maxItems":7,"items":{"enum":["meeting_title","meeting_date","attendees","duration","length_mode","output_language","memo_outline"]}},"default_length":{"enum":["concise","standard","detailed"]},"favorite":{"type":"boolean","const":true},"no_favorite":{"type":"boolean","const":true},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","slug","is_builtin","is_favorite","name","description","sections","prompt_instructions","allowed_variables","default_length_mode","state_version"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"slug":{"type":"string","minLength":1,"maxLength":64},"is_builtin":{"type":"boolean"},"is_favorite":{"type":"boolean"},"name":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"description":{"type":"object","additionalProperties":false,"required":["en","zh_cn"],"properties":{"en":{"type":"string","maxLength":500},"zh_cn":{"type":"string","maxLength":500}}},"sections":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["key","heading_en"],"properties":{"key":{"type":"string","minLength":1,"maxLength":64},"heading_en":{"type":"string","minLength":1,"maxLength":120},"heading_zh_cn":{"type":"string","maxLength":120},"guidance":{"type":"string","maxLength":500}}}},"prompt_instructions":{"type":"string","maxLength":4000},"allowed_variables":{"type":"array","items":{"type":"string"}},"default_length_mode":{"enum":["concise","standard","detailed"]},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"state_version":{"type":"string","minLength":1,"maxLength":256}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<template-id> [--name-en <text>] [--name-zh-cn <text>] [--description-en <text>] [--description-zh-cn <text>] [--sections-json <json-array>] [--prompt <text>] [--allowed-variables <csv>] [--default-length <concise|standard|detailed>] [--favorite | --no-favorite] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]"],"arguments":["<template-id>  Custom summary template ID from teamhub meetings templates list."],"options":{"--name-en":{"description":"Updated English display name (1-120 characters)."},"--name-zh-cn":{"description":"Updated Simplified Chinese display name (0-120 characters)."},"--description-en":{"description":"Updated English description (0-500 characters)."},"--description-zh-cn":{"description":"Updated Simplified Chinese description (0-500 characters)."},"--sections-json":{"description":"Updated JSON array of up to 12 section objects ({key, heading_en, heading_zh_cn?, guidance?})."},"--prompt":{"description":"Updated custom prompt instructions (0-4000 characters)."},"--allowed-variables":{"description":"Updated comma-separated allowlisted placeholders (meeting_title, meeting_date, attendees, duration, length_mode, output_language, memo_outline)."},"--default-length":{"description":"Updated default length mode: concise, standard, or detailed."},"--favorite":{"description":"Pin this template as a favorite (mutually exclusive with --no-favorite).","boolean":true},"--no-favorite":{"description":"Unpin this template from favorites (mutually exclusive with --favorite).","boolean":true},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["AnotherMe-only Tier B write backed by PATCH /api/agent/v1/meetings/templates/{templateId} (updateAgentMeetingTemplate).","Built-in templates fail closed with HTTP 403 operation_forbidden; supports --dry-run, --expected-version (mtpl1:...), and --operation-id."]}}
 ",
   },
   "meetings transcript edit": {
@@ -11943,6 +12206,203 @@ Use --dry-run to inspect the current state version (mhide1:...) without opening 
 Examples:
 teamhub meetings hide cap_01 --dry-run --json
 teamhub meetings hide cap_01 --rationale "Accidental test recording" --json
+
+teamhub meetings preferences get [flags]
+Read your Sponsor's Meeting Workspace preferences (auto-summarize, default template/length, Auto format, and self speaker profile).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/meetings/preferences (getAgentMeetingPreferences) with Cache-Control: no-store.
+Returns state_version (mpref1:...) for optimistic-locking updates via teamhub meetings preferences set.
+Examples:
+teamhub meetings preferences get --json
+
+teamhub meetings preferences set [--auto-summarize | --no-auto-summarize] [--default-template <id>] [--default-length <concise|standard|detailed>] [--auto-format-instructions <text> [--auto-format-variables <csv>]] [--self-display-name <name>] [--self-speaker-id <id>] [--self-wiki-contact-id <id>] [--clear-self-speaker-profile] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Update your Sponsor's Meeting Workspace preferences with optimistic-concurrency and dry-run planning.
+
+Options:
+  --auto-summarize  Enable automatic post-meeting summarization (mutually exclusive with --no-auto-summarize).
+  --no-auto-summarize  Disable automatic post-meeting summarization (mutually exclusive with --auto-summarize).
+  --default-template <value>  Default summary template ID (built-in slug such as auto/one_on_one or custom template ID).
+  --default-length <value>  Default summary length mode: concise, standard, or detailed.
+  --auto-format-instructions <value>  Custom Auto-template formatting instructions (0-2000 characters; empty string clears instructions).
+  --auto-format-variables <value>  Comma-separated allowlisted {{variable}} names permitted in --auto-format-instructions.
+  --self-display-name <value>  Default display name for your Sponsor's self speaker profile (0-120 characters).
+  --self-speaker-id <value>  Default diarized speaker_id for your Sponsor's self speaker profile (e.g. speaker_0).
+  --self-wiki-contact-id <value>  Personal Wiki contact page key linked to your Sponsor's self speaker profile.
+  --clear-self-speaker-profile  Clear the stored self speaker profile (mutually exclusive with --self-* flags).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/preferences (updateAgentMeetingPreferences).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mpref1:...), and --operation-id.
+Examples:
+teamhub meetings preferences set --default-template decisions_actions --default-length concise --dry-run --json
+teamhub meetings preferences set --no-auto-summarize --expected-version mpref1:0123456789abcdef --json
+
+teamhub meetings series-defaults set <calendar-series-id> --template <template-id> [--length <concise|standard|detailed>] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Set the default summary template and optional length mode for a recurring calendar series.
+
+Arguments:
+  <calendar-series-id>  Recurring calendar series ID (1-256 safe ASCII characters).
+
+Options:
+  --template <value>  Built-in or custom summary template ID to apply by default for this series.
+  --length <value>  Optional summary length mode override: concise, standard, or detailed.
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/series-defaults/{calendarSeriesId} (setAgentMeetingSeriesDefault).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mser1:...), and --operation-id.
+Examples:
+teamhub meetings series-defaults set cal_weekly_eng --template decisions_actions --length concise --dry-run --json
+teamhub meetings series-defaults set cal_weekly_eng --template one_on_one --json
+
+teamhub meetings series-defaults delete <calendar-series-id> [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Remove the custom summary template override for a recurring calendar series.
+
+Arguments:
+  <calendar-series-id>  Recurring calendar series ID whose override should be removed.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by DELETE /api/agent/v1/meetings/series-defaults/{calendarSeriesId} (deleteAgentMeetingSeriesDefault).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mser1:...), and --operation-id.
+Examples:
+teamhub meetings series-defaults delete cal_weekly_eng --dry-run --json
+teamhub meetings series-defaults delete cal_weekly_eng --json
+
+teamhub meetings templates list [flags]
+List the 6 built-in bilingual summary templates, your Sponsor's custom templates, and recurring calendar series defaults.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only Tier A read backed by GET /api/agent/v1/meetings/templates (listAgentMeetingTemplates) with Cache-Control: no-store.
+Each template and series default carries a deterministic state_version token for optimistic-concurrency updates.
+Examples:
+teamhub meetings templates list --json
+teamhub meetings templates list --fields items,series_defaults --json
+
+teamhub meetings templates create --slug <slug> --name-en <text> [--name-zh-cn <text>] [--description-en <text>] [--description-zh-cn <text>] [--sections-json <json-array>] [--prompt <text>] [--allowed-variables <csv>] [--default-length <concise|standard|detailed>] [--favorite] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Create an owner-scoped custom meeting summary template with allowlisted variable validation.
+
+Options:
+  --slug <value>  Unique lowercase slug (1-64 chars, cannot collide with built-in or existing template slugs).
+  --name-en <value>  English template display name (1-120 characters).
+  --name-zh-cn <value>  Optional Simplified Chinese display name (0-120 chars).
+  --description-en <value>  Optional English description (0-500 characters).
+  --description-zh-cn <value>  Optional Simplified Chinese description (0-500 characters).
+  --sections-json <value>  Optional JSON array of up to 12 section objects ({key, heading_en, heading_zh_cn?, guidance?}).
+  --prompt <value>  Optional custom prompt instructions (0-4000 characters; any {{placeholder}} must be in --allowed-variables).
+  --allowed-variables <value>  Comma-separated allowlisted placeholders (meeting_title, meeting_date, attendees, duration, length_mode, output_language, memo_outline).
+  --default-length <value>  Default length mode: concise, standard (default), or detailed.
+  --favorite  Pin the created template as a favorite immediately.
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by POST /api/agent/v1/meetings/templates (createAgentMeetingTemplate).
+Supports Plan -> Verify -> Apply via --dry-run, --expected-version (mtplslug1:...), and --operation-id.
+Examples:
+teamhub meetings templates create --slug weekly_standup --name-en "Weekly Standup" --default-length concise --dry-run --json
+teamhub meetings templates create --slug eng_sync --name-en "Engineering Sync" --sections-json '[{"key":"decisions","heading_en":"Decisions"}]' --json
+
+teamhub meetings templates update <template-id> [--name-en <text>] [--name-zh-cn <text>] [--description-en <text>] [--description-zh-cn <text>] [--sections-json <json-array>] [--prompt <text>] [--allowed-variables <csv>] [--default-length <concise|standard|detailed>] [--favorite | --no-favorite] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Update an owner-scoped custom meeting summary template (built-in templates are immutable).
+
+Arguments:
+  <template-id>  Custom summary template ID from teamhub meetings templates list.
+
+Options:
+  --name-en <value>  Updated English display name (1-120 characters).
+  --name-zh-cn <value>  Updated Simplified Chinese display name (0-120 characters).
+  --description-en <value>  Updated English description (0-500 characters).
+  --description-zh-cn <value>  Updated Simplified Chinese description (0-500 characters).
+  --sections-json <value>  Updated JSON array of up to 12 section objects ({key, heading_en, heading_zh_cn?, guidance?}).
+  --prompt <value>  Updated custom prompt instructions (0-4000 characters).
+  --allowed-variables <value>  Updated comma-separated allowlisted placeholders (meeting_title, meeting_date, attendees, duration, length_mode, output_language, memo_outline).
+  --default-length <value>  Updated default length mode: concise, standard, or detailed.
+  --favorite  Pin this template as a favorite (mutually exclusive with --no-favorite).
+  --no-favorite  Unpin this template from favorites (mutually exclusive with --favorite).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PATCH /api/agent/v1/meetings/templates/{templateId} (updateAgentMeetingTemplate).
+Built-in templates fail closed with HTTP 403 operation_forbidden; supports --dry-run, --expected-version (mtpl1:...), and --operation-id.
+Examples:
+teamhub meetings templates update mstpl_01 --name-en "Updated Sync" --dry-run --json
+teamhub meetings templates update mstpl_01 --default-length detailed --expected-version mtpl1:mstpl_01:0123456789abcdef --json
+
+teamhub meetings templates delete <template-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Request permanent deletion of an owner-scoped custom meeting summary template behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Arguments:
+  <template-id>  Custom summary template ID to permanently delete (built-in templates cannot be deleted).
+
+Options:
+  --rationale <value>  Optional reason shown on the Sponsor's confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier C action backed by DELETE /api/agent/v1/meetings/templates/{templateId} (deleteAgentMeetingTemplate).
+Requires explicit Sponsor approval on a cli_action_confirmation card (action_code: meetings.templates.delete, exits with code 6).
+Use --dry-run to inspect cascading preference/series-default cleanup and expected_state_version (mtpl1:...) without opening a card (exits with code 0).
+Examples:
+teamhub meetings templates delete mstpl_01 --dry-run --json
+teamhub meetings templates delete mstpl_01 --rationale "Retired quarterly format" --json
+
+teamhub meetings templates favorite <template-id> (--favorite | --no-favorite) [--dry-run] [--expected-version <token>] [--operation-id <id>] [flags]
+Pin or unpin any built-in or custom meeting summary template as a favorite.
+
+Arguments:
+  <template-id>  Built-in or custom summary template ID to pin or unpin.
+
+Options:
+  --favorite  Pin this template as a favorite (mutually exclusive with --no-favorite).
+  --no-favorite  Unpin this template from favorites (mutually exclusive with --favorite).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+AnotherMe-only Tier B write backed by PUT /api/agent/v1/meetings/templates/{templateId}/favorite (setAgentMeetingTemplateFavorite).
+Works on both built-in templates and owner custom templates; supports --dry-run, --expected-version (mtpl1:...), and --operation-id.
+Examples:
+teamhub meetings templates favorite one_on_one --favorite --dry-run --json
+teamhub meetings templates favorite mstpl_01 --no-favorite --json
 ",
   "memory": "exit 0
 teamhub memory forget --fact <text> [--agent-id <id>] [--scope all|user|agent|knowledge] [--reason <text>] [flags]

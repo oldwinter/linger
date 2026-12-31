@@ -583,6 +583,56 @@
       "清除说话人"
     ],
     "meetings hide": ["隐藏会议", "移出会议列表", "隐藏会议记录"],
+    "meetings preferences get": [
+      "查看会议偏好",
+      "会议工作区设置",
+      "自动总结开关",
+      "默认会议模板"
+    ],
+    "meetings preferences set": [
+      "修改会议偏好",
+      "设置会议工作区偏好",
+      "开关自动总结",
+      "设置默认会议模板",
+      "设置默认纪要长度",
+      "配置会议自动格式"
+    ],
+    "meetings templates list": [
+      "列出会议模板",
+      "查看会议纪要模板",
+      "总结模板列表",
+      "例会默认模板列表"
+    ],
+    "meetings templates create": [
+      "新建会议模板",
+      "创建会议纪要模板",
+      "添加自定义总结模板"
+    ],
+    "meetings templates update": [
+      "更新会议模板",
+      "编辑会议纪要模板",
+      "修改自定义总结模板"
+    ],
+    "meetings templates delete": [
+      "删除会议模板",
+      "移除自定义纪要模板",
+      "永久删除总结模板"
+    ],
+    "meetings templates favorite": [
+      "收藏会议模板",
+      "置顶会议模板",
+      "取消收藏会议模板"
+    ],
+    "meetings series-defaults set": [
+      "设置例会默认模板",
+      "绑定周期会议模板",
+      "日历系列默认模板"
+    ],
+    "meetings series-defaults delete": [
+      "删除例会默认模板",
+      "取消周期会议模板",
+      "清除日历系列默认模板"
+    ],
     "proactive shadow-divergence": ["记录影子规则分歧", "上报规则差异"],
     "proactive act": ["按授权规则执行", "主动规则建工作项"],
     "proactive subscriptions": ["查看跟进订阅", "列出外部线索订阅"],

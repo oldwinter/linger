@@ -1737,6 +1737,15 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Stage1SensitiveWrite:     true,
 		RequiresConfirmationCard: true,
 	},
+	"meetings_preferences_get":        {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false},
+	"meetings_preferences_set":        {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"meetings_templates_list":         {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false},
+	"meetings_templates_create":       {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"meetings_templates_update":       {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"meetings_templates_delete":       {Tier: ActionTierC, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true, RequiresConfirmationCard: true},
+	"meetings_templates_favorite":     {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"meetings_series_defaults_set":    {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
+	"meetings_series_defaults_delete": {Tier: ActionTierB, ReadOnlySweepAllowed: false, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false, Stage1SensitiveWrite: true},
 
 	// Library Full-Text Search, Storage Summary, and Trash (AnotherMe-only, owner-scoped).
 	"library_docs_search":     {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: false, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: false},

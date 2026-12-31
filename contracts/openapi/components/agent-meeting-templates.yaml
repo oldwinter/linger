@@ -1,0 +1,469 @@
+components:
+  schemas:
+    AgentMeetingSummaryLengthMode:
+      type: string
+      enum: [concise, standard, detailed]
+      x-enum-varnames:
+        - AgentMeetingSummaryLengthModeConcise
+        - AgentMeetingSummaryLengthModeStandard
+        - AgentMeetingSummaryLengthModeDetailed
+      description: Output detail density for generated meeting summaries and quick notes.
+
+    AgentMeetingLocalizedText:
+      type: object
+      additionalProperties: false
+      required: [en, zh_cn]
+      properties:
+        en:
+          type: string
+          maxLength: 500
+        zh_cn:
+          type: string
+          maxLength: 500
+
+    AgentMeetingSummaryTemplateSection:
+      type: object
+      additionalProperties: false
+      required: [key, heading_en]
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        heading_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        heading_zh_cn:
+          type: string
+          maxLength: 120
+        guidance:
+          type: string
+          maxLength: 500
+
+    AgentMeetingAutoFormatPreference:
+      type: object
+      additionalProperties: false
+      required: [instructions, variables]
+      properties:
+        instructions:
+          type: string
+          maxLength: 2000
+        variables:
+          type: array
+          maxItems: 7
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+
+    AgentMeetingWorkspacePreferences:
+      type: object
+      additionalProperties: false
+      required:
+        - auto_summarize_meetings
+        - default_template_id
+        - default_length_mode
+        - auto_format_preference
+        - allowed_template_variables
+        - state_version
+      properties:
+        auto_summarize_meetings:
+          type: boolean
+        default_template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        default_length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        auto_format_preference:
+          $ref: "#/components/schemas/AgentMeetingAutoFormatPreference"
+        self_speaker_profile:
+          $ref: "./agent-meetings.yaml#/components/schemas/AgentMeetingSelfSpeakerProfile"
+        allowed_template_variables:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Deterministic state version token (mpref1:...) for optimistic-concurrency updates.
+
+    AgentMeetingWorkspacePreferencesUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        auto_summarize_meetings:
+          type: boolean
+        default_template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$
+        default_length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        auto_format_preference:
+          $ref: "#/components/schemas/AgentMeetingAutoFormatPreference"
+        self_speaker_profile:
+          $ref: "./agent-meetings.yaml#/components/schemas/AgentMeetingSelfSpeakerProfile"
+        clear_self_speaker_profile:
+          type: boolean
+          description: When true (mutually exclusive with self_speaker_profile), clears the stored self speaker profile.
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without mutating preferences.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token (mpref1:...) from a prior read or dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingWorkspacePreferencesUpdateResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingWorkspacePreferences"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSummaryTemplate:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - slug
+        - is_builtin
+        - is_favorite
+        - name
+        - description
+        - sections
+        - prompt_instructions
+        - allowed_variables
+        - default_length_mode
+        - state_version
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+        is_builtin:
+          type: boolean
+        is_favorite:
+          type: boolean
+        name:
+          $ref: "#/components/schemas/AgentMeetingLocalizedText"
+        description:
+          $ref: "#/components/schemas/AgentMeetingLocalizedText"
+        sections:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/AgentMeetingSummaryTemplateSection"
+        prompt_instructions:
+          type: string
+          maxLength: 4000
+        allowed_variables:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+        default_length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Deterministic state version token (mtpl1:...) for optimistic-concurrency updates and deletion.
+
+    AgentMeetingSeriesTemplateDefault:
+      type: object
+      additionalProperties: false
+      required:
+        - calendar_series_id
+        - template_id
+        - length_mode
+        - updated_at
+        - state_version
+      properties:
+        calendar_series_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Deterministic state version token (mser1:...) for optimistic-concurrency series default updates.
+
+    AgentMeetingSummaryTemplateListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - series_defaults
+        - allowed_template_variables
+        - state_version
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMeetingSummaryTemplate"
+        series_defaults:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMeetingSeriesTemplateDefault"
+        allowed_template_variables:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Deterministic state version digest across templates and recurring series defaults.
+
+    AgentMeetingSummaryTemplateCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name_en]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
+        name_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        name_zh_cn:
+          type: string
+          maxLength: 120
+        description_en:
+          type: string
+          maxLength: 500
+        description_zh_cn:
+          type: string
+          maxLength: 500
+        sections:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/AgentMeetingSummaryTemplateSection"
+        prompt_instructions:
+          type: string
+          maxLength: 4000
+        allowed_variables:
+          type: array
+          maxItems: 7
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        default_length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        is_favorite:
+          type: boolean
+        dry_run:
+          type: boolean
+          description: When true, authorizes and validates the template without persisting it.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optional slug state version token (mtplslug1:...) from a prior dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSummaryTemplateUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        name_zh_cn:
+          type: string
+          maxLength: 120
+        description_en:
+          type: string
+          maxLength: 500
+        description_zh_cn:
+          type: string
+          maxLength: 500
+        sections:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/AgentMeetingSummaryTemplateSection"
+        prompt_instructions:
+          type: string
+          maxLength: 4000
+        allowed_variables:
+          type: array
+          maxItems: 7
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        default_length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        is_favorite:
+          type: boolean
+        dry_run:
+          type: boolean
+          description: When true, authorizes and previews the template patch without modifying stored state.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token (mtpl1:...) from a prior read or dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSummaryTemplateUpdateResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingSummaryTemplate"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSummaryTemplateDeleteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, computes the deletion preview and expected_state_version without creating a confirmation card.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token (mtpl1:...) from a prior list or dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSummaryTemplateDeleteResponse:
+      oneOf:
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSummaryTemplateFavoriteRequest:
+      type: object
+      additionalProperties: false
+      required: [is_favorite]
+      properties:
+        is_favorite:
+          type: boolean
+        dry_run:
+          type: boolean
+          description: When true, authorizes and previews the favorite toggle without mutating state.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token (mtpl1:...) from a prior list or dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSummaryTemplateFavoriteResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingSummaryTemplate"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSeriesDefaultSetRequest:
+      type: object
+      additionalProperties: false
+      required: [template_id]
+      properties:
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$
+        length_mode:
+          $ref: "#/components/schemas/AgentMeetingSummaryLengthMode"
+        dry_run:
+          type: boolean
+          description: When true, validates the template reference and previews the series default without mutating state.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token (mser1:...) for this recurring series default.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSeriesDefaultSetResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingSeriesTemplateDefault"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSeriesDefaultDeleteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        dry_run:
+          type: boolean
+          description: When true, previews removal of the recurring series default without mutating state.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token (mser1:...) for this recurring series default.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSeriesDefaultDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [calendar_series_id, deleted]
+      properties:
+        calendar_series_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        deleted:
+          type: boolean
+
+    AgentMeetingSeriesDefaultDeleteResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingSeriesDefaultDeleteResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
