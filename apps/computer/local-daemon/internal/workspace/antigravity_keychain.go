@@ -24,8 +24,11 @@ const (
 	// AntigravityKeychainService is the macOS Keychain service name that agy
 	// uses to store its native OAuth credentials.
 	AntigravityKeychainService = "gemini"
-	// AntigravityKeychainAccount is the macOS Keychain account name that agy
-	// uses to store its native OAuth credentials.
+	// AntigravityUnifiedKeychainAccount is the macOS Keychain account name that
+	// agy uses for unified OAuth credentials.
+	AntigravityUnifiedKeychainAccount = "antigravity-unified"
+	// AntigravityKeychainAccount is the legacy macOS Keychain account name that
+	// agy uses for native OAuth credentials.
 	AntigravityKeychainAccount = "antigravity"
 	// AntigravityKeyringUnavailableFile is the file name inside the Antigravity
 	// app data cache directory that tells agy to skip OS Keychain access and use
@@ -39,6 +42,32 @@ const (
 	antigravityKeychainProjectedPrefix   = "keychain-projected:"
 	antigravityUnifiedSessionMarkerValue = "1"
 )
+
+// antigravityKeychainAccounts defines the macOS Keychain lookup priority:
+// unified OAuth first, falling back to legacy only on item-not-found (exit 44).
+var antigravityKeychainAccounts = [...]string{
+	AntigravityUnifiedKeychainAccount,
+	AntigravityKeychainAccount,
+}
+
+func antigravityKeychainMetadataArgsForAccount(account string) []string {
+	// Strictly omit -w and -g so macOS Keychain never triggers an interactive
+	// access prompt when polling credential revision metadata.
+	return []string{
+		"find-generic-password",
+		"-s", AntigravityKeychainService,
+		"-a", account,
+	}
+}
+
+func antigravityKeychainLaunchSecretArgsForAccount(account string) []string {
+	return []string{
+		"find-generic-password",
+		"-s", AntigravityKeychainService,
+		"-a", account,
+		"-w",
+	}
+}
 
 // AntigravityKeychainProjectedDigestPrefix marks `.linger-auth-source.sha256*`
 // markers that were projected from the host macOS Keychain during active launch.
@@ -93,7 +122,8 @@ const (
 )
 
 // AntigravityKeychainMetadata holds the non-secret attributes parsed from
-// `security find-generic-password -s gemini -a antigravity` (without -w/-g).
+// `security find-generic-password -s gemini -a <account>` (without -w/-g),
+// preferring `antigravity-unified` and falling back to `antigravity`.
 type AntigravityKeychainMetadata struct {
 	KeychainPath string
 	Version      string
@@ -110,12 +140,19 @@ type AntigravityKeychainMetadata struct {
 // detected without ever reading secret data.
 func (m AntigravityKeychainMetadata) Fingerprint() string {
 	sum := sha256.New()
-	if m.KeychainPath == "" && m.Version == "" && m.Class == "" &&
-		m.Service == "" && m.Account == "" && m.CreatedAt == "" && m.ModifiedAt == "" {
-		if m.rawDigest == "" {
+	hasStructured := m.KeychainPath != "" || m.Version != "" || m.Class != "" ||
+		m.Service != "" || m.CreatedAt != "" || m.ModifiedAt != ""
+	if !hasStructured {
+		switch {
+		case m.Account == "" && m.rawDigest == "":
 			return ""
+		case m.Account != "" && m.rawDigest != "":
+			_, _ = fmt.Fprintf(sum, "account=%s\x00raw\x00%s\n", m.Account, m.rawDigest)
+		case m.rawDigest != "":
+			_, _ = fmt.Fprintf(sum, "raw\x00%s\n", m.rawDigest)
+		default:
+			_, _ = fmt.Fprintf(sum, "account=%s\n", m.Account)
 		}
-		_, _ = fmt.Fprintf(sum, "raw\x00%s\n", m.rawDigest)
 		return hex.EncodeToString(sum.Sum(nil))
 	}
 	_, _ = fmt.Fprintf(
@@ -139,12 +176,21 @@ func (m AntigravityKeychainMetadata) Fingerprint() string {
 // changes still produce a distinct fingerprint.
 func (m AntigravityKeychainMetadata) StableIdentityFingerprint() string {
 	sum := sha256.New()
-	if m.KeychainPath == "" && m.Version == "" && m.Class == "" &&
-		m.Service == "" && m.Account == "" && m.CreatedAt == "" {
-		if m.rawDigest == "" {
+	hasStructured := m.KeychainPath != "" || m.Version != "" || m.Class != "" ||
+		m.Service != "" || m.CreatedAt != ""
+	if !hasStructured {
+		switch {
+		case m.Account != "" && m.ModifiedAt != "":
+			_, _ = fmt.Fprintf(sum, "account=%s\n", m.Account)
+		case m.Account != "" && m.rawDigest != "":
+			_, _ = fmt.Fprintf(sum, "account=%s\x00raw\x00%s\n", m.Account, m.rawDigest)
+		case m.rawDigest != "":
+			_, _ = fmt.Fprintf(sum, "raw\x00%s\n", m.rawDigest)
+		case m.Account != "":
+			_, _ = fmt.Fprintf(sum, "account=%s\n", m.Account)
+		default:
 			return ""
 		}
-		_, _ = fmt.Fprintf(sum, "raw\x00%s\n", m.rawDigest)
 		return hex.EncodeToString(sum.Sum(nil))
 	}
 	_, _ = fmt.Fprintf(
@@ -274,17 +320,25 @@ func unquoteKeychainDisplayString(quoted string) (string, error) {
 	return strings.TrimRight(inner, "\x00"), nil
 }
 
+type antigravityKeychainLaunchSecret struct {
+	Account string
+	Raw     []byte
+}
+
 // antigravityKeychainHooks allows deterministic, race-safe test overrides of
 // platform zero-prompt Keychain metadata probes, active-launch secret reads,
 // and container checks.
 var (
-	antigravityKeychainHooksMu            sync.RWMutex
-	antigravityGOOS                       = func() string { return runtime.GOOS }
-	antigravityKeychainMetaFn             = probeAntigravityKeychainMetadataPlatform
-	antigravityKeychainMetaHooked         bool
-	antigravityKeychainLaunchSecretFn     = readAntigravityKeychainSecretForLaunchPlatform
-	antigravityKeychainLaunchSecretHooked bool
-	antigravityContainerCheckFn           = detectContainerMarkerFiles
+	antigravityKeychainHooksMu               sync.RWMutex
+	antigravityGOOS                          = func() string { return runtime.GOOS }
+	antigravityKeychainMetaAccountFn         = probeAntigravityKeychainMetadataForAccountPlatform
+	antigravityKeychainMetaFn                = probeAntigravityKeychainMetadataPlatform
+	antigravityKeychainMetaHooked            bool
+	antigravityKeychainLaunchTimeout         = antigravityKeychainTimeout
+	antigravityKeychainLaunchSecretAccountFn = readAntigravityKeychainSecretForAccountPlatform
+	antigravityKeychainLaunchSecretFn        = readAntigravityKeychainSecretForLaunchPlatform
+	antigravityKeychainLaunchSecretHooked    bool
+	antigravityContainerCheckFn              = detectContainerMarkerFiles
 )
 
 func isAntigravityKeychainMetaHooked() bool {
@@ -315,7 +369,13 @@ func SetAntigravityKeychainLaunchSecretReaderForTest(
 		antigravityKeychainLaunchSecretFn = readAntigravityKeychainSecretForLaunchPlatform
 		antigravityKeychainLaunchSecretHooked = false
 	} else {
-		antigravityKeychainLaunchSecretFn = fn
+		antigravityKeychainLaunchSecretFn = func(ctx context.Context) (antigravityKeychainLaunchSecret, error) {
+			raw, err := fn(ctx)
+			if err != nil {
+				return antigravityKeychainLaunchSecret{}, err
+			}
+			return antigravityKeychainLaunchSecret{Raw: raw}, nil
+		}
 		antigravityKeychainLaunchSecretHooked = true
 	}
 	antigravityKeychainHooksMu.Unlock()
@@ -325,6 +385,98 @@ func SetAntigravityKeychainLaunchSecretReaderForTest(
 		antigravityKeychainLaunchSecretHooked = origHooked
 		antigravityKeychainHooksMu.Unlock()
 	}
+}
+
+func probeAntigravityKeychainMetadataPlatform(ctx context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, err
+	}
+	antigravityKeychainHooksMu.RLock()
+	probeAccount := antigravityKeychainMetaAccountFn
+	antigravityKeychainHooksMu.RUnlock()
+	if probeAccount == nil {
+		return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, nil
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
+	defer cancel()
+
+	for _, account := range antigravityKeychainAccounts {
+		if err := cmdCtx.Err(); err != nil {
+			return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, err
+		}
+		meta, status, err := probeAccount(cmdCtx, account)
+		switch status {
+		case AntigravityKeychainFound:
+			if meta.Account == "" {
+				meta.Account = account
+			}
+			return meta, AntigravityKeychainFound, nil
+		case AntigravityKeychainNotFound:
+			continue
+		default:
+			// Fail closed on any non-44 error so a locked or denied Keychain
+			// never falls back to a stale legacy account.
+			return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, sanitizeAntigravityKeychainMetadataError(err)
+		}
+	}
+	return AntigravityKeychainMetadata{}, AntigravityKeychainNotFound, nil
+}
+
+func sanitizeAntigravityKeychainMetadataError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return errors.New("antigravity macOS Keychain metadata could not be queried")
+}
+
+func readAntigravityKeychainSecretForLaunchPlatform(ctx context.Context) (antigravityKeychainLaunchSecret, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
+	}
+	antigravityKeychainHooksMu.RLock()
+	readAccount := antigravityKeychainLaunchSecretAccountFn
+	timeout := antigravityKeychainLaunchTimeout
+	antigravityKeychainHooksMu.RUnlock()
+	if readAccount == nil {
+		return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
+	}
+	if timeout <= 0 {
+		timeout = antigravityKeychainTimeout
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for _, account := range antigravityKeychainAccounts {
+		if err := cmdCtx.Err(); err != nil {
+			return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
+		}
+		raw, err := readAccount(cmdCtx, account)
+		if err == nil {
+			return antigravityKeychainLaunchSecret{
+				Account: account,
+				Raw:     raw,
+			}, nil
+		}
+		if errors.Is(err, ErrAntigravityKeychainItemNotFound) {
+			continue
+		}
+		if errors.Is(err, ErrAntigravityKeychainSecretMalformed) {
+			return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretMalformed
+		}
+		// Fail closed on any non-44 error so a locked, denied, or timed-out
+		// unified Keychain lookup never projects a stale legacy account.
+		return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
+	}
+	return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainItemNotFound
 }
 
 func isAntigravityHostUserHomeForKeychain(environment map[string]string) bool {
@@ -360,39 +512,55 @@ func shouldProjectAntigravityHostKeychain(environment map[string]string) bool {
 }
 
 // readAntigravityKeychainSecretForLaunch performs an active-launch-only read of
-// the single `gemini/antigravity` macOS Keychain secret. Passive paths must
-// never call this function.
-func readAntigravityKeychainSecretForLaunch(ctx context.Context) ([]byte, error) {
+// the active Antigravity macOS Keychain secret, preferring
+// `gemini/antigravity-unified` and falling back to `gemini/antigravity` only on
+// item-not-found (exit 44). Passive paths must never call this function.
+func readAntigravityKeychainSecretForLaunch(ctx context.Context) (antigravityKeychainLaunchSecret, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, ErrAntigravityKeychainSecretUnavailable
+		return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
 	}
 	antigravityKeychainHooksMu.RLock()
 	fn := antigravityKeychainLaunchSecretFn
+	timeout := antigravityKeychainLaunchTimeout
 	antigravityKeychainHooksMu.RUnlock()
 	if fn == nil {
-		return nil, ErrAntigravityKeychainSecretUnavailable
+		return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
+	if timeout <= 0 {
+		timeout = antigravityKeychainTimeout
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	raw, err := fn(cmdCtx)
+	secret, err := fn(cmdCtx)
 	if err != nil {
 		if errors.Is(err, ErrAntigravityKeychainItemNotFound) {
-			return nil, ErrAntigravityKeychainItemNotFound
+			return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainItemNotFound
 		}
 		if errors.Is(err, ErrAntigravityKeychainSecretMalformed) {
-			return nil, ErrAntigravityKeychainSecretMalformed
+			return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretMalformed
 		}
-		return nil, ErrAntigravityKeychainSecretUnavailable
+		return antigravityKeychainLaunchSecret{}, ErrAntigravityKeychainSecretUnavailable
 	}
-	return raw, nil
+	return secret, nil
 }
 
 type antigravityKeychainProjectedToken struct {
 	RawJSON []byte
 	Unified bool
+}
+
+func decodeAntigravityKeychainSecretForAccount(account string, raw []byte) (antigravityKeychainProjectedToken, error) {
+	projected, err := decodeAntigravityKeychainSecretPayload(raw)
+	if err != nil {
+		return antigravityKeychainProjectedToken{}, err
+	}
+	if account == AntigravityUnifiedKeychainAccount {
+		projected.Unified = true
+	}
+	return projected, nil
 }
 
 func isAllASCIIHex(data []byte) bool {
@@ -411,7 +579,7 @@ func isAllASCIIHex(data []byte) bool {
 }
 
 // decodeAntigravityKeychainSecretPayload decodes the output of macOS
-// `/usr/bin/security find-generic-password -s gemini -a antigravity -w`
+// `/usr/bin/security find-generic-password -s gemini -a <account> -w`
 // (supporting optional hex encoding from `security -w` and Zalando
 // `go-keyring-base64:` wrapping) and validates that the decoded payload is an
 // Antigravity OAuth JSON object containing a non-empty `auth_method` string and

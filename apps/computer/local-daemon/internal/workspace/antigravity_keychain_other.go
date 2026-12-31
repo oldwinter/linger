@@ -4,10 +4,10 @@ package workspace
 
 import "context"
 
-func probeAntigravityKeychainMetadataPlatform(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+func probeAntigravityKeychainMetadataForAccountPlatform(context.Context, string) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
 	return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, nil
 }
 
-func readAntigravityKeychainSecretForLaunchPlatform(context.Context) ([]byte, error) {
+func readAntigravityKeychainSecretForAccountPlatform(context.Context, string) ([]byte, error) {
 	return nil, ErrAntigravityKeychainSecretUnavailable
 }
