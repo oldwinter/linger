@@ -199,6 +199,7 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 		descriptor: descriptor, operation: operation, upstream: upstream,
 		client: &http.Client{
 			Timeout:       requestTimeout,
+			Transport:     newBoundedUncompressedRoundTripper(http.DefaultTransport, int64(proxyToolOutputBufferCapBytes)),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Local MCP redirect is forbidden") },
 		},
 		ctx: proxyCtx, cancel: cancel, slots: make(chan struct{}, maxActiveRequests),
@@ -367,12 +368,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		copyHeaders(upstream.Header, request.Header)
-		if interceptBaselineList || (p.guard != nil && hasToolsCall) {
-			// Clear client Accept-Encoding so Go's HTTP transport negotiates
-			// gzip transparently and never yields opaque compressed payloads
-			// that cannot be baseline-verified or output-guarded.
-			upstream.Header.Del("Accept-Encoding")
-		}
+		// Clear client Accept-Encoding so Go's HTTP transport negotiates gzip
+		// transparently on every endpoint and response decompression stays
+		// bounded at the proxy transport boundary.
+		upstream.Header.Del("Accept-Encoding")
 		upstream.Header.Set("Authorization", "Bearer "+p.descriptor.RelayToken)
 		upstream.Header.Set("X-Linger-Operation-Id", p.operation.OperationID)
 		upstream.Header.Set("X-Linger-Execution-Lease-Id", p.operation.ExecutionLeaseID)
@@ -385,6 +384,7 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		boundUncompressedResponse(response, int64(proxyToolOutputBufferCapBytes))
 		if response.StatusCode != http.StatusServiceUnavailable || response.Header.Get("X-Linger-Relay-Not-Dispatched") != "1" {
 			break
 		}
@@ -417,23 +417,7 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		p.handleGuardedToolsCallResponse(writer, response, responseMedia, observed)
 		return
 	}
-	copyHeaders(writer.Header(), response.Header)
-	writer.WriteHeader(response.StatusCode)
-	var downstream io.Writer = writer
-	if responseMedia == "text/event-stream" {
-		// A subscription may stay open after a small acknowledgement. Deliver
-		// headers and each chunk without waiting for the HTTP buffer or EOF.
-		if err := http.NewResponseController(writer).Flush(); err != nil {
-			if observed != nil {
-				observed.interrupted = true
-			}
-			return
-		}
-		downstream = sseResponseWriter{writer}
-	}
-	if _, err := io.Copy(downstream, response.Body); err != nil && observed != nil {
-		observed.interrupted = true
-	}
+	writeProxiedResponse(writer, response, responseMedia, observed)
 }
 
 func (p *proxy) writeSpillChunk(writer http.ResponseWriter, request rpcRequest) {

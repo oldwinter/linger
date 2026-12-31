@@ -73,17 +73,8 @@ func (p *proxy) handleGuardedToolsCallResponse(
 			}
 			return
 		}
-		var streamBody io.Reader = response.Body
-		if response.Uncompressed {
-			// Go's http.Transport wraps standard gzip/GZIP responses in an
-			// unbounded gzipReader and strips Content-Encoding. Apply the same
-			// decompression cap as openStreamingDecompressor.
-			streamBody = &boundedDecompressReader{
-				rc:        response.Body,
-				remaining: int64(proxyToolOutputBufferCapBytes),
-			}
-		}
-		if interrupted := p.guard.streamGuardedSSE(p.descriptor.Name, writer, streamBody); interrupted && observed != nil {
+		boundUncompressedResponse(response, int64(proxyToolOutputBufferCapBytes))
+		if interrupted := p.guard.streamGuardedSSE(p.descriptor.Name, writer, response.Body); interrupted && observed != nil {
 			observed.interrupted = true
 		}
 		return
@@ -113,6 +104,149 @@ func (p *proxy) handleGuardedToolsCallResponse(
 }
 
 var errCompressedStreamLimitExceeded = errors.New("compressed SSE stream exceeded output guard decompression cap")
+
+type boundedUncompressedRoundTripper struct {
+	base     http.RoundTripper
+	maxBytes int64
+}
+
+func newBoundedUncompressedRoundTripper(base http.RoundTripper, maxBytes int64) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &boundedUncompressedRoundTripper{
+		base:     base,
+		maxBytes: maxBytes,
+	}
+}
+
+func (t *boundedUncompressedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	boundUncompressedResponse(resp, t.maxBytes)
+	return resp, nil
+}
+
+func (t *boundedUncompressedRoundTripper) CloseIdleConnections() {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if closer, ok := base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// boundUncompressedResponse caps transparent http.Transport gzip decompression
+// once at the transport boundary so every proxy response path inherits the
+// same memory and bandwidth ceiling without double-wrapping.
+func boundUncompressedResponse(response *http.Response, capBytes int64) {
+	if response == nil || response.Body == nil || !response.Uncompressed || capBytes <= 0 {
+		return
+	}
+	if existing, already := response.Body.(*boundedDecompressReader); already {
+		if existing.remaining > capBytes {
+			existing.remaining = capBytes
+		}
+		return
+	}
+	response.Body = &boundedDecompressReader{
+		rc:        response.Body,
+		remaining: capBytes,
+	}
+}
+
+func writeProxiedResponse(
+	writer http.ResponseWriter,
+	response *http.Response,
+	responseMedia string,
+	observed *catalogWriter,
+) {
+	if hasUnexpectedContentEncoding(response.Header) {
+		if responseMedia == "text/event-stream" {
+			decomp, ok := openStreamingDecompressor(response.Header, response.Body, proxyToolOutputBufferCapBytes)
+			if !ok {
+				writer.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer decomp.Close()
+			copyHeaders(writer.Header(), response.Header)
+			writer.Header().Del("Content-Encoding")
+			writer.Header().Del("Content-Length")
+			writer.WriteHeader(response.StatusCode)
+			if err := http.NewResponseController(writer).Flush(); err != nil {
+				if observed != nil {
+					observed.interrupted = true
+				}
+				return
+			}
+			if _, err := io.Copy(sseResponseWriter{writer}, decomp); err != nil && observed != nil {
+				observed.interrupted = true
+			}
+			return
+		}
+		decoded, ok := decodeBoundedCompressedBody(response.Header, response.Body, proxyToolOutputBufferCapBytes)
+		if !ok {
+			writer.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		copyHeaders(writer.Header(), response.Header)
+		writer.Header().Del("Content-Encoding")
+		writer.Header().Del("Content-Length")
+		writer.WriteHeader(response.StatusCode)
+		if len(decoded) > 0 {
+			if _, err := writer.Write(decoded); err != nil && observed != nil {
+				observed.interrupted = true
+			}
+		}
+		return
+	}
+
+	if responseMedia == "text/event-stream" {
+		copyHeaders(writer.Header(), response.Header)
+		writer.WriteHeader(response.StatusCode)
+		// A subscription may stay open after a small acknowledgement. Deliver
+		// headers and each chunk without waiting for the HTTP buffer or EOF.
+		if err := http.NewResponseController(writer).Flush(); err != nil {
+			if observed != nil {
+				observed.interrupted = true
+			}
+			return
+		}
+		if _, err := io.Copy(sseResponseWriter{writer}, response.Body); err != nil && observed != nil {
+			observed.interrupted = true
+		}
+		return
+	}
+
+	if response.Uncompressed || response.StatusCode < http.StatusOK || response.StatusCode > 299 {
+		rawResp, readErr := io.ReadAll(io.LimitReader(response.Body, proxyToolOutputBufferCapBytes+1))
+		if readErr != nil || len(rawResp) > proxyToolOutputBufferCapBytes {
+			writer.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		copyHeaders(writer.Header(), response.Header)
+		writer.WriteHeader(response.StatusCode)
+		if len(rawResp) > 0 {
+			if _, err := writer.Write(rawResp); err != nil && observed != nil {
+				observed.interrupted = true
+			}
+		}
+		return
+	}
+
+	copyHeaders(writer.Header(), response.Header)
+	writer.WriteHeader(response.StatusCode)
+	if _, err := io.Copy(writer, response.Body); err != nil && observed != nil {
+		observed.interrupted = true
+	}
+}
 
 type boundedDecompressReader struct {
 	rc        io.ReadCloser
