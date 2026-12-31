@@ -814,7 +814,6 @@ function MomentFeedbackFooter({
   const isPromotingThisItem =
     !actionsDisabled &&
     Boolean(feedbackNotice.canPromoteRule) &&
-    !feedbackNotice.isError &&
     promotingRule !== null &&
     isPromotableMomentFeedbackAction(feedbackNotice.action) &&
     promotingRule.action === feedbackNotice.action &&
@@ -928,7 +927,7 @@ function MomentFeedbackFooter({
             tone="primary"
             type="button"
           >
-            {t(v2m.momentRuleSaveButton)}
+            {t(feedbackNotice.isError ? m.retry : v2m.momentRuleSaveButton)}
           </Button>
         </div>
       ) : null}

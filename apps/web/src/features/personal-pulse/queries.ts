@@ -43,6 +43,31 @@ import { getLanguage } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { dayKey } from "@/lib/date-format";
 
+import {
+  bumpGoalItemEpoch,
+  clearObservedAuthQueryIfMatches,
+  createObservedAuthQuerySlot,
+  DEFAULT_AUTH_STATUS_SNAPSHOT,
+  hasLivePulsePrincipal,
+  invokeOwnedMutation,
+  isGoalDeleted,
+  isLivePrincipalScope,
+  markGoalDeleted,
+  matchesExpectedPrincipal,
+  PulseAuthOwnershipError,
+  readGoalItemEpoch,
+  recordWeakClearBarrier,
+  tenantScopeKey,
+  updateObservedAuthQuery,
+  wrapOwnedMutateOptions,
+  type AuthSourceSnapshot,
+  type ObservedAuthQuerySlot,
+  type OwnedMutationEnvelope,
+  type PulseAuthStatusSnapshot,
+} from "./auth-scope-guard";
+
+export type { PulseAuthStatusSnapshot };
+
 export const ENTITY_ANCHOR_MAX_CODE_POINTS = 120;
 export const ENTITY_ANCHORS_MAX = 12;
 export const MOMENT_RULE_TEXT_MAX_CODE_POINTS = 200;
@@ -140,31 +165,6 @@ const PULSE_SENTINEL_QUERY_KEY = [
 
 let nextSentinelTokenId = 0;
 
-export interface PulseAuthStatusSnapshot {
-  readonly authEpoch: number;
-  readonly awaitingPostClearPrincipal: boolean;
-  readonly isMismatched: boolean;
-  readonly isSignedOut: boolean;
-  readonly resolvedAccountId: string | undefined;
-}
-
-const DEFAULT_AUTH_STATUS_SNAPSHOT: PulseAuthStatusSnapshot = {
-  authEpoch: 1,
-  awaitingPostClearPrincipal: false,
-  isMismatched: false,
-  isSignedOut: false,
-  resolvedAccountId: undefined,
-};
-
-interface AuthSourceSnapshot {
-  readonly effectiveAccountId: string | null | undefined;
-  readonly identityAccountId: string | null | undefined;
-  readonly mismatched: boolean;
-  readonly sessionAccountId: string | null | undefined;
-  readonly sessionId: string | null | undefined;
-  readonly signedOut: boolean;
-}
-
 interface PulseAuthOwnership {
   readonly accountId: string;
   readonly authEpoch: number;
@@ -189,7 +189,6 @@ interface PulseClientCoordinator {
   curationWriteSeqs: Map<string, number>;
   deletedGoalIds: Map<string, Set<string>>;
   goalItemMutationEpochs: Map<string, number>;
-  hadUnownedRead: boolean;
   hasAuthenticatedSignal: boolean;
   installingSentinel: boolean;
   lastClient: TeamHubClient | null;
@@ -202,26 +201,18 @@ interface PulseClientCoordinator {
   lastKnownIdentityAccountId: string | undefined;
   lastKnownSessionAccountId: string | undefined;
   lastKnownSessionId: string | undefined;
-  lastObservedIdentityQuery: object | null;
-  lastObservedIdentityUpdateCount: number;
-  lastObservedSessionQuery: object | null;
-  lastObservedSessionUpdateCount: number;
+  lastObservedIdentitySlot: ObservedAuthQuerySlot;
+  lastObservedSessionSlot: ObservedAuthQuerySlot;
   listeners: Set<() => void>;
   liveEffectiveAccountId: string | undefined;
   mountedUsers: number;
   mutationEpochs: Map<string, number>;
+  observedUnresolvedRender: boolean;
   refreshSeqs: Map<string, number>;
   seenSignOutGeneration: number;
   sentinelToken: number | null;
   snapshot: PulseAuthStatusSnapshot;
   teardownActiveHooks: (() => void) | null;
-}
-
-class PulseAuthOwnershipError extends Error {
-  constructor(message = "Session changed") {
-    super(message);
-    this.name = "PulseAuthOwnershipError";
-  }
 }
 
 const coordinators = new WeakMap<QueryClient, PulseClientCoordinator>();
@@ -251,7 +242,6 @@ function getCoordinator(queryClient: QueryClient): PulseClientCoordinator {
       curationWriteSeqs: new Map(),
       deletedGoalIds: new Map(),
       goalItemMutationEpochs: new Map(),
-      hadUnownedRead: false,
       hasAuthenticatedSignal: false,
       installingSentinel: false,
       lastClient: null,
@@ -261,14 +251,13 @@ function getCoordinator(queryClient: QueryClient): PulseClientCoordinator {
       lastKnownIdentityAccountId: undefined,
       lastKnownSessionAccountId: undefined,
       lastKnownSessionId: undefined,
-      lastObservedIdentityQuery: null,
-      lastObservedIdentityUpdateCount: 0,
-      lastObservedSessionQuery: null,
-      lastObservedSessionUpdateCount: 0,
+      lastObservedIdentitySlot: createObservedAuthQuerySlot(),
+      lastObservedSessionSlot: createObservedAuthQuerySlot(),
       listeners: new Set(),
       liveEffectiveAccountId: undefined,
       mountedUsers: 0,
       mutationEpochs: new Map(),
+      observedUnresolvedRender: false,
       refreshSeqs: new Map(),
       seenSignOutGeneration: globalSignOutGeneration,
       sentinelToken: null,
@@ -308,22 +297,14 @@ function recordLiveClearBarrier(
 }
 
 function recordObservedClearBarrier(coord: PulseClientCoordinator) {
-  if (coord.lastObservedSessionQuery) {
-    const prev =
-      coord.clearedAuthBarriers.get(coord.lastObservedSessionQuery) ?? -1;
-    coord.clearedAuthBarriers.set(
-      coord.lastObservedSessionQuery,
-      Math.max(prev, coord.lastObservedSessionUpdateCount),
-    );
-  }
-  if (coord.lastObservedIdentityQuery) {
-    const prev =
-      coord.clearedAuthBarriers.get(coord.lastObservedIdentityQuery) ?? -1;
-    coord.clearedAuthBarriers.set(
-      coord.lastObservedIdentityQuery,
-      Math.max(prev, coord.lastObservedIdentityUpdateCount),
-    );
-  }
+  recordWeakClearBarrier(
+    coord.clearedAuthBarriers,
+    coord.lastObservedSessionSlot,
+  );
+  recordWeakClearBarrier(
+    coord.clearedAuthBarriers,
+    coord.lastObservedIdentitySlot,
+  );
 }
 
 function queryKeyMatches(
@@ -368,12 +349,18 @@ function readAuthSnapshot(
       identityQuery.state.dataUpdateCount > identityBlockedAt);
 
   if (sessionVisible && sessionQuery) {
-    coord.lastObservedSessionQuery = sessionQuery;
-    coord.lastObservedSessionUpdateCount = sessionQuery.state.dataUpdateCount;
+    updateObservedAuthQuery(
+      coord.lastObservedSessionSlot,
+      sessionQuery,
+      sessionQuery.state.dataUpdateCount,
+    );
   }
   if (identityVisible && identityQuery) {
-    coord.lastObservedIdentityQuery = identityQuery;
-    coord.lastObservedIdentityUpdateCount = identityQuery.state.dataUpdateCount;
+    updateObservedAuthQuery(
+      coord.lastObservedIdentitySlot,
+      identityQuery,
+      identityQuery.state.dataUpdateCount,
+    );
   }
 
   const session = sessionVisible
@@ -434,7 +421,7 @@ function advanceEpoch(coord: PulseClientCoordinator, clearKnownAuth: boolean) {
   coord.curationWriteSeqs.clear();
   coord.lastCommittedCurationWriteSeqs.clear();
   coord.deletedGoalIds.clear();
-  coord.hadUnownedRead = false;
+  coord.observedUnresolvedRender = false;
   if (clearKnownAuth) {
     coord.authMismatched = false;
     coord.awaitingPostClearPrincipal = true;
@@ -642,15 +629,15 @@ function reconcileAuthStatus(
       coord.lastKnownEffectiveAccountId !== undefined &&
       snap.effectiveAccountId !== undefined &&
       snap.effectiveAccountId !== coord.lastKnownEffectiveAccountId;
-    const firstPrincipalAfterUnownedRead =
-      coord.hadUnownedRead && liveNonEmptyAccount !== undefined;
+    const firstPrincipalAfterUnresolvedRender =
+      coord.observedUnresolvedRender && liveNonEmptyAccount !== undefined;
 
     if (
       sessionIdChanged ||
       sessionAccountChanged ||
       identityAccountChanged ||
       effectiveAccountChanged ||
-      firstPrincipalAfterUnownedRead
+      firstPrincipalAfterUnresolvedRender
     ) {
       advanceEpoch(coord, false);
       coord.authMismatched = false;
@@ -679,6 +666,8 @@ function reconcileAuthStatus(
       if (liveNonEmptyAccount !== undefined) {
         coord.lastKnownEffectiveAccountId = liveNonEmptyAccount;
         coord.hasAuthenticatedSignal = true;
+      } else if (coord.lastKnownEffectiveAccountId === undefined) {
+        coord.observedUnresolvedRender = true;
       }
       coord.liveEffectiveAccountId = liveNonEmptyAccount;
     }
@@ -831,26 +820,12 @@ export function isPulseAuthValidForEpoch(
   ) {
     return false;
   }
-  if (expectedPrincipalScope !== undefined) {
-    if (expectedPrincipalScope === "__unowned__") {
-      if (status.resolvedAccountId !== undefined) return false;
-    } else if (status.resolvedAccountId !== expectedPrincipalScope) {
-      return false;
-    }
+  if (
+    !matchesExpectedPrincipal(status.resolvedAccountId, expectedPrincipalScope)
+  ) {
+    return false;
   }
   return true;
-}
-
-function tenantScopeKey(authEpoch: number, tenantId: string): string {
-  return `${authEpoch}\0${tenantId}`;
-}
-
-function goalItemScopeKey(
-  authEpoch: number,
-  tenantId: string,
-  goalId: string,
-): string {
-  return `${authEpoch}\0${tenantId}\0${goalId}`;
 }
 
 function readGoalItemMutationEpoch(
@@ -859,10 +834,11 @@ function readGoalItemMutationEpoch(
   tenantId: string,
   goalId: string,
 ): number {
-  return (
-    coord.goalItemMutationEpochs.get(
-      goalItemScopeKey(authEpoch, tenantId, goalId),
-    ) ?? 0
+  return readGoalItemEpoch(
+    coord.goalItemMutationEpochs,
+    authEpoch,
+    tenantId,
+    goalId,
   );
 }
 
@@ -872,10 +848,12 @@ function bumpGoalItemMutationEpoch(
   tenantId: string,
   goalId: string,
 ): number {
-  const key = goalItemScopeKey(authEpoch, tenantId, goalId);
-  const next = (coord.goalItemMutationEpochs.get(key) ?? 0) + 1;
-  coord.goalItemMutationEpochs.set(key, next);
-  return next;
+  return bumpGoalItemEpoch(
+    coord.goalItemMutationEpochs,
+    authEpoch,
+    tenantId,
+    goalId,
+  );
 }
 
 function markGoalDeletedInScope(
@@ -884,13 +862,7 @@ function markGoalDeletedInScope(
   tenantId: string,
   goalId: string,
 ): void {
-  const key = tenantScopeKey(authEpoch, tenantId);
-  let set = coord.deletedGoalIds.get(key);
-  if (!set) {
-    set = new Set();
-    coord.deletedGoalIds.set(key, set);
-  }
-  set.add(goalId);
+  markGoalDeleted(coord.deletedGoalIds, authEpoch, tenantId, goalId);
 }
 
 function isGoalDeletedInScope(
@@ -899,10 +871,20 @@ function isGoalDeletedInScope(
   tenantId: string,
   goalId: string,
 ): boolean {
-  return (
-    coord.deletedGoalIds
-      .get(tenantScopeKey(authEpoch, tenantId))
-      ?.has(goalId) ?? false
+  return isGoalDeleted(coord.deletedGoalIds, authEpoch, tenantId, goalId);
+}
+
+export function isPersonalGoalDeletedInScope(
+  queryClient: QueryClient,
+  authEpoch: number,
+  tenantId: string,
+  goalId: string,
+): boolean {
+  return isGoalDeletedInScope(
+    getCoordinator(queryClient),
+    authEpoch,
+    tenantId,
+    goalId,
   );
 }
 
@@ -922,8 +904,12 @@ function captureAuthOwnership(
   runtime: TeamHubRuntime | null,
   tenantId: string,
   expectedAuthEpoch: number,
+  expectedPrincipal: string | undefined,
 ): PulseAuthOwnership | null {
   if (!runtime || !tenantId) return null;
+  if (typeof expectedPrincipal !== "string" || expectedPrincipal.length === 0) {
+    return null;
+  }
   const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
   if (
     status.isMismatched ||
@@ -940,9 +926,15 @@ function captureAuthOwnership(
   const snap = readAuthSnapshot(queryClient, coord);
   if (snap.signedOut || snap.mismatched) return null;
   // Strictly require a currently live, agreed-upon non-empty originating
-  // principal (NEVER fall back to historical lastKnownEffectiveAccountId).
+  // principal matching the render's captured principal (NEVER fall back to
+  // historical lastKnownEffectiveAccountId or accept a newly hydrated account
+  // from an unowned render).
   const accountId = snap.effectiveAccountId;
-  if (typeof accountId !== "string" || accountId.length === 0) {
+  if (
+    typeof accountId !== "string" ||
+    accountId.length === 0 ||
+    accountId !== expectedPrincipal
+  ) {
     return null;
   }
   const sentinelToken = ensureSentinelInstalled(queryClient, coord);
@@ -1042,11 +1034,11 @@ async function runEpochOrderedRead<T>(options: {
   readonly signal: AbortSignal;
   readonly tenantId: string;
 }): Promise<T> {
+  if (!isLivePrincipalScope(options.principalScope)) {
+    throw new PulseAuthOwnershipError();
+  }
   const coord = getCoordinator(options.queryClient);
   const startSentinel = ensureSentinelInstalled(options.queryClient, coord);
-  if (options.principalScope === "__unowned__") {
-    coord.hadUnownedRead = true;
-  }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (options.signal.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -1113,8 +1105,10 @@ async function commitDomainMutation(
     readonly afterCancel?: () => void;
     readonly extraInvalidationKeys?: readonly (readonly unknown[])[];
   },
-): Promise<boolean> {
-  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) return false;
+): Promise<void> {
+  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) {
+    throw new PulseAuthOwnershipError();
+  }
   const coord = getCoordinator(queryClient);
   for (const domain of domains) {
     bumpMutationEpochValue(
@@ -1136,7 +1130,9 @@ async function commitDomainMutation(
       }),
     ),
   );
-  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) return false;
+  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) {
+    throw new PulseAuthOwnershipError();
+  }
   options?.afterCancel?.();
   for (const domain of domains) {
     void queryClient.invalidateQueries({
@@ -1151,7 +1147,6 @@ async function commitDomainMutation(
   for (const extraKey of options?.extraInvalidationKeys ?? []) {
     void queryClient.invalidateQueries({ queryKey: extraKey });
   }
-  return true;
 }
 
 function patchCachedGoalLists(
@@ -1427,7 +1422,14 @@ function retainPulseClientHooks(
         if (event.type === "removed") {
           if (event.query === boundSessionQuery) {
             detachSessionObserver();
+            if (event.query.getObserversCount() === 0) {
+              event.query.destroy();
+            }
           }
+          clearObservedAuthQueryIfMatches(
+            coord.lastObservedSessionSlot,
+            event.query,
+          );
           reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
           return;
         }
@@ -1443,7 +1445,14 @@ function retainPulseClientHooks(
         if (event.type === "removed") {
           if (event.query === boundIdentityQuery) {
             detachIdentityObserver();
+            if (event.query.getObserversCount() === 0) {
+              event.query.destroy();
+            }
           }
+          clearObservedAuthQueryIfMatches(
+            coord.lastObservedIdentitySlot,
+            event.query,
+          );
           reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
           return;
         }
@@ -1527,43 +1536,9 @@ export function usePulseAuthEpoch(): number {
   return usePulseAuthStatus().authEpoch;
 }
 
-interface OwnedMutationEnvelope<TInput, TExtra> {
-  readonly extra: TExtra;
-  readonly input: TInput;
-  readonly ownership: PulseAuthOwnership;
-}
-
 type OwnedMutateArgs<TData, TInput> = undefined extends TInput
   ? [input?: TInput, options?: MutateOptions<TData, Error, TInput, unknown>]
   : [input: TInput, options?: MutateOptions<TData, Error, TInput, unknown>];
-
-function wrapOwnedMutateOptions<TData, TInput, TExtra>(
-  callOptions?: MutateOptions<TData, Error, TInput, unknown>,
-):
-  | MutateOptions<TData, Error, OwnedMutationEnvelope<TInput, TExtra>, unknown>
-  | undefined {
-  if (!callOptions) return undefined;
-  return {
-    onError: callOptions.onError
-      ? (error, env, onMutateResult, context) =>
-          callOptions.onError?.(error, env.input, onMutateResult, context)
-      : undefined,
-    onSettled: callOptions.onSettled
-      ? (data, error, env, onMutateResult, context) =>
-          callOptions.onSettled?.(
-            data,
-            error,
-            env.input,
-            onMutateResult,
-            context,
-          )
-      : undefined,
-    onSuccess: callOptions.onSuccess
-      ? (data, env, onMutateResult, context) =>
-          callOptions.onSuccess?.(data, env.input, onMutateResult, context)
-      : undefined,
-  };
-}
 
 function useAuthOwnedMutation<TData, TInput = void, TExtra = undefined>(
   tenantId: string,
@@ -1584,6 +1559,7 @@ function useAuthOwnedMutation<TData, TInput = void, TExtra = undefined>(
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
   const authStatus = usePulseAuthStatus();
+  const renderPrincipal = authStatus.resolvedAccountId;
   const runtimeRef = useRef(runtime);
 
   useEffect(() => {
@@ -1593,23 +1569,16 @@ function useAuthOwnedMutation<TData, TInput = void, TExtra = undefined>(
   const baseMutation = useMutation<
     TData,
     Error,
-    OwnedMutationEnvelope<TInput, TExtra>
+    OwnedMutationEnvelope<TInput, TExtra, PulseAuthOwnership>
   >({
-    mutationFn: async (envelope) => {
-      const liveRuntime = runtimeRef.current;
-      if (
-        !liveRuntime ||
-        !isAuthOwnershipValid(queryClient, liveRuntime, envelope.ownership)
-      ) {
-        throw new PulseAuthOwnershipError();
-      }
-      return await fn(
-        envelope.input,
-        envelope.ownership,
-        liveRuntime,
-        envelope.extra,
-      );
-    },
+    mutationFn: (envelope) =>
+      invokeOwnedMutation(
+        envelope,
+        () => runtimeRef.current,
+        (liveRuntime, ownership) =>
+          isAuthOwnershipValid(queryClient, liveRuntime, ownership),
+        fn,
+      ),
   });
 
   const { mutate: baseMutate, mutateAsync: baseMutateAsync } = baseMutation;
@@ -1617,12 +1586,13 @@ function useAuthOwnedMutation<TData, TInput = void, TExtra = undefined>(
 
   function buildEnvelope(
     input: TInput,
-  ): OwnedMutationEnvelope<TInput, TExtra> | null {
+  ): OwnedMutationEnvelope<TInput, TExtra, PulseAuthOwnership> | null {
     const ownership = captureAuthOwnership(
       queryClient,
       runtime,
       tenantId,
       authStatus.authEpoch,
+      renderPrincipal,
     );
     if (!ownership) return null;
     const extra = captureExtra
@@ -1631,26 +1601,27 @@ function useAuthOwnedMutation<TData, TInput = void, TExtra = undefined>(
     return { extra, input, ownership };
   }
 
+  const wrapOptions = (
+    callOptions?: MutateOptions<TData, Error, TInput, unknown>,
+  ) =>
+    wrapOwnedMutateOptions<TData, TInput, TExtra, PulseAuthOwnership>(
+      (ownership) =>
+        isAuthOwnershipValid(queryClient, runtimeRef.current, ownership),
+      callOptions,
+    );
+
   const mutate = (...args: OwnedMutateArgs<TData, TInput>): void => {
-    const input = args[0] as TInput;
-    const callOptions = args[1];
-    const envelope = buildEnvelope(input);
-    if (!envelope) {
-      return;
-    }
-    baseMutate(envelope, wrapOwnedMutateOptions(callOptions));
+    const envelope = buildEnvelope(args[0] as TInput);
+    if (!envelope) return;
+    baseMutate(envelope, wrapOptions(args[1]));
   };
 
   const mutateAsync = (
     ...args: OwnedMutateArgs<TData, TInput>
   ): Promise<TData> => {
-    const input = args[0] as TInput;
-    const callOptions = args[1];
-    const envelope = buildEnvelope(input);
-    if (!envelope) {
-      return Promise.reject(new PulseAuthOwnershipError());
-    }
-    return baseMutateAsync(envelope, wrapOwnedMutateOptions(callOptions));
+    const envelope = buildEnvelope(args[0] as TInput);
+    if (!envelope) return Promise.reject(new PulseAuthOwnershipError());
+    return baseMutateAsync(envelope, wrapOptions(args[1]));
   };
 
   return {
@@ -1771,12 +1742,7 @@ export function useMomentsEdition(
   const authEpoch = authStatus.authEpoch;
   const resolvedAccountId = authStatus.resolvedAccountId;
   const principalScope = resolvedAccountId ?? "__unowned__";
-  const hasLivePrincipal =
-    typeof resolvedAccountId === "string" &&
-    resolvedAccountId.length > 0 &&
-    !authStatus.isMismatched &&
-    !authStatus.isSignedOut &&
-    !authStatus.awaitingPostClearPrincipal;
+  const hasLivePrincipal = hasLivePulsePrincipal(authStatus);
   const { language } = useTranslation();
   const effectiveDay = day ?? dayKey(new Date());
   const expectedDayKey = day ?? "today";
@@ -2356,12 +2322,7 @@ export function usePersonalIdeas(
   const authEpoch = authStatus.authEpoch;
   const resolvedAccountId = authStatus.resolvedAccountId;
   const principalScope = resolvedAccountId ?? "__unowned__";
-  const hasLivePrincipal =
-    typeof resolvedAccountId === "string" &&
-    resolvedAccountId.length > 0 &&
-    !authStatus.isMismatched &&
-    !authStatus.isSignedOut &&
-    !authStatus.awaitingPostClearPrincipal;
+  const hasLivePrincipal = hasLivePulsePrincipal(authStatus);
   const { language } = useTranslation();
   return useQuery({
     enabled:
@@ -2571,14 +2532,14 @@ export function usePersonalGoals(
   const queryClient = useQueryClient();
   const authStatus = usePulseAuthStatus();
   const authEpoch = authStatus.authEpoch;
-  const principalScope = authStatus.resolvedAccountId ?? "__unowned__";
+  const resolvedAccountId = authStatus.resolvedAccountId;
+  const principalScope = resolvedAccountId ?? "__unowned__";
+  const hasLivePrincipal = hasLivePulsePrincipal(authStatus);
   const { language } = useTranslation();
   return useQuery({
     enabled:
       Boolean(runtime && tenantId) &&
-      !authStatus.isMismatched &&
-      !authStatus.isSignedOut &&
-      !authStatus.awaitingPostClearPrincipal &&
+      hasLivePrincipal &&
       (options?.enabled ?? true),
     placeholderData: (
       previousData: PersonalGoalListResponse | undefined,
@@ -2594,8 +2555,8 @@ export function usePersonalGoals(
         : undefined;
     },
     queryFn: async ({ signal }) => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
+      if (!runtime || !resolvedAccountId) {
+        throw new PulseAuthOwnershipError();
       }
       return await runEpochOrderedRead({
         authEpoch,
@@ -2616,7 +2577,7 @@ export function usePersonalGoals(
               },
             ),
           ),
-        principalScope,
+        principalScope: resolvedAccountId,
         queryClient,
         runtime,
         signal,
@@ -2771,6 +2732,16 @@ export function useUpdatePersonalGoal(tenantId: string) {
         },
       ),
     );
+    if (!isAuthOwnershipValid(queryClient, runtime, ownership)) {
+      throw new PulseAuthOwnershipError();
+    }
+    const coord = getCoordinator(queryClient);
+    bumpGoalItemMutationEpoch(
+      coord,
+      ownership.authEpoch,
+      tenantId,
+      input.goalId,
+    );
     await commitDomainMutation(
       queryClient,
       runtime,
@@ -2778,7 +2749,6 @@ export function useUpdatePersonalGoal(tenantId: string) {
       ["goals", "moments"],
       {
         afterCancel: () => {
-          const coord = getCoordinator(queryClient);
           bumpGoalItemMutationEpoch(
             coord,
             ownership.authEpoch,
@@ -2832,6 +2802,12 @@ export function useDeletePersonalGoal(tenantId: string) {
         },
       ),
     );
+    if (!isAuthOwnershipValid(queryClient, runtime, ownership)) {
+      throw new PulseAuthOwnershipError();
+    }
+    const coord = getCoordinator(queryClient);
+    markGoalDeletedInScope(coord, ownership.authEpoch, tenantId, goalId);
+    bumpGoalItemMutationEpoch(coord, ownership.authEpoch, tenantId, goalId);
     await commitDomainMutation(
       queryClient,
       runtime,
@@ -2839,7 +2815,6 @@ export function useDeletePersonalGoal(tenantId: string) {
       ["goals", "moments"],
       {
         afterCancel: () => {
-          const coord = getCoordinator(queryClient);
           markGoalDeletedInScope(coord, ownership.authEpoch, tenantId, goalId);
           bumpGoalItemMutationEpoch(
             coord,
@@ -2953,37 +2928,29 @@ export function useSpawnGoalWorkItem(tenantId: string) {
         throw new PulseAuthOwnershipError();
       }
       const coord = getCoordinator(queryClient);
-      const goalDeleted = isGoalDeletedInScope(
-        coord,
-        ownership.authEpoch,
-        tenantId,
-        input.goalId,
-      );
-      const goalSnapshotStale =
-        goalDeleted ||
-        readGoalItemMutationEpoch(
-          coord,
-          ownership.authEpoch,
-          tenantId,
-          input.goalId,
-        ) !== extra.goalItemMutationEpoch;
-      const committed = await commitDomainMutation(
+      let goalDeletedAtCommit = false;
+      await commitDomainMutation(
         queryClient,
         runtime,
         ownership,
         ["goals", "moments"],
         {
           afterCancel: () => {
-            if (
-              !goalSnapshotStale &&
-              response?.goal &&
-              !isGoalDeletedInScope(
+            goalDeletedAtCommit = isGoalDeletedInScope(
+              coord,
+              ownership.authEpoch,
+              tenantId,
+              input.goalId,
+            );
+            const goalSnapshotStale =
+              goalDeletedAtCommit ||
+              readGoalItemMutationEpoch(
                 coord,
                 ownership.authEpoch,
                 tenantId,
                 input.goalId,
-              )
-            ) {
+              ) !== extra.goalItemMutationEpoch;
+            if (!goalSnapshotStale && response?.goal) {
               bumpGoalItemMutationEpoch(
                 coord,
                 ownership.authEpoch,
@@ -3005,9 +2972,14 @@ export function useSpawnGoalWorkItem(tenantId: string) {
           extraInvalidationKeys: [["teamhub", tenantId, "work-items"]],
         },
       );
-      if (!committed) {
-        throw new PulseAuthOwnershipError();
-      }
+      const goalDeleted =
+        goalDeletedAtCommit ||
+        isGoalDeletedInScope(
+          coord,
+          ownership.authEpoch,
+          tenantId,
+          input.goalId,
+        );
       return {
         goal: response.goal,
         goalDeleted,
