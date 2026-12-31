@@ -25,6 +25,10 @@ import {
   type DynamicGitConfigResult,
   type GitConfigPair,
 } from "./git-hardening-policy.js";
+import {
+  validateRepoLocalCoreWorktree,
+  verifyConfinedGitTopLevel,
+} from "./git-hardening-worktree.js";
 
 export {
   GIT_CONFIG_PROBE_MAX_BUFFER,
@@ -37,6 +41,7 @@ export {
   hardenedGitEnv,
   hardenedGitPrefixArgs,
   staticHardenedGitConfigPairs,
+  verifyConfinedGitTopLevel,
   type DynamicGitConfigResult,
   type GitConfigPair,
 };
@@ -126,6 +131,7 @@ export function parseDangerousGitConfigOverrides(
 interface ScopedProbeParseOutcome {
   readonly result: DynamicGitConfigResult;
   readonly hasRepoLocalIncludePath: boolean;
+  readonly hasRepoLocalCoreWorktree: boolean;
 }
 
 function parseScopedDangerousGitConfigInternal(
@@ -134,9 +140,16 @@ function parseScopedDangerousGitConfigInternal(
   const fail = (reason: string): ScopedProbeParseOutcome => ({
     result: { ok: false, reason },
     hasRepoLocalIncludePath: false,
+    hasRepoLocalCoreWorktree: false,
   });
   const decoded = decodeProbeEntries(rawStdout);
-  if (!decoded.ok) return { result: decoded, hasRepoLocalIncludePath: false };
+  if (!decoded.ok) {
+    return {
+      result: decoded,
+      hasRepoLocalIncludePath: false,
+      hasRepoLocalCoreWorktree: false,
+    };
+  }
   if (decoded.entries.length % 2 !== 0) {
     return fail("Git config safety probe returned malformed scoped output.");
   }
@@ -144,6 +157,7 @@ function parseScopedDangerousGitConfigInternal(
   const keys: string[] = [];
   let neutralizeAttributesFile = false;
   let hasRepoLocalIncludePath = false;
+  let hasRepoLocalCoreWorktree = false;
   for (let i = 0; i < decoded.entries.length; i += 2) {
     const scope = decoded.entries[i]!.toLowerCase();
     const key = decoded.entries[i + 1]!;
@@ -161,6 +175,7 @@ function parseScopedDangerousGitConfigInternal(
       }
       if (lowerKey === "core.attributesfile") neutralizeAttributesFile = true;
       else if (lowerKey === "include.path") hasRepoLocalIncludePath = true;
+      else if (lowerKey === "core.worktree") hasRepoLocalCoreWorktree = true;
     }
     keys.push(key);
   }
@@ -168,6 +183,7 @@ function parseScopedDangerousGitConfigInternal(
   return {
     result: collectDangerousDriverOverrides(keys, { neutralizeAttributesFile }),
     hasRepoLocalIncludePath,
+    hasRepoLocalCoreWorktree,
   };
 }
 
@@ -623,6 +639,20 @@ async function runDynamicGitConfigProbe(
         env,
         timeout,
       );
+      if (!checked.ok) return checked;
+    }
+    if (parsed.hasRepoLocalCoreWorktree) {
+      const checked = await validateRepoLocalCoreWorktree({
+        cwd,
+        platform,
+        env,
+        timeout,
+        execConfigProbe: execGitConfigProbe,
+        decodeProbeEntries,
+        resolveOriginFile: resolveConfigOriginFile,
+        formatExecDetail: (error, fallback) =>
+          rawExecDetail(error as ExecFileErrorShape | undefined, fallback),
+      });
       if (!checked.ok) return checked;
     }
     return parsed.result;

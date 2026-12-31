@@ -5,7 +5,7 @@ export const MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES = 1024;
 export const MAX_DYNAMIC_GIT_OVERRIDE_BYTES = 16 * 1024;
 
 export const DANGEROUS_CONFIG_PROBE_REGEX =
-  "^(filter|hook|diff|merge|includeif)\\.|^(core\\.attributesfile|include\\.path|alias\\.remote-[^.]*|protocol\\..*\\.allow|remote\\..*\\.(promisor|vcs)|submodule\\..*\\.ignore)$";
+  "^(filter|hook|diff|merge|includeif)\\.|^(core\\.attributesfile|core\\.worktree|include\\.path|alias\\.remote-[^.]*|protocol\\..*\\.allow|remote\\..*\\.(promisor|vcs)|submodule\\..*\\.ignore)$";
 export const PROBE_STATIC_CONFIG_OVERRIDES =
   "core.fsmonitor=false core.pager=cat core.sshCommand=false core.askPass= core.editor=false core.gitProxy= credential.helper= sequence.editor=false".split(
     " ",

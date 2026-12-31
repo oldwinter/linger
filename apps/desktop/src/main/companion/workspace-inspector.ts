@@ -20,6 +20,7 @@ import {
   runHardenedGit,
   runHardenedGitBounded,
   unsafeGitConfigError,
+  verifyConfinedGitTopLevel,
   type GitHardeningSession,
   type HardenedGitBoundedResult,
   type HardenedGitExecResult,
@@ -284,11 +285,10 @@ async function resolveGitTopLevel(
   dirReal: string,
 ): Promise<string | undefined> {
   const res = await runGit(dirReal, ["rev-parse", "--show-toplevel"]);
-  if (!res.ok) return undefined;
-  const top = res.stdout.trim();
+  const top = res.ok ? res.stdout.trim() : "";
   if (!top) return undefined;
   try {
-    return await fsp.realpath(top);
+    return await verifyConfinedGitTopLevel(dirReal, await fsp.realpath(top));
   } catch {
     return undefined;
   }
