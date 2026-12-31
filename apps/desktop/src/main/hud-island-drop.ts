@@ -22,6 +22,7 @@ import {
   isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isWindowsDeviceNamespacePath,
+  isWindowsUncPath,
   stripWindowsExtendedPrefix,
 } from "./local-models-storage.js";
 import { HOME_SENSITIVE_SUBPATHS } from "./workspace-grants.js";
@@ -273,19 +274,24 @@ export function validateDropFilePath(
   const maxBytes = options.maxBytes ?? MAX_DROP_FILE_BYTES;
   const homeDir = options.homeDir ?? os.homedir();
 
-  const isAbsoluteForHost =
-    process.platform === "win32"
-      ? isAbsolutePlatformPath(filePath, "win32")
-      : path.isAbsolute(filePath);
   if (
     typeof filePath !== "string" ||
     filePath.length === 0 ||
     filePath.includes("\0") ||
     (platform === "win32" &&
       (isWindowsDeviceNamespacePath(filePath) ||
-        hasWindowsAdsPath(filePath, "win32"))) ||
-    !isAbsoluteForHost
+        isWindowsUncPath(filePath) ||
+        hasWindowsAdsPath(filePath, "win32")))
   ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+
+  const isAbsoluteForHost =
+    platform === "win32"
+      ? isAbsolutePlatformPath(filePath, "win32") ||
+        (process.platform !== "win32" && path.isAbsolute(filePath))
+      : path.isAbsolute(filePath);
+  if (!isAbsoluteForHost) {
     return { ok: false, reason: "unsafe_path" };
   }
 
@@ -319,6 +325,7 @@ export function validateDropFilePath(
   if (
     platform === "win32" &&
     (isWindowsDeviceNamespacePath(resolvedPath) ||
+      isWindowsUncPath(resolvedPath) ||
       hasWindowsAdsPath(resolvedPath, "win32"))
   ) {
     return { ok: false, reason: "unsafe_path" };
@@ -384,9 +391,17 @@ export function validateDropFilePath(
     }
   }
 
-  const filename = path.basename(resolvedPath);
+  const rawPathApi =
+    platform === "win32" && isAbsolutePlatformPath(filePath, "win32")
+      ? path.win32
+      : path;
+  const resolvedPathApi =
+    platform === "win32" && isAbsolutePlatformPath(resolvedPath, "win32")
+      ? path.win32
+      : path;
+  const filename = resolvedPathApi.basename(resolvedPath);
   if (
-    isSensitiveDropFilename(path.basename(filePath)) ||
+    isSensitiveDropFilename(rawPathApi.basename(filePath)) ||
     isSensitiveDropFilename(filename)
   ) {
     return { ok: false, reason: "unsafe_path" };

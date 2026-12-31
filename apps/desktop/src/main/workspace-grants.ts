@@ -175,6 +175,9 @@ export function isProtectedHomeWorkspacePath(
         isWithinWorkspaceGrant(normalizedTempDir, normalized, platform);
       if (!insideSandboxedTempDir) return true;
     }
+    if (isWithinWorkspaceGrant(normalized, canonicalBlocked, platform)) {
+      return true;
+    }
   }
 
   const segmentTarget =

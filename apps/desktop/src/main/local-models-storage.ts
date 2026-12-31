@@ -13,6 +13,8 @@ const WINDOWS_EXTENDED_ANY_PREFIX = /^[\\/]{2}\?(?:[\\/]|$)/;
 const WINDOWS_EXTENDED_DRIVE_PREFIX = /^[\\/]{2}\?[\\/](?=[A-Za-z]:[\\/])/;
 const WINDOWS_EXTENDED_UNC_PREFIX =
   /^[\\/]{2}\?[\\/]unc[\\/](?!\.{1,2}(?:[\\/]|$))(?!\?(?:[\\/]|$))[^\\/]+[\\/][^\\/]+/i;
+const WINDOWS_PREFIXED_UNC_RE = /^[\\/]{2}[.?][\\/]unc(?:[\\/]|$)/i;
+const WINDOWS_DOUBLE_SEP_PREFIX = /^[\\/]{2}/;
 
 export interface LocalModelsStorageFs {
   realpath(filePath: string): Promise<string>;
@@ -65,6 +67,32 @@ export function isWindowsDeviceNamespacePath(rawPath: string): boolean {
     );
   }
   return false;
+}
+
+/**
+ * Reports whether `rawPath` targets a Windows UNC network share
+ * (`\\host\share`, `//host/share`, `\/host/share`, `/\host\share`,
+ * `\\?\UNC\...`, `\\.\UNC\...`, `//?/UNC/...`, `//./UNC/...`,
+ * case-insensitive) while returning false for local drive paths (including
+ * `\\?\C:\...`) and non-UNC Win32 device namespace paths.
+ */
+export function isWindowsUncPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  if (WINDOWS_PREFIXED_UNC_RE.test(trimmed)) {
+    return true;
+  }
+  if (
+    WINDOWS_EXTENDED_DRIVE_PREFIX.test(trimmed) ||
+    isWindowsDeviceNamespacePath(trimmed)
+  ) {
+    return false;
+  }
+  const stripped = stripWindowsExtendedPrefix(trimmed);
+  return (
+    WINDOWS_DOUBLE_SEP_PREFIX.test(trimmed) ||
+    WINDOWS_DOUBLE_SEP_PREFIX.test(stripped)
+  );
 }
 
 /**
@@ -224,6 +252,13 @@ export class LocalModelsStorage implements LocalModelsStorageHost {
     }
     const resolved = await this.#resolveCanonicalModelsRoot();
     if (!resolved.ok) return resolved.result;
+    if (
+      this.#platform === "win32" &&
+      isWindowsUncPath(targetPath) &&
+      !isWindowsUncPath(resolved.rootReal)
+    ) {
+      return { ok: false, code: "OUTSIDE_ROOT" };
+    }
 
     let targetReal: string;
     try {

@@ -363,6 +363,7 @@ export const HOME_SENSITIVE_SUBPATHS = [
   ".config/Linger",
   ".config/LingerX",
   ".config/SimplexAI",
+  ".local/share/keyrings",
   ".local/share/Linger",
   ".local/share/LingerX",
   ".local/share/SimplexAI",
@@ -380,6 +381,10 @@ export const HOME_EXACT_PROTECTED_CONTAINERS = [
   "AppData",
   "AppData/Roaming",
   "AppData/Local",
+  ".config",
+  ".local",
+  ".local/share",
+  ".local/state",
 ] as const;
 
 const HOME_SENSITIVE_SUBPATH_SEGMENTS: readonly (readonly string[])[] =
@@ -418,7 +423,11 @@ export function isProtectedWindowsUserProfileSubpath(
   if (HOME_EXACT_PROTECTED_CONTAINER_LOWER.has(userSub)) return true;
   return HOME_SENSITIVE_SUBPATHS.some((sub) => {
     const subLower = sub.toLowerCase();
-    return userSub === subLower || userSub.startsWith(`${subLower}/`);
+    return (
+      userSub === subLower ||
+      userSub.startsWith(`${subLower}/`) ||
+      subLower.startsWith(`${userSub}/`)
+    );
   });
 }
 
@@ -521,25 +530,43 @@ export function hasSensitiveDirectorySegment(targetPath: string): boolean {
   return false;
 }
 
+export function isSensitiveWorkspaceDirPath(fullPath: string): boolean {
+  return (
+    hasSensitiveDirectorySegment(fullPath) ||
+    hasProtectedHomeSubpathSegment(fullPath)
+  );
+}
+
+export function isSensitiveWorkspaceFilePath(
+  rootReal: string,
+  relPath: string,
+  realPath?: string,
+): boolean {
+  const joined = relPath ? path.join(rootReal, relPath) : rootReal;
+  return (
+    isSensitiveWorkspaceDirPath(rootReal) ||
+    isSensitiveWorkspaceDirPath(joined) ||
+    (realPath !== undefined &&
+      (isSensitiveWorkspaceDirPath(realPath) ||
+        isSensitiveFilePath(realPath))) ||
+    isSensitiveFilePath(relPath) ||
+    isSensitiveFilePath(joined)
+  );
+}
+
 export function isSensitiveFilePath(relPath: string): boolean {
   const segments = relPath.split(/[\\/]/u).filter(Boolean);
   if (segments.length === 0) return false;
-  if (hasSensitiveDirectorySegment(relPath)) {
-    return true;
-  }
+  if (hasSensitiveDirectorySegment(relPath)) return true;
   const base = canonicalizeSegmentForSecurityCheck(
     segments[segments.length - 1]!,
   ).toLowerCase();
-  if (SENSITIVE_ALLOWED_ENV_EXAMPLES.has(base)) {
-    return false;
-  }
-  if (SENSITIVE_EXACT_NAMES.has(base)) {
-    return true;
-  }
-  if (base.startsWith(".env.")) {
-    return true;
-  }
-  if (base.startsWith(".") && base.endsWith("_history")) {
+  if (SENSITIVE_ALLOWED_ENV_EXAMPLES.has(base)) return false;
+  if (
+    SENSITIVE_EXACT_NAMES.has(base) ||
+    base.startsWith(".env.") ||
+    (base.startsWith(".") && base.endsWith("_history"))
+  ) {
     return true;
   }
   if (
@@ -549,11 +576,7 @@ export function isSensitiveFilePath(relPath: string): boolean {
   ) {
     return !base.endsWith(".pub");
   }
-  const ext = path.extname(base);
-  if (SENSITIVE_EXTENSIONS.has(ext)) {
-    return true;
-  }
-  return false;
+  return SENSITIVE_EXTENSIONS.has(path.extname(base));
 }
 
 const WINDOWS_RESERVED_DEVICE_NAME_RE =
@@ -954,7 +977,14 @@ export async function isUnsafeWorkingTreeDiffTargetAsync(
   }
   if (isHardlinkedRegularFile(lst)) return true;
   const confined = await resolveConfinedTargetAsync(rootReal, norm.relPath);
-  if (!confined.ok || isSensitiveFilePath(confined.relFromRoot)) {
+  if (
+    !confined.ok ||
+    isSensitiveWorkspaceFilePath(
+      rootReal,
+      confined.relFromRoot,
+      confined.realPath,
+    )
+  ) {
     return true;
   }
   return false;
