@@ -1147,19 +1147,89 @@
         return platform || "";
       }
 
+      const KNOWN_ERROR_CODE_KEYS = {
+        ENABLE_BEFORE_PAIRING: "errEnableBeforePairing",
+        NO_REACHABLE_ADDRESS: "errNoReachableAddress",
+        PAIRING_NOT_OPEN: "errPairingNotOpen",
+        INVALID_PORT: "portError",
+        COPY_FAILED: "copyFailed",
+      };
+
+      function genericErrorMessage() {
+        return MESSAGES && String(MESSAGES.language || "").startsWith("zh")
+          ? "\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002"
+          : "Action failed. Please try again.";
+      }
+
+      function resolvePortInUseMessage(portCandidate) {
+        const port =
+          portCandidate ||
+          (currentState && currentState.config
+            ? String(currentState.config.port)
+            : "");
+        return t("errPortInUse", { port: port || "48210" });
+      }
+
       function formatGatewayError(rawError) {
         if (!rawError) return "";
-        const text = String(rawError);
+        if (typeof rawError === "string" && !rawError.trim()) return "";
+        if (typeof rawError === "object") {
+          const code =
+            typeof rawError.code === "string" ? rawError.code.trim() : "";
+          if (code === "EADDRINUSE") {
+            const port =
+              typeof rawError.port === "number" ||
+              typeof rawError.port === "string"
+                ? String(rawError.port)
+                : "";
+            return resolvePortInUseMessage(port);
+          }
+          if (
+            code &&
+            Object.prototype.hasOwnProperty.call(KNOWN_ERROR_CODE_KEYS, code)
+          ) {
+            return t(KNOWN_ERROR_CODE_KEYS[code]);
+          }
+          if (code === "INTERNAL_ERROR") {
+            return genericErrorMessage();
+          }
+        }
+        const rawText =
+          rawError instanceof Error
+            ? rawError.message
+            : typeof rawError === "string"
+              ? rawError
+              : rawError &&
+                  typeof rawError === "object" &&
+                  typeof rawError.message === "string"
+                ? rawError.message
+                : "";
+        const text = rawText.trim();
+        if (!text) return genericErrorMessage();
         if (/\bEADDRINUSE\b/.test(text)) {
           const portMatch = /:(\d{2,5})\b/.exec(text);
-          const port =
-            (portMatch && portMatch[1]) ||
-            (currentState && currentState.config
-              ? String(currentState.config.port)
-              : "");
-          return t("errPortInUse", { port: port || "48210" });
+          return resolvePortInUseMessage(portMatch ? portMatch[1] : "");
         }
-        return text;
+        const clean = text
+          .replace(
+            /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,
+            "",
+          )
+          .trim();
+        const safeExact = [
+          t("portError"),
+          t("copyFailed"),
+          t("errEnableBeforePairing"),
+          t("errNoReachableAddress"),
+          t("errPairingNotOpen"),
+          genericErrorMessage(),
+        ];
+        if (safeExact.includes(clean)) return clean;
+        const portInMsg = /(?<!\d)(\d{4,5})(?!\d)/.exec(clean);
+        if (portInMsg && clean === t("errPortInUse", { port: portInMsg[1] })) {
+          return clean;
+        }
+        return genericErrorMessage();
       }
 
       function showBanner() {
@@ -1935,7 +2005,7 @@
           renderedNext = true;
           return true;
         } catch (err) {
-          localError = err instanceof Error ? err.message : String(err);
+          localError = formatGatewayError(err);
           if (typeof hooks.onError === "function") hooks.onError(err);
           return false;
         } finally {
@@ -1964,7 +2034,7 @@
           render(next);
           renderedNext = true;
         } catch (err) {
-          localError = err instanceof Error ? err.message : String(err);
+          localError = formatGatewayError(err);
         } finally {
           inFlightOp = null;
           if (!renderedNext) {
@@ -2035,7 +2105,7 @@
           render(next);
           flashCopied("uri", copyUriBtn, "pairingLinkCopied");
         } catch (err) {
-          localError = err instanceof Error ? err.message : String(err);
+          localError = formatGatewayError(err);
           showBanner();
           announce(localError);
         } finally {
