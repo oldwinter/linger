@@ -72,12 +72,15 @@ func isAllUpperMultiSegExplicitBinary3445(seg string) bool {
 		}
 		return false
 	}
-	if !hasSep || !hasLowBase64 || !isSyntacticallyDecodableBase643378(seg) {
+	if !hasSep || (!hasLowBase64 && len(seg) < 86) || !isSyntacticallyDecodableBase643378(seg) {
 		return false
 	}
 	dec, ok := decodeBoundedBase64(seg)
 	if !ok {
 		return false
+	}
+	if isAllUpperEqualShortSegBinary3464(seg, dec) {
+		return true
 	}
 	if isUpperSnakeCaseIdentifier(seg) {
 		return hasUpperSnakeExplicitBinary3338(dec)
@@ -90,190 +93,7 @@ func isAllUpperMultiSegExplicitBinary3445(seg string) bool {
 // (such as "a+b" or "orderID+userID+itemID") rather than a glued Base64
 // payload (such as "a+MTIzLTQ1LTY3ODk=" or "a+iVBORw0KGgoAAAANSUhEUg==").
 func isBenignPlusGluedToken3445(tok string) bool {
-	if tok == "" || strings.IndexByte(tok, '+') < 0 || strings.ContainsAny(tok, "=/") {
-		return false
-	}
-	if isBenignPlusCodeToken3366(tok) {
-		return true
-	}
-	if tok[0] == '+' || tok[len(tok)-1] == '+' {
-		return false
-	}
-	partStart := 0
-	parts := 0
-	for i := 0; i <= len(tok); i++ {
-		if i < len(tok) && tok[i] != '+' {
-			continue
-		}
-		part := tok[partStart:i]
-		if part == "" {
-			return false
-		}
-		parts++
-		if !isSpaceSplitBenignWordOrIdent3366(part) &&
-			!isBenignStructuredAlphaWord3386(part) &&
-			!isSimpleStructuredIdentToken3378(part) &&
-			!isBenignAllUpperPathSeg3445(part) {
-			return false
-		}
-		partStart = i + 1
-	}
-	return parts >= 2
-}
-
-// probePlusAffixes3445 extracts bounded >=12-char '+'-delimited segments and
-// dual-sided peeled spans from a non-benign '+'-containing token (closing
-// "a+MTIz...", "a+QUtJ...", "a+iVBOR...", "a+gYKD...", and both-sided
-// "a+<b64>+b" bypasses in bodies and Auth/JWT headers) while keeping benign
-// "a+b" / "C++23" prose and code free of false positives.
-func probePlusAffixes3445(
-	seg string,
-	nextByte byte,
-	tryCandidate func(string) bool,
-	trusted opaqueTokenChecker,
-	probeWhole bool,
-) {
-	if len(seg) < 12 || isBenignPlusGluedToken3445(seg) || isBenignPlusCodeToken3366(seg) {
-		return
-	}
-	if probeWhole && !isBenignGluedSegment3432(seg, nextByte) {
-		if isSyntacticallyDecodableBase643378(seg) {
-			tryEmbeddedBase64Token3386(seg, nextByte, tryCandidate)
-		} else if strings.HasSuffix(seg, "===") {
-			probeTrimExcessEq3432(seg, tryCandidate)
-		}
-	}
-	if strings.IndexByte(seg, '+') < 0 || isKnownProviderIDPrefixToken(seg) {
-		return
-	}
-
-	var sepsBuf [maxPlusSeps3445]int
-	sepCount := 0
-	totalSeps := 0
-	for i := 0; i < len(seg); i++ {
-		if seg[i] == '+' {
-			totalSeps++
-			if sepCount < len(sepsBuf) {
-				sepsBuf[sepCount] = i
-				sepCount++
-			}
-		}
-	}
-	if totalSeps == 0 {
-		return
-	}
-	if totalSeps > maxPlusSeps3445 {
-		if trusted != nil {
-			trusted(strictOversizedBase64RecordKind, "oversized_base64")
-		}
-		return
-	}
-	seps := sepsBuf[:sepCount]
-
-	var seenSpans [96]uint64
-	seenCount := 0
-	probeSubSpan := func(l, r int) {
-		if r-l < 12 || (l == 0 && r == len(seg)) {
-			return
-		}
-		if seg[l] == '+' || seg[r-1] == '+' {
-			return
-		}
-		key := (uint64(l) << 32) | uint64(r)
-		for k := 0; k < seenCount; k++ {
-			if seenSpans[k] == key {
-				return
-			}
-		}
-		if seenCount < len(seenSpans) {
-			seenSpans[seenCount] = key
-			seenCount++
-		}
-		cand := seg[l:r]
-		subNext := nextByte
-		if r < len(seg) {
-			subNext = seg[r]
-		}
-		if isBenignGluedSegment3432(cand, subNext) || isBenignPlusGluedToken3445(cand) {
-			return
-		}
-		if isSyntacticallyDecodableBase643378(cand) {
-			if r == len(seg) {
-				tryEmbeddedBase64Token3386(cand, nextByte, tryCandidate)
-			} else {
-				tryCandidate(cand)
-			}
-		} else if strings.HasSuffix(cand, "===") {
-			probeTrimExcessEq3432(cand, tryCandidate)
-		}
-		if strings.ContainsAny(cand, "-_") {
-			probeDashUnderscoreAffixes3432(cand, subNext, tryCandidate, trusted, false)
-		}
-	}
-
-	// 1. Every individual '+'-delimited segment of len >= 12.
-	segStart := 0
-	for _, sp := range seps {
-		if sp-segStart >= 12 {
-			probeSubSpan(segStart, sp)
-		}
-		segStart = sp + 1
-	}
-	if len(seg)-segStart >= 12 {
-		probeSubSpan(segStart, len(seg))
-	}
-
-	// 2. Bounded dual-sided peeled spans for standard Base64 payloads that
-	// contain interior '+' wrapped with prefix and/or suffix '+' affixes.
-	var lefts [12]int
-	leftCount := 0
-	addLeft := func(pos int) {
-		if pos >= len(seg)-11 || leftCount >= len(lefts) {
-			return
-		}
-		for k := 0; k < leftCount; k++ {
-			if lefts[k] == pos {
-				return
-			}
-		}
-		lefts[leftCount] = pos
-		leftCount++
-	}
-	addLeft(0)
-	for k := 0; k < len(seps) && k < 6; k++ {
-		addLeft(seps[k] + 1)
-	}
-	for k := max(0, len(seps)-4); k < len(seps); k++ {
-		addLeft(seps[k] + 1)
-	}
-
-	var rights [12]int
-	rightCount := 0
-	addRight := func(pos int) {
-		if pos < 12 || rightCount >= len(rights) {
-			return
-		}
-		for k := 0; k < rightCount; k++ {
-			if rights[k] == pos {
-				return
-			}
-		}
-		rights[rightCount] = pos
-		rightCount++
-	}
-	addRight(len(seg))
-	for k := len(seps) - 1; k >= 0 && len(seps)-1-k < 6; k-- {
-		addRight(seps[k])
-	}
-	for k := 0; k < len(seps) && k < 4; k++ {
-		addRight(seps[k])
-	}
-
-	for li := 0; li < leftCount; li++ {
-		for ri := 0; ri < rightCount; ri++ {
-			probeSubSpan(lefts[li], rights[ri])
-		}
-	}
+	return isBenignPlusGluedTokenFast3464(tok)
 }
 
 // isHyphenatedTitleCaseHeaderName3445 structurally recognizes standard
@@ -293,6 +113,7 @@ func isHyphenatedTitleCaseHeaderName3445(tok string) bool {
 	longestTitle := 0
 	singleUpper := 0
 	upperAcronyms := 0
+	repeatedAcronymPrefix := false
 	dupParts := 0
 	partStart := 0
 
@@ -346,6 +167,9 @@ func isHyphenatedTitleCaseHeaderName3445(tok string) bool {
 			}
 		} else if pLen <= 5 && (isBenignAllUpperPathSeg3445(part) || isBenignAcronymVersionTag3338(part)) {
 			upperAcronyms++
+		} else if parts == 1 && pLen == 3 && isAllUpperASCIIWord(part) && part[0] > 'G' {
+			upperAcronyms++
+			repeatedAcronymPrefix = true
 		} else {
 			return false
 		}
@@ -357,6 +181,9 @@ func isHyphenatedTitleCaseHeaderName3445(tok string) bool {
 	}
 	if parts >= 3 && dupParts > 0 {
 		return false
+	}
+	if repeatedAcronymPrefix {
+		return longestTitle >= 4
 	}
 	if titleWords >= 2 {
 		return true
@@ -379,6 +206,9 @@ func isBenignHTTPHeaderDelimRun3445(sub []string) bool {
 		if tok == "" || strings.ContainsAny(tok, "+=") {
 			return false
 		}
+		if tok == "/" {
+			continue
+		}
 		if isAllUpperASCIIWord(tok) {
 			if !isBenignAllUpperPathSeg3445(tok) {
 				return false
@@ -388,6 +218,7 @@ func isBenignHTTPHeaderDelimRun3445(sub []string) bool {
 		if isSpaceSplitBenignWordOrIdent3366(tok) ||
 			isBenignStructuredAlphaWord3386(tok) ||
 			isSimpleStructuredIdentToken3378(tok) ||
+			isBenignTwoWordTechPascal3464(tok) ||
 			isHyphenatedTitleCaseHeaderName3445(tok) ||
 			isBenignURLPart3432(tok) ||
 			(strings.IndexByte(tok, '/') >= 0 && looksLikeBenignSlashToken(tok)) {
@@ -551,107 +382,6 @@ func findPrefixAdvanceSpans3445(
 	fullLen int,
 	trimStart, trimStartExt, trimEnd int,
 	nextByte byte,
-) (spans [12]sliceSpan3386, count int) {
-	n := len(full)
-	if n < 3 {
-		return spans, 0
-	}
-	if isBenignURLDelimRun3432(full) || isISO8601TimestampRun3432(full) ||
-		isBenignPlusCodeRun3366(full) || isBenignKeywordLedPlusCodeRun3445(full) ||
-		isBenignHTTPHeaderDelimRun3445(full) ||
-		(nextByte != 0 && isBenignSpaceSplitTrailingEqRunShape3445(full, nextByte)) {
-		return spans, 0
-	}
-
-	var seen [12]uint64
-	addSpan := func(s, e int) {
-		if s < 1 || e > n || e-s < 2 || count >= len(spans) {
-			return
-		}
-		key := (uint64(s) << 32) | uint64(e)
-		for k := 0; k < count; k++ {
-			if seen[k] == key {
-				return
-			}
-		}
-		subLen := sumTokenLens3432(full[s:e])
-		if subLen < 12 || !isDecodableBase64Slices3366(full[s:e], subLen) {
-			return
-		}
-		seen[count] = key
-		spans[count] = sliceSpan3386{start: s, end: e}
-		count++
-	}
-
-	if urlStart, afterHost := skipURLPrefixTokens3445(full); urlStart > 0 {
-		if trimEnd < n {
-			addSpan(urlStart, trimEnd)
-		}
-		addSpan(urlStart, n)
-		if afterHost > 0 && afterHost != urlStart {
-			addSpan(afterHost, n)
-		}
-	}
-	if isoStart := skipISO8601PrefixTokens3445(full); isoStart > 0 {
-		if trimEnd < n {
-			addSpan(isoStart, trimEnd)
-		}
-		addSpan(isoStart, n)
-	}
-
-	hasNonProse := false
-	for _, tok := range full {
-		if !isOrdinaryProseWord(tok) {
-			hasNonProse = true
-			break
-		}
-	}
-	if !hasNonProse {
-		return spans, count
-	}
-
-	decodableFull := isDecodableBase64Slices3366(full, fullLen)
-	lastPoison := !strings.HasSuffix(full[n-1], "=") && strings.ContainsAny(full[n-1], "+/-_")
-
-	var anchors [3]int
-	anchorCount := 0
-	addAnchor := func(b int) {
-		if b < 0 || b >= n-2 || anchorCount >= len(anchors) {
-			return
-		}
-		for k := 0; k < anchorCount; k++ {
-			if anchors[k] == b {
-				return
-			}
-		}
-		anchors[anchorCount] = b
-		anchorCount++
-	}
-	addAnchor(0)
-	if trimStart > 0 {
-		addAnchor(trimStart)
-	}
-	if trimStartExt > trimStart {
-		addAnchor(trimStartExt)
-	}
-
-	for _, base := range anchors[:anchorCount] {
-		if count >= len(spans) {
-			break
-		}
-		if decodableFull && !hasPrefixPoisonToken3445(full[base]) {
-			continue
-		}
-		for k := 1; k <= maxPrefixAdvance3445 && base+k <= n-2; k++ {
-			s := base + k
-			addSpan(s, n)
-			if trimEnd < n {
-				addSpan(s, trimEnd)
-			}
-			if lastPoison {
-				addSpan(s, n-1)
-			}
-		}
-	}
-	return spans, count
+) (spans [20]sliceSpan3386, count int) {
+	return findPrefixAdvanceSpans3464(full, fullLen, trimStart, trimStartExt, trimEnd, nextByte)
 }

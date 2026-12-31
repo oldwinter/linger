@@ -150,7 +150,7 @@ func parseWrappedBase64Token3432(s string, pos int) (tok string, nextPos int, ha
 				j++
 			}
 			tEnd := j
-			if tEnd-tStart >= 2 {
+			if tEnd-tStart >= 1 {
 				closedExtra := 0
 				for d := len(extra) - 1; d >= 0 && j < n; d-- {
 					for j < n && (s[j] == ' ' || s[j] == '\t') {

@@ -102,15 +102,22 @@ func findDataURIHeaderComma3432(s string, headerStart int) (int, bool) {
 // such as "Data:text/plain; note=one, two words".
 func shouldInspectOWSDataURIHeader3432(s string, headerStart, commaIdx int) bool {
 	header := s[headerStart:commaIdx]
-	base := header
-	if semi := strings.IndexByte(header, ';'); semi >= 0 {
-		base = header[:semi]
+	cleaned, sawComment, unclosed := stripRFC2045Comments3464(header)
+	if unclosed {
+		return true
+	}
+	base := cleaned
+	if semi := strings.IndexByte(cleaned, ';'); semi >= 0 {
+		base = cleaned[:semi]
 	}
 	base = strings.TrimSpace(base)
 	if base != "" && isMediaTypeShape(base) && !isAuditableTextMediaType(base) {
 		return true
 	}
-	if headerHasBase64Token(header) {
+	if headerHasBase64Token(cleaned) {
+		return true
+	}
+	if sawComment {
 		return true
 	}
 	if !hasStrictDisallowedDataURIHeaderParams3305(header) {
@@ -121,105 +128,7 @@ func shouldInspectOWSDataURIHeader3432(s string, headerStart, commaIdx int) bool
 }
 
 func findDataURIHeaderCommaWithOWS3432(s string, headerStart int) (int, bool) {
-	n := len(s)
-	limit := min(n, headerStart+maxDataURIHeaderOWSScan3432)
-	i := headerStart
-	if i >= limit || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' {
-		return -1, false
-	}
-	baseEnd := i
-	for baseEnd < limit && s[baseEnd] != ';' && s[baseEnd] != ',' &&
-		s[baseEnd] != ' ' && s[baseEnd] != '\t' && s[baseEnd] != '\n' && s[baseEnd] != '\r' {
-		baseEnd++
-	}
-	base := s[i:baseEnd]
-	if base != "" && !equalFoldASCII(base, "base64") && !isMediaTypeShape(base) {
-		return -1, false
-	}
-	i = baseEnd
-	for i < limit && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	if i >= limit {
-		return -1, false
-	}
-	if s[i] == ',' {
-		return i, true
-	}
-	if s[i] != ';' {
-		return -1, false
-	}
-	params := 0
-	for i < limit && s[i] == ';' {
-		params++
-		if params > maxDataURIHeaderParams3432 {
-			return -1, false
-		}
-		i++
-		for i < limit && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i >= limit || s[i] == '\n' || s[i] == '\r' {
-			return -1, false
-		}
-		attrStart := i
-		for i < limit && isRFC2045TokenByte(s[i]) {
-			i++
-		}
-		if i == attrStart {
-			return -1, false
-		}
-		attr := s[attrStart:i]
-		for i < limit && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i < limit && s[i] == '=' {
-			i++
-			for i < limit && (s[i] == ' ' || s[i] == '\t') {
-				i++
-			}
-			if i >= limit || s[i] == '\n' || s[i] == '\r' {
-				return -1, false
-			}
-			if s[i] == '"' {
-				i++
-				closed := false
-				for i < limit && s[i] != '\n' && s[i] != '\r' {
-					if s[i] == '\\' && i+1 < limit {
-						i += 2
-						continue
-					}
-					if s[i] == '"' {
-						i++
-						closed = true
-						break
-					}
-					i++
-				}
-				if !closed {
-					return -1, false
-				}
-			} else {
-				valStart := i
-				for i < limit && s[i] != ';' && s[i] != ',' &&
-					s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
-					i++
-				}
-				if i == valStart {
-					return -1, false
-				}
-			}
-		} else if !equalFoldASCII(attr, "base64") {
-			return -1, false
-		}
-		for i < limit && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i < limit && s[i] == ',' {
-			return i, true
-		}
-	}
-	return -1, false
+	return findDataURIHeaderCommaWithOWS3464(s, headerStart)
 }
 
 // isISO8601DateHourPrefix3432 matches RFC 3339 / ISO-8601 date-hour prefixes
@@ -268,6 +177,10 @@ func isISO8601SecOrFracToken3432(s string) bool {
 func isISO8601TimestampRun3432(sub []string) bool {
 	if len(sub) < 2 || len(sub) > 6 {
 		return false
+	}
+	if len(sub) == 2 && !strings.ContainsAny(sub[0], "+/=") &&
+		isBenignAssignmentLHS3386(sub[0]) && isISO8601DateHourPrefix3432(sub[1]) {
+		return true
 	}
 	start := 0
 	if !isISO8601DateHourPrefix3432(sub[0]) {
@@ -665,10 +578,25 @@ func probeDashUnderscoreAffixes3432(
 // uniform '=' splitting plus compound '-'/'_'/'+' segment and dual-sided affix
 // probing on both the outer token and every '='-split segment.
 func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
+	probeGluedEmbeddedBase64Budgeted3464(tok, nextByte, tryCandidate, trusted, nil, len(tok))
+}
+
+func probeGluedEmbeddedBase64Budgeted3464(
+	tok string,
+	nextByte byte,
+	tryCandidate func(string) bool,
+	trusted opaqueTokenChecker,
+	plusBudget *int,
+	rawLen int,
+) {
 	if len(tok) < 14 || !strings.ContainsAny(tok, "=-_+") {
 		return
 	}
-	if isBenignGluedSegment3432(tok, nextByte) || isBenignPlusGluedToken3445(tok) {
+	hasPlus := strings.IndexByte(tok, '+') >= 0
+	if hasPlus && isBenignPlusGluedTokenFast3464(tok) {
+		return
+	}
+	if !hasPlus && isBenignGluedSegment3432(tok, nextByte) {
 		return
 	}
 
@@ -688,9 +616,7 @@ func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(s
 			if eqEnd < len(tok) {
 				eqRuns++
 				if eqRuns > maxInteriorEqGluedTokens3386 {
-					if trusted != nil {
-						trusted(strictOversizedBase64RecordKind, "oversized_base64")
-					}
+					recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", rawLen)
 					break
 				}
 				core := tok[prevEnd:i]
@@ -702,8 +628,8 @@ func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(s
 							probeDashUnderscoreAffixes3432(core, '=', tryCandidate, trusted, false)
 						}
 						if strings.IndexByte(core, '+') >= 0 {
-							probePlusAffixes3445(tok[prevEnd:eqEnd], tok[eqEnd], tryCandidate, trusted, false)
-							probePlusAffixes3445(core, '=', tryCandidate, trusted, false)
+							probePlusAffixesBudgeted3464(tok[prevEnd:eqEnd], tok[eqEnd], tryCandidate, trusted, false, plusBudget, rawLen)
+							probePlusAffixesBudgeted3464(core, '=', tryCandidate, trusted, false, plusBudget, rawLen)
 						}
 					}
 				} else if eqEnd-i >= 3 && len(core) >= 12 {
@@ -713,14 +639,14 @@ func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(s
 							probeDashUnderscoreAffixes3432(core, '=', tryCandidate, trusted, false)
 						}
 						if strings.IndexByte(core, '+') >= 0 {
-							probePlusAffixes3445(core, '=', tryCandidate, trusted, false)
+							probePlusAffixesBudgeted3464(core, '=', tryCandidate, trusted, false, plusBudget, rawLen)
 						}
 					}
 				}
 				if tail := tok[eqEnd:]; len(tail) >= 12 {
 					probeDashUnderscoreAffixes3432(tail, nextByte, tryCandidate, trusted, true)
 					if strings.IndexByte(tail, '+') >= 0 {
-						probePlusAffixes3445(tail, nextByte, tryCandidate, trusted, false)
+						probePlusAffixesBudgeted3464(tail, nextByte, tryCandidate, trusted, false, plusBudget, rawLen)
 					}
 				}
 				prevEnd = eqEnd
@@ -728,7 +654,7 @@ func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(s
 				piece := tok[prevEnd:eqEnd]
 				probeDashUnderscoreAffixes3432(piece, nextByte, tryCandidate, trusted, true)
 				if strings.IndexByte(piece, '+') >= 0 {
-					probePlusAffixes3445(piece, nextByte, tryCandidate, trusted, false)
+					probePlusAffixesBudgeted3464(piece, nextByte, tryCandidate, trusted, false, plusBudget, rawLen)
 				}
 			}
 			i = eqEnd
@@ -736,8 +662,8 @@ func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(s
 	}
 
 	probeDashUnderscoreAffixes3432(tok, nextByte, tryCandidate, trusted, false)
-	if strings.IndexByte(tok, '+') >= 0 {
-		probePlusAffixes3445(tok, nextByte, tryCandidate, trusted, false)
+	if hasPlus {
+		probePlusAffixesBudgeted3464(tok, nextByte, tryCandidate, trusted, false, plusBudget, rawLen)
 	}
 }
 
@@ -776,19 +702,6 @@ func sumTokenLens3432(sub []string) int {
 		total += len(tok)
 	}
 	return total
-}
-
-func stripStandalonePlus3432(full []string) ([]string, int) {
-	out := make([]string, 0, len(full))
-	total := 0
-	for _, tok := range full {
-		if tok == "+" {
-			continue
-		}
-		out = append(out, tok)
-		total += len(tok)
-	}
-	return out, total
 }
 
 func hasPrintableTextRun3366(b []byte) bool {

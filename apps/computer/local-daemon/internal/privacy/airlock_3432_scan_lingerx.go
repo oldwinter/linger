@@ -1,7 +1,5 @@
 package privacy
 
-import "strings"
-
 const (
 	wrapNone3432 uint8 = iota
 	wrapParen3432
@@ -39,11 +37,6 @@ const (
 	delimDollar3432
 	delimQuest3432
 	delimCaret3432
-	delimAmpAmp3445
-	delimColonColon3445
-	delimCommaComma3445
-	delimSemiSemi3445
-	delimPipePipe3445
 	delimBangEq3445
 	delimDotDot3445
 )
@@ -133,302 +126,14 @@ func delimKindByte3432(c byte) uint8 {
 // stack-backed state with a 64-token non-benign witness buffer so non-benign
 // binary tails never flush a stale benign prefix.
 func scanUnifiedWrappedRuns3432(raw string, stop *bool, flushWithTrim func([]string, int), onDepthExceeded func()) {
-	if *stop {
-		return
-	}
-	if !containsAnyASCIIByteSIMD3432(raw, "([<{`\"'*~") &&
-		!strings.Contains(raw, `\"`) && !strings.Contains(raw, `\'`) &&
-		!strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018") {
-		return
-	}
-	var runBacking [64]string
-	run := runBacking[:0]
-	runBytes := 0
-	var stream *wrappedProse4Stream3445
-
-	flushRun := func() {
-		if stream != nil && stream.active {
-			if stream.hasViolation() {
-				var witnessLen int
-				run, witnessLen = stream.copyWitness(run[:0])
-				if len(run) >= 2 && witnessLen >= 12 {
-					flushWithTrim(run, witnessLen)
-				}
-			}
-			stream.reset()
-			run = run[:0]
-			runBytes = 0
-			return
-		}
-		if len(run) >= 2 && runBytes >= 12 {
-			flushWithTrim(run, runBytes)
-		}
-		run = run[:0]
-		runBytes = 0
-	}
-	leaveStreamWithTail := func() {
-		if stream == nil || !stream.active {
-			return
-		}
-		if stream.hasViolation() {
-			var witnessLen int
-			run, witnessLen = stream.copyWitness(run[:0])
-			if len(run) >= 2 && witnessLen >= 12 {
-				flushWithTrim(run, witnessLen)
-			}
-		}
-		run, runBytes = stream.copyTail4(run[:0])
-		stream.reset()
-	}
-
-	n := len(raw)
-	for i := 0; i < n && !*stop; {
-		c := raw[i]
-		if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' {
-			i++
-			continue
-		}
-		if c == '\n' || c == '\r' {
-			if len(run) > 0 || (stream != nil && stream.active) {
-				flushRun()
-			}
-			i++
-			continue
-		}
-		if stream != nil && stream.active {
-			if nextPos, repeated := stream.tryFastRepeat(raw, i); repeated {
-				i = nextPos
-				continue
-			}
-		}
-		if closeCh := simpleWrapClose3432(c); closeCh != 0 && i+2 < n && isDelimTokByte3432(raw[i+1]) {
-			if stream != nil && stream.active && i+5 < n && raw[i+5] == closeCh {
-				wrapSlice := raw[i : i+6]
-				if cTok, cInv, cNonP, cVw, hit := stream.lookupCache(wrapSlice); hit {
-					stream.recordToken(i, wrapSlice, cTok, cInv, cNonP, cVw)
-					i += 6
-					continue
-				}
-			}
-			j := i + 1
-			hasSlash := false
-			for j < n && isDelimTokByte3432(raw[j]) {
-				if raw[j] == '/' {
-					hasSlash = true
-				}
-				j++
-			}
-			eqCount := 0
-			for j < n && raw[j] == '=' && eqCount < 2 {
-				j++
-				eqCount++
-			}
-			if j < n && raw[j] == closeCh {
-				tok := raw[i+1 : j]
-				c0 := tok[0]
-				alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
-				valid := true
-				if !alnum0 && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok)) {
-					valid = false
-				}
-				if valid && c == '<' && isAllLowerHTMLCloseTag3386(tok) {
-					valid = false
-				}
-				if valid && hasSlash && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok)) {
-					valid = false
-				}
-				if valid {
-					tokStartPos := i
-					wrapSlice := raw[i : j+1]
-					i = j + 1
-					if stream != nil && stream.active {
-						if eqCount == 0 {
-							if iv, np, vw, midNP, ok := classifyProse4Tok3445(tok); ok && midNP {
-								stream.recordToken(tokStartPos, wrapSlice, tok, iv, np, vw)
-								continue
-							}
-						}
-						leaveStreamWithTail()
-					}
-					run = append(run, tok)
-					runBytes += len(tok)
-					if eqCount > 0 {
-						flushRun()
-					} else if len(run) == 64 {
-						if stream == nil {
-							stream = &wrappedProse4Stream3445{}
-						}
-						stream.enter(run)
-					}
-					continue
-				}
-				if len(run) > 0 || (stream != nil && stream.active) {
-					flushRun()
-				}
-				i++
-				continue
-			}
-		}
-		kind, openSz := matchWrapOpen3432(raw, i)
-		if kind != wrapNone3432 {
-			tok, nextPos, hasSlash, hadAngle, depthExceeded, ok := parseWrappedBase64Token3432(raw, i)
-			if depthExceeded {
-				if onDepthExceeded != nil {
-					onDepthExceeded()
-				}
-				return
-			}
-			if ok && (isAlphaNum(tok[0]) || (!isMultilineRuleSeparator3366(tok) && !isCodeCommentOrOperatorToken3366(tok))) &&
-				!(hadAngle && isAllLowerHTMLCloseTag3386(tok)) &&
-				!(hasSlash && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-				i = nextPos
-				if stream != nil && stream.active {
-					leaveStreamWithTail()
-				}
-				run = append(run, tok)
-				runBytes += len(tok)
-				if tok[len(tok)-1] == '=' {
-					flushRun()
-				}
-				continue
-			}
-			if len(run) > 0 || (stream != nil && stream.active) {
-				flushRun()
-			}
-			i += openSz
-			continue
-		}
-		if len(run) > 0 || (stream != nil && stream.active) {
-			flushRun()
-		}
-		i++
-	}
-	if (len(run) > 0 || (stream != nil && stream.active)) && !*stop {
-		flushRun()
-	}
+	scanUnifiedWrappedRuns3464(raw, stop, func(full []string, fullLen int) bool {
+		flushWithTrim(full, fullLen)
+		return false
+	}, onDepthExceeded)
 }
 
 func matchUnifiedDelim3432(raw string, pos int) (kind uint8, nextPos int, ok bool) {
-	n := len(raw)
-	if pos >= n {
-		return delimNone3432, pos, false
-	}
-	look := pos
-	for look < n && (raw[look] == ' ' || raw[look] == '\t') {
-		look++
-	}
-	if look >= n {
-		return delimNone3432, look, false
-	}
-	d := raw[look]
-	k := delimKindByte3432(d)
-	if k == delimNone3432 {
-		return delimNone3432, look, false
-	}
-	hadLeadWS := look > pos
-	switch k {
-	case delimDot3432:
-		if hadLeadWS {
-			return delimNone3432, look, false
-		}
-		if look+1 < n && raw[look+1] == '.' {
-			if look+2 >= n || raw[look+2] == '.' || !isDelimTokByte3432(raw[look+2]) {
-				return delimNone3432, look, false
-			}
-			return delimDotDot3445, look + 2, true
-		}
-		if look+1 >= n || !isDelimTokByte3432(raw[look+1]) {
-			return delimNone3432, look, false
-		}
-		return delimDot3432, look + 1, true
-	case delimSQuote3432:
-		if !hadLeadWS {
-			if look+1 < n && isDelimTokByte3432(raw[look+1]) {
-				return delimSQuote3432, look + 1, true
-			}
-			return delimNone3432, look, false
-		}
-		if look+1 < n && (raw[look+1] == ' ' || raw[look+1] == '\t') {
-			next := look + 1
-			for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-				next++
-			}
-			if next < n && isDelimTokByte3432(raw[next]) {
-				return delimSQuote3432, next, true
-			}
-		}
-		return delimNone3432, look, false
-	case delimEq3432:
-		eqEnd := look + 1
-		for eqEnd < n && raw[eqEnd] == '=' {
-			eqEnd++
-		}
-		eqLen := eqEnd - look
-		if eqLen > 2 {
-			return delimNone3432, look, false
-		}
-		next := eqEnd
-		for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-			next++
-		}
-		if next >= n || !isDelimTokByte3432(raw[next]) {
-			return delimNone3432, look, false
-		}
-		if eqLen == 2 {
-			return delimEqEq3432, next, true
-		}
-		return delimEq3432, next, true
-	default:
-		if look+1 < n && raw[look+1] == d {
-			var dblKind uint8
-			switch k {
-			case delimAmp3432:
-				dblKind = delimAmpAmp3445
-			case delimColon3432:
-				dblKind = delimColonColon3445
-			case delimComma3432:
-				dblKind = delimCommaComma3445
-			case delimSemi3432:
-				dblKind = delimSemiSemi3445
-			case delimPipe3432:
-				dblKind = delimPipePipe3445
-			default:
-				return delimNone3432, look, false
-			}
-			if look+2 < n && raw[look+2] == d {
-				return delimNone3432, look, false
-			}
-			next := look + 2
-			for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-				next++
-			}
-			if next >= n || !isDelimTokByte3432(raw[next]) {
-				return delimNone3432, look, false
-			}
-			return dblKind, next, true
-		}
-		if d == '!' && look+1 < n && raw[look+1] == '=' {
-			if look+2 < n && raw[look+2] == '=' {
-				return delimNone3432, look, false
-			}
-			next := look + 2
-			for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-				next++
-			}
-			if next >= n || !isDelimTokByte3432(raw[next]) {
-				return delimNone3432, look, false
-			}
-			return delimBangEq3445, next, true
-		}
-		next := look + 1
-		for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-			next++
-		}
-		if next >= n || !isDelimTokByte3432(raw[next]) {
-			return delimNone3432, look, false
-		}
-		return k, next, true
-	}
+	return matchUnifiedDelim3464(raw, pos)
 }
 
 func emitUnifiedDelimSpans3432(
@@ -437,27 +142,10 @@ func emitUnifiedDelimSpans3432(
 	totalBytes int,
 	allProse, allProse4 bool,
 	outScratch []string,
-	flushWithTrim func([]string, int),
-) []string {
-	if len(spans) < 2 || totalBytes < 12 {
-		return outScratch
-	}
-	if allProse && len(spans) < 8 {
-		return outScratch
-	}
-	if allProse4 && len(spans) >= 8 && isFastBenignProse4Spans3445(raw, spans) {
-		return outScratch
-	}
-	if cap(outScratch) < len(spans) {
-		outScratch = make([]string, 0, max(len(spans), 32))
-	} else {
-		outScratch = outScratch[:0]
-	}
-	for _, sp := range spans {
-		outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
-	}
-	flushWithTrim(outScratch, totalBytes)
-	return outScratch
+	benignCache *benignRunCache3464,
+	flushWithTrim func([]string, int) bool,
+) ([]string, bool) {
+	return emitUnifiedDelimSpans3464(raw, spans, totalBytes, allProse, allProse4, outScratch, benignCache, flushWithTrim)
 }
 
 // scanUnifiedDelimitedRuns3432 replaces the 9 separate single-delimiter and
@@ -466,16 +154,24 @@ func emitUnifiedDelimSpans3432(
 // non-escaping stack span buffer, avoiding closures so hot loop variables stay
 // off the heap and incur zero TSAN instrumentation under Go -race.
 func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]string, int)) {
-	if *stop || !containsAnyASCIIByteSIMD3432(raw, ",;|.':\\=&!@#$?^") {
+	scanUnifiedDelimitedRuns3464(raw, stop, func(full []string, fullLen int) bool {
+		flushWithTrim(full, fullLen)
+		return false
+	})
+}
+
+func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool) {
+	if *stop || !containsAnyASCIIByteSIMD3432(raw, ",;|.':\\=&!@#$?^<>") {
 		return
 	}
 	var spanBuf [64]uint64
 	spanLen := 0
 	var extraSpans []uint64
 	var outScratch []string
-	var dStream *wrappedProse4Stream3445
+	var dStream *prose4Stream3464
+	var benignCache benignRunCache3464
 	mixedBytes := 0
-	var mixedMask uint32
+	var mixedMask uint64
 	mixedAllProse := true
 	mixedAllProse4 := true
 	sameStart := 0
@@ -488,11 +184,15 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 	var chunk [4096]byte
 	chunkStart := 0
 	chunkEnd := 0
+	lineStart := 0
+	lineDirty := false
+	noOpStart := -1
+	noOpToks := 0
 
 	n := len(raw)
 	for i := 0; i < n && !stopped; {
 		if dStream != nil && dStream.active {
-			if nextPos, repeated := dStream.tryFastRepeat(raw, i); repeated {
+			if nextPos, repeated := dStream.tryFastRepeat(raw, i, false); repeated {
 				i = nextPos
 				chunkStart = 0
 				chunkEnd = 0
@@ -510,27 +210,33 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 					var wLen int
 					outScratch, wLen = dStream.copyWitness(outScratch[:0])
 					if len(outScratch) >= 2 && wLen >= 12 {
-						flushWithTrim(outScratch, wLen)
+						if !flushWithTrim(outScratch, wLen) {
+							lineDirty = true
+						}
 						stopped = *stop
 					}
 				}
 				dStream.reset()
 			}
+			var e1, e2 bool
 			if !stopped && mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 				if extraSpans != nil {
-					outScratch = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+					outScratch, e1 = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
-					outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+					outScratch, e1 = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 				}
 				stopped = *stop
 			}
 			if !stopped && sameBytes >= 12 {
 				if extraSpans != nil {
-					outScratch = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+					outScratch, e2 = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
-					outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+					outScratch, e2 = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				}
 				stopped = *stop
+			}
+			if e1 || e2 {
+				lineDirty = true
 			}
 			spanLen = 0
 			extraSpans = nil
@@ -543,7 +249,19 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 			sameDelim = delimNone3432
 			sameAllProse = true
 			sameAllProse4 = true
+			noOpStart = -1
+			noOpToks = 0
 			i++
+			if c == '\n' {
+				if !stopped && !lineDirty {
+					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+						i = nextI
+						chunkStart, chunkEnd = 0, 0
+					}
+				}
+				lineStart = i
+				lineDirty = false
+			}
 			continue
 		}
 
@@ -569,6 +287,13 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 			i++
 		}
 		tokEnd := i
+		if tokEnd > start+1 && i < n &&
+			((tokEnd-1 >= chunkStart && tokEnd-1 < chunkEnd && chunk[tokEnd-1-chunkStart] == '-') ||
+				((tokEnd-1 < chunkStart || tokEnd-1 >= chunkEnd) && raw[tokEnd-1] == '-')) &&
+			raw[i] == '>' {
+			tokEnd--
+			i--
+		}
 
 		hasTrailPad := false
 		if i < n {
@@ -581,7 +306,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				for eqEnd < n && raw[eqEnd] == '=' {
 					eqEnd++
 				}
-				if eqEnd-i <= 2 {
+				if eqEnd-i <= 2 && !(eqEnd-i == 1 && eqEnd < n && raw[eqEnd] == '>') {
 					afterEq := eqEnd
 					for afterEq < n && (raw[afterEq] == ' ' || raw[afterEq] == '\t') {
 						afterEq++
@@ -609,7 +334,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 					var wLen int
 					outScratch, wLen = dStream.copyWitness(outScratch[:0])
 					if len(outScratch) >= 2 && wLen >= 12 {
-						flushWithTrim(outScratch, wLen)
+						_ = flushWithTrim(outScratch, wLen)
 						stopped = *stop
 					}
 				}
@@ -617,17 +342,17 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 			}
 			if !stopped && mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 				if extraSpans != nil {
-					outScratch = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+					outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
-					outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+					outScratch, _ = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 				}
 				stopped = *stop
 			}
 			if !stopped && sameBytes >= 12 {
 				if extraSpans != nil {
-					outScratch = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+					outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
-					outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+					outScratch, _ = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				}
 				stopped = *stop
 			}
@@ -652,7 +377,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 					var wLen int
 					outScratch, wLen = dStream.copyWitness(outScratch[:0])
 					if len(outScratch) >= 2 && wLen >= 12 {
-						flushWithTrim(outScratch, wLen)
+						_ = flushWithTrim(outScratch, wLen)
 						stopped = *stop
 					}
 				}
@@ -660,7 +385,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 					var tLen int
 					outScratch, tLen = dStream.copyTail4(outScratch[:0])
 					outScratch = append(outScratch, raw[start:tokEnd])
-					flushWithTrim(outScratch, tLen+tokLen)
+					_ = flushWithTrim(outScratch, tLen+tokLen)
 					stopped = *stop
 				}
 				dStream.reset()
@@ -692,17 +417,17 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				sameBytes += tokLen
 				if mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 					if extraSpans != nil {
-						outScratch = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, false, false, outScratch, flushWithTrim)
+						outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, false, false, outScratch, &benignCache, flushWithTrim)
 					} else {
-						outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, false, false, outScratch, flushWithTrim)
+						outScratch, _ = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, false, false, outScratch, &benignCache, flushWithTrim)
 					}
 					stopped = *stop
 				}
 				if !stopped && sameBytes >= 12 {
 					if extraSpans != nil {
-						outScratch = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, false, false, outScratch, flushWithTrim)
+						outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, false, false, outScratch, &benignCache, flushWithTrim)
 					} else {
-						outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, false, false, outScratch, flushWithTrim)
+						outScratch, _ = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, false, false, outScratch, &benignCache, flushWithTrim)
 					}
 					stopped = *stop
 				}
@@ -749,6 +474,9 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 			} else if cDelim == ' ' && isDelimTokByte3432(cNext) {
 				nextPos = i + 1
 				skipSlowDelim = true
+			} else if cDelim != ' ' && cDelim != '\t' && cDelim != '-' && cDelim != '<' && cDelim != '>' {
+				nextPos = i + 1
+				skipSlowDelim = true
 			}
 		}
 		if !hasDelim && !skipSlowDelim {
@@ -757,7 +485,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 		if dStream != nil && dStream.active {
 			if tokProse4 {
 				tok := raw[start:tokEnd]
-				if iv, np, vw, midNP, ok := classifyProse4Tok3445(tok); ok && midNP {
+				if iv, np, vw, hit := dStream.lookupTokCache(tok); hit && !(iv == 0 && dStream.prevZeroInv) {
 					dStream.recordToken(start, "", tok, iv, np, vw)
 					if hasDelim {
 						i = nextPos
@@ -767,13 +495,38 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 						var wLen int
 						outScratch, wLen = dStream.copyWitness(outScratch[:0])
 						if len(outScratch) >= 2 && wLen >= 12 {
-							flushWithTrim(outScratch, wLen)
+							if !flushWithTrim(outScratch, wLen) {
+								lineDirty = true
+							}
 							stopped = *stop
 						}
 					}
 					dStream.reset()
 					i = nextPos
-					if i < n && !isDelimTokByte3432(raw[i]) {
+					if !skipSlowDelim && i < n && !isDelimTokByte3432(raw[i]) {
+						i++
+					}
+					continue
+				}
+				if iv, np, vw, midNP, ok := classifyProse4Tok3445(tok); ok && midNP && !(iv == 0 && dStream.prevZeroInv) {
+					dStream.recordToken(start, "", tok, iv, np, vw)
+					if hasDelim {
+						i = nextPos
+						continue
+					}
+					if dStream.hasViolation() {
+						var wLen int
+						outScratch, wLen = dStream.copyWitness(outScratch[:0])
+						if len(outScratch) >= 2 && wLen >= 12 {
+							if !flushWithTrim(outScratch, wLen) {
+								lineDirty = true
+							}
+							stopped = *stop
+						}
+					}
+					dStream.reset()
+					i = nextPos
+					if !skipSlowDelim && i < n && !isDelimTokByte3432(raw[i]) {
 						i++
 					}
 					continue
@@ -783,7 +536,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				var wLen int
 				outScratch, wLen = dStream.copyWitness(outScratch[:0])
 				if len(outScratch) >= 2 && wLen >= 12 {
-					flushWithTrim(outScratch, wLen)
+					_ = flushWithTrim(outScratch, wLen)
 					stopped = *stop
 				}
 			}
@@ -792,7 +545,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				outScratch, tLen = dStream.copyTail4(outScratch[:0])
 				if !hasDelim {
 					outScratch = append(outScratch, raw[start:tokEnd])
-					flushWithTrim(outScratch, tLen+tokLen)
+					_ = flushWithTrim(outScratch, tLen+tokLen)
 					stopped = *stop
 					dStream.reset()
 					i = nextPos
@@ -801,9 +554,8 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 					}
 					continue
 				}
-				// Re-seed normal span buffer from the non-prose4 token after tail flush.
 				if len(outScratch) >= 2 && tLen >= 12 {
-					flushWithTrim(outScratch, tLen)
+					_ = flushWithTrim(outScratch, tLen)
 					stopped = *stop
 				}
 			}
@@ -826,6 +578,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 					mixedAllProse4 = false
 					sameAllProse4 = false
 				}
+				emitted := false
 				if mixedBytes >= 12 || sameBytes >= 12 {
 					if extraSpans != nil {
 						extraSpans = append(extraSpans, packed)
@@ -837,23 +590,29 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 						extraSpans[len(spanBuf)] = packed
 					}
 					spanLen++
+					var e1, e2 bool
 					if mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 						if extraSpans != nil {
-							outScratch = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+							outScratch, e1 = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 						} else {
-							outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+							outScratch, e1 = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 						}
 						stopped = *stop
 					}
 					if !stopped && sameBytes >= 12 {
 						if extraSpans != nil {
-							outScratch = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+							outScratch, e2 = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 						} else {
-							outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+							outScratch, e2 = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 						}
 						stopped = *stop
 					}
-				} else if skipSlowDelim && extraSpans == nil {
+					emitted = e1 || e2
+					if emitted {
+						lineDirty = true
+					}
+				}
+				if !emitted && !stopped && skipSlowDelim && extraSpans == nil && i < n && raw[i] == ' ' {
 					canRepeatSkip = true
 					groupStart = int(spanBuf[0] >> 32)
 				}
@@ -869,18 +628,60 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				sameAllProse = true
 				sameAllProse4 = true
 			}
+			endedNL := i < n && raw[i] == '\n'
+			hadSpan := groupStart > 0 || !skipSlowDelim
 			i = nextPos
-			if canRepeatSkip {
-				if nextI := skipRepeatedNoOpUnit3445(raw, groupStart, nextPos); nextI > nextPos {
+			if endedNL {
+				if !stopped && !lineDirty {
+					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+						i = nextI
+						chunkStart, chunkEnd = 0, 0
+					}
+				}
+				lineStart = i
+				lineDirty = false
+				noOpStart = -1
+				noOpToks = 0
+			} else if canRepeatSkip {
+				if nextI := skipRepeatedNoOpUnit3464(raw, groupStart, nextPos); nextI > nextPos {
 					i = nextI
 					chunkStart, chunkEnd = 0, 0
 				}
-			} else if !skipSlowDelim && i < n && !isDelimTokByte3432(raw[i]) {
-				i++
+				noOpStart = -1
+				noOpToks = 0
+			} else if !hadSpan && !stopped && nextPos <= n && start > 0 && !isDelimTokByte3432(raw[start-1]) && raw[nextPos-1] != ' ' {
+				if noOpStart < 0 {
+					noOpStart = start
+					noOpToks = 1
+				} else {
+					noOpToks++
+					if noOpToks == 2 && nextPos-noOpStart <= 64 {
+						if nextI := skipRepeatedNoOpUnit3464(raw, noOpStart, nextPos); nextI > nextPos {
+							i = nextI
+							chunkStart, chunkEnd = 0, 0
+							noOpStart = -1
+							noOpToks = 0
+						} else {
+							noOpStart = start
+							noOpToks = 1
+						}
+					} else if noOpToks > 2 {
+						noOpStart = start
+						noOpToks = 1
+					}
+				}
+			} else {
+				noOpStart = -1
+				noOpToks = 0
+				if !skipSlowDelim && i < n && !isDelimTokByte3432(raw[i]) {
+					i++
+				}
 			}
 			continue
 		}
 
+		noOpStart = -1
+		noOpToks = 0
 		if extraSpans != nil {
 			extraSpans = append(extraSpans, packed)
 		} else if spanLen < len(spanBuf) {
@@ -892,7 +693,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 		}
 		spanLen++
 		mixedBytes += tokLen
-		mixedMask |= 1 << delimKind
+		mixedMask |= uint64(1) << delimKind
 		if !tokAllProse {
 			mixedAllProse = false
 		}
@@ -923,10 +724,14 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				sameAllProse4 = false
 			}
 			if sameBytes >= 12 {
+				var eSame bool
 				if extraSpans != nil {
-					outScratch = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+					outScratch, eSame = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
-					outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+					outScratch, eSame = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
+				}
+				if eSame {
+					lineDirty = true
 				}
 				stopped = *stop
 			}
@@ -944,7 +749,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 				tmp[k] = raw[int(sp>>32):int(uint32(sp))]
 			}
 			if dStream == nil {
-				dStream = &wrappedProse4Stream3445{}
+				dStream = &prose4Stream3464{}
 			}
 			if dStream.enter(tmp[:]) {
 				spanLen = 0
@@ -966,7 +771,7 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 			var wLen int
 			outScratch, wLen = dStream.copyWitness(outScratch[:0])
 			if len(outScratch) >= 2 && wLen >= 12 {
-				flushWithTrim(outScratch, wLen)
+				_ = flushWithTrim(outScratch, wLen)
 			}
 		}
 		dStream.reset()
@@ -975,17 +780,17 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 	if !stopped && spanLen > 0 {
 		if mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 			if extraSpans != nil {
-				outScratch = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+				outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 			} else {
-				outScratch = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, flushWithTrim)
+				outScratch, _ = emitUnifiedDelimSpans3432(raw, spanBuf[:spanLen], mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 			}
 			stopped = *stop
 		}
 		if !stopped && sameBytes >= 12 {
 			if extraSpans != nil {
-				_ = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+				_, _ = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 			} else {
-				_ = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, flushWithTrim)
+				_, _ = emitUnifiedDelimSpans3432(raw, spanBuf[sameStart:spanLen], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 			}
 		}
 	}

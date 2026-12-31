@@ -45,25 +45,7 @@ func hasMalformedPercentAlnum3386(s string) bool {
 }
 
 func findDoubleNewline3386(s string, start int) int {
-	n := len(s)
-	for i := start; i < n; i++ {
-		if s[i] == '\n' {
-			if i+1 < n && s[i+1] == '\n' {
-				return i
-			}
-			if i+2 < n && s[i+1] == '\r' && s[i+2] == '\n' {
-				return i
-			}
-		} else if s[i] == '\r' {
-			if i+1 < n && s[i+1] == '\r' {
-				return i
-			}
-			if i+3 < n && s[i+1] == '\n' && s[i+2] == '\r' && s[i+3] == '\n' {
-				return i
-			}
-		}
-	}
-	return n
+	return findDoubleNewlineFast3464(s, start)
 }
 
 // inspectSpacedPlainDataURICandidates3386 inspects non-base64 data: URIs that
@@ -125,48 +107,7 @@ func inspectSpacedPlainDataURICandidates3386(raw string, depth int, trusted opaq
 				}
 			}
 			if closeDelim != 0 {
-				nestedDepth := 0
-				inQuote := false
-				escaped := false
-				for k := i + 5; k < spanEnd; k++ {
-					c := raw[k]
-					if k < commaIdx {
-						if inQuote {
-							if escaped {
-								escaped = false
-							} else if c == '\\' {
-								escaped = true
-							} else if c == '"' {
-								inQuote = false
-							}
-							continue
-						}
-						if c == '"' && closeDelim != '"' {
-							inQuote = true
-							continue
-						}
-					}
-					if openDelim == '(' || openDelim == '[' || openDelim == '{' {
-						if c == openDelim {
-							nestedDepth++
-							continue
-						}
-						if c == closeDelim {
-							if nestedDepth > 0 {
-								nestedDepth--
-								continue
-							}
-							spanEnd = k
-							break
-						}
-					} else if c == closeDelim {
-						if closeDelim == '\'' && !canCloseSingleQuotedCandidate(raw, k, k > commaIdx) {
-							continue
-						}
-						spanEnd = k
-						break
-					}
-				}
+				spanEnd = scanSpacedDataURIBracketEnd3464(raw, i+5, commaIdx, spanEnd, openDelim, closeDelim)
 			}
 		}
 		if spanEnd <= payloadWS {

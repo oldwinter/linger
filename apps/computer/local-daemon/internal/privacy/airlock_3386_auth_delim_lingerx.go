@@ -19,7 +19,7 @@ func authTokenCheckDelimitedAndMultilineBase643386(
 		return false
 	}
 	hasLineBreak := strings.ContainsAny(candidate, "\r\n")
-	hasDelimOrWrap := strings.ContainsAny(candidate, ",;|.`\"':\\=([<*{~&!@#$?^") ||
+	hasDelimOrWrap := strings.ContainsAny(candidate, ",;|.`\"':\\=([<*{~&!@#$?^>") ||
 		strings.Contains(candidate, "\u201c") || strings.Contains(candidate, "\u2018")
 	if !hasLineBreak && !hasDelimOrWrap {
 		return false
@@ -236,6 +236,9 @@ func authTokenCheckDelimitedAndMultilineBase643386(
 			if !found && isDecodableBase64Slices3366(full, fullLen) {
 				inspectJoinedRun(full, fullLen)
 			}
+			if !found && len(full) >= 3 && isBenignHTTPHeaderDelimRun3445(full) {
+				inspectJoinedRun(full[1:], fullLen-len(full[0]))
+			}
 			if !found {
 				if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
 					for idx := 0; idx < pCount && !found; idx++ {
@@ -247,6 +250,9 @@ func authTokenCheckDelimitedAndMultilineBase643386(
 			return
 		}
 		inspectJoinedRun(full, fullLen)
+		if !found && len(full) >= 3 && isBenignHTTPHeaderDelimRun3445(full) {
+			inspectJoinedRun(full[1:], fullLen-len(full[0]))
+		}
 		if !found {
 			if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
 				for idx := 0; idx < pCount && !found; idx++ {
@@ -293,20 +299,24 @@ func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, f
 		run = run[:0]
 		runBytes = 0
 	}
-	var tableTracker multilineTableTracker3445
+	var tableTracker multilineTableTracker3464
+	var tableCells [maxMultilineTableCols3464]string
 	flushTableCol := func(col []string, colLen int) {
 		if !*stop {
 			flushWithTrim(col, colLen)
 		}
+	}
+	onOverflow := func() {
+		*stop = true
 	}
 	hasCR := strings.IndexByte(raw, '\r') >= 0
 	start := 0
 	for start < len(raw) && !*stop {
 		var line string
 		line, start = nextLineBreak3432(raw, start, hasCR)
-		if cells, nCells, isTable := splitMultilineTableCells3445(line); isTable {
+		if nCells, isTable, ovfB64 := splitMultilineTableCells3464(line, &tableCells); isTable {
 			flush()
-			tableTracker.feedRow(cells, nCells, allowBlankLines, nil, flushTableCol)
+			tableTracker.feedRow(&tableCells, nCells, ovfB64, allowBlankLines, 0, stop, nil, flushTableCol, onOverflow)
 			continue
 		}
 		if tableTracker.active {
@@ -316,7 +326,7 @@ func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, f
 					continue
 				}
 			}
-			tableTracker.flushAll(flushTableCol)
+			tableTracker.flushAll(stop, flushTableCol)
 		}
 		trimmed, lineHasPrefix := stripMultilinePrefix3432(line, len(run) > 0 && runHasPrefix)
 		if trimmed == "" {
@@ -349,7 +359,7 @@ func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, f
 		}
 	}
 	if !*stop {
-		tableTracker.flushAll(flushTableCol)
+		tableTracker.flushAll(stop, flushTableCol)
 		flush()
 	}
 	return sawBlank

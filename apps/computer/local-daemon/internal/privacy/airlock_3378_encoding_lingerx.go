@@ -327,7 +327,7 @@ func isSimpleStructuredIdentToken3378(tok string) bool {
 // contractions/possessives zero-FP and incurring zero allocations when none of
 // those delimiters appear.
 func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || (!containsAnyASCIIByteSIMD3432(raw, ",;|.`\"':\\=([<*{~&!@#$?^") && !strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018")) {
+	if len(raw) < 13 || (!containsAnyASCIIByteSIMD3432(raw, ",;|.`\"':\\=([<*{~&!@#$?^>") && !strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018")) {
 		return
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
@@ -338,7 +338,7 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 	budgetExhausted := false
 	runCharged := false
 
-	inspectRun := func(sub []string, subLen int) {
+	inspectRun := func(sub []string, subLen int, forcePrecheck bool) {
 		if len(sub) < 2 || subLen < 12 || budgetExhausted {
 			return
 		}
@@ -372,16 +372,16 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			}
 		}
 		narrow := isNarrowBase64Stack3386(sub, subLen)
-		if allOrdinaryProse && !narrow {
+		if !forcePrecheck && allOrdinaryProse && !narrow {
 			return
 		}
-		if allWordOrIdent && !hasPadOrStdSym && !narrow && !shouldPrecheckWordOrIdentRun3386(sub) {
+		if !forcePrecheck && allWordOrIdent && !hasPadOrStdSym && !narrow && !shouldPrecheckWordOrIdentRun3386(sub) {
 			return
 		}
 		if subLen > maxEncoded {
 			budgetExhausted = true
-			if trusted != nil && !allWordOrIdent {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			if !allWordOrIdent {
+				recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			}
 			return
 		}
@@ -390,16 +390,15 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 		benignStructuredRun := !hasPadOrStdSym && !narrow &&
 			(allSingleCaseOrBenign || (allBenignOrSimpleIdent && wordOrIdentCount > 0))
-		precheckBenign := allOrdinaryProse || benignStructuredRun || isBenignPlusCodeRun3366(sub) ||
+		precheckBenign := forcePrecheck || allOrdinaryProse || benignStructuredRun || isBenignPlusCodeRun3366(sub) ||
 			isBenignKeywordLedPlusCodeRun3445(sub) || isBenignURLDelimRun3432(sub) ||
 			isISO8601TimestampRun3432(sub) || isBenignHTTPHeaderDelimRun3445(sub) ||
+			isBenignRootSlashDirectiveRun3464(sub) ||
 			(allWordOrIdent && !hasPadOrStdSym && !narrow)
 		if !precheckBenign && !runCharged {
 			if runsChecked >= maxSpaceSplitB64Runs3366 {
 				budgetExhausted = true
-				if trusted != nil {
-					trusted(strictOversizedBase64RecordKind, "oversized_base64")
-				}
+				recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 				return
 			}
 			runsChecked++
@@ -422,17 +421,18 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			_, isUTF32 = decodeUTF32TextIfLikely(decoded)
 		}
 		trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
-			shouldTrustSpaceSplitBinary3366(sub, 0, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)
+			((forcePrecheck && (hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) ||
+				(!hasPadOrStdSym && shouldTrustNarrowMultilineBinary3386(sub, decoded)))) ||
+				(!forcePrecheck && shouldTrustSpaceSplitBinary3366(sub, 0, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)))
 		if precheckBenign {
 			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
+				appendStrippedPrintableBase64Slot3378(decoded, depth, slots)
 				return
 			}
 			if !runCharged {
 				if runsChecked >= maxSpaceSplitB64Runs3366 {
 					budgetExhausted = true
-					if trusted != nil {
-						trusted(strictOversizedBase64RecordKind, "oversized_base64")
-					}
+					recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 					return
 				}
 				runsChecked++
@@ -442,27 +442,28 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		totalDecoded += len(decoded)
 		if totalDecoded > maxMultimodalBase64InspectBytes {
 			budgetExhausted = true
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
+			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			return
 		}
 		runTrusted := opaqueTokenChecker(nil)
 		if trustBin && trusted != nil {
-			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
+			recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", len(raw))
 		} else if isAuditable || isUTF16 || isUTF32 {
 			runTrusted = trusted
 		}
 		inspectDecodedBase64Bytes(string(rawScratch), decoded, depth, runTrusted, slots)
 	}
 
-	flushWithTrim := func(full []string, fullLen int) {
+	flushWithTrim := func(full []string, fullLen int) bool {
 		if len(full) < 2 || fullLen < 12 || budgetExhausted {
-			return
+			return false
 		}
 		if isFastBenignLowercaseNarrowStack3432(full) {
-			return
+			return true
 		}
+		slotsBefore := len(*slots)
+		runsBefore := runsChecked
+		decBefore := totalDecoded
 		runCharged = false
 		trimStart := 0
 		for trimStart < len(full) && isSpaceSplitBenignWordOrIdent3366(full[trimStart]) && !strings.ContainsAny(full[trimStart], "+/=") {
@@ -477,7 +478,12 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			trimStartExt++
 		}
 		if trimStartExt == len(full) {
-			inspectRun(full, fullLen)
+			inspectRun(full, fullLen, false)
+			if !budgetExhausted {
+				if tStart, tEnd, ok := findTitle4Subspan3464(full); ok && (tStart > 0 || tEnd < len(full) || len(full) < 8) {
+					inspectRun(full[tStart:tEnd], (tEnd-tStart)*4, true)
+				}
+			}
 			if !budgetExhausted {
 				if pStart, pEnd, ok := findProseTrimBounds3386(full); ok {
 					spans, nSpans := buildTrimmedSubSliceSpans3386(full, pStart, pStart, pStart, pEnd)
@@ -487,11 +493,11 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 						for _, tok := range sub {
 							subLen += len(tok)
 						}
-						inspectRun(sub, subLen)
+						inspectRun(sub, subLen, false)
 					}
 				}
 			}
-			return
+			return !budgetExhausted && len(*slots) == slotsBefore && runsChecked == runsBefore && totalDecoded == decBefore
 		}
 		trimStartAfterWord := trimStartExt
 		for trimStartAfterWord > trimStart &&
@@ -513,36 +519,32 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				for _, tok := range sub {
 					subLen += len(tok)
 				}
-				inspectRun(sub, subLen)
+				inspectRun(sub, subLen, false)
 			}
-			inspectRun(full, fullLen)
-			if !budgetExhausted {
-				if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
-					for idx := 0; idx < pCount && !budgetExhausted; idx++ {
-						sub := full[pSpans[idx].start:pSpans[idx].end]
-						inspectRun(sub, sumTokenLens3432(sub))
-					}
-				}
-			}
-			return
+			inspectRun(full, fullLen, false)
+		} else {
+			inspectRun(full, fullLen, false)
 		}
-		inspectRun(full, fullLen)
+		if !budgetExhausted && len(full) >= 3 && isBenignHTTPHeaderDelimRun3445(full) {
+			inspectRun(full[1:], fullLen-len(full[0]), true)
+		}
 		if !budgetExhausted {
 			if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
 				for idx := 0; idx < pCount && !budgetExhausted; idx++ {
 					sub := full[pSpans[idx].start:pSpans[idx].end]
-					inspectRun(sub, sumTokenLens3432(sub))
+					inspectRun(sub, sumTokenLens3432(sub), false)
 				}
 			}
 		}
+		return !budgetExhausted && len(*slots) == slotsBefore && runsChecked == runsBefore && totalDecoded == decBefore
 	}
 
 	onWrapDepthExceeded := func() {
 		budgetExhausted = true
-		if trusted != nil {
-			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		}
+		recordStrictFastAbort3464(trusted, strictEncodingDepthRecordKind, "encoding_depth_exceeded", len(raw))
 	}
-	scanUnifiedWrappedRuns3432(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded)
-	scanUnifiedDelimitedRuns3432(raw, &budgetExhausted, flushWithTrim)
+	scanUnifiedWrappedRuns3464(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded)
+	if !budgetExhausted && (trusted == nil || !trusted(strictDoSAbortedQueryKind, "")) {
+		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, flushWithTrim)
+	}
 }

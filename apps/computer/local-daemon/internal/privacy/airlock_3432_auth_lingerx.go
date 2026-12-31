@@ -380,6 +380,15 @@ func visitAuthTrimmedSpaceSpans3432(full []string, fullLen int, inspect func(sub
 			}
 		}
 	}
+	if len(full) >= 3 && strings.HasSuffix(full[len(full)-1], "=") {
+		prefix := full[:len(full)-1]
+		prefixLen := fullLen - len(full[len(full)-1])
+		if prefixLen >= 12 && isDecodableBase64Slices3366(prefix, prefixLen) {
+			if inspect(prefix, prefixLen) {
+				return true
+			}
+		}
+	}
 	return false
 }
 

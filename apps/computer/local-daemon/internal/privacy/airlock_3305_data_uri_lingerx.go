@@ -181,10 +181,17 @@ func scanBase64DataURIPayloadEnd3305(s string, payloadStart, limit int, closeDel
 // Strict mode allows only a single optional ;base64 flag and validated
 // charset=<allowed> parameters.
 func hasStrictDisallowedDataURIHeaderParams3305(header string) bool {
-	parts := strings.Split(header, ";")
+	cleaned, sawComment, unclosed := stripRFC2045Comments3464(header)
+	if unclosed {
+		return true
+	}
+	parts := strings.Split(cleaned, ";")
 	base := strings.TrimSpace(parts[0])
 	if base != "" && !equalFoldASCII(base, "base64") && !isMediaTypeShape(base) {
 		return false
+	}
+	if sawComment {
+		return true
 	}
 	base64Count := 0
 	for i, part := range parts {

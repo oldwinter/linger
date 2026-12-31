@@ -265,6 +265,9 @@ func slashIdxHasDomainPrefix(word string) bool {
 }
 
 func looksLikeBenignSlashToken(tok string) bool {
+	if isAllUpperMultiSegExplicitBinary3445(tok) {
+		return false
+	}
 	if isCanonicalCleanMediaType(tok) || isMediaTypeShape(tok) {
 		return true
 	}
@@ -410,6 +413,9 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	}
 	if len(compact) <= 64 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
 		return hasProviderIDExplicitBinarySuffix3290(compact)
+	}
+	if isAllUpperMultiSegExplicitBinary3445(compact) {
+		return true
 	}
 	if strings.ContainsRune(compact, '/') && !hasMagic && !hasExplicitCtrl && looksLikeBenignSlashToken(compact) {
 		return false

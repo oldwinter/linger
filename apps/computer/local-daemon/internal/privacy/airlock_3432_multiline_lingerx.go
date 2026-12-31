@@ -237,7 +237,7 @@ func stripMultilinePrefix3432(rawLine string, activeHasPrefix bool) (rest string
 			}
 			return rawLine[lo:hi], hasPrefix
 		case c0 == '"' || c0 == '\'':
-			if nextLo, ok := matchQuotedYAMLKeyPrefix3445(rawLine, lo, hi); ok {
+			if nextLo, ok := matchQuotedYAMLKeyPrefix3464(rawLine, lo, hi); ok {
 				lo = nextLo
 				hasPrefix = true
 				activeKind = multilinePrefixList3378
@@ -270,26 +270,7 @@ func stripMultilinePrefix3432(rawLine string, activeHasPrefix bool) (rest string
 }
 
 func matchYAMLKeyPrefix3432(s string, lo, hi int) (int, bool) {
-	limit := min(hi, lo+32)
-	j := lo
-	for j < limit {
-		c := s[j]
-		if c == ':' {
-			if j > lo && j+1 < hi && (s[j+1] == ' ' || s[j+1] == '\t') {
-				next := j + 2
-				for next < hi && (s[next] == ' ' || s[next] == '\t') {
-					next++
-				}
-				return next, true
-			}
-			return lo, false
-		}
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
-			return lo, false
-		}
-		j++
-	}
-	return lo, false
+	return matchYAMLKeyPrefix3464(s, lo, hi)
 }
 
 // stripMultilineLineWrapperFast3432 fast-paths plain alphanumeric tokens in O(1)

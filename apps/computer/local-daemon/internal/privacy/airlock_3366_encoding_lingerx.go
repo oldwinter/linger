@@ -107,6 +107,9 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 		if hasDigitOrSym {
 			return true
 		}
+		if allLowerOnly && isLowCardBenignLower23Stack3464(lines, decoded) {
+			return false
+		}
 		return !allLowerOnly || len(decoded) >= midShortRawURLBinaryAutoBlockBytes
 	}
 	if maxLen == 3 {
@@ -114,6 +117,9 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 			return true
 		}
 		if allLowerOnly {
+			if isLowCardBenignLower23Stack3464(lines, decoded) {
+				return false
+			}
 			return len(decoded) >= midShortRawURLBinaryAutoBlockBytes
 		}
 		if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
@@ -166,7 +172,10 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 		invalidUTF8*5 >= len(decoded)*3 && nonPrintable*5 >= len(decoded)*4 {
 		return true
 	}
-	return strictVowelLines*2 < len(lines) && invalidUTF8*2 >= len(decoded)
+	if strictVowelLines*2 < len(lines) && invalidUTF8*2 >= len(decoded) {
+		return true
+	}
+	return hasWidth4BinaryWindow163464(lines)
 }
 
 func isBenignCLIFlagToken3366(tok string) bool {
@@ -326,18 +335,28 @@ func isBenignPlusCodeRun3366(run []string) bool {
 		return false
 	}
 	plusCount := 0
+	prevPlusTok := false
 	for i, tok := range run {
 		if tok == "+" {
 			if len(run) < 3 || i == 0 || i == len(run)-1 || run[i-1] == "+" {
 				return false
 			}
 			plusCount++
+			prevPlusTok = false
+			continue
+		}
+		if i > 0 && tok == run[i-1] {
+			if prevPlusTok {
+				plusCount++
+			}
 			continue
 		}
 		if isBenignPlusCodeToken3366(tok) || isBenignPlusGluedToken3445(tok) {
 			plusCount++
+			prevPlusTok = true
 			continue
 		}
+		prevPlusTok = false
 		if !isSpaceSplitBenignWordOrIdent3366(tok) &&
 			!isBenignStructuredAlphaWord3386(tok) &&
 			!isSimpleStructuredIdentToken3378(tok) {
@@ -500,7 +519,7 @@ func shouldTrustSpaceSplitBinary3366(
 	}
 	if isBenignPlusCodeRun3366(run) || isBenignKeywordLedPlusCodeRun3445(run) ||
 		isBenignURLDelimRun3432(run) || isISO8601TimestampRun3432(run) ||
-		isBenignHTTPHeaderDelimRun3445(run) {
+		isBenignHTTPHeaderDelimRun3445(run) || isBenignRootSlashDirectiveRun3464(run) {
 		return false
 	}
 	if (!allOrdinaryProse || isLikelyHorizontalNarrowBinaryProse3366(run)) &&
@@ -589,398 +608,5 @@ func isCodeCommentOrOperatorToken3366(tok string) bool {
 // RTk5 OTk=" or "gYKD gYKD ..."), bounding decoded runs fail-closed while
 // staying O(N) with zero allocations on ordinary prose and code.
 func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || (strings.IndexByte(raw, ' ') < 0 && strings.IndexByte(raw, '\t') < 0) {
-		return
-	}
-	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
-	var runBacking [16]string
-	run := runBacking[:0]
-	var rawScratch []byte
-	var decodeScratch []byte
-	runBytes := 0
-	runNextByte := byte(0)
-	runHasPlus := false
-	runsChecked := 0
-	totalDecoded := 0
-	budgetExhausted := false
-	runCharged := false
-
-	inspectCandidateSlice := func(sub []string, subLen int, nextByte byte) {
-		if len(sub) < 2 || subLen < 12 || budgetExhausted {
-			return
-		}
-		allOrdinaryProse := true
-		allWordOrIdent := true
-		leadBullet := len(sub) >= 2 && (sub[0] == "-" || sub[0] == "+")
-		allWordOrIdentAfterLeadBullet := leadBullet
-		allSingleCaseOrBenign := true
-		allBenignOrSimpleIdent := true
-		wordOrIdentCount := 0
-		hasPadOrStdSym := false
-		hasPadOrStdSymAfterLeadBullet := false
-		for idx, tok := range sub {
-			if !isOrdinaryProseWord(tok) {
-				allOrdinaryProse = false
-			}
-			wordOrIdent := isSpaceSplitBenignWordOrIdent3366(tok)
-			if !wordOrIdent {
-				allWordOrIdent = false
-			}
-			tokHasPadOrStd := strings.ContainsAny(tok, "+/=")
-			if tokHasPadOrStd {
-				hasPadOrStdSym = true
-			}
-			if idx == 0 && leadBullet {
-				continue
-			}
-			if tokHasPadOrStd {
-				hasPadOrStdSymAfterLeadBullet = true
-			}
-			if wordOrIdent {
-				wordOrIdentCount++
-			} else if isBenignStructuredAlphaWord3386(tok) {
-				allWordOrIdentAfterLeadBullet = false
-				wordOrIdentCount++
-			} else {
-				allWordOrIdentAfterLeadBullet = false
-				if !isSingleCaseWordDigitToken3378(tok) {
-					allSingleCaseOrBenign = false
-				}
-				if !isSimpleStructuredIdentToken3378(tok) {
-					allBenignOrSimpleIdent = false
-				}
-			}
-		}
-		narrow := isNarrowBase64Stack3366(sub, subLen)
-		if allOrdinaryProse && !narrow {
-			return
-		}
-		if allWordOrIdent && !hasPadOrStdSym && !narrow && !shouldPrecheckWordOrIdentRun3386(sub) {
-			return
-		}
-		if subLen > maxEncoded {
-			budgetExhausted = true
-			if trusted != nil && !allWordOrIdent {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
-			return
-		}
-		if !isDecodableBase64Slices3366(sub, subLen) {
-			return
-		}
-
-		benignStructuredRun := !hasPadOrStdSymAfterLeadBullet && !narrow &&
-			(allSingleCaseOrBenign || (allBenignOrSimpleIdent && wordOrIdentCount > 0))
-		precheckBenign := allOrdinaryProse || isBenignPlusCodeRun3366(sub) ||
-			isBenignKeywordLedPlusCodeRun3445(sub) ||
-			isBenignSpaceSplitTrailingEqRunShape3445(sub, nextByte) ||
-			isBenignHTTPHeaderDelimRun3445(sub) ||
-			(allWordOrIdent && !hasPadOrStdSym && !narrow) ||
-			(allWordOrIdentAfterLeadBullet && !hasPadOrStdSymAfterLeadBullet && !narrow) || benignStructuredRun
-		if !precheckBenign && !runCharged {
-			if runsChecked >= maxSpaceSplitB64Runs3366 {
-				budgetExhausted = true
-				if trusted != nil {
-					trusted(strictOversizedBase64RecordKind, "oversized_base64")
-				}
-				return
-			}
-			runsChecked++
-			runCharged = true
-		}
-
-		var decoded []byte
-		var ok bool
-		rawScratch, decoded, ok = decodeBase64SlicesInto3366(sub, subLen, rawScratch, decodeScratch)
-		decodeScratch = decoded
-		if !ok {
-			return
-		}
-
-		isAuditable := isValidAuditableTextBytes(decoded)
-		isUTF16 := false
-		if !isAuditable {
-			_, isUTF16 = decodeUTF16TextIfLikely(decoded)
-		}
-		isUTF32 := false
-		if !isAuditable && !isUTF16 {
-			_, isUTF32 = decodeUTF32TextIfLikely(decoded)
-		}
-		trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
-			shouldTrustSpaceSplitBinary3366(sub, nextByte, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)
-
-		if precheckBenign {
-			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
-				return
-			}
-			if !runCharged {
-				if runsChecked >= maxSpaceSplitB64Runs3366 {
-					budgetExhausted = true
-					if trusted != nil {
-						trusted(strictOversizedBase64RecordKind, "oversized_base64")
-					}
-					return
-				}
-				runsChecked++
-				runCharged = true
-			}
-		}
-
-		totalDecoded += len(decoded)
-		if totalDecoded > maxMultimodalBase64InspectBytes {
-			budgetExhausted = true
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
-			return
-		}
-
-		runTrusted := opaqueTokenChecker(nil)
-		if trustBin && trusted != nil {
-			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
-		} else if isAuditable || isUTF16 || isUTF32 {
-			runTrusted = trusted
-		}
-		inspectDecodedBase64Bytes(string(rawScratch), decoded, depth, runTrusted, slots)
-	}
-
-	flushSlice := func(full []string, fullLen int, nextByte byte) {
-		if len(full) < 2 || fullLen < 12 || budgetExhausted {
-			return
-		}
-		if isFastBenignLowercaseNarrowStack3432(full) {
-			return
-		}
-		runCharged = false
-		if isBenignPlusCodeRun3366(full) || isBenignKeywordLedPlusCodeRun3445(full) {
-			inspectCandidateSlice(full, fullLen, nextByte)
-			return
-		}
-
-		// Fast-path skip for pure prose sentences without narrow uniform widths.
-		hasNonProse := false
-		allNarrow4 := len(full) >= 8
-		firstLen := len(full[0])
-		uniformW58 := len(full) >= 8 && fullLen >= 60 && firstLen >= 5 && firstLen <= maxWideTitleCaseStackWidth3386
-		for idx, tok := range full {
-			if len(tok) > 4 {
-				allNarrow4 = false
-			}
-			if uniformW58 && ((idx < len(full)-1 && len(tok) != firstLen) || (idx == len(full)-1 && len(tok) > firstLen)) {
-				uniformW58 = false
-			}
-			if !isOrdinaryProseWord(tok) {
-				hasNonProse = true
-				break
-			}
-		}
-		if !hasNonProse && !allNarrow4 && !uniformW58 {
-			return
-		}
-
-		// Trim leading/trailing ordinary prose words and simple structured
-		// identifiers to isolate embedded space-split Base64 inside sentences
-		// (e.g. "- Task001 is ready QUtJ QTAw ... OTk="), while always
-		// inspecting full runs and charging runsChecked at most once per flush.
-		trimStart := 0
-		for trimStart < len(full) && ((isSpaceSplitBenignWordOrIdent3366(full[trimStart]) && !strings.ContainsAny(full[trimStart], "+/=")) ||
-			(trimStart == 0 && (full[0] == "-" || full[0] == "+"))) {
-			trimStart++
-		}
-		if trimStart > 0 && trimStart < len(full) {
-			if full[trimStart] == "+" && isBenignPlusCodeRun3366(full[trimStart-1:]) {
-				sub := full[trimStart-1:]
-				inspectCandidateSlice(sub, sumTokenLens3432(sub), nextByte)
-				return
-			}
-			if isBenignPlusCodeRun3366(full[trimStart:]) {
-				sub := full[trimStart:]
-				inspectCandidateSlice(sub, sumTokenLens3432(sub), nextByte)
-				return
-			}
-		}
-		trimStartExt := trimStart
-		for trimStartExt < len(full) &&
-			(isSpaceSplitBenignWordOrIdent3366(full[trimStartExt]) ||
-				isBenignStructuredAlphaWord3378(full[trimStartExt]) ||
-				isSimpleStructuredIdentToken3378(full[trimStartExt])) &&
-			!strings.ContainsAny(full[trimStartExt], "+/=") {
-			trimStartExt++
-		}
-		if trimStartExt == len(full) {
-			if (full[0] == "-" || full[0] == "+") && len(full) >= 3 {
-				inspectCandidateSlice(full[1:], fullLen-len(full[0]), nextByte)
-			}
-			if isDecodableBase64Slices3366(full, fullLen) {
-				inspectCandidateSlice(full, fullLen, nextByte)
-			}
-			if !budgetExhausted {
-				if pStart, pEnd, ok := findProseTrimBounds3386(full); ok {
-					spans, nSpans := buildTrimmedSubSliceSpans3386(full, pStart, pStart, pStart, pEnd)
-					for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
-						sub := full[spans[idx].start:spans[idx].end]
-						subNext := byte(0)
-						if spans[idx].end == len(full) {
-							subNext = nextByte
-						}
-						inspectCandidateSlice(sub, sumTokenLens3432(sub), subNext)
-					}
-				}
-			}
-			return
-		}
-		trimStartAfterWord := trimStartExt
-		for trimStartAfterWord > trimStart &&
-			!isSpaceSplitBenignWordOrIdent3366(full[trimStartAfterWord-1]) &&
-			!isBenignStructuredAlphaWord3378(full[trimStartAfterWord-1]) {
-			trimStartAfterWord--
-		}
-		trimEnd := len(full)
-		if trimEnd > trimStart && !strings.HasSuffix(full[trimEnd-1], "=") {
-			for trimEnd > trimStart && isSpaceSplitBenignWordOrIdent3366(full[trimEnd-1]) && !strings.ContainsAny(full[trimEnd-1], "+/=") {
-				trimEnd--
-			}
-		}
-		if trimStart > 0 || trimStartExt > 0 || trimEnd < len(full) {
-			spans, nSpans := buildTrimmedSubSliceSpans3386(full, trimStart, trimStartAfterWord, trimStartExt, trimEnd)
-			for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
-				sub := full[spans[idx].start:spans[idx].end]
-				subNext := byte(0)
-				if spans[idx].end == len(full) {
-					subNext = nextByte
-				}
-				inspectCandidateSlice(sub, sumTokenLens3432(sub), subNext)
-			}
-			if isDecodableBase64Slices3366(full, fullLen) {
-				inspectCandidateSlice(full, fullLen, nextByte)
-			}
-		} else {
-			inspectCandidateSlice(full, fullLen, nextByte)
-		}
-		if !budgetExhausted {
-			if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, nextByte); pCount > 0 {
-				for idx := 0; idx < pCount && !budgetExhausted; idx++ {
-					sub := full[pSpans[idx].start:pSpans[idx].end]
-					subNext := byte(0)
-					if pSpans[idx].end == len(full) {
-						subNext = nextByte
-					}
-					inspectCandidateSlice(sub, sumTokenLens3432(sub), subNext)
-				}
-			}
-		}
-	}
-
-	flushRun := func() {
-		nextByte := runNextByte
-		hasPlus := runHasPlus
-		runNextByte = 0
-		runHasPlus = false
-		if len(run) < 2 || runBytes < 12 {
-			run = run[:0]
-			runBytes = 0
-			return
-		}
-		full := run
-		fullLen := runBytes
-		run = run[:0]
-		runBytes = 0
-		flushSlice(full, fullLen, nextByte)
-		if hasPlus && !budgetExhausted {
-			noPlus, noPlusLen := stripStandalonePlus3432(full)
-			if len(noPlus) >= 2 && noPlusLen >= 12 {
-				if !isBenignPlusCodeRun3366(full) && !isBenignKeywordLedPlusCodeRun3445(full) {
-					flushSlice(noPlus, noPlusLen, nextByte)
-				} else if shouldPrecheckWordOrIdentRun3386(noPlus) {
-					inspectCandidateSlice(noPlus, noPlusLen, nextByte)
-				}
-			}
-		}
-	}
-
-	var chunk [4096]byte
-	chunkStart, chunkEnd := 0, 0
-	n := len(raw)
-	for i := 0; i < n; {
-		if i >= chunkEnd {
-			chunkStart = i
-			chunkEnd = i + copy(chunk[:], raw[i:])
-		}
-		c := chunk[i-chunkStart]
-		if c == ' ' || c == '\t' {
-			i++
-			continue
-		}
-		if c == '\n' || c == '\r' || !isEmbeddedBase64Byte(c) {
-			if len(run) >= 2 && runBytes >= 12 {
-				flushRun()
-			} else {
-				run, runBytes, runNextByte, runHasPlus = run[:0], 0, 0, false
-			}
-			i++
-			continue
-		}
-		start := i
-		hasSlash := false
-		for i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			ch := chunk[i-chunkStart]
-			if !isEmbeddedBase64Byte(ch) {
-				break
-			}
-			if ch == '/' {
-				hasSlash = true
-			}
-			i++
-		}
-		tok := raw[start:i]
-		var afterCh byte
-		if i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			afterCh = chunk[i-chunkStart]
-		}
-		if i < n && afterCh != ' ' && afterCh != '\t' && afterCh != '\n' && afterCh != '\r' {
-			if tok[len(tok)-1] == '=' && isCompactBase64Token(tok) && len(tok) > strings.Count(tok, "=") {
-				run = append(run, tok)
-				runBytes += len(tok)
-				runNextByte = afterCh
-			}
-			if len(run) >= 2 && runBytes >= 12 {
-				flushRun()
-			} else {
-				run, runBytes, runNextByte, runHasPlus = run[:0], 0, 0, false
-			}
-			continue
-		}
-		if !isCompactBase64Token(tok) || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
-			(hasSlash && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-			if len(run) >= 2 && runBytes >= 12 {
-				flushRun()
-			} else {
-				run, runBytes, runNextByte, runHasPlus = run[:0], 0, 0, false
-			}
-			continue
-		}
-		if tok == "+" {
-			runHasPlus = true
-		}
-		run = append(run, tok)
-		runBytes += len(tok)
-		if tok[len(tok)-1] == '=' {
-			if len(run) >= 2 && runBytes >= 12 {
-				flushRun()
-			} else {
-				run, runBytes, runNextByte, runHasPlus = run[:0], 0, 0, false
-			}
-		}
-	}
-	if len(run) >= 2 && runBytes >= 12 {
-		flushRun()
-	}
+	appendSpaceSplitBase64Slots3464(raw, depth, trusted, slots)
 }
