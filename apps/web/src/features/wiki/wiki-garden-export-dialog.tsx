@@ -4,7 +4,6 @@ import {
   Copy01Icon,
   Delete02Icon,
   Download04Icon,
-  LinkSquare02Icon,
   PencilEdit01Icon,
   RefreshIcon,
   Shield01Icon,
@@ -55,7 +54,13 @@ import {
   SEVERITY_MESSAGES,
 } from "./wiki-garden-format";
 import { wikiLivingMessages as m } from "./wiki-living.messages";
+import { WikiGardenSnapshotBanner } from "./wiki-garden-snapshot-banner";
 import { wikiDocumentPath } from "./wiki-routes";
+import {
+  buildAbsoluteShareUrl,
+  normalizeWikiGardenPublishApprovals,
+  normalizeWikiGardenSnapshots,
+} from "./wiki-share-url";
 
 export type WikiGardenLinkFormat = components["schemas"]["WikiSyncLinkFormat"];
 export type WikiGardenExportPage =
@@ -185,7 +190,7 @@ export async function fetchWikiGardenPublishApprovals(
       params: { path: { tenantId } },
     },
   );
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  return normalizeWikiGardenPublishApprovals(result.data?.items);
 }
 
 export async function updateWikiGardenPublishApprovals(
@@ -200,7 +205,7 @@ export async function updateWikiGardenPublishApprovals(
       body: { updates },
     },
   );
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  return normalizeWikiGardenPublishApprovals(result.data?.items);
 }
 
 export async function fetchWikiGardenSnapshots(
@@ -213,7 +218,7 @@ export async function fetchWikiGardenSnapshots(
       params: { path: { tenantId } },
     },
   );
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  return normalizeWikiGardenSnapshots(result.data?.items);
 }
 
 export async function createWikiGardenSnapshot(
@@ -282,14 +287,6 @@ function triggerMarkdownDownload(
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function buildAbsoluteShareUrl(sharePath: string | undefined): string {
-  if (!sharePath) return "";
-  if (typeof window === "undefined" || !window.location?.origin) {
-    return sharePath;
-  }
-  return `${window.location.origin}${sharePath}`;
 }
 
 function SpaWikiLink({
@@ -693,7 +690,7 @@ export function WikiGardenExportDialog({
       : "";
 
   const approvals = useMemo(
-    () => (Array.isArray(approvalsQuery.data) ? approvalsQuery.data : []),
+    () => normalizeWikiGardenPublishApprovals(approvalsQuery.data),
     [approvalsQuery.data],
   );
   const eligibleApprovals = useMemo(
@@ -726,7 +723,7 @@ export function WikiGardenExportDialog({
   }, [approvals]);
 
   const snapshots = useMemo(
-    () => (Array.isArray(snapshotsQuery.data) ? snapshotsQuery.data : []),
+    () => normalizeWikiGardenSnapshots(snapshotsQuery.data),
     [snapshotsQuery.data],
   );
 
@@ -1301,61 +1298,13 @@ export function WikiGardenExportDialog({
         ) : (
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
             {createdSnapshot ? (
-              <div
-                className="rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] p-3 text-xs text-[var(--app-status-success-text)]"
-                role="status"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-semibold">
-                    {t(m.gardenSnapshotCreatedTitle)}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      className="h-auto min-h-11 sm:min-h-8"
-                      onClick={() =>
-                        void handleCopySnapshotLink(createdSnapshot.share_path)
-                      }
-                      size="compact"
-                      tone="secondary"
-                    >
-                      <Icon
-                        icon={
-                          snapshotCopyState === "copied"
-                            ? CheckmarkCircle02Icon
-                            : Copy01Icon
-                        }
-                        size={13}
-                      />
-                      <span>
-                        {snapshotCopyState === "copied"
-                          ? t(m.gardenSnapshotCopiedLink)
-                          : snapshotCopyState === "failed"
-                            ? t(m.gardenCopyFailed)
-                            : t(m.gardenSnapshotCopyLink)}
-                      </span>
-                    </Button>
-                    {createdSnapshot.share_path ? (
-                      <a
-                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                        href={createdSnapshot.share_path}
-                        rel="noopener noreferrer"
-                        target="_blank"
-                      >
-                        <Icon icon={LinkSquare02Icon} size={13} />
-                        <span>{t(m.gardenSnapshotOpenLink)}</span>
-                      </a>
-                    ) : null}
-                  </div>
-                </div>
-                <p className="mt-1 opacity-90">
-                  {t(m.gardenSnapshotCreatedHint)}
-                </p>
-                {createdSnapshot.share_path ? (
-                  <code className="mt-2 block overflow-x-auto rounded border border-current/20 bg-app-surface px-2.5 py-1.5 font-mono text-[11px] text-app-ink">
-                    {buildAbsoluteShareUrl(createdSnapshot.share_path)}
-                  </code>
-                ) : null}
-              </div>
+              <WikiGardenSnapshotBanner
+                copyState={snapshotCopyState}
+                onCopyLink={(sharePath) =>
+                  void handleCopySnapshotLink(sharePath)
+                }
+                snapshot={createdSnapshot}
+              />
             ) : null}
 
             <CompanionWikiGardenPublishBanner

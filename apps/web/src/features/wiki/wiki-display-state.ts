@@ -80,31 +80,36 @@ export const wikiCollections = {
 } as const;
 export type WikiCollection = keyof typeof wikiCollections;
 export function isWikiCollection(value: string): value is WikiCollection {
-  return Object.hasOwn(wikiCollections, value);
+  return typeof value === "string" && Object.hasOwn(wikiCollections, value);
 }
 
 export function formatWikiCollectionLabel(
-  collection: string,
+  collection: string | null | undefined,
   t: Translate,
 ): string {
-  const normalized = collection.trim().toLowerCase();
+  if (typeof collection !== "string") return t(m.otherPages);
+  const trimmed = collection.trim();
+  if (!trimmed) return t(m.otherPages);
+  const normalized = trimmed.toLowerCase();
   if (isWikiCollection(normalized)) {
     return t(wikiCollections[normalized].label);
   }
   if (normalized === "people") return t(wikiCollections.contacts.label);
   if (normalized === "companies") return t(wikiCollections.clients.label);
-  return collection;
+  return trimmed;
 }
 export function wikiPagePath(document: TeamHubDocument) {
+  const pageKey = Array.isArray(document?.from)
+    ? document.from.find((source) => source?.binding_kind === "wiki_page")
+        ?.page_key
+    : undefined;
   return (
-    (Array.isArray(document?.from)
-      ? document.from.find((source) => source?.binding_kind === "wiki_page")
-          ?.page_key
-      : undefined) ??
+    (typeof pageKey === "string" ? pageKey : undefined) ??
     (typeof document?.title === "string" ? document.title : "")
   );
 }
 export function wikiPageKey(path: string) {
+  if (typeof path !== "string") return "";
   return path
     .trim()
     .replace(/^\/+/, "")
@@ -223,7 +228,9 @@ function decisionsFromResponse(
 ): WikiDisplayDecisions {
   if (!Array.isArray(data?.states) || !data.states.length) return {};
   return Object.fromEntries(
-    data.states.map((entry) => [wikiPageKey(entry.page_key), entry.state]),
+    data.states
+      .filter((entry) => entry && typeof entry.page_key === "string")
+      .map((entry) => [wikiPageKey(entry.page_key), entry.state]),
   );
 }
 
@@ -235,10 +242,9 @@ function applyOptimisticUpdates(
   }>,
 ): TeamHubWikiPageDisplayStatesResponse {
   const byKey = new Map(
-    (Array.isArray(current?.states) ? current.states : []).map((entry) => [
-      wikiPageKey(entry.page_key),
-      entry,
-    ]),
+    (Array.isArray(current?.states) ? current.states : [])
+      .filter((entry) => entry && typeof entry.page_key === "string")
+      .map((entry) => [wikiPageKey(entry.page_key), entry]),
   );
   const now = new Date().toISOString();
   for (const update of updates) {
@@ -414,12 +420,16 @@ export function filterWikiGraph(
   const rawNodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const rawEdges = Array.isArray(graph?.edges) ? graph.edges : [];
   const nodes = rawNodes
-    .filter((node) => node && visible(node.id))
+    .filter((node) => node && typeof node.id === "string" && visible(node.id))
     .map((node) => ({
       ...node,
-      links: Array.isArray(node.links) ? node.links.filter(visible) : [],
+      links: Array.isArray(node.links)
+        ? node.links.filter((link) => typeof link === "string" && visible(link))
+        : [],
       backlinks: Array.isArray(node.backlinks)
-        ? node.backlinks.filter(visible)
+        ? node.backlinks.filter(
+            (link) => typeof link === "string" && visible(link),
+          )
         : [],
     }));
   const ids = new Set(nodes.map((node) => node.id));

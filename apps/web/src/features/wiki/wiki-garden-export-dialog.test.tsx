@@ -1091,4 +1091,261 @@ describe("WikiGardenExportDialog", () => {
       resetLanguageForTest();
     }
   });
+
+  it("blocks unsafe share_path payloads from rendering anchor links or copyable URLs", async () => {
+    const unsafePayloads = [
+      "data:text/html,<script>alert(1)</script>",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "//evil.example/phish",
+      "/\\evil.example",
+      "http://evil.example/snap",
+      "https://user:pass@example.com/snap",
+      "/garden/s/control\nchar",
+    ];
+
+    for (const payload of unsafePayloads) {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+        () => ({
+          items: [
+            {
+              page_key: "topics/architecture.md",
+              document_id: "doc_arch_1",
+              slug: "architecture",
+              title: "Architecture Notes",
+              collection: "topics",
+              eligible: true,
+              publish_approved: true,
+              frontmatter_publish: false,
+              allowlisted: true,
+              updated_at: "2026-12-30T08:00:00Z",
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        () => ({ items: [] }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        () => ({
+          id: "gsnap-unsafe",
+          title: "Unsafe Snapshot",
+          description: "",
+          page_count: 1,
+          guide_enabled: false,
+          revoked: false,
+          share_path: payload,
+          created_at: "2026-12-30T08:00:00Z",
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const rendered = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiGardenExportDialog
+              initialSection="snapshots"
+              onClose={vi.fn()}
+              tenantId="tenant_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText("Pages included in next snapshot (1)");
+      fireEvent.click(
+        screen.getByRole("button", { name: "Publish immutable snapshot" }),
+      );
+      await screen.findByText("Snapshot published");
+
+      expect(screen.queryByRole("link", { name: "Open snapshot" })).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Copy share link" }),
+      ).toBeNull();
+      expect(
+        screen.getByTestId("garden-snapshot-unsafe-share-notice"),
+      ).toHaveTextContent(
+        "Share link hidden: the server returned an unsupported or unsafe link format.",
+      );
+      const dialog = screen.getByRole("dialog");
+      expect(dialog.querySelector("a[href]")).toBeNull();
+      expect(dialog.querySelector("code")).toBeNull();
+      expect(dialog.textContent).not.toContain(payload);
+
+      rendered.unmount();
+    }
+  });
+
+  it("renders valid relative and https share_path URLs with safe anchor attributes", async () => {
+    const cases = [
+      {
+        sharePath: "/garden/s/snap-demo-01",
+        expectedHref: "/garden/s/snap-demo-01",
+        expectedCodeSuffix: "/garden/s/snap-demo-01",
+      },
+      {
+        sharePath: "https://garden.example.com/s/snap-demo-02",
+        expectedHref: "https://garden.example.com/s/snap-demo-02",
+        expectedCodeSuffix: "https://garden.example.com/s/snap-demo-02",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+        () => ({
+          items: [
+            {
+              page_key: "topics/architecture.md",
+              document_id: "doc_arch_1",
+              slug: "architecture",
+              title: "Architecture Notes",
+              collection: "topics",
+              eligible: true,
+              publish_approved: true,
+              frontmatter_publish: false,
+              allowlisted: true,
+              updated_at: "2026-12-30T08:00:00Z",
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        () => ({ items: [] }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        () => ({
+          id: "gsnap-valid",
+          title: "Valid Snapshot",
+          description: "",
+          page_count: 1,
+          guide_enabled: false,
+          revoked: false,
+          share_path: testCase.sharePath,
+          created_at: "2026-12-30T08:00:00Z",
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const rendered = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiGardenExportDialog
+              initialSection="snapshots"
+              onClose={vi.fn()}
+              tenantId="tenant_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText("Pages included in next snapshot (1)");
+      fireEvent.click(
+        screen.getByRole("button", { name: "Publish immutable snapshot" }),
+      );
+      await screen.findByText("Snapshot published");
+
+      const link = screen.getByRole("link", { name: "Open snapshot" });
+      expect(link.getAttribute("href")).toBe(testCase.expectedHref);
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(link.getAttribute("target")).toBe("_blank");
+      expect(
+        screen.getByRole("button", { name: "Copy share link" }),
+      ).toBeVisible();
+      const dialog = screen.getByRole("dialog");
+      expect(dialog.querySelector("code")?.textContent).toContain(
+        testCase.expectedCodeSuffix,
+      );
+      expect(
+        screen.queryByTestId("garden-snapshot-unsafe-share-notice"),
+      ).toBeNull();
+
+      rendered.unmount();
+    }
+  });
+
+  it("renders allowlist and snapshots cleanly when approvals omit collection or include malformed entries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({
+        items: [
+          null,
+          "bad-entry",
+          { title: "Missing page key" },
+          {
+            page_key: "topics/missing-collection.md",
+            document_id: "doc_missing_col",
+            slug: "missing-collection",
+            title: "Missing Collection Page",
+            eligible: true,
+            publish_approved: true,
+            frontmatter_publish: false,
+            allowlisted: true,
+            updated_at: "2026-12-30T08:00:00Z",
+          },
+          {
+            page_key: "contacts/null-collection.md",
+            document_id: "doc_null_col",
+            slug: "null-collection",
+            title: "Null Collection Private Page",
+            collection: null,
+            eligible: false,
+            publish_approved: false,
+            frontmatter_publish: false,
+            allowlisted: false,
+            updated_at: "2026-12-30T08:00:00Z",
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      () => ({ items: [null, { id: "" }] }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiGardenExportDialog
+            initialSection="allowlist"
+            onClose={vi.fn()}
+            tenantId="tenant_1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Missing Collection Page")).toBeVisible();
+    expect(screen.getByText("Null Collection Private Page")).toBeVisible();
+    expect(screen.getAllByText("Other pages")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Public snapshots" }));
+    expect(
+      await screen.findByText("Pages included in next snapshot (1)"),
+    ).toBeVisible();
+    expect(screen.getByText("(Other pages)")).toBeVisible();
+  });
 });
