@@ -56,7 +56,9 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { AuthenticatedRouteLoading } from "@/features/rooms/route-loading-surface";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import type {
   TeamHubRoomListItem,
@@ -2036,7 +2038,10 @@ function WorkItemBoard({
             return;
           }
           onSetDragError(
-            updateFailureMessage(cause, t) || t(vm.dragTransitionFailed),
+            formatSafeUiError(
+              { message: updateFailureMessage(cause, t) },
+              t(vm.dragTransitionFailed),
+            ),
           );
         },
       },
@@ -2471,7 +2476,9 @@ function WorkItemsError({
           {t(forbidden ? m.accessDenied : m.dashboardUnavailable)}
         </h1>
         <p className="mt-2 text-sm leading-6 text-app-muted">
-          {error.message || t(m.loadFailed)}
+          {error instanceof TeamHubError
+            ? teamHubErrorText(error, t)
+            : formatSafeUiError(error, t(m.loadFailed))}
         </p>
         <Button className="mt-5" disabled={isRetrying} onClick={onRetry}>
           {isRetrying ? t(m.tryingAgain) : t(commonMessages.tryAgain)}

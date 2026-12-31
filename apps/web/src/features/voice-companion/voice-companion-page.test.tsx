@@ -1320,7 +1320,12 @@ describe("VoiceCompanionPage", () => {
       fireEvent.click(screen.getByRole("button", { name: "Active" }));
       fireEvent.click(screen.getByRole("button", { name: "Pin ARR to notes" }));
 
-      expect(await screen.findAllByText("Simulated 500")).not.toHaveLength(0);
+      expect(
+        await screen.findAllByText(
+          "Unable to connect to the local Voice Companion service.",
+        ),
+      ).not.toHaveLength(0);
+      expect(screen.queryByText("Simulated 500")).toBeNull();
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(unhandled).toEqual([]);
     } finally {

@@ -7,7 +7,7 @@ import {
   StopIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -16,6 +16,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { TaskTerminalButton } from "@/features/herdr-core/task-terminal-button";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubMessage,
@@ -49,6 +50,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { MessageMarkdown } from "../../../chat/message-markdown";
 import { useCancelRoomBackgroundTask } from "../../../chat/use-room-background-tasks";
@@ -177,6 +179,10 @@ export function WorkItemPopoverView({
   >(null);
   const [stoppingTask, setStoppingTask] = useState(false);
   const [retryingPendingNote, setRetryingPendingNote] = useState(false);
+  const transitionInFlightRef = useRef(new Set<string>());
+  const snoozeInFlightRef = useRef(new Set<string>());
+  const stoppingTaskRef = useRef(new Set<string>());
+  const retryingPendingNoteRef = useRef(new Set<string>());
   const pendingSuggestionNote = usePendingSuggestionNoteRetry(workItemId);
   const [closeGuardBlock, setCloseGuardBlock] = useState<{
     error: TeamHubError;
@@ -193,12 +199,22 @@ export function WorkItemPopoverView({
     actionErrorState === null
       ? null
       : actionErrorState.kind === "message"
-        ? actionErrorState.text
-        : formatPopoverError(
-            actionErrorState.error,
-            actionErrorState.fallback,
-            isSimpleMode,
-          );
+        ? formatSafeUiError(
+            { message: actionErrorState.text },
+            t(sm.mutationFailed),
+          )
+        : isSimpleMode
+          ? actionErrorState.fallback
+          : actionErrorState.error instanceof TeamHubError
+            ? teamHubErrorText(actionErrorState.error, t)
+            : formatSafeUiError(
+                actionErrorState.error,
+                formatPopoverError(
+                  actionErrorState.error,
+                  actionErrorState.fallback,
+                  true,
+                ),
+              );
 
   const detailQuery = useQuery({
     ...tenantWorkItemTargetQueryOptions(client, tenantId, workItemId),
@@ -374,7 +390,9 @@ export function WorkItemPopoverView({
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>,
     forceOpts?: { force: true; forceReason: string },
   ) {
-    if (!item) return;
+    if (!item || transitionInFlightRef.current.has(item.id)) return;
+    const targetId = item.id;
+    transitionInFlightRef.current.add(targetId);
     setActionErrorState(null);
     try {
       await transition.mutateAsync({
@@ -404,13 +422,20 @@ export function WorkItemPopoverView({
       }
       setActionErrorState({
         kind: "message",
-        text: updateFailureMessage(err, t),
+        text: formatSafeUiError(
+          { message: updateFailureMessage(err, t) },
+          t(sm.mutationFailed),
+        ),
       });
+    } finally {
+      transitionInFlightRef.current.delete(targetId);
     }
   }
 
   async function runSnooze(preset: AgentSidebarSnoozePreset) {
-    if (!item) return;
+    if (!item || snoozeInFlightRef.current.has(item.id)) return;
+    const targetId = item.id;
+    snoozeInFlightRef.current.add(targetId);
     setActionErrorState(null);
     try {
       await updateItem.mutateAsync({
@@ -426,11 +451,15 @@ export function WorkItemPopoverView({
         fallback: t(sm.mutationFailed),
         kind: "error",
       });
+    } finally {
+      snoozeInFlightRef.current.delete(targetId);
     }
   }
 
   async function clearSnooze() {
-    if (!item) return;
+    if (!item || snoozeInFlightRef.current.has(item.id)) return;
+    const targetId = item.id;
+    snoozeInFlightRef.current.add(targetId);
     setActionErrorState(null);
     try {
       await updateItem.mutateAsync({
@@ -446,15 +475,19 @@ export function WorkItemPopoverView({
         fallback: t(sm.mutationFailed),
         kind: "error",
       });
+    } finally {
+      snoozeInFlightRef.current.delete(targetId);
     }
   }
 
   async function handleStopManagedTask() {
-    if (!item || stoppingTask) return;
+    if (!item || stoppingTask || stoppingTaskRef.current.has(item.id)) return;
+    const targetId = item.id;
+    stoppingTaskRef.current.add(targetId);
     setActionErrorState(null);
     setStoppingTask(true);
     try {
-      await cancelTask(item.id);
+      await cancelTask(targetId);
     } catch (err) {
       setActionErrorState({
         error: err,
@@ -463,11 +496,21 @@ export function WorkItemPopoverView({
       });
     } finally {
       setStoppingTask(false);
+      stoppingTaskRef.current.delete(targetId);
     }
   }
 
   async function handleRetryPendingSuggestionNote() {
-    if (!item || !pendingSuggestionNote || retryingPendingNote) return;
+    if (
+      !item ||
+      !pendingSuggestionNote ||
+      retryingPendingNote ||
+      retryingPendingNoteRef.current.has(item.id)
+    ) {
+      return;
+    }
+    const targetId = item.id;
+    retryingPendingNoteRef.current.add(targetId);
     setActionErrorState(null);
     setRetryingPendingNote(true);
     try {
@@ -475,7 +518,7 @@ export function WorkItemPopoverView({
         body: pendingSuggestionNote.body,
         idempotencyKey: pendingSuggestionNote.idempotencyKey,
       });
-      clearPendingSuggestionNoteRetry(item.id);
+      clearPendingSuggestionNoteRetry(targetId);
       showToast({ message: t(pm.suggestionNoteRetrySuccess), tone: "neutral" });
       await Promise.all([
         timelineQuery.refetch(),
@@ -491,6 +534,7 @@ export function WorkItemPopoverView({
       });
     } finally {
       setRetryingPendingNote(false);
+      retryingPendingNoteRef.current.delete(targetId);
     }
   }
 

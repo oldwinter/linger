@@ -80,6 +80,10 @@ describe("formatSafeUiError", () => {
   it("rejects errno codes, host paths, sockets, Windows paths, stack frames, and SQL internals", () => {
     const unsafeMessages = [
       "ENOENT: open /var/run/secret.sock",
+      "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)",
+      "at connectLocalSocket (/app/internal/ipc.js:142:11)",
+      "at async connectLocalSocket (ipc.js:142:11)",
+      "Socket error on /var/folders/xx/synthetic-sandbox/daemon.sock",
       "EACCES: permission denied, open '/etc/shadow'",
       "EPERM: operation not permitted",
       "connect ECONNREFUSED 127.0.0.1:5432",

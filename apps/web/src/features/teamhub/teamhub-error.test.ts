@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { readTeamHubError, TeamHubTransportError } from "./teamhub-error";
+import { teamHubErrorText } from "./teamhub-error-text";
 
 afterEach(() => resetLanguageForTest());
 
@@ -109,5 +110,101 @@ describe("TeamHubTransportError", () => {
     expect(new TeamHubTransportError().message).toBe(
       zhCN.teamHubErrors.unreachable,
     );
+  });
+});
+
+describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
+  const leakedDetail =
+    "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)";
+
+  it.each([
+    ["SEARCH_BACKEND_UNAVAILABLE", 502],
+    ["DAEMON_UNAVAILABLE", 502],
+    ["UPSTREAM_UNAVAILABLE", 502],
+    ["BAD_GATEWAY", 502],
+    ["GATEWAY_TIMEOUT", 504],
+    ["UPSTREAM_TIMEOUT", 504],
+  ] as const)(
+    "always masks infra 5xx code %s (%d) to localized unavailable copy even with benign or raw messages",
+    async (code, status) => {
+      for (const message of [leakedDetail, "raw backend detail"]) {
+        const error = await readTeamHubError(
+          teamHubResponse(code, message, status),
+        );
+        expect(error.message).toBe(
+          "The server is temporarily unavailable. Try again shortly.",
+        );
+        expect(error.message).not.toContain("daemon.sock");
+        expect(error.message).not.toContain("ipc.js");
+        expect(error.message).not.toContain("raw backend detail");
+        expect(error.serverMessage).toBe(message);
+      }
+
+      await setLanguage("zh-CN");
+      const zhError = await readTeamHubError(
+        teamHubResponse(code, leakedDetail, status),
+      );
+      expect(zhError.message).toBe(zhCN.teamHubErrors.unavailable);
+    },
+  );
+
+  it("redacts unsafe paths, sockets, errno, stack frames, SQL, and JS runtime prose across other 5xx and 4xx codes", async () => {
+    const unsafeSamples = [
+      leakedDetail,
+      "Cannot read properties of null (reading 'id')",
+      'pq: relation "work_items" does not exist (SQLSTATE 42P01)',
+      "EACCES: permission denied, open '/etc/shadow'",
+    ];
+
+    for (const sample of unsafeSamples) {
+      const serverErr = await readTeamHubError(
+        teamHubResponse("SERVICE_UNAVAILABLE", sample, 503),
+      );
+      expect(serverErr.message).toBe(
+        "The server is temporarily unavailable. Try again shortly.",
+      );
+
+      const clientErr = await readTeamHubError(
+        teamHubResponse("INVALID_REQUEST", sample, 400),
+      );
+      expect(clientErr.message).toBe(
+        "The server could not complete this request (400). Try again.",
+      );
+    }
+  });
+
+  it("masks LOCAL_COMPUTER_OFFLINE and preserves clean 4xx/5xx domain guidance", () => {
+    expect(
+      teamHubErrorText(
+        {
+          code: "LOCAL_COMPUTER_OFFLINE",
+          message: leakedDetail,
+          status: 503,
+        },
+        translate,
+      ),
+    ).toBe("The computer is offline.");
+
+    expect(
+      teamHubErrorText(
+        {
+          code: "CONFLICT",
+          message: "This email was already sent.",
+          status: 409,
+        },
+        translate,
+      ),
+    ).toBe("This email was already sent.");
+
+    expect(
+      teamHubErrorText(
+        {
+          code: "SERVICE_UNAVAILABLE",
+          message: "Comment service unavailable",
+          status: 503,
+        },
+        translate,
+      ),
+    ).toBe("Comment service unavailable");
   });
 });

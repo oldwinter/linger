@@ -1468,9 +1468,16 @@ export function RoomSecondaryNavigation({
   }
 
   const canMutateSideChats = typeof client.api?.POST === "function";
+  const creatingSideChatRoomsRef = useRef(new Set<string>());
+  const archivingSideChatIdsRef = useRef(new Set<string>());
   const createSideChatMutation = useMutation({
-    mutationFn: (directRoomId: string) =>
-      createRoomSideChat(client, directRoomId, {}),
+    mutationFn: async (directRoomId: string) => {
+      try {
+        return await createRoomSideChat(client, directRoomId, {});
+      } finally {
+        creatingSideChatRoomsRef.current.delete(directRoomId);
+      }
+    },
     onMutate: () => ({
       originPathname: currentPathnameRef.current,
       originRoomId: activeRoomIdRef.current,
@@ -1497,12 +1504,25 @@ export function RoomSecondaryNavigation({
         tone: "danger",
       });
     },
+    onSettled: (_data, _error, directRoomId) => {
+      creatingSideChatRoomsRef.current.delete(directRoomId);
+    },
   });
   const archiveSideChatMutation = useMutation({
-    mutationFn: (sideChat: TeamHubSideChatSummary) =>
-      updateRoomSideChat(client, sideChat.side_chat_of_room_id, sideChat.id, {
-        archived: true,
-      }),
+    mutationFn: async (sideChat: TeamHubSideChatSummary) => {
+      try {
+        return await updateRoomSideChat(
+          client,
+          sideChat.side_chat_of_room_id,
+          sideChat.id,
+          {
+            archived: true,
+          },
+        );
+      } finally {
+        archivingSideChatIdsRef.current.delete(sideChat.id);
+      }
+    },
     onSuccess: (updated, sideChat) => {
       const parentRoomId = sideChat.side_chat_of_room_id;
       invalidateRoomSideChats(queryClient, tenant.id, parentRoomId, updated.id);
@@ -1532,7 +1552,30 @@ export function RoomSecondaryNavigation({
         tone: "danger",
       });
     },
+    onSettled: (_data, _error, sideChat) => {
+      archivingSideChatIdsRef.current.delete(sideChat.id);
+    },
   });
+  function handleCreateSideChat(directRoomId: string) {
+    if (creatingSideChatRoomsRef.current.has(directRoomId)) return;
+    creatingSideChatRoomsRef.current.add(directRoomId);
+    try {
+      createSideChatMutation.mutate(directRoomId);
+    } catch (cause) {
+      creatingSideChatRoomsRef.current.delete(directRoomId);
+      throw cause;
+    }
+  }
+  function handleArchiveSideChat(sideChat: TeamHubSideChatSummary) {
+    if (archivingSideChatIdsRef.current.has(sideChat.id)) return;
+    archivingSideChatIdsRef.current.add(sideChat.id);
+    try {
+      archiveSideChatMutation.mutate(sideChat);
+    } catch (cause) {
+      archivingSideChatIdsRef.current.delete(sideChat.id);
+      throw cause;
+    }
+  }
   const archivingSideChatId = archiveSideChatMutation.isPending
     ? (archiveSideChatMutation.variables?.id ?? null)
     : null;
@@ -1857,15 +1900,12 @@ export function RoomSecondaryNavigation({
                     filterMode={filterMode}
                     locale={locale}
                     onArchiveSideChat={(sideChat) =>
-                      archiveSideChatMutation.mutate(sideChat)
+                      handleArchiveSideChat(sideChat)
                     }
                     onCloseMobile={onCloseMobile}
                     onCreateSideChat={
                       canCreateAnotherMeSideChat
-                        ? () =>
-                            createSideChatMutation.mutate(
-                              visibleAnotherMeRoom.id,
-                            )
+                        ? () => handleCreateSideChat(visibleAnotherMeRoom.id)
                         : undefined
                     }
                     onMarkRoomRead={(targetRoomId, throughRoomSeq) =>
@@ -2389,7 +2429,7 @@ export function RoomSecondaryNavigation({
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
-                                    createSideChatMutation.mutate(room.id);
+                                    handleCreateSideChat(room.id);
                                   }}
                                   title={t(roomListMessages.newSideChat)}
                                   type="button"
@@ -2417,8 +2457,7 @@ export function RoomSecondaryNavigation({
                                 }
                                 onCreateSideChat={
                                   canCreateForGroup
-                                    ? () =>
-                                        createSideChatMutation.mutate(room.id)
+                                    ? () => handleCreateSideChat(room.id)
                                     : undefined
                                 }
                                 onOpenChange={(nextOpen) =>
@@ -2533,7 +2572,7 @@ export function RoomSecondaryNavigation({
                             failedRoomIds={failedRooms}
                             listId={groupSideChatListId}
                             onArchive={(sideChat) =>
-                              archiveSideChatMutation.mutate(sideChat)
+                              handleArchiveSideChat(sideChat)
                             }
                             onNavigate={completeNavigation}
                             parentName={room.name}
@@ -2735,7 +2774,7 @@ export function RoomSecondaryNavigation({
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
-                                  createSideChatMutation.mutate(room.id);
+                                  handleCreateSideChat(room.id);
                                 }}
                                 title={t(roomListMessages.newSideChat)}
                                 type="button"
@@ -2789,7 +2828,7 @@ export function RoomSecondaryNavigation({
                               }
                               onCreateSideChat={
                                 canCreateForAgent
-                                  ? () => createSideChatMutation.mutate(room.id)
+                                  ? () => handleCreateSideChat(room.id)
                                   : undefined
                               }
                               onOpenChange={(nextOpen) =>
@@ -2866,7 +2905,7 @@ export function RoomSecondaryNavigation({
                           failedRoomIds={failedRooms}
                           listId={sideChatListId}
                           onArchive={(sideChat) =>
-                            archiveSideChatMutation.mutate(sideChat)
+                            handleArchiveSideChat(sideChat)
                           }
                           onNavigate={completeNavigation}
                           parentName={displayName}

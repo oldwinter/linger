@@ -1,26 +1,33 @@
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { teamHubErrorMessages as m } from "./teamhub-error.messages";
 
-// Only codes whose message says nothing beyond the code are worded here.
-// FORBIDDEN, CONFLICT, NOT_FOUND, PAYLOAD_TOO_LARGE, INVALID_REQUEST and the
-// unavailable codes keep TeamHub's message, which names what to do, such as
-// "This email was already sent." A case worth its own wording needs its own
-// code from TeamHub first.
+// Codes whose message says nothing safe or actionable beyond the code are
+// masked to localized copy. Other codes pass through `formatSafeUiError` so
+// clean domain guidance stays intact while raw errno, host paths, sockets,
+// SQL internals, stack frames, and JS runtime errors are always redacted.
 const worded: Readonly<Record<string, Message<string>>> = {
   UNAUTHENTICATED: m.unauthenticated,
   RATE_LIMITED: m.rateLimited,
   INTERNAL_ERROR: m.internal,
   // TeamHub always sends the same sentence for this code.
   LOCAL_COMPUTER_OFFLINE: m.computerOffline,
+  SEARCH_BACKEND_UNAVAILABLE: m.unavailable,
+  DAEMON_UNAVAILABLE: m.unavailable,
+  UPSTREAM_UNAVAILABLE: m.unavailable,
+  BAD_GATEWAY: m.unavailable,
+  GATEWAY_TIMEOUT: m.unavailable,
+  UPSTREAM_TIMEOUT: m.unavailable,
 };
 
 /**
  * The text a failed TeamHub request shows, in the interface language.
- * A generic code is worded from the code; every other code keeps the
- * message TeamHub sent. `HTTP_<status>` is the client's own code for a
- * response without a TeamHub error body, from a layer in front of TeamHub.
+ * Generic and infrastructure 5xx codes are worded from the code; every other
+ * code keeps clean domain guidance after redacting unsafe host/runtime details.
+ * `HTTP_<status>` is the client's own code for a response without a TeamHub
+ * error body, from a layer in front of TeamHub.
  */
 export function teamHubErrorText(
   error: {
@@ -34,8 +41,9 @@ export function teamHubErrorText(
     ? worded[error.code]
     : undefined;
   if (message) return t(message);
-  if (error.code === `HTTP_${error.status}`) return statusText(error.status, t);
-  return error.message || statusText(error.status, t);
+  const fallback = statusText(error.status, t);
+  if (error.code === `HTTP_${error.status}`) return fallback;
+  return formatSafeUiError(error, fallback);
 }
 
 // Only the status class is meaningful without a TeamHub error body.
