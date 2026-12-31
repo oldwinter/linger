@@ -23,6 +23,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   buildSkillMarkdown,
@@ -37,6 +38,11 @@ import {
   putAgentSkillBinding,
   uploadAgentSkillPackage,
 } from "./skills-queries";
+import {
+  parseAgentBindingsSnapshot,
+  parseAgentSkillBinding,
+  parsePublishedSkillManifest,
+} from "./skills-settings-resilience";
 import { skillsMessages as m } from "./skills.messages";
 
 export type SkillUploadDialogMode = "write" | "upload";
@@ -398,7 +404,9 @@ function ScopedSkillUploadDialog({
             ) {
               throw new AbortedUploadSubmitError();
             }
-            const createdBinding = await putAgentSkillBinding(
+            const snapshot = parseAgentBindingsSnapshot(current);
+            if (!snapshot) throw new Error(t(m.bindingActionFailed));
+            const rawBinding = await putAgentSkillBinding(
               client,
               tenantId,
               extraAgentId,
@@ -406,10 +414,12 @@ function ScopedSkillUploadDialog({
               {
                 config: {},
                 enabled: true,
-                expected_binding_version: current.binding_version,
+                expected_binding_version: snapshot.bindingVersion,
                 manifest_version: existingPublication.manifest.manifest_version,
               },
             );
+            const createdBinding = parseAgentSkillBinding(rawBinding);
+            if (!createdBinding) throw new Error(t(m.bindingActionFailed));
             succeededAgentIds.push(extraAgentId);
             if (!firstBinding) firstBinding = createdBinding;
           } catch (error) {
@@ -420,7 +430,7 @@ function ScopedSkillUploadDialog({
               agents.find((agent) => agent.actor.id === extraAgentId)?.actor
                 .display_name ?? extraAgentId;
             failedExtras.push(
-              error instanceof Error ? `${label} (${error.message})` : label,
+              `${label} (${formatSafeUiError(error, t(m.bindingActionFailed))})`,
             );
           }
         }
@@ -438,13 +448,15 @@ function ScopedSkillUploadDialog({
       }
 
       if (fixedAgentId) {
-        const binding = await uploadAgentSkillPackage(
+        const rawBinding = await uploadAgentSkillPackage(
           client,
           tenantId,
           fixedAgentId,
           fileToUpload,
           idempotencyKey,
         );
+        const binding = parseAgentSkillBinding(rawBinding);
+        if (!binding) throw new Error(t(m.bindingActionFailed));
         await invalidateSkillQueries(queryClient, tenantId, fixedAgentId);
         return {
           binding,
@@ -458,12 +470,14 @@ function ScopedSkillUploadDialog({
         };
       }
 
-      const manifest = await publishSkillManifest(
+      const rawManifest = await publishSkillManifest(
         client,
         tenantId,
         fileToUpload,
         { idempotencyKey },
       );
+      const manifest = parsePublishedSkillManifest(rawManifest);
+      if (!manifest) throw new Error(t(m.bindingActionFailed));
       let firstBinding: TeamHubAgentSkillBinding | undefined;
       const succeededAgentIds: string[] = [];
       const failedExtras: string[] = [];
@@ -492,7 +506,9 @@ function ScopedSkillUploadDialog({
           ) {
             throw new AbortedUploadSubmitError();
           }
-          const createdBinding = await putAgentSkillBinding(
+          const snapshot = parseAgentBindingsSnapshot(current);
+          if (!snapshot) throw new Error(t(m.bindingActionFailed));
+          const rawBinding = await putAgentSkillBinding(
             client,
             tenantId,
             extraAgentId,
@@ -500,10 +516,12 @@ function ScopedSkillUploadDialog({
             {
               config: {},
               enabled: true,
-              expected_binding_version: current.binding_version,
+              expected_binding_version: snapshot.bindingVersion,
               manifest_version: manifest.manifest_version,
             },
           );
+          const createdBinding = parseAgentSkillBinding(rawBinding);
+          if (!createdBinding) throw new Error(t(m.bindingActionFailed));
           succeededAgentIds.push(extraAgentId);
           if (!firstBinding) firstBinding = createdBinding;
         } catch (error) {
@@ -514,7 +532,7 @@ function ScopedSkillUploadDialog({
             agents.find((agent) => agent.actor.id === extraAgentId)?.actor
               .display_name ?? extraAgentId;
           failedExtras.push(
-            error instanceof Error ? `${label} (${error.message})` : label,
+            `${label} (${formatSafeUiError(error, t(m.bindingActionFailed))})`,
           );
         }
       }
@@ -601,9 +619,7 @@ function ScopedSkillUploadDialog({
       ) {
         return;
       }
-      setValidationError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      setValidationError(formatSafeUiError(error, t(m.bindingActionFailed)));
     },
     onSettled: (_data, _error, variables) => {
       if (activeAttemptRef.current === variables.attemptId) {

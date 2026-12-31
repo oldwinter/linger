@@ -7,13 +7,19 @@ const ERRNO_RE =
 const PATH_OR_SOCKET_RE =
   /\.sock\b|\b[Ff][Ii][Ll][Ee]:\/|\\\\[.?]\\[^\s'"\p{Pe}\p{Pf};,\r\n]+|\\\\[^\s\\'"\p{Pe}\p{Pf};,\r\n][^\\'"\p{Pe}\p{Pf};,\r\n]*\\[^\s\\'"\p{Pe}\p{Pf};,\r\n]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\\(?:[^\\\s'"\p{Pe}\p{Pf};,\r\n]+\\)+[^\\\s'"\p{Pe}\p{Pf};,\r\n]+|(?:^|[\s\p{P}\p{S}\p{Lo}])[A-Za-z0-9._-]+\\[A-Za-z0-9._-]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])[A-Za-z]:(?:\\|\/(?!\/))|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])~[A-Za-z0-9._-]*[\\/]|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\.{1,2}[\\/][^\s'"\p{Pe}\p{Pf};,\r\n]+|(?:^|(?![\\/])[\s\p{P}\p{S}])\.[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+|(?:^|[\s"'([{:=,])[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]*\.[A-Za-z0-9]{1,8}(?=$|[\s\p{P}\p{S}])|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])(?:%[A-Za-z0-9_]+%|\$(?:HOME|TMPDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_[A-Z_]+))[\\/]|(?:^|(?![\\/])[\s\p{P}\p{S}])\/(?:[^/\s'"\p{Pe}\p{Pf};,\r\n][^/'"\p{Pe}\p{Pf};,\r\n]{0,80}\/)+[^/\s'"\p{Pe}\p{Pf};,\r\n]+|\p{Lo}\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\/\.[^\s'"\p{Pe}\p{Pf};,\r\n]+|(?:^|(?![\\/])[\s\p{P}\p{S}\p{Lo}])\/(?:tmp|var|etc|home|Users|srv|opt|proc|sys|dev|run|root|private|mnt|Volumes|Library|Applications|System|usr|bin|sbin|lib|lib64|boot|media|snap|nix|sandbox|scratch)(?=$|[\s\p{P}\p{S}/])|^\s*["'\p{Pi}\p{Ps}]?\/[^\s'"\p{Pe}\p{Pf};,\r\n]*(?:["'\p{Pe}\p{Pf}]?\s*$|\s*:)|\b(?:open|openat|openat2|stat|lstat|fstat|statx|fstatat|access|faccessat|unlink|unlinkat|rmdir|mkdir|mkdirat|chmod|fchmod|chown|lchown|fchown|readlink|readlinkat|realpath|readdir|scandir|symlink|symlinkat|truncate|ftruncate|umount|umount2|chdir|fchdir|chroot|mkdtemp|mknod|mkfifo|statfs|fstatfs|utimes|utimensat|(?:readFile|writeFile|appendFile|opendir|readdir|stat|lstat|fstat|access|unlink|rm|rmdir|mkdir|mkdtemp|rename|copyFile|cp|chmod|chown|lchown|utimes|lutimes|realpath|readlink|symlink|link|truncate|exists|watch|watchFile|createReadStream|createWriteStream)(?:Sync)?)\s+["'\p{Pi}\p{Ps}]?(?:\/(?:(?=$|[\s:,;"'\p{Pe}\p{Pf}])|[^\s'"\p{Pe}\p{Pf};,\r\n])|[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+)|\b(?:read|write|remove|rename|connect|bind|listen|dial|link|mount|exec|spawn)\s+["'\p{Pi}\p{Ps}]?(?:\/(?:(?=$|[:,;"'\p{Pe}\p{Pf}])|[^\s'"\p{Pe}\p{Pf};,\r\n])|[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+)/u;
 const JS_RUNTIME_ERROR_RE =
-  /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError|AssertionError|SystemError|InternalError|DOMException)\b|[Cc]annot (?:read|set) propert(?:y|ies)\b[^.\r\n]*\bof (?:undefined|null)\b|[Cc]annot access '[^']+' before initialization\b|[Cc]annot destructure property\b[^.\r\n]*\b(?:undefined|null)\b|[Cc]annot convert (?:undefined or null to object|a Symbol value|a BigInt value)\b|[Cc]annot mix BigInt and other types\b|[Cc]annot (?:read|write|access) private (?:member|method)\b|[Cc]annot assign to read only property\b|[Cc]annot (?:redefine|delete|define|add) property\b[^.\r\n]*(?::|\bof\b|object is not extensible)|[Cc]annot use 'in' operator to search for\b|[Cc]annot call a class as a function\b|[Cc]annot create property '[^']+' on (?:string|number|boolean|symbol|undefined|null)\b|\bis not (?:a function|defined|iterable|a constructor|valid JSON|extensible)\b|\b(?:undefined|null) is not an (?:object|iterable)\b|\bhas no properties\b|\bInvalid (?:array length|typed array length|time value|count value|code point)\b|\bof object '#<|\bJSON\.parse:|\bUnexpected (?:end of JSON input|token\b.*\bJSON)\b|\b(?:Maximum call stack size exceeded|Converting circular structure to JSON|Assignment to constant variable|nil pointer dereference|index out of range|slice bounds out of range|segmentation fault|fatal error:)\b|\b(?:panic:|goroutine\s+\d+|runtime error:)|\bat\s+(?:\S+\s+\([^)\r\n]+:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S+:\d+:\d+)|\.go:\d+\b/u;
+  /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError|AssertionError|SystemError|InternalError|DOMException)\b|[Cc]annot (?:read|set) propert(?:y|ies)\b[^.\r\n]*\bof (?:undefined|null)\b|[Cc]annot access '[^']+' before initialization\b|[Cc]annot destructure property\b[^.\r\n]*\b(?:undefined|null)\b|[Cc]annot convert (?:undefined or null to object|a Symbol value|a BigInt value)\b|[Cc]annot mix BigInt and other types\b|[Cc]annot (?:read|write|access) private (?:member|method)\b|[Cc]annot assign to read only property\b|[Cc]annot (?:redefine|delete|define|add) property\b[^.\r\n]*(?::|\bof\b|object is not extensible)|[Cc]annot use 'in' operator to search for\b|[Cc]annot call a class as a function\b|[Cc]annot create property '[^']+' on (?:string|number|boolean|symbol|undefined|null)\b|\bcan't (?:access property|destructure)\b[^.\r\n]*\b(?:null|undefined)\b|\bis not (?:a function|defined|iterable|a constructor|valid JSON|extensible)\b|\b(?:undefined|null) is not an (?:object|iterable)\b|\bhas no properties\b|\bInvalid (?:array length|typed array length|time value|count value|code point)\b|\bof object '#<|\bJSON\.parse:|\bUnexpected (?:end of JSON input|token\b.*\bJSON)\b|\b(?:Maximum call stack(?: size exceeded)?|Converting circular structure(?: to JSON)?|Assignment to constant variable|nil pointer dereference|index out of range|slice bounds out of range|segmentation fault|fatal error:)\b|\b(?:panic:|goroutine\s+\d+|runtime error:)|\bat\s+(?:\S+\s+\([^)\r\n]+:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S+:\d+:\d+)|\.go:\d+\b/u;
+const SQL_INTERNAL_RE =
+  /\b(?:SQLSTATE\s*\(?[0-9A-Z]{5}\)?|SQLITE_[A-Z0-9_]+|pq:\s|pgx:\s|ERROR:\s+(?:relation|column|syntax error at or near|duplicate key value violates)|relation\s+"[^"]+"\s+does not exist|column\s+"[^"]+"\s+(?:of relation\s+"[^"]+"\s+)?does not exist|violates (?:unique|foreign key|not-null|check) constraint\s+"[^"]+")/u;
 const UNSAFE_DETAIL_PATTERNS = [
   ELECTRON_OR_IPC_RE,
   ERRNO_RE,
   PATH_OR_SOCKET_RE,
   JS_RUNTIME_ERROR_RE,
+  SQL_INTERNAL_RE,
 ] as const;
+
+const NATIVE_JS_RUNTIME_ERROR_NAME_RE =
+  /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/;
 
 const LOCAL_DAEMON_OFFLINE_RE =
   /DaemonControlRequestError|\\\\\.\\pipe\\|\b(?:ECONNREFUSED|ENOTSOCK|EPIPE|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|ENETUNREACH)\b|\b(?:connect|dial)\s+(?:ENOENT|unix|unixpacket|unixgram|tcp[46]?)\b|\bENOENT\b[^\r\n]*\.sock\b|\.sock\b[^\r\n]*\bENOENT\b/u;
@@ -69,9 +75,58 @@ export function isLocalDaemonSocketOffline(cause: unknown): boolean {
 
 /**
  * Detects raw Electron IPC wrappers, host socket/pipe/filesystem paths, POSIX
- * / Win32 / NTSTATUS errno codes, or uncaught JS runtime errors so they never
- * bypass UI error sanitization.
+ * / Win32 / NTSTATUS errno codes, SQL internals, or uncaught JS runtime errors
+ * so they never bypass UI error sanitization.
  */
 export function hasUnsafeErrorDetail(text: string): boolean {
   return UNSAFE_DETAIL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function isNativeJsRuntimeError(error: unknown): boolean {
+  if (
+    error instanceof TypeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError ||
+    error instanceof RangeError ||
+    error instanceof URIError ||
+    error instanceof EvalError ||
+    (typeof AggregateError !== "undefined" && error instanceof AggregateError)
+  ) {
+    return true;
+  }
+  return (
+    error !== null &&
+    typeof error === "object" &&
+    "name" in error &&
+    typeof (error as { name?: unknown }).name === "string" &&
+    NATIVE_JS_RUNTIME_ERROR_NAME_RE.test((error as { name: string }).name)
+  );
+}
+
+/**
+ * Formats an error for user-facing UI alerts: rejects native JS runtime
+ * exceptions, empty messages, JS engine runtime prose, host paths/sockets,
+ * errno codes, stack frames, and SQL internals, falling back to `fallback`,
+ * while preserving clean user-facing domain messages.
+ */
+export function formatSafeUiError(error: unknown, fallback: string): string {
+  if (isNativeJsRuntimeError(error)) {
+    return fallback;
+  }
+  let raw = "";
+  if (error instanceof Error) {
+    raw = error.message;
+  } else if (
+    error !== null &&
+    typeof error === "object" &&
+    "message" in error &&
+    typeof (error as { message?: unknown }).message === "string"
+  ) {
+    raw = (error as { message: string }).message;
+  }
+  const message = raw.trim();
+  if (!message || hasUnsafeErrorDetail(message)) {
+    return fallback;
+  }
+  return message;
 }

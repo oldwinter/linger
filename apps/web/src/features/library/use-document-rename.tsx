@@ -12,6 +12,7 @@ import { documentQueryKey } from "@/features/rooms/room-queries";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   libraryDocumentsTenantQueryKey,
@@ -70,10 +71,12 @@ export function useDocumentRename(tenantId: string) {
           body: { title: name.trim() },
         }),
       );
-      queryClient.setQueryData(
-        documentQueryKey(tenantId, document.id),
-        updated,
-      );
+      if (updated && typeof updated === "object" && !Array.isArray(updated)) {
+        queryClient.setQueryData(
+          documentQueryKey(tenantId, document.id),
+          updated,
+        );
+      }
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: myDocumentTreeQueryKey(tenantId),
@@ -87,7 +90,7 @@ export function useDocumentRename(tenantId: string) {
       ]);
       setDocument(null);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t(m.fileNotRenamed));
+      setError(formatSafeUiError(cause, t(m.fileNotRenamed)));
     } finally {
       submittingRef.current = false;
       setPending(false);
