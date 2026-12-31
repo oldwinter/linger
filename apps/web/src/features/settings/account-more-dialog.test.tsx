@@ -261,6 +261,216 @@ describe("AccountMoreDialog", () => {
       await within(recovered).findByText(validApp.display_name),
     ).toBeVisible();
   });
+
+  it("blocks same-tick double-click on Connect, handles 200 OK null without leaking TypeError, and allows retry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [],
+    });
+    let resolveFirst!: (value: never) => void;
+    const firstPromise = new Promise<never>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const validFresh = {
+      connect_expires_at: "2999-01-01T00:00:00Z",
+      connect_url: "https://connect.example.test/gmail-retry",
+      created_at: "2026-12-01T00:00:00Z",
+      id: "conn-gmail-retry",
+      provider: "gmail" as const,
+      revision: 1,
+      status: "pending" as const,
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+    const create = vi
+      .spyOn(runtime.client, "createExternalConnection")
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce(validFresh as never);
+    const open = vi.spyOn(window, "open").mockReturnValue({
+      close: vi.fn(),
+      opener: window,
+    } as unknown as Window);
+
+    renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    const addGmail = await within(dialog).findByRole("button", {
+      name: "Add Gmail",
+    });
+
+    // Same-tick double-click must issue strictly one POST.
+    fireEvent.click(addGmail);
+    fireEvent.click(addGmail);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+
+    // Resolve with 200 OK null -> localized fallback alert, zero raw TypeError.
+    resolveFirst(null as never);
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Connection could not be started.");
+    expect(alert.textContent).not.toMatch(/TypeError|Cannot read properties/i);
+    expect(create).toHaveBeenCalledTimes(1);
+
+    // Lock must be released so retrying works cleanly.
+    await waitFor(() => expect(addGmail).toBeEnabled());
+    fireEvent.click(addGmail);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(open).toHaveBeenCalledWith(
+        "https://connect.example.test/gmail-retry",
+        "linger_composio_oauth",
+        expect.any(String),
+      ),
+    );
+  });
+
+  it("rejects malformed connect_url payloads and sanitizes native JS runtime errors while keeping domain errors", async () => {
+    const runtime = createTestTeamHubRuntime();
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [],
+    });
+    const create = vi
+      .spyOn(runtime.client, "createExternalConnection")
+      .mockResolvedValueOnce({ id: "conn-1", connect_url: 12345 } as never)
+      .mockRejectedValueOnce(
+        new TypeError("Cannot read properties of undefined (reading 'url')"),
+      )
+      .mockRejectedValueOnce(new Error("Workspace OAuth quota reached."));
+
+    renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    const addGmail = await within(dialog).findByRole("button", {
+      name: "Add Gmail",
+    });
+
+    fireEvent.click(addGmail);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Connection could not be started.",
+    );
+
+    await waitFor(() => expect(addGmail).toBeEnabled());
+    fireEvent.click(addGmail);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Connection could not be started.",
+    );
+    expect(within(dialog).getByRole("alert").textContent).not.toMatch(
+      /TypeError|Cannot read properties/i,
+    );
+
+    await waitFor(() => expect(addGmail).toBeEnabled());
+    fireEvent.click(addGmail);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(3));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Workspace OAuth quota reached.",
+    );
+  });
+
+  it("blocks same-tick double-click on generateManualSources and onGenerate, releasing lock on error", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectFirst!: (reason: unknown) => void;
+    const firstGen = new Promise<never>((_res, rej) => {
+      rejectFirst = rej;
+    });
+    const generated = {
+      created_at: "2026-12-01T00:00:00Z",
+      decision_status: "pending" as const,
+      id: "gen-1",
+      prompt_version: "v1",
+      sources: [],
+      status: "queued" as const,
+      tenant_id: "tenant_one",
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+    const generateSpy = vi
+      .spyOn(runtime.client, "createPersonalProfileGeneration")
+      .mockReturnValueOnce(firstGen)
+      .mockResolvedValueOnce(generated);
+
+    renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Another AI" }));
+    fireEvent.change(within(dialog).getByLabelText("AI summary"), {
+      target: { value: "Systems engineer summary." },
+    });
+    const addBtn = within(dialog).getByRole("button", { name: "Add" });
+    fireEvent.click(addBtn);
+    fireEvent.click(addBtn);
+    await waitFor(() => expect(generateSpy).toHaveBeenCalledTimes(1));
+
+    rejectFirst(
+      new TypeError("Cannot read properties of null (reading 'sources')"),
+    );
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Connection action failed.");
+    expect(alert.textContent).not.toMatch(/TypeError|Cannot read properties/i);
+    expect(generateSpy).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => expect(addBtn).toBeEnabled());
+    fireEvent.click(addBtn);
+    await waitFor(() => expect(generateSpy).toHaveBeenCalledTimes(2));
+  });
+
+  it("blocks same-tick double-click on AccountMoreSelectionStep onGenerate", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const template = (await runtime.client.listExternalConnections())
+      .connections[0]!;
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [
+        {
+          ...template,
+          id: "conn-notion-active",
+          identity_label: "Workspace",
+          provider: "notion",
+          status: "active",
+        },
+      ],
+    });
+    vi.spyOn(runtime.client, "listNotionResources").mockResolvedValue({
+      resources: [{ id: "page-1", kind: "notion_page", title: "Roadmap" }],
+    });
+    let resolveGen!: (value: never) => void;
+    const generateSpy = vi
+      .spyOn(runtime.client, "createPersonalProfileGeneration")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveGen = resolve;
+          }),
+      );
+
+    renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "Choose Notion" }),
+    );
+    fireEvent.click(
+      await within(dialog).findByRole("checkbox", { name: "Roadmap" }),
+    );
+    const submitBtn = within(dialog).getByRole("button", {
+      name: "Add 1 Notion item",
+    });
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(generateSpy).toHaveBeenCalledTimes(1));
+
+    resolveGen({
+      created_at: "2026-12-01T00:00:00Z",
+      decision_status: "pending",
+      id: "gen-notion-1",
+      prompt_version: "v1",
+      sources: [],
+      status: "queued",
+      tenant_id: "tenant_one",
+      updated_at: "2026-12-01T00:00:00Z",
+    } as never);
+    await waitFor(() => expect(generateSpy).toHaveBeenCalledTimes(1));
+  });
 });
 
 function installDesktopOAuth() {
