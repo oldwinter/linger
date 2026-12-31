@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   filterWikiGraph,
+  formatWikiCollectionLabel,
   isWikiPageHidden,
   wikiCollection,
+  wikiPageKey,
   wikiPagePath,
 } from "./wiki-display-state";
+import { getTranslation } from "@/i18n/language";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import {
   nodeMoments,
@@ -128,5 +131,30 @@ describe("Wiki display decisions", () => {
     } as unknown as TeamHubDocument;
     expect(wikiPagePath(fallback)).toBe("");
     expect(wikiCollection(fallback)).toBeNull();
+  });
+
+  it("guards missing, null, non-string, and blank collections in formatWikiCollectionLabel", () => {
+    const { t } = getTranslation();
+    expect(formatWikiCollectionLabel(undefined, t)).toBe("Other pages");
+    expect(formatWikiCollectionLabel(null, t)).toBe("Other pages");
+    expect(formatWikiCollectionLabel("", t)).toBe("Other pages");
+    expect(formatWikiCollectionLabel("   ", t)).toBe("Other pages");
+    expect(formatWikiCollectionLabel(123 as unknown as string, t)).toBe(
+      "Other pages",
+    );
+    expect(formatWikiCollectionLabel("  Topics  ", t)).toBe("Topics");
+    expect(formatWikiCollectionLabel("people", t)).toBe("People");
+    expect(formatWikiCollectionLabel("companies", t)).toBe("Companies");
+    expect(formatWikiCollectionLabel("  glossary  ", t)).toBe("glossary");
+  });
+
+  it("guards non-string paths in wikiPageKey and non-string page_key in wikiPagePath", () => {
+    expect(wikiPageKey(undefined as unknown as string)).toBe("");
+    expect(wikiPageKey(null as unknown as string)).toBe("");
+    const docWithNumericKey = {
+      from: [{ binding_kind: "wiki_page", page_key: 42 }],
+      title: "Fallback Title",
+    } as unknown as TeamHubDocument;
+    expect(wikiPagePath(docWithNumericKey)).toBe("Fallback Title");
   });
 });
