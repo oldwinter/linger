@@ -5,13 +5,21 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 
-import type {
-  DecisionChoice,
-  GlossaryEntry,
-  PrivacyClassifierCompareResponse,
-  PrivacyPolicyState,
-  PrivacyRouterClient,
-  PrivacyRouterOverview,
+import {
+  createInvalidPrivacyResponseError,
+  isPlainObject,
+  mergeUpdatedSavingsSnapshot,
+  normalizePrivacyClassifierCompareResponse,
+  normalizePrivacyPolicyState,
+  normalizePrivacyRouterOverview,
+  sanitizeGlossaryEntries,
+  type DecisionChoice,
+  type GlossaryEntry,
+  type PrivacyClassifierCompareResponse,
+  type PrivacyPolicyState,
+  type PrivacyRouterClient,
+  type PrivacyRouterOverview,
+  type SavingsCockpitSnapshot,
 } from "./api";
 
 export function privacyRouterTenantQueryKey(tenantId: string) {
@@ -32,7 +40,13 @@ export function privacyRouterOverviewQueryOptions(
 ) {
   return queryOptions({
     queryKey: privacyRouterOverviewQueryKey(tenantId, computerId),
-    queryFn: ({ signal }) => client.getOverview(signal),
+    queryFn: async ({ signal }) => {
+      const overview = await client.getOverview(signal);
+      if (!isPlainObject(overview)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
+      return normalizePrivacyRouterOverview(overview);
+    },
     refetchOnWindowFocus: false,
     retry: false,
   });
@@ -62,13 +76,18 @@ export function useUpdatePrivacyPolicyMutation(
   const queryClient = useQueryClient();
   const key = privacyRouterOverviewQueryKey(tenantId, computerId);
   return useMutation({
-    mutationFn: (patch: Partial<PrivacyPolicyState>) =>
-      client.updatePrivacyPolicy(patch),
-    onSuccess(updatedPolicy) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
+    mutationFn: async (patch: Partial<PrivacyPolicyState>) => {
+      const capturedKey = key;
+      const rawPolicy = await client.updatePrivacyPolicy(patch);
+      if (!isPlainObject(rawPolicy)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
+      const updatedPolicy = normalizePrivacyPolicyState(rawPolicy);
+      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current ? { ...current, policy: updatedPolicy } : current,
       );
-      void queryClient.invalidateQueries({ queryKey: key });
+      void queryClient.invalidateQueries({ queryKey: capturedKey });
+      return updatedPolicy;
     },
   });
 }
@@ -81,13 +100,18 @@ export function useUpdateGlossaryMutation(
   const queryClient = useQueryClient();
   const key = privacyRouterOverviewQueryKey(tenantId, computerId);
   return useMutation({
-    mutationFn: (entries: readonly GlossaryEntry[]) =>
-      client.updateGlossary(entries),
-    onSuccess(updatedGlossary) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
+    mutationFn: async (entries: readonly GlossaryEntry[]) => {
+      const capturedKey = key;
+      const rawGlossary = await client.updateGlossary(entries);
+      if (!Array.isArray(rawGlossary)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
+      const updatedGlossary = sanitizeGlossaryEntries(rawGlossary);
+      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current ? { ...current, glossary: updatedGlossary } : current,
       );
-      void queryClient.invalidateQueries({ queryKey: key });
+      void queryClient.invalidateQueries({ queryKey: capturedKey });
+      return updatedGlossary;
     },
   });
 }
@@ -100,9 +124,10 @@ export function usePurgePrivacySessionMutation(
   const queryClient = useQueryClient();
   const key = privacyRouterOverviewQueryKey(tenantId, computerId);
   return useMutation({
-    mutationFn: (sessionId: string) => client.purgeSessionVault(sessionId),
-    onSuccess() {
-      void queryClient.invalidateQueries({ queryKey: key });
+    mutationFn: async (sessionId: string) => {
+      const capturedKey = key;
+      await client.purgeSessionVault(sessionId);
+      void queryClient.invalidateQueries({ queryKey: capturedKey });
     },
   });
 }
@@ -115,26 +140,28 @@ export function useSubmitAirlockDecisionMutation(
   const queryClient = useQueryClient();
   const key = privacyRouterOverviewQueryKey(tenantId, computerId);
   return useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       choice,
       decisionId,
     }: {
       readonly decisionId: string;
       readonly choice: DecisionChoice;
-    }) => client.submitDecision(decisionId, choice),
-    onSuccess(_data, variables) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
+    }) => {
+      const capturedKey = key;
+      const receipt = await client.submitDecision(decisionId, choice);
+      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current
           ? {
               ...current,
               pending_decisions: (Array.isArray(current.pending_decisions)
                 ? current.pending_decisions
                 : []
-              ).filter((item) => item.decision_id !== variables.decisionId),
+              ).filter((item) => item?.decision_id !== decisionId),
             }
           : current,
       );
-      void queryClient.invalidateQueries({ queryKey: key });
+      void queryClient.invalidateQueries({ queryKey: capturedKey });
+      return receipt;
     },
   });
 }
@@ -147,32 +174,25 @@ export function useSetReferenceModelMutation(
   const queryClient = useQueryClient();
   const key = privacyRouterOverviewQueryKey(tenantId, computerId);
   return useMutation({
-    mutationFn: (modelId: string) => client.setReferenceModel(modelId),
-    onSuccess(updatedSavings) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) => {
-        if (!current) return current;
-        const incomingEmpty =
-          updatedSavings.total_local_calls === 0 &&
-          updatedSavings.total_cloud_calls === 0 &&
-          updatedSavings.total_saved_tokens === 0 &&
-          updatedSavings.month_saved_usd === 0;
-        const existingHasData =
-          current.savings.total_local_calls > 0 ||
-          current.savings.total_cloud_calls > 0 ||
-          current.savings.total_saved_tokens > 0 ||
-          current.savings.month_saved_usd > 0;
-        if (incomingEmpty && existingHasData) {
-          return {
-            ...current,
-            savings: {
-              ...current.savings,
-              referenceModelId: updatedSavings.referenceModelId,
-            },
-          };
-        }
-        return { ...current, savings: updatedSavings };
-      });
-      void queryClient.invalidateQueries({ queryKey: key });
+    mutationFn: async (modelId: string): Promise<SavingsCockpitSnapshot> => {
+      const capturedKey = key;
+      const rawSavings = await client.setReferenceModel(modelId);
+      if (!isPlainObject(rawSavings)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
+      const updatedSavings: SavingsCockpitSnapshot = {
+        ...(rawSavings as unknown as SavingsCockpitSnapshot),
+        per_task: Array.isArray(rawSavings.per_task)
+          ? (rawSavings.per_task as SavingsCockpitSnapshot["per_task"])
+          : [],
+      };
+      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
+        current
+          ? mergeUpdatedSavingsSnapshot(current, updatedSavings)
+          : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: capturedKey });
+      return updatedSavings;
     },
   });
 }
@@ -185,20 +205,24 @@ export function useComparePrivacyClassifiersMutation(
   const queryClient = useQueryClient();
   const key = privacyRouterOverviewQueryKey(tenantId, computerId);
   return useMutation({
-    mutationFn: (text: string): Promise<PrivacyClassifierCompareResponse> => {
+    mutationFn: async (
+      text: string,
+    ): Promise<PrivacyClassifierCompareResponse> => {
+      const capturedKey = key;
       if (!client.compareClassifiers) {
-        return Promise.reject(
-          new Error("Privacy classifier comparison is unavailable."),
-        );
+        throw new Error("Privacy classifier comparison is unavailable.");
       }
-      return client.compareClassifiers(text);
-    },
-    onSuccess(report) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
+      const rawReport = await client.compareClassifiers(text);
+      const report = normalizePrivacyClassifierCompareResponse(rawReport);
+      if (!report) {
+        throw createInvalidPrivacyResponseError(502);
+      }
+      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current
           ? { ...current, classifier_status: report.classifier_status }
           : current,
       );
+      return report;
     },
   });
 }

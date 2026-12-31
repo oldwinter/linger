@@ -153,7 +153,7 @@ export function OutboundBreakerAlertBanner({
         ) : null}
       </div>
 
-      {resetError ? (
+      {typeof resetError === "string" && resetError.trim() ? (
         <p
           className="text-xs text-app-danger"
           data-testid="breaker-reset-error"

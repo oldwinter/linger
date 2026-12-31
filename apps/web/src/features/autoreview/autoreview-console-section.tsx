@@ -17,6 +17,7 @@ import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import {
+  normalizeAutoReviewEvaluateResponse,
   type AutoReviewClient,
   type AutoReviewEvaluateResponse,
   type AutoReviewOverviewResponse,
@@ -316,9 +317,15 @@ function AutoreviewConsoleSectionBody({
                 tool: "Bash",
               },
         );
+        const normalized = normalizeAutoReviewEvaluateResponse(res);
         if (mountedRef.current) {
-          setDryRunError(null);
-          setDryRunResult(res);
+          if (!normalized) {
+            setDryRunResult(null);
+            setDryRunError(t(m.errorEvaluateFailed));
+          } else {
+            setDryRunError(null);
+            setDryRunResult(normalized);
+          }
         }
       } catch (err: unknown) {
         if (mountedRef.current) {
@@ -890,7 +897,10 @@ function AutoreviewConsoleSectionBody({
             {dryRunResult.injection_detected ? (
               <StatusPill tone="danger">{t(m.dryRunInjectionFlag)}</StatusPill>
             ) : null}
-            <span className="text-app-ink">{dryRunResult.rationale}</span>
+            {typeof dryRunResult.rationale === "string" &&
+            dryRunResult.rationale ? (
+              <span className="text-app-ink">{dryRunResult.rationale}</span>
+            ) : null}
           </div>
         ) : null}
       </div>
