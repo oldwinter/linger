@@ -52,6 +52,14 @@ import {
   PINNED_RETRIEVAL_RESERVE_BYTES,
   resolvePinnedRetrievalFootprint,
 } from "./retrieval-memory-footprint";
+import {
+  asNonNegFinite,
+  extractLoadedChatSummary,
+  extractSafeMeshPeers,
+  extractSafePlainObjects,
+  extractSafeUnifiedPoolHolders,
+  summarizeTopologyQueueLanes,
+} from "./topology-normalize";
 
 type RouteKind =
   | "cloud_fallback"
@@ -237,22 +245,11 @@ export function LocalAiTopologyPanel({
   });
 
   // 1. Interactive Chat Agents summary
-  const allEntries = Array.isArray(view?.models) ? view.models : [];
-  const loadedChatEntries = allEntries.filter(
-    (entry) => entry.model?.state === "loaded",
-  );
-  const loadedChatBytes = loadedChatEntries.reduce(
-    (sum, entry) => sum + (entry.model?.memory_bytes ?? 0),
-    0,
-  );
-  const boundAgentNames = new Set<string>();
-  for (const entry of loadedChatEntries) {
-    for (const agent of entry.used_by ?? []) {
-      if (agent?.name || agent?.agent_id) {
-        boundAgentNames.add(agent.name || agent.agent_id);
-      }
-    }
-  }
+  const {
+    boundAgentNames,
+    loadedBytes: loadedChatBytes,
+    loadedModels: loadedChatEntries,
+  } = extractLoadedChatSummary(view?.models);
   const magpieActive = isMagpieActive(effectiveGatewayView);
   const takenOverRuntimes = getTakenOverRuntimes(effectiveGatewayView?.status);
 
@@ -265,44 +262,24 @@ export function LocalAiTopologyPanel({
         : "cloud_fallback";
 
   const queueHealth = companionQuery.data?.model_queue;
-  const queueLanes = queueHealth?.lanes ?? [];
-  const passthroughLanes = queueLanes.filter(
-    (lane) =>
-      lane.mode === "passthrough" ||
-      (lane.mode === undefined && lane.runtime_type !== "pi"),
-  );
-  const protectedLocalLanes = queueLanes.filter(
-    (lane) =>
-      lane.mode === "protected" ||
-      (lane.mode === undefined && lane.runtime_type === "pi"),
-  );
-  const passthroughActive = passthroughLanes.reduce(
-    (sum, lane) => sum + lane.active_leases,
-    0,
-  );
-  const protectedLocalActive = protectedLocalLanes.reduce(
-    (sum, lane) => sum + lane.active_leases,
-    0,
-  );
-  const protectedLocalQueued = protectedLocalLanes.reduce(
-    (sum, lane) => sum + lane.queue_depth,
-    0,
-  );
-  const protectedLocalCap = protectedLocalLanes.reduce(
-    (sum, lane) => sum + (lane.concurrency_limit ?? 0),
-    0,
-  );
-  const hasOverloadCooldown = protectedLocalLanes.some(
-    (lane) => lane.overload_cooldown_active,
-  );
-  const hasQuietWindow = protectedLocalLanes.some(
-    (lane) => lane.quiet_window_active,
-  );
+  const {
+    hasOverloadCooldown,
+    hasQuietWindow,
+    passthroughActive,
+    passthroughLanes,
+    protectedLocalActive,
+    protectedLocalCap,
+    protectedLocalLanes,
+    protectedLocalQueued,
+  } = summarizeTopologyQueueLanes(queueHealth?.lanes);
 
   // 2. Background Workloads summary
-  const routeItems = Array.isArray(systemRoutesQuery.data?.items)
-    ? systemRoutesQuery.data.items
-    : [];
+  const routeItems = extractSafePlainObjects<
+    NonNullable<typeof systemRoutesQuery.data>["items"][number]
+  >(systemRoutesQuery.data?.items).filter(
+    (item) =>
+      typeof item.workload_kind === "string" && item.workload_kind.length > 0,
+  );
   const customRoutesCount = routeItems.filter(
     (item) => item.mode === "custom",
   ).length;
@@ -340,9 +317,11 @@ export function LocalAiTopologyPanel({
     !companionAvailable || !anyMemoryEnabled || anyMemoryCircuitOpen
       ? "cloud_fallback"
       : "local_resident";
-  const unifiedPoolHolders = Array.isArray(view?.pools)
-    ? (view.pools.find((pool) => pool?.kind === "unified")?.holders ?? [])
-    : [];
+  const unifiedPoolHolders = extractSafeUnifiedPoolHolders<
+    NonNullable<
+      NonNullable<LocalModelsView["pools"]>[number]["holders"]
+    >[number]
+  >(view?.pools);
   const memoryFootprint = resolvePinnedRetrievalFootprint({
     defaultReserveBytes:
       view && hasUnifiedMultimodalHost(view)
@@ -430,21 +409,23 @@ export function LocalAiTopologyPanel({
   })();
 
   // 4. Media & Voice summary
-  const multimodalModels = Array.isArray(liveMultimodalStatus?.models)
-    ? liveMultimodalStatus.models
-    : [];
+  const multimodalModels = extractSafePlainObjects<
+    NonNullable<LocalMultimodalStatusView["models"]>[number]
+  >(liveMultimodalStatus?.models);
   const activeMultimodal = multimodalModels.filter(
-    (item) => item.installed || item.state === "installed",
+    (item) => item.installed === true || item.state === "installed",
   );
-  const activeMultimodalBytes =
-    liveMultimodalStatus?.arbiter?.active_multimodal_bytes ?? 0;
+  const activeMultimodalBytes = asNonNegFinite(
+    liveMultimodalStatus?.arbiter?.active_multimodal_bytes,
+  );
   const speechRuntime = speechQuery.data?.runtime;
   const ttsRuntime = ttsQuery.data?.runtime;
   const speechBytes =
-    (speechRuntime?.vram_used_bytes ?? 0) +
-    (speechRuntime?.ram_used_bytes ?? 0);
+    asNonNegFinite(speechRuntime?.vram_used_bytes) +
+    asNonNegFinite(speechRuntime?.ram_used_bytes);
   const ttsBytes =
-    (ttsRuntime?.vram_used_bytes ?? 0) + (ttsRuntime?.ram_used_bytes ?? 0);
+    asNonNegFinite(ttsRuntime?.vram_used_bytes) +
+    asNonNegFinite(ttsRuntime?.ram_used_bytes);
   const totalMediaVoiceBytes = activeMultimodalBytes + speechBytes + ttsBytes;
   const hasAnyLocalMedia =
     activeMultimodal.length > 0 ||
@@ -486,22 +467,15 @@ export function LocalAiTopologyPanel({
 
   // 6. Compute Mesh summary
   const mesh: ComputeMeshSnapshot | undefined = meshQuery.data;
-  const meshPeers = Array.isArray(mesh?.peers)
-    ? mesh.peers.filter(
-        (peer): peer is NonNullable<typeof peer> =>
-          Boolean(peer) && typeof peer === "object",
-      )
-    : [];
+  const meshPeers = extractSafeMeshPeers(mesh?.peers);
   const onlineMeshPeers = meshPeers.filter((peer) => peer.healthy);
   const remoteOnlinePeers = onlineMeshPeers.filter((peer) => !peer.is_local);
   const meshTotalVramGb = onlineMeshPeers.reduce(
-    (sum, peer) =>
-      sum + (typeof peer.total_vram_gb === "number" ? peer.total_vram_gb : 0),
+    (sum, peer) => sum + peer.total_vram_gb,
     0,
   );
   const meshFreeVramGb = onlineMeshPeers.reduce(
-    (sum, peer) =>
-      sum + (typeof peer.free_vram_gb === "number" ? peer.free_vram_gb : 0),
+    (sum, peer) => sum + peer.free_vram_gb,
     0,
   );
   const failoverPeer = mesh?.failover_target_id
@@ -662,9 +636,9 @@ export function LocalAiTopologyPanel({
                       {loadedChatEntries.map((entry) => (
                         <span
                           className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground"
-                          key={entry.model.id}
+                          key={entry.key}
                         >
-                          {entry.model.name}
+                          {entry.name}
                         </span>
                       ))}
                     </div>
@@ -816,15 +790,19 @@ export function LocalAiTopologyPanel({
                       <CompanionChip
                         circuitOpen={Boolean(retrieval?.circuit_open)}
                         enabled={Boolean(retrieval?.embedding_enabled)}
-                        failures={retrieval?.consecutive_failures ?? 0}
-                        inFlight={retrieval?.in_flight ?? 0}
+                        failures={asNonNegFinite(
+                          retrieval?.consecutive_failures,
+                        )}
+                        inFlight={asNonNegFinite(retrieval?.in_flight)}
                         label={t(m.memoryEmbeddingLabel)}
                         t={t}
                       />
                       <CompanionChip
                         circuitOpen={Boolean(retrieval?.circuit_open)}
                         enabled={Boolean(retrieval?.rerank_enabled)}
-                        failures={retrieval?.consecutive_failures ?? 0}
+                        failures={asNonNegFinite(
+                          retrieval?.consecutive_failures,
+                        )}
                         inFlight={0}
                         label={t(m.memoryRerankerLabel)}
                         t={t}
@@ -832,10 +810,16 @@ export function LocalAiTopologyPanel({
                       <CompanionChip
                         circuitOpen={Boolean(decision?.circuit_open)}
                         enabled={Boolean(decision?.enabled)}
-                        failures={decision?.consecutive_failures ?? 0}
-                        inFlight={decision?.in_flight ?? 0}
+                        failures={asNonNegFinite(
+                          decision?.consecutive_failures,
+                        )}
+                        inFlight={asNonNegFinite(decision?.in_flight)}
                         label={t(m.memoryDecisionLabel, {
-                          model: decision?.model || "clef-flash-4bit",
+                          model:
+                            typeof decision?.model === "string" &&
+                            decision.model.trim()
+                              ? decision.model
+                              : "clef-flash-4bit",
                         })}
                         t={t}
                       />

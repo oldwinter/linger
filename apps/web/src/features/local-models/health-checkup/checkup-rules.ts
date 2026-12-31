@@ -4,6 +4,13 @@ import type { Message } from "@/i18n/messages";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 
 import { checkupMessages as m } from "./local-model-checkup.messages";
+import {
+  normalizeLocalHealthFindings,
+  normalizeLocalHealthManualCommands,
+  normalizeLocalHealthParamDiffs,
+  normalizeLocalHealthSnapshots,
+  normalizeLocalHealthVerification,
+} from "./checkup-normalize";
 import type {
   LocalHealthComputerSummary,
   LocalHealthEvidenceMetric,
@@ -146,10 +153,12 @@ export function shouldBreakThroughSnooze(
 }
 
 export function isComputerSummaryActionable(
-  summary: LocalHealthComputerSummary,
+  summary: LocalHealthComputerSummary | null | undefined,
   nowMs: number,
 ): boolean {
   if (
+    !summary ||
+    typeof summary !== "object" ||
     !summary.supported ||
     !summary.viewer_is_owner ||
     summary.status === "hidden_cloud_only"
@@ -189,8 +198,9 @@ export function selectAmbientTargetComputer(
   ) {
     return null;
   }
-  const eligible = summary.computers.filter((item) =>
-    isComputerSummaryActionable(item, nowMs),
+  const eligible = summary.computers.filter(
+    (item): item is LocalHealthComputerSummary =>
+      Boolean(item) && isComputerSummaryActionable(item, nowMs),
   );
   if (eligible.length === 0) return null;
   const sorted = [...eligible].sort((a, b) => {
@@ -224,7 +234,7 @@ export function getComputerAmbientSummary(
 ): LocalHealthComputerSummary | null {
   if (!summary || !computerId || !Array.isArray(summary.computers)) return null;
   const match = summary.computers.find(
-    (item) => item.computer_id === computerId,
+    (item) => Boolean(item) && item.computer_id === computerId,
   );
   if (!match || !isComputerSummaryActionable(match, nowMs)) return null;
   return match;
@@ -249,12 +259,10 @@ export function resolveLocalAgentComputerId(
 export function rankFindings(
   findings: readonly LocalHealthFinding[] | null | undefined,
 ): readonly LocalHealthFinding[] {
-  if (!Array.isArray(findings) || findings.length === 0) return [];
-  const safeFindings: readonly LocalHealthFinding[] = findings;
-  return [...safeFindings]
-    .filter(
-      (item): item is LocalHealthFinding => Boolean(item) && !item.dismissed,
-    )
+  const safeFindings = normalizeLocalHealthFindings(findings);
+  if (safeFindings.length === 0) return [];
+  return safeFindings
+    .filter((item) => !item.dismissed)
     .sort((a, b) => {
       if (a.applied !== b.applied) return a.applied ? 1 : -1;
       if (a.severity !== b.severity) return a.severity === "critical" ? -1 : 1;
@@ -431,20 +439,15 @@ export function findRollbackableSnapshot(
   snapshots: readonly LocalHealthTuningSnapshot[] | null | undefined,
   preferredSnapshotId?: string,
 ): LocalHealthTuningSnapshot | null {
-  if (!Array.isArray(snapshots) || snapshots.length === 0) return null;
-  const safeSnapshots: readonly LocalHealthTuningSnapshot[] = snapshots;
+  const safeSnapshots = normalizeLocalHealthSnapshots(snapshots);
+  if (safeSnapshots.length === 0) return null;
   if (preferredSnapshotId) {
     const exact = safeSnapshots.find(
-      (item) =>
-        Boolean(item) &&
-        item.snapshot_id === preferredSnapshotId &&
-        item.can_rollback,
+      (item) => item.snapshot_id === preferredSnapshotId && item.can_rollback,
     );
     if (exact) return exact;
   }
-  return (
-    safeSnapshots.find((item) => Boolean(item) && item.can_rollback) ?? null
-  );
+  return safeSnapshots.find((item) => item.can_rollback) ?? null;
 }
 
 export function projectSimpleCheckup(
@@ -524,7 +527,7 @@ function buildSimpleVerificationSummary(
   overview: LocalHealthOverviewResponse,
   t: Translate,
 ): SimpleVerificationSummary | null {
-  const active = overview.active_verification;
+  const active = normalizeLocalHealthVerification(overview.active_verification);
   if (!active) {
     const rollbackable = findRollbackableSnapshot(overview.snapshots);
     if (!rollbackable) return null;
@@ -930,11 +933,7 @@ export function resolveManualInstructionText(
   }
 }
 
-/**
- * POSIX-safe shell argument escaping. Strips ASCII control chars (including
- * NUL and newlines) so generated external-engine commands can never break out
- * into extra commands or shell substitution (`$(...)`, backticks, `;`, `|`).
- */
+/** POSIX-safe shell escaping that strips ASCII control chars and NUL/newlines. */
 export function escapeShellArg(raw: string): string {
   const cleaned = raw.replace(SHELL_CONTROL_CHARS_RE, "").trim();
   if (cleaned.length === 0) return "''";
@@ -973,35 +972,34 @@ const LLAMACPP_KNOB_FLAG_MAP: Readonly<Record<string, string>> = {
 };
 
 export function buildExternalEngineCommands(
-  finding: Pick<
-    LocalHealthFinding,
-    "engine" | "manual_commands" | "model_id" | "param_diffs"
-  >,
+  finding:
+    | Pick<
+        LocalHealthFinding,
+        "engine" | "manual_commands" | "model_id" | "param_diffs"
+      >
+    | null
+    | undefined,
 ): readonly ExternalCommandItem[] {
-  const manualCommands = Array.isArray(finding.manual_commands)
-    ? finding.manual_commands
-    : [];
-  const paramDiffs = Array.isArray(finding.param_diffs)
-    ? finding.param_diffs
-    : [];
+  if (!finding || typeof finding !== "object") return [];
+  const manualCommands = normalizeLocalHealthManualCommands(
+    finding.manual_commands,
+  );
   if (manualCommands.length > 0) {
     return manualCommands
-      .map((item) => {
-        const kind: "shell_command" | "ui_instruction" =
+      .map((item) => ({
+        engine: item.engine,
+        labelCode: item.label_code,
+        command: sanitizeShellCommandLine(item.command),
+        kind:
           item.kind === "ui_instruction" ||
           (item.kind !== "shell_command" &&
             UI_INSTRUCTION_LABEL_CODES.has(item.label_code))
-            ? "ui_instruction"
-            : "shell_command";
-        return {
-          engine: item.engine,
-          labelCode: item.label_code,
-          command: sanitizeShellCommandLine(item.command),
-          kind,
-        };
-      })
+            ? ("ui_instruction" as const)
+            : ("shell_command" as const),
+      }))
       .filter((item) => item.command.length > 0);
   }
+  const paramDiffs = normalizeLocalHealthParamDiffs(finding.param_diffs);
   if (paramDiffs.length === 0) return [];
 
   if (finding.engine === "ollama") {

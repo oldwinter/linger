@@ -30,6 +30,7 @@ import { useT } from "@/i18n/use-translation";
 
 import {
   requestedVoiceModelSnapshot,
+  useVoiceDeleteConfirmLock,
   useVoiceModelActionState,
   useVoiceModelPrewarm,
   type RequestedVoiceModelSnapshot,
@@ -66,7 +67,9 @@ const MODEL_DEFAULT_VOICE = "__model_default__";
 
 interface LocalTtsActionVariables {
   readonly computerId: string | undefined;
+  readonly deleteSeq?: number;
   readonly request: TeamHubLocalTtsActionRequest;
+  readonly requestTenantId?: string;
 }
 
 interface LocalTtsActionContext {
@@ -120,23 +123,27 @@ function useLocalTtsLibrary({
   const [deleteTarget, setDeleteTarget] = useState<{
     readonly computerId: string;
     readonly model: TeamHubLocalTtsModel;
+    readonly tenantId: string;
   } | null>(null);
+  const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
 
   useEffect(
     () => () => {
       setDeleteTarget(null);
     },
-    [computerId],
+    [computerId, tenantId],
   );
 
   const activeDeleteTarget =
-    deleteTarget && deleteTarget.computerId === computerId
+    deleteTarget &&
+    deleteTarget.computerId === computerId &&
+    deleteTarget.tenantId === tenantId
       ? deleteTarget
       : null;
 
   function requestDeleteTarget(model: TeamHubLocalTtsModel) {
     if (!computerId) return;
-    setDeleteTarget({ computerId, model });
+    setDeleteTarget({ computerId, model, tenantId });
   }
   function setComputerActionError(
     targetComputerId: string | undefined,
@@ -229,9 +236,18 @@ function useLocalTtsLibrary({
     LocalTtsActionVariables,
     LocalTtsActionContext
   >({
-    mutationFn: async ({ computerId: targetComputerId, request }) => {
+    mutationFn: async ({
+      computerId: targetComputerId,
+      request,
+      requestTenantId,
+    }) => {
       if (!targetComputerId) throw new Error("No computer selected");
-      return actOnLocalComputerTts(client, tenantId, targetComputerId, request);
+      return actOnLocalComputerTts(
+        client,
+        requestTenantId ?? tenantId,
+        targetComputerId,
+        request,
+      );
     },
     mutationKey: localTtsActionMutationKey(tenantId, computerId ?? ""),
     onError: (error, { computerId: targetComputerId, request }, context) => {
@@ -307,9 +323,11 @@ function useLocalTtsLibrary({
     onSettled: (
       _data,
       _error,
-      { computerId: targetComputerId, request },
+      { computerId: targetComputerId, deleteSeq, request, requestTenantId },
       context,
     ) => {
+      deleteLock.releaseDelete(deleteSeq);
+      const actionTenantId = requestTenantId ?? tenantId;
       if (targetComputerId && request.model_id) {
         actionState.clearPending(
           targetComputerId,
@@ -320,7 +338,7 @@ function useLocalTtsLibrary({
       }
       if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localTtsQueryKey(tenantId, targetComputerId),
+          queryKey: localTtsQueryKey(actionTenantId, targetComputerId),
         });
       }
     },
@@ -350,19 +368,32 @@ function useLocalTtsLibrary({
   }
 
   function handleConfirmDelete() {
-    if (!deleteTarget || deleteTarget.computerId !== computerId) {
-      setDeleteTarget(null);
+    if (!activeDeleteTarget) {
+      if (deleteTarget !== null) setDeleteTarget(null);
       return;
     }
-    const target = deleteTarget;
+    const target = activeDeleteTarget;
+    const token = deleteLock.tryAcquireDelete(
+      target.tenantId,
+      target.computerId,
+      target.model.id,
+    );
+    if (!token) return;
     setDeleteTarget(null);
-    actionMutation.mutate({
-      computerId: target.computerId,
-      request: {
-        action: "remove",
-        model_id: target.model.id,
-      },
-    });
+    try {
+      actionMutation.mutate({
+        computerId: target.computerId,
+        deleteSeq: token.seq,
+        request: {
+          action: "remove",
+          model_id: target.model.id,
+        },
+        requestTenantId: target.tenantId,
+      });
+    } catch (error) {
+      deleteLock.releaseDelete(token.seq);
+      throw error;
+    }
   }
 
   function handleSelectModel(nextModelId: string) {

@@ -329,14 +329,29 @@ export function getTakenOverRuntimes(
   if (!status?.enabled) {
     return new Set();
   }
+  const rawTakenOver: readonly unknown[] = Array.isArray(
+    status.taken_over_runtimes,
+  )
+    ? status.taken_over_runtimes
+    : [];
   const runtimes = new Set<string>(
-    Array.isArray(status.taken_over_runtimes) ? status.taken_over_runtimes : [],
+    rawTakenOver.filter(
+      (runtime): runtime is string =>
+        typeof runtime === "string" && runtime.length > 0,
+    ),
   );
   const capabilities = Array.isArray(status.capabilities)
     ? status.capabilities
     : [];
   for (const capability of capabilities) {
-    if (capability?.taken_over && capability.runtime) {
+    if (
+      capability &&
+      typeof capability === "object" &&
+      !Array.isArray(capability) &&
+      capability.taken_over &&
+      typeof capability.runtime === "string" &&
+      capability.runtime.length > 0
+    ) {
       runtimes.add(capability.runtime);
     }
   }

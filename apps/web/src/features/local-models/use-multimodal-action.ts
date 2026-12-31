@@ -2,10 +2,8 @@ import { type QueryClient, useMutation } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { Translate } from "@/i18n/language";
 
-import { localModelsMessages as m } from "./local-models.messages";
 import {
   actOnLocalComputerMultimodal,
   localMultimodalActionMutationKey,
@@ -14,6 +12,7 @@ import {
   trimMultimodalTargetId,
   type LocalMultimodalActionRequest,
 } from "./local-models-queries";
+import { multimodalActionErrorCopy } from "./multi-angle/custom-models-copy";
 
 interface MultimodalActionVariables {
   readonly reqComputerId: string;
@@ -79,15 +78,7 @@ export function useMultimodalAction({
     mutationKey: localMultimodalActionMutationKey(tenantId, computerId),
     onError: (error, { reqSeq }) => {
       if (!isMountedRef.current || actionSeqRef.current !== reqSeq) return;
-      const reason =
-        error instanceof TeamHubError && error.message.trim()
-          ? error.message.trim()
-          : null;
-      setMultimodalError(
-        reason
-          ? t(m.multimodalManageActionFailed, { reason })
-          : t(m.multimodalManageFallbackError),
-      );
+      setMultimodalError(multimodalActionErrorCopy(error, t));
     },
     onSettled: (_data, _error, { reqComputerId, reqSeq, reqTenantId }) => {
       if (actionSeqRef.current === reqSeq) {
