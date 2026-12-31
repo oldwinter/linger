@@ -1,13 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readlinkSync } from "node:fs";
-import { lstat, readlink, rename } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 
 import { errorMessage, isNodeError } from "@linger/service-kit";
 import { managedPiModelSource } from "@linger/service-kit/local-pi-model";
 
+import {
+  assertNoSymlinkAncestors,
+  assertNoSymlinkAncestorsSync,
+  renameConfinedSiblingFile,
+} from "../confined-file-io.js";
 import { redactSensitiveText } from "../sensitive-text.js";
 import type { UsageLocalRuntimeType } from "../usage-totals.js";
+
+export { assertNoSymlinkAncestors, assertNoSymlinkAncestorsSync };
 
 const LOCAL_CAPABLE_RUNTIMES = new Set<UsageLocalRuntimeType>([
   "pi",
@@ -111,12 +117,6 @@ const HEALTHY_API_STATUSES = new Set([
   "running",
   "active",
   "up",
-]);
-
-const DARWIN_CANONICAL_SYMLINK_TARGETS = new Map<string, ReadonlySet<string>>([
-  ["/tmp", new Set(["private/tmp", "/private/tmp"])],
-  ["/var", new Set(["private/var", "/private/var"])],
-  ["/etc", new Set(["private/etc", "/private/etc"])],
 ]);
 
 const POSIX_ROOT_DIRS =
@@ -600,121 +600,11 @@ export async function readBoundedStreamBytes(
   return Buffer.concat(chunks, totalBytes);
 }
 
-function isDarwinCanonicalSystemSymlinkSync(candidatePath: string): boolean {
-  if (process.platform !== "darwin") {
-    return false;
-  }
-  const allowedTargets = DARWIN_CANONICAL_SYMLINK_TARGETS.get(candidatePath);
-  if (!allowedTargets) {
-    return false;
-  }
-  try {
-    const linkTarget = readlinkSync(candidatePath);
-    return allowedTargets.has(linkTarget);
-  } catch {
-    return false;
-  }
-}
-
-async function isDarwinCanonicalSystemSymlink(
-  candidatePath: string,
-): Promise<boolean> {
-  if (process.platform !== "darwin") {
-    return false;
-  }
-  const allowedTargets = DARWIN_CANONICAL_SYMLINK_TARGETS.get(candidatePath);
-  if (!allowedTargets) {
-    return false;
-  }
-  try {
-    const linkTarget = await readlink(candidatePath);
-    return allowedTargets.has(linkTarget);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Synchronously walks every existing component from filesystem root down to
- * `directoryPath`, rejecting any symlink (except macOS canonical `/tmp`,
- * `/var`, `/etc` OS root symlinks) and any non-directory ancestor.
- */
-export function assertNoSymlinkAncestorsSync(
-  directoryPath: string,
-  label = "Target",
-): void {
-  const normalized = path.resolve(directoryPath);
-  const parsed = path.parse(normalized);
-  const relative = normalized.slice(parsed.root.length);
-  const segments = relative.split(path.sep).filter((seg) => seg.length > 0);
-
-  let current = parsed.root;
-  for (const segment of segments) {
-    current = path.join(current, segment);
-    let stat;
-    try {
-      stat = lstatSync(current);
-    } catch (error) {
-      if (isNodeError(error, "ENOENT")) {
-        break;
-      }
-      throw error;
-    }
-    if (stat.isSymbolicLink()) {
-      if (isDarwinCanonicalSystemSymlinkSync(current)) {
-        continue;
-      }
-      throw new Error(`${label} directory must not be a symlink`);
-    }
-    if (!stat.isDirectory()) {
-      throw new Error(`${label} parent path must be a directory`);
-    }
-  }
-}
-
-/**
- * Walks every existing component from filesystem root down to `directoryPath`,
- * rejecting any symlink (except macOS canonical `/tmp`, `/var`, `/etc` OS root
- * symlinks) and any non-directory ancestor.
- */
-export async function assertNoSymlinkAncestors(
-  directoryPath: string,
-  label = "Target",
-): Promise<void> {
-  const normalized = path.resolve(directoryPath);
-  const parsed = path.parse(normalized);
-  const relative = normalized.slice(parsed.root.length);
-  const segments = relative.split(path.sep).filter((seg) => seg.length > 0);
-
-  let current = parsed.root;
-  for (const segment of segments) {
-    current = path.join(current, segment);
-    let stat;
-    try {
-      stat = await lstat(current);
-    } catch (error) {
-      if (isNodeError(error, "ENOENT")) {
-        break;
-      }
-      throw error;
-    }
-    if (stat.isSymbolicLink()) {
-      if (await isDarwinCanonicalSystemSymlink(current)) {
-        continue;
-      }
-      throw new Error(`${label} directory must not be a symlink`);
-    }
-    if (!stat.isDirectory()) {
-      throw new Error(`${label} parent path must be a directory`);
-    }
-  }
-}
-
 /**
  * Walks every ancestor from filesystem root down to `targetPath`, rejecting any
  * symlink at any depth (except macOS canonical `/tmp`, `/var`, `/etc` OS root
  * symlinks when traversed as ancestors) and ensuring any existing leaf is a
- * regular file.
+ * single-link regular file.
  */
 export async function assertSafeLedgerPaths(targetPath: string): Promise<void> {
   const normalized = path.resolve(targetPath);
@@ -725,67 +615,47 @@ export async function assertSafeLedgerPaths(targetPath: string): Promise<void> {
     throw new Error("Savings ledger stateFilePath must be a regular file");
   }
 
-  let current = parsed.root;
-  for (let i = 0; i < segments.length; i += 1) {
-    current = path.join(current, segments[i]!);
-    const isLeaf = i === segments.length - 1;
-    let stat;
-    try {
-      stat = await lstat(current);
-    } catch (error) {
-      if (isNodeError(error, "ENOENT")) {
-        break;
-      }
-      throw error;
-    }
+  await assertNoSymlinkAncestors(path.dirname(normalized), "Savings ledger");
 
-    if (stat.isSymbolicLink()) {
-      if (!isLeaf && (await isDarwinCanonicalSystemSymlink(current))) {
-        continue;
-      }
-      throw new Error(
-        isLeaf
-          ? "Savings ledger stateFilePath must not be a symlink"
-          : "Savings ledger directory must not be a symlink",
-      );
+  let stat;
+  try {
+    stat = await lstat(normalized, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return;
     }
-    if (isLeaf) {
-      if (!stat.isFile()) {
-        throw new Error("Savings ledger stateFilePath must be a regular file");
-      }
-    } else if (!stat.isDirectory()) {
-      throw new Error("Savings ledger parent path must be a directory");
-    }
+    throw error;
+  }
+
+  if (stat.isSymbolicLink()) {
+    throw new Error("Savings ledger stateFilePath must not be a symlink");
+  }
+  if (!stat.isFile()) {
+    throw new Error("Savings ledger stateFilePath must be a regular file");
+  }
+  if (stat.nlink !== 1n) {
+    throw new Error("Savings ledger stateFilePath must not be hard-linked");
   }
 }
 
 /**
- * Moves a corrupt or invalid regular ledger file aside so subsequent valid
- * writes never silently destroy forensic evidence of disk corruption.
+ * Moves a corrupt or invalid single-link regular ledger file aside inside its
+ * pinned parent directory so subsequent valid writes never silently destroy
+ * forensic evidence of disk corruption.
  */
 export async function quarantineCorruptLedgerFile(
   targetPath: string,
   nowMs: number,
 ): Promise<string | undefined> {
   try {
-    await assertSafeLedgerPaths(targetPath);
-    const stat = await lstat(targetPath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return undefined;
-    }
     const safeStamp = Math.max(0, Math.trunc(nowMs));
     const quarantineName = `.${path.basename(targetPath)}.corrupt.${String(safeStamp)}.${randomUUID().slice(0, 8)}.bak`;
-    const quarantinePath = path.join(path.dirname(targetPath), quarantineName);
-    try {
-      await lstat(quarantinePath);
-      return undefined;
-    } catch (error) {
-      if (!isNodeError(error, "ENOENT")) {
-        return undefined;
-      }
-    }
-    await rename(targetPath, quarantinePath);
-    return quarantineName;
+    const renamed = await renameConfinedSiblingFile(
+      targetPath,
+      quarantineName,
+      "Savings ledger",
+    );
+    return renamed ? quarantineName : undefined;
   } catch {
     return undefined;
   }

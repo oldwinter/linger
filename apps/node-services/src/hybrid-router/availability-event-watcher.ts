@@ -1,58 +1,25 @@
 import fs from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
 
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import {
+  ConfinedFileConcurrentReplaceError,
+  ensureConfinedParentDirSync,
+  readConfinedRegularFile,
+  type PinnedParentDir,
+} from "../confined-file-io.js";
 import { resolveArenaOmlxDescriptorPath } from "../local-arena/omlx-runtime.js";
 import {
   MAX_AVAILABILITY_EVENT_BODY_BYTES,
   parseAvailabilityPushEvent,
   type ValidatedAvailabilityPushEvent,
 } from "./availability-events.js";
-import {
-  assertNoSymlinkAncestors,
-  assertNoSymlinkAncestorsSync,
-} from "./hardening-lingerx.js";
 import { hasAsciiControlChars, sanitizeRouterErrorMessage } from "./types.js";
 
 export const DEFAULT_AVAILABILITY_EVENT_FILENAME = "memory-arbiter-event.json";
 
 const MAX_CONCURRENT_REPLACE_RETRIES = 1;
-const MAX_SIGNAL_READ_BYTES = MAX_AVAILABILITY_EVENT_BODY_BYTES + 1;
-const MAX_SIGNAL_BODY_BIGINT = BigInt(MAX_AVAILABILITY_EVENT_BODY_BYTES);
-
-interface PinnedParentIdentity {
-  readonly canonicalPath: string;
-  readonly dev: bigint;
-  readonly ino: bigint;
-}
-
-async function verifyParentConfinement(
-  parentDir: string,
-  expected: PinnedParentIdentity,
-): Promise<boolean> {
-  try {
-    await assertNoSymlinkAncestors(parentDir, "Availability event");
-    const canonicalPath = await realpath(parentDir);
-    if (canonicalPath !== expected.canonicalPath) {
-      return false;
-    }
-    if (expected.ino !== 0n) {
-      const parentStat = await lstat(canonicalPath, { bigint: true });
-      if (
-        !parentStat.isDirectory() ||
-        parentStat.dev !== expected.dev ||
-        parentStat.ino !== expected.ino
-      ) {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Resolves the atomic daemon availability-event signal file path from explicit
@@ -128,7 +95,7 @@ export function watchAvailabilityEventFile(
   let rereadPending = false;
   let watcher: fs.FSWatcher | undefined;
   let activeRead: Promise<void> | undefined;
-  let pinnedParent: PinnedParentIdentity | undefined;
+  let pinnedParent: PinnedParentDir | undefined;
 
   const readSignalFileOnce = async (): Promise<void> => {
     if (stopped || !pinnedParent) return;
@@ -139,87 +106,26 @@ export function watchAvailabilityEventFile(
       attempt += 1
     ) {
       if (stopped) return;
-      if (!(await verifyParentConfinement(parentDir, pinnedParent))) {
-        return;
-      }
-
-      const stat = await lstat(resolvedFile, { bigint: true }).catch(
-        () => null,
-      );
-      if (
-        !stat ||
-        stat.isSymbolicLink() ||
-        !stat.isFile() ||
-        stat.nlink !== 1n ||
-        stat.ino === 0n ||
-        stat.size <= 0n ||
-        stat.size > MAX_SIGNAL_BODY_BIGINT
-      ) {
-        return;
-      }
-
-      if (stopped) return;
-
-      // O_NONBLOCK ensures a TOCTOU swap from regular file to FIFO never blocks
-      // a libuv worker thread while O_NOFOLLOW rejects leaf symlinks atomically.
-      const handle = await open(
-        resolvedFile,
-        fs.constants.O_RDONLY |
-          (fs.constants.O_NOFOLLOW ?? 0) |
-          (fs.constants.O_NONBLOCK ?? 0),
-      ).catch(() => null);
-      if (!handle) return;
-
-      let rawText = "";
-      let retryConcurrentReplace = false;
+      let rawText: string;
       try {
-        const fdStat = await handle.stat({ bigint: true });
+        const readResult = await readConfinedRegularFile(resolvedFile, {
+          maxBytes: MAX_AVAILABILITY_EVENT_BODY_BYTES,
+          allowEmpty: false,
+          label: "Availability event",
+          pinnedParent,
+        });
+        rawText = readResult.content;
+      } catch (error) {
         if (
-          !fdStat.isFile() ||
-          fdStat.nlink < 0n ||
-          fdStat.nlink > 1n ||
-          fdStat.ino === 0n ||
-          fdStat.size <= 0n ||
-          fdStat.size > MAX_SIGNAL_BODY_BIGINT
+          error instanceof ConfinedFileConcurrentReplaceError &&
+          attempt < MAX_CONCURRENT_REPLACE_RETRIES &&
+          !stopped
         ) {
-          return;
+          continue;
         }
-        if (fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
-          retryConcurrentReplace = attempt < MAX_CONCURRENT_REPLACE_RETRIES;
-          if (!retryConcurrentReplace) return;
-        } else {
-          if (!(await verifyParentConfinement(parentDir, pinnedParent))) {
-            return;
-          }
-          if (stopped) return;
-
-          const buf = Buffer.allocUnsafe(MAX_SIGNAL_READ_BYTES);
-          let totalRead = 0;
-          while (totalRead < MAX_SIGNAL_READ_BYTES) {
-            const { bytesRead } = await handle.read(
-              buf,
-              totalRead,
-              MAX_SIGNAL_READ_BYTES - totalRead,
-              totalRead,
-            );
-            if (bytesRead === 0) break;
-            totalRead += bytesRead;
-          }
-          if (
-            totalRead === 0 ||
-            totalRead > MAX_AVAILABILITY_EVENT_BODY_BYTES
-          ) {
-            return;
-          }
-          rawText = buf.subarray(0, totalRead).toString("utf8");
-        }
-      } finally {
-        await handle.close().catch(() => undefined);
+        return;
       }
-
-      if (retryConcurrentReplace) {
-        continue;
-      }
+      if (stopped) return;
 
       let decoded: unknown;
       try {
@@ -288,19 +194,11 @@ export function watchAvailabilityEventFile(
     if (!targetBase || targetBase === "." || targetBase === "..") {
       throw new Error("Availability event filePath must name a file");
     }
-    assertNoSymlinkAncestorsSync(parentDir, "Availability event");
-    fs.mkdirSync(parentDir, { recursive: true });
-    assertNoSymlinkAncestorsSync(parentDir, "Availability event");
-    const canonicalParent = fs.realpathSync(parentDir);
-    const parentStat = fs.lstatSync(canonicalParent, { bigint: true });
-    if (!parentStat.isDirectory()) {
-      throw new Error("Availability event parent path must be a directory");
-    }
-    pinnedParent = {
-      canonicalPath: canonicalParent,
-      dev: parentStat.dev,
-      ino: parentStat.ino,
-    };
+    pinnedParent = ensureConfinedParentDirSync(
+      parentDir,
+      "Availability event",
+      0o700,
+    );
 
     watcher = fs.watch(parentDir, (_eventType, filename) => {
       if (!filename || filename === targetBase) triggerRead();

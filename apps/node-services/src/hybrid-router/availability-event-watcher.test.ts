@@ -24,6 +24,55 @@ import {
   type ValidatedAvailabilityPushEvent,
 } from "./index.js";
 
+const fsPromiseHooks = vi.hoisted(() => ({
+  swapParentOutAndBack: undefined as
+    | {
+        readonly matchPath: string;
+        swappedOut: boolean;
+        readonly beforeLstat: () => void;
+        readonly afterOpen: () => void;
+      }
+    | undefined,
+  reset(): void {
+    this.swapParentOutAndBack = undefined;
+  },
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    lstat: new Proxy(actual.lstat, {
+      apply(target, thisArg, argArray) {
+        const hook = fsPromiseHooks.swapParentOutAndBack;
+        if (
+          hook &&
+          !hook.swappedOut &&
+          String(argArray[0]) === hook.matchPath
+        ) {
+          hook.swappedOut = true;
+          hook.beforeLstat();
+        }
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    open: new Proxy(actual.open, {
+      async apply(target, thisArg, argArray) {
+        const hook = fsPromiseHooks.swapParentOutAndBack;
+        if (hook && hook.swappedOut && String(argArray[0]) === hook.matchPath) {
+          fsPromiseHooks.swapParentOutAndBack = undefined;
+          try {
+            return await Reflect.apply(target, thisArg, argArray);
+          } finally {
+            hook.afterOpen();
+          }
+        }
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+  };
+});
+
 const tempDirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
@@ -90,6 +139,7 @@ function unblockFifoReaderBestEffort(fifoPath: string): void {
 }
 
 afterEach(async () => {
+  fsPromiseHooks.reset();
   vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -578,6 +628,123 @@ describe("availability-event-watcher hardening (O_NONBLOCK, activeRead serializa
             watcher.stop(),
             1_000,
             "post-init parent swap watcher.stop()",
+          );
+        }
+      });
+
+      it("rejects parent swap-out-and-back TOCTOU window via post-open lstat (dev, ino) parity check", async () => {
+        const baseDir = await makeTempDir();
+        const watchedParent = path.join(baseDir, "state");
+        const movedParent = path.join(baseDir, "state.saved");
+        const outsideDir = path.join(baseDir, "outside");
+        await mkdir(watchedParent, { recursive: true });
+        await mkdir(outsideDir, { recursive: true });
+
+        const signalFile = path.join(
+          watchedParent,
+          "memory-arbiter-event.json",
+        );
+        const outsideSignal = path.join(
+          outsideDir,
+          "memory-arbiter-event.json",
+        );
+        // Seed a benign file in watchedParent so pre-open lstat succeeds, and
+        // a distinct attacker payload in outsideDir with a different inode.
+        await writeFile(
+          signalFile,
+          JSON.stringify({
+            kind: "memory_arbiter_resume",
+            eventSeq: 1,
+            updatedAtMs: 1_000,
+          }),
+          "utf8",
+        );
+        await writeFile(
+          outsideSignal,
+          JSON.stringify({
+            kind: "memory_arbiter_yield",
+            eventSeq: 666,
+            updatedAtMs: 9_999,
+          }),
+          "utf8",
+        );
+
+        let capturedListener:
+          | ((eventType: string, filename: string | Buffer | null) => void)
+          | undefined;
+        const fakeWatcher = Object.assign(new EventEmitter(), {
+          close: vi.fn(),
+          unref: vi.fn(),
+        });
+        vi.spyOn(fs, "watch").mockImplementation(((
+          _filename: fs.PathLike,
+          listener?: (
+            eventType: string,
+            filename: string | Buffer | null,
+          ) => void,
+        ) => {
+          capturedListener = listener;
+          return fakeWatcher as unknown as fs.FSWatcher;
+        }) as typeof fs.watch);
+
+        // Make pre-open lstat see the outside inode by swapping right before
+        // open AND restoring watchedParent immediately after open returns the
+        // real FileHandle for outsideSignal (so post-open verifyParentConfinement
+        // sees the restored original parent directory).
+        let swapOutCount = 0;
+        let swapBackCount = 0;
+        const received: ValidatedAvailabilityPushEvent[] = [];
+
+        const watcher = watchAvailabilityEventFile({
+          filePath: signalFile,
+          logger: silentLogger(),
+          onEvent: (event) => received.push(event),
+        });
+
+        try {
+          await waitForCondition(
+            () => received.some((event) => event.eventSeq === 1),
+            1_000,
+            "initial benign eventSeq=1 delivery",
+          );
+          received.length = 0;
+
+          // Reproduce the exact parent swap-out-and-back TOCTOU window:
+          // 1. Pre-open verifyParentConfinement passes on real watchedParent.
+          // 2. Before pre-open lstat(signalFile), swap watchedParent -> symlink(outsideDir).
+          //    Both pre-open lstat and open(O_NOFOLLOW) traverse the parent symlink
+          //    to outsideSignal, so fdStat matches preStat.
+          // 3. Immediately after open() returns the outside FileHandle, restore
+          //    watchedParent to the original real directory so post-open
+          //    verifyParentConfinement sees the pinned (dev, ino) again.
+          // Post-open lstat(signalFile) (dev, ino) parity MUST reject the FD.
+          fsPromiseHooks.swapParentOutAndBack = {
+            matchPath: signalFile,
+            swappedOut: false,
+            beforeLstat: () => {
+              swapOutCount += 1;
+              fs.renameSync(watchedParent, movedParent);
+              fs.symlinkSync(outsideDir, watchedParent);
+            },
+            afterOpen: () => {
+              swapBackCount += 1;
+              fs.unlinkSync(watchedParent);
+              fs.renameSync(movedParent, watchedParent);
+            },
+          };
+
+          capturedListener?.("change", path.basename(signalFile));
+          await new Promise((resolve) => setTimeout(resolve, 100));
+
+          expect(swapOutCount).toBe(1);
+          expect(swapBackCount).toBe(1);
+          expect(received.some((event) => event.eventSeq === 666)).toBe(false);
+        } finally {
+          fsPromiseHooks.reset();
+          await withTimeout(
+            watcher.stop(),
+            1_000,
+            "swap-out-and-back watcher.stop()",
           );
         }
       });

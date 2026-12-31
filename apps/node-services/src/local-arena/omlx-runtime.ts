@@ -1,4 +1,3 @@
-import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -6,6 +5,12 @@ import {
   isRecord,
   type OmlxDescriptorProviderClassification,
 } from "@linger/service-kit";
+
+import {
+  readConfinedRegularFileSync,
+  statConfinedRegularFileSync,
+  type PinnedParentDir,
+} from "../confined-file-io.js";
 
 export {
   classifyOmlxDescriptorProvider,
@@ -70,46 +75,39 @@ function normalizeOptionalString(value: unknown): string | undefined {
 
 function readPrivateKeyFile(filePath: string): {
   readonly key?: string;
-  readonly dev: number;
-  readonly ino: number;
-  readonly mtimeMs: number;
-  readonly ctimeMs: number;
-  readonly size: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly size: bigint;
 } {
   const trimmed = filePath.trim();
   if (!trimmed || hasControlChars(trimmed)) {
-    return { dev: -1, ino: -1, mtimeMs: -1, ctimeMs: -1, size: -1 };
+    return EMPTY_KEY_FILE_IDENTITY;
   }
   try {
-    const stat = lstatSync(trimmed);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_API_KEY_FILE_BYTES
-    ) {
-      return { dev: -1, ino: -1, mtimeMs: -1, ctimeMs: -1, size: -1 };
-    }
-    const raw = readFileSync(trimmed, "utf8").trim();
+    const read = readConfinedRegularFileSync(trimmed, {
+      maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
+      allowEmpty: false,
+      label: "oMLX API key file",
+    });
+    const raw = read.content.trim();
+    const identity: KeyFileStatIdentity = {
+      dev: read.stat.dev,
+      ino: read.stat.ino,
+      mtimeNs: read.stat.mtimeNs,
+      ctimeNs: read.stat.ctimeNs,
+      size: read.stat.size,
+    };
     if (!raw || hasControlChars(raw)) {
-      return {
-        dev: stat.dev,
-        ino: stat.ino,
-        mtimeMs: stat.mtimeMs,
-        ctimeMs: stat.ctimeMs,
-        size: stat.size,
-      };
+      return identity;
     }
     return {
       key: raw,
-      dev: stat.dev,
-      ino: stat.ino,
-      mtimeMs: stat.mtimeMs,
-      ctimeMs: stat.ctimeMs,
-      size: stat.size,
+      ...identity,
     };
   } catch {
-    return { dev: -1, ino: -1, mtimeMs: -1, ctimeMs: -1, size: -1 };
+    return EMPTY_KEY_FILE_IDENTITY;
   }
 }
 
@@ -190,40 +188,37 @@ function resolveEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 interface KeyFileStatIdentity {
-  readonly dev: number;
-  readonly ino: number;
-  readonly mtimeMs: number;
-  readonly ctimeMs: number;
-  readonly size: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly size: bigint;
 }
 
 const EMPTY_KEY_FILE_IDENTITY: KeyFileStatIdentity = {
-  dev: -1,
-  ino: -1,
-  mtimeMs: -1,
-  ctimeMs: -1,
-  size: -1,
+  dev: -1n,
+  ino: -1n,
+  mtimeNs: -1n,
+  ctimeNs: -1n,
+  size: -1n,
 };
 
 function readKeyFileIdentity(filePath: string): KeyFileStatIdentity {
   try {
-    const keyStat = lstatSync(filePath);
-    if (
-      !keyStat.isSymbolicLink() &&
-      keyStat.isFile() &&
-      keyStat.size > 0 &&
-      keyStat.size <= MAX_OMLX_API_KEY_FILE_BYTES
-    ) {
-      return {
-        dev: keyStat.dev,
-        ino: keyStat.ino,
-        mtimeMs: keyStat.mtimeMs,
-        ctimeMs: keyStat.ctimeMs,
-        size: keyStat.size,
-      };
-    }
+    const { stat } = statConfinedRegularFileSync(filePath, {
+      maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
+      allowEmpty: false,
+      label: "oMLX API key file",
+    });
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
+      size: stat.size,
+    };
   } catch {
-    // Missing or unreadable keyfile maps to empty identity.
+    // Missing, confined-rejected, or unreadable keyfile maps to empty identity.
   }
   return EMPTY_KEY_FILE_IDENTITY;
 }
@@ -235,8 +230,8 @@ function sameKeyFileIdentity(
   return (
     left.dev === right.dev &&
     left.ino === right.ino &&
-    left.mtimeMs === right.mtimeMs &&
-    left.ctimeMs === right.ctimeMs &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs &&
     left.size === right.size
   );
 }
@@ -324,8 +319,8 @@ function parseDescriptorContent(
     apiKeyFileIdentity = {
       dev: read.dev,
       ino: read.ino,
-      mtimeMs: read.mtimeMs,
-      ctimeMs: read.ctimeMs,
+      mtimeNs: read.mtimeNs,
+      ctimeNs: read.ctimeNs,
       size: read.size,
     };
   }
@@ -361,17 +356,12 @@ export function inspectLocalArenaOmlxDescriptor(
   const trimmed = descriptorPath?.trim() ?? "";
   if (!trimmed || hasControlChars(trimmed)) return { kind: "absent" };
   try {
-    const stat = lstatSync(trimmed);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
-    ) {
-      return { kind: "absent" };
-    }
-    const raw = readFileSync(trimmed, "utf8");
-    return parseDescriptorContent(raw, assertLoopback).state;
+    const { content } = readConfinedRegularFileSync(trimmed, {
+      maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+      allowEmpty: false,
+      label: "oMLX descriptor",
+    });
+    return parseDescriptorContent(content, assertLoopback).state;
   } catch {
     return { kind: "absent" };
   }
@@ -400,11 +390,14 @@ export class ArenaOmlxDescriptorCache {
   readonly #refreshIntervalMs: number;
   #lastPath = "";
   #lastCheckAt = -1;
-  #lastDev = -1;
-  #lastIno = -1;
-  #lastMtimeMs = -1;
-  #lastCtimeMs = -1;
-  #lastSize = -1;
+  #lastParentCanonicalPath = "";
+  #lastParentDev = -1n;
+  #lastParentIno = -1n;
+  #lastDev = -1n;
+  #lastIno = -1n;
+  #lastMtimeNs = -1n;
+  #lastCtimeNs = -1n;
+  #lastSize = -1n;
   #lastRaw: string | undefined;
   #lastApiKeyFile: string | undefined;
   #lastApiKeyFileIdentity: KeyFileStatIdentity = EMPTY_KEY_FILE_IDENTITY;
@@ -445,9 +438,13 @@ export class ArenaOmlxDescriptorCache {
     }
     const now = this.#nowMs();
 
-    let stat;
+    let statResult;
     try {
-      stat = lstatSync(trimmed);
+      statResult = statConfinedRegularFileSync(trimmed, {
+        maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+        allowEmpty: false,
+        label: "oMLX descriptor",
+      });
     } catch {
       if (this.#state.kind !== "absent") {
         this.#generation += 1;
@@ -456,25 +453,16 @@ export class ArenaOmlxDescriptorCache {
       this.#resetCachedDescriptor();
       return { kind: "absent" };
     }
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
-    ) {
-      if (this.#state.kind !== "absent") {
-        this.#generation += 1;
-      }
-      this.#lastCheckAt = now;
-      this.#resetCachedDescriptor();
-      return { kind: "absent" };
-    }
 
+    const { stat, pinnedParent } = statResult;
     const sameDescriptorStat =
+      pinnedParent.canonicalPath === this.#lastParentCanonicalPath &&
+      pinnedParent.dev === this.#lastParentDev &&
+      pinnedParent.ino === this.#lastParentIno &&
       stat.dev === this.#lastDev &&
       stat.ino === this.#lastIno &&
-      stat.mtimeMs === this.#lastMtimeMs &&
-      stat.ctimeMs === this.#lastCtimeMs &&
+      stat.mtimeNs === this.#lastMtimeNs &&
+      stat.ctimeNs === this.#lastCtimeNs &&
       stat.size === this.#lastSize;
     const withinRefreshWindow =
       this.#lastCheckAt >= 0 &&
@@ -497,12 +485,22 @@ export class ArenaOmlxDescriptorCache {
       }
       if (keyFileUnchanged && this.#lastRaw !== undefined) {
         try {
-          const raw = readFileSync(trimmed, "utf8");
-          if (raw === this.#lastRaw) {
+          const readResult = readConfinedRegularFileSync(trimmed, {
+            maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+            allowEmpty: false,
+            label: "oMLX descriptor",
+            pinnedParent,
+          });
+          if (readResult.content === this.#lastRaw) {
             this.#lastCheckAt = now;
             return this.#state;
           }
-          return this.#commitParsedDescriptor(raw, stat, now);
+          return this.#commitParsedDescriptor(
+            readResult.content,
+            readResult.stat,
+            readResult.pinnedParent,
+            now,
+          );
         } catch {
           if (this.#state.kind !== "absent") {
             this.#generation += 1;
@@ -515,8 +513,18 @@ export class ArenaOmlxDescriptorCache {
     }
 
     try {
-      const raw = readFileSync(trimmed, "utf8");
-      return this.#commitParsedDescriptor(raw, stat, now);
+      const readResult = readConfinedRegularFileSync(trimmed, {
+        maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+        allowEmpty: false,
+        label: "oMLX descriptor",
+        pinnedParent,
+      });
+      return this.#commitParsedDescriptor(
+        readResult.content,
+        readResult.stat,
+        readResult.pinnedParent,
+        now,
+      );
     } catch {
       if (this.#state.kind !== "absent") {
         this.#generation += 1;
@@ -537,21 +545,25 @@ export class ArenaOmlxDescriptorCache {
   #commitParsedDescriptor(
     raw: string,
     stat: {
-      readonly dev: number;
-      readonly ino: number;
-      readonly mtimeMs: number;
-      readonly ctimeMs: number;
-      readonly size: number;
+      readonly dev: bigint;
+      readonly ino: bigint;
+      readonly mtimeNs: bigint;
+      readonly ctimeNs: bigint;
+      readonly size: bigint;
     },
+    pinnedParent: PinnedParentDir,
     now: number,
   ): LocalArenaOmlxDescriptorState {
     const parsed = parseDescriptorContent(raw, this.#assertLoopback);
     this.#state = parsed.state;
     this.#lastCheckAt = now;
+    this.#lastParentCanonicalPath = pinnedParent.canonicalPath;
+    this.#lastParentDev = pinnedParent.dev;
+    this.#lastParentIno = pinnedParent.ino;
     this.#lastDev = stat.dev;
     this.#lastIno = stat.ino;
-    this.#lastMtimeMs = stat.mtimeMs;
-    this.#lastCtimeMs = stat.ctimeMs;
+    this.#lastMtimeNs = stat.mtimeNs;
+    this.#lastCtimeNs = stat.ctimeNs;
     this.#lastSize = stat.size;
     this.#lastRaw = raw;
     this.#lastApiKeyFile = parsed.apiKeyFile;
@@ -562,11 +574,14 @@ export class ArenaOmlxDescriptorCache {
 
   #resetCachedDescriptor(): void {
     this.#state = { kind: "absent" };
-    this.#lastDev = -1;
-    this.#lastIno = -1;
-    this.#lastMtimeMs = -1;
-    this.#lastCtimeMs = -1;
-    this.#lastSize = -1;
+    this.#lastParentCanonicalPath = "";
+    this.#lastParentDev = -1n;
+    this.#lastParentIno = -1n;
+    this.#lastDev = -1n;
+    this.#lastIno = -1n;
+    this.#lastMtimeNs = -1n;
+    this.#lastCtimeNs = -1n;
+    this.#lastSize = -1n;
     this.#lastRaw = undefined;
     this.#lastApiKeyFile = undefined;
     this.#lastApiKeyFileIdentity = EMPTY_KEY_FILE_IDENTITY;

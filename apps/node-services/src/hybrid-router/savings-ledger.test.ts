@@ -1,11 +1,25 @@
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createJsonLogger } from "@linger/service-kit/node";
 
+import { quarantineCorruptLedgerFile } from "./hardening-lingerx.js";
 import {
   CLOUD_PRICING_CATALOG_VERSION,
   computeTokenCostUsd,
@@ -14,6 +28,52 @@ import {
   normalizeCloudPricingModelId,
   resolveCloudPricingRate,
 } from "./index.js";
+
+const fsPromiseHooks = vi.hoisted(() => ({
+  beforeRead: undefined as ((targetPath: string) => void) | undefined,
+  beforeWriteOrOpen: undefined as ((targetPath: string) => void) | undefined,
+  beforeRename: undefined as
+    | ((oldPath: string, newPath: string) => void)
+    | undefined,
+  reset(): void {
+    this.beforeRead = undefined;
+    this.beforeWriteOrOpen = undefined;
+    this.beforeRename = undefined;
+  },
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: new Proxy(actual.readFile, {
+      apply(target, thisArg, argArray) {
+        fsPromiseHooks.beforeRead?.(String(argArray[0]));
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    open: new Proxy(actual.open, {
+      apply(target, thisArg, argArray) {
+        const targetPath = String(argArray[0]);
+        fsPromiseHooks.beforeRead?.(targetPath);
+        fsPromiseHooks.beforeWriteOrOpen?.(targetPath);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    writeFile: new Proxy(actual.writeFile, {
+      apply(target, thisArg, argArray) {
+        fsPromiseHooks.beforeWriteOrOpen?.(String(argArray[0]));
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    rename: new Proxy(actual.rename, {
+      apply(target, thisArg, argArray) {
+        fsPromiseHooks.beforeRename?.(String(argArray[0]), String(argArray[1]));
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+  };
+});
 
 const tempDirs: string[] = [];
 
@@ -24,6 +84,7 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
+  fsPromiseHooks.reset();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -505,4 +566,316 @@ describe("SavingsLedger", () => {
       diskAfterLoadThenReset.getSnapshot("2026-01").total_local_calls,
     ).toBe(0);
   });
+
+  describe.skipIf(process.platform === "win32")(
+    "POSIX file confinement for load, persist, and quarantine",
+    () => {
+      function unblockFifoBestEffort(fifoPath: string): void {
+        try {
+          const fd = fs.openSync(
+            fifoPath,
+            fs.constants.O_WRONLY | (fs.constants.O_NONBLOCK ?? 0),
+          );
+          fs.closeSync(fd);
+        } catch {
+          // Ignore when no reader is blocked on the FIFO.
+        }
+      }
+
+      async function withTimeout<T>(
+        promise: Promise<T>,
+        timeoutMs: number,
+        description: string,
+      ): Promise<T> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new Error(
+                    `Timed out after ${String(timeoutMs)}ms: ${description}`,
+                  ),
+                );
+              }, timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+
+      it("rejects hard-linked, symlinked, ancestor-symlinked, and oversized ledger files on load and quarantine", async () => {
+        const dir = await makeTempDir();
+        const outsideDir = await makeTempDir();
+        const monthTs = Date.UTC(2026, 11, 10, 0, 0, 0);
+        const validPayload = JSON.stringify({
+          version: 1,
+          defaultReferenceModelId: "claude-sonnet-4-5",
+          months: {
+            "2026-12": {
+              updatedAt: new Date(monthTs).toISOString(),
+              tasks: {
+                interactive_chat: {
+                  localCalls: 7,
+                  cloudCalls: 0,
+                  escalatedCalls: 0,
+                  localInputTokens: 700,
+                  localOutputTokens: 300,
+                  cloudInputTokens: 0,
+                  cloudOutputTokens: 0,
+                  savedUsd: 1.5,
+                  cloudSpentUsd: 0,
+                },
+              },
+            },
+          },
+        });
+
+        // 1. Static hard-link (nlink=2) must be rejected on load(), record(), and quarantine().
+        const hardlinkSource = path.join(dir, "hardlink-source.json");
+        const hardlinkTarget = path.join(dir, "hardlinked-ledger.json");
+        await writeFile(hardlinkSource, validPayload, "utf8");
+        await link(hardlinkSource, hardlinkTarget);
+
+        const warnings: string[] = [];
+        const hardlinkLedger = createSavingsLedger({
+          stateFilePath: hardlinkTarget,
+          now: () => monthTs,
+          logger: createJsonLogger({
+            service: "test",
+            level: "warn",
+            write: (line) => warnings.push(line),
+          }),
+        });
+        await hardlinkLedger.load();
+        expect(hardlinkLedger.getSnapshot("2026-12").total_saved_tokens).toBe(
+          0,
+        );
+        expect(
+          warnings.some((line) => line.includes("savings_ledger.load_failed")),
+        ).toBe(true);
+        await expect(
+          hardlinkLedger.record({
+            taskKind: "interactive_chat",
+            executedOn: "local",
+            inputTokens: 50,
+            outputTokens: 50,
+            timestamp: monthTs,
+          }),
+        ).rejects.toThrow(/hard-?link/i);
+        expect(
+          await quarantineCorruptLedgerFile(hardlinkTarget, monthTs),
+        ).toBeUndefined();
+        expect(fs.existsSync(hardlinkTarget)).toBe(true);
+
+        // 2. Leaf symlink and ancestor symlink must be rejected on load().
+        const outsideLedger = path.join(outsideDir, "outside-ledger.json");
+        await writeFile(outsideLedger, validPayload, "utf8");
+        const leafLink = path.join(dir, "leaf-link.json");
+        await symlink(outsideLedger, leafLink);
+        const leafLedger = createSavingsLedger({
+          stateFilePath: leafLink,
+          now: () => monthTs,
+          logger: createJsonLogger({ service: "test", level: "off" }),
+        });
+        await leafLedger.load();
+        expect(leafLedger.getSnapshot("2026-12").total_saved_tokens).toBe(0);
+
+        const ancestorLink = path.join(dir, "ancestor-link");
+        await symlink(outsideDir, ancestorLink);
+        const ancestorLedger = createSavingsLedger({
+          stateFilePath: path.join(ancestorLink, "outside-ledger.json"),
+          now: () => monthTs,
+          logger: createJsonLogger({ service: "test", level: "off" }),
+        });
+        await ancestorLedger.load();
+        expect(ancestorLedger.getSnapshot("2026-12").total_saved_tokens).toBe(
+          0,
+        );
+
+        // 3. File exceeding MAX_LEDGER_FILE_BYTES (4 MiB) is rejected and quarantined.
+        const oversizedPath = path.join(dir, "oversized-ledger.json");
+        await writeFile(oversizedPath, "x".repeat(4 * 1024 * 1024 + 64));
+        const oversizeWarnings: string[] = [];
+        const oversizedLedger = createSavingsLedger({
+          stateFilePath: oversizedPath,
+          now: () => monthTs,
+          logger: createJsonLogger({
+            service: "test",
+            level: "warn",
+            write: (line) => oversizeWarnings.push(line),
+          }),
+        });
+        await oversizedLedger.load();
+        expect(
+          oversizeWarnings.some((line) =>
+            line.includes("savings_ledger.oversized_state_reset"),
+          ),
+        ).toBe(true);
+        expect(oversizedLedger.getSnapshot("2026-12").total_saved_tokens).toBe(
+          0,
+        );
+
+        // 4. Benign single-link regular ledger JSON still loads cleanly.
+        const benignPath = path.join(dir, "benign-ledger.json");
+        await writeFile(benignPath, validPayload, "utf8");
+        const benignLedger = createSavingsLedger({
+          stateFilePath: benignPath,
+          now: () => monthTs,
+          logger: createJsonLogger({ service: "test", level: "off" }),
+        });
+        await benignLedger.load();
+        expect(benignLedger.getSnapshot("2026-12").total_saved_tokens).toBe(
+          1_000,
+        );
+      });
+
+      it("never hangs #persistQueue on direct or TOCTOU mkfifo during load() so subsequent record() completes promptly", async () => {
+        const dir = await makeTempDir();
+        const monthTs = Date.UTC(2026, 11, 10, 0, 0, 0);
+        const stateFilePath = path.join(dir, "fifo-ledger.json");
+        const fifoStaging = path.join(dir, "trap.fifo");
+
+        // 1. Direct mkfifo at stateFilePath.
+        execFileSync("mkfifo", [stateFilePath], { windowsHide: true });
+        const ledger = createSavingsLedger({
+          stateFilePath,
+          now: () => monthTs,
+          logger: createJsonLogger({ service: "test", level: "off" }),
+        });
+        try {
+          await withTimeout(ledger.load(), 1_000, "direct mkfifo load()");
+
+          // 2. TOCTOU regular-file -> mkfifo swap right before open/readFile.
+          await rename(stateFilePath, fifoStaging);
+          await writeFile(stateFilePath, '{"version":1,"months":{}}', "utf8");
+          let swapped = false;
+          fsPromiseHooks.beforeRead = (targetPath) => {
+            if (!swapped && targetPath === stateFilePath) {
+              swapped = true;
+              fs.unlinkSync(stateFilePath);
+              fs.renameSync(fifoStaging, stateFilePath);
+            }
+          };
+
+          await withTimeout(ledger.load(), 1_000, "TOCTOU mkfifo load()");
+          expect(swapped).toBe(true);
+          fsPromiseHooks.reset();
+
+          // Remove FIFO and verify #persistQueue is unwedged: record() persists cleanly.
+          await unlink(stateFilePath);
+          const snap = await withTimeout(
+            ledger.record({
+              taskKind: "interactive_chat",
+              executedOn: "local",
+              inputTokens: 400,
+              outputTokens: 100,
+              timestamp: monthTs,
+            }),
+            1_000,
+            "subsequent record() after mkfifo load()",
+          );
+          expect(snap.total_saved_tokens).toBe(500);
+        } finally {
+          fsPromiseHooks.reset();
+          unblockFifoBestEffort(stateFilePath);
+          unblockFifoBestEffort(fifoStaging);
+        }
+      });
+
+      it("rejects ancestor symlink and TOCTOU parent directory symlink swaps during persist without escaping outside state dir", async () => {
+        const baseDir = await makeTempDir();
+        const stateDir = path.join(baseDir, "state");
+        const movedStateDir = path.join(baseDir, "state.moved");
+        const outsideDir = path.join(baseDir, "outside");
+        await mkdir(stateDir, { recursive: true });
+        await mkdir(outsideDir, { recursive: true });
+
+        const monthTs = Date.UTC(2026, 11, 10, 0, 0, 0);
+
+        // 1. Static ancestor symlink -> rejected before open, 0 files created in outsideDir.
+        const linkedParent = path.join(baseDir, "linked-state");
+        await symlink(outsideDir, linkedParent);
+        const escapedLedger = createSavingsLedger({
+          stateFilePath: path.join(
+            linkedParent,
+            "nested",
+            "savings-ledger.json",
+          ),
+          now: () => monthTs,
+          logger: createJsonLogger({ service: "test", level: "off" }),
+        });
+        await expect(
+          escapedLedger.record({
+            taskKind: "interactive_chat",
+            executedOn: "local",
+            inputTokens: 100,
+            outputTokens: 50,
+            timestamp: monthTs,
+          }),
+        ).rejects.toThrow(/symlink/i);
+        expect(await readdir(outsideDir)).toEqual([]);
+
+        // 2. TOCTOU parent swap right before open(tmpPath): rejected BEFORE any
+        // bytes are written and BEFORE rename; outsideDir never gets
+        // savings-ledger.json and any kernel-created exclusive temp has 0 bytes.
+        const stateFilePath = path.join(stateDir, "savings-ledger.json");
+        const ledger = createSavingsLedger({
+          stateFilePath,
+          now: () => monthTs,
+          logger: createJsonLogger({ service: "test", level: "off" }),
+        });
+
+        let swappedBeforeOpen = false;
+        fsPromiseHooks.beforeWriteOrOpen = (targetPath) => {
+          if (
+            !swappedBeforeOpen &&
+            targetPath.startsWith(stateDir) &&
+            targetPath.endsWith(".tmp")
+          ) {
+            swappedBeforeOpen = true;
+            fs.renameSync(stateDir, movedStateDir);
+            fs.symlinkSync(outsideDir, stateDir);
+          }
+        };
+
+        await expect(
+          ledger.record({
+            taskKind: "interactive_chat",
+            executedOn: "local",
+            inputTokens: 200,
+            outputTokens: 50,
+            timestamp: monthTs,
+          }),
+        ).rejects.toThrow(/symlink|parent|confined/i);
+        expect(swappedBeforeOpen).toBe(true);
+        fsPromiseHooks.reset();
+
+        expect(
+          fs.existsSync(path.join(outsideDir, "savings-ledger.json")),
+        ).toBe(false);
+        for (const entry of await readdir(outsideDir)) {
+          const entryStat = fs.lstatSync(path.join(outsideDir, entry));
+          expect(entryStat.size).toBe(0);
+          await unlink(path.join(outsideDir, entry));
+        }
+
+        // 3. Restore real stateDir -> benign persist succeeds cleanly with 0 files in outsideDir.
+        await unlink(stateDir);
+        await rename(movedStateDir, stateDir);
+
+        const snap = await ledger.record({
+          taskKind: "interactive_chat",
+          executedOn: "local",
+          inputTokens: 300,
+          outputTokens: 100,
+          timestamp: monthTs,
+        });
+        expect(snap.total_saved_tokens).toBe(400);
+        expect(await readdir(outsideDir)).toEqual([]);
+      });
+    },
+  );
 });
