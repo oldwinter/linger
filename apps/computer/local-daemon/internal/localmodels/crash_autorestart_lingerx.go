@@ -334,6 +334,12 @@ type crashAutoRestartManager struct {
 	// outermost fence acquisition, shared by nested acquisitions so every
 	// acquire waits for the actual workers captured at first entry.
 	fenceDrainChans []chan struct{}
+	// fenceReconcileRunning/Pending/Done coalesce post-fence-release snapshots
+	// into one bounded background worker so fence release never blocks callers
+	// on wedged transports while fast healthy refreshes still settle inline.
+	fenceReconcileRunning bool
+	fenceReconcilePending bool
+	fenceReconcileDone    chan struct{}
 }
 
 func newCrashAutoRestartManager() *crashAutoRestartManager {
@@ -1037,25 +1043,38 @@ func waitCrashSettleChans(chans []chan struct{}, timeout time.Duration) {
 // waitCrashSettleChansTimeout reports whether every channel closed within
 // the bounded real timeout.
 func waitCrashSettleChansTimeout(chans []chan struct{}, timeout time.Duration) bool {
+	return waitCrashSettleChansContext(context.Background(), chans, timeout) == nil
+}
+
+func waitCrashSettleChansContext(ctx context.Context, chans []chan struct{}, timeout time.Duration) error {
 	if len(chans) == 0 {
-		return true
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if timeout <= 0 {
 		timeout = crashTeardownSettleTimeout
 	}
 	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	defer stopAndDrainTimer(timer)
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	for _, ch := range chans {
 		if ch == nil {
 			continue
 		}
 		select {
 		case <-ch:
+		case <-ctxDone:
+			return ctx.Err()
 		case <-timer.C:
-			return false
+			return errCrashFenceBusy
 		}
 	}
-	return true
+	return nil
 }
 
 // errCrashFenceBusy reports that fence acquisition could not drain live
@@ -1074,8 +1093,22 @@ var errCrashFenceBusy = errors.New("crash auto-restart fence busy: worker settle
 // snapshot. If draining cannot finish in time, acquisition rolls back and
 // returns errCrashFenceBusy so tuning/rollback/ResetToDefaults abort entry.
 func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error) {
+	ctx, cleanReason := resolveRestartFenceContext(reason)
+	return l.FenceCrashAutoRestartsForTuningContext(ctx, cleanReason)
+}
+
+// FenceCrashAutoRestartsForTuningContext acquires the nested crash auto-restart
+// fence while honoring ctx cancellation during worker-settlement waiting. On
+// context expiry or drain timeout, it unwinds its fence reference safely while
+// retaining suppression of cancelled workers.
+func (l *Library) FenceCrashAutoRestartsForTuningContext(ctx context.Context, reason string) (func(), error) {
 	if l == nil {
 		return func() {}, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	var (
 		logs  []crashLogEntry
@@ -1118,7 +1151,7 @@ func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error)
 	}
 	l.mu.Unlock()
 	emitCrashLogEntries(logs)
-	if !waitCrashSettleChansTimeout(chans, crashBackendDrainTimeout) {
+	if waitErr := waitCrashSettleChansContext(ctx, chans, crashBackendDrainTimeout); waitErr != nil {
 		// Roll back this acquisition: do not enter the caller's operation
 		// with a live worker. Suppression from the epoch bump remains.
 		l.mu.Lock()
@@ -1130,27 +1163,16 @@ func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error)
 			}
 		}
 		l.mu.Unlock()
-		return nil, fmt.Errorf("%w: %s", errCrashFenceBusy, reason)
+		if errors.Is(waitErr, errCrashFenceBusy) {
+			return nil, fmt.Errorf("%w: %s", errCrashFenceBusy, reason)
+		}
+		return nil, waitErr
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			l.mu.Lock()
-			outermost := false
-			if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
-				l.crashRestart.fenceCount--
-				if l.crashRestart.fenceCount == 0 {
-					l.crashRestart.generation++
-					l.crashRestart.fenceDrainChans = nil
-					outermost = true
-				}
-			}
-			l.mu.Unlock()
-			if outermost && l.ctx != nil && l.ctx.Err() == nil && !l.isStoppingOrClosed() {
-				// Reconcile from a fresh snapshot after the held operation.
-				l.Refresh(l.ctx)
-			}
+			l.releaseTuningFence(ctx)
 		})
 	}, nil
 }
