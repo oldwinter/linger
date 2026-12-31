@@ -80,6 +80,8 @@ export interface ReconcilePolledAvailabilityParams {
   readonly pollStartedLocalGeneration: number;
   readonly pollStartedAtMs: number;
   readonly observedAtMs?: number;
+  readonly pollStartedMonotonicMs?: number;
+  readonly observedMonotonicMs?: number;
   readonly hasSyncedOnce: boolean;
   readonly writeAvailability?: (
     patch: LocalRuntimeAvailabilityPatch,
@@ -95,6 +97,7 @@ export interface HybridRouterRuntimeBridgeOptions {
   readonly defaultYieldLeaseTtlMs?: number;
   readonly logger?: JsonLogger;
   readonly now?: () => number;
+  readonly monotonicNow?: () => number;
   /** Hard bound on queued fire-and-forget ledger writes under burst load (default 512). */
   readonly maxPendingRecords?: number;
   /** Optional listener invoked when live local model availability or memory changes. */
@@ -244,6 +247,7 @@ export class HybridRouterRuntimeBridge {
   readonly #ledger: SavingsLedger;
   readonly #logger: JsonLogger;
   readonly #now: () => number;
+  readonly #monotonicNow?: () => number;
   readonly #maxPendingRecords: number;
   readonly #ordering: AvailabilityOrderingGuard;
   readonly #eventListeners = new Set<AvailabilityEventListener>();
@@ -273,14 +277,19 @@ export class HybridRouterRuntimeBridge {
         component: "runtime-bridge",
       });
     this.#now = options.now ?? Date.now;
+    this.#monotonicNow =
+      options.monotonicNow ??
+      (options.now === undefined ? () => performance.now() : undefined);
     this.#maxPendingRecords =
       options.maxPendingRecords !== undefined &&
       Number.isFinite(options.maxPendingRecords)
         ? Math.max(1, Math.min(8_192, Math.trunc(options.maxPendingRecords)))
         : DEFAULT_MAX_PENDING_RECORDS;
-    this.#ordering = new AvailabilityOrderingGuard(
-      options.defaultYieldLeaseTtlMs ?? DEFAULT_YIELD_LEASE_TTL_MS,
-    );
+    this.#ordering = new AvailabilityOrderingGuard({
+      defaultYieldLeaseTtlMs:
+        options.defaultYieldLeaseTtlMs ?? DEFAULT_YIELD_LEASE_TTL_MS,
+      ...(this.#monotonicNow ? { monotonicNow: this.#monotonicNow } : {}),
+    });
     this.#onAvailabilityChange = options.onAvailabilityChange;
 
     this.#localModelAvailable =
@@ -312,6 +321,10 @@ export class HybridRouterRuntimeBridge {
 
   nowMs(): number {
     return this.#now();
+  }
+
+  monotonicNowMs(): number | undefined {
+    return this.#monotonicNow?.();
   }
 
   getAvailabilityOrdering(): AvailabilityOrderingSnapshot {
@@ -412,6 +425,12 @@ export class HybridRouterRuntimeBridge {
       pollStartedLocalGeneration: params.pollStartedLocalGeneration,
       pollStartedAtMs: params.pollStartedAtMs,
       nowMs,
+      ...(params.pollStartedMonotonicMs !== undefined
+        ? { pollStartedMonotonicMs: params.pollStartedMonotonicMs }
+        : {}),
+      ...(params.observedMonotonicMs !== undefined
+        ? { monotonicNowMs: params.observedMonotonicMs }
+        : {}),
       currentMemoryArbiterYielded: this.#memoryArbiterYielded,
       probedLocalModelAvailable: params.localModelAvailable,
       ...(params.probedMemoryArbiterYielded !== undefined

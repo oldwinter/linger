@@ -245,8 +245,12 @@ export function classifyTaskTier(
       "title_generation",
     );
   }
+  const fallback = input.effort === "high" ? "deep_coding" : "interactive_chat";
   if (input.task !== undefined) {
-    const entry = TASK_CATALOG.get(input.task)!;
+    const entry = TASK_CATALOG.get(input.task);
+    if (!entry) {
+      return makeClass(fallback, "interactive_reasoning", fallback);
+    }
     const promoteDeep =
       input.effort === "high" &&
       entry.tier === "interactive_reasoning" &&
@@ -259,11 +263,17 @@ export function classifyTaskTier(
     );
   }
   if (input.modelCallKind !== undefined) {
-    const entry = TASK_CATALOG.get(input.modelCallKind)!;
+    const entry = TASK_CATALOG.get(input.modelCallKind);
+    if (!entry) {
+      return makeClass(fallback, "interactive_reasoning", fallback);
+    }
     return makeClass(input.modelCallKind, entry.tier, entry.hybridTaskKind);
   }
   if (input.runKind !== undefined) {
-    const entry = TASK_CATALOG.get(input.runKind)!;
+    const entry = TASK_CATALOG.get(input.runKind);
+    if (!entry) {
+      return makeClass(fallback, "interactive_reasoning", fallback);
+    }
     const hybrid = resolveHybridTaskKind({
       runKind: input.runKind,
       ...(input.effort ? { effort: input.effort } : {}),
@@ -274,7 +284,6 @@ export function classifyTaskTier(
       hybrid,
     );
   }
-  const fallback = input.effort === "high" ? "deep_coding" : "interactive_chat";
   return makeClass(fallback, "interactive_reasoning", fallback);
 }
 

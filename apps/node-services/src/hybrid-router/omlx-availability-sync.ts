@@ -214,6 +214,11 @@ export function startOmlxAvailabilitySync(
     }
   };
 
+  const readMonotonicNowMs = (): number | undefined =>
+    typeof options.runtimeBridge.monotonicNowMs === "function"
+      ? options.runtimeBridge.monotonicNowMs()
+      : undefined;
+
   const reconcilePoll = (params: {
     readonly localModelAvailable: boolean;
     readonly activeLocalModelId: string | null;
@@ -222,6 +227,7 @@ export function startOmlxAvailabilitySync(
     readonly pollStartedArbiterGeneration: number;
     readonly pollStartedLocalGeneration: number;
     readonly pollStartedAtMs: number;
+    readonly pollStartedMonotonicMs?: number;
   }): LocalRuntimeAvailabilitySnapshot => {
     const priorSyncedOnce = hasSyncedOnce;
     hasSyncedOnce = true;
@@ -229,6 +235,7 @@ export function startOmlxAvailabilitySync(
     if (
       typeof options.runtimeBridge.reconcilePolledAvailability === "function"
     ) {
+      const observedMonotonicMs = readMonotonicNowMs();
       updated = options.runtimeBridge.reconcilePolledAvailability({
         localModelAvailable: params.localModelAvailable,
         activeLocalModelId: params.activeLocalModelId,
@@ -240,6 +247,10 @@ export function startOmlxAvailabilitySync(
         pollStartedLocalGeneration: params.pollStartedLocalGeneration,
         pollStartedAtMs: params.pollStartedAtMs,
         observedAtMs: nowMs(),
+        ...(params.pollStartedMonotonicMs !== undefined
+          ? { pollStartedMonotonicMs: params.pollStartedMonotonicMs }
+          : {}),
+        ...(observedMonotonicMs !== undefined ? { observedMonotonicMs } : {}),
         hasSyncedOnce: priorSyncedOnce,
         writeAvailability: publishInternalAvailability,
       });
@@ -272,6 +283,7 @@ export function startOmlxAvailabilitySync(
     pollStartedArbiterGeneration: number,
     pollStartedLocalGeneration: number,
     pollStartedAtMs: number,
+    pollStartedMonotonicMs?: number,
   ): LocalRuntimeAvailabilitySnapshot => {
     const current = options.runtimeBridge.getAvailability();
     if (!hasExternalRetrievalBytes && current.activeLocalModelBytes > 0) {
@@ -290,6 +302,9 @@ export function startOmlxAvailabilitySync(
       pollStartedArbiterGeneration,
       pollStartedLocalGeneration,
       pollStartedAtMs,
+      ...(pollStartedMonotonicMs !== undefined
+        ? { pollStartedMonotonicMs }
+        : {}),
     });
   };
 
@@ -307,6 +322,7 @@ export function startOmlxAvailabilitySync(
           attempt += 1
         ) {
           const pollStartedAtMs = nowMs();
+          const pollStartedMonotonicMs = readMonotonicNowMs();
           const ordering =
             typeof options.runtimeBridge.getAvailabilityOrdering === "function"
               ? options.runtimeBridge.getAvailabilityOrdering()
@@ -335,6 +351,7 @@ export function startOmlxAvailabilitySync(
               ordering.arbiterGeneration,
               ordering.localModelGeneration,
               pollStartedAtMs,
+              pollStartedMonotonicMs,
             );
           }
 
@@ -365,6 +382,7 @@ export function startOmlxAvailabilitySync(
               ordering.arbiterGeneration,
               ordering.localModelGeneration,
               pollStartedAtMs,
+              pollStartedMonotonicMs,
             );
           }
           if (
@@ -403,6 +421,9 @@ export function startOmlxAvailabilitySync(
             pollStartedArbiterGeneration: ordering.arbiterGeneration,
             pollStartedLocalGeneration: ordering.localModelGeneration,
             pollStartedAtMs,
+            ...(pollStartedMonotonicMs !== undefined
+              ? { pollStartedMonotonicMs }
+              : {}),
           });
         }
         return options.runtimeBridge.getAvailability();
