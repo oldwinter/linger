@@ -831,8 +831,11 @@ describe("Live Panels & Interactive Pages (T09)", () => {
     expect(sanitizeSharedLivePanelUrl("javascript:alert(1)")).toBe("");
     expect(sanitizeSharedLivePanelUrl("//evil.example/x")).toBe("");
     expect(sanitizeSharedLivePanelUrl("https://garden.example/s/panel/1")).toBe(
-      "https://garden.example/s/panel/1",
+      "",
     );
+    expect(
+      sanitizeSharedLivePanelUrl(`${window.location.origin}/s/panel/1`),
+    ).toBe(`${window.location.origin}/s/panel/1`);
     expect(
       buildSharedLivePanelUrl({
         id: "sh_ok",
@@ -915,7 +918,7 @@ describe("Live Panels & Interactive Pages (T09)", () => {
               created_at: "2026-12-15T09:00:00Z",
               id: "sh_once",
               share_token: "tok_once",
-              share_url: "https://garden.example/s/panel/tok_once",
+              share_url: "/s/panel/tok_once",
               title: habitWidget.title,
               updated_at: "2026-12-15T09:00:00Z",
             },
@@ -1137,7 +1140,7 @@ describe("Live Panels & Interactive Pages (T09)", () => {
       "",
     );
     expect(sanitizeSharedLivePanelUrl("https://garden.example/s/panel/2")).toBe(
-      "https://garden.example/s/panel/2",
+      "",
     );
     expect(sanitizeSharedLivePanelUrl("/s/panel/tok_ok")).toContain(
       "/s/panel/tok_ok",

@@ -15,8 +15,10 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { downloadLocalGardenBundle } from "@/features/companion/companion-garden-export";
+import { companionGardenUrlMessages as urlM } from "@/features/companion/companion-garden-url.messages";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { wikiGardenShareMessages as shareM } from "@/features/wiki/wiki-share-url.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
@@ -24,6 +26,10 @@ import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { formatDateTime } from "@/lib/date-format";
+import {
+  isRejectedUrlInput,
+  sanitizeCompanionPublicUrl,
+} from "@/lib/garden-payload-guards";
 
 import {
   LIVE_PANEL_DANGER_ALERT_CLASS,
@@ -168,7 +174,10 @@ function LivePanelShareDialogContent({
           slug: outcome.data.share.companion_slug || targetWidgetId,
           title: outcome.data.share.title,
           local_only: true,
-          public_url: outcome.data.share.companion_public_url || "",
+          public_url:
+            sanitizeCompanionPublicUrl(
+              outcome.data.share.companion_public_url,
+            ) ?? "",
           page_count: 1,
           bundle_sha256: outcome.data.companion_files[0]?.sha256 || "",
           csp_policy:
@@ -239,13 +248,14 @@ function LivePanelShareDialogContent({
   }
 
   async function copyUrl(id: string, url: string) {
-    if (!url) return;
+    const safeUrl = sanitizeSharedLivePanelUrl(url);
+    if (!safeUrl) return;
     const reqScope = scopeKey;
     try {
       if (!navigator.clipboard?.writeText) {
         throw new Error("Clipboard unavailable");
       }
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(safeUrl);
       if (activeScopeRef.current !== reqScope) return;
       setErrorMessage(null);
       setCopiedId(id);
@@ -270,9 +280,16 @@ function LivePanelShareDialogContent({
       )
     : [];
   const freshUrl = freshShare ? buildSharedLivePanelUrl(freshShare) : "";
-  const freshCompanionUrl = sanitizeSharedLivePanelUrl(
-    freshShare?.companion_public_url,
-  );
+  const hasRejectedShareUrl = freshShare
+    ? isRejectedUrlInput(freshShare.share_url, freshUrl || null) ||
+      (!freshUrl && isRejectedUrlInput(freshShare.share_token, null))
+    : false;
+  const freshCompanionUrl = freshShare
+    ? sanitizeCompanionPublicUrl(freshShare.companion_public_url)
+    : null;
+  const hasRejectedCompanionUrl = freshShare
+    ? isRejectedUrlInput(freshShare.companion_public_url, freshCompanionUrl)
+    : false;
 
   return (
     <ModalDialog
@@ -443,7 +460,11 @@ function LivePanelShareDialogContent({
           </p>
         ) : null}
 
-        {freshShare && freshUrl ? (
+        {freshShare &&
+        (freshUrl ||
+          hasRejectedShareUrl ||
+          freshCompanionUrl ||
+          hasRejectedCompanionUrl) ? (
           <div
             className="space-y-2 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) p-3 text-(--app-status-success-text)"
             data-testid="live-panel-fresh-share-link"
@@ -452,31 +473,41 @@ function LivePanelShareDialogContent({
               <Icon icon={CheckmarkCircle02Icon} size={14} />
               <span>{freshShare.title}</span>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="min-w-0 flex-1 truncate rounded-md bg-background/80 px-2 py-1 font-mono text-[11px] text-foreground">
-                {freshUrl}
-              </code>
-              <Button
-                onClick={() => void copyUrl(freshShare.id, freshUrl)}
-                size="compact"
-                tone="secondary"
-                type="button"
+            {freshUrl ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="min-w-0 flex-1 truncate rounded-md bg-background/80 px-2 py-1 font-mono text-[11px] text-foreground">
+                  {freshUrl}
+                </code>
+                <Button
+                  onClick={() => void copyUrl(freshShare.id, freshUrl)}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={Copy01Icon} size={12} />
+                  {copiedId === freshShare.id
+                    ? t(m.shareCopied)
+                    : t(m.shareCopyLink)}
+                </Button>
+                <a
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-app-hover"
+                  href={freshUrl}
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  <Icon icon={LinkSquare02Icon} size={12} />
+                  {t(m.shareOpenLink)}
+                </a>
+              </div>
+            ) : hasRejectedShareUrl ? (
+              <p
+                className={LIVE_PANEL_DANGER_ALERT_CLASS}
+                data-testid="live-panel-unsafe-share-url-notice"
+                role="alert"
               >
-                <Icon icon={Copy01Icon} size={12} />
-                {copiedId === freshShare.id
-                  ? t(m.shareCopied)
-                  : t(m.shareCopyLink)}
-              </Button>
-              <a
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-app-hover"
-                href={freshUrl}
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                <Icon icon={LinkSquare02Icon} size={12} />
-                {t(m.shareOpenLink)}
-              </a>
-            </div>
+                {t(shareM.unsafeSharePathNotice)}
+              </p>
+            ) : null}
             {freshCompanionUrl ? (
               <div className="flex items-center gap-2 text-[11px]">
                 <a
@@ -489,6 +520,14 @@ function LivePanelShareDialogContent({
                   {t(m.shareOpenCompanion)}: {freshCompanionUrl}
                 </a>
               </div>
+            ) : hasRejectedCompanionUrl ? (
+              <p
+                className={LIVE_PANEL_DANGER_ALERT_CLASS}
+                data-testid="live-panel-unsafe-companion-url-notice"
+                role="alert"
+              >
+                {t(urlM.unsafePublicUrlNotice)}
+              </p>
             ) : null}
           </div>
         ) : null}
