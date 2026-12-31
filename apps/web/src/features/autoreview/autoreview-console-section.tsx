@@ -4,21 +4,14 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
-import {
-  TeamHubError,
-  TeamHubTransportError,
-} from "@/features/teamhub/teamhub-error";
-import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
@@ -27,12 +20,18 @@ import {
   type AutoReviewClient,
   type AutoReviewEvaluateResponse,
   type AutoReviewOverviewResponse,
-  createAutoReviewClient,
-  normalizeAutoReviewOverview,
 } from "./api";
 import { formatAutoreviewCategoryLabel } from "./autoreview-category-label";
 import { autoreviewMessages as m } from "./autoreview.messages";
 import { OutboundBreakerAlertBanner } from "./outbound-breaker-alert-banner";
+import {
+  type AutoreviewScope,
+  formatAutoReviewError,
+  useAutoreviewOverview,
+  useAutoreviewScope,
+  useResetOutboundBreaker,
+  useSaveAutoreviewConfig,
+} from "./queries";
 
 const SURFACE_OPTIONS = [
   { id: "all", label: m.ruleSurfaceAll },
@@ -60,53 +59,17 @@ function boundaryLabel(
   }
 }
 
-function formatAutoReviewError(err: unknown, t: Translate): string {
-  if (err instanceof TeamHubTransportError) {
-    return t(m.errorNetworkUnreachable);
-  }
-  if (err instanceof TeamHubError) {
-    switch (err.code) {
-      case "AUTOREVIEW_EVALUATE_FAILED":
-        return t(m.errorEvaluateFailed);
-      case "AUTOREVIEW_DAEMON_SYNC_FAILED":
-        return t(m.errorConfigSyncFailed);
-      case "AUTOREVIEW_RULE_SAVE_FAILED":
-        return t(m.errorRuleSaveFailed);
-      case "AUTOREVIEW_RULE_DELETE_FAILED":
-        return t(m.errorRuleDeleteFailed);
-      case "AUTOREVIEW_NON_LOOPBACK_ENDPOINT":
-        return t(m.errorNonLoopbackEndpoint);
-      case "AUTOREVIEW_INVALID":
-      case "INVALID_REQUEST":
-        return t(m.errorInvalidRequest);
-      case "POLICY_LOCKED":
-      case "AUTOREVIEW_POLICY_LOCKED":
-      case "ENTERPRISE_POLICY_LOCKED":
-        return t(m.errorPolicyLocked);
-      case "LOCAL_COMPUTER_OFFLINE":
-        return t(m.errorComputerOffline);
-      case "LOCAL_AI_CONTROL_UNSUPPORTED":
-        return t(m.errorUnsupported);
-      case "LOCAL_AI_CONTROL_TIMEOUT":
-      case "LOCAL_AI_CONTROL_EXPIRED":
-        return t(m.errorTimeout);
-      case "FORBIDDEN":
-        return t(m.errorForbidden);
-      case "SERVICE_UNAVAILABLE":
-      case "BAD_GATEWAY":
-        return t(m.errorEvaluateFailed);
-      default:
-        return err.message || t(m.errorGeneric);
-    }
-  }
-  return errorMessage(err) || t(m.errorGeneric);
-}
-
 export interface AutoreviewConsoleSectionProps {
   readonly tenantId: string;
   readonly computerId: string;
   /** Optional typed client override for unit tests. */
   readonly client?: AutoReviewClient;
+  /**
+   * Controls whether the inline outbound breaker alert banner renders inside
+   * this console. Hosts that hoist the banner above a collapsible fold pass
+   * `false` to prevent duplicate banners.
+   */
+  readonly showBreakerAlerts?: boolean;
 }
 
 /**
@@ -118,52 +81,65 @@ const WRAPPABLE_STATUS_PILL_CLASSES =
   "[&>.town-badge]:h-auto! [&>.town-badge]:min-h-[22px]! [&>.town-badge]:min-w-0! [&>.town-badge]:max-w-full! [&>.town-badge]:shrink! [&>.town-badge]:py-0.5! [&>.town-badge]:whitespace-normal! [&>.town-badge]:break-words!";
 
 export function AutoreviewConsoleSection(props: AutoreviewConsoleSectionProps) {
+  const scope = useAutoreviewScope(
+    props.tenantId,
+    props.computerId,
+    props.client,
+  );
   return (
     <AutoreviewConsoleSectionBody
-      key={`${props.tenantId}:${props.computerId}`}
-      {...props}
+      computerId={props.computerId}
+      key={scope.scopeKey}
+      scope={scope}
+      showBreakerAlerts={props.showBreakerAlerts}
+      tenantId={props.tenantId}
     />
   );
 }
 
+interface BreakerConfigEdits {
+  readonly consec?: string;
+  readonly rph?: string;
+  readonly rpm?: string;
+}
+
+interface AutoreviewConsoleSectionBodyProps {
+  readonly tenantId: string;
+  readonly computerId: string;
+  readonly scope: AutoreviewScope;
+  readonly showBreakerAlerts?: boolean;
+}
+
 function AutoreviewConsoleSectionBody({
-  client: clientOverride,
   computerId,
+  scope,
+  showBreakerAlerts = true,
   tenantId,
-}: AutoreviewConsoleSectionProps) {
+}: AutoreviewConsoleSectionBodyProps) {
   const t = useT();
   const queryClient = useQueryClient();
-  const teamHubRuntime = useOptionalTeamHubRuntime();
-
-  const client = useMemo(() => {
-    if (clientOverride) return clientOverride;
-    if (!teamHubRuntime || !tenantId || !computerId) return null;
-    return createAutoReviewClient(teamHubRuntime.client, tenantId, computerId);
-  }, [clientOverride, computerId, teamHubRuntime, tenantId]);
-
-  const queryKey = useMemo(
-    () => ["autoreview", "overview", tenantId, computerId] as const,
-    [computerId, tenantId],
+  const { client, queryKey, sourceId } = scope;
+  const { overview, query: overviewQuery } = useAutoreviewOverview(
+    client,
+    tenantId,
+    computerId,
+    sourceId,
   );
 
-  const overviewQuery = useQuery({
-    enabled: Boolean(client),
-    queryFn: () => client!.getOverview(),
-    queryKey,
-    retry: false,
-  });
-
-  const overview = useMemo(
-    () =>
-      overviewQuery.data
-        ? normalizeAutoReviewOverview(overviewQuery.data)
-        : undefined,
-    [overviewQuery.data],
+  const serverRpm = String(
+    overview?.config?.circuit_breaker?.max_requests_per_minute ?? 15,
   );
+  const serverRph = String(
+    overview?.config?.circuit_breaker?.max_requests_per_hour ?? 80,
+  );
+  const serverConsec = String(
+    overview?.config?.circuit_breaker?.consecutive_error_threshold ?? 3,
+  );
+  const [configEdits, setConfigEdits] = useState<BreakerConfigEdits>({});
+  const rpmDraft = configEdits.rpm ?? serverRpm;
+  const rphDraft = configEdits.rph ?? serverRph;
+  const consecDraft = configEdits.consec ?? serverConsec;
 
-  const [rpmDraft, setRpmDraft] = useState("15");
-  const [rphDraft, setRphDraft] = useState("80");
-  const [consecDraft, setConsecDraft] = useState("3");
   const [ruleInstruction, setRuleInstruction] = useState("");
   const [ruleAction, setRuleAction] = useState<
     "ask_first" | "allow_automatically"
@@ -171,37 +147,79 @@ function AutoreviewConsoleSectionBody({
   const [ruleSurface, setRuleSurface] = useState<string>("all");
   const [ruleDomain, setRuleDomain] = useState("");
   const [dryRunInput, setDryRunInput] = useState("");
+  const [dryRunPending, setDryRunPending] = useState(false);
   const [dryRunResult, setDryRunResult] =
     useState<AutoReviewEvaluateResponse | null>(null);
   const [dryRunError, setDryRunError] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [resetBreakerError, setResetBreakerError] = useState<string | null>(
-    null,
-  );
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!overview) return;
-    const breaker = overview.config?.circuit_breaker;
-    setRpmDraft(String(breaker?.max_requests_per_minute ?? 15));
-    setRphDraft(String(breaker?.max_requests_per_hour ?? 80));
-    setConsecDraft(String(breaker?.consecutive_error_threshold ?? 3));
-  }, [overview]);
+  const mountedRef = useRef(true);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  const saveConfigPendingRef = useRef(false);
   const upsertRulePendingRef = useRef(false);
   const deleteRulePendingRef = useRef(false);
-  const resetBreakerPendingRef = useRef(false);
-  const resetBreakerRemainingRef = useRef(0);
   const revokeAutonomyPendingRef = useRef(false);
   const dryRunPendingRef = useRef(false);
 
-  const saveConfigMutation = useMutation({
-    mutationFn: () => {
-      const rpm = Math.max(1, Number.parseInt(rpmDraft, 10) || 15);
-      const rph = Math.max(rpm, Number.parseInt(rphDraft, 10) || 80);
-      const consec = Math.max(1, Number.parseInt(consecDraft, 10) || 3);
-      return client!.updateConfig({
+  const clearFeedbackNotice = useCallback(() => {
+    setFeedbackNotice(null);
+  }, []);
+
+  const breakerReset = useResetOutboundBreaker({
+    alerts: overview?.circuit_breaker_alerts,
+    client,
+    computerId,
+    onResetError: clearFeedbackNotice,
+    onSuccessNotice: setFeedbackNotice,
+    sourceId,
+    tenantId,
+  });
+
+  const configSave = useSaveAutoreviewConfig({
+    client,
+    computerId,
+    sourceId,
+    tenantId,
+  });
+
+  function handleSaveConfig() {
+    if (!client || configSave.isSaving) return;
+    const submitted: BreakerConfigEdits = {
+      consec: configEdits.consec,
+      rph: configEdits.rph,
+      rpm: configEdits.rpm,
+    };
+    const rpm = Math.max(1, Number.parseInt(rpmDraft, 10) || 15);
+    const rph = Math.max(rpm, Number.parseInt(rphDraft, 10) || 80);
+    const consec = Math.max(1, Number.parseInt(consecDraft, 10) || 3);
+
+    configSave.saveConfig({
+      onError: (message) => {
+        setFeedbackNotice(null);
+        setFeedbackError(message);
+      },
+      onSuccess: () => {
+        setConfigEdits((prev) => ({
+          ...(prev.rpm !== undefined && prev.rpm !== submitted.rpm
+            ? { rpm: prev.rpm }
+            : {}),
+          ...(prev.rph !== undefined && prev.rph !== submitted.rph
+            ? { rph: prev.rph }
+            : {}),
+          ...(prev.consec !== undefined && prev.consec !== submitted.consec
+            ? { consec: prev.consec }
+            : {}),
+        }));
+        setFeedbackError(null);
+        setFeedbackNotice(t(m.configSavedNotice));
+      },
+      patch: {
         circuit_breaker: {
           consecutive_error_threshold: consec,
           enabled: true,
@@ -209,21 +227,9 @@ function AutoreviewConsoleSectionBody({
           max_requests_per_minute: rpm,
         },
         enabled: true,
-      });
-    },
-    onError: (err) => {
-      setFeedbackNotice(null);
-      setFeedbackError(formatAutoReviewError(err, t));
-    },
-    onSettled: () => {
-      saveConfigPendingRef.current = false;
-    },
-    onSuccess: (next) => {
-      queryClient.setQueryData(queryKey, next);
-      setFeedbackError(null);
-      setFeedbackNotice(t(m.configSavedNotice));
-    },
-  });
+      },
+    });
+  }
 
   const upsertRuleMutation = useMutation({
     mutationFn: () =>
@@ -264,31 +270,6 @@ function AutoreviewConsoleSectionBody({
     },
   });
 
-  const resetBreakerMutation = useMutation({
-    mutationFn: (target?: string) => client!.resetBreaker(target),
-    onMutate: () => {
-      setResetBreakerError(null);
-    },
-    onError: (err) => {
-      setFeedbackNotice(null);
-      setResetBreakerError(formatAutoReviewError(err, t));
-    },
-    onSettled: () => {
-      resetBreakerRemainingRef.current = Math.max(
-        0,
-        resetBreakerRemainingRef.current - 1,
-      );
-      if (resetBreakerRemainingRef.current === 0) {
-        resetBreakerPendingRef.current = false;
-      }
-    },
-    onSuccess: (_res, target) => {
-      setResetBreakerError(null);
-      setFeedbackNotice(t(m.breakerResetNotice, { target: target || "*" }));
-      void queryClient.invalidateQueries({ queryKey });
-    },
-  });
-
   const revokeAutonomyMutation = useMutation({
     mutationFn: (category: string) => client!.revokeAutonomy(category),
     onError: (err) => {
@@ -304,43 +285,59 @@ function AutoreviewConsoleSectionBody({
     },
   });
 
-  const dryRunMutation = useMutation({
-    mutationFn: () => {
-      const trimmed = dryRunInput.trim();
-      const isUrl = /^https?:\/\//i.test(trimmed);
-      return client!.evaluateDryRun(
-        isUrl
-          ? {
-              surface: "browser",
-              target_url: trimmed,
-              tool: "mcp__browser__browser_navigate",
-            }
-          : {
-              command: trimmed,
-              surface: "shell",
-              tool: "Bash",
-            },
-      );
-    },
-    onError: (err) => {
-      setDryRunResult(null);
-      setDryRunError(formatAutoReviewError(err, t));
-    },
-    onMutate: () => {
-      setDryRunError(null);
-    },
-    onSettled: () => {
-      dryRunPendingRef.current = false;
-    },
-    onSuccess: (res) => {
-      setDryRunError(null);
-      setDryRunResult(res);
-    },
-  });
+  function handleRunDryRun() {
+    if (
+      !client ||
+      !overview?.online ||
+      !dryRunInput.trim() ||
+      dryRunPendingRef.current ||
+      dryRunPending
+    ) {
+      return;
+    }
+    const trimmed = dryRunInput.trim();
+    const isUrl = /^https?:\/\//i.test(trimmed);
+    dryRunPendingRef.current = true;
+    setDryRunPending(true);
+    setDryRunError(null);
+
+    void (async () => {
+      try {
+        const res = await client.evaluateDryRun(
+          isUrl
+            ? {
+                surface: "browser",
+                target_url: trimmed,
+                tool: "mcp__browser__browser_navigate",
+              }
+            : {
+                command: trimmed,
+                surface: "shell",
+                tool: "Bash",
+              },
+        );
+        if (mountedRef.current) {
+          setDryRunError(null);
+          setDryRunResult(res);
+        }
+      } catch (err: unknown) {
+        if (mountedRef.current) {
+          setDryRunResult(null);
+          setDryRunError(formatAutoReviewError(err, t, "dry_run"));
+        }
+      } finally {
+        dryRunPendingRef.current = false;
+        if (mountedRef.current) {
+          setDryRunPending(false);
+        }
+      }
+    })();
+  }
 
   if (!client) return null;
 
-  if (overviewQuery.isError) {
+  if (overviewQuery.isError && !overview) {
+    if (!showBreakerAlerts) return null;
     return (
       <section
         aria-label={t(m.sectionTitle)}
@@ -478,45 +475,19 @@ function AutoreviewConsoleSectionBody({
         </div>
       ) : null}
 
-      <OutboundBreakerAlertBanner
-        alerts={circuitBreakerAlerts}
-        isResetting={resetBreakerMutation.isPending}
-        resetError={resetBreakerError}
-        onResetAll={(targets) => {
-          if (
-            targets.length === 0 ||
-            resetBreakerPendingRef.current ||
-            resetBreakerMutation.isPending
-          ) {
-            return;
-          }
-          resetBreakerPendingRef.current = true;
-          resetBreakerRemainingRef.current = targets.length;
-          void (async () => {
-            try {
-              for (const target of targets) {
-                await resetBreakerMutation.mutateAsync(target);
-              }
-            } catch {
-              // The mutation renders the localized failure inline.
-            } finally {
-              resetBreakerRemainingRef.current = 0;
-              resetBreakerPendingRef.current = false;
-            }
-          })();
-        }}
-        onResetTarget={(target) => {
-          if (
-            resetBreakerPendingRef.current ||
-            resetBreakerMutation.isPending
-          ) {
-            return;
-          }
-          resetBreakerPendingRef.current = true;
-          resetBreakerRemainingRef.current = 1;
-          resetBreakerMutation.mutate(target);
-        }}
-      />
+      {showBreakerAlerts ? (
+        <OutboundBreakerAlertBanner
+          alerts={circuitBreakerAlerts}
+          isResetting={breakerReset.isResetting}
+          onResetAll={breakerReset.resetAll}
+          onResetTarget={breakerReset.resetTarget}
+          resetError={breakerReset.resetError}
+        />
+      ) : null}
+
+      {showBreakerAlerts && overviewQuery.isError ? (
+        <FormFeedback tone="danger">{t(m.loadFailed)}</FormFeedback>
+      ) : null}
 
       {feedbackError ? (
         <FormFeedback tone="danger">{feedbackError}</FormFeedback>
@@ -542,7 +513,10 @@ function AutoreviewConsoleSectionBody({
               className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink tabular-nums"
               max={entLock.max_outbound_requests_per_minute || 600}
               min={1}
-              onChange={(event) => setRpmDraft(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                setConfigEdits((prev) => ({ ...prev, rpm: value }));
+              }}
               type="number"
               value={rpmDraft}
             />
@@ -553,7 +527,10 @@ function AutoreviewConsoleSectionBody({
               className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink tabular-nums"
               max={entLock.max_outbound_requests_per_hour || 10000}
               min={1}
-              onChange={(event) => setRphDraft(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                setConfigEdits((prev) => ({ ...prev, rph: value }));
+              }}
               type="number"
               value={rphDraft}
             />
@@ -564,7 +541,10 @@ function AutoreviewConsoleSectionBody({
               className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-app-ink tabular-nums"
               max={entLock.max_consecutive_errors || 20}
               min={1}
-              onChange={(event) => setConsecDraft(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                setConfigEdits((prev) => ({ ...prev, consec: value }));
+              }}
               type="number"
               value={consecDraft}
             />
@@ -574,17 +554,8 @@ function AutoreviewConsoleSectionBody({
           <Button
             data-testid="autoreview-save-config-button"
             data-voice-risk="confirm"
-            disabled={saveConfigMutation.isPending}
-            onClick={() => {
-              if (
-                saveConfigPendingRef.current ||
-                saveConfigMutation.isPending
-              ) {
-                return;
-              }
-              saveConfigPendingRef.current = true;
-              saveConfigMutation.mutate();
-            }}
+            disabled={configSave.isSaving}
+            onClick={handleSaveConfig}
             size="compact"
             tone="secondary"
           >
@@ -880,23 +851,8 @@ function AutoreviewConsoleSectionBody({
           />
           <Button
             data-testid="autoreview-dry-run-button"
-            disabled={
-              !overview.online ||
-              !dryRunInput.trim() ||
-              dryRunMutation.isPending
-            }
-            onClick={() => {
-              if (
-                !overview.online ||
-                !dryRunInput.trim() ||
-                dryRunPendingRef.current ||
-                dryRunMutation.isPending
-              ) {
-                return;
-              }
-              dryRunPendingRef.current = true;
-              dryRunMutation.mutate();
-            }}
+            disabled={!overview.online || !dryRunInput.trim() || dryRunPending}
+            onClick={handleRunDryRun}
             size="compact"
             tone="secondary"
           >
