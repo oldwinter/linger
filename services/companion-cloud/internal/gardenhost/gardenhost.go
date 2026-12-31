@@ -577,23 +577,32 @@ func (s *Service) SwitchVersion(ctx context.Context, userID, rawSlug, version st
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		var gardenID string
-		if err := tx.QueryRow(ctx, `SELECT id FROM gardens WHERE slug = ? AND user_id = ?`, slug, userID).Scan(&gardenID); err != nil {
+		if err := tx.QueryRow(ctx,
+			`SELECT id FROM gardens WHERE slug = ? AND user_id = ?`+tx.ForUpdateSuffix(),
+			slug, userID,
+		).Scan(&gardenID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrGardenNotFound
 			}
 			return err
 		}
 		var totalBytes int64
-		if err := tx.QueryRow(ctx, `SELECT total_bytes FROM garden_releases WHERE garden_id = ? AND version = ?`, gardenID, version).Scan(&totalBytes); err != nil {
+		if err := tx.QueryRow(ctx,
+			`SELECT total_bytes FROM garden_releases WHERE garden_id = ? AND version = ?`,
+			gardenID, version,
+		).Scan(&totalBytes); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrReleaseNotFound
 			}
 			return err
 		}
 		_, err := tx.Exec(ctx,
-			`UPDATE gardens SET active_version = ?, status = 'published', total_bytes = ?, updated_at = ? WHERE id = ?`,
-			version, totalBytes, nowStr, gardenID,
+			`UPDATE gardens SET active_version = ?, status = 'published', total_bytes = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+			version, totalBytes, nowStr, gardenID, userID,
 		)
 		return err
 	})
@@ -611,23 +620,28 @@ func (s *Service) Unpublish(ctx context.Context, userID, rawSlug string) error {
 		return err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.Exec(ctx,
-		`UPDATE gardens
-		 SET status = 'unpublished', active_version = '', updated_at = ?
-		 WHERE slug = ? AND user_id = ?`,
-		nowStr, slug, userID,
-	)
-	if err != nil {
+	return s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
+		var gardenID string
+		if err := tx.QueryRow(ctx,
+			`SELECT id FROM gardens WHERE slug = ? AND user_id = ?`+tx.ForUpdateSuffix(),
+			slug, userID,
+		).Scan(&gardenID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrGardenNotFound
+			}
+			return err
+		}
+		_, err := tx.Exec(ctx,
+			`UPDATE gardens
+			 SET status = 'unpublished', active_version = '', updated_at = ?
+			 WHERE id = ? AND user_id = ?`,
+			nowStr, gardenID, userID,
+		)
 		return err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return ErrGardenNotFound
-	}
-	return nil
+	})
 }
 
 // BindCustomDomain attaches a custom domain to slug and generates a DNS TXT
@@ -654,8 +668,14 @@ func (s *Service) BindCustomDomain(ctx context.Context, userID, userPlan, rawSlu
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		var gardenID string
-		if err := tx.QueryRow(ctx, `SELECT id FROM gardens WHERE slug = ? AND user_id = ?`, slug, userID).Scan(&gardenID); err != nil {
+		if err := tx.QueryRow(ctx,
+			`SELECT id FROM gardens WHERE slug = ? AND user_id = ?`+tx.ForUpdateSuffix(),
+			slug, userID,
+		).Scan(&gardenID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrGardenNotFound
 			}
@@ -677,8 +697,8 @@ func (s *Service) BindCustomDomain(ctx context.Context, userID, userPlan, rawSlu
 		_, err = tx.Exec(ctx,
 			`UPDATE gardens
 			 SET custom_domain = ?, domain_verify_token = ?, domain_verified_at = NULL, updated_at = ?
-			 WHERE id = ?`,
-			domain, verifyVal, nowStr, gardenID,
+			 WHERE id = ? AND user_id = ?`,
+			domain, verifyVal, nowStr, gardenID, userID,
 		)
 		return err
 	})
@@ -749,17 +769,60 @@ func (s *Service) VerifyCustomDomain(ctx context.Context, userID, rawSlug string
 
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
-		var otherVerifiedID string
-		qErr := tx.QueryRow(ctx,
-			`SELECT id FROM gardens WHERE custom_domain = ? AND domain_verified_at IS NOT NULL AND id != ?`,
-			domain.String, gardenID,
-		).Scan(&otherVerifiedID)
-		if qErr == nil {
-			return ErrDomainTaken
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
 		}
-		if !errors.Is(qErr, sql.ErrNoRows) {
-			return qErr
+		// Lock the target garden and any gardens claiming this custom domain
+		// in ascending id order (users -> gardens by id) to prevent deadlocks
+		// with concurrent VerifyCustomDomain, Publish, SwitchVersion, or
+		// BindCustomDomain transactions.
+		rows, err := tx.Query(ctx,
+			`SELECT id, user_id, custom_domain, domain_verify_token, domain_verified_at
+			 FROM gardens
+			 WHERE id = ? OR custom_domain = ?
+			 ORDER BY id`+tx.ForUpdateSuffix(),
+			gardenID, domain.String,
+		)
+		if err != nil {
+			return err
 		}
+		type lockedGarden struct {
+			id           string
+			userID       string
+			customDomain sql.NullString
+			verifyToken  string
+			verifiedAt   sql.NullString
+		}
+		var locked []lockedGarden
+		for rows.Next() {
+			var row lockedGarden
+			if scanErr := rows.Scan(&row.id, &row.userID, &row.customDomain, &row.verifyToken, &row.verifiedAt); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			locked = append(locked, row)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return rowsErr
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return closeErr
+		}
+
+		selfValid := false
+		for _, row := range locked {
+			if row.id != gardenID && row.customDomain.Valid && row.customDomain.String == domain.String && row.verifiedAt.Valid && row.verifiedAt.String != "" {
+				return ErrDomainTaken
+			}
+			if row.id == gardenID && row.userID == userID && row.customDomain.Valid && row.customDomain.String == domain.String && row.verifyToken == token {
+				selfValid = true
+			}
+		}
+		if !selfValid {
+			return ErrDomainNotConfigured
+		}
+
 		// Evict any competing unverified claims for this domain once ownership
 		// has been cryptographically proven via DNS TXT.
 		if _, err := tx.Exec(ctx,
@@ -1128,7 +1191,7 @@ func (s *Service) writeGardenError(w http.ResponseWriter, err error) {
 	}
 }
 
-// lockUserForQuotaTx serializes per-user garden creation and storage quota
+// lockUserForQuotaTx serializes per-user garden mutations and storage quota
 // checks across concurrent writers. Callers always acquire users before
 // gardens and garden_releases to match companion-cloud's global lock order.
 func lockUserForQuotaTx(ctx context.Context, tx *storage.Tx, userID string) error {

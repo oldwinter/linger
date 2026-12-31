@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
+
+const maxPutDirRaceAttempts = 64
 
 // ErrBlobNotFound is returned when an object key does not exist in a BlobStore.
 var ErrBlobNotFound = errors.New("blob not found")
@@ -152,22 +156,61 @@ func (s *LocalBlobStore) Put(ctx context.Context, key string, data []byte) error
 	}
 	defer root.Close()
 
-	if err := ensureNoSymlinkPath(root, clean, true); err != nil {
-		return err
-	}
 	parentSlash := path.Dir(clean)
+	maxAttempts := 1
+	if parentSlash != "." {
+		maxAttempts = maxPutDirRaceAttempts
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		retryable, err := putBlobAttempt(root, clean, parentSlash, data)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxAttempts-1 {
+			return err
+		}
+		runtime.Gosched()
+	}
+	return lastErr
+}
+
+func putBlobAttempt(root *os.Root, clean, parentSlash string, data []byte) (bool, error) {
+	if err := ensureNoSymlinkPath(root, clean, true); err != nil {
+		return false, err
+	}
 	if parentSlash != "." {
 		if err := root.MkdirAll(filepath.FromSlash(parentSlash), 0o750); err != nil {
-			return fmt.Errorf("create blob directory: %w", err)
+			if errors.Is(err, fs.ErrNotExist) {
+				return true, fmt.Errorf("create blob directory: %w", err)
+			}
+			if errors.Is(err, fs.ErrExist) {
+				// os.Root.MkdirAll can return EEXIST when a concurrent Delete
+				// prunes the leaf directory between mkdirat and modeAt. Re-run
+				// symlink/type validation so real file or symlink conflicts
+				// fail closed while transient prune races retry cleanly.
+				if checkErr := ensureNoSymlinkPath(root, clean, true); checkErr != nil {
+					return false, checkErr
+				}
+				return true, fmt.Errorf("create blob directory: %w", err)
+			}
+			return false, fmt.Errorf("create blob directory: %w", err)
 		}
 		if err := ensureNoSymlinkPath(root, clean, true); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	tmp, tmpRel, err := openExclusiveTempFile(root, parentSlash)
 	if err != nil {
-		return err
+		if parentSlash != "." && errors.Is(err, fs.ErrNotExist) {
+			return true, err
+		}
+		return false, err
 	}
 	cleanup := true
 	defer func() {
@@ -178,23 +221,26 @@ func (s *LocalBlobStore) Put(ctx context.Context, key string, data []byte) error
 
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("write temp blob: %w", err)
+		return false, fmt.Errorf("write temp blob: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("sync temp blob: %w", err)
+		return false, fmt.Errorf("sync temp blob: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp blob: %w", err)
+		return false, fmt.Errorf("close temp blob: %w", err)
 	}
 	if err := ensureNoSymlinkPath(root, clean, true); err != nil {
-		return err
+		return false, err
 	}
 	if err := root.Rename(tmpRel, filepath.FromSlash(clean)); err != nil {
-		return fmt.Errorf("commit blob file: %w", err)
+		if parentSlash != "." && errors.Is(err, fs.ErrNotExist) {
+			return true, fmt.Errorf("commit blob file: %w", err)
+		}
+		return false, fmt.Errorf("commit blob file: %w", err)
 	}
 	cleanup = false
-	return nil
+	return false, nil
 }
 
 // Get reads the complete opaque byte slice for key.
@@ -284,7 +330,8 @@ func (s *LocalBlobStore) Exists(ctx context.Context, key string) (bool, error) {
 	return false, err
 }
 
-// Delete removes key if present. Missing keys are treated as no-ops.
+// Delete removes key if present and prunes now-empty ancestor directories
+// strictly within the blob store root. Missing keys are treated as no-ops.
 func (s *LocalBlobStore) Delete(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -302,10 +349,35 @@ func (s *LocalBlobStore) Delete(ctx context.Context, key string) error {
 	if err := ensureNoSymlinkPath(root, clean, true); err != nil {
 		return err
 	}
-	if err := root.Remove(filepath.FromSlash(clean)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(filepath.FromSlash(clean)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("delete blob: %w", err)
 	}
+	pruneEmptyParentDirs(root, clean)
 	return nil
+}
+
+// pruneEmptyParentDirs removes now-empty ancestor directories upward within
+// root without crossing the store root or unlinking files/symlinks.
+func pruneEmptyParentDirs(root *os.Root, cleanSlashKey string) {
+	for dir := path.Dir(cleanSlashKey); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
+		rel := filepath.FromSlash(dir)
+		info, err := root.Lstat(rel)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return
+		}
+		if err := root.Remove(rel); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return
+		}
+	}
 }
 
 // SanitizeObjectKey validates and normalizes a slash-separated object key.

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 )
 
 func TestP1_2_ZeroByteAndSmallBlobQuotaHardening(t *testing.T) {
@@ -265,6 +268,96 @@ func TestP1_2_ConcurrentZeroByteSmallAndNormalPutBlobStorm(t *testing.T) {
 		vaultFiles := countFilesUnder(t, filepath.Join(env.blobRoot, "sync-blobs", userStorageScope(reg.User.ID), vaultID))
 		if int32(rowCount) != okWrites.Load() || len(vaultFiles) != rowCount {
 			t.Fatalf("rows=%d files=%d okWrites=%d (must all match with 0 orphans)", rowCount, len(vaultFiles), okWrites.Load())
+		}
+	})
+}
+
+type cancelOnPutBlobStore struct {
+	storage.BlobStore
+	mu    sync.Mutex
+	onPut func(key string)
+}
+
+func (c *cancelOnPutBlobStore) Put(ctx context.Context, key string, data []byte) error {
+	if err := c.BlobStore.Put(ctx, key, data); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	cb := c.onPut
+	c.mu.Unlock()
+	if cb != nil {
+		cb(key)
+	}
+	return nil
+}
+
+func TestP1_2_SyncStoreFailedPutBlobPrunesEmptyPrefixDirs(t *testing.T) {
+	const quotaBytes int64 = 4096
+	forEachSyncBackend(t, quotaBytes, func(t *testing.T, env *syncTestEnv) {
+		ctx := context.Background()
+		reg, vaultID := registerUserAndVault(t, env, "p12_syncprune")
+
+		// Commit one live blob under prefix "aa".
+		liveData := bytes.Repeat([]byte("L"), 80)
+		if _, err := env.syncSvc.PutBlob(ctx, reg.User.ID, config.PlanFree, vaultID, "aa_live", liveData); err != nil {
+			t.Fatalf("put live blob: %v", err)
+		}
+
+		// Wrap BlobStore so Put writes the file + prefix dirs to disk, then cancels ctx
+		// before WithTx commits, deterministically driving cleanupUncommittedBlob -> Delete.
+		hooked := &cancelOnPutBlobStore{BlobStore: env.syncSvc.blobs}
+		env.syncSvc.blobs = hooked
+
+		for _, bid := range []string{"zz_fail_1", "yy_fail_2", "aa_fail_3"} {
+			attemptCtx, cancel := context.WithCancel(ctx)
+			var writtenKey string
+			hooked.mu.Lock()
+			hooked.onPut = func(key string) {
+				writtenKey = key
+				cancel()
+			}
+			hooked.mu.Unlock()
+			_, err := env.syncSvc.PutBlob(attemptCtx, reg.User.ID, config.PlanFree, vaultID, bid, bytes.Repeat([]byte("X"), 64))
+			cancel()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("PutBlob(%s) err = %v, want context.Canceled", bid, err)
+			}
+			if writtenKey == "" {
+				t.Fatalf("expected PutBlob(%s) to write attempt blob before rollback", bid)
+			}
+		}
+
+		vaultRoot := filepath.Join(env.blobRoot, "sync-blobs", userStorageScope(reg.User.ID), vaultID)
+		var emptyDirs []string
+		if err := filepath.WalkDir(vaultRoot, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if errors.Is(walkErr, os.ErrNotExist) {
+					return nil
+				}
+				return walkErr
+			}
+			if d.IsDir() {
+				entries, readErr := os.ReadDir(p)
+				if readErr != nil {
+					return readErr
+				}
+				if len(entries) == 0 {
+					rel, _ := filepath.Rel(vaultRoot, p)
+					emptyDirs = append(emptyDirs, filepath.ToSlash(rel))
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk vault root: %v", err)
+		}
+		if len(emptyDirs) != 0 {
+			t.Fatalf("failed PutBlob rollbacks leaked empty sync-blobs dirs: %v", emptyDirs)
+		}
+
+		// Verify live sibling blob in prefix "aa" is 100% intact.
+		got, err := env.syncSvc.GetBlob(ctx, reg.User.ID, vaultID, "aa_live")
+		if err != nil || !bytes.Equal(got, liveData) {
+			t.Fatalf("live sibling blob corrupted after sibling rollback prune: err=%v len=%d", err, len(got))
 		}
 	})
 }
