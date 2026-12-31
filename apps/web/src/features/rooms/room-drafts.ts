@@ -1,11 +1,3 @@
-import type {
-  TeamHubMessageDocumentReference,
-  TeamHubMessageSkillReference,
-} from "@/features/teamhub/teamhub-message-content";
-import type {
-  TeamHubActorRef,
-  TeamHubMessage,
-} from "@/features/teamhub/teamhub-types";
 import { isRecord } from "@linger/service-kit";
 
 import {
@@ -18,7 +10,38 @@ import {
   roomComposerHistoryPrefix,
 } from "./room-draft-storage";
 export { MAX_STORED_DRAFTS_TOTAL } from "./room-draft-storage";
+import {
+  draftContextMessagesLimit,
+  draftPrefixes,
+  EMPTY_COMPOSER_DRAFT,
+  emptyComposerDraft,
+  isActorReference,
+  isDocumentReference,
+  isDraftContextMessage,
+  isSkillReference,
+  isVoiceDocumentSelection,
+  normalizeComposerDraft,
+  parseComposerDraft,
+  parseMentionTokens,
+  sanitizeDraftContextMessage,
+  type RoomBlockQuote,
+  type RoomComposerDocumentContext,
+  type RoomComposerDocumentReference,
+  type RoomComposerDraft,
+  type RoomComposerHistoryEntry,
+  type VoiceDocumentSelection,
+} from "./room-draft-codec";
 
+export {
+  EMPTY_COMPOSER_DRAFT,
+  isVoiceDocumentSelection,
+  type RoomBlockQuote,
+  type RoomComposerDocumentContext,
+  type RoomComposerDocumentReference,
+  type RoomComposerDraft,
+  type RoomComposerHistoryEntry,
+  type VoiceDocumentSelection,
+};
 const composerHistoryFormat = "linger-composer-history-v1";
 const localQueuedPromptsPrefix = "linger.local-queued-prompts.v1:";
 const localQueuedPromptsOwnerKey = "linger.local-queued-prompts-owner.v1";
@@ -36,8 +59,6 @@ const composerHistoryLimit = 50;
 // Pasted logs and documents stay out of history, so a scope holds at most
 // about 100K characters and history cannot crowd drafts out of storage.
 const composerHistoryEntryMaxLength = 2_000;
-const draftContextMessagesLimit = 10;
-const draftContextMessageBodyMaxLength = 4_000;
 export const MAX_PERSISTED_DRAFT_BODY_CHARS = 100_000;
 
 export interface RoomDraftScope {
@@ -48,62 +69,28 @@ export interface RoomDraftScope {
   threadId?: string;
 }
 
-export interface RoomComposerDraft {
-  targetComputerId?: string;
-  inlineQuotes?: { messageId: string; text: string }[];
-  blockQuote?: RoomBlockQuote;
-  contextMessages?: TeamHubMessage[];
-  voiceMaterials?: VoiceDocumentSelection[];
-  documentContexts: RoomComposerDocumentContext[];
-  body: string;
-  documentReferences: RoomComposerDocumentReference[];
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  skillReferences: TeamHubMessageSkillReference[];
+export interface LocalQueuePresenceScope {
+  readonly accountId: string;
+  readonly roomId: string;
+  readonly sideChatId?: string | null;
+  readonly tenantId: string;
 }
 
-/** Local draft metadata. Only the quoted Markdown travels with the Message. */
-export interface RoomBlockQuote {
-  kind: "code" | "diagram" | "table";
-  messageId: string;
-  start: number;
-  markdown: string;
+/**
+ * Rooms marked `memory_excluded` or `/btw` side chats keep drafts strictly in
+ * memory and never read from or write to browser storage.
+ */
+export function isMemoryOnlyRoom(
+  room:
+    | {
+        readonly memory_excluded?: boolean;
+        readonly side_chat_kind?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  return room?.memory_excluded === true || room?.side_chat_kind === "btw";
 }
-
-/** A sent message the composer can bring back: its text and the references
- * it carried, without attachments, voice materials or Document contexts. */
-export interface RoomComposerHistoryEntry {
-  body: string;
-  documentReferences: RoomComposerDocumentReference[];
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  skillReferences: TeamHubMessageSkillReference[];
-}
-
-/** An explicitly selected excerpt, not a verified Document anchor or read pin.
- * It comes from exactly one source: a Document (`documentId`) or a Message in
- * the same Room (`messageId`, with the author's name as `title`). A Document
- * material with an empty `quote` stands for the whole file. */
-export interface VoiceDocumentSelection {
-  id: string;
-  documentId?: string;
-  messageId?: string;
-  title: string;
-  quote: string;
-  versionId?: string;
-}
-
-export interface RoomComposerDocumentContext {
-  documentId: string;
-  documentVersionId: string;
-  filename: string;
-  sourceRoomId: string;
-  sourceRoomName: string;
-  versionNumber: number;
-}
-
-export type RoomComposerDocumentReference =
-  TeamHubMessageDocumentReference & {};
 
 export type DraftPersistenceState = "persisted" | "memory_only";
 
@@ -117,7 +104,6 @@ export interface RoomComposerDraftMeta {
   readonly storageFailure?: DraftStorageFailureReason;
   readonly bodyTruncated: boolean;
 }
-
 interface DraftChange {
   scope: RoomDraftScope;
   key: string;
@@ -140,6 +126,271 @@ export function registerDraftRecoveryResetter(
   draftRecoveryResetters.add(resetter);
   return () => {
     draftRecoveryResetters.delete(resetter);
+  };
+}
+
+interface SubscribedDraftEntry {
+  readonly draftKey: string;
+  readonly listeners: Set<() => void>;
+  readonly memoryOnly: boolean;
+  snapshot: RoomComposerDraft;
+}
+
+const subscribedDraftEntries = new Map<string, SubscribedDraftEntry>();
+let subscribedPersistentDraftCount = 0;
+let draftMutationEpoch = 0;
+
+interface SubscribedLocalQueueEntry {
+  readonly includeOwnerMismatch: boolean;
+  readonly listeners: Set<() => void>;
+  readonly scope: LocalQueuePresenceScope;
+  value: boolean;
+}
+
+const subscribedLocalQueueEntries = new Map<
+  string,
+  SubscribedLocalQueueEntry
+>();
+let localQueueMutationEpoch = 0;
+
+function draftCacheKey(draftKey: string, memoryOnly: boolean): string {
+  return `${memoryOnly ? "1" : "0"}\u0000${draftKey}`;
+}
+
+function localQueueCacheKey(
+  storageKey: string,
+  includeOwnerMismatch: boolean,
+): string {
+  return `${includeOwnerMismatch ? "1" : "0"}\u0000${storageKey}`;
+}
+
+function readCachedDraftByKey(
+  key: string,
+  memoryOnly: boolean,
+): RoomComposerDraft {
+  try {
+    const stored = memoryOnly
+      ? privateDrafts.get(key)
+      : pendingDrafts.has(key)
+        ? pendingDrafts.get(key)
+        : resolveLocalStorage()?.getItem(key);
+    return stored ? parseComposerDraft(stored) : EMPTY_COMPOSER_DRAFT;
+  } catch {
+    return EMPTY_COMPOSER_DRAFT;
+  }
+}
+
+function notifyEntryListeners(listeners: ReadonlySet<() => void>): void {
+  for (const listener of listeners) listener();
+}
+
+function onDraftStorageEvent(event: StorageEvent): void {
+  if (event.key === null) {
+    draftMutationEpoch += 1;
+    for (const entry of subscribedDraftEntries.values()) {
+      if (entry.memoryOnly) continue;
+      entry.snapshot = readCachedDraftByKey(entry.draftKey, false);
+      notifyEntryListeners(entry.listeners);
+    }
+    return;
+  }
+  if (!isRoomComposerDraftKey(event.key)) return;
+  draftMutationEpoch += 1;
+  const entry = subscribedDraftEntries.get(draftCacheKey(event.key, false));
+  if (!entry) return;
+  entry.snapshot = readCachedDraftByKey(entry.draftKey, false);
+  notifyEntryListeners(entry.listeners);
+}
+
+function attachDraftStorageListener(): void {
+  if (subscribedPersistentDraftCount === 0 && typeof window !== "undefined") {
+    window.addEventListener("storage", onDraftStorageEvent);
+  }
+  subscribedPersistentDraftCount += 1;
+}
+
+function detachDraftStorageListener(): void {
+  subscribedPersistentDraftCount = Math.max(
+    0,
+    subscribedPersistentDraftCount - 1,
+  );
+  if (subscribedPersistentDraftCount === 0 && typeof window !== "undefined") {
+    window.removeEventListener("storage", onDraftStorageEvent);
+  }
+}
+
+function onLocalQueueStorageEvent(event: StorageEvent): void {
+  if (
+    event.key === null ||
+    event.key === localQueuedPromptsOwnerKey ||
+    event.key.startsWith(localQueuedPromptsPrefix)
+  ) {
+    notifyLocalQueueStorageChanged(event.key ?? undefined);
+  }
+}
+
+export interface RoomComposerDraftStore {
+  getSnapshot: () => RoomComposerDraft;
+  subscribe: (listener: () => void) => () => void;
+}
+
+/**
+ * Subscribed parsed-draft snapshot store keyed by `(scopeKey, memoryOnly)`.
+ * Hydrates lazily once per mounted scope and avoids synchronous storage reads
+ * or JSON parsing during streaming re-renders.
+ */
+export function createRoomComposerDraftStore(
+  scope: RoomDraftScope,
+): RoomComposerDraftStore {
+  const draftKey = roomComposerDraftKey(scope);
+  const memoryOnly = Boolean(scope.memoryOnly);
+  const cacheKey = draftCacheKey(draftKey, memoryOnly);
+  let initialSnapshot: RoomComposerDraft | undefined;
+  let initialEpoch = -1;
+  return {
+    getSnapshot() {
+      const shared = subscribedDraftEntries.get(cacheKey);
+      if (shared) return shared.snapshot;
+      if (
+        initialSnapshot === undefined ||
+        initialEpoch !== draftMutationEpoch
+      ) {
+        initialEpoch = draftMutationEpoch;
+        initialSnapshot = readCachedDraftByKey(draftKey, memoryOnly);
+      }
+      return initialSnapshot;
+    },
+    subscribe(listener) {
+      let entry = subscribedDraftEntries.get(cacheKey);
+      if (!entry) {
+        const snapshot =
+          initialSnapshot !== undefined && initialEpoch === draftMutationEpoch
+            ? initialSnapshot
+            : readCachedDraftByKey(draftKey, memoryOnly);
+        entry = {
+          draftKey,
+          listeners: new Set(),
+          memoryOnly,
+          snapshot,
+        };
+        subscribedDraftEntries.set(cacheKey, entry);
+        if (!memoryOnly) attachDraftStorageListener();
+      }
+      entry.listeners.add(listener);
+      return () => {
+        entry.listeners.delete(listener);
+        if (entry.listeners.size === 0) {
+          subscribedDraftEntries.delete(cacheKey);
+          if (!memoryOnly) detachDraftStorageListener();
+        }
+      };
+    },
+  };
+}
+
+/**
+ * Refreshes active subscribed local-queue presence snapshots after in-tab
+ * mutations, clears, identity switches, or cross-tab storage events.
+ */
+export function notifyLocalQueueStorageChanged(storageKey?: string): void {
+  localQueueMutationEpoch += 1;
+  if (storageKey === undefined || storageKey === localQueuedPromptsOwnerKey) {
+    for (const entry of subscribedLocalQueueEntries.values()) {
+      const next = hasStoredLocalQueue(entry.scope, entry.includeOwnerMismatch);
+      if (next !== entry.value) {
+        entry.value = next;
+        notifyEntryListeners(entry.listeners);
+      }
+    }
+    return;
+  }
+  for (const includeOwnerMismatch of [false, true]) {
+    const entry = subscribedLocalQueueEntries.get(
+      localQueueCacheKey(storageKey, includeOwnerMismatch),
+    );
+    if (!entry) continue;
+    const next = hasStoredLocalQueue(entry.scope, entry.includeOwnerMismatch);
+    if (next !== entry.value) {
+      entry.value = next;
+      notifyEntryListeners(entry.listeners);
+    }
+  }
+}
+
+export interface StoredLocalQueueStore {
+  getSnapshot: () => boolean;
+  subscribe: (listener: () => void) => () => void;
+}
+
+/**
+ * Subscribed boolean store for `hasStoredLocalQueue` so mounted streaming
+ * composers avoid repeated synchronous localStorage reads and JSON parsing.
+ */
+export function createStoredLocalQueueStore(
+  scope: LocalQueuePresenceScope,
+  includeOwnerMismatch = true,
+): StoredLocalQueueStore {
+  const normalizedScope: LocalQueuePresenceScope = {
+    accountId: scope.accountId,
+    roomId: scope.roomId,
+    sideChatId: scope.sideChatId ?? null,
+    tenantId: scope.tenantId,
+  };
+  const storageKey = localQueueScopeStorageKey(normalizedScope);
+  const cacheKey = localQueueCacheKey(storageKey, includeOwnerMismatch);
+  let initialValue: boolean | undefined;
+  let initialEpoch = -1;
+  return {
+    getSnapshot() {
+      const shared = subscribedLocalQueueEntries.get(cacheKey);
+      if (shared) return shared.value;
+      if (
+        initialValue === undefined ||
+        initialEpoch !== localQueueMutationEpoch
+      ) {
+        initialEpoch = localQueueMutationEpoch;
+        initialValue = hasStoredLocalQueue(
+          normalizedScope,
+          includeOwnerMismatch,
+        );
+      }
+      return initialValue;
+    },
+    subscribe(listener) {
+      let entry = subscribedLocalQueueEntries.get(cacheKey);
+      if (!entry) {
+        const value =
+          initialValue !== undefined && initialEpoch === localQueueMutationEpoch
+            ? initialValue
+            : hasStoredLocalQueue(normalizedScope, includeOwnerMismatch);
+        if (
+          subscribedLocalQueueEntries.size === 0 &&
+          typeof window !== "undefined"
+        ) {
+          window.addEventListener("storage", onLocalQueueStorageEvent);
+        }
+        entry = {
+          includeOwnerMismatch,
+          listeners: new Set(),
+          scope: normalizedScope,
+          value,
+        };
+        subscribedLocalQueueEntries.set(cacheKey, entry);
+      }
+      entry.listeners.add(listener);
+      return () => {
+        entry.listeners.delete(listener);
+        if (entry.listeners.size === 0) {
+          subscribedLocalQueueEntries.delete(cacheKey);
+          if (
+            subscribedLocalQueueEntries.size === 0 &&
+            typeof window !== "undefined"
+          ) {
+            window.removeEventListener("storage", onLocalQueueStorageEvent);
+          }
+        }
+      };
+    },
   };
 }
 
@@ -266,6 +517,15 @@ function storeDraft(
   }
 }
 
+function refreshSubscribedPersistentDrafts(excludeKey?: string): void {
+  draftMutationEpoch += 1;
+  for (const entry of subscribedDraftEntries.values()) {
+    if (entry.memoryOnly || entry.draftKey === excludeKey) continue;
+    entry.snapshot = readCachedDraftByKey(entry.draftKey, false);
+    notifyEntryListeners(entry.listeners);
+  }
+}
+
 export function flushPendingRoomDrafts(): {
   flushed: number;
   remaining: number;
@@ -274,11 +534,15 @@ export function flushPendingRoomDrafts(): {
     return { flushed: 0, remaining: 0 };
   }
   let flushed = 0;
+  let evictedSiblingDrafts = false;
   for (const [key, value] of [...pendingDrafts.entries()]) {
-    storeDraft(key, value);
+    if (storeDraft(key, value)) evictedSiblingDrafts = true;
     if (!pendingDrafts.has(key)) {
       flushed += 1;
     }
+  }
+  if (evictedSiblingDrafts) {
+    refreshSubscribedPersistentDrafts();
   }
   if (flushed > 0) {
     notifyDraftListeners();
@@ -292,14 +556,19 @@ export function writeRoomComposerDraft(
 ) {
   let change: DraftChange | undefined;
   let evictedSiblingDrafts = false;
+  let updatedEntry: SubscribedDraftEntry | undefined;
+  let writtenKey: string | undefined;
   try {
     if (typeof window === "undefined") return;
     const key = roomComposerDraftKey(scope);
+    writtenKey = key;
+    const memoryOnly = Boolean(scope.memoryOnly);
     const contextMessages = draft.contextMessages
       ?.filter(isDraftContextMessage)
       .slice(0, draftContextMessagesLimit)
       .map(sanitizeDraftContextMessage);
     let hasText = false;
+    let nextSnapshot: RoomComposerDraft;
     if (
       !draft.body &&
       !draft.targetComputerId &&
@@ -308,10 +577,11 @@ export function writeRoomComposerDraft(
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
     ) {
-      evictedSiblingDrafts = storeDraft(key, null, scope.memoryOnly);
+      evictedSiblingDrafts = storeDraft(key, null, memoryOnly);
+      nextSnapshot = EMPTY_COMPOSER_DRAFT;
     } else {
       const truncated =
-        !scope.memoryOnly && draft.body.length > MAX_PERSISTED_DRAFT_BODY_CHARS;
+        !memoryOnly && draft.body.length > MAX_PERSISTED_DRAFT_BODY_CHARS;
       let persistedBody = draft.body;
       if (truncated) {
         let end = MAX_PERSISTED_DRAFT_BODY_CHARS;
@@ -326,20 +596,28 @@ export function writeRoomComposerDraft(
       } = draft;
       const inlineQuotes = draftPrefixes(persistedBody, saved ?? []);
       void _discarded;
+      const payload = {
+        ...rest,
+        ...(inlineQuotes.length ? { inlineQuotes } : {}),
+        body: persistedBody,
+        ...(truncated ? { bodyTruncated: true } : {}),
+        ...(contextMessages?.length ? { contextMessages } : {}),
+        format: composerDraftFormat,
+        savedAt: Date.now(),
+      };
       evictedSiblingDrafts = storeDraft(
         key,
-        JSON.stringify({
-          ...rest,
-          ...(inlineQuotes.length ? { inlineQuotes } : {}),
-          body: persistedBody,
-          ...(truncated ? { bodyTruncated: true } : {}),
-          ...(contextMessages?.length ? { contextMessages } : {}),
-          format: composerDraftFormat,
-          savedAt: Date.now(),
-        }),
-        scope.memoryOnly,
+        JSON.stringify(payload),
+        memoryOnly,
       );
       hasText = Boolean(persistedBody.trim());
+      nextSnapshot = normalizeComposerDraft(payload);
+    }
+    draftMutationEpoch += 1;
+    const entry = subscribedDraftEntries.get(draftCacheKey(key, memoryOnly));
+    if (entry) {
+      entry.snapshot = nextSnapshot;
+      updatedEntry = entry;
     }
     change = {
       hasText,
@@ -350,7 +628,11 @@ export function writeRoomComposerDraft(
   } catch {
     // The composer remains usable in memory when browser storage is unavailable.
   }
-  if (evictedSiblingDrafts) notifyDraftListeners();
+  if (updatedEntry) notifyEntryListeners(updatedEntry.listeners);
+  if (evictedSiblingDrafts) {
+    refreshSubscribedPersistentDrafts(writtenKey);
+    notifyDraftListeners();
+  }
   if (change) notifyDraftListeners(change);
 }
 
@@ -416,6 +698,11 @@ export function clearRoomDrafts() {
   for (const resetter of draftRecoveryResetters) {
     resetter();
   }
+  draftMutationEpoch += 1;
+  for (const entry of subscribedDraftEntries.values()) {
+    entry.snapshot = EMPTY_COMPOSER_DRAFT;
+    notifyEntryListeners(entry.listeners);
+  }
   notifyDraftListeners();
 }
 
@@ -434,6 +721,7 @@ export function subscribeQueueAuth(listener: () => void) {
 export const getLocalQueueAuthEpoch = (): number => localQueueAuthEpoch;
 export const bumpLocalQueueAuthEpoch = (): number => {
   localQueueAuthEpoch += 1;
+  notifyLocalQueueStorageChanged();
   for (const listener of authListeners) listener();
   return localQueueAuthEpoch;
 };
@@ -454,6 +742,7 @@ export function clearLocalQueuedPromptsStorage(): void {
       key === localQueuedPromptsOwnerKey,
   );
   localQueueMemoryResetter?.();
+  notifyLocalQueueStorageChanged();
 }
 
 export function subscribeCommittedIdempotencyKeys(
@@ -469,12 +758,9 @@ export function notifyCommittedIdempotencyKey(event: CommittedKeyEvent): void {
   for (const listener of committedKeyListeners) listener(event);
 }
 
-export function localQueueScopeStorageKey(scope: {
-  readonly accountId: string;
-  readonly roomId: string;
-  readonly sideChatId?: string | null;
-  readonly tenantId: string;
-}): string {
+export function localQueueScopeStorageKey(
+  scope: LocalQueuePresenceScope,
+): string {
   return roomScopeKey(localQueuedPromptsPrefix, {
     accountId: scope.accountId,
     roomId: scope.roomId,
@@ -484,12 +770,7 @@ export function localQueueScopeStorageKey(scope: {
 }
 
 export function hasStoredLocalQueue(
-  scope: {
-    readonly accountId: string;
-    readonly roomId: string;
-    readonly sideChatId?: string | null;
-    readonly tenantId: string;
-  },
+  scope: LocalQueuePresenceScope,
   includeOwnerMismatch = true,
 ): boolean {
   if (!scope.accountId.trim() || !scope.tenantId.trim() || !scope.roomId.trim())
@@ -708,244 +989,4 @@ function roomScopeKey(prefix: string, scope: RoomDraftScope) {
 
 function resolveLocalStorage() {
   return typeof window === "undefined" ? undefined : window.localStorage;
-}
-
-// Only persist provenance for prefixes still present verbatim. Editing
-// or removing the prefix must not leave a copy of it in local storage.
-function draftPrefixes(body: string, candidates: readonly unknown[]) {
-  const quotes: NonNullable<RoomComposerDraft["inlineQuotes"]> = [];
-  for (const item of candidates) {
-    if (
-      !isRecord(item) ||
-      typeof item.messageId !== "string" ||
-      !item.messageId ||
-      typeof item.text !== "string" ||
-      !item.text
-    )
-      break;
-    if (body !== item.text && !body.startsWith(item.text + "\n")) break;
-    quotes.push({ messageId: item.messageId, text: item.text });
-    body = body.slice(
-      item.text.length + (body.startsWith(item.text + "\n\n") ? 2 : 1),
-    );
-  }
-  return quotes;
-}
-
-function parseComposerDraft(stored: string): RoomComposerDraft {
-  try {
-    const candidate: unknown = JSON.parse(stored);
-    if (!isRecord(candidate) || candidate.format !== composerDraftFormat) {
-      return emptyComposerDraft();
-    }
-    const mentionTokens = parseMentionTokens(candidate.mentionTokens);
-    // Older drafts held one inlineQuote rather than a list.
-    const inlineQuotes = draftPrefixes(
-      typeof candidate.body === "string" ? candidate.body : "",
-      Array.isArray(candidate.inlineQuotes)
-        ? candidate.inlineQuotes
-        : [candidate.inlineQuote],
-    );
-    return {
-      ...(typeof candidate.targetComputerId === "string" &&
-      candidate.targetComputerId
-        ? { targetComputerId: candidate.targetComputerId }
-        : {}),
-      ...(inlineQuotes.length ? { inlineQuotes } : {}),
-      ...(isBlockQuote(candidate.blockQuote)
-        ? { blockQuote: candidate.blockQuote }
-        : {}),
-      ...(Array.isArray(candidate.contextMessages)
-        ? {
-            contextMessages: candidate.contextMessages
-              .filter(isDraftContextMessage)
-              .slice(0, draftContextMessagesLimit)
-              .map(sanitizeDraftContextMessage),
-          }
-        : {}),
-      ...(Array.isArray(candidate.voiceMaterials)
-        ? {
-            voiceMaterials: candidate.voiceMaterials
-              .filter(isVoiceDocumentSelection)
-              .slice(0, 5),
-          }
-        : {}),
-      documentContexts: Array.isArray(candidate.documentContexts)
-        ? candidate.documentContexts.filter(isDocumentContext)
-        : [],
-      body: typeof candidate.body === "string" ? candidate.body : "",
-      documentReferences: Array.isArray(candidate.documentReferences)
-        ? candidate.documentReferences.filter(isDocumentReference)
-        : [],
-      mentions: Array.isArray(candidate.mentions)
-        ? candidate.mentions.filter(isActorReference)
-        : [],
-      ...(mentionTokens ? { mentionTokens } : {}),
-      skillReferences: Array.isArray(candidate.skillReferences)
-        ? candidate.skillReferences.filter(isSkillReference)
-        : [],
-    };
-  } catch {
-    return emptyComposerDraft();
-  }
-}
-
-function isBlockQuote(value: unknown): value is RoomBlockQuote {
-  return (
-    isRecord(value) &&
-    (value.kind === "table" ||
-      value.kind === "diagram" ||
-      value.kind === "code") &&
-    typeof value.messageId === "string" &&
-    !!value.messageId &&
-    typeof value.start === "number" &&
-    Number.isSafeInteger(value.start) &&
-    value.start >= 0 &&
-    typeof value.markdown === "string" &&
-    !!value.markdown
-  );
-}
-
-export function isVoiceDocumentSelection(
-  value: unknown,
-): value is VoiceDocumentSelection {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    value.id.length > 0 &&
-    value.id.length <= 128 &&
-    (typeof value.documentId === "string"
-      ? /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value.documentId) &&
-        value.messageId === undefined
-      : value.documentId === undefined &&
-        typeof value.messageId === "string" &&
-        /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value.messageId) &&
-        value.versionId === undefined) &&
-    typeof value.title === "string" &&
-    value.title.trim().length > 0 &&
-    value.title.length <= 512 &&
-    typeof value.quote === "string" &&
-    (value.quote.trim().length > 0 || typeof value.documentId === "string") &&
-    value.quote.length <= 10_000 &&
-    (value.versionId === undefined ||
-      (typeof value.versionId === "string" &&
-        /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value.versionId)))
-  );
-}
-
-function emptyComposerDraft(): RoomComposerDraft {
-  return {
-    documentContexts: [],
-    body: "",
-    documentReferences: [],
-    mentions: [],
-    skillReferences: [],
-  };
-}
-
-function isDocumentContext(
-  value: unknown,
-): value is RoomComposerDocumentContext {
-  return (
-    isRecord(value) &&
-    typeof value.documentId === "string" &&
-    typeof value.documentVersionId === "string" &&
-    typeof value.filename === "string" &&
-    typeof value.sourceRoomId === "string" &&
-    typeof value.sourceRoomName === "string" &&
-    Number.isSafeInteger(value.versionNumber) &&
-    (value.versionNumber as number) > 0
-  );
-}
-
-function parseMentionTokens(
-  value: unknown,
-): Record<string, string> | undefined {
-  if (!isRecord(value)) return undefined;
-  const entries = Object.entries(value).filter(
-    (entry): entry is [string, string] =>
-      typeof entry[0] === "string" &&
-      entry[0].length > 0 &&
-      typeof entry[1] === "string" &&
-      entry[1].startsWith("@") &&
-      entry[1].length > 1 &&
-      entry[1].length <= 256,
-  );
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-function isActorReference(value: unknown): value is TeamHubActorRef {
-  return (
-    isRecord(value) &&
-    typeof value.display_name === "string" &&
-    typeof value.id === "string" &&
-    (value.kind === "agent" || value.kind === "human") &&
-    typeof value.tenant_id === "string"
-  );
-}
-
-function isDocumentReference(
-  value: unknown,
-): value is RoomComposerDocumentReference {
-  return (
-    isRecord(value) &&
-    typeof value.documentId === "string" &&
-    typeof value.token === "string"
-  );
-}
-
-function isSkillReference(
-  value: unknown,
-): value is TeamHubMessageSkillReference {
-  return (
-    isRecord(value) &&
-    typeof value.manifestVersion === "string" &&
-    typeof value.skillId === "string" &&
-    typeof value.target === "string" &&
-    typeof value.token === "string"
-  );
-}
-
-function isDraftContextMessage(value: unknown): value is TeamHubMessage {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    value.id.length > 0 &&
-    typeof value.tenant_id === "string" &&
-    value.tenant_id.length > 0 &&
-    typeof value.room_id === "string" &&
-    value.room_id.length > 0 &&
-    isActorReference(value.author) &&
-    (value.message_kind === "conversation" ||
-      value.message_kind === "room_notice" ||
-      value.message_kind === "agent_runtime") &&
-    typeof value.raw_message === "string" &&
-    typeof value.created_at === "string"
-  );
-}
-
-function sanitizeDraftContextMessage(message: TeamHubMessage): TeamHubMessage {
-  const rawMessage =
-    message.raw_message.length > draftContextMessageBodyMaxLength
-      ? message.raw_message.slice(0, draftContextMessageBodyMaxLength)
-      : message.raw_message;
-  return {
-    attachments: [],
-    author: {
-      display_name: message.author.display_name,
-      id: message.author.id,
-      kind: message.author.kind,
-      tenant_id: message.author.tenant_id,
-    },
-    created_at: message.created_at,
-    id: message.id,
-    message_kind: message.message_kind,
-    raw_message: rawMessage,
-    room_id: message.room_id,
-    ...(typeof message.room_seq === "number"
-      ? { room_seq: message.room_seq }
-      : {}),
-    segments: [{ content: rawMessage, type: "text" }],
-    tenant_id: message.tenant_id,
-  };
 }

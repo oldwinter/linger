@@ -56,6 +56,8 @@ export interface VoiceModeTarget {
   recipient?: TeamHubActorRef;
   /** Draft scope owner, so unsent words return to this Room's draft. */
   accountId?: string;
+  /** Preserves memory-only isolation when Voice Mode reads or writes drafts. */
+  memoryOnly?: boolean;
   /** Shown on the floating voice window while the Human is elsewhere. */
   roomName?: string;
 }
@@ -317,6 +319,7 @@ function VoiceModeControlsImpl(props: VoiceModeControlsProps) {
       .start(
         {
           accountId: props.target.accountId ?? "",
+          memoryOnly: props.target.memoryOnly,
           recipient: props.target.recipient,
           roomId,
           roomName: props.target.roomName ?? "",

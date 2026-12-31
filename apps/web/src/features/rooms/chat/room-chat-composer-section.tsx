@@ -86,6 +86,7 @@ import {
   resolveQueuedSubmissionRoute,
   writeRoomComposerDraft,
 } from "../room-drafts";
+import { useHasStoredLocalQueue } from "../use-room-draft-store";
 import { roomMessagesQueryKey } from "../room-queries";
 import { useRoomComposeWarmup } from "../use-room-presence";
 import { latestRuntimeUsageEvent } from "../runtime-status/runtime-presentation-events";
@@ -460,8 +461,12 @@ export function RoomChatComposerSection({
     directAgentPeer?.id,
   );
   const latestRoomRun = agentStreaming.runStatuses.at(-1);
+  const hasStoredQueue = useHasStoredLocalQueue(
+    localQueueScope,
+    !draftScope.memoryOnly,
+  );
   // prettier-ignore
-  const shouldMountRecovery = shouldMountModelRecoverySlot(draftScope.memoryOnly, hasLocalQueueItems, !draftScope.memoryOnly && hasStoredLocalQueue(localQueueScope), currentRunFailed, latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
+  const shouldMountRecovery = shouldMountModelRecoverySlot(draftScope.memoryOnly, hasLocalQueueItems, hasStoredQueue, currentRunFailed, latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
   const peekSuppressedWithQueue =
     peekSuppressed ||
     queuedMessages.visibleItems.length > 0 ||
@@ -508,6 +513,7 @@ export function RoomChatComposerSection({
       !directPeerState.blockedPlugin && offersVoiceMaterials
         ? {
             accountId: draftScope.accountId,
+            memoryOnly: draftScope.memoryOnly,
             roomId,
             roomName: voiceRoomName,
             tenantId,
@@ -518,6 +524,7 @@ export function RoomChatComposerSection({
       directAgentPeer,
       directPeerState.blockedPlugin,
       draftScope.accountId,
+      draftScope.memoryOnly,
       offersVoiceMaterials,
       roomId,
       tenantId,
@@ -601,18 +608,22 @@ export function RoomChatComposerSection({
     () => editRecoveryScopeKey(editRecoveryScope),
     [editRecoveryScope],
   );
+  const draftScopeIdentity = `${editRecoveryScopeKeyValue}\u0000${draftScope.memoryOnly ? "1" : "0"}`;
   const liveDraftByScopeRef = useRef<{ body: string; scopeKey: string }>({
     body: initialDraft.body,
-    scopeKey: editRecoveryScopeKeyValue,
+    scopeKey: draftScopeIdentity,
   });
   useLayoutEffect(() => {
-    if (liveDraftByScopeRef.current.scopeKey !== editRecoveryScopeKeyValue) {
+    if (liveDraftByScopeRef.current.scopeKey !== draftScopeIdentity) {
+      const nextDraft = readRoomComposerDraft(draftScope);
       liveDraftByScopeRef.current = {
-        body: readRoomComposerDraft(draftScope).body,
-        scopeKey: editRecoveryScopeKeyValue,
+        body: nextDraft.body,
+        scopeKey: draftScopeIdentity,
       };
+      setLiveDraftBody(nextDraft.body);
+      setHasDocuments(nextDraft.documentContexts.length > 0);
     }
-  }, [draftScope, editRecoveryScopeKeyValue]);
+  }, [draftScope, draftScopeIdentity]);
   const canComposeInRoom =
     room.participation !== "left" &&
     !room.channel &&
@@ -692,7 +703,7 @@ export function RoomChatComposerSection({
     if (!recoveredEditEntry || recoveredEditEntry.status !== "pending") return;
     const stored = readRoomComposerDraft(draftScope);
     const liveBody =
-      liveDraftByScopeRef.current.scopeKey === editRecoveryScopeKeyValue
+      liveDraftByScopeRef.current.scopeKey === draftScopeIdentity
         ? liveDraftByScopeRef.current.body
         : stored.body;
     const effectiveDraftBody = liveBody.trim() ? liveBody : stored.body;
@@ -701,7 +712,7 @@ export function RoomChatComposerSection({
       const nextBody = recoveredEditEntry.editedText;
       liveDraftByScopeRef.current = {
         body: nextBody,
-        scopeKey: editRecoveryScopeKeyValue,
+        scopeKey: draftScopeIdentity,
       };
       setLiveDraftBody(nextBody);
       writeRoomComposerDraft(draftScope, {
@@ -724,8 +735,8 @@ export function RoomChatComposerSection({
   }, [
     canComposeInRoom,
     draftScope,
+    draftScopeIdentity,
     editRecoveryScope,
-    editRecoveryScopeKeyValue,
     interactions.composerRef,
     recoveredEditEntry,
   ]);
@@ -735,14 +746,14 @@ export function RoomChatComposerSection({
       if (!canComposeInRoom) return;
       const stored = readRoomComposerDraft(draftScope);
       const liveBody =
-        liveDraftByScopeRef.current.scopeKey === editRecoveryScopeKeyValue
+        liveDraftByScopeRef.current.scopeKey === draftScopeIdentity
           ? liveDraftByScopeRef.current.body
           : stored.body;
       const baseBody = liveBody.trim() ? liveBody : stored.body;
       const nextBody = appendRecoveredDraftText(baseBody, recoveredText);
       liveDraftByScopeRef.current = {
         body: nextBody,
-        scopeKey: editRecoveryScopeKeyValue,
+        scopeKey: draftScopeIdentity,
       };
       setLiveDraftBody(nextBody);
       writeRoomComposerDraft(draftScope, {
@@ -756,8 +767,8 @@ export function RoomChatComposerSection({
     [
       canComposeInRoom,
       draftScope,
+      draftScopeIdentity,
       editRecoveryScope,
-      editRecoveryScopeKeyValue,
       interactions.composerRef,
     ],
   );
@@ -847,11 +858,11 @@ export function RoomChatComposerSection({
       setPendingHighRiskSend(null);
       liveDraftByScopeRef.current = {
         body: nextBody,
-        scopeKey: editRecoveryScopeKeyValue,
+        scopeKey: draftScopeIdentity,
       };
       interactions.composerRef.current?.replaceBody(nextBody);
     },
-    [editRecoveryScopeKeyValue, interactions.composerRef],
+    [draftScopeIdentity, interactions.composerRef],
   );
 
   useRoomAirlockReceiptAttribution({
@@ -1617,9 +1628,7 @@ export function RoomChatComposerSection({
   );
   const modelRecoveryHasVisibleContent = shouldMountRecovery
     ? (modelRecoveryVisibility.reported?.hasVisibleContent ??
-      (hasLocalQueueItems ||
-        (!draftScope.memoryOnly && hasStoredLocalQueue(localQueueScope)) ||
-        currentRunFailed))
+      (hasLocalQueueItems || hasStoredQueue || currentRunFailed))
     : false;
   const modelRecoveryHasPrivacyReview = Boolean(
     shouldMountRecovery && modelRecoveryVisibility.reported?.hasPrivacyReview,
@@ -1895,7 +1904,12 @@ export function RoomChatComposerSection({
           documentOptions={boundDocumentOptions}
           documentOptionsReady={roomDocuments.isSuccess}
           draftDocumentIssues={draftDocumentIssues}
-          key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
+          key={JSON.stringify([
+            draftScope.accountId,
+            tenantId,
+            roomId,
+            Boolean(draftScope.memoryOnly),
+          ])}
           blockQuotes={
             interactions.stageBlockQuote && !room.side_chat_of_room_id
               ? {
@@ -1937,7 +1951,7 @@ export function RoomChatComposerSection({
             onComposeWarmupDraftChange(draft.body);
             liveDraftByScopeRef.current = {
               body: draft.body,
-              scopeKey: editRecoveryScopeKeyValue,
+              scopeKey: draftScopeIdentity,
             };
             setLiveDraftBody(draft.body);
             setHasDocuments(draft.documentContexts.length > 0);
