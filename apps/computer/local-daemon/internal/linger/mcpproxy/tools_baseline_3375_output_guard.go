@@ -73,7 +73,17 @@ func (p *proxy) handleGuardedToolsCallResponse(
 			}
 			return
 		}
-		if interrupted := p.guard.streamGuardedSSE(p.descriptor.Name, writer, response.Body); interrupted && observed != nil {
+		var streamBody io.Reader = response.Body
+		if response.Uncompressed {
+			// Go's http.Transport wraps standard gzip/GZIP responses in an
+			// unbounded gzipReader and strips Content-Encoding. Apply the same
+			// decompression cap as openStreamingDecompressor.
+			streamBody = &boundedDecompressReader{
+				rc:        response.Body,
+				remaining: int64(proxyToolOutputBufferCapBytes),
+			}
+		}
+		if interrupted := p.guard.streamGuardedSSE(p.descriptor.Name, writer, streamBody); interrupted && observed != nil {
 			observed.interrupted = true
 		}
 		return
@@ -107,9 +117,13 @@ var errCompressedStreamLimitExceeded = errors.New("compressed SSE stream exceede
 type boundedDecompressReader struct {
 	rc        io.ReadCloser
 	remaining int64
+	exceeded  bool
 }
 
 func (b *boundedDecompressReader) Read(p []byte) (int, error) {
+	if b.exceeded {
+		return 0, errCompressedStreamLimitExceeded
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -117,6 +131,7 @@ func (b *boundedDecompressReader) Read(p []byte) (int, error) {
 		var probe [1]byte
 		n, err := b.rc.Read(probe[:])
 		if n > 0 {
+			b.exceeded = true
 			return 0, errCompressedStreamLimitExceeded
 		}
 		return 0, err
@@ -401,6 +416,9 @@ func (g *proxyOutputGuard) writeGuardedSSE(
 					return changedAny, interrupted
 				}
 				if drainErr := drainUntilSSEBoundary(reader, &skipLeadingLF); drainErr != nil {
+					if errors.Is(drainErr, errCompressedStreamLimitExceeded) {
+						interrupted = true
+					}
 					return changedAny, interrupted
 				}
 				continue
