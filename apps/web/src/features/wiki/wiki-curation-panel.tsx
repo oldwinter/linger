@@ -24,6 +24,7 @@ import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 
 import { useWikiPageAnnotations } from "./wiki-annotations-queries";
 import { isWikiPageHidden, useWikiDisplayState } from "./wiki-display-state";
@@ -73,6 +74,8 @@ function WikiCurationPanelContent({
   const scopeKey = `${tenantId}\0${pageKey}`;
   const activeScopeRef = useRef(scopeKey);
   const seqRef = useRef(0);
+  const submitInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
   useEffect(() => {
     activeScopeRef.current = scopeKey;
     seqRef.current += 1;
@@ -83,6 +86,14 @@ function WikiCurationPanelContent({
   }, [scopeKey]);
   const display = useWikiDisplayState(tenantId);
   const annotations = useWikiPageAnnotations(tenantId, pageKey);
+  const visibleAnnotations = annotations.items.filter(
+    (item): item is TeamHubWikiPageAnnotation =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      typeof item.id === "string" &&
+      typeof item.content === "string",
+  );
   const proposalsQuery = useQuery(
     wikiProposalsQueryOptions(client, tenantId, "pending"),
   );
@@ -91,6 +102,8 @@ function WikiCurationPanelContent({
     Array.isArray(proposalsQuery.data?.items) ? proposalsQuery.data.items : []
   ).filter(
     (proposal) =>
+      Boolean(proposal) &&
+      typeof proposal === "object" &&
       normalizeWikiSearchKey(
         typeof proposal.page_key === "string" ? proposal.page_key : "",
       ) === normalizedPageKey,
@@ -118,8 +131,14 @@ function WikiCurationPanelContent({
   function openEdit(annotation: TeamHubWikiPageAnnotation) {
     seqRef.current += 1;
     setActionError(null);
-    setTargetSection(annotation.target_section);
-    setContent(annotation.content);
+    setTargetSection(
+      typeof annotation.target_section === "string"
+        ? annotation.target_section
+        : "",
+    );
+    setContent(
+      typeof annotation.content === "string" ? annotation.content : "",
+    );
     setComposer({ annotation, kind: annotation.kind, mode: "edit" });
   }
 
@@ -133,12 +152,14 @@ function WikiCurationPanelContent({
 
   async function submitComposer(event: React.FormEvent) {
     event.preventDefault();
-    if (!composer) return;
+    if (submitInFlightRef.current || deleteInFlightRef.current || !composer)
+      return;
     const trimmed = content.trim();
     if (!trimmed) {
       setActionError(t(m.curationContentRequired));
       return;
     }
+    submitInFlightRef.current = true;
     const reqScope = scopeKey;
     const reqSeq = ++seqRef.current;
     const isStale = () =>
@@ -165,14 +186,20 @@ function WikiCurationPanelContent({
       closeComposer();
     } catch (error) {
       if (isStale()) return;
-      setActionError(
-        error instanceof Error ? error.message : t(m.curationSaveFailed),
-      );
+      setActionError(safeCurationError(error, t(m.curationSaveFailed)));
+    } finally {
+      submitInFlightRef.current = false;
     }
   }
 
   async function confirmRemoveAnnotation() {
-    if (!deletingAnnotation) return;
+    if (
+      deleteInFlightRef.current ||
+      submitInFlightRef.current ||
+      !deletingAnnotation
+    )
+      return;
+    deleteInFlightRef.current = true;
     const reqScope = scopeKey;
     const reqSeq = ++seqRef.current;
     const isStale = () =>
@@ -191,9 +218,9 @@ function WikiCurationPanelContent({
       }
     } catch (error) {
       if (isStale()) return;
-      setDeleteError(
-        error instanceof Error ? error.message : t(m.curationDeleteFailed),
-      );
+      setDeleteError(safeCurationError(error, t(m.curationDeleteFailed)));
+    } finally {
+      deleteInFlightRef.current = false;
     }
   }
 
@@ -237,7 +264,7 @@ function WikiCurationPanelContent({
       ) : null}
       <details
         className="group border-t border-app-border pt-4"
-        open={annotations.items.length > 0 || composer !== null || hidden}
+        open={visibleAnnotations.length > 0 || composer !== null || hidden}
       >
         <summary
           className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-sm font-semibold text-app-ink hover:text-app-body focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus [&::-webkit-details-marker]:hidden"
@@ -249,9 +276,9 @@ function WikiCurationPanelContent({
             size={14}
           />
           <span>{t(m.curationPanelTitle)}</span>
-          {annotations.items.length > 0 ? (
+          {visibleAnnotations.length > 0 ? (
             <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-muted tabular-nums">
-              {annotations.items.length}
+              {visibleAnnotations.length}
             </span>
           ) : null}
           {pageState === "archived" ? (
@@ -415,71 +442,77 @@ function WikiCurationPanelContent({
             </form>
           ) : null}
 
-          {annotations.items.length > 0 ? (
+          {visibleAnnotations.length > 0 ? (
             <ul className="space-y-2">
-              {annotations.items.map((item) => (
-                <li
-                  className="flex items-start justify-between gap-3 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
-                  key={item.id}
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-ink">
-                        {kindLabel(item.kind)}
-                      </span>
-                      {item.target_section ? (
-                        <span className="truncate text-xs text-app-muted">
-                          {item.target_section}
+              {visibleAnnotations.map((item) => {
+                const section =
+                  typeof item.target_section === "string"
+                    ? item.target_section
+                    : "";
+                return (
+                  <li
+                    className="flex items-start justify-between gap-3 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
+                    key={item.id}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-ink">
+                          {kindLabel(item.kind)}
                         </span>
-                      ) : null}
+                        {section ? (
+                          <span className="truncate text-xs text-app-muted">
+                            {section}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="text-sm leading-relaxed break-words whitespace-pre-wrap text-app-body">
+                        {item.content}
+                      </p>
                     </div>
-                    <p className="text-sm leading-relaxed break-words whitespace-pre-wrap text-app-body">
-                      {item.content}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      aria-label={
-                        compactAriaTarget(item.target_section || item.content)
-                          ? t(uxa.editCurationItemTarget, {
-                              target: compactAriaTarget(
-                                item.target_section || item.content,
-                              ),
-                            })
-                          : t(m.curationEditItem)
-                      }
-                      className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
-                      data-voice-readonly=""
-                      disabled={annotations.mutating}
-                      onClick={() => openEdit(item)}
-                      type="button"
-                    >
-                      <Icon icon={PencilEdit01Icon} size={14} />
-                    </button>
-                    <button
-                      aria-label={
-                        compactAriaTarget(item.target_section || item.content)
-                          ? t(uxa.removeCurationItemTarget, {
-                              target: compactAriaTarget(
-                                item.target_section || item.content,
-                              ),
-                            })
-                          : t(m.curationRemoveItem)
-                      }
-                      className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
-                      data-voice-risk="never"
-                      disabled={annotations.mutating}
-                      onClick={() => {
-                        setDeleteError(null);
-                        setDeletingAnnotation(item);
-                      }}
-                      type="button"
-                    >
-                      <Icon icon={Delete02Icon} size={14} />
-                    </button>
-                  </div>
-                </li>
-              ))}
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        aria-label={
+                          compactAriaTarget(section || item.content)
+                            ? t(uxa.editCurationItemTarget, {
+                                target: compactAriaTarget(
+                                  section || item.content,
+                                ),
+                              })
+                            : t(m.curationEditItem)
+                        }
+                        className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                        data-voice-readonly=""
+                        disabled={annotations.mutating}
+                        onClick={() => openEdit(item)}
+                        type="button"
+                      >
+                        <Icon icon={PencilEdit01Icon} size={14} />
+                      </button>
+                      <button
+                        aria-label={
+                          compactAriaTarget(section || item.content)
+                            ? t(uxa.removeCurationItemTarget, {
+                                target: compactAriaTarget(
+                                  section || item.content,
+                                ),
+                              })
+                            : t(m.curationRemoveItem)
+                        }
+                        className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                        data-voice-risk="never"
+                        disabled={annotations.mutating}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setDeletingAnnotation(item);
+                        }}
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={14} />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           ) : !composer ? (
             <p className="text-xs leading-relaxed text-app-muted">
@@ -505,4 +538,18 @@ function WikiCurationPanelContent({
       ) : null}
     </section>
   );
+}
+
+function safeCurationError(error: unknown, fallback: string): string {
+  if (
+    error instanceof TypeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError ||
+    error instanceof RangeError ||
+    error instanceof URIError
+  ) {
+    return fallback;
+  }
+  const message = error instanceof Error ? error.message.trim() : "";
+  return message && !hasUnsafeErrorDetail(message) ? message : fallback;
 }
