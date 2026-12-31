@@ -1444,39 +1444,144 @@ SELECT c.id AS capture_id, r.name AS room, c.created_at AS started_at,
        coalesce(c.quick_notes_state,'unavailable')::text AS notes_state,
        c.quick_notes, coalesce(summary.document_id,'')::text AS wiki_summary_document_id,
        coalesce(c.transcript_document_id,'')::text AS transcript_document_id
-FROM capture_sessions c
-LEFT JOIN capture_media_outputs media ON media.capture_session_id=c.id AND media.purpose='final'
-JOIN rooms r ON r.id=c.room_id AND r.tenant_id=c.tenant_id
-JOIN active_room_members member ON member.room_id=c.room_id AND member.actor_id=$1::text
+FROM public.capture_sessions c
+LEFT JOIN public.capture_media_outputs media ON media.capture_session_id=c.id AND media.purpose='final'
+JOIN public.rooms r
+  ON r.id=c.room_id
+ AND r.tenant_id=c.tenant_id
+ AND r.deleted_at IS NULL
+ AND r.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id=COALESCE(r.parent_room_id, r.id)
+ AND access_room.tenant_id=r.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller
+  ON caller.id=$1::text
+ AND caller.tenant_id=c.tenant_id
+ AND caller.kind='human'
+JOIN public.room_members member
+  ON member.tenant_id=c.tenant_id
+ AND member.room_id=access_room.id
+ AND member.actor_id=caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor
+  ON parent_floor.membership_epoch_id=member.membership_epoch_id
+ AND parent_floor.room_id=access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor
+  ON room_floor.membership_epoch_id=member.membership_epoch_id
+ AND room_floor.room_id=r.id
 LEFT JOIN LATERAL (
-  SELECT page.document_id,body.search_text FROM personal_wikis wiki
-  JOIN document_wiki_pages page ON page.wiki_id=wiki.id AND page.tenant_id=wiki.tenant_id
-  JOIN document_context_bindings binding ON binding.document_id=page.document_id AND binding.wiki_id=wiki.id
+  SELECT page.document_id,body.search_text FROM public.personal_wikis wiki
+  JOIN public.document_wiki_pages page ON page.wiki_id=wiki.id AND page.tenant_id=wiki.tenant_id
+  JOIN public.document_context_bindings binding ON binding.document_id=page.document_id AND binding.wiki_id=wiki.id
     AND binding.tenant_id=wiki.tenant_id AND binding.binding_kind='wiki_page' AND binding.status='active'
-  JOIN documents doc ON doc.id=page.document_id AND doc.tenant_id=wiki.tenant_id AND doc.status='active'
-  JOIN document_texts body ON body.document_id=doc.id AND body.source_id=doc.current_version_id
+  JOIN public.documents doc ON doc.id=page.document_id AND doc.tenant_id=wiki.tenant_id AND doc.status='active'
+  JOIN public.document_texts body ON body.document_id=doc.id AND body.source_id=doc.current_version_id
     AND body.status='ready' AND body.search_text<>''
-  WHERE wiki.tenant_id=c.tenant_id AND wiki.owner_actor_id=$1::text
+  WHERE wiki.tenant_id=c.tenant_id AND wiki.owner_actor_id=caller.id
     AND wiki.deleted_at IS NULL AND wiki.current_revision_id IS NOT NULL
     AND page.page_key='sessions/'||split_part(page.page_key,'/',2)||'/'||c.id||'.md'
   ORDER BY doc.updated_at DESC,page.document_id LIMIT 1
 ) summary ON true
 WHERE c.tenant_id=$2::text
-  AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+  AND c.room_id=$3::text
   AND c.hidden_at IS NULL AND c.status='finalized'
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
+  AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = caller.id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.status IN ('suspended', 'offboarded')
+        AND (
+            em.actor_id = caller.id
+            OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id)
+        )
+  )
   AND NOT EXISTS (
       SELECT 1
       FROM public.hidden_meetings hidden
       WHERE hidden.tenant_id = c.tenant_id
-        AND hidden.owner_actor_id = $1::text
+        AND hidden.owner_actor_id = caller.id
         AND hidden.capture_session_id = c.id
   )
-  AND c.room_id=$3::text
-  AND NOT EXISTS (SELECT 1 FROM room_member_states departed
-    WHERE departed.room_id=member.room_id AND departed.actor_id=member.actor_id
-      AND departed.participation_epoch_id=member.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.room_member_states departed
+      WHERE departed.room_id = member.room_id
+        AND departed.actor_id = member.actor_id
+        AND departed.participation_epoch_id = member.membership_epoch_id
+        AND departed.left_at IS NOT NULL
+  )
+  AND (
+      (
+          coalesce(parent_floor.floor_room_seq, 0) = 0
+          AND coalesce(room_floor.floor_room_seq, 0) = 0
+      )
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states prior_departure
+              WHERE prior_departure.room_id = member.room_id
+                AND prior_departure.actor_id = member.actor_id
+                AND prior_departure.left_at IS NOT NULL
+                AND prior_departure.participation_epoch_id IS DISTINCT FROM member.membership_epoch_id
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_events prior_removed
+              WHERE prior_removed.room_id = member.room_id
+                AND prior_removed.tenant_id = member.tenant_id
+                AND prior_removed.event_type = 'room.member.removed'
+                AND prior_removed.resource_id = member.actor_id
+                AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_events prior_left
+              WHERE prior_left.room_id = member.room_id
+                AND prior_left.tenant_id = member.tenant_id
+                AND prior_left.event_type = 'room.participation.changed'
+                AND prior_left.resource_id = member.actor_id
+                AND prior_left.payload ->> 'status' = 'left'
+                AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_events prior_added
+              WHERE prior_added.room_id = member.room_id
+                AND prior_added.tenant_id = member.tenant_id
+                AND prior_added.event_type = 'room.member.added'
+                AND prior_added.resource_id = member.actor_id
+              OFFSET 1
+              LIMIT 1
+          )
+      )
+      OR (
+          CASE
+              WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                  COALESCE(
+                      (
+                          SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                          FROM public.room_events cap_ev
+                          WHERE cap_ev.room_id = c.room_id
+                            AND cap_ev.tenant_id = c.tenant_id
+                            AND cap_ev.event_type = 'capture.session.changed'
+                            AND cap_ev.payload ->> 'status' = 'starting'
+                            AND cap_ev.resource_id = c.id
+                          ORDER BY cap_ev.room_seq ASC
+                          LIMIT 1
+                      ),
+                      c.created_at >= member.joined_at
+                  )
+              ELSE
+                  c.created_at >= member.joined_at
+          END
+      )
+  )
   AND (c.created_by_actor_id=member.actor_id OR EXISTS (
-    SELECT 1 FROM messages m WHERE m.room_id=c.room_id AND m.tenant_id=c.tenant_id
+    SELECT 1 FROM public.messages m WHERE m.room_id=c.room_id AND m.tenant_id=c.tenant_id
       AND m.message_kind='conversation' AND m.segments @> jsonb_build_array(jsonb_build_object('type','meeting_notes','capture_id',c.id))))
   AND ($4::timestamptz IS NULL OR c.created_at>=$4)
   AND ($5::timestamptz IS NULL OR c.created_at<$5)
@@ -1505,8 +1610,9 @@ type SearchVoiceLiveMeetingsRow struct {
 	TranscriptDocumentID  string             `json:"transcript_document_id"`
 }
 
-// A recording is available before the nightly knowledge index. The Room and
-// date narrow candidates even when the speaker's name is absent from the notes.
+// A recording is available before the nightly knowledge index. Enforces active
+// root-room depth confinement, non-departed membership, enterprise suspension
+// exclusion, and rejoin epoch floors (strictly bound to capture starting events).
 func (q *Queries) SearchVoiceLiveMeetings(ctx context.Context, arg SearchVoiceLiveMeetingsParams) ([]SearchVoiceLiveMeetingsRow, error) {
 	rows, err := q.db.Query(ctx, searchVoiceLiveMeetings,
 		arg.HumanActorID,

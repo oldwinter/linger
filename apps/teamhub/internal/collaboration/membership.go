@@ -505,13 +505,27 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 	return roomMemberWrite{member: member, addedAgentIDs: addedAgentIDs, added: isNewMembership}, nil
 }
 
-// DeleteRoomMember shares the Room lock with add and role-change, so concurrent operations cannot both remove the last owner.
+// DeleteRoomMember shares the Room lock with add and role-change, so concurrent
+// operations cannot both remove the last owner. Removing a Human atomically
+// revokes their active AnotherMe Agent's membership in the Room and its active
+// standard Side Chats inside the same transaction.
 func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targetActorID string) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	status, err := s.deleteRoomMemberTx(ctx, tx, accountID, roomID, targetActorID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return status, nil
+}
+
+func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roomID, targetActorID string) (int, error) {
 	queries := s.queries.WithTx(tx)
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+roomID); err != nil {
 		return 0, err
@@ -537,23 +551,55 @@ func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targe
 	if authority.Role != string(httpapi.Owner) {
 		return 0, ErrRoomOwnerRequired
 	}
-	// The per-Agent authority lock linearizes the removal before the membership row lock.
-	if err := tenantmembership.LockAgent(ctx, queries, targetActorID); err != nil {
+	lockActorIDs := []string{targetActorID}
+	anotherMeAgentID := ""
+	if target, targetErr := queries.GetActor(ctx, store.GetActorParams{
+		ID: targetActorID, TenantID: authority.TenantID,
+	}); targetErr == nil {
+		lockActorIDs, err = admissionActorIDs(ctx, queries, authority.TenantID, target)
+		if err != nil {
+			return 0, err
+		}
+		if len(lockActorIDs) > 1 {
+			anotherMeAgentID = lockActorIDs[1]
+		}
+	} else if !errors.Is(targetErr, pgx.ErrNoRows) {
+		return 0, targetErr
+	}
+	// The per-Agent authority locks linearize every removal in canonical Actor
+	// order before any membership row lock.
+	slices.Sort(lockActorIDs)
+	if err := tenantmembership.LockAgents(ctx, queries, lockActorIDs...); err != nil {
 		return 0, err
 	}
 	var (
 		member          store.GetRoomMemberForUpdateRow
+		anotherMeMember *store.GetRoomMemberForUpdateRow
 		sideChatMembers []store.GetRoomMemberForUpdateRow
 	)
 	allRoomIDs := append([]string{roomID}, sideChatIDs...)
 	err = func() error {
-		member, err = queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{RoomID: roomID, ActorID: targetActorID})
-		if err != nil {
-			return err
+		for _, actorID := range lockActorIDs {
+			locked, lockErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+				RoomID: roomID, ActorID: actorID,
+			})
+			if actorID == targetActorID {
+				if lockErr != nil {
+					return lockErr
+				}
+				member = locked
+				continue
+			}
+			if errors.Is(lockErr, pgx.ErrNoRows) {
+				continue
+			}
+			if lockErr != nil {
+				return lockErr
+			}
+			rowCopy := locked
+			anotherMeMember = &rowCopy
 		}
-		if member.Role != string(httpapi.Owner) {
-			// Non-owner removals still need the pending decision guard below.
-		} else {
+		if member.Role == string(httpapi.Owner) {
 			owners, countErr := queries.CountRoomOwners(ctx, roomID)
 			if countErr != nil {
 				return countErr
@@ -562,37 +608,44 @@ func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targe
 				return ErrLastRoomOwner
 			}
 		}
-		hasPendingDecision, err := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
-			RoomID: roomID, ActorID: targetActorID,
-		})
-		if err != nil {
-			return err
-		}
-		if hasPendingDecision {
-			return ErrPendingCardDecision
-		}
-		for _, sideChatID := range sideChatIDs {
-			scMember, scErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
-				RoomID: sideChatID, ActorID: targetActorID,
-			})
-			if errors.Is(scErr, pgx.ErrNoRows) {
+		for _, checkActorID := range []string{targetActorID, anotherMeAgentID} {
+			if checkActorID == "" || (checkActorID == anotherMeAgentID && anotherMeMember == nil) {
 				continue
 			}
-			if scErr != nil {
-				return scErr
-			}
-			scPending, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
-				RoomID: sideChatID, ActorID: targetActorID,
+			hasPendingDecision, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
+				RoomID: roomID, ActorID: checkActorID,
 			})
 			if pendingErr != nil {
 				return pendingErr
 			}
-			if scPending {
+			if hasPendingDecision {
 				return ErrPendingCardDecision
 			}
-			sideChatMembers = append(sideChatMembers, scMember)
 		}
-		return agentruntimestate.LockRoomMembershipContexts(ctx, queries, []string{targetActorID}, allRoomIDs)
+		for _, sideChatID := range sideChatIDs {
+			for _, actorID := range lockActorIDs {
+				scMember, scErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+					RoomID: sideChatID, ActorID: actorID,
+				})
+				if errors.Is(scErr, pgx.ErrNoRows) {
+					continue
+				}
+				if scErr != nil {
+					return scErr
+				}
+				scPending, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
+					RoomID: sideChatID, ActorID: actorID,
+				})
+				if pendingErr != nil {
+					return pendingErr
+				}
+				if scPending {
+					return ErrPendingCardDecision
+				}
+				sideChatMembers = append(sideChatMembers, scMember)
+			}
+		}
+		return agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, allRoomIDs)
 	}()
 	if err != nil {
 		return 0, err
@@ -607,13 +660,15 @@ func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targe
 	if err := RemoveRoomMember(ctx, tx, queries, member, authority.CallerActorID); err != nil {
 		return 0, err
 	}
+	if anotherMeMember != nil {
+		if err := RemoveRoomMember(ctx, tx, queries, *anotherMeMember, authority.CallerActorID); err != nil {
+			return 0, err
+		}
+	}
 	for _, scMember := range sideChatMembers {
 		if err := RemoveRoomMember(ctx, tx, queries, scMember, authority.CallerActorID); err != nil {
 			return 0, err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
 	}
 	return http.StatusNoContent, nil
 }

@@ -130,14 +130,150 @@ func (q *Queries) AttachCaptureTranscriptDocument(ctx context.Context, arg Attac
 
 const getCaptureSessionForAccount = `-- name: GetCaptureSessionForAccount :one
 SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused
-FROM capture_sessions session
-JOIN actors caller
-  ON caller.tenant_id=session.tenant_id AND caller.account_id=$2 AND caller.kind='human'
-JOIN room_members membership
-  ON membership.room_id=session.room_id AND membership.actor_id=caller.id
-JOIN rooms room
-  ON room.id=session.room_id AND room.tenant_id=session.tenant_id AND room.deleted_at IS NULL
-WHERE session.id=$1
+FROM public.capture_sessions session
+JOIN public.rooms room
+  ON room.id = session.room_id
+ AND room.tenant_id = session.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller
+  ON caller.tenant_id = session.tenant_id
+ AND caller.account_id = $2
+ AND caller.kind = 'human'
+JOIN public.room_members membership
+  ON membership.tenant_id = session.tenant_id
+ AND membership.room_id = access_room.id
+ AND membership.actor_id = caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor
+  ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+ AND parent_floor.room_id = access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor
+  ON room_floor.membership_epoch_id = membership.membership_epoch_id
+ AND room_floor.room_id = room.id
+WHERE session.id = $1
+  AND session.hidden_at IS NULL
+  AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+  AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = caller.id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.status IN ('suspended', 'offboarded')
+        AND (
+            em.actor_id = caller.id
+            OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id)
+        )
+  )
+  AND (
+      (
+          session.created_by_actor_id = caller.id
+          AND (
+              access_room.direct_human_actor_id = caller.id
+              OR access_room.channel_human_actor_id = caller.id
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = caller.id
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = caller.id
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = session.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = caller.id
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed
+              WHERE departed.room_id = membership.room_id
+                AND departed.actor_id = membership.actor_id
+                AND departed.participation_epoch_id = membership.membership_epoch_id
+                AND departed.left_at IS NOT NULL
+          )
+          AND (
+              (
+                  coalesce(parent_floor.floor_room_seq, 0) = 0
+                  AND coalesce(room_floor.floor_room_seq, 0) = 0
+              )
+              OR (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM public.room_member_states prior_departure
+                      WHERE prior_departure.room_id = membership.room_id
+                        AND prior_departure.actor_id = membership.actor_id
+                        AND prior_departure.left_at IS NOT NULL
+                        AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.room_events prior_removed
+                      WHERE prior_removed.room_id = membership.room_id
+                        AND prior_removed.tenant_id = membership.tenant_id
+                        AND prior_removed.event_type = 'room.member.removed'
+                        AND prior_removed.resource_id = membership.actor_id
+                        AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.room_events prior_left
+                      WHERE prior_left.room_id = membership.room_id
+                        AND prior_left.tenant_id = membership.tenant_id
+                        AND prior_left.event_type = 'room.participation.changed'
+                        AND prior_left.resource_id = membership.actor_id
+                        AND prior_left.payload ->> 'status' = 'left'
+                        AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.room_events prior_added
+                      WHERE prior_added.room_id = membership.room_id
+                        AND prior_added.tenant_id = membership.tenant_id
+                        AND prior_added.event_type = 'room.member.added'
+                        AND prior_added.resource_id = membership.actor_id
+                      OFFSET 1
+                      LIMIT 1
+                  )
+              )
+              OR (
+                  CASE
+                      WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                          COALESCE(
+                              (
+                                  SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                  FROM public.room_events cap_ev
+                                  WHERE cap_ev.room_id = session.room_id
+                                    AND cap_ev.tenant_id = session.tenant_id
+                                    AND cap_ev.event_type = 'capture.session.changed'
+                                    AND cap_ev.payload ->> 'status' = 'starting'
+                                    AND cap_ev.resource_id = session.id
+                                  ORDER BY cap_ev.room_seq ASC
+                                  LIMIT 1
+                              ),
+                              session.created_at >= membership.joined_at
+                          )
+                      ELSE
+                          session.created_at >= membership.joined_at
+                  END
+              )
+          )
+      )
+  )
 FOR KEY SHARE OF membership
 `
 
@@ -146,6 +282,10 @@ type GetCaptureSessionForAccountParams struct {
 	AccountID pgtype.Text `json:"account_id"`
 }
 
+// Locks the caller's active root membership row FOR KEY SHARE after enforcing
+// active root-room depth confinement, capture.hidden_at IS NULL, enterprise
+// suspension exclusion, personal room creator preservation, and rejoin epoch
+// floors strictly bound to capture starting events.
 func (q *Queries) GetCaptureSessionForAccount(ctx context.Context, arg GetCaptureSessionForAccountParams) (CaptureSession, error) {
 	row := q.db.QueryRow(ctx, getCaptureSessionForAccount, arg.ID, arg.AccountID)
 	var i CaptureSession

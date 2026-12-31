@@ -586,6 +586,7 @@ WHERE capture.status = 'finalized'
                           WHERE cap_ev.room_id = capture.room_id
                             AND cap_ev.tenant_id = capture.tenant_id
                             AND cap_ev.event_type = 'capture.session.changed'
+                            AND cap_ev.payload ->> 'status' = 'starting'
                             AND cap_ev.resource_id = capture.id
                           ORDER BY cap_ev.room_seq ASC
                           LIMIT 1
@@ -772,6 +773,7 @@ FROM (
                             WHERE cap_ev.room_id = capture.room_id
                               AND cap_ev.tenant_id = capture.tenant_id
                               AND cap_ev.event_type = 'capture.session.changed'
+                              AND cap_ev.payload ->> 'status' = 'starting'
                               AND cap_ev.resource_id = capture.id
                             ORDER BY cap_ev.room_seq ASC
                             LIMIT 1
