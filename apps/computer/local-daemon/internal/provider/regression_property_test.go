@@ -274,9 +274,16 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			}
 		}
 		if homeIsAbs && native.IsBYORACPRuntime(prov) {
-			for _, managed := range localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome) {
-				if !slices.Contains(policy.ReadOnlyPaths, managed) {
-					rt.Fatalf("BYOR %s managed path %q missing from ReadOnlyPaths %v", prov, managed, policy.ReadOnlyPaths)
+			if readOnlySweep {
+				if !slices.Contains(policy.ReadOnlyPaths, runtimeHome) {
+					rt.Fatalf("readOnlySweep missing BYOR runtimeHome %q in ReadOnlyPaths for %s: %v", runtimeHome, prov, policy.ReadOnlyPaths)
+				}
+			} else {
+				wantSealed := runtime.GOOS != "linux"
+				for _, managed := range localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome) {
+					if slices.Contains(policy.ReadOnlyPaths, managed) != wantSealed {
+						rt.Fatalf("BYOR %s managed path %q in ReadOnlyPaths = %v, want %v (goos=%s)", prov, managed, slices.Contains(policy.ReadOnlyPaths, managed), wantSealed, runtime.GOOS)
+					}
 				}
 			}
 		}
