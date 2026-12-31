@@ -20,10 +20,11 @@ const (
 	// ends with unconfirmed survivors (such as EPERM, ENOSYS, or reap timeout).
 	defaultUnconfirmedSurvivorLeaseHold = 5 * time.Second
 	maxTeardownLineageReserve           = 350 * time.Millisecond
+	maxTeardownReleaseReserve           = 250 * time.Millisecond
 	unconfirmedCleanupPollInterval      = 40 * time.Millisecond
-	unconfirmedCleanupStepBudget        = 30 * time.Millisecond
+	unconfirmedCleanupStepBudget        = 150 * time.Millisecond
 	maxPostCloseDrainJoinBound          = 50 * time.Millisecond
-	maxBoundedProcessReleaseWait        = 50 * time.Millisecond
+	maxBoundedProcessReleaseWait        = 500 * time.Millisecond
 	minCleanProcessReleaseWait          = 5 * time.Millisecond
 )
 
@@ -249,8 +250,11 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	}
 
 	rem := deadline.Sub(nowFn())
-	lineageReserve := min(rem/3, maxTeardownLineageReserve)
-	pipeDeadline := deadline.Add(-lineageReserve)
+	releaseReserve := min(rem/4, maxTeardownReleaseReserve)
+	workRem := rem - releaseReserve
+	lineageReserve := min(workRem/3, maxTeardownLineageReserve)
+	preReleaseDeadline := deadline.Add(-releaseReserve)
+	pipeDeadline := preReleaseDeadline.Add(-lineageReserve)
 	pipeRep := hooks.reapPlatform(cmd, pipeDeadline, nowFn)
 	if hooks.onPipeReap != nil {
 		hooks.onPipeReap(pipeRep)
@@ -259,7 +263,11 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	empty := hooks.waitEmpty(cmd, 0)
 	signalTimedOut := false
 	if !empty {
-		if sigRem := deadline.Sub(nowFn()); sigRem > 0 {
+		sigRem := preReleaseDeadline.Sub(nowFn())
+		if sigRem <= 0 {
+			sigRem = deadline.Sub(nowFn())
+		}
+		if sigRem > 0 {
 			if !callBoundedDuration(sigRem, func() {
 				_ = hooks.signalCmd(cmd, syscall.SIGKILL)
 			}) {
@@ -272,15 +280,19 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 
 	var lineageRep process.ReapReport
 	lineageSkippedOnDeadline := false
-	if rem = deadline.Sub(nowFn()); rem > 0 {
-		lineageRep = hooks.reapLineage(cmd, rem)
+	linRem := preReleaseDeadline.Sub(nowFn())
+	if linRem <= 0 {
+		linRem = deadline.Sub(nowFn())
+	}
+	if linRem > 0 {
+		lineageRep = hooks.reapLineage(cmd, linRem)
 	} else {
 		lineageSkippedOnDeadline = true
 	}
 
 	if pipeRep.status != managedReapClean && pipeRep.ops.hasPipeSentinel() {
-		if rem = deadline.Sub(nowFn()); rem > 0 {
-			retryRep := hooks.retryPlatform(pipeRep.ops, deadline)
+		if rem = preReleaseDeadline.Sub(nowFn()); rem > 0 {
+			retryRep := hooks.retryPlatform(pipeRep.ops, preReleaseDeadline)
 			pipeRep.ops = retryRep.ops
 			for _, pid := range retryRep.signaledPIDs {
 				if !slices.Contains(pipeRep.signaledPIDs, pid) {
@@ -306,17 +318,21 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	if !empty {
 		empty = hooks.waitEmpty(cmd, 0)
 		if !empty && !signalTimedOut {
-			if rem = deadline.Sub(nowFn()); rem > 0 {
-				empty = hooks.waitEmpty(cmd, rem)
+			waitRem := preReleaseDeadline.Sub(nowFn())
+			if waitRem <= 0 {
+				waitRem = deadline.Sub(nowFn())
+			}
+			if waitRem > 0 {
+				empty = hooks.waitEmpty(cmd, waitRem)
 			}
 		}
 	}
 
-	rem = deadline.Sub(nowFn())
+	drainRem := preReleaseDeadline.Sub(nowFn())
 	var graceDrain time.Duration
-	if pipeRep.status == managedReapClean && !signalTimedOut && !lineageSkippedOnDeadline && lineageRep.Remaining == 0 && empty && rem > 0 {
-		postCloseReserve := min(rem/2, maxPostCloseDrainJoinBound)
-		graceDrain = min(defaultMultimodalPipeWaitDelay, max(time.Duration(0), rem-postCloseReserve))
+	if pipeRep.status == managedReapClean && !signalTimedOut && !lineageSkippedOnDeadline && lineageRep.Remaining == 0 && empty && drainRem > 0 {
+		postCloseReserve := min(drainRem/2, maxPostCloseDrainJoinBound)
+		graceDrain = min(defaultMultimodalPipeWaitDelay, max(time.Duration(0), drainRem-postCloseReserve))
 	}
 	drainTimedOut := drainAndDetachManagedCommandTracker(cmd, graceDrain, deadline, nowFn)
 
@@ -356,7 +372,7 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 
 	if res.clean() {
 		rel := newBoundedProcessRelease()
-		relBudget := min(max(time.Duration(0), deadline.Sub(nowFn())), maxBoundedProcessReleaseWait)
+		relBudget := max(time.Duration(0), deadline.Sub(nowFn()))
 		if rel.runBounded(cmd, hooks.releaseCmd, relBudget) {
 			return res, nil
 		}

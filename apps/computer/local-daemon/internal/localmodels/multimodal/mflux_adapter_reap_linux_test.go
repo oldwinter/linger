@@ -613,3 +613,69 @@ func TestLinuxLiveWaitidPGIDAndDetachedSetsidEnvStrippedFastExitReap(t *testing.
 		assertGrandchildReaped(t, receipt.PID, 2*time.Second)
 	})
 }
+
+func TestLinuxLive3415_DetachedSetsidWriterNaturalEOFSkipsPass2ConfirmationWalk(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	dir := t.TempDir()
+	lifetimeDir := filepath.Join(dir, "lifetime")
+	if err := os.MkdirAll(lifetimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	receiptPath := filepath.Join(dir, "fastpath_b_receipt.json")
+	outputBuf := newBoundedOutputBuffer(1024)
+
+	cmd := exec.Command(exe, "-test.run=^TestLinuxLiveReapHelperProcess$")
+	cmd.Env = buildTrackedMultimodalCLIEnv(os.Environ(), withFakeGoRaceSlice([]string{
+		"LINGER_LINUX_REAP_ROLE=root_setsid_lease_only",
+		"LINGER_LINUX_REAP_LIFETIME_DIR=" + lifetimeDir,
+		"LINGER_LINUX_REAP_RECEIPT_FILE=" + receiptPath,
+	}), exe, nil)
+	cmd.WaitDelay = defaultMultimodalPipeWaitDelay
+	cmd.Stdout = outputBuf
+	cmd.Stderr = outputBuf
+	process.Prepare(cmd)
+
+	var procScans atomic.Int32
+	var capturedTracker *managedCommandTracker
+	if err := startManagedCommand(cmd, outputBuf, func(_ *exec.Cmd, tr *managedCommandTracker) {
+		capturedTracker = tr
+		tr.readProcDirFn = func(d string) ([]os.DirEntry, error) {
+			procScans.Add(1)
+			return os.ReadDir(d)
+		}
+	}, process.Start); err != nil {
+		t.Fatalf("startManagedCommand: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(lifetimeDir)
+		_ = reapManagedCommandTree(cmd)
+	})
+
+	if err := waitManagedCommand(cmd); err != nil {
+		t.Fatalf("waitManagedCommand: %v", err)
+	}
+	receipt := readLinuxReapReceipt(t, receiptPath)
+	if capturedTracker.leaseNaturalEOF.Load() {
+		t.Fatalf("expected leaseNaturalEOF == false while detached writer %d holds FD 3", receipt.PID)
+	}
+
+	res := reapManagedCommandTree(cmd)
+	if !res.clean() {
+		t.Fatalf("expected clean reapManagedCommandTree, got %+v", res)
+	}
+	if !slices.Contains(res.signaledPIDs, receipt.PID) {
+		t.Fatalf("expected Pass 1 to signal detached writer %d, got %v", receipt.PID, res.signaledPIDs)
+	}
+	if got := procScans.Load(); got != 1 {
+		t.Fatalf("expected Fast-Path B to skip Pass 2 after detached writer exit closed lease pipe (1 /proc scan), got %d", got)
+	}
+	if !capturedTracker.outNaturalEOF.Load() || !capturedTracker.leaseNaturalEOF.Load() {
+		t.Fatalf("expected both pipes to reach natural EOF after writer kill, got out=%v lease=%v",
+			capturedTracker.outNaturalEOF.Load(), capturedTracker.leaseNaturalEOF.Load())
+	}
+	assertGrandchildReaped(t, receipt.PID, 2*time.Second)
+}
