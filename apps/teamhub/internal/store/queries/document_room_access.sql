@@ -179,48 +179,164 @@ WHERE room.id = sqlc.arg(room_id)::text
 
 -- name: ListRoomDocumentIDsForHuman :many
 -- ListRoomDocumentIDsForHuman lists active Documents bound to a live,
--- actively participating Room (or depth-1 Thread under a live root Room).
+-- actively participating Room (or depth-1 Thread under a live root Room),
+-- excluding Room bindings backed solely by withdrawn queued Messages.
+WITH authorized_room AS MATERIALIZED (
+    SELECT room.id AS room_id,
+           room.tenant_id,
+           access_room.id AS access_room_id,
+           principal.id AS actor_id
+    FROM rooms room
+    JOIN actors principal
+      ON principal.account_id = sqlc.arg(account_id)::text
+     AND principal.kind = 'human'
+     AND principal.tenant_id = room.tenant_id
+     AND NOT EXISTS (
+         SELECT 1 FROM enterprise_memberships em
+         WHERE em.tenant_id = principal.tenant_id
+           AND em.actor_id = principal.id
+           AND em.status IN ('suspended', 'offboarded')
+     )
+     AND NOT EXISTS (
+         SELECT 1 FROM enterprise_memberships em
+         WHERE em.tenant_id = principal.tenant_id
+           AND principal.account_id IS NOT NULL
+           AND em.account_id = principal.account_id
+           AND em.status IN ('suspended', 'offboarded')
+     )
+    JOIN rooms access_room
+      ON access_room.id = COALESCE(room.parent_room_id, room.id)
+     AND access_room.tenant_id = room.tenant_id
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND access_room.parent_room_id IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = principal.id)
+    JOIN active_room_members member
+      ON member.room_id = access_room.id
+     AND member.tenant_id = room.tenant_id
+     AND member.actor_id = principal.id
+    WHERE room.id = sqlc.arg(room_id)::text
+      AND room.deleted_at IS NULL
+      AND room.deletion_started_at IS NULL
+      AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = principal.id)
+      AND room_actor_participating(access_room.id, principal.id)
+), canceled_inbox_candidates AS MATERIALIZED (
+    SELECT DISTINCT ari.source_message_id AS message_id
+    FROM agent_runtime_inputs ari
+    WHERE EXISTS (SELECT 1 FROM authorized_room)
+      AND ari.source_kind = 'inbox'
+      AND ari.source_message_id IS NOT NULL
+      AND ari.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+), withdrawn_message_ids AS MATERIALIZED (
+    SELECT c.message_id
+    FROM canceled_inbox_candidates c
+    LEFT JOIN agent_runtime_inputs rem
+      ON rem.source_kind = 'inbox'
+     AND rem.source_message_id = c.message_id
+     AND (rem.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+    WHERE rem.source_message_id IS NULL
+), withdrawn_candidate_bindings AS MATERIALIZED (
+    SELECT DISTINCT ON (b.id)
+           b.id AS binding_id,
+           b.tenant_id,
+           b.room_id,
+           b.document_id,
+           b.role,
+           b.updated_at AS binding_updated_at,
+           m.id AS message_id,
+           m.room_id AS message_room_id,
+           m.created_at AS message_created_at,
+           m.room_seq AS message_room_seq
+    FROM authorized_room ar
+    JOIN withdrawn_message_ids wmi ON true
+    JOIN messages m
+      ON m.id = wmi.message_id
+     AND m.tenant_id = ar.tenant_id
+    JOIN rooms mr
+      ON mr.id = m.room_id
+     AND mr.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL (
+        SELECT elem->>'document_id' AS document_id
+        FROM jsonb_array_elements(m.attachments) elem
+        WHERE m.attachments <> '[]'::jsonb
+          AND COALESCE(elem->>'document_id', '') <> ''
+        UNION
+        SELECT seg->>'document_id' AS document_id
+        FROM jsonb_array_elements(m.segments) seg
+        WHERE COALESCE(seg->>'document_id', '') <> ''
+    ) doc_ref
+    JOIN document_context_bindings b
+      ON b.tenant_id = ar.tenant_id
+     AND b.document_id = doc_ref.document_id
+     AND b.binding_kind = 'room'
+     AND b.room_id = ar.room_id
+     AND b.status = 'active'
+     AND ar.room_id IN (m.room_id, COALESCE(mr.parent_room_id, mr.id))
+    ORDER BY b.id, m.created_at ASC, m.id ASC
+), kept_withdrawn_bindings AS MATERIALIZED (
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN rooms scope_room
+      ON scope_room.tenant_id = wcb.tenant_id
+     AND (scope_room.id = wcb.room_id OR scope_room.parent_room_id = wcb.room_id)
+    JOIN messages vm
+      ON vm.tenant_id = wcb.tenant_id
+     AND vm.room_id = scope_room.id
+     AND vm.id <> wcb.message_id
+     AND (
+         (vm.attachments <> '[]'::jsonb
+          AND vm.attachments @> jsonb_build_array(jsonb_build_object('document_id', wcb.document_id)))
+         OR vm.segments @> jsonb_build_array(jsonb_build_object('document_id', wcb.document_id))
+     )
+    LEFT JOIN withdrawn_message_ids vm_w ON vm_w.message_id = vm.id
+    WHERE vm_w.message_id IS NULL
+    UNION
+    SELECT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    WHERE wcb.role = 'viewer' AND wcb.binding_updated_at > wcb.message_created_at
+    UNION
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN document_events de
+      ON de.tenant_id = wcb.tenant_id
+     AND de.document_id = wcb.document_id
+     AND de.event_type IN ('document.created', 'document.binding_updated')
+     AND de.occurred_at < wcb.message_created_at
+    LEFT JOIN room_events pub
+      ON pub.tenant_id = wcb.tenant_id
+     AND pub.room_id = wcb.message_room_id
+     AND pub.room_seq = wcb.message_room_seq
+    LEFT JOIN room_events upload_evt
+      ON upload_evt.tenant_id = wcb.tenant_id
+     AND upload_evt.room_id = wcb.message_room_id
+     AND upload_evt.event_type = 'document.created'
+     AND upload_evt.resource_id = wcb.document_id
+     AND upload_evt.occurred_at = pub.occurred_at
+    WHERE wcb.binding_updated_at < wcb.message_created_at
+      AND upload_evt.event_id IS NULL
+), suppressed_room_bindings AS MATERIALIZED (
+    SELECT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    LEFT JOIN kept_withdrawn_bindings kb ON kb.binding_id = wcb.binding_id
+    WHERE kb.binding_id IS NULL
+)
 SELECT document.id,
        GREATEST(document.updated_at, COALESCE(body.updated_at, document.updated_at))::timestamptz AS sort_time
-FROM rooms room
-JOIN actors principal
-  ON principal.account_id = sqlc.arg(account_id)::text
- AND principal.kind = 'human'
- AND principal.tenant_id = room.tenant_id
- AND NOT EXISTS (
-     SELECT 1
-     FROM enterprise_memberships em
-     WHERE em.tenant_id = principal.tenant_id
-       AND (em.actor_id = principal.id OR (principal.account_id IS NOT NULL AND em.account_id = principal.account_id))
-       AND em.status IN ('suspended', 'offboarded')
- )
-JOIN rooms access_room
-  ON access_room.id = COALESCE(room.parent_room_id, room.id)
- AND access_room.tenant_id = room.tenant_id
- AND access_room.deleted_at IS NULL
- AND access_room.deletion_started_at IS NULL
- AND access_room.parent_room_id IS NULL
- AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = principal.id)
-JOIN active_room_members member
-  ON member.room_id = access_room.id
- AND member.tenant_id = room.tenant_id
- AND member.actor_id = principal.id
+FROM authorized_room ar
 JOIN document_context_bindings binding
-  ON binding.tenant_id = room.tenant_id
+  ON binding.tenant_id = ar.tenant_id
  AND binding.binding_kind = 'room'
- AND binding.room_id = room.id
+ AND binding.room_id = ar.room_id
  AND binding.status = 'active'
+LEFT JOIN suppressed_room_bindings srb
+  ON srb.binding_id = binding.id
 JOIN documents document
   ON document.id = binding.document_id
  AND document.tenant_id = binding.tenant_id
  AND document.status = 'active'
 LEFT JOIN document_bodies body
   ON body.document_id = document.id
-WHERE room.id = sqlc.arg(room_id)::text
-  AND room.deleted_at IS NULL
-  AND room.deletion_started_at IS NULL
-  AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = principal.id)
-  AND room_actor_participating(access_room.id, principal.id)
+WHERE srb.binding_id IS NULL
   AND (
       NOT sqlc.arg(has_cursor)::boolean
       OR (GREATEST(document.updated_at, COALESCE(body.updated_at, document.updated_at)), document.id)

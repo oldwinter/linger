@@ -108,6 +108,13 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
+		        AND em.actor_id=actor.id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=actor.tenant_id
+		        AND actor.account_id IS NOT NULL
 		        AND em.account_id=actor.account_id
 		        AND em.status IN ('suspended', 'offboarded')
 		  )
@@ -379,6 +386,13 @@ func getPersonalPlacement(ctx context.Context, tx pgx.Tx, accountID, placementID
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
+		        AND em.actor_id=actor.id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=actor.tenant_id
+		        AND actor.account_id IS NOT NULL
 		        AND em.account_id=actor.account_id
 		        AND em.status IN ('suspended', 'offboarded')
 		  )
@@ -408,6 +422,13 @@ func personalTreePrincipal(ctx context.Context, tx treeQuerier, accountID, tenan
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
+		        AND em.actor_id=actor.id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=actor.tenant_id
+		        AND actor.account_id IS NOT NULL
 		        AND em.account_id=actor.account_id
 		        AND em.status IN ('suspended', 'offboarded')
 		  )`, accountID, tenantID).Scan(&actorID)

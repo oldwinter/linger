@@ -467,9 +467,9 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (Page[Document]
 	for i, hit := range hits {
 		hitIDs[i] = hit.ID
 	}
-	// The Human reads every active Document and the page query and getMany share
-	// one snapshot, so every hit is readable.
-	hydrated, err := getMany(ctx, tx, input.AccountID, hitIDs)
+	// The Human reads every active Document under strict access rules and both
+	// queries share one snapshot, so every hit is strictly readable.
+	hydrated, err := getManyStrict(ctx, tx, input.AccountID, hitIDs)
 	if err != nil {
 		return Page[Document]{}, err
 	}
