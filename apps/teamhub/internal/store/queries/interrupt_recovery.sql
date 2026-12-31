@@ -1,6 +1,21 @@
 -- name: GetInterruptionEpochStart :one
--- The epoch row is replaced before the interrupted Runs are classified.
-SELECT min(started_at)::timestamptz AS started_at FROM agent_service_epochs;
+-- Under the epoch-transition advisory lock, report whether the requested epoch
+-- is already active and otherwise delete the prior row while returning its
+-- start timestamp. Deleting the prior row waits for every Runtime write still
+-- holding FOR KEY SHARE on it.
+WITH current_epoch AS (
+    SELECT epoch
+    FROM agent_service_epochs
+), replaced AS (
+    DELETE FROM agent_service_epochs
+    WHERE epoch IS DISTINCT FROM sqlc.arg(epoch)::text
+    RETURNING started_at
+)
+SELECT
+    EXISTS (
+        SELECT 1 FROM current_epoch WHERE epoch = sqlc.arg(epoch)::text
+    )::boolean AS already_active,
+    (SELECT min(started_at) FROM replaced)::timestamptz AS started_at;
 
 -- name: ListInterruptedRecoveryInputs :many
 -- Read all decision inputs at one READ COMMITTED statement snapshot. The
