@@ -27,6 +27,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	runEndPos := 0
 	runNextByte := byte(0)
 	runHasPlus := false
+	runHasSepTok := false
 	runsChecked := 0
 	totalDecoded := 0
 	budgetExhausted := false
@@ -307,6 +308,9 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					}
 				}
 			}
+			if !budgetExhausted && fullLen <= 4096 {
+				probeDelimRunMixedB64Seps3502(full, fullLen, depth, trusted, slots)
+			}
 			return
 		}
 		trimStartAfterWord := trimStartExt
@@ -372,6 +376,9 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				}
 			}
 		}
+		if !stopRetries() && fullLen <= 4096 {
+			probeDelimRunMixedB64Seps3502(full, fullLen, depth, trusted, slots)
+		}
 	}
 
 	flushPlusChain := func(seq []string, nextByte byte) {
@@ -407,10 +414,12 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		}
 		nextByte := runNextByte
 		hasPlus := runHasPlus
+		hasSepTok := runHasSepTok
 		rStart := runStartPos
 		rEnd := runEndPos
 		runNextByte = 0
 		runHasPlus = false
+		runHasSepTok = false
 		runStartPos = -1
 		runEndPos = 0
 		if len(run) < 2 || runBytes < 12 {
@@ -432,16 +441,70 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		slotsBefore := len(*slots)
 		runsBefore := runsChecked
 		decBefore := totalDecoded
-		flushSlice(full, fullLen, nextByte)
+		sepTokCount := 0
+		firstSepIdx := -1
+		hasMultiCharSepTok := false
+		hasMultiCharNonSep := false
+		noSepLen := 0
+		if hasSepTok {
+			noPlusScratch = noPlusScratch[:0]
+			for idx, tok := range full {
+				if isPureB64SepToken3502(tok) {
+					sepTokCount++
+					if firstSepIdx < 0 {
+						firstSepIdx = idx
+					}
+					if len(tok) >= 2 {
+						hasMultiCharSepTok = true
+					}
+					continue
+				}
+				if len(tok) >= 2 {
+					hasMultiCharNonSep = true
+				}
+				noPlusScratch = append(noPlusScratch, tok)
+				noSepLen += len(tok)
+			}
+		}
+		skipRawFull := hasMultiCharSepTok || (sepTokCount >= 2 && hasMultiCharNonSep)
+		if !skipRawFull {
+			flushSlice(full, fullLen, nextByte)
+		}
 		trimmedAssign := len(full) >= 3 && isBenignTrailingEqAssignToken3464(full[len(full)-1], nextByte)
-		if trimmedAssign && !budgetExhausted {
+		if !skipRawFull && trimmedAssign && !budgetExhausted {
 			prefix := full[:len(full)-1]
 			flushSlice(prefix, fullLen-len(full[len(full)-1]), 0)
 		}
-		if hasPlus && !budgetExhausted {
+		if hasPlus && !skipRawFull && !budgetExhausted {
 			flushPlusChain(full, nextByte)
 			if trimmedAssign && !budgetExhausted {
 				flushPlusChain(full[:len(full)-1], 0)
+			}
+		}
+		if hasSepTok && !budgetExhausted {
+			if sepTokCount >= 2 {
+				if len(noPlusScratch) >= 2 && noSepLen >= 12 {
+					flushSlice(noPlusScratch, noSepLen, nextByte)
+					if len(noPlusScratch) >= 3 && !budgetExhausted && isBenignTrailingEqAssignToken3464(noPlusScratch[len(noPlusScratch)-1], nextByte) {
+						flushSlice(noPlusScratch[:len(noPlusScratch)-1], noSepLen-len(noPlusScratch[len(noPlusScratch)-1]), 0)
+					}
+				}
+			} else if sepTokCount == 1 {
+				if firstSepIdx >= 2 {
+					pre := full[:firstSepIdx]
+					if preLen := sumTokenLens3432(pre); preLen >= 12 {
+						flushSlice(pre, preLen, 0)
+					}
+				}
+				if !budgetExhausted && len(full)-(firstSepIdx+1) >= 2 {
+					post := full[firstSepIdx+1:]
+					if postLen := sumTokenLens3432(post); postLen >= 12 {
+						flushSlice(post, postLen, nextByte)
+					}
+				}
+				if !budgetExhausted && len(noPlusScratch) >= 2 && noSepLen >= 12 {
+					inspectCandidateSlice(noPlusScratch, noSepLen, nextByte, true)
+				}
 			}
 		}
 		if rawRun != "" && !budgetExhausted && len(*slots) == slotsBefore && runsChecked == runsBefore && totalDecoded == decBefore {
@@ -470,7 +533,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
 			}
 			i++
 			if c == '\n' {
@@ -521,12 +584,13 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
 			}
 			continue
 		}
-		if !isCompactBase64Token(tok) || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
-			(hasSlash && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
+		isPureSep := len(run) > 0 && isPureB64SepToken3502(tok)
+		if !isPureSep && (!isCompactBase64Token(tok) || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
+			(hasSlash && (isFastLowerSlashPath3502(tok) || isBenignSlashMediaType3502(tok) || looksLikeBenignSlashToken(tok)))) {
 			if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
@@ -537,12 +601,14 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
 			}
 			continue
 		}
 		if tok == "+" {
 			runHasPlus = true
+		} else if isPureSep {
+			runHasSepTok = true
 		}
 		if len(run) == 0 {
 			runStartPos = start
@@ -561,7 +627,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runStartPos, runEndPos = run[:0], 0, 0, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
 			}
 		} else if len(run) == 16 && len(tok) <= 64 && run[0] == tok && (afterCh == ' ' || afterCh == '\t') {
 			allSame := true

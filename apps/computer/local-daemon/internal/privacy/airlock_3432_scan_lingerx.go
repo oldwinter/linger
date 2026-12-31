@@ -278,7 +278,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		if (tokLen > 1 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) &&
 			(isMultilineRuleSeparator3366(raw[start:tokEnd]) || isCodeCommentOrOperatorToken3366(raw[start:tokEnd]))) ||
 			(c == '/' && start > 0 && raw[start-1] == '<' && tokEnd < n && raw[tokEnd] == '>' && isAllLowerHTMLCloseTag3386(raw[start:tokEnd])) ||
-			(hasSlash && (isMediaTypeShape(raw[start:tokEnd]) || isFastLowerSlashPath3502(raw[start:tokEnd]) || looksLikeBenignSlashToken3502(raw[start:tokEnd]))) {
+			(hasSlash && (isFastLowerSlashPath3502(raw[start:tokEnd]) || isBenignSlashMediaType3502(raw[start:tokEnd]) || looksLikeBenignSlashToken3502(raw[start:tokEnd]))) {
 			if dStream != nil && dStream.active {
 				if dStream.hasViolation() {
 					var wLen int
@@ -414,9 +414,13 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 					delimKind = dk
 					nextPos = i + 1
 					hasDelim = true
-				} else if cNext == ' ' && dk != delimDot3432 && dk != delimSQuote3432 && dk != delimEq3432 &&
+				} else if cNext == ' ' && dk != delimSQuote3432 && dk != delimEq3432 &&
 					i+2 < n && isDelimTokByte3432(raw[i+2]) {
-					delimKind = dk
+					if dk == delimDot3432 {
+						delimKind = delimDotSpaced3502
+					} else {
+						delimKind = dk
+					}
 					nextPos = i + 2
 					hasDelim = true
 				}
@@ -424,7 +428,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				delimKind = delimTab3502
 				nextPos = i + 1
 				hasDelim = true
-			} else if cDelim == ' ' && isDelimTokByte3432(cNext) {
+			} else if cDelim == ' ' && isDelimTokByte3432(cNext) && cNext != '-' && cNext != '/' && cNext != '_' {
 				nextPos = i + 1
 				skipSlowDelim = true
 			} else if cDelim == ' ' && cNext == '=' && i+3 < n && raw[i+2] == ' ' && isDelimTokByte3432(raw[i+3]) {

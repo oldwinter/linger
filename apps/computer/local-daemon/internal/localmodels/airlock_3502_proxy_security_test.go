@@ -216,6 +216,59 @@ func TestByokAndSSEExternalGatewayProxyIssue3502Matrix(t *testing.T) {
 			blockedCase{name: "p06_seg4_slash_" + sec.name, body: chatContent(strings.Join(chunks4Raw, "/")), leak: sec.raw},
 			blockedCase{name: "p06_seg3_slash_" + sec.name, body: chatContent(strings.Join(chunks3Raw, "/")), leak: sec.raw},
 		)
+
+		joinAlt := func(parts []string, seps []string) string {
+			var b strings.Builder
+			for i, p := range parts {
+				if i > 0 {
+					b.WriteString(seps[(i-1)%len(seps)])
+				}
+				b.WriteString(p)
+			}
+			return b.String()
+		}
+		for _, wCase := range []struct {
+			tag    string
+			chunks []string
+		}{
+			{"w4", chunks4},
+			{"w3", chunks3Raw},
+		} {
+			for _, d := range []struct {
+				name string
+				sep  string
+			}{
+				{"dash_slash", "-/"},
+				{"slash_dash", "/-"},
+				{"under_dash", "_-"},
+				{"under_slash", "_/"},
+				{"slash_colon", "/:"},
+				{"space_dot_space", " . "},
+				{"dot_space", ". "},
+				{"space_dot", " ."},
+				{"space_dash_space", " - "},
+				{"space_slash_space", " / "},
+				{"space_under_space", " _ "},
+			} {
+				blockedCases = append(blockedCases, blockedCase{
+					name: "r1_" + wCase.tag + "_" + d.name + "_" + sec.name,
+					body: chatContent(strings.Join(wCase.chunks, d.sep)),
+					leak: sec.raw,
+				})
+			}
+			blockedCases = append(blockedCases,
+				blockedCase{
+					name: "r1_" + wCase.tag + "_alt_dash_slash_" + sec.name,
+					body: chatContent(joinAlt(wCase.chunks, []string{"-", "/"})),
+					leak: sec.raw,
+				},
+				blockedCase{
+					name: "r1_" + wCase.tag + "_alt_dash_dot_slash_" + sec.name,
+					body: chatContent(joinAlt(wCase.chunks, []string{"-", ".", "/"})),
+					leak: sec.raw,
+				},
+			)
+		}
 	}
 
 	var csv14k strings.Builder
@@ -235,6 +288,8 @@ func TestByokAndSSEExternalGatewayProxyIssue3502Matrix(t *testing.T) {
 		{"fp_benign_set_cookie", chatContent("Set-Cookie: session=abc; Path=/; HttpOnly; Secure; SameSite=Lax")},
 		{"fp_benign_html_prose", chatContent("<b>hello world</b> <span>Save</span>")},
 		{"fp_benign_csv_14k", chatContent(csv14k.String())},
+		{"fp_benign_period_prose", chatContent("foo. bar. baz. qux. The service started cleanly. Next check status.")},
+		{"fp_benign_spaced_seps", chatContent("items - active - pending; docs / guides / airlock; return maxLen - prefixLen // keep within limit")},
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}

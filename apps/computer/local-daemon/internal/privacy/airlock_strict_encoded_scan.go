@@ -466,10 +466,10 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			continue
 		}
 		// P0-6: BEFORE path/identifier whitelists exempt short '-', '_', or
-		// '/'-delimited tokens (e.g. R6_seg4/ssn415_{-,_,/} and
-		// R6_seg3_slash/{aws,ssn415}), strip uniform delimiters and decode for
-		// known secrets and binary magic.
-		if (slashCnt >= 2 || dashCnt >= 2 || underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder))) &&
+		// '/'-delimited tokens (including mixed/multi-char separators such as
+		// "-/", "/-", "_-", "_/", and alternating -/_//), strip delimiters and
+		// decode for known secrets and binary magic.
+		if (slashCnt+dashCnt+underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder))) &&
 			needsShortSegProbe3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq) {
 			slotsPre := len(*slots)
 			if probeDelimitedShortSegSecretsFast3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {

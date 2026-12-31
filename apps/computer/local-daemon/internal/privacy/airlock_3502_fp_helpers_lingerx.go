@@ -272,6 +272,42 @@ func isBenignStructuredCSVToken3502(tok string) bool {
 		isBenignLowerKebabBEMSlug3502(tok)
 }
 
+// isBenignSlashMediaType3502 matches canonical MIME media types and RFC 6838
+// top-level lowercase media types (e.g. text/x-typescript, application/vnd.foo)
+// without falsely exempting arbitrary mixed-case Base64 chunk pairs such as
+// "QUtJ/QTAw" or "NDE1/LTU1" that match the permissive data: header shape check.
+func isBenignSlashMediaType3502(s string) bool {
+	if len(s) < 6 || s[0] == '/' || s[len(s)-1] == '/' {
+		return false
+	}
+	slash := strings.IndexByte(s, '/')
+	if slash <= 0 || slash >= len(s)-1 || strings.IndexByte(s[slash+1:], '/') >= 0 {
+		return false
+	}
+	major := s[:slash]
+	minor := s[slash+1:]
+	switch major {
+	case "text", "image", "audio", "video", "application", "multipart",
+		"font", "model", "message", "example", "chemical":
+	default:
+		if len(major) < 3 || major[0] != 'x' || major[1] != '-' {
+			return false
+		}
+		for i := 2; i < len(major); i++ {
+			c := major[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	for i := 0; i < len(minor); i++ {
+		if !isRFC2045TokenByte(minor[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // looksLikeBenignSlashToken3502 is a zero-allocation, zero-raceread replacement
 // for looksLikeBenignSlashToken operating directly on immutable string bytes.
 func looksLikeBenignSlashToken3502(tok string) bool {
@@ -317,7 +353,7 @@ func looksLikeBenignSlashToken3502(tok string) bool {
 	if isAllUpperMultiSegExplicitBinary3445(tok) {
 		return false
 	}
-	if isCanonicalCleanMediaType(tok) || isMediaTypeShape(tok) {
+	if isBenignSlashMediaType3502(tok) {
 		return true
 	}
 	trimmed := tok[lo:hi]
@@ -501,19 +537,59 @@ func hasStandaloneDigitsOnlyInNarrow3502(lines []string) bool {
 }
 
 // isBenignShortLowerWordDigitStack3502 checks whether a narrow stack of
-// len<=3 lowercase word+digit tokens (e.g. v0..v99, c01..c64, r1..r99) is a
-// structurally benign table/index column (no uppercase, no symbols, no
-// binary magic, no NUL/control-heavy bytes).
+// len<=3 lowercase word+digit tokens (e.g. v0..v99, c01..c64, r1..r99) or
+// variable-width short lowercase-variable + decimal-number arithmetic tokens
+// (e.g. cx - r * 1.0, cy - r * 0.62) is structurally benign (no uppercase,
+// no symbols, no binary magic, no NUL/control-heavy bytes).
 func isBenignShortLowerWordDigitStack3502(lines []string, decoded []byte) bool {
 	if len(lines) < 8 || hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
 		return false
 	}
+	allWordDigit := true
+	allLowerOrDigit := true
+	alphaOnlyCount := 0
+	digitOnlyCount := 0
+	minLen := len(lines[0])
+	maxLen := minLen
 	for _, ln := range lines {
 		if !isSimpleLowerWordDigitToken3378(ln) {
-			return false
+			allWordDigit = false
+		}
+		n := len(ln)
+		if n == 0 || n > 3 {
+			allLowerOrDigit = false
+			continue
+		}
+		if n < minLen {
+			minLen = n
+		}
+		if n > maxLen {
+			maxLen = n
+		}
+		hasAlpha, hasDigit := false, false
+		for i := 0; i < n; i++ {
+			c := ln[i]
+			if c >= 'a' && c <= 'z' {
+				hasAlpha = true
+			} else if c >= '0' && c <= '9' {
+				hasDigit = true
+			} else {
+				allLowerOrDigit = false
+				break
+			}
+		}
+		if allLowerOrDigit {
+			if hasAlpha && !hasDigit {
+				alphaOnlyCount++
+			} else if hasDigit && !hasAlpha {
+				digitOnlyCount++
+			}
 		}
 	}
-	return true
+	if allWordDigit {
+		return true
+	}
+	return allLowerOrDigit && minLen < maxLen && alphaOnlyCount >= 2 && digitOnlyCount >= 2
 }
 
 func isStdBase64TokenByte(c byte) bool {
@@ -577,4 +653,135 @@ func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) 
 		}
 	}
 	return findings
+}
+
+// probeDelimRunMixedB64Seps3502 inspects a delimited or space-split token run
+// whose tokens carry boundary or interior '-', '/', or '_' separators (such as
+// "/:", ":/", "-.", ".-", "/.", "./", or alternating c0-c1.c2/c3.c4_c5) BEFORE
+// benign exemptions can waive them.
+func probeDelimRunMixedB64Seps3502(
+	full []string,
+	fullLen int,
+	depth int,
+	trusted opaqueTokenChecker,
+	slots *[]textSlot,
+) bool {
+	if len(full) < 2 || fullLen < 12 || fullLen > 4096 {
+		return false
+	}
+	slashCnt, dashCnt, underCnt := 0, 0, 0
+	hasUpper, hasPlus, hasEq := false, false, false
+	leadSlash, leadDash, leadUnder := 0, 0, 0
+	trailSlash, trailDash, trailUnder := 0, 0, 0
+	for _, tok := range full {
+		tn := len(tok)
+		if tn == 0 {
+			continue
+		}
+		switch tok[0] {
+		case '/':
+			leadSlash++
+		case '-':
+			leadDash++
+		case '_':
+			leadUnder++
+		}
+		switch tok[tn-1] {
+		case '/':
+			trailSlash++
+		case '-':
+			trailDash++
+		case '_':
+			trailUnder++
+		}
+		for i := 0; i < tn; i++ {
+			switch c := tok[i]; {
+			case c >= 'A' && c <= 'Z':
+				hasUpper = true
+			case c == '/':
+				slashCnt++
+			case c == '-':
+				dashCnt++
+			case c == '_':
+				underCnt++
+			case c == '+':
+				hasPlus = true
+			case c == '=':
+				hasEq = true
+			}
+		}
+	}
+	if slashCnt+dashCnt+underCnt < 2 {
+		return false
+	}
+	var joinStack [maxShortSegStripStack3502]byte
+	var joinBuf []byte
+	if fullLen <= len(joinStack) {
+		joinBuf = joinStack[:0]
+	} else {
+		joinBuf = make([]byte, 0, fullLen)
+	}
+	for _, tok := range full {
+		joinBuf = append(joinBuf, tok...)
+	}
+	joined := string(joinBuf)
+	allLowerNoEqPlus := !hasUpper && !hasPlus && !hasEq
+	inspected := false
+
+	// Probe uniform single-byte edge stripping (preserves real interior '/' or
+	// '+' inside StdEncoding chunks when delimited by "/:", ":/", "-.", etc.).
+	tryEdgeStrip := func(edgeByte byte, isLead bool) {
+		var stripStack [maxShortSegStripStack3502]byte
+		var decStack [maxShortSegStripStack3502]byte
+		maxStart := min(len(full)-2, maxShortSegPrefixSkip3502)
+		for startTok := 0; startTok <= maxStart; startTok++ {
+			var dst []byte
+			if fullLen <= len(stripStack) {
+				dst = stripStack[:0]
+			} else {
+				dst = make([]byte, 0, fullLen)
+			}
+			for k := startTok; k < len(full); k++ {
+				t := full[k]
+				if isLead {
+					if len(t) > 0 && t[0] == edgeByte {
+						t = t[1:]
+					}
+				} else {
+					if len(t) > 0 && t[len(t)-1] == edgeByte {
+						t = t[:len(t)-1]
+					}
+				}
+				dst = append(dst, t...)
+			}
+			if inspectStrippedShortSegCand3502(joined, dst, allLowerNoEqPlus, depth, trusted, slots, decStack[:]) {
+				inspected = true
+				return
+			}
+		}
+	}
+	if trailSlash >= 2 {
+		tryEdgeStrip('/', false)
+	}
+	if leadSlash >= 2 {
+		tryEdgeStrip('/', true)
+	}
+	if trailDash >= 2 {
+		tryEdgeStrip('-', false)
+	}
+	if leadDash >= 2 {
+		tryEdgeStrip('-', true)
+	}
+	if trailUnder >= 2 {
+		tryEdgeStrip('_', false)
+	}
+	if leadUnder >= 2 {
+		tryEdgeStrip('_', true)
+	}
+	if needsShortSegProbe3502(joined, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq) {
+		if probeDelimitedShortSegSecretsFast3502(joined, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {
+			inspected = true
+		}
+	}
+	return inspected
 }

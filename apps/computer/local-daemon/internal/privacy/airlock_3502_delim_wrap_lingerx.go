@@ -14,6 +14,8 @@ const (
 	delimRepeatSQuote3502
 	delimMultiPunct3502
 	delimTab3502
+	delimDotSpaced3502
+	delimSpaceSep3502
 )
 
 const (
@@ -160,11 +162,31 @@ func repeatDelimKind3502(singleKind uint8, repLen int) uint8 {
 	}
 }
 
+// isPureB64SepToken3502 reports whether tok is a 1..8-byte pure separator token
+// made exclusively of Base64-alphabet separator symbols ('-', '/', '_', '+'),
+// such as "-", "/", "_", "-/", "/-", "-_", "_/", "--", "//", or "__".
+func isPureB64SepToken3502(tok string) bool {
+	n := len(tok)
+	if n == 0 || n > 8 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		switch tok[i] {
+		case '-', '/', '_', '+':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // matchUnifiedDelim3502 unifies arbitrary-length repeated non-base64
 // punctuation delimiters (;;;;;, |||||, ....., >>>, **, %%, ~~, etc.),
 // arbitrary multi-char non-base64 punctuation operator runs (<=>, <->, ->, =>,
 // :=, <=, >=, <>, !=, !==, etc.), single delimiters (~, *, %, <, >, etc.),
-// surrounding horizontal whitespace, and tab separators in O(runLen).
+// space-padded dot/separator runs (" . ", ". ", " .", " - ", " / ", " _ ",
+// " -/ ", " /- "), surrounding horizontal whitespace, and tab separators in
+// O(runLen).
 func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok bool) {
 	n := len(raw)
 	if pos >= n {
@@ -184,17 +206,6 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 	d := raw[look]
 	hadLeadWS := look > pos
 
-	if isDelimTokByte3432(d) {
-		if d == '-' && look+1 < n && isUnifiedDelimPunct3502(raw[look+1]) {
-			// Operator starting with '-' followed by non-base64 punct (e.g. ->, -->, -=>).
-		} else {
-			if hadTab {
-				return delimTab3502, look, true
-			}
-			return delimNone3432, look, false
-		}
-	}
-
 	skipAfter := func(after int) (int, bool) {
 		next := after
 		for next < n && (raw[next] == ' ' || raw[next] == '\t') {
@@ -204,6 +215,42 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 			return look, false
 		}
 		return next, true
+	}
+
+	if isDelimTokByte3432(d) {
+		if hadLeadWS && (d == '-' || d == '/' || d == '_') {
+			sepEnd := look
+			hasPunct := false
+			for sepEnd < n && sepEnd-look < 16 {
+				ch := raw[sepEnd]
+				if ch == '-' || ch == '/' || ch == '_' {
+					sepEnd++
+					continue
+				}
+				if isUnifiedDelimPunct3502(ch) {
+					hasPunct = true
+					sepEnd++
+					continue
+				}
+				break
+			}
+			if sepEnd > look && sepEnd < n && (raw[sepEnd] == ' ' || raw[sepEnd] == '\t') {
+				if next, valid := skipAfter(sepEnd); valid {
+					if hasPunct {
+						return delimMultiPunct3502, next, true
+					}
+					return delimSpaceSep3502, next, true
+				}
+			}
+		}
+		if d == '-' && look+1 < n && isUnifiedDelimPunct3502(raw[look+1]) {
+			// Operator starting with '-' followed by non-base64 punct (e.g. ->, -->, -=>).
+		} else {
+			if hadTab {
+				return delimTab3502, look, true
+			}
+			return delimNone3432, look, false
+		}
 	}
 
 	if d == '-' {
@@ -264,10 +311,14 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 			return delimNone3432, look, false
 		}
 		if k == delimDot3432 {
-			if hadLeadWS || look+1 >= n || !isDelimTokByte3432(raw[look+1]) {
+			if !hadLeadWS && look+1 < n && isDelimTokByte3432(raw[look+1]) {
+				return delimDot3432, look + 1, true
+			}
+			next, valid := skipAfter(runEnd)
+			if !valid {
 				return delimNone3432, look, false
 			}
-			return delimDot3432, look + 1, true
+			return delimDotSpaced3502, next, true
 		}
 		next, valid := skipAfter(runEnd)
 		if !valid {

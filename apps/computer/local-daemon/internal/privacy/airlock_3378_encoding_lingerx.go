@@ -563,6 +563,9 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 					}
 				}
 			}
+			if !budgetExhausted && fullLen <= 4096 {
+				probeDelimRunMixedB64Seps3502(full, fullLen, depth, trusted, slots)
+			}
 			return !budgetExhausted && len(*slots) == slotsBefore && runsChecked == runsBefore && totalDecoded == decBefore
 		}
 		trimStartAfterWord := trimStartExt
@@ -615,6 +618,9 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 					inspectRun(sub, sumTokenLens3432(sub), false)
 				}
 			}
+		}
+		if !stopRetries() && fullLen <= 4096 {
+			probeDelimRunMixedB64Seps3502(full, fullLen, depth, trusted, slots)
 		}
 		return !budgetExhausted && len(*slots) == slotsBefore && runsChecked == runsBefore && totalDecoded == decBefore
 	}

@@ -160,6 +160,84 @@ func TestAirlockIssue3502P01ToP06StrictBypassRegression(t *testing.T) {
 			blockedCase{name: "p06_r6_seg4_slash_" + sec.name, content: strings.Join(chunks4Raw, "/"), leak: sec.raw},
 			blockedCase{name: "p06_r6_seg3_slash_" + sec.name, content: strings.Join(chunks3Raw, "/"), leak: sec.raw},
 		)
+
+		// Grok 4.7 R1 follow-up probes: multi-char/mixed -/_///.//: and
+		// space-padded dot/sep delimiters across both StdEncoding w4 and RawStdEncoding w3.
+		joinAlt := func(parts []string, seps []string) string {
+			var b strings.Builder
+			for i, p := range parts {
+				if i > 0 {
+					b.WriteString(seps[(i-1)%len(seps)])
+				}
+				b.WriteString(p)
+			}
+			return b.String()
+		}
+		mixedDelims := []struct {
+			name string
+			sep  string
+		}{
+			{"dash_slash", "-/"},
+			{"slash_dash", "/-"},
+			{"dash_under", "-_"},
+			{"under_dash", "_-"},
+			{"under_slash", "_/"},
+			{"slash_under", "/_"},
+			{"slash_colon", "/:"},
+			{"colon_slash", ":/"},
+			{"dash_dot", "-."},
+			{"dot_dash", ".-"},
+			{"slash_dot", "/."},
+			{"dot_slash", "./"},
+			{"space_dot_space", " . "},
+			{"dot_space", ". "},
+			{"space_dot", " ."},
+			{"space_dash_space", " - "},
+			{"space_slash_space", " / "},
+			{"space_under_space", " _ "},
+			{"space_dash_slash_space", " -/ "},
+			{"space_slash_dash_space", " /- "},
+			{"space_dbl_dash_space", " -- "},
+			{"space_dbl_slash_space", " // "},
+			{"space_dbl_under_space", " __ "},
+		}
+		for _, wCase := range []struct {
+			tag    string
+			chunks []string
+		}{
+			{"w4", chunks4},
+			{"w3", chunks3Raw},
+		} {
+			for _, d := range mixedDelims {
+				cases = append(cases, blockedCase{
+					name:    "r1_" + wCase.tag + "_" + d.name + "_" + sec.name,
+					content: strings.Join(wCase.chunks, d.sep),
+					leak:    sec.raw,
+				})
+			}
+			cases = append(cases,
+				blockedCase{
+					name:    "r1_" + wCase.tag + "_alt_dash_slash_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{"-", "/"}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r1_" + wCase.tag + "_alt_dash_slash_under_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{"-", "/", "_"}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r1_" + wCase.tag + "_alt_dash_dot_slash_under_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{"-", ".", "/", "_"}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r1_" + wCase.tag + "_alt_spaced_dot_dash_slash_under_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{" . ", " - ", " / ", " _ "}),
+					leak:    sec.raw,
+				},
+			)
+		}
 	}
 
 	for _, tc := range cases {
@@ -244,6 +322,13 @@ func TestAirlockIssue3502RealRepoBenignFPRegression(t *testing.T) {
 		{"benign_tsv", benignTSV},
 		{"benign_ini_comments", benignINI},
 		{"benign_html_jsx_prose", benignHTML},
+		{"benign_english_period_sentences", "The request finished quickly. Next verify the cache state. All metrics look normal. Ready for deployment."},
+		{"benign_short_dot_prose", "foo. bar. baz. qux. done."},
+		{"benign_pascal_dot_sentences", "UserService. OrderService. PaymentService. BillingService."},
+		{"benign_space_dash_prose", "items - active - pending - completed - archived"},
+		{"benign_space_slash_prose", "docs / guides / privacy / airlock / overview"},
+		{"benign_space_under_prose", "alpha _ beta _ gamma _ delta"},
+		{"benign_inline_slash_comment", "return maxLen - prefixLen // keep within limit"},
 	}
 
 	// Also verify real repository production files directly when running inside the repo tree.
