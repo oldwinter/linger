@@ -186,7 +186,7 @@ type procRawCandidate struct {
 }
 
 const (
-	naturalEOFFastPathMaxWait = 5 * time.Millisecond
+	naturalEOFFastPathMaxWait = 40 * time.Millisecond
 	maxPendingOnlyFastPolls   = 4
 )
 

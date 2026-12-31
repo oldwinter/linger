@@ -54,14 +54,18 @@ func defaultGroupSignalOps() groupSignalOps {
 	}
 }
 
-func activeGroupSignalOps() groupSignalOps {
+func activeGroupSignalOpsForPGID(pgid, rootPID int) groupSignalOps {
 	groupSignalOpsMu.RLock()
 	override := groupSignalOpsOverride
 	groupSignalOpsMu.RUnlock()
 	if override != nil {
 		return override()
 	}
-	return defaultGroupSignalOps()
+	ops := defaultGroupSignalOps()
+	ops.snapshotStatus = func() (lineageSnapshotResult, error) {
+		return snapshotGroupProcessesWithStatusPlatform(pgid, rootPID)
+	}
+	return ops
 }
 
 func normalizeGroupSignalOps(ops groupSignalOps) groupSignalOps {
@@ -189,7 +193,7 @@ func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, rootPID int, rootSta
 	if sig == 0 {
 		return killProcessGroup(pgid, sig)
 	}
-	ops := activeGroupSignalOps()
+	ops := activeGroupSignalOpsForPGID(pgid, rootPID)
 	ops.guard = guard
 	return signalOwnedGroupWith(pgid, sig, rootPID, rootStartToken, tracked, tags, ops)
 }
@@ -198,7 +202,7 @@ func isOwnedGroupEmptyPlatform(pgid int, rootPID int, rootStartToken string, tra
 	if pgid <= 0 {
 		return false, os.ErrProcessDone
 	}
-	ops := activeGroupSignalOps()
+	ops := activeGroupSignalOpsForPGID(pgid, rootPID)
 	ops.guard = guard
 	return isOwnedGroupEmptyWith(pgid, rootPID, rootStartToken, tracked, tags, ops)
 }

@@ -167,16 +167,17 @@ type linuxCapturedChild struct {
 }
 
 type linuxWatchedLaunch struct {
-	lease         *ownership
-	pgid          int
-	rootPID       int
-	rootToken     string
-	tags          LineageTags
-	guard         *launchGuardState
-	watchedTokens map[int]string
-	watchedInfo   map[int]lineageProcessInfo
-	pidfds        map[int]int // pid -> pidfd
-	unregistered  atomic.Bool
+	lease             *ownership
+	pgid              int
+	rootPID           int
+	rootToken         string
+	tags              LineageTags
+	guard             *launchGuardState
+	watchedTokens     map[int]string
+	watchedInfo       map[int]lineageProcessInfo
+	pidfds            map[int]int // pid -> pidfd
+	childrenSupported atomic.Bool
+	unregistered      atomic.Bool
 }
 
 type linuxBirthKey struct {
@@ -660,6 +661,7 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 
 	var discovered []linuxCapturedChild
 	var staleBirths []linuxBirthKey
+	probedParent := false
 	supported := false
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -673,9 +675,11 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 				continue
 			}
 		}
+		probedParent = true
 		children, ok, incomplete := directChildren(ppid)
 		if ok {
 			supported = true
+			wl.childrenSupported.Store(true)
 		}
 		if incomplete {
 			wl.guard.markObservationGap("incomplete /proc task children inspection")
@@ -760,7 +764,7 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 	if len(discovered) > 0 {
 		commitDiscovered(wl, discovered)
 	}
-	if !supported {
+	if (probedParent && !supported) || (!probedParent && len(staleBirths) > 0 && !wl.childrenSupported.Load()) {
 		wl.lease.mu.Lock()
 		rootExited := wl.lease.rootExited
 		wl.lease.mu.Unlock()
