@@ -200,6 +200,20 @@ func (s *CommentService) reply(
 		if err != nil {
 			return CommentResult{}, err
 		}
+		authority, authErr := resolve(ctx, queries, input.ThreadID)
+		if authErr != nil {
+			return CommentResult{}, authErr
+		}
+		switch authority.ActorKind {
+		case "human":
+			if entErr := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); entErr != nil {
+				return CommentResult{}, entErr
+			}
+		case "agent":
+			if entErr := requireActiveAgentEnterpriseMembership(ctx, tx, authority.TenantID, strings.TrimPrefix(input.PrincipalID, "agent:")); entErr != nil {
+				return CommentResult{}, entErr
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return CommentResult{}, err
 		}

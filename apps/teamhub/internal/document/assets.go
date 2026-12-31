@@ -176,28 +176,6 @@ func (s *Service) planAsset(ctx context.Context, input PlanAssetInput, nativeImp
 		return AssetResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	replayKey := idempotency.AccountKey(input.AccountID, assetPlanOperation, input.IdempotencyKey)
-	if err = idempotency.Lock(ctx, tx, replayKey); err != nil {
-		return AssetResult{}, err
-	}
-	// The request hash covers the document ID, so a reused key for another document conflicts.
-	replay, found, err := idempotency.Lookup(ctx, tx, replayKey, requestHash[:])
-	if errors.Is(err, idempotency.ErrConflict) {
-		return AssetResult{}, ErrIdempotencyConflict
-	}
-	if err != nil {
-		return AssetResult{}, err
-	}
-	if found {
-		var asset Asset
-		if err = json.Unmarshal(replay.Body, &asset); err != nil {
-			return AssetResult{}, err
-		}
-		if err = tx.Commit(ctx); err != nil {
-			return AssetResult{}, err
-		}
-		return AssetResult{Asset: asset, Body: replay.Body, Replay: true}, nil
-	}
 	var tenantID string
 	err = tx.QueryRow(ctx, `SELECT document.tenant_id
 		FROM documents document
@@ -225,6 +203,28 @@ func (s *Service) planAsset(ctx context.Context, input PlanAssetInput, nativeImp
 		return AssetResult{}, ErrNotFound
 	}
 	actorID := access.ActorID
+	replayKey := idempotency.AccountKey(input.AccountID, assetPlanOperation, input.IdempotencyKey)
+	if err = idempotency.Lock(ctx, tx, replayKey); err != nil {
+		return AssetResult{}, err
+	}
+	// The request hash covers the document ID, so a reused key for another document conflicts.
+	replay, found, err := idempotency.Lookup(ctx, tx, replayKey, requestHash[:])
+	if errors.Is(err, idempotency.ErrConflict) {
+		return AssetResult{}, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return AssetResult{}, err
+	}
+	if found {
+		var asset Asset
+		if err = json.Unmarshal(replay.Body, &asset); err != nil {
+			return AssetResult{}, err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return AssetResult{}, err
+		}
+		return AssetResult{Asset: asset, Body: replay.Body, Replay: true}, nil
+	}
 	if err = s.admitAsset(ctx, tx, tenantID, input); err != nil {
 		return AssetResult{}, err
 	}

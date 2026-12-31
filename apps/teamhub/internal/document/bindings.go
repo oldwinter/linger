@@ -53,6 +53,19 @@ type RemoveRoomBindingInput struct {
 	ExpectedVersion               int64
 }
 
+type roomBindingOrigin uint8
+
+const (
+	roomBindingOriginMessageAttachment roomBindingOrigin = iota
+	roomBindingOriginStandalone
+)
+
+const (
+	roomStandaloneBindingResourcePrefix        = "room_standalone:"
+	roomMessageAttachmentBindingResourcePrefix = "room_message_attachment:"
+	roomRemovedBindingResourcePrefix           = "room_removed:"
+)
+
 // BindToRoom binds a Document to a Room the caller is in; binding an already
 // bound Document changes nothing.
 func (s *Service) BindToRoom(ctx context.Context, input BindDocumentToRoomInput) (BindDocumentResult, error) {
@@ -79,7 +92,7 @@ func (s *Service) BindToRoom(ctx context.Context, input BindDocumentToRoomInput)
 		}
 		return BindDocumentResult{}, err
 	}
-	if _, err := EnsureRoomBindingsInTransaction(ctx, tx, EnsureRoomBindingsInTransactionInput{AccountID: input.AccountID, TenantID: value.TenantID, RoomID: input.RoomID, InitiatedByActorID: actorID, IdempotencyKey: idgen.New("document_binding_command"), Role: "viewer", DocumentIDs: []string{input.DocumentID}}); err != nil {
+	if _, err := ensureRoomBindingsInTransaction(ctx, tx, EnsureRoomBindingsInTransactionInput{AccountID: input.AccountID, TenantID: value.TenantID, RoomID: input.RoomID, InitiatedByActorID: actorID, IdempotencyKey: idgen.New("document_binding_command"), Role: "viewer", DocumentIDs: []string{input.DocumentID}}, nil, roomBindingOriginStandalone); err != nil {
 		return BindDocumentResult{}, err
 	}
 	value, err = get(ctx, tx, input.AccountID, input.DocumentID)
@@ -100,11 +113,11 @@ func EnsureRoomBindingsInTransaction(
 	tx pgx.Tx,
 	input EnsureRoomBindingsInTransactionInput,
 ) ([]RoomBindingResult, error) {
-	return ensureRoomBindingsInTransaction(ctx, tx, input, nil)
+	return ensureRoomBindingsInTransaction(ctx, tx, input, nil, roomBindingOriginMessageAttachment)
 }
 
 func ensureRoomBindingsInTransaction(ctx context.Context, tx pgx.Tx, input EnsureRoomBindingsInTransactionInput,
-	reviewedAccess *AccessEnvelopeV2,
+	reviewedAccess *AccessEnvelopeV2, origin roomBindingOrigin,
 ) ([]RoomBindingResult, error) {
 	if tx == nil || input.AccountID == "" || input.TenantID == "" || input.RoomID == "" ||
 		input.InitiatedByActorID == "" || len(input.IdempotencyKey) < 8 ||
@@ -133,29 +146,35 @@ func ensureRoomBindingsInTransaction(ctx context.Context, tx pgx.Tx, input Ensur
 	}
 
 	results := make([]RoomBindingResult, 0, len(documentIDs))
-	changedDocumentIDs := make([]string, 0, len(documentIDs))
+	eventDocumentIDs := make([]string, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
-		result, changed, err := ensureRoomBinding(ctx, tx, input, documentID, reviewedAccess)
+		result, changed, recordEvent, err := ensureRoomBinding(ctx, tx, input, documentID, reviewedAccess, origin)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, result)
+		if recordEvent {
+			eventDocumentIDs = append(eventDocumentIDs, documentID)
+		}
 		if !changed {
 			continue
 		}
-		changedDocumentIDs = append(changedDocumentIDs, documentID)
 		if err := invalidateBindingAccess(
 			ctx, tx, input.TenantID, documentID, "room", input.RoomID,
 		); err != nil {
 			return nil, err
 		}
 	}
-	if len(changedDocumentIDs) > 0 {
-		resourceID := stableCreateID(
+	if len(eventDocumentIDs) > 0 {
+		prefix := roomMessageAttachmentBindingResourcePrefix
+		if origin == roomBindingOriginStandalone {
+			prefix = roomStandaloneBindingResourcePrefix
+		}
+		resourceID := prefix + input.RoomID + "|" + stableCreateID(
 			"document_binding_command_", input.InitiatedByActorID, input.IdempotencyKey,
 		)
 		if err := AppendBindingUpdatedEvents(
-			ctx, tx, input.TenantID, input.InitiatedByActorID, resourceID, changedDocumentIDs,
+			ctx, tx, input.TenantID, input.InitiatedByActorID, resourceID, eventDocumentIDs,
 		); err != nil {
 			return nil, err
 		}
@@ -169,7 +188,8 @@ func ensureRoomBinding(
 	input EnsureRoomBindingsInTransactionInput,
 	documentID string,
 	reviewedAccess *AccessEnvelopeV2,
-) (RoomBindingResult, bool, error) {
+	origin roomBindingOrigin,
+) (RoomBindingResult, bool, bool, error) {
 	var result RoomBindingResult
 	err := tx.QueryRow(ctx, `SELECT id,role,status,access_epoch
 		FROM document_context_bindings
@@ -178,30 +198,86 @@ func ensureRoomBinding(
 		input.TenantID, documentID, input.RoomID).Scan(
 		&result.BindingID, &result.Role, &result.Status, &result.Version,
 	)
-	if err == nil && result.Status == "active" && reviewedAccess == nil {
-		result.DocumentID, result.RoomID = documentID, input.RoomID
-		return result, false, nil
-	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return RoomBindingResult{}, false, err
+		return RoomBindingResult{}, false, false, err
 	}
 	access := reviewedAccess
 	var accessErr error
 	if access == nil {
-		access, accessErr = resolveAccessV2(ctx, tx, input.AccountID, documentID)
+		strictRow, strictErr := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+			AccountID:  input.AccountID,
+			DocumentID: documentID,
+		})
+		if strictErr != nil {
+			accessErr = strictErr
+		} else if strictRow.TenantID != input.TenantID || !strictRow.CanRead {
+			accessErr = pgx.ErrNoRows
+		} else {
+			access, accessErr = hydrateAccessV2(documentAccessProjection{
+				role:        strictRow.ContentRole,
+				sourcesJSON: strictRow.AccessSources,
+			})
+		}
 	}
-	if accessErr != nil || !canBindDocumentForAccess(access) {
-		if accessErr != nil && !errors.Is(accessErr, pgx.ErrNoRows) {
-			return RoomBindingResult{}, false, accessErr
+	if accessErr != nil {
+		if !errors.Is(accessErr, pgx.ErrNoRows) {
+			return RoomBindingResult{}, false, false, accessErr
 		}
 		if reviewedAccess != nil {
-			return RoomBindingResult{}, false, errRoomCreationSharingForbidden
+			return RoomBindingResult{}, false, false, errRoomCreationSharingForbidden
 		}
-		return RoomBindingResult{}, false, ErrNotFound
+		return RoomBindingResult{}, false, false, ErrNotFound
 	}
 	if result.Status == "active" {
+		if origin == roomBindingOriginMessageAttachment && reviewedAccess == nil {
+			// Non-owner Room members may reference an existing active binding only
+			// when this exact Room binding is authorized and not suppressed as a
+			// withdrawn queued attachment.
+			if !canBindDocumentForAccess(access) {
+				sources, srcErr := store.New(tx).ListDocumentSourcesForHuman(ctx, store.ListDocumentSourcesForHumanParams{
+					AccountID:   input.AccountID,
+					DocumentIds: []string{documentID},
+				})
+				if srcErr != nil {
+					return RoomBindingResult{}, false, false, srcErr
+				}
+				authorizedInRoom := false
+				for _, src := range sources {
+					if src.DocumentID == documentID && src.BindingKind == "room" && src.ContextID == input.RoomID {
+						authorizedInRoom = true
+						break
+					}
+				}
+				if !authorizedInRoom {
+					return RoomBindingResult{}, false, false, ErrNotFound
+				}
+			}
+			result.DocumentID, result.RoomID = documentID, input.RoomID
+			return result, false, false, nil
+		}
+		if !canBindDocumentForAccess(access) {
+			if reviewedAccess != nil {
+				return RoomBindingResult{}, false, false, errRoomCreationSharingForbidden
+			}
+			return RoomBindingResult{}, false, false, ErrNotFound
+		}
 		result.DocumentID, result.RoomID = documentID, input.RoomID
-		return result, false, nil
+		if origin == roomBindingOriginStandalone && result.Role != "viewer" {
+			hasStandalone, provErr := hasActiveStandaloneRoomProvenance(ctx, tx, input.TenantID, documentID, input.RoomID)
+			if provErr != nil {
+				return RoomBindingResult{}, false, false, provErr
+			}
+			if !hasStandalone {
+				return result, false, true, nil
+			}
+		}
+		return result, false, false, nil
+	}
+	if !canBindDocumentForAccess(access) {
+		if reviewedAccess != nil {
+			return RoomBindingResult{}, false, false, errRoomCreationSharingForbidden
+		}
+		return RoomBindingResult{}, false, false, ErrNotFound
 	}
 	var admittedDocumentID string
 	if err := tx.QueryRow(ctx, `SELECT id FROM documents
@@ -209,11 +285,11 @@ func ensureRoomBinding(
 		documentID, input.TenantID).Scan(&admittedDocumentID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			if reviewedAccess != nil {
-				return RoomBindingResult{}, false, errRoomCreationSharingForbidden
+				return RoomBindingResult{}, false, false, errRoomCreationSharingForbidden
 			}
-			return RoomBindingResult{}, false, ErrNotFound
+			return RoomBindingResult{}, false, false, ErrNotFound
 		}
-		return RoomBindingResult{}, false, err
+		return RoomBindingResult{}, false, false, err
 	}
 	if result.BindingID == "" {
 		result = RoomBindingResult{
@@ -225,9 +301,9 @@ func ensureRoomBinding(
 			id,tenant_id,document_id,binding_kind,room_id,status,role
 		) VALUES($1,$2,$3,'room',$4,'active',$5)`, result.BindingID, input.TenantID,
 			documentID, input.RoomID, input.Role); err != nil {
-			return RoomBindingResult{}, false, err
+			return RoomBindingResult{}, false, false, err
 		}
-		return result, true, nil
+		return result, true, true, nil
 	}
 	oldVersion := result.Version
 	result.DocumentID, result.RoomID, result.Role, result.Status = documentID, input.RoomID, input.Role, "active"
@@ -237,12 +313,45 @@ func ensureRoomBinding(
 		WHERE id=$1 AND tenant_id=$2 AND access_epoch=$3 AND status='suspended'`,
 		result.BindingID, input.TenantID, oldVersion, input.Role)
 	if err != nil {
-		return RoomBindingResult{}, false, err
+		return RoomBindingResult{}, false, false, err
 	}
 	if command.RowsAffected() != 1 {
-		return RoomBindingResult{}, false, ErrVersionConflict
+		return RoomBindingResult{}, false, false, ErrVersionConflict
 	}
-	return result, true, nil
+	return result, true, true, nil
+}
+
+func hasActiveStandaloneRoomProvenance(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, documentID, roomID string,
+) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM document_events de
+		WHERE de.tenant_id=$1
+		  AND de.document_id=$2
+		  AND de.event_type='document.binding_updated'
+		  AND de.resource_kind='binding_context'
+		  AND de.resource_id LIKE ($3 || '|%')
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM document_events rev
+		      WHERE rev.tenant_id=de.tenant_id
+		        AND rev.document_id=de.document_id
+		        AND rev.sequence > de.sequence
+		        AND (
+		            rev.event_type='document.trashed'
+		            OR (
+		                rev.event_type='document.binding_updated'
+		                AND rev.resource_kind='binding_context'
+		                AND rev.resource_id LIKE ($4 || '|%')
+		            )
+		        )
+		  )
+	)`, tenantID, documentID, roomStandaloneBindingResourcePrefix+roomID, roomRemovedBindingResourcePrefix+roomID).Scan(&exists)
+	return exists, err
 }
 
 func (s *Service) RemoveFromRoom(
@@ -307,7 +416,7 @@ func (s *Service) RemoveFromRoom(
 	if err := invalidateBindingAccess(ctx, tx, tenantID, input.DocumentID, "room", input.RoomID); err != nil {
 		return RoomBindingResult{}, err
 	}
-	resourceID := stableCreateID("document_binding_remove_", result.BindingID, strconv.FormatInt(result.Version, 10))
+	resourceID := roomRemovedBindingResourcePrefix + input.RoomID + "|" + stableCreateID("document_binding_remove_", result.BindingID, strconv.FormatInt(result.Version, 10))
 	if err := AppendBindingUpdatedEvents(
 		ctx, tx, tenantID, actorID, resourceID, []string{input.DocumentID},
 	); err != nil {

@@ -1039,6 +1039,9 @@ func (s *Service) requestWikiRefreshInTransaction(
 	if input.commandID == "" {
 		input.commandID = idgen.New("wiki_refresh_command")
 	}
+	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
+		return WikiRefreshResult{}, err
+	}
 	if replay, found, replayErr := lookupWikiRefreshReplay(ctx, tx, input, requestHash); replayErr != nil {
 		return WikiRefreshResult{}, replayErr
 	} else if found {

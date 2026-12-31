@@ -2,8 +2,11 @@ package reminder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -114,7 +117,67 @@ func withdrawPreLocalRunRoutineMessageTx(
 			return fmt.Errorf("%w: routine trigger message has no pending input or cancellation record", ErrConflict)
 		}
 	}
+	if withdrawn > 0 {
+		if err := revokeWithdrawnRoutineMessageReferencesTx(ctx, queries, tenantID, messageID); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func revokeWithdrawnRoutineMessageReferencesTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, messageID string,
+) error {
+	roomID, err := queries.GetMessageRoomIDByID(ctx, store.GetMessageRoomIDByIDParams{
+		ID:       messageID,
+		TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	visible, err := queries.VisibleReplyTarget(ctx, store.VisibleReplyTargetParams{
+		TenantID:  tenantID,
+		RoomID:    roomID,
+		MessageID: messageID,
+	})
+	if err != nil {
+		return err
+	}
+	if visible {
+		return nil
+	}
+	return queries.RemoveWithdrawnMessageReferences(ctx, store.RemoveWithdrawnMessageReferencesParams{
+		TenantID:  tenantID,
+		RoomID:    roomID,
+		MessageID: messageID,
+	})
+}
+
+func removeRoutineMessageReferencesTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, messageID string,
+) error {
+	roomID, err := queries.GetMessageRoomIDByID(ctx, store.GetMessageRoomIDByIDParams{
+		ID:       messageID,
+		TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return queries.RemoveWithdrawnMessageReferences(ctx, store.RemoveWithdrawnMessageReferencesParams{
+		TenantID:  tenantID,
+		RoomID:    roomID,
+		MessageID: messageID,
+	})
 }
 
 func cancelHandledRoutineInputTx(ctx context.Context, queries *store.Queries, contextKey, inputID string) (int64, error) {
@@ -172,6 +235,7 @@ func cancelQueuedLocalRunForRoutineTx(
 			return err
 		}
 		for _, msgID := range messageIDs {
+			var msgWithdrawn int64
 			for _, ctxKey := range ctxKeys {
 				inputs, err := queries.ListRoutineMessageInputsInContext(ctx, store.ListRoutineMessageInputsInContextParams{
 					ContextKey: ctxKey,
@@ -190,6 +254,7 @@ func cancelQueuedLocalRunForRoutineTx(
 							return err
 						}
 						if changed > 0 {
+							msgWithdrawn += changed
 							withdrawnInputs += changed
 							bumpedContexts[ctxKey] = struct{}{}
 						}
@@ -201,6 +266,11 @@ func cancelQueuedLocalRunForRoutineTx(
 				TenantID:  tenantID,
 			}); err != nil {
 				return err
+			}
+			if msgWithdrawn > 0 {
+				if err := revokeWithdrawnRoutineMessageReferencesTx(ctx, queries, tenantID, msgID); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -263,11 +333,32 @@ func cancelQueuedLocalRunForRoutineTx(
 		}
 		terminatedRuns = rows
 		bumpedContexts[localRun.ContextKey] = struct{}{}
+		runInputs, err := queries.ListAgentLocalRunInputs(ctx, localRun.RunID)
+		if err != nil {
+			return err
+		}
 		if _, err := queries.CancelRoutineQueuedRunInputs(ctx, store.CancelRoutineQueuedRunInputsParams{
 			ContextKey: localRun.ContextKey,
 			RunID:      localRun.RunID,
 		}); err != nil {
 			return err
+		}
+		seenRunMsg := make(map[string]struct{}, len(runInputs))
+		for _, inp := range runInputs {
+			if inp.SourceKind != "inbox" || !inp.SourceMessageID.Valid {
+				continue
+			}
+			msgID := strings.TrimSpace(inp.SourceMessageID.String)
+			if msgID == "" {
+				continue
+			}
+			if _, ok := seenRunMsg[msgID]; ok {
+				continue
+			}
+			seenRunMsg[msgID] = struct{}{}
+			if err := removeRoutineMessageReferencesTx(ctx, queries, tenantID, msgID); err != nil {
+				return err
+			}
 		}
 	}
 	if withdrawnInputs == 0 && terminatedRuns == 0 {

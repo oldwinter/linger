@@ -427,6 +427,24 @@ func actorsWithoutWriteAccess(
 	rows, err := tx.Query(ctx, `WITH target_docs AS (
 		SELECT DISTINCT id AS document_id FROM unnest($2::text[]) AS t(id)
 	), target_actors AS (
+		SELECT DISTINCT t.id AS actor_id
+		FROM unnest($3::text[]) AS t(id)
+		JOIN actors a ON a.id=t.id AND a.tenant_id=$1
+		WHERE a.kind <> 'human'
+		   OR (
+		       NOT EXISTS (
+		           SELECT 1 FROM enterprise_memberships em
+		           WHERE em.tenant_id=a.tenant_id AND em.actor_id=a.id
+		             AND em.status IN ('suspended', 'offboarded')
+		       )
+		       AND NOT EXISTS (
+		           SELECT 1 FROM enterprise_memberships em
+		           WHERE em.tenant_id=a.tenant_id AND a.account_id IS NOT NULL
+		             AND em.account_id=a.account_id
+		             AND em.status IN ('suspended', 'offboarded')
+		       )
+		   )
+	), all_requested_actors AS (
 		SELECT DISTINCT id AS actor_id FROM unnest($3::text[]) AS t(id)
 	), doc_state AS (
 		SELECT document.id AS document_id,
@@ -569,7 +587,7 @@ func actorsWithoutWriteAccess(
 	)
 	SELECT doc.document_id,actor.actor_id
 	FROM target_docs doc
-	CROSS JOIN target_actors actor
+	CROSS JOIN all_requested_actors actor
 	LEFT JOIN writable_pairs writable
 	  ON writable.document_id=doc.document_id AND writable.actor_id=actor.actor_id
 	WHERE writable.document_id IS NULL
@@ -611,7 +629,27 @@ func currentActorAccess(
 	// Documents require explicit ownership, sponsor relationship, direct share,
 	// active Room/Wiki binding, or Work Item participation.
 	var access actorAccess
-	err := tx.QueryRow(ctx, `WITH wiki_page AS (
+	err := tx.QueryRow(ctx, `WITH active_actor AS (
+		SELECT a.id, a.tenant_id, a.kind
+		FROM actors a
+		WHERE a.id=$3 AND a.tenant_id=$2
+		  AND (
+		      a.kind <> 'human'
+		      OR (
+		          NOT EXISTS (
+		              SELECT 1 FROM enterprise_memberships em
+		              WHERE em.tenant_id=a.tenant_id AND em.actor_id=a.id
+		                AND em.status IN ('suspended', 'offboarded')
+		          )
+		          AND NOT EXISTS (
+		              SELECT 1 FROM enterprise_memberships em
+		              WHERE em.tenant_id=a.tenant_id AND a.account_id IS NOT NULL
+		                AND em.account_id=a.account_id
+		                AND em.status IN ('suspended', 'offboarded')
+		          )
+		      )
+		  )
+	), wiki_page AS (
 		SELECT EXISTS(SELECT 1 FROM document_context_bindings binding
 		  WHERE binding.document_id=$1 AND binding.tenant_id=$2
 		    AND binding.binding_kind='wiki_page') AS value
@@ -728,7 +766,8 @@ func currentActorAccess(
 		   WHERE grant_row.work_item_id=item.id AND grant_row.tenant_id=item.tenant_id
 		    AND grant_row.actor_id=$3)
 	)
-	SELECT coalesce(bool_or(can_read),false),coalesce(bool_or(can_write),false) FROM sources`,
+	SELECT coalesce(bool_or(sources.can_read),false),coalesce(bool_or(sources.can_write),false)
+	FROM active_actor JOIN sources ON true`,
 		documentID, tenantID, actorID).Scan(&access.CanRead, &access.CanWrite)
 	return access, err
 }
