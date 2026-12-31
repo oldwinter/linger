@@ -1,8 +1,51 @@
-import type {
-  LocalRuntimeAvailabilityPatch,
-  ValidatedAvailabilityPushEvent,
-} from "./availability-events.js";
 import { saturatingAddSafeInt } from "./hardening-lingerx.js";
+
+export const AVAILABILITY_EVENT_KINDS = [
+  "memory_arbiter_yield",
+  "memory_arbiter_resume",
+  "availability_sync",
+] as const;
+
+export type AvailabilityEventKind = (typeof AVAILABILITY_EVENT_KINDS)[number];
+
+export const PRIVACY_AIRLOCK_ROUTING_MODES = [
+  "off",
+  "standard",
+  "strict",
+] as const;
+
+export type PrivacyAirlockRoutingMode =
+  (typeof PRIVACY_AIRLOCK_ROUTING_MODES)[number];
+
+export interface LocalRuntimeAvailabilityPatch {
+  readonly localModelAvailable?: boolean;
+  readonly memoryArbiterYielded?: boolean;
+  readonly privacyAirlockEnabled?: boolean;
+  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
+  readonly airGapped?: boolean;
+  readonly activeLocalModelId?: string | null;
+  readonly activeLocalModelBytes?: number | null;
+}
+
+export interface AvailabilityPushEventInput {
+  readonly kind?: AvailabilityEventKind;
+  readonly memoryArbiterYielded?: boolean;
+  readonly localModelAvailable?: boolean;
+  readonly privacyAirlockEnabled?: boolean;
+  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
+  readonly airGapped?: boolean;
+  readonly activeLocalModelId?: string | null;
+  readonly activeLocalModelBytes?: number | null;
+  readonly eventSeq?: number;
+  readonly updatedAtMs?: number;
+  readonly generation?: number;
+  readonly ttlMs?: number;
+  readonly reason?: string;
+}
+
+export interface ValidatedAvailabilityPushEvent extends AvailabilityPushEventInput {
+  readonly kind: AvailabilityEventKind;
+}
 
 export type AvailabilityStaleReason =
   | "stale_generation"

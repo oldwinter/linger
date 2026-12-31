@@ -3,6 +3,7 @@ import { hasBearerToken } from "@linger/service-kit/node";
 
 import { assertLoopbackUrl } from "../local-arena/types.js";
 import {
+  AVAILABILITY_EVENT_KINDS,
   AvailabilityOrderingGuard,
   DEFAULT_YIELD_LEASE_TTL_MS,
   MAX_AVAILABILITY_EVENT_SEQ,
@@ -12,15 +13,22 @@ import {
   MAX_FUTURE_CLOCK_SKEW_MS,
   MAX_YIELD_LEASE_TTL_MS,
   MIN_YIELD_LEASE_TTL_MS,
+  PRIVACY_AIRLOCK_ROUTING_MODES,
+  type AvailabilityEventKind,
   type AvailabilityOrderingGuardOptions,
   type AvailabilityOrderingSnapshot,
+  type AvailabilityPushEventInput,
   type AvailabilityStaleReason,
   type EvaluatePollParams,
   type EvaluatePollResult,
+  type LocalRuntimeAvailabilityPatch,
+  type PrivacyAirlockRoutingMode,
+  type ValidatedAvailabilityPushEvent,
 } from "./availability-ordering-guard.js";
 import { hasAsciiControlChars, isDangerousKey } from "./types.js";
 
 export {
+  AVAILABILITY_EVENT_KINDS,
   AvailabilityOrderingGuard,
   DEFAULT_YIELD_LEASE_TTL_MS,
   MAX_AVAILABILITY_EVENT_SEQ,
@@ -30,35 +38,24 @@ export {
   MAX_FUTURE_CLOCK_SKEW_MS,
   MAX_YIELD_LEASE_TTL_MS,
   MIN_YIELD_LEASE_TTL_MS,
+  PRIVACY_AIRLOCK_ROUTING_MODES,
+  type AvailabilityEventKind,
   type AvailabilityOrderingGuardOptions,
   type AvailabilityOrderingSnapshot,
+  type AvailabilityPushEventInput,
   type AvailabilityStaleReason,
   type EvaluatePollParams,
   type EvaluatePollResult,
+  type LocalRuntimeAvailabilityPatch,
+  type PrivacyAirlockRoutingMode,
+  type ValidatedAvailabilityPushEvent,
 };
-
-export const AVAILABILITY_EVENT_KINDS = [
-  "memory_arbiter_yield",
-  "memory_arbiter_resume",
-  "availability_sync",
-] as const;
-
-export type AvailabilityEventKind = (typeof AVAILABILITY_EVENT_KINDS)[number];
 
 export type AvailabilityEventSource =
   | "event_push"
   | "in_process"
   | "fs_signal"
   | "poll";
-
-export const PRIVACY_AIRLOCK_ROUTING_MODES = [
-  "off",
-  "standard",
-  "strict",
-] as const;
-
-export type PrivacyAirlockRoutingMode =
-  (typeof PRIVACY_AIRLOCK_ROUTING_MODES)[number];
 
 const PRIVACY_AIRLOCK_MODE_RANK: Readonly<
   Record<PrivacyAirlockRoutingMode, number>
@@ -76,16 +73,6 @@ export interface LocalRuntimeAvailabilitySnapshot {
   readonly activeLocalModelId: string | null;
   readonly activeLocalModelBytes: number;
   readonly updatedAt: string;
-}
-
-export interface LocalRuntimeAvailabilityPatch {
-  readonly localModelAvailable?: boolean;
-  readonly memoryArbiterYielded?: boolean;
-  readonly privacyAirlockEnabled?: boolean;
-  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
-  readonly airGapped?: boolean;
-  readonly activeLocalModelId?: string | null;
-  readonly activeLocalModelBytes?: number | null;
 }
 
 export const MAX_AVAILABILITY_EVENT_BODY_BYTES = 8 * 1024;
@@ -110,26 +97,6 @@ const ALLOWED_EVENT_KEYS = new Set([
   "ttlMs",
   "reason",
 ]);
-
-export interface AvailabilityPushEventInput {
-  readonly kind?: AvailabilityEventKind;
-  readonly memoryArbiterYielded?: boolean;
-  readonly localModelAvailable?: boolean;
-  readonly privacyAirlockEnabled?: boolean;
-  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
-  readonly airGapped?: boolean;
-  readonly activeLocalModelId?: string | null;
-  readonly activeLocalModelBytes?: number | null;
-  readonly eventSeq?: number;
-  readonly updatedAtMs?: number;
-  readonly generation?: number;
-  readonly ttlMs?: number;
-  readonly reason?: string;
-}
-
-export interface ValidatedAvailabilityPushEvent extends AvailabilityPushEventInput {
-  readonly kind: AvailabilityEventKind;
-}
 
 export interface AvailabilityEventApplyResult {
   readonly applied: boolean;
