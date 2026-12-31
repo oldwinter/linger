@@ -199,6 +199,9 @@ func (s *Service) CreateGarden(ctx context.Context, userID, userPlan, rawSlug st
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		if quota.MaxGardens > 0 {
 			var count int
 			if err := tx.QueryRow(ctx,
@@ -335,7 +338,7 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		).Scan(&usedGardenBytes); err != nil {
 			return nil, err
 		}
-		if usedGardenBytes+totalBytes > quota.StorageQuotaBytes {
+		if usedGardenBytes < 0 || usedGardenBytes > quota.StorageQuotaBytes || totalBytes > quota.StorageQuotaBytes-usedGardenBytes {
 			return nil, ErrStorageQuotaExceeded
 		}
 	}
@@ -386,6 +389,22 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	var prevManifestJSON string
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
+		var ownerID string
+		if err := tx.QueryRow(ctx,
+			`SELECT user_id FROM gardens WHERE id = ?`+tx.ForUpdateSuffix(),
+			gardenID,
+		).Scan(&ownerID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrGardenNotFound
+			}
+			return err
+		}
+		if ownerID != userID {
+			return ErrGardenNotFound
+		}
 		if quota.StorageQuotaBytes >= 0 {
 			var usedGardenBytes int64
 			if err := tx.QueryRow(ctx,
@@ -398,7 +417,7 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 			).Scan(&usedGardenBytes); err != nil {
 				return err
 			}
-			if usedGardenBytes+totalBytes > quota.StorageQuotaBytes {
+			if usedGardenBytes < 0 || usedGardenBytes > quota.StorageQuotaBytes || totalBytes > quota.StorageQuotaBytes-usedGardenBytes {
 				return ErrStorageQuotaExceeded
 			}
 		}
@@ -1027,23 +1046,79 @@ func (s *Service) writeGardenError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Service) ensureOwnedGarden(ctx context.Context, userID, userPlan, slug string) (string, error) {
-	var gardenID, ownerID string
-	err := s.db.QueryRow(ctx, `SELECT id, user_id FROM gardens WHERE slug = ?`, slug).Scan(&gardenID, &ownerID)
-	if err == nil {
-		if ownerID != userID {
-			return "", ErrSlugTaken
+// lockUserForQuotaTx serializes per-user garden creation and storage quota
+// checks across concurrent writers. Callers always acquire users before
+// gardens and garden_releases to match companion-cloud's global lock order.
+func lockUserForQuotaTx(ctx context.Context, tx *storage.Tx, userID string) error {
+	var lockedID string
+	err := tx.QueryRow(ctx,
+		`SELECT id FROM users WHERE id = ?`+tx.ForUpdateSuffix(),
+		userID,
+	).Scan(&lockedID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrGardenNotFound
 		}
-		return gardenID, nil
+		return err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", err
-	}
-	created, err := s.CreateGarden(ctx, userID, userPlan, slug)
+	return nil
+}
+
+func (s *Service) ensureOwnedGarden(ctx context.Context, userID, userPlan, slug string) (string, error) {
+	var gardenID string
+	err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
+		var ownerID string
+		qErr := tx.QueryRow(ctx, `SELECT id, user_id FROM gardens WHERE slug = ?`, slug).Scan(&gardenID, &ownerID)
+		if qErr == nil {
+			if ownerID != userID {
+				return ErrSlugTaken
+			}
+			return nil
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		quota := s.cfg.QuotaFor(userPlan)
+		if quota.MaxGardens == 0 {
+			return ErrPlanUpgradeRequired
+		}
+		if quota.MaxGardens > 0 {
+			var count int
+			if err := tx.QueryRow(ctx,
+				`SELECT COUNT(*) FROM gardens WHERE user_id = ? AND status != 'deleted'`,
+				userID,
+			).Scan(&count); err != nil {
+				return err
+			}
+			if count >= quota.MaxGardens {
+				return ErrPlanUpgradeRequired
+			}
+		}
+		newID, err := randomHexID("grd_")
+		if err != nil {
+			return err
+		}
+		nowStr := s.now().UTC().Format(time.RFC3339Nano)
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO gardens (id, user_id, slug, active_version, status, total_bytes, created_at, updated_at)
+			 VALUES (?, ?, ?, '', 'draft', 0, ?, ?)`,
+			newID, userID, slug, nowStr, nowStr,
+		); err != nil {
+			if storage.IsUniqueViolation(err) {
+				return ErrSlugTaken
+			}
+			return err
+		}
+		gardenID = newID
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	return created.ID, nil
+	return gardenID, nil
 }
 
 func (s *Service) getGardenSummary(ctx context.Context, userID, slug string) (*GardenSummary, error) {

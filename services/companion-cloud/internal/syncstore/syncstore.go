@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,6 +26,8 @@ import (
 var (
 	ErrVaultNotFound        = errors.New("vault not found")
 	ErrVaultForbidden       = errors.New("vault belongs to another account")
+	ErrVaultHeaderTooLarge  = errors.New("vault header exceeds maximum size")
+	ErrVaultLimitReached    = errors.New("maximum vault count reached for account")
 	ErrBlobNotFound         = errors.New("blob not found")
 	ErrBlobConflict         = errors.New("blob already exists with different content")
 	ErrBlobTooLarge         = errors.New("blob exceeds maximum object size")
@@ -197,11 +200,14 @@ func (s *Service) SetClock(fn func() time.Time) {
 }
 
 // PutHeader creates or updates a vault's zero-knowledge wrapped-key header.
-func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req VaultHeaderRequest) (*VaultHeader, error) {
+func (s *Service) PutHeader(ctx context.Context, userID, userPlan, vaultID string, req VaultHeaderRequest) (*VaultHeader, error) {
 	if !isSafeID(vaultID) {
 		return nil, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
 	}
-	if (strings.TrimSpace(req.WrappedVMKPassphrase) == "" && strings.TrimSpace(req.WrappedVMKRecovery) == "") || strings.TrimSpace(req.KeyCheck) == "" {
+	wrappedPass := strings.TrimSpace(req.WrappedVMKPassphrase)
+	wrappedRec := strings.TrimSpace(req.WrappedVMKRecovery)
+	keyCheck := strings.TrimSpace(req.KeyCheck)
+	if (wrappedPass == "" && wrappedRec == "") || keyCheck == "" {
 		return nil, errors.New("wrapped_vmk_passphrase or wrapped_vmk_recovery and key_check are required")
 	}
 	headerVersion := req.HeaderVersion
@@ -215,24 +221,52 @@ func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req Vau
 	if !json.Valid([]byte(kdfJSON)) {
 		return nil, errors.New("kdf_params must be valid JSON")
 	}
+	newHeaderBytes := vaultHeaderByteSize(kdfJSON, wrappedPass, wrappedRec, keyCheck)
+	if newHeaderBytes > maxVaultHeaderBytes {
+		return nil, ErrVaultHeaderTooLarge
+	}
 
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	var out *VaultHeader
 	err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		var (
 			ownerID        string
 			latestSeq      int64
 			latestCommitID string
 			createdAt      string
+			oldKDFJSON     string
+			oldWrappedPass string
+			oldWrappedRec  string
+			oldKeyCheck    string
 		)
 		err := tx.QueryRow(ctx,
-			`SELECT user_id, latest_seq, latest_commit_id, created_at
+			`SELECT user_id, latest_seq, latest_commit_id, created_at,
+			        kdf_params_json, wrapped_vmk_passphrase, wrapped_vmk_recovery, key_check
 			 FROM sync_vaults
 			 WHERE vault_id = ?`+tx.ForUpdateSuffix(),
 			vaultID,
-		).Scan(&ownerID, &latestSeq, &latestCommitID, &createdAt)
+		).Scan(
+			&ownerID, &latestSeq, &latestCommitID, &createdAt,
+			&oldKDFJSON, &oldWrappedPass, &oldWrappedRec, &oldKeyCheck,
+		)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
+			var vaultCount int
+			if err := tx.QueryRow(ctx,
+				`SELECT COUNT(*) FROM sync_vaults WHERE user_id = ?`,
+				userID,
+			).Scan(&vaultCount); err != nil {
+				return err
+			}
+			if vaultCount >= maxVaultsPerUser {
+				return ErrVaultLimitReached
+			}
+			if err := s.checkStorageQuota(ctx, tx, userID, userPlan, newHeaderBytes); err != nil {
+				return err
+			}
 			createdAt = nowStr
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO sync_vaults (
@@ -241,9 +275,12 @@ func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req Vau
 					latest_seq, latest_commit_id, created_at, updated_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)`,
 				vaultID, userID, headerVersion, kdfJSON,
-				req.WrappedVMKPassphrase, req.WrappedVMKRecovery, req.KeyCheck,
+				wrappedPass, wrappedRec, keyCheck,
 				createdAt, nowStr,
 			); err != nil {
+				if storage.IsUniqueViolation(err) {
+					return ErrVaultForbidden
+				}
 				return err
 			}
 		case err != nil:
@@ -252,6 +289,12 @@ func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req Vau
 			if ownerID != userID {
 				return ErrVaultForbidden
 			}
+			oldHeaderBytes := vaultHeaderByteSize(oldKDFJSON, oldWrappedPass, oldWrappedRec, oldKeyCheck)
+			if delta := newHeaderBytes - oldHeaderBytes; delta > 0 {
+				if err := s.checkStorageQuota(ctx, tx, userID, userPlan, delta); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.Exec(ctx,
 				`UPDATE sync_vaults
 				 SET header_version = ?, kdf_params_json = ?,
@@ -259,8 +302,8 @@ func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req Vau
 				     key_check = ?, updated_at = ?
 				 WHERE vault_id = ?`,
 				headerVersion, kdfJSON,
-				req.WrappedVMKPassphrase, req.WrappedVMKRecovery,
-				req.KeyCheck, nowStr, vaultID,
+				wrappedPass, wrappedRec,
+				keyCheck, nowStr, vaultID,
 			); err != nil {
 				return err
 			}
@@ -270,9 +313,9 @@ func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req Vau
 			VaultID:              vaultID,
 			HeaderVersion:        headerVersion,
 			KDFParams:            json.RawMessage(kdfJSON),
-			WrappedVMKPassphrase: req.WrappedVMKPassphrase,
-			WrappedVMKRecovery:   req.WrappedVMKRecovery,
-			KeyCheck:             req.KeyCheck,
+			WrappedVMKPassphrase: wrappedPass,
+			WrappedVMKRecovery:   wrappedRec,
+			KeyCheck:             keyCheck,
 			HeadServerSeq:        latestSeq,
 			HeadCommitID:         latestCommitID,
 			CreatedAt:            createdAt,
@@ -353,6 +396,15 @@ func (s *Service) ListVaults(ctx context.Context, userID string) ([]VaultSummary
 const (
 	missingBlobsChunkSize = 500
 	maxCommitBlobRefs     = 2000
+
+	// maxVaultHeaderBytes caps the total persisted byte length of a vault's
+	// E2EE key-wrapping metadata (kdf_params + wrapped_vmk_passphrase +
+	// wrapped_vmk_recovery + key_check).
+	maxVaultHeaderBytes     int64 = 16 * 1024
+	maxVaultHeaderJSONBytes int64 = 32 * 1024
+
+	// maxVaultsPerUser bounds how many E2EE vaults one account may create.
+	maxVaultsPerUser = 32
 )
 
 func buildMissingBlobsQuery(count int) string {
@@ -625,8 +677,16 @@ func (s *Service) StatBlob(ctx context.Context, userID, vaultID, blobID string) 
 // AppendCommit appends an encrypted commit using strict CAS validation against
 // vault.latest_commit_id and DB-enforced unique (vault_id, server_seq).
 func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDeviceID, vaultID string, req AppendCommitRequest) (*CommitRecord, bool, error) {
-	if !isSafeID(vaultID) || !isSafeID(req.CommitID) {
-		return nil, false, ErrInvalidIdentifier
+	if !isSafeID(vaultID) {
+		return nil, false, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
+	}
+	commitID := strings.TrimSpace(req.CommitID)
+	if !isSafeID(commitID) {
+		return nil, false, fmt.Errorf("%w: commit_id", ErrInvalidIdentifier)
+	}
+	expectedParent := strings.TrimSpace(req.ExpectedParentCommitID)
+	if expectedParent != "" && !isSafeID(expectedParent) {
+		return nil, false, fmt.Errorf("%w: expected_parent_commit_id", ErrInvalidIdentifier)
 	}
 	ciphertext := strings.TrimSpace(req.CiphertextCommit)
 	if ciphertext == "" {
@@ -637,7 +697,10 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 	}
 	deviceID := strings.TrimSpace(req.DeviceID)
 	if deviceID == "" {
-		deviceID = defaultDeviceID
+		deviceID = strings.TrimSpace(defaultDeviceID)
+	}
+	if !isSafeID(deviceID) {
+		return nil, false, fmt.Errorf("%w: device_id", ErrInvalidIdentifier)
 	}
 	if len(req.BlobRefs) > maxCommitBlobRefs {
 		return nil, false, fmt.Errorf("%w: blob_refs exceeds maximum of %d", ErrInvalidIdentifier, maxCommitBlobRefs)
@@ -664,13 +727,15 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
-	commitSize := int64(len(ciphertext) + len(snapshotMetaStr) + len(blobRefsBytes))
+	commitSize := int64(len(ciphertext)) + int64(len(snapshotMetaStr)) + int64(len(blobRefsBytes)) +
+		int64(len(deviceID)) + int64(len(commitID)) + int64(len(expectedParent))
 	// Attached snapshot metadata is also stored as a sync_snapshots row, so bill
 	// both rows against the user's quota inside the serialized transaction.
-	quotaBytes := commitSize
+	snapSize := int64(0)
 	if snapshotMetaStr != "" {
-		quotaBytes += int64(len(snapshotMetaStr))
+		snapSize = int64(len(snapshotMetaStr)) + int64(len(commitID))
 	}
+	quotaBytes := commitSize + snapSize
 
 	var (
 		record     *CommitRecord
@@ -698,17 +763,17 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 		}
 
 		// Check idempotent retry for the same commit_id.
-		existing, found, err := loadCommitByIDTx(ctx, tx, vaultID, req.CommitID)
+		existing, found, err := loadCommitByIDTx(ctx, tx, vaultID, commitID)
 		if err != nil {
 			return err
 		}
 		if found {
-			if existing.ParentCommitID == req.ExpectedParentCommitID && existing.CiphertextCommit == ciphertext {
+			if existing.ParentCommitID == expectedParent && existing.CiphertextCommit == ciphertext {
 				record = existing
 				idempotent = true
 				return nil
 			}
-			missing, err := loadMissingCommitsTx(ctx, tx, vaultID, req.ExpectedParentCommitID)
+			missing, err := loadMissingCommitsTx(ctx, tx, vaultID, expectedParent)
 			if err != nil {
 				return err
 			}
@@ -720,8 +785,8 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 		}
 
 		// CAS parent check: expected_parent_commit_id must match current vault head.
-		if latestCommitID != req.ExpectedParentCommitID {
-			missing, err := loadMissingCommitsTx(ctx, tx, vaultID, req.ExpectedParentCommitID)
+		if latestCommitID != expectedParent {
+			missing, err := loadMissingCommitsTx(ctx, tx, vaultID, expectedParent)
 			if err != nil {
 				return err
 			}
@@ -742,11 +807,11 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 				vault_id, server_seq, commit_id, parent_commit_id, device_id,
 				ciphertext_b64, blob_refs_json, snapshot_meta_json, size_bytes, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			vaultID, nextSeq, req.CommitID, req.ExpectedParentCommitID, deviceID,
+			vaultID, nextSeq, commitID, expectedParent, deviceID,
 			ciphertext, string(blobRefsBytes), snapshotMetaStr, commitSize, nowStr,
 		); err != nil {
 			if storage.IsUniqueViolation(err) {
-				missing, listErr := loadMissingCommitsTx(ctx, tx, vaultID, req.ExpectedParentCommitID)
+				missing, listErr := loadMissingCommitsTx(ctx, tx, vaultID, expectedParent)
 				if listErr != nil {
 					return listErr
 				}
@@ -763,7 +828,7 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 			`UPDATE sync_vaults
 			 SET latest_seq = ?, latest_commit_id = ?, updated_at = ?
 			 WHERE vault_id = ?`,
-			nextSeq, req.CommitID, nowStr, vaultID,
+			nextSeq, commitID, nowStr, vaultID,
 		); err != nil {
 			return err
 		}
@@ -783,8 +848,8 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 					snapshot_id, vault_id, user_id, server_seq, commit_id,
 					manifest_ciphertext_b64, size_bytes, created_at, expires_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				snapID, vaultID, userID, nextSeq, req.CommitID,
-				snapshotMetaStr, int64(len(snapshotMetaStr)), nowStr, expiresVal,
+				snapID, vaultID, userID, nextSeq, commitID,
+				snapshotMetaStr, snapSize, nowStr, expiresVal,
 			); err != nil {
 				return err
 			}
@@ -793,8 +858,8 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 		rec := &CommitRecord{
 			VaultID:          vaultID,
 			ServerSeq:        nextSeq,
-			CommitID:         req.CommitID,
-			ParentCommitID:   req.ExpectedParentCommitID,
+			CommitID:         commitID,
+			ParentCommitID:   expectedParent,
 			DeviceID:         deviceID,
 			CiphertextCommit: ciphertext,
 			BlobRefs:         blobRefs,
@@ -877,10 +942,18 @@ func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID 
 	if !isSafeID(vaultID) {
 		return nil, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
 	}
-	if strings.TrimSpace(req.CommitID) == "" || strings.TrimSpace(req.ManifestCiphertext) == "" {
-		return nil, errors.New("commit_id and manifest_ciphertext are required")
+	commitID := strings.TrimSpace(req.CommitID)
+	if !isSafeID(commitID) {
+		return nil, fmt.Errorf("%w: commit_id", ErrInvalidIdentifier)
 	}
-	size := int64(len(req.ManifestCiphertext))
+	if req.ServerSeq < 0 {
+		return nil, errors.New("server_seq must be non-negative")
+	}
+	manifestCiphertext := strings.TrimSpace(req.ManifestCiphertext)
+	if manifestCiphertext == "" {
+		return nil, errors.New("manifest_ciphertext is required")
+	}
+	size := int64(len(manifestCiphertext)) + int64(len(commitID))
 	snapID, err := randomHexID("snp_")
 	if err != nil {
 		return nil, err
@@ -909,8 +982,8 @@ func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID 
 				snapshot_id, vault_id, user_id, server_seq, commit_id,
 				manifest_ciphertext_b64, size_bytes, created_at, expires_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			snapID, vaultID, userID, req.ServerSeq, req.CommitID,
-			req.ManifestCiphertext, size, nowStr, expiresVal,
+			snapID, vaultID, userID, req.ServerSeq, commitID,
+			manifestCiphertext, size, nowStr, expiresVal,
 		)
 		return err
 	})
@@ -922,8 +995,8 @@ func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID 
 		SnapshotID:         snapID,
 		VaultID:            vaultID,
 		ServerSeq:          req.ServerSeq,
-		CommitID:           req.CommitID,
-		ManifestCiphertext: req.ManifestCiphertext,
+		CommitID:           commitID,
+		ManifestCiphertext: manifestCiphertext,
 		SizeBytes:          size,
 		CreatedAt:          nowStr,
 		ExpiresAt:          expiresStr,
@@ -1144,11 +1217,15 @@ func (s *Service) handlePutHeader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req VaultHeaderRequest
-	if err := httpx.DecodeJSON(r, 256*1024, &req); err != nil {
+	if err := httpx.DecodeJSON(r, maxVaultHeaderJSONBytes, &req); err != nil {
+		if errors.Is(err, httpx.ErrBodyTooLarge) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "VAULT_HEADER_TOO_LARGE", ErrVaultHeaderTooLarge.Error())
+			return
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	hdr, err := s.PutHeader(r.Context(), p.UserID, r.PathValue("vault_id"), req)
+	hdr, err := s.PutHeader(r.Context(), p.UserID, p.Plan, r.PathValue("vault_id"), req)
 	if err != nil {
 		s.writeSyncError(w, err)
 		return
@@ -1342,6 +1419,10 @@ func (s *Service) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	var req CreateSnapshotRequest
 	if err := httpx.DecodeJSON(r, 4*1024*1024, &req); err != nil {
+		if errors.Is(err, httpx.ErrBodyTooLarge) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "SNAPSHOT_TOO_LARGE", err.Error())
+			return
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -1404,6 +1485,10 @@ func (s *Service) writeSyncError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusNotFound, "VAULT_NOT_FOUND", err.Error())
 	case errors.Is(err, ErrVaultForbidden):
 		httpx.WriteError(w, http.StatusForbidden, "VAULT_FORBIDDEN", err.Error())
+	case errors.Is(err, ErrVaultHeaderTooLarge):
+		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "VAULT_HEADER_TOO_LARGE", err.Error())
+	case errors.Is(err, ErrVaultLimitReached):
+		httpx.WriteError(w, http.StatusTooManyRequests, "VAULT_LIMIT_REACHED", err.Error())
 	case errors.Is(err, ErrBlobNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "BLOB_NOT_FOUND", err.Error())
 	case errors.Is(err, ErrBlobConflict):
@@ -1456,9 +1541,10 @@ func assertVaultOwnerTx(ctx context.Context, tx *storage.Tx, userID, vaultID str
 }
 
 // lockUserForQuotaTx serializes per-user sync storage quota checks and inserts
-// across concurrent writers (PutBlob, AppendCommit, CreateSnapshot). Callers
-// always acquire users before sync_vaults and child sync_* rows to prevent
-// deadlocks on PostgreSQL while keeping SQLite single-writer transactions clean.
+// across concurrent writers (PutHeader, PutBlob, AppendCommit, CreateSnapshot).
+// Callers always acquire users before sync_vaults and child sync_* rows to
+// prevent deadlocks on PostgreSQL while keeping SQLite single-writer
+// transactions clean.
 func lockUserForQuotaTx(ctx context.Context, tx *storage.Tx, userID string) error {
 	var lockedID string
 	err := tx.QueryRow(ctx,
@@ -1474,6 +1560,38 @@ func lockUserForQuotaTx(ctx context.Context, tx *storage.Tx, userID string) erro
 	return nil
 }
 
+func vaultHeaderByteSize(kdfJSON, wrappedPass, wrappedRec, keyCheck string) int64 {
+	return int64(len(kdfJSON)) + int64(len(wrappedPass)) + int64(len(wrappedRec)) + int64(len(keyCheck))
+}
+
+func vaultHeaderBytesQuery(driver storage.Driver) string {
+	if driver == storage.DriverPostgres {
+		return `SELECT COALESCE(SUM(
+			OCTET_LENGTH(kdf_params_json) +
+			OCTET_LENGTH(wrapped_vmk_passphrase) +
+			OCTET_LENGTH(wrapped_vmk_recovery) +
+			OCTET_LENGTH(key_check)
+		), 0) FROM sync_vaults WHERE user_id = ?`
+	}
+	return `SELECT COALESCE(SUM(
+		LENGTH(CAST(kdf_params_json AS BLOB)) +
+		LENGTH(CAST(wrapped_vmk_passphrase AS BLOB)) +
+		LENGTH(CAST(wrapped_vmk_recovery AS BLOB)) +
+		LENGTH(CAST(key_check AS BLOB))
+	), 0) FROM sync_vaults WHERE user_id = ?`
+}
+
+func sumNonNegativeInt64(values ...int64) (int64, bool) {
+	var total int64
+	for _, v := range values {
+		if v < 0 || v > math.MaxInt64-total {
+			return math.MaxInt64, true
+		}
+		total += v
+	}
+	return total, false
+}
+
 func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID, userPlan string, additionalBytes int64) error {
 	quota := s.cfg.QuotaFor(userPlan)
 	if quota.StorageQuotaBytes < 0 {
@@ -1482,12 +1600,19 @@ func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID,
 	if additionalBytes < 0 {
 		return errors.New("invalid storage size")
 	}
-	var blobBytes, commitBytes, snapBytes int64
+	driver := s.db.Driver()
+	if tx != nil {
+		driver = tx.Driver()
+	}
+	var vaultBytes, blobBytes, commitBytes, snapBytes int64
 	queryRow := func(q string, args ...any) *sql.Row {
 		if tx != nil {
 			return tx.QueryRow(ctx, q, args...)
 		}
 		return s.db.QueryRow(ctx, q, args...)
+	}
+	if err := queryRow(vaultHeaderBytesQuery(driver), userID).Scan(&vaultBytes); err != nil {
+		return err
 	}
 	if err := queryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blobs WHERE user_id = ?`, userID).Scan(&blobBytes); err != nil {
 		return err
@@ -1503,8 +1628,8 @@ func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID,
 	if err := queryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM sync_snapshots WHERE user_id = ?`, userID).Scan(&snapBytes); err != nil {
 		return err
 	}
-	used := blobBytes + commitBytes + snapBytes
-	if used > quota.StorageQuotaBytes || additionalBytes > quota.StorageQuotaBytes-used {
+	used, overflow := sumNonNegativeInt64(vaultBytes, blobBytes, commitBytes, snapBytes)
+	if overflow || used > quota.StorageQuotaBytes || additionalBytes > quota.StorageQuotaBytes-used {
 		return &QuotaExceededError{
 			UsedBytes:      used,
 			QuotaBytes:     quota.StorageQuotaBytes,

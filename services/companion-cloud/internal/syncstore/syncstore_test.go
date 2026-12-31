@@ -102,7 +102,7 @@ func TestZeroPlaintextInSQLiteAndBlobDisk(t *testing.T) {
 	encryptedSnap := encryptAESGCM(t, vmk, []byte("SNAPSHOT_MANIFEST_CANARY_7731"))
 
 	vaultID := "vault_zk_01"
-	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		HeaderVersion:        1,
 		KDFParams:            json.RawMessage(`{"alg":"argon2id","m":65536,"t":3,"p":1}`),
 		WrappedVMKPassphrase: base64.RawURLEncoding.EncodeToString(wrappedVMK),
@@ -189,7 +189,7 @@ func TestCASConcurrencyConflictRetryMergeAndQuota(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	vaultID := "vault_cas_01"
-	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		HeaderVersion:        1,
 		WrappedVMKPassphrase: "wrapped-pass",
 		WrappedVMKRecovery:   "wrapped-rec",
@@ -297,7 +297,7 @@ func TestSnapshotTimelineAndRetentionPrune(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	vaultID := "vault_snap_01"
-	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		WrappedVMKPassphrase: "w",
 		KeyCheck:             "k",
 	}); err != nil {
@@ -342,7 +342,7 @@ func TestSnapshotExpiryUsesInstantsAcrossOffsets(t *testing.T) {
 	}
 	uid := reg.User.ID
 	for _, vault := range []string{"vault_one", "vault_two"} {
-		if _, err := svc.PutHeader(ctx, uid, vault, VaultHeaderRequest{WrappedVMKPassphrase: "w", KeyCheck: "k"}); err != nil {
+		if _, err := svc.PutHeader(ctx, uid, reg.User.Plan, vault, VaultHeaderRequest{WrappedVMKPassphrase: "w", KeyCheck: "k"}); err != nil {
 			t.Fatal(err)
 		}
 		for _, tc := range []struct {
@@ -452,14 +452,14 @@ func TestListVaultsDiscoveryAndIsolation(t *testing.T) {
 	}
 
 	// User A creates two vaults; vault_active gets a commit so it sorts first.
-	if _, err := syncSvc.PutHeader(ctx, userA.User.ID, "cmpv_empty_01", VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, userA.User.ID, userA.User.Plan, "cmpv_empty_01", VaultHeaderRequest{
 		WrappedVMKRecovery: "wrapped-empty",
 		KeyCheck:           "tag-empty",
 	}); err != nil {
 		t.Fatalf("put header empty: %v", err)
 	}
 	syncSvc.SetClock(func() time.Time { return baseNow.Add(time.Minute) })
-	if _, err := syncSvc.PutHeader(ctx, userA.User.ID, "cmpv_active_02", VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, userA.User.ID, userA.User.Plan, "cmpv_active_02", VaultHeaderRequest{
 		WrappedVMKRecovery: "wrapped-active",
 		KeyCheck:           "tag-active",
 	}); err != nil {
@@ -474,7 +474,7 @@ func TestListVaultsDiscoveryAndIsolation(t *testing.T) {
 	}
 
 	// User B creates its own vault -> strict isolation across users.
-	if _, err := syncSvc.PutHeader(ctx, userB.User.ID, "cmpv_user_b", VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, userB.User.ID, userB.User.Plan, "cmpv_user_b", VaultHeaderRequest{
 		WrappedVMKRecovery: "wrapped-b",
 		KeyCheck:           "tag-b",
 	}); err != nil {
@@ -512,7 +512,7 @@ func TestAppendCommitBillsBlobRefsAndGetSnapshotEnforcesExpiry(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	vaultID := "vault_quota_exp_01"
-	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		HeaderVersion:        1,
 		WrappedVMKPassphrase: "w",
 		WrappedVMKRecovery:   "r",
