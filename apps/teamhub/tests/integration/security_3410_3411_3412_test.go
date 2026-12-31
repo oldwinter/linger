@@ -19,6 +19,27 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+func seedReadyDocumentText(t *testing.T, env *testEnv, docID, sourceKind, sourceID, content string) {
+	t.Helper()
+	sha := unifiedDocumentDigest([]byte(content))
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO document_texts(document_id,tenant_id,status,markdown,markdown_sha256,search_text,longest_line_bytes,source_kind,source_id)
+		VALUES($1,$2,'ready',$3,$4,$3,$5,$6,$7)
+		ON CONFLICT (document_id) DO UPDATE SET
+			tenant_id=EXCLUDED.tenant_id,
+			status=EXCLUDED.status,
+			markdown=EXCLUDED.markdown,
+			markdown_sha256=EXCLUDED.markdown_sha256,
+			search_text=EXCLUDED.search_text,
+			longest_line_bytes=EXCLUDED.longest_line_bytes,
+			source_kind=EXCLUDED.source_kind,
+			source_id=EXCLUDED.source_id,
+			updated_at=clock_timestamp()`,
+		docID, acmeTenant, content, sha, int64(len(content)), sourceKind, sourceID); err != nil {
+		t.Fatalf("seed document_texts(%s, %s): %v", docID, sourceKind, err)
+	}
+}
+
 func TestSecurity3410WithdrawnAttachmentDownloadSearchSummaryHTTP(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	env, alice := newAgentRunEnv(t, "http://agent-service.invalid")
@@ -67,14 +88,7 @@ func TestSecurity3410WithdrawnAttachmentDownloadSearchSummaryHTTP(t *testing.T) 
 		if len(created.Attachments) != 1 {
 			t.Fatalf("post %s attachments=%+v", key, created.Attachments)
 		}
-		sha := unifiedDocumentDigest([]byte(content))
-		if _, err := env.pool.Exec(ctx, `
-			INSERT INTO document_texts(document_id,tenant_id,status,markdown,markdown_sha256,search_text,longest_line_bytes,source_kind,source_id)
-			VALUES($1,$2,'ready',$3,$4,$3,64,'file_version',$5)
-			ON CONFLICT (document_id) DO UPDATE SET status='ready',markdown=EXCLUDED.markdown,search_text=EXCLUDED.search_text`,
-			created.Attachments[0].DocumentID, acmeTenant, content, sha, created.Attachments[0].DocumentVersionID); err != nil {
-			t.Fatalf("index document_texts %s: %v", key, err)
-		}
+		seedReadyDocumentText(t, env, created.Attachments[0].DocumentID, "file_version", created.Attachments[0].DocumentVersionID, content)
 		return created
 	}
 
@@ -157,7 +171,7 @@ func TestSecurity3410WithdrawnAttachmentDownloadSearchSummaryHTTP(t *testing.T) 
 
 func TestSecurity3411SuspendedEnterpriseAgentAuthAndDocRoutesHTTP(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	env, alice := newRoomDocumentRealtimeEnv(t)
+	env, alice := newSearchTextEnv(t)
 	bob := seedPeerHuman(t, env)
 	ctx := t.Context()
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
@@ -179,13 +193,7 @@ func TestSecurity3411SuspendedEnterpriseAgentAuthAndDocRoutesHTTP(t *testing.T) 
 		} `json:"current_version"`
 	}
 	decode(t, upRaw, &doc)
-	if _, err := env.pool.Exec(ctx, `
-		INSERT INTO document_texts(document_id,tenant_id,status,markdown,markdown_sha256,search_text,longest_line_bytes,source_kind,source_id)
-		VALUES($1,$2,'ready',$3,$4,$3,64,'file_version',$5)
-		ON CONFLICT (document_id) DO UPDATE SET status='ready',markdown=EXCLUDED.markdown,search_text=EXCLUDED.search_text`,
-		doc.ID, acmeTenant, payload, unifiedDocumentDigest([]byte(payload)), doc.CurrentVersion.ID); err != nil {
-		t.Fatalf("index alice doc: %v", err)
-	}
+	seedReadyDocumentText(t, env, doc.ID, "file_version", doc.CurrentVersion.ID, payload)
 
 	// Issue a managed Agent credential owned/created by Alice.
 	agentActorID := "actor_sec3411_ag_" + suffix
@@ -255,7 +263,7 @@ func TestSecurity3411SuspendedEnterpriseAgentAuthAndDocRoutesHTTP(t *testing.T) 
 
 func TestSecurity3412DepartedRoomSearchSummaryAndNativeDownloadHTTP(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	env, alice := newRoomDocumentRealtimeEnv(t)
+	env, alice := newSearchTextEnv(t)
 	bob := seedPeerHuman(t, env)
 	ctx := t.Context()
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
@@ -285,13 +293,7 @@ func TestSecurity3412DepartedRoomSearchSummaryAndNativeDownloadHTTP(t *testing.T
 		} `json:"current_version"`
 	}
 	decode(t, upRaw, &upDoc)
-	if _, err := env.pool.Exec(ctx, `
-		INSERT INTO document_texts(document_id,tenant_id,status,markdown,markdown_sha256,search_text,longest_line_bytes,source_kind,source_id)
-		VALUES($1,$2,'ready',$3,$4,$3,64,'file_version',$5)
-		ON CONFLICT (document_id) DO UPDATE SET status='ready',markdown=EXCLUDED.markdown,search_text=EXCLUDED.search_text`,
-		upDoc.ID, acmeTenant, upSecret, unifiedDocumentDigest([]byte(upSecret)), upDoc.CurrentVersion.ID); err != nil {
-		t.Fatalf("index upDoc: %v", err)
-	}
+	seedReadyDocumentText(t, env, upDoc.ID, "file_version", upDoc.CurrentVersion.ID, upSecret)
 
 	// 2. Post-departure native format='blocknote' doc with cached latest projection + indexed search_text.
 	nativeSecret := "DEPARTED_HTTP_NATIVE_3412_" + suffix
@@ -339,14 +341,7 @@ func TestSecurity3412DepartedRoomSearchSummaryAndNativeDownloadHTTP(t *testing.T
 		acmeTenant, natDoc.ID, revID, persistedSeq, fingerprint, obj.Key, objSHA, obj.Size); err != nil {
 		t.Fatalf("seed native projection: %v", err)
 	}
-	natSum := sha256.Sum256([]byte(nativeSecret))
-	if _, err := env.pool.Exec(ctx, `
-		INSERT INTO document_texts(document_id,tenant_id,status,markdown,markdown_sha256,search_text,longest_line_bytes,source_kind,source_id)
-		VALUES($1,$2,'ready',$3,$4,$3,64,'native_body',$5)
-		ON CONFLICT (document_id) DO UPDATE SET status='ready',markdown=EXCLUDED.markdown,search_text=EXCLUDED.search_text`,
-		natDoc.ID, acmeTenant, nativeSecret, hex.EncodeToString(natSum[:]), revID); err != nil {
-		t.Fatalf("index native doc: %v", err)
-	}
+	seedReadyDocumentText(t, env, natDoc.ID, "native_body", strconv.FormatInt(persistedSeq, 10), nativeSecret)
 
 	// Departed Bob MUST get 0 search hits, neither doc in storage summary, and 404 on latest download for BOTH docs.
 	for _, query := range []string{upSecret, nativeSecret, "Departed 3412 Room " + suffix} {
