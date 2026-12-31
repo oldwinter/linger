@@ -75,7 +75,7 @@ func trashDocumentInTx(
 	updated, err := tx.Exec(ctx, `UPDATE documents SET status='trashed',
 		trashed_at=GREATEST(clock_timestamp(),updated_at,COALESCE(trashed_at+interval '1 microsecond','-infinity'::timestamptz)),
 		updated_at=GREATEST(clock_timestamp(),updated_at,COALESCE(trashed_at+interval '1 microsecond','-infinity'::timestamptz))
-		WHERE id=$1 AND status='active'`, documentID)
+		WHERE id=$1 AND tenant_id=$2 AND status='active'`, documentID, tenantID)
 	if err != nil {
 		return err
 	}
@@ -252,8 +252,15 @@ func lockLifecycleOwner(
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.actor_id=principal.id
+		        AND em.status <> 'active'
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND principal.account_id IS NOT NULL
 		        AND em.account_id=principal.account_id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND `+effectiveDocumentOwnerSQL+`
 		FOR UPDATE OF document`, documentID, accountID, pinnedTenantID).Scan(&tenantID, &actorID, &ownerActorID, &status)

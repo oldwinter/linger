@@ -42,6 +42,19 @@ func (s *CommentService) mutateReaction(ctx context.Context, input ReactionInput
 	if err != nil {
 		return err
 	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.AccountID, authority.ActorID); err != nil {
+		return err
+	}
+	strictAccess, err := queries.ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  input.AccountID,
+		DocumentID: authority.DocumentID,
+	})
+	if err != nil {
+		return err
+	}
+	if !strictAccess.CanRead || !strictAccess.CanComment {
+		return pgx.ErrNoRows
+	}
 	var changed int64
 	if put {
 		reactionCount, countErr := queries.CountRoomDocumentCommentReactions(ctx, authority.CommentID)
@@ -83,6 +96,12 @@ func (s *CommentService) mutateReaction(ctx context.Context, input ReactionInput
 		DocumentID: authority.DocumentID, ThreadID: authority.ThreadID, CommentID: authority.CommentID,
 		ActorID: authority.ActorID, ActorKind: "human",
 	}, nil); err != nil {
+		return err
+	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.ActorID, ActorKind: "human", AccountID: input.AccountID,
+	}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
