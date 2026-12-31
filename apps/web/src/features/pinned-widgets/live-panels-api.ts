@@ -12,6 +12,7 @@ import {
   TeamHubError,
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
+import { hasControlCharacters } from "@/lib/garden-payload-guards";
 
 import type { PinnedWidget } from "./pinned-widgets-api";
 
@@ -371,44 +372,98 @@ export async function syncTodoDoneToWorkItem(
   );
 }
 
+const SINGLE_LEADING_SLASH_PATTERN = /^\/(?!\/|\\)/u;
+const EXPLICIT_HTTP_OR_HTTPS_AUTHORITY_PREFIX = /^https?:\/\/[^/\\?#]+/iu;
+const EXPLICIT_HTTP_OR_HTTPS_AUTHORITY_AT = /^https?:\/\/[^/?#]*@/iu;
+const SYNTHETIC_PARSE_ORIGIN = "https://linger.invalid";
+
+function parseHttpOrigin(candidate: string | undefined): string | null {
+  if (typeof candidate !== "string") return null;
+  if (hasControlCharacters(candidate)) return null;
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin !== "null" ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Validates that a Live Panel share or companion URL resolves strictly to
- * `http:` or `https:`, rejecting `javascript:`, `data:`, backslash-normalized
- * authority overrides (`\\evil.com`, `/\evil.com`, `\/evil.com`), control
- * characters, and protocol-relative URIs.
+ * Validates that a Live Panel share URL resolves strictly to a same-origin
+ * single-slash relative path (or an explicit credential-free same-origin
+ * `http://` / `https://` URL when a browser origin is available).
+ *
+ * Rejects cross-origin URLs, WHATWG non-double-slash/triple-slash authority
+ * normalization (`https:evil.example`, `https:/evil.example`,
+ * `https:///evil.example`, `https:///@evil.example`, `https:@evil.example`),
+ * credentials in the authority, protocol-relative URLs (`//...`),
+ * dot-segment collapses to protocol-relative paths (`/..//evil.example/phish`),
+ * backslashes, C0/DEL/C1 control characters, and non-string values.
  */
 export function sanitizeSharedLivePanelUrl(
-  rawUrl: string | null | undefined,
+  rawUrl: unknown,
+  origin?: string,
 ): string {
   if (typeof rawUrl !== "string") return "";
+  if (hasControlCharacters(rawUrl)) return "";
+  if (rawUrl.includes("\\")) return "";
   const trimmed = rawUrl.trim();
-  if (
-    !trimmed ||
-    // eslint-disable-next-line no-control-regex -- intentionally reject ASCII control chars stripped by WHATWG URL parsing
-    /[\u0000-\u001F\u007F]/.test(trimmed) ||
-    /^[\\/]{2}/.test(trimmed) ||
-    trimmed.includes("\\")
-  ) {
-    return "";
+  if (!trimmed) return "";
+
+  const hasExplicitOrigin = origin !== undefined;
+  const explicitOrigin = hasExplicitOrigin ? parseHttpOrigin(origin) : null;
+  if (hasExplicitOrigin && !explicitOrigin) return "";
+
+  const windowOrigin =
+    !hasExplicitOrigin && typeof window !== "undefined"
+      ? parseHttpOrigin(window.location?.origin)
+      : null;
+  const realOrigin = explicitOrigin ?? windowOrigin;
+  const baseOrigin = realOrigin ?? SYNTHETIC_PARSE_ORIGIN;
+
+  if (SINGLE_LEADING_SLASH_PATTERN.test(trimmed)) {
+    try {
+      const resolved = new URL(trimmed, baseOrigin);
+      if (
+        resolved.origin !== baseOrigin ||
+        !resolved.pathname.startsWith("/")
+      ) {
+        return "";
+      }
+      const normalizedPath = `${resolved.pathname}${resolved.search}${resolved.hash}`;
+      if (!SINGLE_LEADING_SLASH_PATTERN.test(normalizedPath)) {
+        return "";
+      }
+      return realOrigin ? resolved.href : normalizedPath;
+    } catch {
+      return "";
+    }
   }
-  const base =
-    typeof window !== "undefined" && window.location?.origin
-      ? window.location.origin
-      : "https://linger.invalid";
+
+  if (!realOrigin) return "";
+  if (!EXPLICIT_HTTP_OR_HTTPS_AUTHORITY_PREFIX.test(trimmed)) return "";
+  if (EXPLICIT_HTTP_OR_HTTPS_AUTHORITY_AT.test(trimmed)) return "";
+
   try {
-    const baseUrl = new URL(base);
-    const parsed = new URL(trimmed, baseUrl);
+    const parsed = new URL(trimmed);
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-      !parsed.hostname
+      !parsed.hostname ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.origin === "null" ||
+      parsed.origin !== realOrigin
     ) {
       return "";
     }
-    if (trimmed.startsWith("/") && parsed.origin !== baseUrl.origin) {
+    const normalizedPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (!SINGLE_LEADING_SLASH_PATTERN.test(normalizedPath)) {
       return "";
-    }
-    if (typeof window === "undefined" && trimmed.startsWith("/")) {
-      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
     }
     return parsed.href;
   } catch {
@@ -416,15 +471,29 @@ export function sanitizeSharedLivePanelUrl(
   }
 }
 
-/** Builds a browser-safe full URL for a Live Panel share link. */
-export function buildSharedLivePanelUrl(share: LivePanelShare): string {
+/** Builds a browser-safe same-origin URL for a Live Panel share link. */
+export function buildSharedLivePanelUrl(
+  share: LivePanelShare,
+  origin?: string,
+): string {
   if (!share || typeof share !== "object") return "";
-  if (typeof share.share_url === "string" && share.share_url.trim()) {
-    return sanitizeSharedLivePanelUrl(share.share_url);
+  const rawShareUrl: unknown = share.share_url;
+  if (typeof rawShareUrl === "string" && rawShareUrl.trim()) {
+    return sanitizeSharedLivePanelUrl(rawShareUrl, origin);
   }
-  if (typeof share.share_token === "string" && share.share_token.trim()) {
+  if (
+    rawShareUrl !== undefined &&
+    rawShareUrl !== null &&
+    (typeof rawShareUrl !== "string" || hasControlCharacters(rawShareUrl))
+  ) {
+    return "";
+  }
+  const rawToken: unknown = share.share_token;
+  if (typeof rawToken === "string" && rawToken.trim()) {
+    if (hasControlCharacters(rawToken)) return "";
     return sanitizeSharedLivePanelUrl(
-      `/s/panel/${encodeURIComponent(share.share_token.trim())}`,
+      `/s/panel/${encodeURIComponent(rawToken.trim())}`,
+      origin,
     );
   }
   return "";

@@ -12,7 +12,6 @@ import { useInRouterContext, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { wikiLivingMessages as m } from "@/features/wiki/wiki-living.messages";
 import { useT } from "@/i18n/use-translation";
@@ -23,6 +22,7 @@ import {
   sanitizeCompanionPublicUrl,
 } from "@/lib/garden-payload-guards";
 
+import { formatCompanionError } from "./companion-error";
 import { companionGardenUrlMessages as urlM } from "./companion-garden-url.messages";
 
 import {
@@ -139,9 +139,7 @@ export function useCompanionWikiGardenPublish({
       onBlocked(null);
       setPublished(null);
       setErrorMessage(
-        error instanceof TeamHubError && error.message
-          ? error.message
-          : t(m.gardenCompanionPublishFailed),
+        formatCompanionError(error, t, t(m.gardenCompanionPublishFailed)),
       );
     },
     onSuccess: (outcome) => {
