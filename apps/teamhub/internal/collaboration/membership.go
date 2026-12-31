@@ -508,7 +508,8 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 // DeleteRoomMember shares the Room lock with add and role-change, so concurrent
 // operations cannot both remove the last owner. Removing a Human atomically
 // revokes their active AnotherMe Agent's membership in the Room and its active
-// standard Side Chats inside the same transaction.
+// standard Side Chats, and terminates their active /btw Side Chats under the
+// parent Room inside the same transaction.
 func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targetActorID string) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -537,8 +538,13 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 	if err != nil {
 		return 0, err
 	}
-	if len(sideChatIDs) > 0 {
-		if err := roomcreation.LockMemberships(ctx, queries, sideChatIDs...); err != nil {
+	btwPlan, err := loadBtwSideChatCleanupPlan(ctx, queries, roomID, targetActorID)
+	if err != nil {
+		return 0, err
+	}
+	childLockIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(sideChatIDs), btwPlan.allIDs()...))))
+	if len(childLockIDs) > 0 {
+		if err := roomcreation.LockMemberships(ctx, queries, childLockIDs...); err != nil {
 			return 0, err
 		}
 	}
@@ -551,35 +557,41 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 	if authority.Role != string(httpapi.Owner) {
 		return 0, ErrRoomOwnerRequired
 	}
-	lockActorIDs := []string{targetActorID}
+	baseActorIDs := []string{targetActorID}
 	anotherMeAgentID := ""
 	if target, targetErr := queries.GetActor(ctx, store.GetActorParams{
 		ID: targetActorID, TenantID: authority.TenantID,
 	}); targetErr == nil {
-		lockActorIDs, err = admissionActorIDs(ctx, queries, authority.TenantID, target)
+		baseActorIDs, err = admissionActorIDs(ctx, queries, authority.TenantID, target)
 		if err != nil {
 			return 0, err
 		}
-		if len(lockActorIDs) > 1 {
-			anotherMeAgentID = lockActorIDs[1]
+		if len(baseActorIDs) > 1 {
+			anotherMeAgentID = baseActorIDs[1]
 		}
 	} else if !errors.Is(targetErr, pgx.ErrNoRows) {
 		return 0, targetErr
 	}
+	slices.Sort(baseActorIDs)
+	ownedBtwPairs, ownedBtwActorIDs, err := loadOwnedBtwMemberPairs(ctx, queries, authority.TenantID, btwPlan.ownedIDs)
+	if err != nil {
+		return 0, err
+	}
 	// The per-Agent authority locks linearize every removal in canonical Actor
 	// order before any membership row lock.
-	slices.Sort(lockActorIDs)
+	lockActorIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(baseActorIDs), ownedBtwActorIDs...))))
 	if err := tenantmembership.LockAgents(ctx, queries, lockActorIDs...); err != nil {
 		return 0, err
 	}
 	var (
-		member          store.GetRoomMemberForUpdateRow
-		anotherMeMember *store.GetRoomMemberForUpdateRow
-		sideChatMembers []store.GetRoomMemberForUpdateRow
+		member            store.GetRoomMemberForUpdateRow
+		anotherMeMember   *store.GetRoomMemberForUpdateRow
+		sideChatMembers   []store.GetRoomMemberForUpdateRow
+		ownedBtwByRoomMap map[string][]store.GetRoomMemberForUpdateRow
 	)
-	allRoomIDs := append([]string{roomID}, sideChatIDs...)
+	allRoomIDs := append([]string{roomID}, childLockIDs...)
 	err = func() error {
-		for _, actorID := range lockActorIDs {
+		for _, actorID := range baseActorIDs {
 			locked, lockErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
 				RoomID: roomID, ActorID: actorID,
 			})
@@ -623,7 +635,7 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 			}
 		}
 		for _, sideChatID := range sideChatIDs {
-			for _, actorID := range lockActorIDs {
+			for _, actorID := range baseActorIDs {
 				scMember, scErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
 					RoomID: sideChatID, ActorID: actorID,
 				})
@@ -645,12 +657,39 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 				sideChatMembers = append(sideChatMembers, scMember)
 			}
 		}
+		for _, btwID := range btwPlan.memberIDs {
+			for _, actorID := range baseActorIDs {
+				btwMember, btwErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+					RoomID: btwID, ActorID: actorID,
+				})
+				if errors.Is(btwErr, pgx.ErrNoRows) {
+					continue
+				}
+				if btwErr != nil {
+					return btwErr
+				}
+				sideChatMembers = append(sideChatMembers, btwMember)
+			}
+		}
+		if len(ownedBtwPairs) > 0 {
+			ownedBtwByRoomMap, _, err = lockRoomMembersForUpdateInBatches(ctx, queries, authority.TenantID, ownedBtwPairs)
+			if err != nil {
+				return err
+			}
+		}
 		return agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, allRoomIDs)
 	}()
 	if err != nil {
 		return 0, err
 	}
-	if len(sideChatMembers) > 0 {
+	if len(btwPlan.ownedIDs) > 0 {
+		for _, btwID := range slices.Compact(slices.Sorted(slices.Values(btwPlan.ownedIDs))) {
+			if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-mutation|"+btwID); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if len(sideChatMembers) > 0 || len(btwPlan.ownedIDs) > 0 {
 		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
 			TenantID: member.TenantID, RoomIds: allRoomIDs,
 		}); err != nil {
@@ -669,6 +708,9 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 		if err := RemoveRoomMember(ctx, tx, queries, scMember, authority.CallerActorID); err != nil {
 			return 0, err
 		}
+	}
+	if err := terminateOwnedBtwSideChatsInTx(ctx, tx, queries, authority.CallerActorID, btwPlan.ownedIDs, ownedBtwByRoomMap); err != nil {
+		return 0, err
 	}
 	return http.StatusNoContent, nil
 }

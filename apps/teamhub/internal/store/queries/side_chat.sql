@@ -799,6 +799,26 @@ WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND deletion_started_at IS NULL
 ORDER BY id ASC;
 
+-- name: ListActiveBtwSideChatIDsByParentRoomAndMember :many
+SELECT r.id,
+       (r.owner_human_actor_id = sqlc.arg(actor_id)::text)::boolean AS owned_by_actor
+FROM public.rooms r
+WHERE r.side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+  AND r.side_chat_kind = 'btw'
+  AND r.deleted_at IS NULL
+  AND r.deletion_started_at IS NULL
+  AND (
+    r.owner_human_actor_id = sqlc.arg(actor_id)::text
+    OR EXISTS (
+      SELECT 1
+      FROM public.room_members m
+      WHERE m.room_id = r.id
+        AND m.tenant_id = r.tenant_id
+        AND m.actor_id = sqlc.arg(actor_id)::text
+    )
+  )
+ORDER BY r.id ASC;
+
 -- name: ListDetachableGroupSideChatIDs :many
 SELECT id FROM rooms
 WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text

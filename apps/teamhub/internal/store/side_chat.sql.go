@@ -665,6 +665,57 @@ func (q *Queries) IsSideChatRoom(ctx context.Context, roomID string) (bool, erro
 	return column_1, err
 }
 
+const listActiveBtwSideChatIDsByParentRoomAndMember = `-- name: ListActiveBtwSideChatIDsByParentRoomAndMember :many
+SELECT r.id,
+       (r.owner_human_actor_id = $1::text)::boolean AS owned_by_actor
+FROM public.rooms r
+WHERE r.side_chat_of_room_id = $2::text
+  AND r.side_chat_kind = 'btw'
+  AND r.deleted_at IS NULL
+  AND r.deletion_started_at IS NULL
+  AND (
+    r.owner_human_actor_id = $1::text
+    OR EXISTS (
+      SELECT 1
+      FROM public.room_members m
+      WHERE m.room_id = r.id
+        AND m.tenant_id = r.tenant_id
+        AND m.actor_id = $1::text
+    )
+  )
+ORDER BY r.id ASC
+`
+
+type ListActiveBtwSideChatIDsByParentRoomAndMemberParams struct {
+	ActorID      string `json:"actor_id"`
+	ParentRoomID string `json:"parent_room_id"`
+}
+
+type ListActiveBtwSideChatIDsByParentRoomAndMemberRow struct {
+	ID           string `json:"id"`
+	OwnedByActor bool   `json:"owned_by_actor"`
+}
+
+func (q *Queries) ListActiveBtwSideChatIDsByParentRoomAndMember(ctx context.Context, arg ListActiveBtwSideChatIDsByParentRoomAndMemberParams) ([]ListActiveBtwSideChatIDsByParentRoomAndMemberRow, error) {
+	rows, err := q.db.Query(ctx, listActiveBtwSideChatIDsByParentRoomAndMember, arg.ActorID, arg.ParentRoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveBtwSideChatIDsByParentRoomAndMemberRow{}
+	for rows.Next() {
+		var i ListActiveBtwSideChatIDsByParentRoomAndMemberRow
+		if err := rows.Scan(&i.ID, &i.OwnedByActor); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listActiveRoomAgentsForSideChat = `-- name: ListActiveRoomAgentsForSideChat :many
 SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
        actor.account_id, actor.handle, actor.created_at,
