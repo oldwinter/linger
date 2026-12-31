@@ -1,12 +1,14 @@
 package app
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool"
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -460,7 +462,19 @@ func (a *App) enterpriseInferenceChatCompletions(c *gin.Context) {
 	if c.Writer.Written() {
 		return
 	}
+	if errors.Is(err, ent.ErrQuotaStoreUnavailable) && a.logger != nil {
+		a.logger.Warn("enterprise.inference_quota_store_unavailable",
+			"request_id", c.GetString("request_id"),
+			"org_id", authCtx.Org.ID,
+			"account_id", authCtx.Member.AccountID,
+			"error", err,
+		)
+	}
 	if ent.WriteInferencePoolError(c.Writer, err) {
+		return
+	}
+	if errors.Is(err, ent.ErrQuotaStoreUnavailable) {
+		a.writeError(c, http.StatusServiceUnavailable, inferencepool.ErrCodeQuotaStoreUnavailable, "inference quota store is temporarily unavailable")
 		return
 	}
 	a.writeEnterpriseError(c, "proxy shared inference chat completions", err)
