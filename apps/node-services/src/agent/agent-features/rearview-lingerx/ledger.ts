@@ -12,19 +12,18 @@
  * Hard invariant: this module contains ZERO network / upload channels.
  */
 import { randomBytes } from "node:crypto";
-import {
-  appendFile,
-  chmod,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  stat,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
+
+import {
+  appendConfinedFile,
+  ensureConfinedParentDir,
+  hardenConfinedDirMode,
+  pinParentDir,
+  readConfinedRegularFile,
+  renameConfinedSiblingFile,
+  writeConfinedFileAtomic,
+} from "../../../confined-file-io.js";
 
 import {
   isRootWaypoint,
@@ -53,6 +52,7 @@ export const DEFAULT_FLUSH_DELAY_MS = 500;
 export const DEFAULT_STALE_CHAIN_MS = 60 * 60 * 1000;
 export const DEFAULT_STALE_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 export const MAX_READ_ARCHIVE_FILES = 12;
+const MAX_REARVIEW_META_BYTES = 64 * 1024;
 const FLUSH_ERROR_THROTTLE_MS = 60 * 1000;
 
 export const REARVIEW_ID_REGEX = /^rv_[0-9a-z]{8}$/;
@@ -407,40 +407,20 @@ export function parseLedgerLine(line: string): RearviewLedgerRecord | null {
   };
 }
 
+const LEDGER_IO_OPTS = {
+  label: "Rearview ledger",
+  dirMode: 0o700,
+  fileMode: 0o600,
+  enforceDirMode: true,
+} as const;
+
 async function ensurePrivateDir(dirPath: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    await chmod(dirPath, 0o700).catch(() => undefined);
-  }
-}
-
-async function writePrivateFileAtomic(
-  filePath: string,
-  content: string,
-): Promise<void> {
-  await ensurePrivateDir(path.dirname(filePath));
-  const tempPath = `${filePath}.tmp.${randomBytes(6).toString("hex")}`;
-  try {
-    await writeFile(tempPath, content, { encoding: "utf8", mode: 0o600 });
-    if (process.platform !== "win32") {
-      await chmod(tempPath, 0o600).catch(() => undefined);
-    }
-    await rename(tempPath, filePath);
-  } catch (error) {
-    await unlink(tempPath).catch(() => undefined);
-    throw error;
-  }
-}
-
-async function appendPrivateFile(
-  filePath: string,
-  content: string,
-): Promise<void> {
-  await ensurePrivateDir(path.dirname(filePath));
-  await appendFile(filePath, content, { encoding: "utf8", mode: 0o600 });
-  if (process.platform !== "win32") {
-    await chmod(filePath, 0o600).catch(() => undefined);
-  }
+  const pinned = await ensureConfinedParentDir(
+    dirPath,
+    "Rearview ledger",
+    0o700,
+  );
+  await hardenConfinedDirMode(pinned, 0o700, "Rearview ledger");
 }
 
 interface DiskMetaFile {
@@ -795,7 +775,7 @@ export class RearviewLedger {
       try {
         await ensurePrivateDir(this.#directory);
         await this.#maybeRolloverLedger(payloadBytes);
-        await appendPrivateFile(this.#ledgerPath, payload);
+        await appendConfinedFile(this.#ledgerPath, payload, LEDGER_IO_OPTS);
         appendedToLedger = true;
 
         const diskMeta = await this.#readDiskMetaFile();
@@ -805,9 +785,10 @@ export class RearviewLedger {
           diskMeta.lastMilestone,
           computedMilestone,
         );
-        await writePrivateFileAtomic(
+        await writeConfinedFileAtomic(
           this.#metaPath,
           `${JSON.stringify({ count: nextCount, lastMilestone: nextLastMilestone })}\n`,
+          LEDGER_IO_OPTS,
         );
         if (nextLastMilestone > diskMeta.lastMilestone) {
           this.#onMilestoneReached?.(nextLastMilestone, nextCount);
@@ -836,8 +817,11 @@ export class RearviewLedger {
 
   async #readDiskMetaFile(): Promise<DiskMetaFile> {
     try {
-      const text = await readFile(this.#metaPath, "utf8");
-      return normalizeDiskMeta(JSON.parse(text));
+      const { content } = await readConfinedRegularFile(this.#metaPath, {
+        maxBytes: MAX_REARVIEW_META_BYTES,
+        label: "Rearview metadata",
+      });
+      return normalizeDiskMeta(JSON.parse(content));
     } catch {
       return { count: 0, lastMilestone: 0, legacyAckedMilestone: 0 };
     }
@@ -845,8 +829,11 @@ export class RearviewLedger {
 
   async #readAckFile(): Promise<number> {
     try {
-      const text = await readFile(this.#ackPath, "utf8");
-      return normalizeAckFile(JSON.parse(text));
+      const { content } = await readConfinedRegularFile(this.#ackPath, {
+        maxBytes: MAX_REARVIEW_META_BYTES,
+        label: "Rearview ack",
+      });
+      return normalizeAckFile(JSON.parse(content));
     } catch {
       return 0;
     }
@@ -875,9 +862,10 @@ export class RearviewLedger {
         : current.lastMilestone;
     const clampedTarget = Math.min(requested, current.lastMilestone);
     const ackedMilestone = Math.max(current.ackedMilestone, clampedTarget);
-    await writePrivateFileAtomic(
+    await writeConfinedFileAtomic(
       this.#ackPath,
       `${JSON.stringify({ ackedMilestone })}\n`,
+      LEDGER_IO_OPTS,
     );
     return {
       count: current.count,
@@ -888,12 +876,27 @@ export class RearviewLedger {
 
   async readAllChronological(): Promise<RearviewLedgerRecord[]> {
     await this.flush();
+    let pinnedDir;
+    try {
+      pinnedDir = await pinParentDir(this.#directory, "Rearview ledger");
+    } catch {
+      return [];
+    }
     const files = await this.#orderedLedgerFiles();
+    const maxReadBytes =
+      Math.max(this.#maxLedgerFileBytes, DEFAULT_MAX_LEDGER_FILE_BYTES) +
+      MAX_LEDGER_LINE_BYTES * MAX_PENDING_LINES;
     const records: RearviewLedgerRecord[] = [];
     for (const filePath of files) {
       let text: string;
       try {
-        text = await readFile(filePath, "utf8");
+        text = (
+          await readConfinedRegularFile(filePath, {
+            maxBytes: maxReadBytes,
+            label: "Rearview ledger",
+            pinnedParent: pinnedDir,
+          })
+        ).content;
       } catch {
         continue;
       }
@@ -1039,8 +1042,7 @@ export class RearviewLedger {
     const filename = `rearview-${formatUtcDateMinuteCompact(nowMs)}-${token}.txt`;
     const filePath = path.join(this.#snapshotsDir, filename);
 
-    await ensurePrivateDir(this.#snapshotsDir);
-    await writePrivateFileAtomic(filePath, content);
+    await writeConfinedFileAtomic(filePath, content, LEDGER_IO_OPTS);
     await this.ack();
 
     return {
@@ -1146,18 +1148,17 @@ export class RearviewLedger {
   async #maybeRolloverLedger(incomingBytes: number): Promise<void> {
     let size: number;
     try {
-      const info = await stat(this.#ledgerPath);
-      if (!info.isFile()) return;
-      size = info.size;
+      const info = await lstat(this.#ledgerPath, { bigint: true });
+      if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1n) return;
+      size = Number(info.size);
     } catch {
       return;
     }
     if (size + incomingBytes <= this.#maxLedgerFileBytes) return;
 
     const ym = formatUtcYearMonth(this.#now());
-    const baseArchivePath = path.join(this.#directory, `ledger-${ym}.jsonl`);
-    let archivePath = baseArchivePath;
-    const baseExists = await lstat(baseArchivePath)
+    let archiveName = `ledger-${ym}.jsonl`;
+    const baseExists = await lstat(path.join(this.#directory, archiveName))
       .then(() => true)
       .catch(() => false);
     if (baseExists) {
@@ -1170,28 +1171,25 @@ export class RearviewLedger {
         const match = monthSeqRegex.exec(name);
         if (match) {
           const parsed = Number.parseInt(match[1]!, 10);
-          if (Number.isFinite(parsed) && parsed > maxSeq) {
-            maxSeq = parsed;
-          }
+          if (Number.isFinite(parsed) && parsed > maxSeq) maxSeq = parsed;
         }
       }
-      let seq = maxSeq + 1;
-      while (true) {
-        const candidate = path.join(
-          this.#directory,
-          `ledger-${ym}-${String(seq).padStart(4, "0")}.jsonl`,
-        );
-        const exists = await lstat(candidate)
+      for (let seq = maxSeq + 1; ; seq += 1) {
+        const candidate = `ledger-${ym}-${String(seq).padStart(4, "0")}.jsonl`;
+        const exists = await lstat(path.join(this.#directory, candidate))
           .then(() => true)
           .catch(() => false);
         if (!exists) {
-          archivePath = candidate;
+          archiveName = candidate;
           break;
         }
-        seq += 1;
       }
     }
-    await rename(this.#ledgerPath, archivePath).catch(() => undefined);
+    await renameConfinedSiblingFile(
+      this.#ledgerPath,
+      archiveName,
+      "Rearview ledger",
+    ).catch(() => undefined);
   }
 
   async #orderedLedgerFiles(): Promise<string[]> {

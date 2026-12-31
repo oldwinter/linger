@@ -1,9 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { isRecord } from "@linger/service-kit";
 import { hasBearerToken, type JsonLogger } from "@linger/service-kit/node";
+
+import {
+  readConfinedRegularFileSync,
+  type PinnedParentDir,
+} from "../confined-file-io.js";
 
 import {
   assertLoopbackUrl,
@@ -206,22 +210,23 @@ function normalizeUpstreamAsrUrl(rawUrl: string): string | null {
 function readBoundedPrivateTextFile(
   filePath: string,
   maxBytes: number,
-): string | undefined {
+  label: string,
+  confinedRoot?: PinnedParentDir,
+):
+  | { readonly content: string; readonly pinnedParent: PinnedParentDir }
+  | undefined {
   const trimmed = filePath.trim();
   if (!trimmed || hasControlChars(trimmed) || !path.isAbsolute(trimmed)) {
     return undefined;
   }
   try {
-    const stat = lstatSync(trimmed);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > maxBytes
-    ) {
-      return undefined;
-    }
-    return readFileSync(trimmed, "utf8");
+    const read = readConfinedRegularFileSync(trimmed, {
+      maxBytes,
+      allowEmpty: false,
+      label,
+      ...(confinedRoot ? { confinedRoot } : {}),
+    });
+    return { content: read.content, pinnedParent: read.pinnedParent };
   } catch {
     return undefined;
   }
@@ -230,18 +235,19 @@ function readBoundedPrivateTextFile(
 function readSidecarKey(
   explicitKeyFile: string | undefined,
   defaultKeyFile: string,
+  confinedRoot: PinnedParentDir,
 ): string | undefined {
-  for (const candidate of [explicitKeyFile, defaultKeyFile]) {
-    if (!candidate) continue;
-    const raw = readBoundedPrivateTextFile(
-      candidate,
-      MAX_SIDECAR_API_KEY_BYTES,
-    )?.trim();
-    if (raw && !hasControlChars(raw)) {
-      return raw;
-    }
-  }
-  return undefined;
+  const candidate =
+    explicitKeyFile !== undefined && explicitKeyFile.trim().length > 0
+      ? explicitKeyFile
+      : defaultKeyFile;
+  const raw = readBoundedPrivateTextFile(
+    candidate,
+    MAX_SIDECAR_API_KEY_BYTES,
+    "Speech sidecar key file",
+    confinedRoot,
+  )?.content.trim();
+  return raw && !hasControlChars(raw) ? raw : undefined;
 }
 
 function discoverSpeechSidecarUpstream(
@@ -276,13 +282,14 @@ function discoverSpeechSidecarUpstream(
 
     // 1. Prefer runtime-index.json (localmodels.runtime-index/v1).
     const runtimeIndexPath = path.join(stateDir, "runtime-index.json");
-    const indexRaw = readBoundedPrivateTextFile(
+    const indexFile = readBoundedPrivateTextFile(
       runtimeIndexPath,
       MAX_SIDECAR_DESCRIPTOR_BYTES,
+      "Speech runtime index",
     );
-    if (indexRaw) {
+    if (indexFile) {
       try {
-        const parsed: unknown = JSON.parse(indexRaw);
+        const parsed: unknown = JSON.parse(indexFile.content);
         if (isRecord(parsed)) {
           const speech = isRecord(parsed.speech)
             ? parsed.speech
@@ -303,7 +310,11 @@ function discoverSpeechSidecarUpstream(
                   : typeof speech.key_file === "string"
                     ? speech.key_file
                     : undefined;
-              const apiKey = readSidecarKey(keyFile, defaultKeyFile);
+              const apiKey = readSidecarKey(
+                keyFile,
+                defaultKeyFile,
+                indexFile.pinnedParent,
+              );
               return { endpointUrl, ...(apiKey ? { apiKey } : {}) };
             }
           }
@@ -315,13 +326,14 @@ function discoverSpeechSidecarUpstream(
 
     // 2. Fallback to speech/runtime.json.
     const speechRuntimePath = path.join(stateDir, "speech", "runtime.json");
-    const speechRaw = readBoundedPrivateTextFile(
+    const speechFile = readBoundedPrivateTextFile(
       speechRuntimePath,
       MAX_SIDECAR_DESCRIPTOR_BYTES,
+      "Speech runtime descriptor",
     );
-    if (speechRaw) {
+    if (speechFile) {
       try {
-        const parsed: unknown = JSON.parse(speechRaw);
+        const parsed: unknown = JSON.parse(speechFile.content);
         if (
           isRecord(parsed) &&
           parsed.running !== false &&
@@ -336,7 +348,11 @@ function discoverSpeechSidecarUpstream(
                 : typeof parsed.api_key_file === "string"
                   ? parsed.api_key_file
                   : undefined;
-            const apiKey = readSidecarKey(keyFile, defaultKeyFile);
+            const apiKey = readSidecarKey(
+              keyFile,
+              defaultKeyFile,
+              speechFile.pinnedParent,
+            );
             return { endpointUrl, ...(apiKey ? { apiKey } : {}) };
           }
         }
