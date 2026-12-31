@@ -1,10 +1,21 @@
 // Pure file-drop validation, TOCTOU-safe reading, and media-type inference for
 // the Desktop Dynamic Island HUD. Zero runtime Electron imports.
-import { constants as fsConstants, lstatSync, realpathSync } from "node:fs";
-import { open } from "node:fs/promises";
+import {
+  type BigIntStats,
+  constants as fsConstants,
+  lstatSync,
+  realpathSync,
+} from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  isHardlinkedRegularFile,
+  isValidOpenedRegularFileIdentity,
+  isValidPreOpenRegularFileIdentity,
+  validateBigIntFileSize,
+} from "./companion/workspace-path-guard.js";
 import {
   isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
@@ -109,9 +120,26 @@ export async function readValidatedDropFile(
   resolvedPath: string,
   maxBytes: number,
 ): Promise<ReadValidatedDropResult> {
+  let linfo: BigIntStats;
+  try {
+    linfo = await lstat(resolvedPath, { bigint: true });
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (
+    isHardlinkedRegularFile(linfo) ||
+    !isValidPreOpenRegularFileIdentity(linfo)
+  ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+  const maxBytesBig = BigInt(Math.max(0, Math.floor(maxBytes)));
+  if (linfo.size > maxBytesBig) {
+    return { ok: false, reason: "too_large" };
+  }
   const flags =
     fsConstants.O_RDONLY |
-    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(resolvedPath, flags);
@@ -123,11 +151,15 @@ export async function readValidatedDropFile(
     return { ok: false, reason: "unreadable" };
   }
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
+    const stat = await handle.stat({ bigint: true });
+    if (!isValidOpenedRegularFileIdentity(linfo, stat)) {
       return { ok: false, reason: "unsafe_path" };
     }
-    if (stat.size > maxBytes) {
+    const sizeCheck = validateBigIntFileSize(stat.size);
+    if (!sizeCheck.ok) {
+      return { ok: false, reason: "unreadable" };
+    }
+    if (stat.size > maxBytesBig) {
       return { ok: false, reason: "too_large" };
     }
     const chunkSize = Math.min(
@@ -224,17 +256,24 @@ export function validateDropFilePath(
     return { ok: false, reason: "unsafe_path" };
   }
 
-  let lstat: ReturnType<typeof lstatSync>;
+  let linfo: BigIntStats;
   try {
-    lstat = lstatSync(filePath);
+    linfo = lstatSync(filePath, { bigint: true });
   } catch {
     return { ok: false, reason: "unreadable" };
   }
 
-  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+  if (
+    isHardlinkedRegularFile(linfo) ||
+    !isValidPreOpenRegularFileIdentity(linfo)
+  ) {
     return { ok: false, reason: "unsafe_path" };
   }
-  if (lstat.size > maxBytes) {
+  const sizeCheck = validateBigIntFileSize(linfo.size);
+  if (!sizeCheck.ok) {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (linfo.size > BigInt(Math.max(0, Math.floor(maxBytes)))) {
     return { ok: false, reason: "too_large" };
   }
 
@@ -313,7 +352,7 @@ export function validateDropFilePath(
     ok: true,
     resolvedPath,
     filename,
-    size: lstat.size,
+    size: sizeCheck.sizeBytes,
     mediaType: inferDropMediaType(filename),
   };
 }

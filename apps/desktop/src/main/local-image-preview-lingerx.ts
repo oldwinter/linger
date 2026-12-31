@@ -1,8 +1,14 @@
 import { constants } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { NativeImage } from "electron";
 import type { LocalImagePreview } from "../shared/api.js";
+import {
+  isHardlinkedRegularFile,
+  isValidOpenedRegularFileIdentity,
+  isValidPreOpenRegularFileIdentity,
+  validateBigIntFileSize,
+} from "./companion/workspace-path-guard.js";
 
 const maxBytes = 10 * 1024 * 1024;
 const maxEdge = 640;
@@ -76,26 +82,37 @@ function contains(root: string, file: string) {
 async function readImage(rawPath: string, roots: readonly string[]) {
   const file = await realpath(rawPath);
   if (!roots.some((root) => contains(root, file))) return null;
-  const info = await stat(file);
-  if (!info.isFile() || info.size < 1 || info.size > maxBytes) return null;
-  const handle = await open(
-    file,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  const info = await lstat(file, { bigint: true });
+  if (
+    isHardlinkedRegularFile(info) ||
+    !isValidPreOpenRegularFileIdentity(info) ||
+    info.size < 1n ||
+    info.size > BigInt(maxBytes)
+  ) {
+    return null;
+  }
+  const openFlags =
+    constants.O_RDONLY |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
+    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  const handle = await open(file, openFlags);
   try {
-    const actual = await handle.stat();
+    const actual = await handle.stat({ bigint: true });
     if (
-      !actual.isFile() ||
-      actual.dev !== info.dev ||
-      actual.ino !== info.ino ||
+      !isValidOpenedRegularFileIdentity(info, actual) ||
       actual.size !== info.size ||
       (await realpath(file)) !== file
-    )
+    ) {
       return null;
+    }
+    const sizeCheck = validateBigIntFileSize(actual.size);
+    if (!sizeCheck.ok) return null;
     // Bound the read even if another process appends to the open file.
-    const data = Buffer.alloc(actual.size + 1);
+    const data = Buffer.alloc(sizeCheck.sizeBytes + 1);
     const { bytesRead } = await handle.read(data, 0, data.length, 0);
-    return bytesRead === actual.size ? data.subarray(0, bytesRead) : null;
+    return bytesRead === sizeCheck.sizeBytes
+      ? data.subarray(0, bytesRead)
+      : null;
   } finally {
     await handle.close();
   }

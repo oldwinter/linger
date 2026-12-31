@@ -10,6 +10,7 @@ import {
   isCaseInsensitivePlatform,
   isPathWithinRoot,
 } from "../local-models-storage.js";
+import { hasControlChars } from "../navigation.js";
 import {
   isDisallowedWindowsWorkspaceRoot,
   normalizeWorkspacePath,
@@ -379,10 +380,8 @@ function tryRealpath(p: string): string {
 
 export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
   const trimmed = dirReal.trim();
-  if (!trimmed) return true;
-
-  // Reject Win32 device namespace paths, UNC network paths (including subpaths),
-  // and disallowed Windows drive/system roots before realpath or path.resolve.
+  if (!trimmed || hasControlChars(dirReal)) return true;
+  // Reject device, UNC, ADS, drive-relative, and disallowed Windows roots first.
   if (isDisallowedWindowsWorkspaceRoot(trimmed)) return true;
 
   // Reject sensitive credential directories and .git on both the requested path
