@@ -34,6 +34,8 @@ import {
   isDisallowedPosixSystemPath,
   isHardlinkedRegularFile,
   isSensitiveFilePath,
+  isSensitiveWorkspaceDirPath,
+  isSensitiveWorkspaceFilePath,
   isUnsafeWorkingTreeDiffTargetAsync,
   normalizeWorkspaceRelPath,
   readConfinedRegularFileAsync,
@@ -758,22 +760,107 @@ export async function summarizeWorkspace(
   };
 }
 
+function sensitiveBlockedError(message: string): WorkspaceInspectError {
+  return { ok: false, status: 403, code: "SENSITIVE_FILE_BLOCKED", message };
+}
+
+async function classifyTreeEntry(
+  rootReal: string,
+  entryAbs: string,
+  entryRel: string,
+  resolveDirReal: boolean,
+): Promise<{
+  readonly kind: "dir" | "file";
+  readonly sizeBytes: number;
+  readonly modifiedAt: string;
+  readonly dirReal: string;
+  readonly restricted: boolean;
+} | null> {
+  let kind: "dir" | "file";
+  let sizeBytes = 0;
+  let modifiedAt: string;
+  let targetRel = entryRel;
+  let dirReal = "";
+  let entryReal = entryAbs;
+  let isHardlink = false;
+  try {
+    const lst = await fsp.lstat(entryAbs);
+    if (lst.isSymbolicLink()) {
+      const targetReal = await fsp.realpath(entryAbs);
+      if (!isInsideRoot(rootReal, targetReal)) return null;
+      entryReal = targetReal;
+      targetRel = path.relative(rootReal, targetReal).split(path.sep).join("/");
+      if (
+        hasGitInternalSegment(targetRel) ||
+        !normalizeWorkspaceRelPath(targetRel).ok
+      ) {
+        return null;
+      }
+      const tst = await fsp.stat(targetReal);
+      if (tst.isDirectory()) {
+        kind = "dir";
+        dirReal = targetReal;
+      } else if (tst.isFile()) {
+        kind = "file";
+        sizeBytes = tst.size;
+        isHardlink = isHardlinkedRegularFile(tst);
+      } else {
+        return null;
+      }
+      modifiedAt = tst.mtime.toISOString();
+    } else if (lst.isDirectory()) {
+      kind = "dir";
+      if (resolveDirReal) {
+        dirReal = await fsp.realpath(entryAbs);
+        entryReal = dirReal;
+      }
+      modifiedAt = lst.mtime.toISOString();
+    } else if (lst.isFile()) {
+      kind = "file";
+      sizeBytes = lst.size;
+      isHardlink = isHardlinkedRegularFile(lst);
+      modifiedAt = lst.mtime.toISOString();
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const entryFull = path.join(rootReal, entryRel);
+  const restricted =
+    kind === "dir"
+      ? isSensitiveWorkspaceDirPath(entryFull) ||
+        isSensitiveWorkspaceDirPath(entryReal)
+      : isHardlink ||
+        isSensitiveWorkspaceFilePath(rootReal, entryRel, entryReal) ||
+        isSensitiveWorkspaceFilePath(rootReal, targetRel, entryReal);
+  return { kind, sizeBytes, modifiedAt, dirReal, restricted };
+}
+
 export async function listWorkspaceTree(
   ws: ResolvedWorkspaceRoot,
   relPath: string | null | undefined,
   queryFilter: string | null | undefined,
 ): Promise<WorkspaceInspectResult<WorkspaceTreeResponse>> {
-  if (hasSensitiveDirectorySegment(ws.rootReal)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential directories cannot be listed over companion gateway.",
-    };
+  if (isSensitiveWorkspaceDirPath(ws.rootReal)) {
+    return sensitiveBlockedError(
+      "Sensitive credential directories cannot be listed over companion gateway.",
+    );
   }
   const resolved = await resolveConfinedTargetAsync(ws.rootReal, relPath);
   if (!resolved.ok) return resolved;
+  const resolvedJoined = resolved.relPath
+    ? path.join(ws.rootReal, resolved.relPath)
+    : ws.rootReal;
+  if (
+    isSensitiveWorkspaceDirPath(resolvedJoined) ||
+    isSensitiveWorkspaceDirPath(resolved.realPath)
+  ) {
+    return sensitiveBlockedError(
+      "Sensitive credential directories cannot be listed over companion gateway.",
+    );
+  }
 
   let st: Awaited<ReturnType<typeof fsp.stat>>;
   try {
@@ -837,64 +924,22 @@ export async function listWorkspaceTree(
         const entryRel = cur.relDir ? `${cur.relDir}/${name}` : name;
         if (!normalizeWorkspaceRelPath(entryRel).ok) continue;
         const entryAbs = path.join(cur.absDir, name);
-        let kind: "dir" | "file";
-        let sizeBytes = 0;
-        let modifiedAt: string;
-        let targetRel = entryRel;
-        let dirReal = "";
-        let isHardlink = false;
-        try {
-          const lst = await fsp.lstat(entryAbs);
-          if (lst.isSymbolicLink()) {
-            const targetReal = await fsp.realpath(entryAbs);
-            if (!isInsideRoot(ws.rootReal, targetReal)) continue;
-            targetRel = path
-              .relative(ws.rootReal, targetReal)
-              .split(path.sep)
-              .join("/");
-            if (
-              hasGitInternalSegment(targetRel) ||
-              !normalizeWorkspaceRelPath(targetRel).ok
-            ) {
-              continue;
-            }
-            const tst = await fsp.stat(targetReal);
-            if (tst.isDirectory()) {
-              kind = "dir";
-              dirReal = targetReal;
-            } else if (tst.isFile()) {
-              kind = "file";
-              sizeBytes = tst.size;
-              isHardlink = isHardlinkedRegularFile(tst);
-            } else {
-              continue;
-            }
-            modifiedAt = tst.mtime.toISOString();
-          } else if (lst.isDirectory()) {
-            kind = "dir";
-            dirReal = await fsp.realpath(entryAbs);
-            modifiedAt = lst.mtime.toISOString();
-          } else if (lst.isFile()) {
-            kind = "file";
-            sizeBytes = lst.size;
-            isHardlink = isHardlinkedRegularFile(lst);
-            modifiedAt = lst.mtime.toISOString();
-          } else {
-            continue;
-          }
-        } catch {
-          continue;
-        }
+        const item = await classifyTreeEntry(
+          ws.rootReal,
+          entryAbs,
+          entryRel,
+          true,
+        );
+        if (!item) continue;
 
         if (
-          kind === "dir" &&
+          item.kind === "dir" &&
           !SKIP_DIRS.has(canonicalLower) &&
-          !hasSensitiveDirectorySegment(entryRel) &&
-          !hasSensitiveDirectorySegment(targetRel) &&
-          dirReal &&
-          !visitedRealDirs.has(dirReal)
+          !item.restricted &&
+          item.dirReal &&
+          !visitedRealDirs.has(item.dirReal)
         ) {
-          visitedRealDirs.add(dirReal);
+          visitedRealDirs.add(item.dirReal);
           queue.push({ absDir: entryAbs, relDir: entryRel });
         }
         if (
@@ -904,14 +949,10 @@ export async function listWorkspaceTree(
           entries.push({
             name,
             path: entryRel,
-            kind,
-            size_bytes: sizeBytes,
-            modified_at: modifiedAt,
-            restricted:
-              kind === "file" &&
-              (isHardlink ||
-                isSensitiveFilePath(entryRel) ||
-                isSensitiveFilePath(targetRel)),
+            kind: item.kind,
+            size_bytes: item.sizeBytes,
+            modified_at: item.modifiedAt,
+            restricted: item.restricted,
           });
           if (entries.length > MAX_TREE_ENTRIES) {
             truncated = true;
@@ -945,66 +986,21 @@ export async function listWorkspaceTree(
 
       const entryRel = resolved.relPath ? `${resolved.relPath}/${name}` : name;
       if (!normalizeWorkspaceRelPath(entryRel).ok) continue;
-      const entryAbs = path.join(resolved.realPath, name);
-      let kind: "dir" | "file";
-      let sizeBytes = 0;
-      let modifiedAt: string;
-      let targetRel = entryRel;
-      let isHardlink = false;
-
-      try {
-        const lst = await fsp.lstat(entryAbs);
-        if (lst.isSymbolicLink()) {
-          // Hide symlinks that escape the workspace root or point into .git metadata.
-          const targetReal = await fsp.realpath(entryAbs);
-          if (!isInsideRoot(ws.rootReal, targetReal)) continue;
-          targetRel = path
-            .relative(ws.rootReal, targetReal)
-            .split(path.sep)
-            .join("/");
-          if (
-            hasGitInternalSegment(targetRel) ||
-            !normalizeWorkspaceRelPath(targetRel).ok
-          ) {
-            continue;
-          }
-          const tst = await fsp.stat(targetReal);
-          if (tst.isDirectory()) {
-            kind = "dir";
-          } else if (tst.isFile()) {
-            kind = "file";
-            sizeBytes = tst.size;
-            isHardlink = isHardlinkedRegularFile(tst);
-          } else {
-            continue;
-          }
-          modifiedAt = tst.mtime.toISOString();
-        } else if (lst.isDirectory()) {
-          kind = "dir";
-          modifiedAt = lst.mtime.toISOString();
-        } else if (lst.isFile()) {
-          kind = "file";
-          sizeBytes = lst.size;
-          isHardlink = isHardlinkedRegularFile(lst);
-          modifiedAt = lst.mtime.toISOString();
-        } else {
-          continue;
-        }
-      } catch {
-        continue;
-      }
+      const item = await classifyTreeEntry(
+        ws.rootReal,
+        path.join(resolved.realPath, name),
+        entryRel,
+        false,
+      );
+      if (!item) continue;
 
       entries.push({
         name,
         path: entryRel,
-        kind,
-        size_bytes: sizeBytes,
-        modified_at: modifiedAt,
-        restricted:
-          kind === "file" &&
-          (isHardlink ||
-            isSensitiveFilePath(entryRel) ||
-            isSensitiveFilePath(targetRel)),
+        kind: item.kind,
+        size_bytes: item.sizeBytes,
+        modified_at: item.modifiedAt,
+        restricted: item.restricted,
       });
     }
   }
@@ -1054,31 +1050,26 @@ export async function readWorkspaceFile(
       message: "File path is required.",
     };
   }
-  if (
-    hasSensitiveDirectorySegment(ws.rootReal) ||
-    isSensitiveFilePath(norm.relPath)
-  ) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential files cannot be read over companion gateway.",
-    };
+  if (isSensitiveWorkspaceFilePath(ws.rootReal, norm.relPath)) {
+    return sensitiveBlockedError(
+      "Sensitive credential files cannot be read over companion gateway.",
+    );
   }
 
   const resolved = await resolveConfinedTargetAsync(ws.rootReal, norm.relPath);
   if (!resolved.ok) return resolved;
 
-  // Re-check resolved basename in case a non-sensitive symlink points to .env or a private key.
-  if (isSensitiveFilePath(resolved.relFromRoot)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential files cannot be read over companion gateway.",
-    };
+  // Re-check resolved full path in case a non-sensitive symlink points to a sensitive file or protected home subtree.
+  if (
+    isSensitiveWorkspaceFilePath(
+      ws.rootReal,
+      resolved.relFromRoot,
+      resolved.realPath,
+    )
+  ) {
+    return sensitiveBlockedError(
+      "Sensitive credential files cannot be read over companion gateway.",
+    );
   }
 
   const maxBytes =
@@ -1385,14 +1376,10 @@ export async function inspectWorkspaceGit(
     readonly probeSession?: GitHardeningSession;
   } = {},
 ): Promise<WorkspaceInspectResult<WorkspaceGitResponse>> {
-  if (hasSensitiveDirectorySegment(ws.rootReal)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential directories cannot be inspected over companion gateway.",
-    };
+  if (isSensitiveWorkspaceDirPath(ws.rootReal)) {
+    return sensitiveBlockedError(
+      "Sensitive credential directories cannot be inspected over companion gateway.",
+    );
   }
   const staged = Boolean(options.staged);
   let diffRelPath = "";
@@ -1407,14 +1394,10 @@ export async function inspectWorkspaceGit(
         message: "Diff path cannot begin with '-' or Git pathspec magic ':'.",
       };
     }
-    if (isSensitiveFilePath(norm.relPath)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message:
-          "Sensitive credential files cannot be diffed over companion gateway.",
-      };
+    if (isSensitiveWorkspaceFilePath(ws.rootReal, norm.relPath)) {
+      return sensitiveBlockedError(
+        "Sensitive credential files cannot be diffed over companion gateway.",
+      );
     }
     if (norm.relPath) {
       // If the file exists on disk (not deleted), verify hardlink and symlink confinement.
@@ -1448,14 +1431,16 @@ export async function inspectWorkspaceGit(
           norm.relPath,
         );
         if (!confined.ok) return confined;
-        if (isSensitiveFilePath(confined.relFromRoot)) {
-          return {
-            ok: false,
-            status: 403,
-            code: "SENSITIVE_FILE_BLOCKED",
-            message:
-              "Sensitive credential files cannot be diffed over companion gateway.",
-          };
+        if (
+          isSensitiveWorkspaceFilePath(
+            ws.rootReal,
+            confined.relFromRoot,
+            confined.realPath,
+          )
+        ) {
+          return sensitiveBlockedError(
+            "Sensitive credential files cannot be diffed over companion gateway.",
+          );
         }
       }
     }
@@ -1617,7 +1602,8 @@ export async function inspectWorkspaceGit(
       for (const candidatePath of collectDiffHeaderPaths(diffRes.stdout)) {
         if (isBlockedDiffPath(candidatePath)) continue;
         if (
-          await isUnsafeWorkingTreeDiffTargetAsync(ws.rootReal, candidatePath)
+          isSensitiveWorkspaceFilePath(ws.rootReal, candidatePath) ||
+          (await isUnsafeWorkingTreeDiffTargetAsync(ws.rootReal, candidatePath))
         ) {
           extraBlocked.add(candidatePath);
         }

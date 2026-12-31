@@ -45,10 +45,13 @@ import {
   type HerdrCoreTerminal,
 } from "./types.js";
 import {
+  type ContainedSubdirAnchor,
   hasContainedRegularFile,
   inspectContainedRegularFileStat,
   readBoundedRegularFileUtf8,
   readContainedFilePrefix,
+  resolveContainedSubdir,
+  sameContainedSubdirAnchor,
   withContainedRegularFile,
 } from "./ux-v3-file-io.js";
 
@@ -128,7 +131,7 @@ export interface HerdrCoreArchiveEntry {
 
 interface InternalArchiveRecord extends HerdrCoreArchiveEntry {
   readonly source_path?: string;
-  readonly source_root?: string;
+  readonly source_root?: ContainedSubdirAnchor;
 }
 
 export interface HerdrCoreMutesPinsSnapshot {
@@ -544,7 +547,7 @@ export function hasActiveTerminalChild(t: HerdrCoreTerminal): boolean {
 export class HerdrCoreUxV3Service {
   readonly #stateDir: string;
   readonly #homeDir: string;
-  readonly #agyHomeDir: string;
+  readonly #agyHomeDir: string | undefined;
   readonly #now: () => number;
   readonly #hmacKey: Buffer;
   readonly #onBackgroundWorkChanged?: () => void;
@@ -589,9 +592,7 @@ export class HerdrCoreUxV3Service {
   constructor(options: HerdrCoreUxV3Options = {}) {
     this.#stateDir = resolveHerdrCoreStateDir(options.stateDir);
     this.#homeDir = options.homeDir?.trim() || homedir();
-    this.#agyHomeDir =
-      options.agyHomeDir?.trim() ||
-      path.join(this.#homeDir, ".gemini", "antigravity");
+    this.#agyHomeDir = options.agyHomeDir?.trim() || undefined;
     this.#now = options.now ?? Date.now;
     this.#hmacKey =
       options.hmacKey && options.hmacKey.byteLength >= 32
@@ -1451,15 +1452,9 @@ export class HerdrCoreUxV3Service {
 
   async #scanReadOnlyPastSessions(): Promise<InternalArchiveRecord[]> {
     const [claude, codex, pi, agy] = await Promise.all([
-      this.#scanTwoLevelJsonl(
-        path.join(this.#homeDir, ".claude", "projects"),
-        "claude",
-      ),
+      this.#scanTwoLevelJsonl([".claude", "projects"], "claude"),
       this.#scanCodexSessions(),
-      this.#scanTwoLevelJsonl(
-        path.join(this.#homeDir, ".pi", "agent", "sessions"),
-        "pi",
-      ),
+      this.#scanTwoLevelJsonl([".pi", "agent", "sessions"], "pi"),
       this.#scanAgySessions(),
     ]);
     const all = [...claude, ...codex, ...pi, ...agy];
@@ -1470,14 +1465,14 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanTwoLevelJsonl(
-    rootDir: string,
+    relSegments: readonly string[],
     agent: "claude" | "pi",
   ): Promise<InternalArchiveRecord[]> {
-    const rootReal = await realpath(rootDir).catch(() => null);
-    if (!rootReal) return [];
-    const projects = await readdir(rootReal, { withFileTypes: true }).catch(
-      () => [],
-    );
+    const rootAnchor = await resolveContainedSubdir(this.#homeDir, relSegments);
+    if (!rootAnchor) return [];
+    const projects = await readdir(rootAnchor.rootReal, {
+      withFileTypes: true,
+    }).catch(() => []);
     const candidates: {
       readonly fullPath: string;
       readonly relPath: string;
@@ -1486,7 +1481,7 @@ export class HerdrCoreUxV3Service {
     }[] = [];
     for (const proj of projects) {
       if (!proj.isDirectory() || proj.isSymbolicLink()) continue;
-      const files = await readdir(path.join(rootReal, proj.name), {
+      const files = await readdir(path.join(rootAnchor.rootReal, proj.name), {
         withFileTypes: true,
       }).catch(() => []);
       for (const f of files) {
@@ -1494,7 +1489,7 @@ export class HerdrCoreUxV3Service {
           continue;
         }
         const relPath = path.join(proj.name, f.name);
-        const info = await inspectContainedRegularFileStat(rootReal, relPath);
+        const info = await inspectContainedRegularFileStat(rootAnchor, relPath);
         if (!info) continue;
         candidates.push({ ...info, relPath });
         if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
@@ -1505,7 +1500,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
-        rootReal,
+        rootAnchor,
         c.fullPath,
         c.relPath,
         agent,
@@ -1518,10 +1513,12 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanCodexSessions(): Promise<InternalArchiveRecord[]> {
-    const rootReal = await realpath(
-      path.join(this.#homeDir, ".codex", "sessions"),
-    ).catch(() => null);
-    if (!rootReal) return [];
+    const rootAnchor = await resolveContainedSubdir(this.#homeDir, [
+      ".codex",
+      "sessions",
+    ]);
+    if (!rootAnchor) return [];
+    const rootReal = rootAnchor.rootReal;
     const years = await readdir(rootReal, { withFileTypes: true }).catch(
       () => [],
     );
@@ -1557,7 +1554,7 @@ export class HerdrCoreUxV3Service {
             }
             const relPath = path.join(y.name, m.name, d.name, f.name);
             const info = await inspectContainedRegularFileStat(
-              rootReal,
+              rootAnchor,
               relPath,
             );
             if (!info) continue;
@@ -1574,7 +1571,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
-        rootReal,
+        rootAnchor,
         c.fullPath,
         c.relPath,
         "codex",
@@ -1587,14 +1584,17 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanAgySessions(): Promise<InternalArchiveRecord[]> {
-    if (!this.#agyHomeDir) return [];
-    const rootReal = await realpath(path.join(this.#agyHomeDir, "brain")).catch(
-      () => null,
-    );
-    if (!rootReal) return [];
-    const convDirs = await readdir(rootReal, { withFileTypes: true }).catch(
-      () => [],
-    );
+    const rootAnchor = this.#agyHomeDir
+      ? await resolveContainedSubdir(this.#agyHomeDir, ["brain"])
+      : await resolveContainedSubdir(this.#homeDir, [
+          ".gemini",
+          "antigravity",
+          "brain",
+        ]);
+    if (!rootAnchor) return [];
+    const convDirs = await readdir(rootAnchor.rootReal, {
+      withFileTypes: true,
+    }).catch(() => []);
     const candidates: {
       readonly fullPath: string;
       readonly relPath: string;
@@ -1609,7 +1609,7 @@ export class HerdrCoreUxV3Service {
         "logs",
         "transcript.jsonl",
       );
-      const info = await inspectContainedRegularFileStat(rootReal, relPath);
+      const info = await inspectContainedRegularFileStat(rootAnchor, relPath);
       if (!info) continue;
       candidates.push({ ...info, relPath });
       if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
@@ -1618,7 +1618,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
-        rootReal,
+        rootAnchor,
         c.fullPath,
         c.relPath,
         "agy",
@@ -1631,7 +1631,7 @@ export class HerdrCoreUxV3Service {
   }
 
   async #inspectPastCandidate(
-    rootReal: string,
+    rootAnchor: ContainedSubdirAnchor,
     fullPath: string,
     relPath: string,
     agent: "claude" | "codex" | "pi" | "agy",
@@ -1643,13 +1643,13 @@ export class HerdrCoreUxV3Service {
       cached &&
       cached.mtimeMs === mtimeMs &&
       cached.size === size &&
-      cached.record.source_root === rootReal
+      sameContainedSubdirAnchor(cached.record.source_root, rootAnchor)
     ) {
       this.#putPastMetaLru(fullPath, cached);
       return cached.record;
     }
     const headBuf = await readContainedFilePrefix(
-      rootReal,
+      rootAnchor,
       fullPath,
       MAX_PAST_SESSION_PROBE_BYTES,
     );
@@ -1686,7 +1686,7 @@ export class HerdrCoreUxV3Service {
       updated_at: mtimeIso,
       read_only: true,
       source_path: fullPath,
-      source_root: rootReal,
+      source_root: rootAnchor,
     };
     this.#putPastMetaLru(fullPath, { mtimeMs, size, record });
     return record;
