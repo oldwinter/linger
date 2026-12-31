@@ -98,6 +98,10 @@ export interface LivePanelBlockRendererProps {
   readonly onDismissApproval?: () => void;
 }
 
+function safeText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
 function filterObjects<T>(
   raw: readonly (T | null | undefined)[] | null | undefined,
 ): T[] {
@@ -156,11 +160,11 @@ export function LivePanelBlockView({
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <h3 className="truncate text-xs font-semibold text-foreground">
-            {block.title}
+            {safeText(block.title)}
           </h3>
           {block.source_label ? (
             <span className="rounded-md bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-              {block.source_label}
+              {safeText(block.source_label)}
             </span>
           ) : null}
         </div>
@@ -339,7 +343,7 @@ function TodoListBlockBody({
               key={item.id}
             >
               <input
-                aria-label={item.text}
+                aria-label={safeText(item.text)}
                 checked={item.done}
                 className="mt-0.5 size-4 shrink-0 cursor-pointer rounded border-border accent-primary disabled:cursor-default"
                 disabled={readOnly}
@@ -355,7 +359,7 @@ function TodoListBlockBody({
                       : "text-foreground",
                   )}
                 >
-                  {item.text}
+                  {safeText(item.text)}
                 </span>
                 <div className="mt-1 flex flex-wrap items-center gap-1">
                   {item.priority ? (
@@ -725,21 +729,21 @@ function MetricGridBlockBody({
           key={metric.id}
         >
           <span className="truncate text-[11px] opacity-85">
-            {metric.label}
+            {safeText(metric.label)}
           </span>
           <div className="flex flex-wrap items-baseline justify-between gap-1">
             <strong className="text-base font-semibold tabular-nums">
-              {metric.value}
+              {safeText(metric.value)}
             </strong>
             {metric.delta ? (
               <span className="text-[11px] font-medium tabular-nums opacity-85">
-                {metric.delta}
+                {safeText(metric.delta)}
               </span>
             ) : null}
           </div>
           {metric.source_label ? (
             <span className="truncate text-[10px] opacity-70">
-              {metric.source_label}
+              {safeText(metric.source_label)}
             </span>
           ) : null}
         </div>
@@ -893,10 +897,10 @@ function ChartBlockBody({
                   key={`${point.label}-${index}`}
                 >
                   <td className="px-2.5 py-1.5 font-medium text-foreground">
-                    {point.label}
+                    {safeText(point.label)}
                   </td>
                   <td className="px-2.5 py-1.5 text-right tabular-nums text-foreground">
-                    {point.value}
+                    {safeText(point.value)}
                     {block.unit ? ` ${block.unit}` : ""}
                   </td>
                   {categories.length > 0 ? (
@@ -905,7 +909,7 @@ function ChartBlockBody({
                     </td>
                   ) : null}
                   <td className="px-2.5 py-1.5 text-muted-foreground">
-                    {point.note ?? "—"}
+                    {safeText(point.note) || "—"}
                   </td>
                 </tr>
               ))}
@@ -916,8 +920,8 @@ function ChartBlockBody({
         <DeclarativeSvgChart
           chartType={activeType}
           points={points}
-          title={block.title}
-          unit={block.unit}
+          title={safeText(block.title)}
+          unit={safeText(block.unit)}
         />
       )}
     </div>
@@ -1070,7 +1074,7 @@ function DeclarativeSvgChart({
             x={c.x}
             y={height - 6}
           >
-            {String(c.point.label ?? "").slice(0, 10)}
+            {safeText(c.point.label).slice(0, 10)}
           </text>
         ))}
       </svg>

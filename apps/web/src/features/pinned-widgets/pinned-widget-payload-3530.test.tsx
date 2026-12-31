@@ -204,11 +204,10 @@ describe("pinned widget malformed payloads (#3530)", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Create snapshot link" }),
     );
-    const link = await screen.findByRole("link", { name: "Open page" });
-    expect(link.getAttribute("href")).not.toBe(
-      "https://example.com/s/panel/abc",
-    );
-    expect(link.getAttribute("rel")).toContain("noopener");
+    expect(
+      await screen.findByTestId("live-panel-unsafe-share-url-notice"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Open page" })).toBeNull();
     expect(document.body.textContent).not.toContain("[object Object]");
   });
 

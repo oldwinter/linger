@@ -14,6 +14,11 @@ import {
 } from "@/features/teamhub/teamhub-client";
 import { hasControlCharacters } from "@/lib/garden-payload-guards";
 
+import {
+  normalizeSharedPanel,
+  normalizeShare,
+  normalizeShareList,
+} from "./pinned-widget-normalize";
 import type { PinnedWidget } from "./pinned-widgets-api";
 
 export type LivePanelKind = components["schemas"]["LivePanelKind"];
@@ -157,18 +162,22 @@ export function executeLivePanelAction(
   );
 }
 
-export function listLivePanelShares(
+export async function listLivePanelShares(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   signal?: AbortSignal,
 ): Promise<LivePanelShareListResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.GET("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares", {
       params: { path: { tenantId, widgetId } },
       signal,
     }),
   );
+  return {
+    ...raw,
+    items: normalizeShareList(raw?.items),
+  };
 }
 
 export function livePanelSharesQueryOptions(
@@ -271,10 +280,14 @@ export async function createLivePanelShare(
       const blocked = captured ?? parseSecretBlocked(result.error);
       if (blocked) return { blocked: true, response: blocked };
     }
-    if (!result.data) {
+    const share = normalizeShare(result.data?.share);
+    if (!share) {
       throw new Error("Live Panel share creation returned no payload.");
     }
-    return { blocked: false, data: result.data };
+    return {
+      blocked: false,
+      data: { ...result.data, share },
+    };
   } catch (error) {
     if (captured) return { blocked: true, response: captured };
     if (error instanceof TeamHubError && error.status === 422) {
@@ -312,10 +325,10 @@ export async function readSharedLivePanel(
     redirect: "error",
     referrerPolicy: "no-referrer",
   });
-  if (!result.data) {
+  if (!result.data || typeof result.data !== "object") {
     throw new Error("Shared Live Panel read returned no payload.");
   }
-  return result.data;
+  return normalizeSharedPanel(result.data);
 }
 
 /** Creates a TeamHub Work Item synced from a Live Panel to-do entry. */

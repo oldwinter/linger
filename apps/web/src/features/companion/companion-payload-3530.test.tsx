@@ -47,14 +47,18 @@ function status(overrides: Partial<CompanionStatus> = {}): CompanionStatus {
       air_gapped: false,
       connected: true,
       enabled: true,
+      lan_addresses: [],
       relay_url: { bad: 1 } as unknown as string,
+      spki_pins: [],
+      static_public_key: "pin",
+      tailscale_addresses: [],
     },
     relay_enabled: true,
     sync_enabled: true,
     vault_id: "vault_1",
     vault_unlocked: true,
     ...overrides,
-  };
+  } as CompanionStatus;
 }
 
 function mount(

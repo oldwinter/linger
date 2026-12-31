@@ -14,6 +14,11 @@ import {
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 
+import {
+  normalizeWidget,
+  normalizeWidgetList,
+} from "./pinned-widget-normalize";
+
 export type PinnedWidget = components["schemas"]["PinnedWidget"];
 export type PinnedWidgetListResponse =
   components["schemas"]["PinnedWidgetListResponse"];
@@ -61,14 +66,7 @@ export async function listPinnedWidgets(
       signal,
     }),
   );
-  const items = Array.isArray(raw?.items)
-    ? raw.items.filter(
-        (entry): entry is PinnedWidget =>
-          Boolean(entry) &&
-          typeof entry === "object" &&
-          typeof entry.id === "string",
-      )
-    : [];
+  const items = normalizeWidgetList(raw?.items);
   return {
     ...raw,
     items,
@@ -100,18 +98,24 @@ export function createPinnedWidget(
   );
 }
 
-export function updatePinnedWidget(
+export async function updatePinnedWidget(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   body: UpdatePinnedWidgetRequest,
 ): Promise<PinnedWidget> {
-  return teamHubData(
-    client.api.PATCH("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}", {
-      params: { path: { tenantId, widgetId } },
-      body,
-    }),
+  const updated = normalizeWidget(
+    await teamHubData(
+      client.api.PATCH("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}", {
+        params: { path: { tenantId, widgetId } },
+        body,
+      }),
+    ),
   );
+  if (!updated) {
+    throw new Error("Pinned widget update returned no payload.");
+  }
+  return updated;
 }
 
 export async function deletePinnedWidget(

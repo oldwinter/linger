@@ -51,6 +51,7 @@ import {
   type LivePanelTemplateKind,
 } from "./live-panels-api";
 import { livePanelsMessages as lm } from "./live-panels.messages";
+import { normalizeSkillManifests } from "./pinned-widget-normalize";
 import {
   deletePinnedWidget,
   describePinnedWidgetError,
@@ -135,6 +136,7 @@ function errorMessageForKey(key: PinnedWidgetErrorKey) {
 }
 
 function formatUpdatedTimestamp(iso: string, locale: string): string {
+  if (typeof iso !== "string") return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   try {
@@ -176,7 +178,7 @@ export function PinnedWidgetsPage() {
 
   const verifiedSkills = useMemo<LivePanelSkillOption[]>(
     () =>
-      (skillsQuery.data ?? []).map((item) => ({
+      normalizeSkillManifests(skillsQuery.data).map((item) => ({
         skillId: item.skill_id,
         title: item.name || item.skill_id,
         version: item.manifest_version,
@@ -229,14 +231,7 @@ export function PinnedWidgetsPage() {
     }
   }
 
-  const items = Array.isArray(wallQuery.data?.items)
-    ? wallQuery.data.items.filter(
-        (entry): entry is PinnedWidget =>
-          Boolean(entry) &&
-          typeof entry === "object" &&
-          typeof entry.id === "string",
-      )
-    : [];
+  const items = wallQuery.data?.items ?? [];
   const closingAllRef = useRef(false);
   const maxWidgets = wallQuery.data?.max_widgets ?? MAX_PINNED_WIDGETS;
   const maxDesktop =
