@@ -941,4 +941,40 @@ describe("ChannelsSettingsPage", () => {
     });
     await waitFor(() => expect(weChatSwitch).toBeEnabled());
   });
+
+  it("handles malformed ?open= params without SyntaxError and still scrolls benign targets", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: { available: true, supported_providers: ["wechat", "telegram"] },
+      })),
+    };
+    const queries = ["wechat%0Afoo", "foo%0Abar", "foo%0Dbar", 'foo"bar\\baz'];
+    for (const q of queries) {
+      const view = renderPage(api, `/t/ten_1/settings/channels?open=${q}`);
+      expect(
+        await screen.findByRole("switch", { name: "Use Telegram" }),
+      ).toBeVisible();
+      view.unmount();
+    }
+    const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      for (const target of ["wechat", "imessage", "telegram"]) {
+        scroll.mockClear();
+        const view = renderPage(
+          api,
+          `/t/ten_1/settings/channels?open=${target}`,
+        );
+        if (target === "telegram") {
+          expect(
+            await screen.findByRole("switch", { name: "Use Telegram" }),
+          ).toBeVisible();
+        } else {
+          await waitFor(() => expect(scroll).toHaveBeenCalledTimes(1));
+        }
+        view.unmount();
+      }
+    } finally {
+      scroll.mockRestore();
+    }
+  });
 });

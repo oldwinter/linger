@@ -57,6 +57,40 @@ const ERROR = {
   failed: m.failed,
 } satisfies Record<DesktopIMessageError, unknown>;
 
+function safeHandles(raw: unknown): readonly string[] {
+  return Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function isKnownRuntimeError(
+  code: unknown,
+): code is keyof typeof RUNTIME_ERROR {
+  return (
+    typeof code === "string" &&
+    Object.prototype.hasOwnProperty.call(RUNTIME_ERROR, code)
+  );
+}
+
+function resolveRuntimeErrorMessage(code: unknown) {
+  return isKnownRuntimeError(code) ? RUNTIME_ERROR[code] : m.downloadFailed;
+}
+
+function isKnownError(code: unknown): code is keyof typeof ERROR {
+  return (
+    typeof code === "string" &&
+    Object.prototype.hasOwnProperty.call(ERROR, code)
+  );
+}
+
+function resolveIMessageErrorMessage(code: unknown) {
+  return isKnownError(code) ? ERROR[code] : m.failed;
+}
+
+function isGeneralIMessageError(code: unknown): boolean {
+  return Boolean(code) && (!isKnownError(code) || code === "failed");
+}
+
 export interface IMessageStatusMeta {
   label?: string;
   pending?: boolean;
@@ -71,10 +105,11 @@ export function iMessageStatusMeta(
   if (!status.enabled) {
     return { tone: "neutral" };
   }
+  const handles = safeHandles(status.handles);
   switch (status.bridge) {
     case "running":
       // A bridge that runs only to receive a pairing code reaches nobody yet.
-      return status.handles.length > 0
+      return handles.length > 0
         ? { label: t(m.connected), tone: "success" }
         : { label: t(m.setupNeeded), tone: "warning" };
     case "starting":
@@ -93,6 +128,11 @@ export function iMessageStatusMeta(
         label: t(m.statusAttention),
         tone: "warning",
         detail: t(BRIDGE_DETAIL[status.bridge]),
+      };
+    default:
+      return {
+        label: t(m.statusAttention),
+        tone: "warning",
       };
   }
 }
@@ -183,7 +223,7 @@ function setupSteps(
       title: t(m.component),
       detail:
         status.runtime === "failed"
-          ? t(RUNTIME_ERROR[status.runtimeError ?? "download_failed"])
+          ? t(resolveRuntimeErrorMessage(status.runtimeError))
           : undefined,
       action:
         status.runtime === "failed" ? (
@@ -246,8 +286,8 @@ function setupSteps(
 }
 
 // Messages formats multi-address accounts with " · " between handles.
-function splitAccountAddresses(account: string | undefined): string[] {
-  if (!account) return [];
+function splitAccountAddresses(account: unknown): string[] {
+  if (typeof account !== "string" || !account) return [];
   return account
     .split(" · ")
     .map((entry) => entry.trim())
@@ -301,18 +341,20 @@ function PairingPanel({
       mounted.current = false;
     };
   }, []);
+  const hasPairingCode =
+    typeof pairing?.code === "string" && pairing.code.length > 0;
   useEffect(() => {
-    if (pairing || asked.current) return;
+    if (hasPairingCode || asked.current) return;
     asked.current = true;
     void imessage.act("start_pairing").finally(() => {
       if (mounted.current) setRequested(true);
     });
-  }, [imessage, pairing]);
+  }, [hasPairingCode, imessage]);
 
   // Messages lists every address of the account; any one reaches it.
   const recipient = splitAccountAddresses(account)[0] ?? account;
   const address = formatSmsRecipient(recipient);
-  const link = pairing
+  const link = hasPairingCode
     ? `sms:${address}&body=${encodeURIComponent(
         t(m.pairingText, { code: pairing.code }),
       )}`
@@ -490,16 +532,21 @@ export function DesktopIMessageDetail({
   if (pairingRequested && !status.enabled) {
     setPairingRequested(false);
   }
+  const handles = safeHandles(status.handles);
+  const account =
+    typeof status.iMessageAccount === "string"
+      ? status.iMessageAccount
+      : undefined;
   // Unfinished setup or pairing starts open, so the next step is in view.
   // Adding another sender applies only to someone who already has one; a
   // first pairing finishing must not start a second one.
   const [initialAdding] = useState(
-    () => defaultAdding && status.enabled && status.handles.length > 0,
+    () => defaultAdding && status.enabled && handles.length > 0,
   );
   const [open, setOpen] = useState(
     () =>
       defaultOpen ||
-      (status.enabled && (status.handles.length === 0 || !status.ready)),
+      (status.enabled && (handles.length === 0 || !status.ready)),
   );
   const [prevDefaultOpen, setPrevDefaultOpen] = useState(defaultOpen);
   if (prevDefaultOpen !== defaultOpen) {
@@ -510,17 +557,20 @@ export function DesktopIMessageDetail({
   const statusMeta = iMessageStatusMeta(status, t);
   const activeAddOpen = (addOpen || sendersAddOpen) && status.enabled;
   const generalError =
-    !activeAddOpen && imessage.error === "failed" ? t(ERROR.failed) : undefined;
-  const handleError = imessage.error ? t(ERROR[imessage.error]) : undefined;
+    !activeAddOpen && isGeneralIMessageError(imessage.error)
+      ? t(ERROR.failed)
+      : undefined;
+  const handleError = imessage.error
+    ? t(resolveIMessageErrorMessage(imessage.error))
+    : undefined;
   const steps = setupSteps(status, imessage, t);
   const setUp = isIMessageSetUp(status);
-  const account = status.iMessageAccount;
   const accountAddresses = new Set(
     splitAccountAddresses(account).map((entry) =>
       normalizeComparableAddress(entry),
     ),
   );
-  const ownAccount = status.handles.some((handle) =>
+  const ownAccount = handles.some((handle) =>
     accountAddresses.has(normalizeComparableAddress(handle)),
   );
 
@@ -545,7 +595,7 @@ export function DesktopIMessageDetail({
     if (status.enabled) {
       setOpen(false);
       void imessage.set({ enabled: false });
-    } else if (status.handles.length === 0) setIntroOpen(true);
+    } else if (handles.length === 0) setIntroOpen(true);
     else {
       setOpen(true);
       void imessage.set({ enabled: true });
@@ -573,7 +623,7 @@ export function DesktopIMessageDetail({
       >
         {status.enabled && !setUp ? <SetupSteps steps={steps} /> : null}
 
-        {status.enabled && setUp && status.handles.length === 0 ? (
+        {status.enabled && setUp && handles.length === 0 ? (
           account ? (
             suppressAutoPairing && !pairingRequested ? (
               <div
@@ -619,7 +669,7 @@ export function DesktopIMessageDetail({
           )
         ) : null}
 
-        {status.enabled && status.handles.length > 0 ? (
+        {status.enabled && handles.length > 0 ? (
           <IMessageSenders
             defaultAdding={initialAdding}
             imessage={imessage}
@@ -646,7 +696,7 @@ export function DesktopIMessageDetail({
       {addOpen && status.enabled ? (
         <IMessageAddHandleDialog
           error={handleError}
-          handles={status.handles}
+          handles={handles}
           imessage={imessage}
           onClose={() => setAddOpen(false)}
         />
@@ -673,7 +723,11 @@ function IMessageSenders({
   status: DesktopIMessageStatus;
 }) {
   const t = useT();
-  const account = status.iMessageAccount;
+  const handles = safeHandles(status.handles);
+  const account =
+    typeof status.iMessageAccount === "string"
+      ? status.iMessageAccount
+      : undefined;
   const canPair = Boolean(account) && isIMessageSetUp(status);
   const removeInFlightRef = useRef(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -689,25 +743,29 @@ function IMessageSenders({
   }, [activeAddOpen, onAddDialogOpenChange]);
   const [adding, setAdding] = useState(defaultAdding);
   // A new handle ends adding; the QR folds back into the list.
-  const [handleCount, setHandleCount] = useState(status.handles.length);
-  if (handleCount !== status.handles.length) {
-    setHandleCount(status.handles.length);
-    if (status.handles.length > handleCount) setAdding(false);
+  const [handleCount, setHandleCount] = useState(handles.length);
+  if (handleCount !== handles.length) {
+    setHandleCount(handles.length);
+    if (handles.length > handleCount) setAdding(false);
   }
-  const handleError = imessage.error ? t(ERROR[imessage.error]) : undefined;
+  const handleError = imessage.error
+    ? t(resolveIMessageErrorMessage(imessage.error))
+    : undefined;
   return (
     <>
       <section aria-label={t(m.handlesLabel)}>
         <h2 className="mb-1 text-xs font-medium text-muted-foreground">
           {t(m.handlesLabel)}
         </h2>
-        {showFailedError && !activeAddOpen && imessage.error === "failed" ? (
+        {showFailedError &&
+        !activeAddOpen &&
+        isGeneralIMessageError(imessage.error) ? (
           <div className="mb-2">
             <FormFeedback tone="danger">{t(ERROR.failed)}</FormFeedback>
           </div>
         ) : null}
         <ul className="-mx-1">
-          {status.handles.map((handle) => (
+          {handles.map((handle) => (
             <li
               className="flex min-h-10 items-center justify-between gap-3 px-1"
               key={handle}
@@ -724,7 +782,7 @@ function IMessageSenders({
                   removeInFlightRef.current = true;
                   void imessage
                     .set({
-                      handles: status.handles.filter((item) => item !== handle),
+                      handles: handles.filter((item) => item !== handle),
                     })
                     .finally(() => {
                       removeInFlightRef.current = false;
@@ -763,7 +821,7 @@ function IMessageSenders({
       {activeAddOpen ? (
         <IMessageAddHandleDialog
           error={handleError}
-          handles={status.handles}
+          handles={handles}
           imessage={imessage}
           onClose={() => setAddOpen(false)}
         />
