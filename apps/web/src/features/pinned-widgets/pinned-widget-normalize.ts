@@ -1,16 +1,16 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
 import {
   isPlainRecord,
   nonEmptyString,
   safeString,
 } from "@/lib/payload-records";
 
-import type {
-  LivePanelBlock,
-  LivePanelShare,
-  LivePanelSpec,
-  LivePanelTemplateKind,
-} from "./live-panels-api";
-import type { PinnedWidget } from "./pinned-widgets-api";
+type LivePanelBlock = components["schemas"]["LivePanelBlock"];
+type LivePanelShare = components["schemas"]["LivePanelShare"];
+type LivePanelSpec = components["schemas"]["LivePanelSpec"];
+type LivePanelTemplateKind = components["schemas"]["LivePanelTemplateKind"];
+type PinnedWidget = components["schemas"]["PinnedWidget"];
 
 export { isPlainRecord, nonEmptyString, safeString };
 

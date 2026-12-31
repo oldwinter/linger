@@ -1,15 +1,18 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
 import {
   isPlainRecord,
   nonEmptyString,
   safeString,
 } from "@/lib/payload-records";
 
-import type {
-  CompanionRelayStatus,
-  CompanionRollbackResponse,
-  CompanionSnapshotSummary,
-  CompanionSyncConflict,
-} from "./companion-queries";
+type CompanionRelayStatus =
+  components["schemas"]["CompanionRelayStatusResponse"];
+type CompanionRollbackResponse =
+  components["schemas"]["CompanionRollbackResponse"];
+type CompanionSnapshotSummary =
+  components["schemas"]["CompanionSnapshotSummary"];
+type CompanionSyncConflict = components["schemas"]["CompanionSyncConflict"];
 
 export { isPlainRecord, nonEmptyString, safeString };
 
