@@ -16,7 +16,8 @@ import type {
   TeamHubWikiPageDisplayStatesResponse,
 } from "@/features/teamhub/teamhub-types";
 import type { WikiGraphData } from "@/features/memory/wiki-graph-model";
-import type { Translate } from "@/i18n/language";
+import { translate, type Translate } from "@/i18n/language";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 
 import {
   clearAllWikiDisplayState,
@@ -272,6 +273,25 @@ function applyOptimisticUpdates(
 }
 
 const inFlightByClient = new WeakMap<QueryClient, Map<string, number>>();
+const inFlightKeysByClient = new WeakMap<
+  QueryClient,
+  Map<string, { decide: Map<string, number>; restore: Map<string, number> }>
+>();
+let globalWriteTokenSeq = 0;
+
+function getClientInFlightKeys(queryClient: QueryClient, tenantId: string) {
+  let byTenant = inFlightKeysByClient.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map();
+    inFlightKeysByClient.set(queryClient, byTenant);
+  }
+  let entry = byTenant.get(tenantId);
+  if (!entry) {
+    entry = { decide: new Map(), restore: new Map() };
+    byTenant.set(tenantId, entry);
+  }
+  return entry;
+}
 
 function adjustInFlight(
   queryClient: QueryClient,
@@ -289,30 +309,91 @@ function adjustInFlight(
   return next;
 }
 
-export function useWikiDisplayState(tenantId: string) {
+const RUNTIME_ERROR_NAME_RE =
+  /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/;
+
+function sanitizeDisplayStateError(error: unknown): Error | null {
+  if (!error) return null;
+  const fallback = translate(m.updatePaused);
+  if (error instanceof Error && RUNTIME_ERROR_NAME_RE.test(error.name)) {
+    return new Error(fallback);
+  }
+  const message = error instanceof Error ? error.message.trim() : "";
+  if (!message || hasUnsafeErrorDetail(message)) {
+    return new Error(fallback);
+  }
+  return error instanceof Error ? error : new Error(message);
+}
+
+interface DisplayStateWriteInput {
+  readonly kind?: "decide" | "restore";
+  readonly tenantId?: string;
+  readonly token?: number;
+  readonly updates: ReadonlyArray<{
+    page_key: string;
+    state?: WikiPageDisplayState;
+  }>;
+}
+
+export function useWikiDisplayState(
+  tenantId: string,
+  options?: { readonly singleFlight?: boolean },
+) {
+  const singleFlight = Boolean(options?.singleFlight);
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const identity = useQuery(teamHubIdentityQueryOptions(client));
-  const accountId = identity.data?.account.id;
+  const accountId = identity.data?.account?.id;
   const legacyKey = accountId
     ? `${WIKI_DISPLAY_PREFIX}${tenantId}:${accountId}`
     : undefined;
   const statesQuery = useQuery(wikiDisplayStatesQueryOptions(client, tenantId));
 
+  const activeWriteTokenRef = useRef<number | null>(null);
+  useEffect(() => {
+    activeWriteTokenRef.current = null;
+    return () => {
+      activeWriteTokenRef.current = null;
+    };
+  }, [tenantId]);
+
+  const releaseWriteLock = (variables: DisplayStateWriteInput) => {
+    if (variables.token === undefined) return;
+    if (activeWriteTokenRef.current === variables.token) {
+      activeWriteTokenRef.current = null;
+    }
+    const clientKeys = getClientInFlightKeys(
+      queryClient,
+      variables.tenantId ?? tenantId,
+    );
+    const targetMap =
+      variables.kind === "restore" ? clientKeys.restore : clientKeys.decide;
+    for (const update of variables.updates) {
+      if (targetMap.get(update.page_key) === variables.token) {
+        targetMap.delete(update.page_key);
+      }
+    }
+  };
+
   const mutation = useMutation({
-    mutationFn: (
-      updates: ReadonlyArray<{
-        page_key: string;
-        state?: WikiPageDisplayState;
-      }>,
-    ) =>
-      teamHubData(
+    mutationFn: async ({ updates }: DisplayStateWriteInput) => {
+      const response = await teamHubData(
         client.api.PUT("/v0/tenants/{tenantId}/personal-wiki/display-states", {
           body: { updates: [...updates] },
           params: { path: { tenantId } },
         }),
-      ),
-    onMutate: (updates) => {
+      );
+      if (
+        !response ||
+        typeof response !== "object" ||
+        Array.isArray(response) ||
+        !Array.isArray(response.states)
+      ) {
+        throw new Error(translate(m.updatePaused));
+      }
+      return response;
+    },
+    onMutate: ({ updates }) => {
       adjustInFlight(queryClient, tenantId, 1);
       const queryKey = wikiDisplayStatesQueryKey(tenantId);
       const previous =
@@ -326,7 +407,7 @@ export function useWikiDisplayState(tenantId: string) {
       void queryClient.cancelQueries({ queryKey });
       return { previous };
     },
-    onError: (_error, _updates, context) => {
+    onError: (_error, _variables, context) => {
       if (
         adjustInFlight(queryClient, tenantId, -1) === 0 &&
         context?.previous !== undefined
@@ -341,6 +422,9 @@ export function useWikiDisplayState(tenantId: string) {
       if (adjustInFlight(queryClient, tenantId, -1) === 0) {
         queryClient.setQueryData(wikiDisplayStatesQueryKey(tenantId), response);
       }
+    },
+    onSettled: (_data, _error, variables) => {
+      releaseWriteLock(variables);
     },
   });
 
@@ -360,15 +444,29 @@ export function useWikiDisplayState(tenantId: string) {
       removeLegacyLocalDecisions(legacyKey);
       return;
     }
-    mutate(pending.slice(0, 200), {
-      onSuccess: () => removeLegacyLocalDecisions(legacyKey),
-    });
+    // oxlint-disable-next-line react-doctor/no-pass-data-to-parent, react-doctor/no-pass-live-state-to-parent -- One-time legacy localStorage migration runs through a TanStack mutation, not a parent callback.
+    mutate(
+      { updates: pending.slice(0, 200) },
+      {
+        onSuccess: () => removeLegacyLocalDecisions(legacyKey),
+      },
+    );
   }, [legacyKey, mutate, statesQuery.data, statesQuery.isSuccess]);
 
   const decisions = useMemo<WikiDisplayDecisions>(() => {
     if (statesQuery.data) return decisionsFromResponse(statesQuery.data);
     return legacyKey ? readLegacyLocalDecisions(legacyKey) : {};
   }, [legacyKey, statesQuery.data]);
+
+  const sanitizedMutationError = useMemo(
+    () => sanitizeDisplayStateError(mutation.error),
+    [mutation.error],
+  );
+  const sanitizedError = useMemo(
+    () =>
+      sanitizedMutationError ?? sanitizeDisplayStateError(statesQuery.error),
+    [sanitizedMutationError, statesQuery.error],
+  );
 
   const readCurrentDecisions = (): WikiDisplayDecisions => {
     const cached =
@@ -379,11 +477,51 @@ export function useWikiDisplayState(tenantId: string) {
     return legacyKey ? readLegacyLocalDecisions(legacyKey) : {};
   };
 
+  function submitDisplayUpdates(
+    kind: "decide" | "restore",
+    updates: DisplayStateWriteInput["updates"],
+  ) {
+    if (
+      singleFlight &&
+      (activeWriteTokenRef.current !== null || mutation.isPending)
+    ) {
+      return;
+    }
+    const clientKeys = getClientInFlightKeys(queryClient, tenantId);
+    const targetMap =
+      kind === "restore" ? clientKeys.restore : clientKeys.decide;
+    const eligible = updates.filter((u) => !targetMap.has(u.page_key));
+    if (eligible.length === 0) return;
+    const token = ++globalWriteTokenSeq;
+    if (singleFlight) {
+      activeWriteTokenRef.current = token;
+    }
+    for (const update of eligible) {
+      targetMap.set(update.page_key, token);
+    }
+    const payload: DisplayStateWriteInput = {
+      kind,
+      tenantId,
+      token,
+      updates: eligible,
+    };
+    try {
+      mutation.mutate(payload);
+    } catch (error) {
+      releaseWriteLock(payload);
+      throw error;
+    }
+  }
+
   return {
     decisions,
-    error: mutation.error ?? statesQuery.error,
+    error: sanitizedError,
+    mutationError: sanitizedMutationError,
     pending: mutation.isPending,
     ready: Boolean(accountId),
+    resetError() {
+      mutation.reset();
+    },
     decide(path: string, choice: WikiDisplayDecision) {
       if (!accountId) return;
       const targetKey = wikiPageKey(path);
@@ -391,14 +529,16 @@ export function useWikiDisplayState(tenantId: string) {
       const normalized: WikiPageDisplayState =
         choice === "delete" ? "hidden" : choice;
       if (readCurrentDecisions()[targetKey] === normalized) return;
-      mutation.mutate([{ page_key: targetKey, state: normalized }]);
+      submitDisplayUpdates("decide", [
+        { page_key: targetKey, state: normalized },
+      ]);
     },
     restore(path: string) {
       if (!accountId) return;
       const targetKey = wikiPageKey(path);
       if (!targetKey || !isWikiPageHidden(readCurrentDecisions(), targetKey))
         return;
-      mutation.mutate([{ page_key: targetKey }]);
+      submitDisplayUpdates("restore", [{ page_key: targetKey }]);
     },
     restoreMany(paths: readonly string[]) {
       if (!accountId || paths.length === 0) return;
@@ -407,7 +547,10 @@ export function useWikiDisplayState(tenantId: string) {
         (targetKey) => targetKey && isWikiPageHidden(current, targetKey),
       );
       if (targets.length === 0) return;
-      mutation.mutate(targets.map((page_key) => ({ page_key })));
+      submitDisplayUpdates(
+        "restore",
+        targets.map((page_key) => ({ page_key })),
+      );
     },
   };
 }

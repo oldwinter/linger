@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { NavigateFunction } from "react-router";
 
 import { documentFileName } from "@/features/library/document-display-name";
@@ -16,10 +16,26 @@ import type {
   TeamHubDocumentPlacementNode,
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 
 import { documentPageMessages as m } from "./document-page.messages";
 
 import { documentDownloadContent } from "./document-download-content";
+
+const RUNTIME_ERROR_NAME_RE =
+  /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/;
+
+function safeDocumentActionError(error: unknown, fallback: string): string {
+  if (error instanceof Error && RUNTIME_ERROR_NAME_RE.test(error.name)) {
+    return fallback;
+  }
+  const message = error instanceof Error ? error.message.trim() : "";
+  return message && !hasUnsafeErrorDetail(message) ? message : fallback;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
 
 interface UnifiedDocumentActionsInput {
   client: TeamHubClient;
@@ -48,10 +64,21 @@ export function useUnifiedDocumentActions({
   const [trashConfirmOpen, setTrashConfirmOpen] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
   const [trashPending, setTrashPending] = useState(false);
+  const trashInFlightRef = useRef(false);
+  const exportInFlightRef = useRef(false);
+  const duplicateInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const libraryPath = `/t/${encodeURIComponent(tenantId)}/library`;
 
   async function trashDocument() {
-    if (!document || trashPending) return;
+    if (!document || trashInFlightRef.current || trashPending) return;
+    trashInFlightRef.current = true;
     setTrashPending(true);
     setTrashError(null);
     try {
@@ -62,7 +89,7 @@ export function useUnifiedDocumentActions({
       );
       const accountId = queryClient.getQueryData<TeamHubCurrentIdentity>(
         teamHubIdentityQueryKey,
-      )?.account.id;
+      )?.account?.id;
       removeRecentDocument(accountId, tenantId, document.id);
       closeSession();
       // Move on to the Document listed next in My pages, as the tree does.
@@ -82,18 +109,20 @@ export function useUnifiedDocumentActions({
         queryKey: myDocumentTreeQueryKey(tenantId),
       });
     } catch (trashDocumentError) {
-      setTrashError(
-        trashDocumentError instanceof Error
-          ? trashDocumentError.message
-          : translate(m.trashFailed),
-      );
+      if (mountedRef.current) {
+        setTrashError(
+          safeDocumentActionError(trashDocumentError, translate(m.trashFailed)),
+        );
+      }
     } finally {
+      trashInFlightRef.current = false;
       setTrashPending(false);
     }
   }
 
   async function exportDocument() {
-    if (!document || exportPending) return;
+    if (!document || exportInFlightRef.current || exportPending) return;
+    exportInFlightRef.current = true;
     setExportPending(true);
     setExportError(null);
     try {
@@ -104,18 +133,30 @@ export function useUnifiedDocumentActions({
       const content = await documentDownloadContent(client, document.id);
       triggerArtifactDownload(content.blob, filename);
     } catch (exportDocumentError) {
-      setExportError(
-        exportDocumentError instanceof Error
-          ? exportDocumentError.message
-          : translate(m.exportFailed),
-      );
+      if (mountedRef.current) {
+        setExportError(
+          safeDocumentActionError(
+            exportDocumentError,
+            translate(m.exportFailed),
+          ),
+        );
+      }
     } finally {
+      exportInFlightRef.current = false;
       setExportPending(false);
     }
   }
 
   async function duplicateDocument() {
-    if (!document || duplicatePending) return;
+    if (
+      !document ||
+      duplicateInFlightRef.current ||
+      trashInFlightRef.current ||
+      duplicatePending
+    ) {
+      return;
+    }
+    duplicateInFlightRef.current = true;
     setDuplicatePending(true);
     setDocumentActionError(null);
     try {
@@ -125,6 +166,13 @@ export function useUnifiedDocumentActions({
           body: {},
         }),
       );
+      if (
+        !isPlainObject(duplicate) ||
+        typeof duplicate.id !== "string" ||
+        !duplicate.id.trim()
+      ) {
+        throw new Error(translate(m.duplicateFailed));
+      }
       closeSession();
       await queryClient.invalidateQueries({
         queryKey: myDocumentTreeQueryKey(tenantId),
@@ -133,12 +181,13 @@ export function useUnifiedDocumentActions({
         `/t/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(duplicate.id)}`,
       );
     } catch (duplicateError) {
-      setDocumentActionError(
-        duplicateError instanceof Error
-          ? duplicateError.message
-          : translate(m.duplicateFailed),
-      );
+      if (mountedRef.current) {
+        setDocumentActionError(
+          safeDocumentActionError(duplicateError, translate(m.duplicateFailed)),
+        );
+      }
     } finally {
+      duplicateInFlightRef.current = false;
       setDuplicatePending(false);
     }
   }

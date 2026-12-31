@@ -55,12 +55,20 @@ import {
 } from "./skill-upload-dialog";
 import {
   agentSkillBindingsQueryOptions,
-  deleteAgentSkillBinding,
   deleteSkillManifest,
   invalidateSkillQueries,
-  putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import {
+  executeAgentSkillBindingMutation,
+  finiteNumber as num,
+  isPlainObject as isObj,
+  nonEmptyString as nonEmpty,
+  normalizeTenantAgents,
+  safeSkillError,
+  safeString as str,
+  type AgentBindingMutationInput,
+} from "./skills-settings-resilience";
 import { skillsMessages as m } from "./skills.messages";
 
 type SkillsHubTab = "library" | "agents" | "local";
@@ -99,14 +107,6 @@ interface PendingSkillDelete {
   readonly packageName: string;
   readonly skillId: string;
 }
-
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  Boolean(v) && typeof v === "object" && !Array.isArray(v);
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-const nonEmpty = (v: unknown) =>
-  typeof v === "string" && v.trim() ? v : undefined;
-const num = (v: unknown) =>
-  typeof v === "number" && Number.isFinite(v) ? v : 0;
 
 function parseSkillsHubTab(value: string | null): SkillsHubTab {
   if (value === "agents" || value === "local") return value;
@@ -190,13 +190,7 @@ export function SkillsSettingsPage() {
   ).find((actor) => actor?.tenant_id === tenantId)?.id;
 
   const allAgents = useMemo(
-    () =>
-      Array.isArray(agentsQuery.data?.items)
-        ? agentsQuery.data.items.filter(
-            (a): a is TeamHubTenantAgent =>
-              isObj(a) && isObj(a.actor) && Boolean(nonEmpty(a.actor.id)),
-          )
-        : [],
+    () => normalizeTenantAgents(agentsQuery.data?.items),
     [agentsQuery.data?.items],
   );
   const ownedAgents = useMemo(
@@ -538,56 +532,17 @@ export function SkillsSettingsPage() {
   }, [activeSkill, bindingsByAgentId, ownedAgents]);
 
   const bindingInFlightRef = useRef(false);
+  const deleteSkillInFlightRef = useRef(false);
 
   const agentBindingMutation = useMutation({
-    mutationFn: async (input: {
-      readonly action: "bind" | "toggle" | "unbind";
-      readonly agent: TeamHubTenantAgent;
-      readonly manifestVersion: string;
-      readonly skillId: string;
-    }) => {
-      const current = await queryClient.fetchQuery(
-        agentSkillBindingsQueryOptions(client, tenantId, input.agent.actor.id),
-      );
-      const currentItems = Array.isArray(current?.items) ? current.items : [];
-      const existing = currentItems.find(
-        (item) => item?.skill?.skill_id === input.skillId,
-      );
-      if (input.action === "unbind") {
-        await deleteAgentSkillBinding(
-          client,
-          tenantId,
-          input.agent.actor.id,
-          input.skillId,
-          current.binding_version,
-        );
-      } else if (input.action === "toggle" && existing) {
-        await putAgentSkillBinding(
-          client,
-          tenantId,
-          input.agent.actor.id,
-          input.skillId,
-          {
-            config: existing.config,
-            enabled: !existing.enabled,
-            expected_binding_version: current.binding_version,
-            manifest_version: existing.skill.manifest_version,
-          },
-        );
-      } else {
-        await putAgentSkillBinding(
-          client,
-          tenantId,
-          input.agent.actor.id,
-          input.skillId,
-          {
-            config: existing?.config ?? {},
-            enabled: true,
-            expected_binding_version: current.binding_version,
-            manifest_version: input.manifestVersion,
-          },
-        );
-      }
+    mutationFn: async (input: AgentBindingMutationInput) => {
+      await executeAgentSkillBindingMutation({
+        client,
+        fallbackError: t(m.bindingActionFailed),
+        input,
+        queryClient,
+        tenantId,
+      });
       await invalidateSkillQueries(queryClient, tenantId, input.agent.actor.id);
     },
     onSuccess: (_data, variables) => {
@@ -598,8 +553,7 @@ export function SkillsSettingsPage() {
       }
     },
     onError: (error, variables) => {
-      const message =
-        error instanceof Error ? error.message : t(m.bindingActionFailed);
+      const message = safeSkillError(error, t(m.bindingActionFailed));
       setMatrixError(message);
       if (variables.action === "unbind") {
         setUnbindError(message);
@@ -610,15 +564,19 @@ export function SkillsSettingsPage() {
     },
   });
 
-  function handleAgentBindingMutation(input: {
-    readonly action: "bind" | "toggle" | "unbind";
-    readonly agent: TeamHubTenantAgent;
-    readonly manifestVersion: string;
-    readonly skillId: string;
-  }) {
+  function handleAgentBindingMutation(input: AgentBindingMutationInput) {
     if (bindingInFlightRef.current || agentBindingMutation.isPending) return;
     bindingInFlightRef.current = true;
-    agentBindingMutation.mutate(input);
+    try {
+      agentBindingMutation.mutate(input);
+    } catch (error) {
+      bindingInFlightRef.current = false;
+      const message = safeSkillError(error, t(m.bindingActionFailed));
+      setMatrixError(message);
+      if (input.action === "unbind") {
+        setUnbindError(message);
+      }
+    }
   }
 
   const deleteSkillMutation = useMutation({
@@ -640,11 +598,23 @@ export function SkillsSettingsPage() {
       });
     },
     onError: (error) => {
-      setDeleteSkillError(
-        error instanceof Error ? error.message : t(m.deleteSkillFailed),
-      );
+      setDeleteSkillError(safeSkillError(error, t(m.deleteSkillFailed)));
+    },
+    onSettled: () => {
+      deleteSkillInFlightRef.current = false;
     },
   });
+
+  function handleDeleteSkill(target: PendingSkillDelete) {
+    if (deleteSkillInFlightRef.current || deleteSkillMutation.isPending) return;
+    deleteSkillInFlightRef.current = true;
+    try {
+      deleteSkillMutation.mutate(target);
+    } catch (error) {
+      deleteSkillInFlightRef.current = false;
+      setDeleteSkillError(safeSkillError(error, t(m.deleteSkillFailed)));
+    }
+  }
 
   function scopeLabel(group: CatalogSkillGroup): string {
     if (group.isDefault) return t(m.scopePlatform);
@@ -1019,8 +989,9 @@ export function SkillsSettingsPage() {
                                     activeSkill.skillId,
                                 )
                               : undefined;
-                            const runtimeType =
-                              agent.runtime?.placement?.runtime_type;
+                            const runtimeType = nonEmpty(
+                              agent.runtime?.placement?.runtime_type,
+                            );
                             const isEnabled = Boolean(binding?.enabled);
                             const boundVersion = str(
                               binding?.skill?.manifest_version,
@@ -1230,7 +1201,9 @@ export function SkillsSettingsPage() {
               >
                 {allAgents.map((agent) => {
                   const selected = effectiveAgentId === agent.actor.id;
-                  const runtimeType = agent.runtime?.placement?.runtime_type;
+                  const runtimeType = nonEmpty(
+                    agent.runtime?.placement?.runtime_type,
+                  );
                   return (
                     <button
                       aria-pressed={selected}
@@ -1326,15 +1299,15 @@ export function SkillsSettingsPage() {
           }
           error={deleteSkillError}
           onCancel={() => {
-            if (!deleteSkillMutation.isPending) {
+            if (
+              !deleteSkillInFlightRef.current &&
+              !deleteSkillMutation.isPending
+            ) {
               setDeleteSkillError(null);
               setPendingSkillDelete(null);
             }
           }}
-          onConfirm={() => {
-            if (deleteSkillMutation.isPending) return;
-            deleteSkillMutation.mutate(pendingSkillDelete);
-          }}
+          onConfirm={() => handleDeleteSkill(pendingSkillDelete)}
           pending={deleteSkillMutation.isPending}
           title={t(m.deleteSkillConfirmTitle, {
             name: pendingSkillDelete.packageName,

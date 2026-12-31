@@ -88,15 +88,19 @@ export function ActorAvatar({
     xxs: "text-[8px]",
   }[size];
   const t = useT();
+  const safeName = typeof name === "string" ? name.trim() : "";
+  const safeActorId =
+    typeof actorId === "string" && actorId.trim() ? actorId : undefined;
+  const safeAvatarKey = typeof avatarKey === "string" ? avatarKey : undefined;
   // The fallback stays one value in code, so a nameless Agent keeps the same
   // figure and tint in every language; only the words shown follow it.
-  const displayName = name.trim() || "Unknown member";
-  const shownName = name.trim() || t(shellExtrasMessages.unknownActor);
+  const displayName = safeName || "Unknown member";
+  const shownName = safeName || t(shellExtrasMessages.unknownActor);
   const title = showTitle ? shownName : undefined;
   const label = t(commonMessages.avatar, { name: shownName });
-  const uploadedImage = useActorAvatarImage(actorId);
+  const uploadedImage = useActorAvatarImage(safeActorId);
   const agentRecord = useAgentAvatarRecord(
-    kind === "agent" ? actorId : undefined,
+    kind === "agent" ? safeActorId : undefined,
   );
   // Fade an uploaded photo in as it paints, so it does not pop over the tint.
   // Checking `complete` on attach ensures cached photos never stay hidden, and
@@ -136,8 +140,8 @@ export function ActorAvatar({
 
   if (kind === "agent") {
     const key = resolveAgentAvatarKey({
-      actorId,
-      avatarKey,
+      actorId: safeActorId,
+      avatarKey: safeAvatarKey,
       name: displayName,
       storedKey: agentRecord?.avatarKey,
     });
@@ -152,7 +156,7 @@ export function ActorAvatar({
           animate={animate}
           cheer={cheer}
           avatarKey={key}
-          fallbackSeed={actorId ?? displayName}
+          fallbackSeed={safeActorId ?? displayName}
           image={agentRecord?.image}
         />
       </span>
@@ -162,17 +166,18 @@ export function ActorAvatar({
   return (
     <span
       aria-label={label}
-      className={`flex shrink-0 items-center justify-center font-semibold tracking-[0.02em] ${shapeClass} ${humanAvatarTint(actorId ?? displayName)} ${sizeClass} ${textSizeClass}`}
+      className={`flex shrink-0 items-center justify-center font-semibold tracking-[0.02em] ${shapeClass} ${humanAvatarTint(safeActorId ?? displayName)} ${sizeClass} ${textSizeClass}`}
       role="img"
       title={title}
     >
-      {actorInitials(name)}
+      {actorInitials(safeName)}
     </span>
   );
 }
 
 /** One letter per name word, at most two: "Tony" is T, "Weihao Liu" is WL. */
 function actorInitials(name: string) {
+  if (typeof name !== "string") return "?";
   const words = name.trim().match(/[\p{L}\p{N}]+/gu) ?? [];
   if (words.length === 0) return "?";
   return words
