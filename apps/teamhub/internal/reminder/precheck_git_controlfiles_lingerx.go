@@ -785,7 +785,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 	checkedCands map[string]struct{},
 ) (shas []string, ok, timedOut, canceled bool) {
 	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || hasGitUnsafeOutsideSymlinkRevSyntax(trimmed) {
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsRune(trimmed, '\x00') || hasGitUnsafeOutsideSymlinkRevSyntax(trimmed) {
 		return nil, false, false, false
 	}
 	checkedCands[trimmed] = struct{}{}
@@ -812,7 +812,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 			if side == "" {
 				continue
 			}
-			if strings.HasPrefix(side, "^") || strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
+			if strings.HasPrefix(side, "-") || strings.HasPrefix(side, "^") || strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
 				return nil, false, false, false
 			}
 			sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, side)
@@ -829,7 +829,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 	}
 	if strings.HasPrefix(trimmed, "^") {
 		inner := trimmed[1:]
-		if inner == "" || strings.HasPrefix(inner, "^") {
+		if inner == "" || strings.HasPrefix(inner, "^") || strings.HasPrefix(inner, "-") {
 			return nil, false, false, false
 		}
 		sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, inner)

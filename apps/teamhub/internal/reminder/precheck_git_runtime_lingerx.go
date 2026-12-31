@@ -633,14 +633,18 @@ func verifyConfinedGitObjectOperands(
 		return peeled, false, false
 	}
 	verifyCommit := func(obj string, allowMissing bool) (ok, to, canc bool) {
-		objType, found, to, canc := probeType(obj)
+		trimmed := strings.TrimSpace(obj)
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+			return false, false, false
+		}
+		objType, found, to, canc := probeType(trimmed)
 		if to || canc {
 			return false, to, canc
 		}
 		if !found {
 			return allowMissing, false, false
 		}
-		resolvedType, to, canc := resolveTagTarget(obj, objType)
+		resolvedType, to, canc := resolveTagTarget(trimmed, objType)
 		if to || canc {
 			return false, to, canc
 		}
@@ -675,7 +679,7 @@ func verifyConfinedGitObjectOperands(
 		return verifyCommit(rev, true)
 	}
 	verifyDotRangeOperand := func(arg, left, right string, allowPathspec bool) (ok, to, canc bool) {
-		if strings.TrimSpace(left) == "" && strings.TrimSpace(right) == "" {
+		if isInvalidGitDotRangeEnds(arg, left, right) {
 			return false, false, false
 		}
 		validRange := true
@@ -804,8 +808,11 @@ func verifyConfinedGitObjectOperands(
 		if len(inv.preDoubleDashArgs) == 0 {
 			return false, false, false, false
 		}
-		treeIsh := inv.preDoubleDashArgs[0]
-		if _, hasCaretRange := stripGitCaretRangeSuffix(strings.TrimPrefix(strings.TrimSpace(treeIsh), "^")); hasCaretRange {
+		treeIsh := strings.TrimSpace(inv.preDoubleDashArgs[0])
+		if treeIsh == "" || strings.HasPrefix(treeIsh, "-") {
+			return false, false, false, false
+		}
+		if _, hasCaretRange := stripGitCaretRangeSuffix(strings.TrimPrefix(treeIsh, "^")); hasCaretRange {
 			return false, false, false, false
 		}
 		rev, pathPart, isIndexStage, isRevPath := splitGitRevPathSpec(treeIsh)
@@ -876,22 +883,6 @@ func isConfinedExistingGitWorktreePath(resolvedRoot, topLevel, workDir string, g
 	}
 	links, linkErr := precheckFileLinkCount(absPath, info)
 	return linkErr == nil && links == 1
-}
-
-func gitCatFileObjectOperand(inv parsedReadOnlyGitInvocation) (string, bool) {
-	if len(inv.positionalArgs) == 1 {
-		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[0]); !isRevPath {
-			return "", false
-		}
-		return inv.positionalArgs[0], true
-	}
-	if len(inv.positionalArgs) == 2 && inv.positionalArgs[0] == "blob" {
-		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[1]); !isRevPath {
-			return "", false
-		}
-		return inv.positionalArgs[1], true
-	}
-	return "", false
 }
 
 func filterProtectedGitLsTreeOutput(raw []byte, truncated bool, args []string, resolvedRoot string) []byte {

@@ -721,7 +721,7 @@ func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspe
 }
 
 func isBannedGitShowOrBlameLongFlag(subcommand, flagName string) bool {
-	if flagName == "--all" {
+	if flagName == "--all" || flagName == "--merge" {
 		return true
 	}
 	for _, spec := range []struct {

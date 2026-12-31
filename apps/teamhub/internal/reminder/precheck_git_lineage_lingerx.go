@@ -29,6 +29,7 @@ var disallowedGitFollowRefLongFlags = []struct {
 	{"--bisect-vars", 5},
 	{"--bisect-all", 5},
 	{"--stdin", 5},
+	{"--merge", 7},
 }
 
 func isDisallowedGitFollowRefFlag(subcommand, arg string) bool {

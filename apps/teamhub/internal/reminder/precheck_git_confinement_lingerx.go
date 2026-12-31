@@ -115,6 +115,9 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if flagName, _, _ := strings.Cut(arg, "="); flagName == "--end-of-options" {
+				return parsedReadOnlyGitInvocation{}, false
+			}
 			if isBannedReadOnlyGitFlag(subcommand, arg) {
 				return parsedReadOnlyGitInvocation{}, false
 			}
@@ -922,6 +925,34 @@ func gitProtectedExcludePathspecs() []string {
 		)
 	}
 	return excludes
+}
+
+func isInvalidGitDotRangeEnds(arg, left, right string) bool {
+	trimmedArg := strings.TrimSpace(arg)
+	trimmedLeft := strings.TrimSpace(left)
+	trimmedRight := strings.TrimSpace(right)
+	return (trimmedLeft == "" && trimmedRight == "") ||
+		strings.HasPrefix(trimmedArg, "-") ||
+		strings.HasPrefix(trimmedLeft, "-") ||
+		strings.HasPrefix(trimmedRight, "-") ||
+		strings.HasPrefix(strings.TrimPrefix(trimmedLeft, "^"), "-") ||
+		strings.HasPrefix(strings.TrimPrefix(trimmedRight, "^"), "-")
+}
+
+func gitCatFileObjectOperand(inv parsedReadOnlyGitInvocation) (string, bool) {
+	if len(inv.positionalArgs) == 1 {
+		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[0]); !isRevPath {
+			return "", false
+		}
+		return inv.positionalArgs[0], true
+	}
+	if len(inv.positionalArgs) == 2 && inv.positionalArgs[0] == "blob" {
+		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[1]); !isRevPath {
+			return "", false
+		}
+		return inv.positionalArgs[1], true
+	}
+	return "", false
 }
 
 func withGitCeilingEnv(procVars []string, resolvedRoot string) []string {
