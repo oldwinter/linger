@@ -15,6 +15,7 @@ import {
   disposeFigureCache,
   FigureCache,
   getSharedFigureCacheStats,
+  loadFigure,
   MAX_CONCURRENT_FIGURE_LOADS,
   releaseSharedFigureCache,
   SOLOIST_FIGURES,
@@ -358,5 +359,41 @@ describe("Shared LRU FigureCache & concurrency queue", () => {
       expect(headerJson).not.toContain("EXT_meshopt_compression");
       expect(headerJson).toContain(id);
     }
+  });
+
+  it("surfaces optional decoder load failure deterministically even after an earlier compressed figure load", async () => {
+    // 1. Prime the singleton meshoptLoader by loading a compressed figure first.
+    const loadSpy = vi
+      .spyOn(GLTFLoader.prototype, "loadAsync")
+      .mockResolvedValue(makeMockFigure("band_02").gltf);
+    const cache = new FigureCache();
+    await cache.loadTemplate("band_02");
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    cache.dispose();
+
+    // 2. Without resetting module state, simulate optional decoder unavailability.
+    loadSpy.mockClear();
+    loadSpy.mockRejectedValue(new Error("Model requested"));
+    const preloadSpy = vi
+      .spyOn(preload, "withLocalPreloadRetry")
+      .mockRejectedValueOnce(new Error("Optional chunk unavailable"));
+
+    await expect(loadFigure("note_02")).rejects.toThrow(
+      "Optional chunk unavailable",
+    );
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    // 3. The 3 uncompressed soloists still bypass the optional decoder.
+    for (const id of ["band_01", "beat_12", "note_01"]) {
+      await expect(loadFigure(id)).rejects.toThrow("Model requested");
+    }
+    expect(preloadSpy).toHaveBeenCalledOnce();
+    expect(loadSpy).toHaveBeenCalledTimes(3);
+
+    // 4. Subsequent compressed load recovers cleanly (no poisoned cache).
+    preloadSpy.mockRestore();
+    loadSpy.mockResolvedValue(makeMockFigure("note_02").gltf);
+    const recovered = await loadFigure("note_02");
+    expect(recovered.getObjectByName("note_02")).toBeTruthy();
   });
 });

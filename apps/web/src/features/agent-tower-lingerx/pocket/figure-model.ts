@@ -72,7 +72,7 @@ type MeshoptDecoderType = Awaited<
 let sharedManager: T.LoadingManager | undefined;
 let rawLoader: GLTFLoader | undefined;
 let meshoptLoader: GLTFLoader | undefined;
-let meshoptDecoderPromise: Promise<MeshoptDecoderType> | undefined;
+let attachedMeshoptDecoder: MeshoptDecoderType | undefined;
 const allowedAssetUrls = new Set<string>();
 
 function ensureSharedManager(): T.LoadingManager {
@@ -95,21 +95,18 @@ function getRawLoader(): GLTFLoader {
 }
 
 async function getMeshoptLoader(): Promise<GLTFLoader> {
-  if (!meshoptDecoderPromise) {
-    meshoptDecoderPromise = withLocalPreloadRetry(
-      () => import("three/examples/jsm/libs/meshopt_decoder.module.js"),
-    )
-      .then((mod) => mod.MeshoptDecoder)
-      .catch((error) => {
-        // Never cache a failed dynamic import so subsequent retries can succeed.
-        meshoptDecoderPromise = undefined;
-        throw error;
-      });
-  }
-  const decoder = await meshoptDecoderPromise;
+  // Rely on ESM's native module cache via withLocalPreloadRetry rather than a
+  // separate module-level promise so transient preload failures are never
+  // cached and isolated callers/tests remain order-independent.
+  const { MeshoptDecoder } = await withLocalPreloadRetry(
+    () => import("three/examples/jsm/libs/meshopt_decoder.module.js"),
+  );
   if (!meshoptLoader) {
     meshoptLoader = new GLTFLoader(ensureSharedManager());
-    meshoptLoader.setMeshoptDecoder(decoder);
+  }
+  if (attachedMeshoptDecoder !== MeshoptDecoder) {
+    meshoptLoader.setMeshoptDecoder(MeshoptDecoder);
+    attachedMeshoptDecoder = MeshoptDecoder;
   }
   return meshoptLoader;
 }
