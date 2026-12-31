@@ -10,6 +10,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import { LIVE_PANEL_COMPACT_INPUT_CLASS } from "./live-panel-styles";
 import type {
@@ -115,9 +116,8 @@ export function LivePanelBlockReplyPopover({
   }
 
   const replies = Array.isArray(block.replies)
-    ? block.replies.filter(
-        (entry): entry is LivePanelBlockReply =>
-          Boolean(entry) && typeof entry === "object",
+    ? block.replies.filter((entry): entry is LivePanelBlockReply =>
+        isPlainRecord(entry),
       )
     : [];
 
@@ -141,7 +141,7 @@ export function LivePanelBlockReplyPopover({
             size={13}
           />
           <span className="truncate">
-            {t(m.replyHeader, { title: block.title })}
+            {t(m.replyHeader, { title: safeString(block.title) })}
           </span>
         </div>
         <button
@@ -209,7 +209,7 @@ export function LivePanelBlockReplyPopover({
 
       <div className="flex items-center gap-1.5">
         <input
-          aria-label={t(m.replyHeader, { title: block.title })}
+          aria-label={t(m.replyHeader, { title: safeString(block.title) })}
           className={LIVE_PANEL_COMPACT_INPUT_CLASS}
           disabled={busy}
           maxLength={600}
@@ -258,7 +258,7 @@ export function LivePanelBlockReplyPopover({
             >
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="font-medium text-foreground [overflow-wrap:anywhere]">
-                  {entry.prompt}
+                  {safeString(entry.prompt)}
                 </span>
                 <div className="flex items-center gap-1">
                   <span
@@ -287,7 +287,7 @@ export function LivePanelBlockReplyPopover({
                 </div>
               </div>
               <p className="leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                {entry.answer}
+                {safeString(entry.answer)}
               </p>
             </div>
           ))}

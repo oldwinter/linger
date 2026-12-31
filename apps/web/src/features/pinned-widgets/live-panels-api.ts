@@ -14,6 +14,13 @@ import {
 } from "@/features/teamhub/teamhub-client";
 import { hasControlCharacters } from "@/lib/garden-payload-guards";
 
+import {
+  isPlainRecord,
+  normalizeSharedPanel,
+  normalizeShare,
+  normalizeShareList,
+  normalizeWidget,
+} from "./pinned-widget-normalize";
 import type { PinnedWidget } from "./pinned-widgets-api";
 
 export type LivePanelKind = components["schemas"]["LivePanelKind"];
@@ -95,40 +102,48 @@ export function livePanelSharesQueryKey(tenantId: string, widgetId: string) {
   return ["teamhub", "pinned-widgets", tenantId, widgetId, "shares"] as const;
 }
 
-export function generateLivePanel(
+export async function generateLivePanel(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   body: GenerateLivePanelRequest,
 ): Promise<PinnedWidget> {
-  return teamHubData(
-    client.api.POST("/v0/tenants/{tenantId}/pinned-widgets/generate", {
-      params: { path: { tenantId } },
-      body,
-    }),
+  const created = normalizeWidget(
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/pinned-widgets/generate", {
+        params: { path: { tenantId } },
+        body,
+      }),
+    ),
   );
+  if (!created) {
+    throw new Error("Live Panel generation returned no payload.");
+  }
+  return created;
 }
 
-export function replyLivePanelBlock(
+export async function replyLivePanelBlock(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   body: LivePanelReplyRequest,
 ): Promise<LivePanelReplyResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.POST("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/reply", {
       params: { path: { tenantId, widgetId } },
       body,
     }),
   );
+  const widget = normalizeWidget(raw?.widget);
+  return widget ? { ...raw, widget } : raw;
 }
 
-export function refreshLivePanel(
+export async function refreshLivePanel(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   body: LivePanelRefreshRequest = {},
 ): Promise<LivePanelRefreshResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.POST(
       "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/refresh",
       {
@@ -137,16 +152,18 @@ export function refreshLivePanel(
       },
     ),
   );
+  const widget = normalizeWidget(raw?.widget);
+  return widget ? { ...raw, widget } : raw;
 }
 
-export function executeLivePanelAction(
+export async function executeLivePanelAction(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   actionId: string,
   body: LivePanelActionExecuteRequest = {},
 ): Promise<LivePanelActionExecuteResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.POST(
       "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute",
       {
@@ -155,20 +172,26 @@ export function executeLivePanelAction(
       },
     ),
   );
+  const widget = normalizeWidget(raw?.widget);
+  return widget ? { ...raw, widget } : raw;
 }
 
-export function listLivePanelShares(
+export async function listLivePanelShares(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   signal?: AbortSignal,
 ): Promise<LivePanelShareListResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.GET("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares", {
       params: { path: { tenantId, widgetId } },
       signal,
     }),
   );
+  return {
+    ...raw,
+    items: normalizeShareList(raw?.items),
+  };
 }
 
 export function livePanelSharesQueryOptions(
@@ -207,9 +230,7 @@ function parseSecretBlocked(
         ? root.findings
         : [];
   const findings: CompanionSecretFinding[] = rawFindings
-    .filter((item): item is Record<string, unknown> =>
-      Boolean(item && typeof item === "object"),
-    )
+    .filter(isPlainRecord)
     .map((item) => ({
       file: typeof item.file === "string" ? item.file : "panel.json",
       line: typeof item.line === "number" ? item.line : 1,
@@ -271,10 +292,14 @@ export async function createLivePanelShare(
       const blocked = captured ?? parseSecretBlocked(result.error);
       if (blocked) return { blocked: true, response: blocked };
     }
-    if (!result.data) {
+    const share = normalizeShare(result.data?.share);
+    if (!share) {
       throw new Error("Live Panel share creation returned no payload.");
     }
-    return { blocked: false, data: result.data };
+    return {
+      blocked: false,
+      data: { ...result.data, share },
+    };
   } catch (error) {
     if (captured) return { blocked: true, response: captured };
     if (error instanceof TeamHubError && error.status === 422) {
@@ -312,10 +337,10 @@ export async function readSharedLivePanel(
     redirect: "error",
     referrerPolicy: "no-referrer",
   });
-  if (!result.data) {
+  if (!isPlainRecord(result.data)) {
     throw new Error("Shared Live Panel read returned no payload.");
   }
-  return result.data;
+  return normalizeSharedPanel(result.data);
 }
 
 /** Creates a TeamHub Work Item synced from a Live Panel to-do entry. */

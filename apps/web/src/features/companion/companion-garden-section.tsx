@@ -262,6 +262,9 @@ export function CompanionGardenSection({
         verify,
       }),
     onSuccess: (response) => {
+      if (!response || typeof response.slug !== "string" || !response.slug) {
+        return;
+      }
       setDomainResponses((prev) => ({ ...prev, [response.slug]: response }));
       void invalidateCompanionQueries(queryClient, tenantId);
     },

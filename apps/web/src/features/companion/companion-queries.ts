@@ -9,6 +9,17 @@ import {
 } from "@/features/teamhub/teamhub-client";
 import { normalizeSecretFindings } from "@/lib/garden-payload-guards";
 
+import {
+  CompanionPayloadError,
+  normalizeConflictList,
+  normalizeRecoveryPhrase,
+  normalizeRelay,
+  normalizeRollback,
+  normalizeSnapshotList,
+  requirePlainRecord,
+  safeString,
+} from "./companion-payload-normalize";
+
 export type CompanionMode = components["schemas"]["CompanionMode"];
 export type CompanionStatus = components["schemas"]["CompanionStatusResponse"];
 export type CompanionConfigPatch =
@@ -264,13 +275,15 @@ export function companionConflictsQueryOptions(
   status: "open" | "all" = "open",
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/companion/conflicts", {
           params: { path: { tenantId }, query: { status } },
           signal,
         }),
-      ),
+      );
+      return { ...data, items: normalizeConflictList(data?.items) };
+    },
     queryKey: companionConflictsQueryKey(tenantId, status),
     retry: false,
     staleTime: 5_000,
@@ -282,13 +295,15 @@ export function companionSnapshotsQueryOptions(
   tenantId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/companion/snapshots", {
           params: { path: { tenantId } },
           signal,
         }),
-      ),
+      );
+      return { ...data, items: normalizeSnapshotList(data?.items) };
+    },
     queryKey: companionSnapshotsQueryKey(tenantId),
     retry: false,
     staleTime: 10_000,
@@ -351,17 +366,19 @@ export function authenticateCompanionCloud(
   );
 }
 
-export function initializeCompanionRecoveryPhrase(
+export async function initializeCompanionRecoveryPhrase(
   client: TeamHubClient,
   tenantId: string,
   body: CompanionRecoveryPhraseRequest,
 ) {
-  return teamHubData(
+  const data = await teamHubData(
     client.api.POST("/v0/tenants/{tenantId}/companion/recovery-phrase", {
       body,
       params: { path: { tenantId } },
     }),
   );
+  if (body.action === "unlock") return data;
+  return { ...data, ...normalizeRecoveryPhrase(data) };
 }
 
 export function parseCompanionSecretBlocked(
@@ -464,17 +481,19 @@ export function resolveCompanionSyncConflict(
   );
 }
 
-export function rollbackCompanionSnapshot(
+export async function rollbackCompanionSnapshot(
   client: TeamHubClient,
   tenantId: string,
   snapshotId: string,
 ) {
-  return teamHubData(
-    client.api.POST(
-      "/v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback",
-      {
-        params: { path: { snapshotId, tenantId } },
-      },
+  return normalizeRollback(
+    await teamHubData(
+      client.api.POST(
+        "/v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback",
+        {
+          params: { path: { snapshotId, tenantId } },
+        },
+      ),
     ),
   );
 }
@@ -549,32 +568,47 @@ export function unpublishCompanionGarden(
   );
 }
 
-export function bindCompanionGardenCustomDomain(
+export async function bindCompanionGardenCustomDomain(
   client: TeamHubClient,
   tenantId: string,
   slug: string,
   body: CompanionGardenCustomDomainRequest,
 ) {
-  return teamHubData(
-    client.api.POST(
-      "/v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain",
-      {
-        body,
-        params: { path: { slug, tenantId } },
-      },
+  const data = requirePlainRecord(
+    await teamHubData(
+      client.api.POST(
+        "/v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain",
+        {
+          body,
+          params: { path: { slug, tenantId } },
+        },
+      ),
     ),
   );
+  const responseSlug = safeString(data.slug);
+  if (!responseSlug) {
+    throw new CompanionPayloadError();
+  }
+  return {
+    ...data,
+    cname_target: safeString(data.cname_target),
+    domain: safeString(data.domain),
+    slug: responseSlug,
+    status: safeString(data.status),
+    verification_token: safeString(data.verification_token),
+  } as CompanionGardenCustomDomainResponse;
 }
 
-export function refreshCompanionRelayStatus(
+export async function refreshCompanionRelayStatus(
   client: TeamHubClient,
   tenantId: string,
 ) {
-  return teamHubData(
+  const data = await teamHubData(
     client.api.GET("/v0/tenants/{tenantId}/companion/relay", {
       params: { path: { tenantId }, query: { refresh: true } },
     }),
   );
+  return normalizeRelay(data) ?? data;
 }
 
 export function refreshCompanionEntitlement(

@@ -52,6 +52,11 @@ import {
 } from "./live-panels-api";
 import { livePanelsMessages as lm } from "./live-panels.messages";
 import {
+  isPlainRecord,
+  normalizeSkillManifests,
+  safeString,
+} from "./pinned-widget-normalize";
+import {
   deletePinnedWidget,
   describePinnedWidgetError,
   MAX_DESKTOP_PINNED_WIDGETS,
@@ -135,6 +140,7 @@ function errorMessageForKey(key: PinnedWidgetErrorKey) {
 }
 
 function formatUpdatedTimestamp(iso: string, locale: string): string {
+  if (typeof iso !== "string") return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   try {
@@ -176,7 +182,7 @@ export function PinnedWidgetsPage() {
 
   const verifiedSkills = useMemo<LivePanelSkillOption[]>(
     () =>
-      (skillsQuery.data ?? []).map((item) => ({
+      normalizeSkillManifests(skillsQuery.data).map((item) => ({
         skillId: item.skill_id,
         title: item.name || item.skill_id,
         version: item.manifest_version,
@@ -230,12 +236,7 @@ export function PinnedWidgetsPage() {
   }
 
   const items = Array.isArray(wallQuery.data?.items)
-    ? wallQuery.data.items.filter(
-        (entry): entry is PinnedWidget =>
-          Boolean(entry) &&
-          typeof entry === "object" &&
-          typeof entry.id === "string",
-      )
+    ? wallQuery.data.items
     : [];
   const closingAllRef = useRef(false);
   const maxWidgets = wallQuery.data?.max_widgets ?? MAX_PINNED_WIDGETS;
@@ -619,7 +620,7 @@ function PinnedWidgetCardTile({
   const source = useMemo(() => {
     void themeKey;
     return hostedFragmentDocument(
-      widget.html_fragment,
+      safeString(widget.html_fragment),
       currentFragmentTheme(),
       appFontFaces(),
     );
@@ -631,7 +632,7 @@ function PinnedWidgetCardTile({
   );
 
   const metrics = Array.isArray(widget.summary_json?.metrics)
-    ? widget.summary_json.metrics.filter(Boolean)
+    ? widget.summary_json.metrics.filter(isPlainRecord)
     : [];
   const headline =
     typeof widget.summary_json?.headline === "string"
@@ -1059,10 +1060,10 @@ function PinnedWidgetCardTile({
                 "inline-flex items-baseline gap-1 rounded-md border px-2 py-0.5 text-[11px] tabular-nums",
                 metricToneClasses(metric.tone),
               )}
-              key={`${metric.label}-${idx}`}
+              key={`${safeString(metric.label)}-${idx}`}
             >
-              <span className="opacity-80">{metric.label}</span>
-              <span className="font-semibold">{metric.value}</span>
+              <span className="opacity-80">{safeString(metric.label)}</span>
+              <span className="font-semibold">{safeString(metric.value)}</span>
             </span>
           ))}
         </div>
@@ -1076,8 +1077,8 @@ function PinnedWidgetCardTile({
           className="my-0"
           fullWidth
           source={source}
-          title={widget.title}
-          widgetHtml={widget.html_fragment}
+          title={safeString(widget.title)}
+          widgetHtml={safeString(widget.html_fragment)}
         />
       </div>
 

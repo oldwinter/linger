@@ -16,6 +16,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { LivePanelSkillOption } from "./live-panel-blocks";
+import { normalizeSkillManifests } from "./pinned-widget-normalize";
 import { LivePanelCard, templateIconForKind } from "./live-panel-card";
 import { LivePanelCreatorDialog } from "./live-panel-creator-dialog";
 import {
@@ -76,17 +77,22 @@ export function LivePanelsSidebarTab({
     retry: false,
   });
 
-  const skills = useMemo<LivePanelSkillOption[]>(() => {
-    const items = skillsQuery.data ?? [];
-    return items.map((item) => ({
-      skillId: item.skill_id,
-      title: item.name || item.skill_id,
-      version: item.manifest_version,
-    }));
-  }, [skillsQuery.data]);
+  const skills = useMemo<LivePanelSkillOption[]>(
+    () =>
+      normalizeSkillManifests(skillsQuery.data).map((item) => ({
+        skillId: item.skill_id,
+        title: item.name || item.skill_id,
+        version: item.manifest_version,
+      })),
+    [skillsQuery.data],
+  );
 
   const allLivePanels = useMemo(
-    () => (widgetsQuery.data?.items ?? []).filter(isLivePanel),
+    () =>
+      (Array.isArray(widgetsQuery.data?.items)
+        ? widgetsQuery.data.items
+        : []
+      ).filter(isLivePanel),
     [widgetsQuery.data?.items],
   );
 

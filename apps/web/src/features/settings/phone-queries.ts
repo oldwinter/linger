@@ -1,6 +1,11 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { queryOptions } from "@tanstack/react-query";
 
+import {
+  isPlainRecord,
+  nonEmptyString,
+  safeString,
+} from "@/lib/payload-records";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
@@ -21,10 +26,20 @@ export function pairedPhonesQueryOptions(client: TeamHubClient) {
       return {
         ...data,
         items: Array.isArray(data?.items)
-          ? data.items.filter(
-              (item): item is PairedPhone =>
-                Boolean(item) && typeof item === "object",
-            )
+          ? data.items.flatMap((item) => {
+              if (!isPlainRecord(item)) return [];
+              const id = nonEmptyString(item.id);
+              if (!id) return [];
+              return [
+                {
+                  ...item,
+                  confirmation_code: safeString(item.confirmation_code),
+                  id,
+                  name: safeString(item.name),
+                  platform: safeString(item.platform),
+                } as PairedPhone,
+              ];
+            })
           : [],
       };
     },
