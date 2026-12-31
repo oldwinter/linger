@@ -121,27 +121,74 @@ WITH target_message AS MATERIALIZED (
       AND b.binding_kind = 'room'
       AND b.status = 'active'
       AND b.room_id IN (wmd.message_room_id, wmd.membership_room_id)
-      AND NOT (b.role = 'viewer' AND b.updated_at > wmd.message_created_at)
+      AND b.role <> 'viewer'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM document_events de
+          WHERE de.tenant_id = b.tenant_id
+            AND de.document_id = b.document_id
+            AND de.event_type = 'document.binding_updated'
+            AND de.resource_kind = 'binding_context'
+            AND de.resource_id LIKE ('room_standalone:' || b.room_id || '|%')
+            AND NOT EXISTS (
+                SELECT 1
+                FROM document_events rev
+                WHERE rev.tenant_id = de.tenant_id
+                  AND rev.document_id = de.document_id
+                  AND rev.sequence > de.sequence
+                  AND (
+                      rev.event_type = 'document.trashed'
+                      OR (
+                          rev.event_type = 'document.binding_updated'
+                          AND rev.resource_kind = 'binding_context'
+                          AND rev.resource_id LIKE ('room_removed:' || b.room_id || '|%')
+                      )
+                  )
+            )
+      )
       AND NOT (
-          b.updated_at < wmd.message_created_at
+          b.access_epoch = 1
+          AND b.updated_at < wmd.message_created_at
+          AND (
+              b.role = 'editor'
+              OR EXISTS (
+                  SELECT 1 FROM documents d
+                  WHERE d.id = b.document_id
+                    AND d.tenant_id = b.tenant_id
+                    AND d.owner_actor_kind = 'agent'
+              )
+          )
           AND EXISTS (
               SELECT 1 FROM document_events de
               WHERE de.tenant_id = b.tenant_id
                 AND de.document_id = b.document_id
-                AND de.event_type IN ('document.created', 'document.binding_updated')
+                AND de.event_type = 'document.created'
                 AND de.occurred_at < wmd.message_created_at
           )
           AND NOT EXISTS (
-              SELECT 1 FROM room_events upload_evt
-              JOIN room_events pub
-                ON pub.tenant_id = wmd.tenant_id
-               AND pub.room_id = wmd.message_room_id
-               AND pub.room_seq = wmd.message_room_seq
-              WHERE upload_evt.tenant_id = wmd.tenant_id
-                AND upload_evt.room_id = wmd.message_room_id
+              SELECT 1
+              FROM room_events upload_evt
+              JOIN rooms upload_room
+                ON upload_room.id = upload_evt.room_id
+               AND upload_room.tenant_id = upload_evt.tenant_id
+              WHERE upload_evt.tenant_id = b.tenant_id
                 AND upload_evt.event_type = 'document.created'
                 AND upload_evt.resource_id = b.document_id
-                AND upload_evt.occurred_at = pub.occurred_at
+                AND (upload_room.id = b.room_id OR upload_room.parent_room_id = b.room_id)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM document_events msg_bind
+              WHERE msg_bind.tenant_id = b.tenant_id
+                AND msg_bind.document_id = b.document_id
+                AND msg_bind.event_type = 'document.binding_updated'
+                AND msg_bind.resource_kind = 'binding_context'
+                AND msg_bind.resource_id LIKE ('room_message_attachment:' || b.room_id || '|%')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM document_events tr
+              WHERE tr.tenant_id = b.tenant_id
+                AND tr.document_id = b.document_id
+                AND tr.event_type = 'document.trashed'
           )
       )
       AND NOT EXISTS (

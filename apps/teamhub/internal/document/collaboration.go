@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 // CollaborationCredential is a signed connection token for one Document. The
@@ -108,25 +109,23 @@ func (s *Service) issueCollaborationCredential(
 func (s *Service) issueCollaborationCredentialTx(ctx context.Context, tx pgx.Tx,
 	input IssueCollaborationCredentialInput, accessMode string, value *Document,
 ) (CollaborationCredential, error) {
-	var tenantID, actorID, status, format string
+	var tenantID, status, format string
 	var permissionCount int64
 	var databaseNow time.Time
 	if value != nil {
-		tenantID, actorID, status, format, databaseNow = value.TenantID, value.currentActorID, value.Status, value.Format, value.readAt
+		tenantID, status, format, databaseNow = value.TenantID, value.Status, value.Format, value.readAt
 		if err := tx.QueryRow(ctx, `SELECT permission_count FROM document_permission_counts WHERE document_id=$1`,
 			input.DocumentID).Scan(&permissionCount); err != nil {
 			return CollaborationCredential{}, err
 		}
 	} else {
-		err := tx.QueryRow(ctx, `SELECT document.tenant_id,actor.id,document.status,document.format,
+		err := tx.QueryRow(ctx, `SELECT document.tenant_id,document.status,document.format,
 			permission.permission_count,clock_timestamp()
 		FROM documents document
 		JOIN document_permission_counts permission ON permission.document_id=document.id
-		JOIN actors actor ON actor.tenant_id=document.tenant_id AND actor.account_id=$1
-		 AND actor.kind='human'
-		WHERE document.id=$2
-		FOR NO KEY UPDATE OF document`, input.AccountID, input.DocumentID).Scan(
-			&tenantID, &actorID, &status, &format, &permissionCount, &databaseNow,
+		WHERE document.id=$1
+		FOR NO KEY UPDATE OF document`, input.DocumentID).Scan(
+			&tenantID, &status, &format, &permissionCount, &databaseNow,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return CollaborationCredential{}, ErrNotFound
@@ -138,13 +137,20 @@ func (s *Service) issueCollaborationCredentialTx(ctx context.Context, tx pgx.Tx,
 	if status != "active" || format != "blocknote" {
 		return CollaborationCredential{}, ErrNotFound
 	}
-	access, err := currentActorAccess(ctx, tx, tenantID, input.DocumentID, actorID)
+	access, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  input.AccountID,
+		DocumentID: input.DocumentID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CollaborationCredential{}, ErrNotFound
+	}
 	if err != nil {
 		return CollaborationCredential{}, err
 	}
-	if !access.CanRead || (accessMode == "write" && !access.CanWrite) {
+	if access.TenantID != tenantID || !access.CanRead || (accessMode == "write" && !access.CanWrite) {
 		return CollaborationCredential{}, ErrNotFound
 	}
+	actorID := access.ActorID
 	if !input.ExpiresAt.After(databaseNow) {
 		return CollaborationCredential{}, ErrInvalidInput
 	}

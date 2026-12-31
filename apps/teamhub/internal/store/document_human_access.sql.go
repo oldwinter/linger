@@ -50,9 +50,9 @@ WITH target_doc AS MATERIALIZED (
     WHERE rem.source_message_id IS NULL
 ), withdrawn_candidate_bindings AS MATERIALIZED (
     SELECT DISTINCT ON (b.id)
-           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role,
+           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role, b.access_epoch,
            b.updated_at AS binding_updated_at, m.id AS message_id,
-           m.room_id AS message_room_id, m.created_at AS message_created_at, m.room_seq AS message_room_seq
+           m.created_at AS message_created_at
     FROM target_doc td
     JOIN withdrawn_message_ids wmi ON true
     JOIN messages m
@@ -65,6 +65,17 @@ WITH target_doc AS MATERIALIZED (
      AND b.binding_kind = 'room' AND b.status = 'active'
      AND b.room_id IN (m.room_id, COALESCE(mr.parent_room_id, mr.id))
     ORDER BY b.id, m.created_at ASC, m.id ASC
+), withdrawn_upload_bindings AS MATERIALIZED (
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN rooms upload_room
+      ON upload_room.tenant_id = wcb.tenant_id
+     AND (upload_room.id = wcb.room_id OR upload_room.parent_room_id = wcb.room_id)
+    JOIN room_events upload_evt
+      ON upload_evt.tenant_id = wcb.tenant_id
+     AND upload_evt.room_id = upload_room.id
+     AND upload_evt.event_type = 'document.created'
+     AND upload_evt.resource_id = wcb.document_id
 ), kept_withdrawn_bindings AS MATERIALIZED (
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -77,20 +88,39 @@ WITH target_doc AS MATERIALIZED (
     WHERE vm_w.message_id IS NULL
     UNION
     SELECT wcb.binding_id FROM withdrawn_candidate_bindings wcb
-    WHERE wcb.role = 'viewer' AND wcb.binding_updated_at > wcb.message_created_at
+    WHERE wcb.role = 'viewer'
     UNION
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
     JOIN document_events de
       ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
-     AND de.event_type IN ('document.created', 'document.binding_updated') AND de.occurred_at < wcb.message_created_at
-    LEFT JOIN room_events pub
-      ON pub.tenant_id = wcb.tenant_id AND pub.room_id = wcb.message_room_id AND pub.room_seq = wcb.message_room_seq
-    LEFT JOIN room_events upload_evt
-      ON upload_evt.tenant_id = wcb.tenant_id AND upload_evt.room_id = wcb.message_room_id
-     AND upload_evt.event_type = 'document.created' AND upload_evt.resource_id = wcb.document_id
-     AND upload_evt.occurred_at = pub.occurred_at
-    WHERE wcb.binding_updated_at < wcb.message_created_at AND upload_evt.event_id IS NULL
+     AND de.event_type = 'document.binding_updated' AND de.resource_kind = 'binding_context'
+     AND de.resource_id LIKE ('room_standalone:' || wcb.room_id || '|%')
+    LEFT JOIN document_events rev
+      ON rev.tenant_id = de.tenant_id AND rev.document_id = de.document_id AND rev.sequence > de.sequence
+     AND (rev.event_type = 'document.trashed'
+          OR (rev.event_type = 'document.binding_updated' AND rev.resource_kind = 'binding_context'
+              AND rev.resource_id LIKE ('room_removed:' || wcb.room_id || '|%')))
+    WHERE rev.id IS NULL
+    UNION
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN documents d ON d.id = wcb.document_id AND d.tenant_id = wcb.tenant_id
+    JOIN document_events de
+      ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
+     AND de.event_type = 'document.created' AND de.occurred_at < wcb.message_created_at
+    LEFT JOIN withdrawn_upload_bindings wub ON wub.binding_id = wcb.binding_id
+    LEFT JOIN document_events msg_bind
+      ON msg_bind.tenant_id = wcb.tenant_id AND msg_bind.document_id = wcb.document_id
+     AND msg_bind.event_type = 'document.binding_updated' AND msg_bind.resource_kind = 'binding_context'
+     AND msg_bind.resource_id LIKE ('room_message_attachment:' || wcb.room_id || '|%')
+    LEFT JOIN document_events trashed_evt
+      ON trashed_evt.tenant_id = wcb.tenant_id AND trashed_evt.document_id = wcb.document_id
+     AND trashed_evt.event_type = 'document.trashed'
+    WHERE (wcb.role = 'editor' OR d.owner_actor_kind = 'agent')
+      AND wcb.access_epoch = 1
+      AND wcb.binding_updated_at < wcb.message_created_at
+      AND wub.binding_id IS NULL AND msg_bind.id IS NULL AND trashed_evt.id IS NULL
 ), suppressed_room_bindings AS MATERIALIZED (
     SELECT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -341,9 +371,9 @@ WITH principal AS MATERIALIZED (
     WHERE rem.source_message_id IS NULL
 ), withdrawn_candidate_bindings AS MATERIALIZED (
     SELECT DISTINCT ON (b.id)
-           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role,
+           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role, b.access_epoch,
            b.updated_at AS binding_updated_at, m.id AS message_id,
-           m.room_id AS message_room_id, m.created_at AS message_created_at, m.room_seq AS message_room_seq
+           m.created_at AS message_created_at
     FROM principal p
     JOIN withdrawn_message_ids wmi ON true
     JOIN messages m ON m.id = wmi.message_id AND m.tenant_id = p.tenant_id
@@ -363,6 +393,17 @@ WITH principal AS MATERIALIZED (
      AND b.binding_kind = 'room' AND b.status = 'active'
      AND b.room_id IN (m.room_id, COALESCE(mr.parent_room_id, mr.id))
     ORDER BY b.id, m.created_at ASC, m.id ASC
+), withdrawn_upload_bindings AS MATERIALIZED (
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN rooms upload_room
+      ON upload_room.tenant_id = wcb.tenant_id
+     AND (upload_room.id = wcb.room_id OR upload_room.parent_room_id = wcb.room_id)
+    JOIN room_events upload_evt
+      ON upload_evt.tenant_id = wcb.tenant_id
+     AND upload_evt.room_id = upload_room.id
+     AND upload_evt.event_type = 'document.created'
+     AND upload_evt.resource_id = wcb.document_id
 ), kept_withdrawn_bindings AS MATERIALIZED (
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -375,20 +416,39 @@ WITH principal AS MATERIALIZED (
     WHERE vm_w.message_id IS NULL
     UNION
     SELECT wcb.binding_id FROM withdrawn_candidate_bindings wcb
-    WHERE wcb.role = 'viewer' AND wcb.binding_updated_at > wcb.message_created_at
+    WHERE wcb.role = 'viewer'
     UNION
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
     JOIN document_events de
       ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
-     AND de.event_type IN ('document.created', 'document.binding_updated') AND de.occurred_at < wcb.message_created_at
-    LEFT JOIN room_events pub
-      ON pub.tenant_id = wcb.tenant_id AND pub.room_id = wcb.message_room_id AND pub.room_seq = wcb.message_room_seq
-    LEFT JOIN room_events upload_evt
-      ON upload_evt.tenant_id = wcb.tenant_id AND upload_evt.room_id = wcb.message_room_id
-     AND upload_evt.event_type = 'document.created' AND upload_evt.resource_id = wcb.document_id
-     AND upload_evt.occurred_at = pub.occurred_at
-    WHERE wcb.binding_updated_at < wcb.message_created_at AND upload_evt.event_id IS NULL
+     AND de.event_type = 'document.binding_updated' AND de.resource_kind = 'binding_context'
+     AND de.resource_id LIKE ('room_standalone:' || wcb.room_id || '|%')
+    LEFT JOIN document_events rev
+      ON rev.tenant_id = de.tenant_id AND rev.document_id = de.document_id AND rev.sequence > de.sequence
+     AND (rev.event_type = 'document.trashed'
+          OR (rev.event_type = 'document.binding_updated' AND rev.resource_kind = 'binding_context'
+              AND rev.resource_id LIKE ('room_removed:' || wcb.room_id || '|%')))
+    WHERE rev.id IS NULL
+    UNION
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN documents d ON d.id = wcb.document_id AND d.tenant_id = wcb.tenant_id
+    JOIN document_events de
+      ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
+     AND de.event_type = 'document.created' AND de.occurred_at < wcb.message_created_at
+    LEFT JOIN withdrawn_upload_bindings wub ON wub.binding_id = wcb.binding_id
+    LEFT JOIN document_events msg_bind
+      ON msg_bind.tenant_id = wcb.tenant_id AND msg_bind.document_id = wcb.document_id
+     AND msg_bind.event_type = 'document.binding_updated' AND msg_bind.resource_kind = 'binding_context'
+     AND msg_bind.resource_id LIKE ('room_message_attachment:' || wcb.room_id || '|%')
+    LEFT JOIN document_events trashed_evt
+      ON trashed_evt.tenant_id = wcb.tenant_id AND trashed_evt.document_id = wcb.document_id
+     AND trashed_evt.event_type = 'document.trashed'
+    WHERE (wcb.role = 'editor' OR d.owner_actor_kind = 'agent')
+      AND wcb.access_epoch = 1
+      AND wcb.binding_updated_at < wcb.message_created_at
+      AND wub.binding_id IS NULL AND msg_bind.id IS NULL AND trashed_evt.id IS NULL
 ), suppressed_room_bindings AS MATERIALIZED (
     SELECT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -645,9 +705,9 @@ WITH principal AS MATERIALIZED (
     WHERE rem.source_message_id IS NULL
 ), withdrawn_candidate_bindings AS MATERIALIZED (
     SELECT DISTINCT ON (b.id)
-           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role,
+           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role, b.access_epoch,
            b.updated_at AS binding_updated_at, m.id AS message_id,
-           m.room_id AS message_room_id, m.created_at AS message_created_at, m.room_seq AS message_room_seq
+           m.created_at AS message_created_at
     FROM principal p
     JOIN withdrawn_message_ids wmi ON true
     JOIN messages m ON m.id = wmi.message_id AND m.tenant_id = p.tenant_id
@@ -667,6 +727,17 @@ WITH principal AS MATERIALIZED (
      AND b.binding_kind = 'room' AND b.status = 'active'
      AND b.room_id IN (m.room_id, COALESCE(mr.parent_room_id, mr.id))
     ORDER BY b.id, m.created_at ASC, m.id ASC
+), withdrawn_upload_bindings AS MATERIALIZED (
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN rooms upload_room
+      ON upload_room.tenant_id = wcb.tenant_id
+     AND (upload_room.id = wcb.room_id OR upload_room.parent_room_id = wcb.room_id)
+    JOIN room_events upload_evt
+      ON upload_evt.tenant_id = wcb.tenant_id
+     AND upload_evt.room_id = upload_room.id
+     AND upload_evt.event_type = 'document.created'
+     AND upload_evt.resource_id = wcb.document_id
 ), kept_withdrawn_bindings AS MATERIALIZED (
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -679,20 +750,39 @@ WITH principal AS MATERIALIZED (
     WHERE vm_w.message_id IS NULL
     UNION
     SELECT wcb.binding_id FROM withdrawn_candidate_bindings wcb
-    WHERE wcb.role = 'viewer' AND wcb.binding_updated_at > wcb.message_created_at
+    WHERE wcb.role = 'viewer'
     UNION
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
     JOIN document_events de
       ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
-     AND de.event_type IN ('document.created', 'document.binding_updated') AND de.occurred_at < wcb.message_created_at
-    LEFT JOIN room_events pub
-      ON pub.tenant_id = wcb.tenant_id AND pub.room_id = wcb.message_room_id AND pub.room_seq = wcb.message_room_seq
-    LEFT JOIN room_events upload_evt
-      ON upload_evt.tenant_id = wcb.tenant_id AND upload_evt.room_id = wcb.message_room_id
-     AND upload_evt.event_type = 'document.created' AND upload_evt.resource_id = wcb.document_id
-     AND upload_evt.occurred_at = pub.occurred_at
-    WHERE wcb.binding_updated_at < wcb.message_created_at AND upload_evt.event_id IS NULL
+     AND de.event_type = 'document.binding_updated' AND de.resource_kind = 'binding_context'
+     AND de.resource_id LIKE ('room_standalone:' || wcb.room_id || '|%')
+    LEFT JOIN document_events rev
+      ON rev.tenant_id = de.tenant_id AND rev.document_id = de.document_id AND rev.sequence > de.sequence
+     AND (rev.event_type = 'document.trashed'
+          OR (rev.event_type = 'document.binding_updated' AND rev.resource_kind = 'binding_context'
+              AND rev.resource_id LIKE ('room_removed:' || wcb.room_id || '|%')))
+    WHERE rev.id IS NULL
+    UNION
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN documents d ON d.id = wcb.document_id AND d.tenant_id = wcb.tenant_id
+    JOIN document_events de
+      ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
+     AND de.event_type = 'document.created' AND de.occurred_at < wcb.message_created_at
+    LEFT JOIN withdrawn_upload_bindings wub ON wub.binding_id = wcb.binding_id
+    LEFT JOIN document_events msg_bind
+      ON msg_bind.tenant_id = wcb.tenant_id AND msg_bind.document_id = wcb.document_id
+     AND msg_bind.event_type = 'document.binding_updated' AND msg_bind.resource_kind = 'binding_context'
+     AND msg_bind.resource_id LIKE ('room_message_attachment:' || wcb.room_id || '|%')
+    LEFT JOIN document_events trashed_evt
+      ON trashed_evt.tenant_id = wcb.tenant_id AND trashed_evt.document_id = wcb.document_id
+     AND trashed_evt.event_type = 'document.trashed'
+    WHERE (wcb.role = 'editor' OR d.owner_actor_kind = 'agent')
+      AND wcb.access_epoch = 1
+      AND wcb.binding_updated_at < wcb.message_created_at
+      AND wub.binding_id IS NULL AND msg_bind.id IS NULL AND trashed_evt.id IS NULL
 ), suppressed_room_bindings AS MATERIALIZED (
     SELECT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -869,9 +959,9 @@ WITH target_doc AS MATERIALIZED (
     WHERE rem.source_message_id IS NULL
 ), withdrawn_candidate_bindings AS MATERIALIZED (
     SELECT DISTINCT ON (b.id)
-           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role,
+           b.id AS binding_id, b.tenant_id, b.room_id, b.document_id, b.role, b.access_epoch,
            b.updated_at AS binding_updated_at, m.id AS message_id,
-           m.room_id AS message_room_id, m.created_at AS message_created_at, m.room_seq AS message_room_seq
+           m.created_at AS message_created_at
     FROM target_doc td
     JOIN withdrawn_message_ids wmi ON true
     JOIN messages m
@@ -884,6 +974,17 @@ WITH target_doc AS MATERIALIZED (
      AND b.binding_kind = 'room' AND b.status = 'active'
      AND b.room_id IN (m.room_id, COALESCE(mr.parent_room_id, mr.id))
     ORDER BY b.id, m.created_at ASC, m.id ASC
+), withdrawn_upload_bindings AS MATERIALIZED (
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN rooms upload_room
+      ON upload_room.tenant_id = wcb.tenant_id
+     AND (upload_room.id = wcb.room_id OR upload_room.parent_room_id = wcb.room_id)
+    JOIN room_events upload_evt
+      ON upload_evt.tenant_id = wcb.tenant_id
+     AND upload_evt.room_id = upload_room.id
+     AND upload_evt.event_type = 'document.created'
+     AND upload_evt.resource_id = wcb.document_id
 ), kept_withdrawn_bindings AS MATERIALIZED (
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
@@ -896,20 +997,39 @@ WITH target_doc AS MATERIALIZED (
     WHERE vm_w.message_id IS NULL
     UNION
     SELECT wcb.binding_id FROM withdrawn_candidate_bindings wcb
-    WHERE wcb.role = 'viewer' AND wcb.binding_updated_at > wcb.message_created_at
+    WHERE wcb.role = 'viewer'
     UNION
     SELECT DISTINCT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb
     JOIN document_events de
       ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
-     AND de.event_type IN ('document.created', 'document.binding_updated') AND de.occurred_at < wcb.message_created_at
-    LEFT JOIN room_events pub
-      ON pub.tenant_id = wcb.tenant_id AND pub.room_id = wcb.message_room_id AND pub.room_seq = wcb.message_room_seq
-    LEFT JOIN room_events upload_evt
-      ON upload_evt.tenant_id = wcb.tenant_id AND upload_evt.room_id = wcb.message_room_id
-     AND upload_evt.event_type = 'document.created' AND upload_evt.resource_id = wcb.document_id
-     AND upload_evt.occurred_at = pub.occurred_at
-    WHERE wcb.binding_updated_at < wcb.message_created_at AND upload_evt.event_id IS NULL
+     AND de.event_type = 'document.binding_updated' AND de.resource_kind = 'binding_context'
+     AND de.resource_id LIKE ('room_standalone:' || wcb.room_id || '|%')
+    LEFT JOIN document_events rev
+      ON rev.tenant_id = de.tenant_id AND rev.document_id = de.document_id AND rev.sequence > de.sequence
+     AND (rev.event_type = 'document.trashed'
+          OR (rev.event_type = 'document.binding_updated' AND rev.resource_kind = 'binding_context'
+              AND rev.resource_id LIKE ('room_removed:' || wcb.room_id || '|%')))
+    WHERE rev.id IS NULL
+    UNION
+    SELECT DISTINCT wcb.binding_id
+    FROM withdrawn_candidate_bindings wcb
+    JOIN documents d ON d.id = wcb.document_id AND d.tenant_id = wcb.tenant_id
+    JOIN document_events de
+      ON de.tenant_id = wcb.tenant_id AND de.document_id = wcb.document_id
+     AND de.event_type = 'document.created' AND de.occurred_at < wcb.message_created_at
+    LEFT JOIN withdrawn_upload_bindings wub ON wub.binding_id = wcb.binding_id
+    LEFT JOIN document_events msg_bind
+      ON msg_bind.tenant_id = wcb.tenant_id AND msg_bind.document_id = wcb.document_id
+     AND msg_bind.event_type = 'document.binding_updated' AND msg_bind.resource_kind = 'binding_context'
+     AND msg_bind.resource_id LIKE ('room_message_attachment:' || wcb.room_id || '|%')
+    LEFT JOIN document_events trashed_evt
+      ON trashed_evt.tenant_id = wcb.tenant_id AND trashed_evt.document_id = wcb.document_id
+     AND trashed_evt.event_type = 'document.trashed'
+    WHERE (wcb.role = 'editor' OR d.owner_actor_kind = 'agent')
+      AND wcb.access_epoch = 1
+      AND wcb.binding_updated_at < wcb.message_created_at
+      AND wub.binding_id IS NULL AND msg_bind.id IS NULL AND trashed_evt.id IS NULL
 ), suppressed_room_bindings AS MATERIALIZED (
     SELECT wcb.binding_id
     FROM withdrawn_candidate_bindings wcb

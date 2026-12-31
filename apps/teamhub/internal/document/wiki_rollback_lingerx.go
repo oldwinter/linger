@@ -251,6 +251,10 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
 	}
+	_, actorID, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
+	if err != nil {
+		return RollbackWikiDocumentVersionResult{}, err
+	}
 	if replay, found, replayErr := lookupWikiRollbackReplayTx(ctx, tx, idemKey, input, requestHash); replayErr != nil || found {
 		if replayErr != nil {
 			return RollbackWikiDocumentVersionResult{}, replayErr
@@ -259,11 +263,6 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 			return RollbackWikiDocumentVersionResult{}, err
 		}
 		return replay, nil
-	}
-
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
-	if err != nil {
-		return RollbackWikiDocumentVersionResult{}, err
 	}
 
 	wiki, err := lockPersonalWikiForRollbackTx(ctx, tx, input.TenantID, actorID)
@@ -536,10 +535,10 @@ func lookupWikiRollbackReplayTx(
 	if !wikiRollbackRequestHashMatches(storedHash, input, requestHash) {
 		return RollbackWikiDocumentVersionResult{}, false, ErrIdempotencyConflict
 	}
-	// Verify caller still has an active human actor in the tenant without
-	// re-requiring the document or wiki binding to remain active, so retries
-	// after page retirement or trash still replay the committed receipt.
-	if _, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID); err != nil {
+	// Verify caller still has an active non-suspended human actor in the tenant
+	// without re-requiring the document or wiki binding to remain active, so
+	// retries after page retirement or trash still replay the committed receipt.
+	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return RollbackWikiDocumentVersionResult{}, true, err
 	}
 	var result RollbackWikiDocumentVersionResult
