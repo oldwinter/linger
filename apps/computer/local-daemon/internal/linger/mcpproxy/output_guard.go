@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,6 +162,61 @@ func SpillFileBytes(path string, fallback int) int {
 	return fallback
 }
 
+// RemoveSpillDirConfined removes a spill directory strictly inside an os.Root
+// boundary without traversing symlink or junction ancestors or following
+// symlinks inside the target directory.
+func RemoveSpillDirConfined(dir string) error {
+	err := removeSpillDirConfined(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// RemoveSpillFileConfined removes a single regular spill file strictly inside
+// an os.Root boundary without traversing symlink or junction ancestors or
+// removing symlinks, directories, FIFOs, or device nodes.
+func RemoveSpillFileConfined(path string) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || !filepath.IsAbs(trimmed) || hasRawTraversalOrNul(trimmed) {
+		return errors.New("spill file path is invalid")
+	}
+	if strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
+		strings.HasSuffix(trimmed, "/.") || strings.HasSuffix(trimmed, `\.`) {
+		return errors.New("spill file path is invalid")
+	}
+	cleanPath := filepath.Clean(trimmed)
+	parentDir := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+	if parentDir == cleanPath || !isSafeSinglePathSegment(base) {
+		return errors.New("spill file path is invalid")
+	}
+
+	dirRoot, err := openSpillDirRoot(parentDir, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	info, err := dirRoot.Lstat(base)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("spill file target is not a regular file")
+	}
+	if err := dirRoot.Remove(base); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // HeadTailExcerpt preserves a 70/30 UTF-8-safe head and tail excerpt bounded
 // to limit bytes.
 func HeadTailExcerpt(text string, limit int) string {
@@ -221,7 +278,7 @@ func (g *proxyOutputGuard) close() {
 	g.spillCreated = false
 	g.mu.Unlock()
 	if created && dir != "" {
-		_ = removeSpillDirConfined(dir)
+		_ = RemoveSpillDirConfined(dir)
 	}
 	for _, path := range owned {
 		UnregisterSpillOwner(path)

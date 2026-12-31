@@ -673,3 +673,60 @@ func TestSpillSecurity3413BenignParityMultiChunkAndCloseCleanup(t *testing.T) {
 		t.Fatalf("expected ErrSpillUnavailable after Close(), got %v", err)
 	}
 }
+
+func TestSpillSecurity3458RemoveSpillConfinedFIFOAndExports(t *testing.T) {
+	workspace := t.TempDir()
+	spillDir := OperationSpillDir(workspace, ".tool-outputs", "fifo-remove-3458")
+	if err := os.MkdirAll(spillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	regularPath := WriteSpillFile(spillDir, "tool", "ok", 1, "hello", 1024)
+	if regularPath == "" {
+		t.Fatal("WriteSpillFile failed")
+	}
+	if err := RemoveSpillFileConfined(regularPath); err != nil {
+		t.Fatalf("RemoveSpillFileConfined(regular) failed: %v", err)
+	}
+	if _, err := os.Lstat(regularPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("regular spill file was not removed: err=%v", err)
+	}
+
+	fifoPath := filepath.Join(spillDir, "tool-002-fifo.txt")
+	if createTestFIFO(t, fifoPath) {
+		done := make(chan error, 1)
+		go func() {
+			done <- RemoveSpillFileConfined(fifoPath)
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("RemoveSpillFileConfined accepted a POSIX FIFO")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("RemoveSpillFileConfined hung on POSIX FIFO")
+		}
+		if info, err := os.Lstat(fifoPath); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("FIFO was altered or deleted: info=%v err=%v", info, err)
+		}
+		if err := os.Remove(fifoPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := RemoveSpillDirConfined(spillDir); err != nil {
+		t.Fatalf("RemoveSpillDirConfined failed: %v", err)
+	}
+	if _, err := os.Lstat(spillDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("spill dir still exists after RemoveSpillDirConfined: err=%v", err)
+	}
+	// Idempotent when the session directory or ancestors no longer exist.
+	if err := RemoveSpillDirConfined(spillDir); err != nil {
+		t.Fatalf("second RemoveSpillDirConfined should return nil, got %v", err)
+	}
+	missingWS := filepath.Join(t.TempDir(), "absent-ws")
+	missingDir := OperationSpillDir(missingWS, ".tool-outputs", "absent")
+	if err := RemoveSpillDirConfined(missingDir); err != nil {
+		t.Fatalf("RemoveSpillDirConfined on absent workspace should return nil, got %v", err)
+	}
+}
