@@ -314,6 +314,211 @@ func TestAirlockIssue3502P01ToP06StrictBypassRegression(t *testing.T) {
 	}
 }
 
+func TestAirlockIssue3502R3NewlinePunctStrictBypassRegression(t *testing.T) {
+	t.Parallel()
+
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	secrets := test3502SyntheticSecrets()
+
+	joinAlt := func(parts []string, seps []string) string {
+		var b strings.Builder
+		for i, p := range parts {
+			if i > 0 {
+				b.WriteString(seps[(i-1)%len(seps)])
+			}
+			b.WriteString(p)
+		}
+		return b.String()
+	}
+
+	type blockedCase struct {
+		name    string
+		content string
+		leak    string
+	}
+	var cases []blockedCase
+
+	// Core Grok 4.7 R3 newline-wrapped punctuation separators + full structural
+	// class of ASCII whitespace + delimiter punctuation runs.
+	r3CoreSeps := []struct {
+		name string
+		sep  string
+	}{
+		{"nl_dot_nl", "\n.\n"},
+		{"nl_colon_nl", "\n:\n"},
+		{"nl_pipe_nl", "\n|\n"},
+		{"crlf_dot_crlf", "\r\n.\r\n"},
+		{"nl_dot_sp_nl", "\n. \n"},
+		{"nl_sp_dot_nl", "\n .\n"},
+	}
+	r3ClassSeps := []struct {
+		name string
+		sep  string
+	}{
+		{"nl_dash_nl", "\n-\n"},
+		{"nl_slash_nl", "\n/\n"},
+		{"nl_under_nl", "\n_\n"},
+		{"nl_comma_nl", "\n,\n"},
+		{"nl_semi_nl", "\n;\n"},
+		{"crlf_dash_crlf", "\r\n-\r\n"},
+		{"crlf_colon_crlf", "\r\n:\r\n"},
+		{"crlf_pipe_crlf", "\r\n|\r\n"},
+		{"crlf_slash_crlf", "\r\n/\r\n"},
+		{"sp_nl_dot_nl_sp", " \n.\n "},
+		{"nl_sp_dot_sp_nl", "\n . \n"},
+		{"nl_dash_dot_nl", "\n-.\n"},
+		{"nl_slash_colon_nl", "\n/:\n"},
+		{"tab_dot_nl", "\t.\n"},
+		{"nl_tab_dot_tab_nl", "\n\t.\t\n"},
+		{"sp_crlf_sp_dot_sp_crlf_sp", " \r\n . \r\n "},
+		{"cr_dot_cr", "\r.\r"},
+		{"dbl_nl_dot_dbl_nl", "\n\n.\n\n"},
+		{"nl_eq_nl", "\n=\n"},
+		{"crlf_eq_crlf", "\r\n=\r\n"},
+		{"eq_nl", "=\n"},
+		{"nl_gt_nl", "\n>\n"},
+		{"nl_lt_nl", "\n<\n"},
+		{"vt_dot_vt", "\v.\v"},
+		{"ff_dot_ff", "\f.\f"},
+	}
+
+	for _, sec := range secrets {
+		b64Std := base64.StdEncoding.EncodeToString([]byte(sec.raw))
+		b64Raw := base64.RawStdEncoding.EncodeToString([]byte(sec.raw))
+
+		// Test all 6 core Grok R3 separators across std & raw widths 3 and 4.
+		for _, w := range []int{3, 4} {
+			for _, encCase := range []struct {
+				tag string
+				b64 string
+			}{
+				{"std", b64Std},
+				{"raw", b64Raw},
+			} {
+				chunks := splitBase64Chunks3502(encCase.b64, w)
+				for _, d := range r3CoreSeps {
+					cases = append(cases, blockedCase{
+						name:    fmt.Sprintf("core_%s_w%d_%s_%s", encCase.tag, w, d.name, sec.name),
+						content: strings.Join(chunks, d.sep),
+						leak:    sec.raw,
+					})
+				}
+			}
+		}
+
+		// Test the full structural separator class on std w4 and raw w3, plus
+		// widths 2, 5, 6 (std & raw) and width 10/12 on representative seps.
+		chunks4Std := splitBase64Chunks3502(b64Std, 4)
+		chunks3Raw := splitBase64Chunks3502(b64Raw, 3)
+		for _, d := range r3ClassSeps {
+			cases = append(cases,
+				blockedCase{
+					name:    "class_std_w4_" + d.name + "_" + sec.name,
+					content: strings.Join(chunks4Std, d.sep),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "class_raw_w3_" + d.name + "_" + sec.name,
+					content: strings.Join(chunks3Raw, d.sep),
+					leak:    sec.raw,
+				},
+			)
+		}
+
+		for _, w := range []int{2, 5, 6} {
+			for _, encCase := range []struct {
+				tag string
+				b64 string
+			}{
+				{"std", b64Std},
+				{"raw", b64Raw},
+			} {
+				chunks := splitBase64Chunks3502(encCase.b64, w)
+				cases = append(cases,
+					blockedCase{
+						name:    fmt.Sprintf("width_%s_w%d_nl_dot_nl_%s", encCase.tag, w, sec.name),
+						content: strings.Join(chunks, "\n.\n"),
+						leak:    sec.raw,
+					},
+					blockedCase{
+						name:    fmt.Sprintf("width_%s_w%d_crlf_colon_crlf_%s", encCase.tag, w, sec.name),
+						content: strings.Join(chunks, "\r\n:\r\n"),
+						leak:    sec.raw,
+					},
+					blockedCase{
+						name:    fmt.Sprintf("width_%s_w%d_alt_mixed_%s", encCase.tag, w, sec.name),
+						content: joinAlt(chunks, []string{"\n.\n", "\r\n:\r\n", "\n|\n", " - ", "-/"}),
+						leak:    sec.raw,
+					},
+				)
+			}
+		}
+
+		// Wider chunks (width 10 & 12) + embedded prose/TitleCase + alternating.
+		cases = append(cases,
+			blockedCase{
+				name:    "wide_w10_nl_dot_nl_" + sec.name,
+				content: strings.Join(splitBase64Chunks3502(b64Std, 10), "\n.\n"),
+				leak:    sec.raw,
+			},
+			blockedCase{
+				name:    "alt_nl_punct_std_w4_" + sec.name,
+				content: joinAlt(chunks4Std, []string{"\n.\n", "\r\n:\r\n", "\n|\n", " - ", "-/"}),
+				leak:    sec.raw,
+			},
+			blockedCase{
+				name:    "alt_nl_punct_raw_w3_" + sec.name,
+				content: joinAlt(chunks3Raw, []string{"\n.\n", "\r\n:\r\n", "\n|\n", " - ", "-/"}),
+				leak:    sec.raw,
+			},
+			blockedCase{
+				name:    "embedded_titlecase_raw_w3_" + sec.name,
+				content: "Alpha\n.\nBeta\n.\nGamma\n.\nDelta\n.\nEpsilon\n.\n" + strings.Join(chunks3Raw, "\n.\n") + "\n.\nDone\n.\nEnd",
+				leak:    sec.raw,
+			},
+		)
+	}
+
+	// Edge cases: split '==' padding across width-3 chunks (46-byte key -> 62+2),
+	// Base64 secret containing literal '+' and '/' separated by "\n.\n", and a
+	// secret crossing the 128-token capacity-flush boundary.
+	openAI46 := "sk-" + "proj-TestFakeKey3502AlphaBetaGamma012345678"
+	openAI46B64 := base64.StdEncoding.EncodeToString([]byte(openAI46))
+	// Contains both '+' and '/' in StdEncoding ("...Pg==" / "...Pw...") alongside a high-risk secret.
+	credWithStdSyms := "a>b?c~ " + test3236SyntheticAWSKey()
+	credWithStdSymsB64 := base64.StdEncoding.EncodeToString([]byte(credWithStdSyms))
+	var boundaryPrefix strings.Builder
+	for i := 0; i < 125; i++ {
+		fmt.Fprintf(&boundaryPrefix, "Item%03d\n.\n", i)
+	}
+	awsB64 := base64.StdEncoding.EncodeToString([]byte(test3236SyntheticAWSKey()))
+	cases = append(cases,
+		blockedCase{
+			name:    "edge_split_double_eq_w3_nl_dot_nl",
+			content: strings.Join(splitBase64Chunks3502(openAI46B64, 3), "\n.\n"),
+			leak:    openAI46,
+		},
+		blockedCase{
+			name:    "edge_literal_plus_slash_in_b64_nl_dot_nl",
+			content: "note: " + strings.Join(splitBase64Chunks3502(credWithStdSymsB64, 4), "\n.\n") + " ok",
+			leak:    test3236SyntheticAWSKey(),
+		},
+		blockedCase{
+			name:    "edge_128_token_capacity_boundary_aws",
+			content: boundaryPrefix.String() + strings.Join(splitBase64Chunks3502(awsB64, 4), "\n.\n"),
+			leak:    test3236SyntheticAWSKey(),
+		},
+	)
+
+	for _, tc := range cases {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak)
+		})
+	}
+}
+
 func TestAirlockIssue3502RealRepoBenignFPRegression(t *testing.T) {
 	t.Parallel()
 
@@ -394,6 +599,14 @@ func TestAirlockIssue3502RealRepoBenignFPRegression(t *testing.T) {
 		{"benign_space_slash_prose", "docs / guides / privacy / airlock / overview"},
 		{"benign_space_under_prose", "alpha _ beta _ gamma _ delta"},
 		{"benign_inline_slash_comment", "return maxLen - prefixLen // keep within limit"},
+		{"benign_multiline_md_list_lone_dash", "Intro\n-\nFirst\n-\nSecond\n-\nThird\n-\nFourth\n-\nFifth"},
+		{"benign_multiline_md_table_lone_pipe", "Header\n|\nService\n|\nHealthy\n|\nRegion\n|\nEast\n|\nReady"},
+		{"benign_multiline_yaml_ini_lone_colon", "database\n:\nlocalhost\n:\nprimary\n:\nreplica\n:\npool\n:\nenabled"},
+		{"benign_multiline_prose_lone_period", "Alpha\n.\nBeta\n.\nGamma\n.\nDelta\n.\nEpsilon\n.\nDone"},
+		{"benign_multiline_crlf_punct", "StageOne\r\n.\r\nStageTwo\r\n:\r\nStageThree\r\n|\r\nStageFour\r\n-\r\nComplete"},
+		{"benign_multiline_yaml_block_scalar", "description: |\n  Returns active routines\n  across workspaces.\nproperties:\n  status:\n    type: string\n"},
+		{"benign_multiline_go_sql_punct", "SELECT\n  *\nFROM orders\nWHERE status\n=\nactive\nAND count\n>\n0\nAND limit\n<\n100"},
+		{"benign_multiline_sql_punct_chain", "SELECT\n.\nFROM\n:\norders\n|\nWHERE\n-\nstatus\n=\nactive\n>\n0\n<\n100"},
 	}
 
 	// Also verify real repository production files directly when running inside the repo tree.
@@ -556,6 +769,13 @@ func TestAirlockIssue3502StressTimingBudget(t *testing.T) {
 	}
 	slashBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": slash500k.String()}))
 
+	// 4b. multiline_punct_500k (500 KiB non-repeating benign multiline "\n.\n" / "\n:\n" / "\n|\n" -> 200 OK).
+	var mlPunct500k strings.Builder
+	for i := 0; mlPunct500k.Len() < 500*1024; i++ {
+		fmt.Fprintf(&mlPunct500k, "Item%04d\n.\nReady\n:\nEast%02d\n|\nNode%03d\r\n.\r\n", i%10000, i%64, i%500)
+	}
+	mlPunctBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": mlPunct500k.String()}))
+
 	type stressCase struct {
 		name      string
 		body      []byte
@@ -568,6 +788,7 @@ func TestAirlockIssue3502StressTimingBudget(t *testing.T) {
 		{"random_b64ish_words_64k_space", randSpaceBody, http.StatusForbidden, 50 * time.Millisecond},
 		{"random_b64ish_words_64k_semi", randSemiBody, http.StatusForbidden, 50 * time.Millisecond},
 		{"slash_path_500k", slashBody, http.StatusOK, 50 * time.Millisecond},
+		{"multiline_punct_500k", mlPunctBody, http.StatusOK, 50 * time.Millisecond},
 	}
 
 	// 5. Period 64 and 128 benign 500 KiB streams (space, title, comma, wrap).

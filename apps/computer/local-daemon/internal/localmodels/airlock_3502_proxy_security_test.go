@@ -260,6 +260,18 @@ func TestByokAndSSEExternalGatewayProxyIssue3502Matrix(t *testing.T) {
 				{"semi_space_dot", "; ."},
 				{"dash_space_dot", "- ."},
 				{"space_dot_under_dash", " ._-"},
+				// Grok 4.7 R3 newline-wrapped punctuation probes:
+				{"nl_dot_nl", "\n.\n"},
+				{"nl_colon_nl", "\n:\n"},
+				{"nl_pipe_nl", "\n|\n"},
+				{"crlf_dot_crlf", "\r\n.\r\n"},
+				{"nl_dot_sp_nl", "\n. \n"},
+				{"nl_sp_dot_nl", "\n .\n"},
+				{"nl_dash_nl", "\n-\n"},
+				{"nl_slash_nl", "\n/\n"},
+				{"nl_under_nl", "\n_\n"},
+				{"nl_dash_dot_nl", "\n-.\n"},
+				{"nl_tab_dot_tab_nl", "\n\t.\t\n"},
 			} {
 				blockedCases = append(blockedCases, blockedCase{
 					name: "r2_" + wCase.tag + "_" + d.name + "_" + sec.name,
@@ -268,6 +280,11 @@ func TestByokAndSSEExternalGatewayProxyIssue3502Matrix(t *testing.T) {
 				})
 			}
 			blockedCases = append(blockedCases,
+				blockedCase{
+					name: "r3_" + wCase.tag + "_alt_nl_punct_" + sec.name,
+					body: chatContent(joinAlt(wCase.chunks, []string{"\n.\n", "\r\n:\r\n", "\n|\n", " - ", "-/"})),
+					leak: sec.raw,
+				},
 				blockedCase{
 					name: "r2_" + wCase.tag + "_alt_dash_slash_" + sec.name,
 					body: chatContent(joinAlt(wCase.chunks, []string{"-", "/"})),
@@ -316,6 +333,7 @@ func TestByokAndSSEExternalGatewayProxyIssue3502Matrix(t *testing.T) {
 		{"fp_benign_csv_14k", chatContent(csv14k.String())},
 		{"fp_benign_period_prose", chatContent("foo. bar. baz. qux. The service started cleanly. Next check status.")},
 		{"fp_benign_spaced_seps", chatContent("items - active - pending; docs / guides / airlock; return maxLen - prefixLen // keep within limit")},
+		{"fp_benign_multiline_punct", chatContent("Alpha\n.\nBeta\n:\nGamma\n|\nDelta\n-\nDone\r\n.\r\nReady")},
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}

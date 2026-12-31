@@ -814,3 +814,95 @@ func probeDelimRunMixedB64Seps3502(
 	}
 	return inspected
 }
+
+// isMixedChunkBenignToken3502 classifies pure alphanumeric tokens extracted by
+// flushMixedAlnumSubstr3502 with a zero-raceread leaf fast path for ordinary
+// lowercase/TitleCase/ALL-UPPER words, base-10 numbers, and Word+Digits
+// identifiers (e.g. Ready, Item0000, East00, Node000, SELECT, v1) before
+// delegating complex shapes (CamelCase, acronyms, unit tags) to full helpers.
+func isMixedChunkBenignToken3502(tok string) bool {
+	n := len(tok)
+	if n <= 1 {
+		return true
+	}
+	if n <= 64 {
+		c0 := tok[0]
+		if c0 >= 'a' && c0 <= 'z' {
+			i := 1
+			for i < n && tok[i] >= 'a' && tok[i] <= 'z' {
+				i++
+			}
+			if i == n {
+				return true
+			}
+			if i <= 16 && n-i <= 4 && (i > 1 || n-i <= 3) {
+				allDig := true
+				for j := i; j < n; j++ {
+					if tok[j] < '0' || tok[j] > '9' {
+						allDig = false
+						break
+					}
+				}
+				if allDig {
+					return true
+				}
+			}
+		} else if c0 >= 'A' && c0 <= 'Z' {
+			if tok[1] >= 'a' && tok[1] <= 'z' {
+				i := 2
+				for i < n && tok[i] >= 'a' && tok[i] <= 'z' {
+					i++
+				}
+				if i == n {
+					return true
+				}
+				if i <= 16 && n-i <= 4 {
+					allDig := true
+					for j := i; j < n; j++ {
+						if tok[j] < '0' || tok[j] > '9' {
+							allDig = false
+							break
+						}
+					}
+					if allDig {
+						return true
+					}
+				}
+			} else if n <= 16 && tok[1] >= 'A' && tok[1] <= 'Z' {
+				allUp := true
+				for i := 2; i < n; i++ {
+					if tok[i] < 'A' || tok[i] > 'Z' {
+						allUp = false
+						break
+					}
+				}
+				if allUp {
+					return true
+				}
+			}
+		} else if c0 >= '0' && c0 <= '9' {
+			// Match pure base-10 integers and ISO-8601 day-hour chunks ("30T10")
+			// produced when splitting timestamps on '-' and ':'.
+			if n == 5 && tok[2] == 'T' &&
+				c0 <= '3' && tok[1] >= '0' && tok[1] <= '9' &&
+				tok[3] >= '0' && tok[3] <= '2' && tok[4] >= '0' && tok[4] <= '9' {
+				return true
+			}
+			allDig := true
+			for i := 1; i < n; i++ {
+				if tok[i] < '0' || tok[i] > '9' {
+					allDig = false
+					break
+				}
+			}
+			if allDig {
+				return true
+			}
+		}
+	}
+	return isSpaceSplitBenignWordOrIdent3366(tok) ||
+		isBenignStructuredAlphaWord3386(tok) ||
+		isSimpleStructuredIdentToken3378(tok) ||
+		isBenignStructuredCSVToken3502(tok) ||
+		isBenignAcronymLowerPascal3502(tok)
+}

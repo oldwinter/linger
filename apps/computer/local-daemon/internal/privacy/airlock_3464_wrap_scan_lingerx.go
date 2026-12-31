@@ -392,6 +392,20 @@ func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bo
 		}
 		tokLen := i - start
 		if tokLen >= 5 || (i+2 < n && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/') {
+			// Ultra-fast skip for short 5..11-byte non-URL atoms (including
+			// TitleCase/uppercase words like Item0000, Ready, East00, Node000)
+			// that cannot match known prefixes (>=15B), dot/camel (>=12B),
+			// high-entropy (>=minEntropyLen), Bearer/Basic, or cred fields.
+			if tokLen >= 5 && tokLen < 12 && (!enableHighEntropy || tokLen < minEntropyLen) && !(i+2 < n && input[i] == ':') {
+				c0 := input[start] | 0x20
+				last := input[i-1] | 0x20
+				maybeBearer := (tokLen == 5 || tokLen == 6) && c0 == 'b'
+				maybeCredField := tokLen >= 6 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') &&
+					!(i < n && (input[i] == '\n' || input[i] == '\r'))
+				if !maybeBearer && !maybeCredField {
+					continue
+				}
+			}
 			// Ultra-fast skip for pure lowercase/digit/underscore non-URL atoms
 			// (such as config_section_key_00001, enabled, and short dotted
 			// filenames like item_0000.json) directly on immutable string bytes

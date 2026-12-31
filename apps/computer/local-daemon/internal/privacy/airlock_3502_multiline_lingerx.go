@@ -5,6 +5,23 @@ import (
 	"strings"
 )
 
+func isPlainShortAlnumLine3502(line string, allowBlankLines bool) bool {
+	n := len(line)
+	maxLen := 15
+	if allowBlankLines {
+		maxLen = 7
+	}
+	if n == 0 || n > maxLen {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if mixedChunkByteClass3502[line[i]] != mcAlnum3502 {
+			return false
+		}
+	}
+	return true
+}
+
 func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) bool {
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	var run []string
@@ -236,7 +253,7 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 		lineStart := start
 		var line string
 		line, start = nextLineBreak3432(raw, start, hasCR)
-		if !tableTracker.active && isPlainShortAlnumLine3445(line) {
+		if !tableTracker.active && isPlainShortAlnumLine3502(line, allowBlankLines) {
 			flushSameUnwrappedTail()
 			if len(run) > 0 && runHasPrefix {
 				flushRun()
@@ -246,7 +263,7 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 			}
 			run = append(run, line)
 			runBytes += len(line)
-			if len(run) == 16 && start <= len(raw) && raw[lineStart:start] != "" {
+			if len(run) == 16 && len(line) <= 4 && start <= len(raw) && raw[lineStart:start] != "" {
 				pat := raw[lineStart:start]
 				if reps, nextPos := countRepeatingShortLine3445(raw, pat, start); reps >= 64 {
 					logicalTotal := runBytes + reps*len(line)
@@ -267,6 +284,14 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 				}
 			}
 			continue
+		}
+		if !tableTracker.active && !runHasPrefix && len(line) == 1 {
+			switch line[0] {
+			case '.', ':', '|', ',', ';', '=', '!', '?', '<', '>', '~', '@', '$', '&', '^', '\\':
+				flushSameUnwrappedTail()
+				flushRun()
+				continue
+			}
 		}
 		if tableTracker.active && tableTracker.mode == 1 && isASCIIGridBorderLine3502(line) {
 			continue
@@ -330,7 +355,9 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 		}
 		trimmed, lineHasPrefix := stripMultilinePrefix3432(line, len(run) > 0 && runHasPrefix)
 		if trimmed == "" {
-			sawBlank = true
+			if !lineHasPrefix || runHasPrefix {
+				sawBlank = true
+			}
 			if allowBlankLines && len(run) > 0 && (!lineHasPrefix || runHasPrefix) {
 				bridgedBlank = true
 				continue
