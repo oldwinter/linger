@@ -118,23 +118,21 @@ export function useRoomChatConversationState({
     pages: onboarding.pages,
   });
   const firstMessageId = orderedMessages[0]?.id;
+  const memoryOnly =
+    room.memory_excluded === true || room.side_chat_kind === "btw";
   const draftScope = useMemo(
     () => ({
       accountId: identity.account.id,
       roomId,
       tenantId,
-      memoryOnly:
-        room.memory_excluded === true || room.side_chat_kind === "btw",
+      memoryOnly,
     }),
-    [
-      identity.account.id,
-      roomId,
-      tenantId,
-      room.memory_excluded,
-      room.side_chat_kind,
-    ],
+    [identity.account.id, memoryOnly, roomId, tenantId],
   );
-  const initialDraft = readRoomComposerDraft(draftScope);
+  const initialDraft = useMemo(
+    () => readRoomComposerDraft(draftScope),
+    [draftScope],
+  );
   const currentActorId = identity.actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
