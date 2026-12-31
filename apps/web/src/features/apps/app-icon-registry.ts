@@ -89,11 +89,14 @@ export function externalAppLogoUrl(
   appKey?: string | null,
   catalogLogoUrl?: string | null,
 ): string | undefined {
-  const explicit = catalogLogoUrl?.trim();
+  const explicit =
+    typeof catalogLogoUrl === "string" ? catalogLogoUrl.trim() : "";
   if (explicit) return explicit;
-  if (!appKey) return undefined;
+  if (typeof appKey !== "string" || !appKey) return undefined;
   if (appKey === "composio") return COMPOSIO_LOGO_URL;
-  const slug = COMPOSIO_TOOLKIT_SLUGS[appKey];
+  const slug = Object.hasOwn(COMPOSIO_TOOLKIT_SLUGS, appKey)
+    ? COMPOSIO_TOOLKIT_SLUGS[appKey]
+    : undefined;
   return slug ? `${COMPOSIO_LOGO_BASE}${slug}` : undefined;
 }
 
@@ -101,11 +104,13 @@ export function externalAppLogoUrl(
 export function externalAppFallbackIcon(
   appKey?: string | null,
 ): IconSvgElement | undefined {
-  if (!appKey) return undefined;
-  return APP_FALLBACK_ICONS[appKey];
+  if (typeof appKey !== "string" || !appKey) return undefined;
+  return Object.hasOwn(APP_FALLBACK_ICONS, appKey)
+    ? APP_FALLBACK_ICONS[appKey]
+    : undefined;
 }
 
 /** Whether the brand's remote SVG is drawn in dark ink and needs light backing on dark surfaces. */
 export function isDarkInkBrandLogo(appKey?: string | null): boolean {
-  return Boolean(appKey && DARK_INK_BRAND_KEYS.has(appKey));
+  return typeof appKey === "string" && DARK_INK_BRAND_KEYS.has(appKey);
 }

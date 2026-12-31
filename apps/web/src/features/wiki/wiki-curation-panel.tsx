@@ -84,7 +84,7 @@ function WikiCurationPanelContent({
       seqRef.current += 1;
     };
   }, [scopeKey]);
-  const display = useWikiDisplayState(tenantId);
+  const display = useWikiDisplayState(tenantId, { singleFlight: true });
   const annotations = useWikiPageAnnotations(tenantId, pageKey);
   const visibleAnnotations = annotations.items.filter(
     (item): item is TeamHubWikiPageAnnotation =>
@@ -119,9 +119,24 @@ function WikiCurationPanelContent({
 
   const pageState = display.decisions[pageKey];
   const hidden = isWikiPageHidden(display.decisions, pageKey);
+  const visibleError =
+    actionError ??
+    (display.mutationError
+      ? safeCurationError(display.mutationError, t(m.updatePaused))
+      : null);
+
+  function runDisplayAction(action: () => void) {
+    setActionError(null);
+    try {
+      action();
+    } catch (error) {
+      setActionError(safeCurationError(error, t(m.updatePaused)));
+    }
+  }
 
   function openCreate(kind: TeamHubWikiPageAnnotationKind) {
     seqRef.current += 1;
+    display.resetError();
     setActionError(null);
     setTargetSection("");
     setContent("");
@@ -130,6 +145,7 @@ function WikiCurationPanelContent({
 
   function openEdit(annotation: TeamHubWikiPageAnnotation) {
     seqRef.current += 1;
+    display.resetError();
     setActionError(null);
     setTargetSection(
       typeof annotation.target_section === "string"
@@ -144,6 +160,7 @@ function WikiCurationPanelContent({
 
   function closeComposer() {
     seqRef.current += 1;
+    display.resetError();
     setActionError(null);
     setComposer(null);
     setTargetSection("");
@@ -325,7 +342,9 @@ function WikiCurationPanelContent({
               {hidden ? (
                 <Button
                   disabled={!display.ready || display.pending}
-                  onClick={() => display.restore(pageKey)}
+                  onClick={() =>
+                    runDisplayAction(() => display.restore(pageKey))
+                  }
                   size="compact"
                   tone="secondary"
                 >
@@ -337,7 +356,9 @@ function WikiCurationPanelContent({
                   <Button
                     data-voice-risk="never"
                     disabled={!display.ready || display.pending}
-                    onClick={() => display.decide(pageKey, "hidden")}
+                    onClick={() =>
+                      runDisplayAction(() => display.decide(pageKey, "hidden"))
+                    }
                     size="compact"
                     tone="ghost"
                   >
@@ -347,7 +368,11 @@ function WikiCurationPanelContent({
                   <Button
                     data-voice-risk="never"
                     disabled={!display.ready || display.pending}
-                    onClick={() => display.decide(pageKey, "archived")}
+                    onClick={() =>
+                      runDisplayAction(() =>
+                        display.decide(pageKey, "archived"),
+                      )
+                    }
                     size="compact"
                     tone="ghost"
                   >
@@ -358,9 +383,9 @@ function WikiCurationPanelContent({
             </span>
           </div>
 
-          {actionError ? (
+          {visibleError ? (
             <p className="text-xs text-app-danger" role="alert">
-              {actionError}
+              {visibleError}
             </p>
           ) : null}
 
@@ -542,11 +567,8 @@ function WikiCurationPanelContent({
 
 function safeCurationError(error: unknown, fallback: string): string {
   if (
-    error instanceof TypeError ||
-    error instanceof ReferenceError ||
-    error instanceof SyntaxError ||
-    error instanceof RangeError ||
-    error instanceof URIError
+    error instanceof Error &&
+    /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/.test(error.name)
   ) {
     return fallback;
   }

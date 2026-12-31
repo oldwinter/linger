@@ -18,7 +18,6 @@ import { SegmentedTabs } from "@/components/ui/segmented-tabs";
 import { AppLogo } from "@/features/apps/app-logo";
 import { connectorMessages } from "@/features/apps/connectors.messages";
 import { writeClipboardText } from "@/lib/clipboard";
-import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 import { connectionAuthorizationError } from "@/features/apps/authorization-error";
 import {
   activeExternalConnections,
@@ -53,6 +52,14 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import {
+  connectionSources,
+  invokeLocked,
+  parseCreatedConnection,
+  safeDialogError,
+  validConnections,
+  validProfileApps,
+} from "./account-more-dialog-guards";
 import { accountSettingsMessages } from "./account-settings.messages";
 import {
   PROFILE_FILE_ACCEPT,
@@ -284,8 +291,11 @@ export function AccountMoreDialog({
     profileSourcePolicy(flowConnection.provider).selection !== "fixed"
       ? flowConnection
       : selectionConnection;
-  const displayError =
-    pendingAuthError || (error ? safeDialogError(error, actionFallback) : "");
+  const displayError = pendingAuthError
+    ? safeDialogError(pendingAuthError, actionFallback)
+    : error
+      ? safeDialogError(error, actionFallback)
+      : "";
 
   useEffect(() => {
     if (
@@ -316,10 +326,10 @@ export function AccountMoreDialog({
     if (!startWith || startedWith.current || !apps.data || !connections.data)
       return;
     startedWith.current = true;
-    const app = objectEntries(apps.data.apps).find(
+    const app = validProfileApps(apps.data.apps).find(
       (item) => item.key === startWith,
     );
-    const own = objectEntries(connections.data.connections).filter(
+    const own = validConnections(connections.data.connections).filter(
       (connection) => connection.provider === startWith,
     );
     if (
@@ -1008,81 +1018,3 @@ function AppConnectRow(props: {
     </div>
   );
 }
-
-function invokeLocked(
-  lock: { current: boolean },
-  run: () => void,
-  onErr: (err: unknown) => void,
-) {
-  if (lock.current) return;
-  lock.current = true;
-  try {
-    run();
-  } catch (err) {
-    lock.current = false;
-    onErr(err);
-  }
-}
-
-function parseCreatedConnection(value: unknown) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const { id, connect_url: url, status } = value as Record<string, unknown>;
-  if (
-    typeof id !== "string" ||
-    !id.trim() ||
-    (url != null && typeof url !== "string")
-  )
-    return null;
-  const connectUrl = typeof url === "string" ? url.trim() : "";
-  return connectUrl || status === "active" ? { connectUrl, id } : null;
-}
-
-const isRuntimeErr = (e: unknown) =>
-  e instanceof Error &&
-  /^(?:Type|Reference|Syntax|Range|URI)Error$/.test(e.name);
-const safeDialogError = (err: unknown, fallback: string) => {
-  const raw =
-    typeof err === "string"
-      ? err
-      : err instanceof Error && !isRuntimeErr(err)
-        ? err.message
-        : "";
-  const msg = raw.trim();
-  return msg && !hasUnsafeErrorDetail(msg) ? msg : fallback;
-};
-
-const validConnections = (entries?: readonly TeamHubExternalConnection[]) =>
-  objectEntries(entries).filter(
-    (c) =>
-      typeof c.id === "string" &&
-      typeof c.provider === "string" &&
-      typeof c.status === "string",
-  );
-
-const validProfileApps = (entries?: readonly TeamHubExternalApp[]) =>
-  objectEntries(entries).filter(
-    (app) =>
-      Array.isArray(app.capabilities) &&
-      app.capabilities.includes("personal_wiki_import") &&
-      typeof app.key === "string" &&
-      typeof app.display_name === "string" &&
-      profileSourcePolicy(app.key).selection !== "unsupported",
-  );
-
-const objectEntries = <T,>(entries?: readonly T[] | null): T[] =>
-  Array.isArray(entries)
-    ? entries.filter(
-        (e): e is T => Boolean(e) && typeof e === "object" && !Array.isArray(e),
-      )
-    : [];
-
-const connectionSources = (
-  connection: TeamHubExternalConnection,
-  selected: TeamHubPersonalProfileSourceSelection[],
-): TeamHubPersonalProfileGenerationSourceInput[] => [
-  {
-    kind: "connection",
-    connection_id: connection.id,
-    ...(selected.length ? { selections: selected } : {}),
-  },
-];

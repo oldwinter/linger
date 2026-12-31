@@ -3,6 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubExternalConnection } from "@/features/teamhub/teamhub-types";
 
 import {
+  externalAppFallbackIcon,
+  externalAppLogoUrl,
+  isDarkInkBrandLogo,
+} from "./app-icon-registry";
+import {
   accountIdentityText,
   activeExternalConnections,
   connectLinkOpen,
@@ -181,6 +186,33 @@ describe("accountIdentityText", () => {
       "me@example.com",
     );
     expect(accountIdentityText("outlook", "")).toBeUndefined();
+    expect(accountIdentityText("outlook", "   ")).toBeUndefined();
     expect(accountIdentityText("outlook", undefined)).toBeUndefined();
+    expect(accountIdentityText("gmail", null)).toBeUndefined();
+    expect(
+      accountIdentityText("notion", { bad: true } as unknown as string),
+    ).toBeUndefined();
+    expect(
+      accountIdentityText("gmail", 123 as unknown as string),
+    ).toBeUndefined();
+  });
+});
+
+describe("app-icon-registry malformed input guards", () => {
+  it("ignores non-string catalogLogoUrl and appKey values without throwing", () => {
+    expect(externalAppLogoUrl("notion", 123 as unknown as string)).toBe(
+      "https://logos.composio.dev/api/notion",
+    );
+    expect(
+      externalAppLogoUrl("notion", { bad: true } as unknown as string),
+    ).toBe("https://logos.composio.dev/api/notion");
+    expect(
+      externalAppLogoUrl(123 as unknown as string, 456 as unknown as string),
+    ).toBeUndefined();
+    expect(externalAppLogoUrl("toString", undefined)).toBeUndefined();
+    expect(externalAppFallbackIcon("toString")).toBeUndefined();
+    expect(externalAppFallbackIcon(123 as unknown as string)).toBeUndefined();
+    expect(isDarkInkBrandLogo(123 as unknown as string)).toBe(false);
+    expect(isDarkInkBrandLogo("github")).toBe(true);
   });
 });

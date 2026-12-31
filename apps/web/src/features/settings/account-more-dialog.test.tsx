@@ -471,6 +471,62 @@ describe("AccountMoreDialog", () => {
     } as never);
     await waitFor(() => expect(generateSpy).toHaveBeenCalledTimes(1));
   });
+
+  it("renders cleanly without crashing when logo_url is numeric and identity_label is an object", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const catalog = await runtime.client.listExternalApps();
+    const template = (await runtime.client.listExternalConnections())
+      .connections[0]!;
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...catalog,
+      apps: catalog.apps.map((app) =>
+        app.key === "notion"
+          ? { ...app, logo_url: 123 as unknown as string }
+          : app.key === "gmail"
+            ? { ...app, logo_url: { bad: true } as unknown as string }
+            : app,
+      ),
+    });
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [
+        {
+          ...template,
+          id: "conn-notion-malformed",
+          identity_label: { bad: true } as unknown as string,
+          provider: "notion",
+          status: "active",
+        },
+        {
+          ...template,
+          id: "conn-notion-failed",
+          identity_label: 999 as unknown as string,
+          provider: "notion",
+          status: "failed",
+        },
+      ],
+    });
+    vi.spyOn(runtime.client, "listNotionResources").mockResolvedValue(
+      {} as never,
+    );
+
+    renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(await within(dialog).findByText("Notion")).toBeVisible();
+    expect(within(dialog).getByText("Connected: account")).toBeVisible();
+
+    // Enter Notion selection step with malformed identity_label and 200 OK {} resources response.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Choose Notion" }),
+    );
+    expect(await within(dialog).findByText("Connected account")).toBeVisible();
+    expect(
+      await within(dialog).findByText(
+        "Share pages or databases with the Notion integration first.",
+      ),
+    ).toBeVisible();
+  });
 });
 
 function installDesktopOAuth() {

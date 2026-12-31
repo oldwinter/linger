@@ -508,4 +508,181 @@ describe("WikiCurationPanel", () => {
       await screen.findByText("1 pending Agent proposal for this page"),
     ).toBeVisible();
   });
+
+  it("blocks same-tick Hide + Archive concurrent PUTs, sanitizes ENOENT/null failures, and unlocks for retry", async () => {
+    await setLanguage("en");
+    const runtime = createTestTeamHubRuntime();
+    let putCalls = 0;
+    let releaseFirst!: () => void;
+    let mode: "enoent" | "null" | "ok" = "enoent";
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-wiki/display-states",
+      async ({ body }) => {
+        putCalls += 1;
+        if (putCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        if (mode === "enoent") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "STORAGE_UNAVAILABLE",
+                message: "ENOENT: open /var/run/secret.sock",
+              },
+            }),
+            {
+              headers: { "Content-Type": "application/json" },
+              status: 500,
+            },
+          );
+        }
+        if (mode === "null") {
+          return new Response("null", {
+            headers: { "Content-Type": "application/json" },
+            status: 200,
+          });
+        }
+        const updates = (
+          body as { updates: Array<{ page_key: string; state?: string }> }
+        ).updates;
+        return {
+          states: updates
+            .filter((u) => u.state)
+            .map((u) => ({
+              page_key: u.page_key,
+              state: u.state,
+              updated_at: "2026-12-30T10:00:00Z",
+            })),
+        };
+      },
+    );
+
+    renderPanel(runtime);
+    const hideBtn = await screen.findByRole("button", {
+      name: translate(m.hide),
+    });
+    const archiveBtn = screen.getByRole("button", {
+      name: translate(m.archive),
+    });
+    await waitFor(() => expect(hideBtn).toBeEnabled());
+
+    // Same-tick Hide + Archive must issue strictly 1 PUT.
+    fireEvent.click(hideBtn);
+    fireEvent.click(archiveBtn);
+    await waitFor(() => expect(putCalls).toBe(1));
+    releaseFirst();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(translate(m.updatePaused));
+    expect(alert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+    expect(putCalls).toBe(1);
+
+    // Retry with 200 OK null -> fails closed cleanly and unlocks.
+    mode = "null";
+    const archiveAfterRollback = await screen.findByRole("button", {
+      name: translate(m.archive),
+    });
+    await waitFor(() => expect(archiveAfterRollback).toBeEnabled());
+    fireEvent.click(archiveAfterRollback);
+    await waitFor(() => expect(putCalls).toBe(2));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(m.updatePaused),
+    );
+
+    // Retry with valid response succeeds cleanly; double-click Restore fires strictly 1 PUT.
+    mode = "ok";
+    const archiveForSuccess = await screen.findByRole("button", {
+      name: translate(m.archive),
+    });
+    await waitFor(() => expect(archiveForSuccess).toBeEnabled());
+    fireEvent.click(archiveForSuccess);
+    expect(await screen.findByText(translate(m.archivedBadge))).toBeVisible();
+    expect(putCalls).toBe(3);
+
+    const restoreBtn = await screen.findByRole("button", {
+      name: translate(m.restore),
+    });
+    await waitFor(() => expect(restoreBtn).toBeEnabled());
+    fireEvent.click(restoreBtn);
+    fireEvent.click(restoreBtn);
+    await waitFor(() =>
+      expect(screen.queryByText(translate(m.archivedBadge))).toBeNull(),
+    );
+    expect(putCalls).toBe(4);
+  });
+
+  it("blocks concurrent Hide + Archive across sibling mounted panels sharing one QueryClient", async () => {
+    await setLanguage("en");
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    let putCalls = 0;
+    let releaseFirst!: () => void;
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-wiki/display-states",
+      async ({ body }) => {
+        putCalls += 1;
+        if (putCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        const updates = (
+          body as { updates: Array<{ page_key: string; state?: string }> }
+        ).updates;
+        return {
+          states: updates
+            .filter((u) => u.state)
+            .map((u) => ({
+              page_key: u.page_key,
+              state: u.state,
+              updated_at: "2026-12-30T10:00:00Z",
+            })),
+        };
+      },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiCurationPanel
+            pageKey="projects/lingerx"
+            tenantId="tenant-northstar"
+          />
+          <WikiCurationPanel
+            pageKey="projects/lingerx"
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const hideButtons = await screen.findAllByRole("button", {
+      name: translate(m.hide),
+    });
+    const archiveButtons = screen.getAllByRole("button", {
+      name: translate(m.archive),
+    });
+    await waitFor(() => expect(hideButtons[0]).toBeEnabled());
+
+    // Click Hide in instance 1 and Archive in instance 2 in the exact same tick.
+    fireEvent.click(hideButtons[0]!);
+    fireEvent.click(archiveButtons[1]!);
+    await waitFor(() => expect(putCalls).toBe(1));
+    releaseFirst();
+
+    await waitFor(() =>
+      expect(screen.getAllByText(translate(m.hiddenBadge))).toHaveLength(2),
+    );
+    expect(putCalls).toBe(1);
+  });
 });

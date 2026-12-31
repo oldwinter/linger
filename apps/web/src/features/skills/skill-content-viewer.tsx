@@ -47,6 +47,11 @@ import {
   skillManifestContentQueryOptions,
   uploadAgentSkillPackage,
 } from "./skills-queries";
+import {
+  isPlainObject,
+  nonEmptyString,
+  safeSkillError,
+} from "./skills-settings-resilience";
 import { skillsMessages as m } from "./skills.messages";
 
 const SkillRehearsal = lazy(() => import("./rehearsal/skill-rehearsal"));
@@ -303,22 +308,35 @@ function ScopedSkillContentViewer({
           file,
           idempotencyKey,
         );
+        const version =
+          isPlainObject(binding) && isPlainObject(binding.skill)
+            ? nonEmptyString(binding.skill.manifest_version)
+            : undefined;
+        if (!version) {
+          throw new Error(t(m.bindingActionFailed));
+        }
         await invalidateSkillQueries(queryClient, tenantId);
         return {
           binding,
           manifest: undefined as TeamHubSkillManifest | undefined,
-          version: binding.skill.manifest_version,
+          version,
         };
       }
       const manifest = await publishSkillManifest(client, tenantId, file, {
         idempotencyKey,
         skillId,
       });
+      const version = isPlainObject(manifest)
+        ? nonEmptyString(manifest.manifest_version)
+        : undefined;
+      if (!version) {
+        throw new Error(t(m.bindingActionFailed));
+      }
       await invalidateSkillQueries(queryClient, tenantId);
       return {
         binding: undefined as TeamHubAgentSkillBinding | undefined,
         manifest,
-        version: manifest.manifest_version,
+        version,
       };
     },
     onSuccess: ({ binding, manifest, version }, variables) => {
@@ -347,9 +365,7 @@ function ScopedSkillContentViewer({
       ) {
         return;
       }
-      setEditError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      setEditError(safeSkillError(error, t(m.bindingActionFailed)));
     },
     onSettled: (_data, _error, variables) => {
       if (activeAttemptRef.current === variables.attemptId) {
@@ -423,7 +439,7 @@ function ScopedSkillContentViewer({
     );
   }
 
-  if (contentQuery.isError || !contentQuery.data) {
+  if (contentQuery.isError || !isPlainObject(contentQuery.data)) {
     return (
       <div className="flex items-center justify-between gap-2 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3 py-2 text-xs text-app-danger">
         <span>{t(m.loadContentFailed)}</span>
@@ -440,6 +456,8 @@ function ScopedSkillContentViewer({
   }
 
   const content = contentQuery.data;
+  const shownManifestVersion =
+    nonEmptyString(content.manifest_version) ?? manifestVersion;
   const skillMd = typeof content.skill_md === "string" ? content.skill_md : "";
   const files = Array.isArray(content.files)
     ? content.files.filter((file): file is NonNullable<typeof file> =>
@@ -528,7 +546,7 @@ function ScopedSkillContentViewer({
             <Icon className="text-app-muted" icon={FileCodeIcon} size={14} />
             <span>SKILL.md</span>
             <span className="font-mono text-[11px] font-normal tabular-nums text-app-muted">
-              v{content.manifest_version}
+              v{shownManifestVersion}
             </span>
           </div>
           {!editing ? (
@@ -753,12 +771,17 @@ function ScopedSkillContentViewer({
             save={(assets) => handlePublish({ assets, nextMarkdown: skillMd })}
             error={editError}
             restored={(manifest, binding) => {
-              setBanner({
-                kind: "restored",
-                version: manifest.manifest_version,
-              });
+              const version = isPlainObject(manifest)
+                ? nonEmptyString(manifest.manifest_version)
+                : undefined;
+              if (version) {
+                setBanner({
+                  kind: "restored",
+                  version,
+                });
+              }
               if (binding) onPublished?.(binding);
-              else onManifestPublished?.(manifest);
+              else if (isPlainObject(manifest)) onManifestPublished?.(manifest);
             }}
           />
         )}
