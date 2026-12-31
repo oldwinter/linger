@@ -181,7 +181,7 @@ WHERE owner_actor.id = $1
       FROM public.enterprise_memberships em
       WHERE em.tenant_id = owner_actor.tenant_id
         AND em.actor_id = owner_actor.id
-        AND em.status <> 'active'
+        AND em.status NOT IN ('active', 'invited')
   )
   AND NOT EXISTS (
       SELECT 1
@@ -189,7 +189,7 @@ WHERE owner_actor.id = $1
       WHERE em.tenant_id = owner_actor.tenant_id
         AND owner_actor.account_id IS NOT NULL
         AND em.account_id = owner_actor.account_id
-        AND em.status <> 'active'
+        AND em.status NOT IN ('active', 'invited')
   )`
 
 func verifyActiveHumanOwner(ctx context.Context, q activeHumanOwnerQuerier, tenantID, ownerActorID string) error {

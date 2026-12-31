@@ -86,6 +86,60 @@ func (f *templatesPGFixture) decisionCount(t *testing.T, tenantID string) int {
 	return n
 }
 
+func (f *templatesPGFixture) seedCaptureAndSummaryConfig(t *testing.T, actor hidePGActorFixture, captureID, templateID string) {
+	t.Helper()
+	ctx := t.Context()
+	vsID := "vs_" + captureID
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO voice_sessions (id, tenant_id, room_id, created_by_actor_id, status, purpose, provider_room_name, participant_identity, closed_at)
+		VALUES ($1, $2, $3, $4, 'closed', 'hardware_control', $5, $6, now())
+	`, vsID, actor.tenantID, actor.roomID, actor.humanActorID, "vroom-"+captureID, "vp-"+captureID); err != nil {
+		t.Fatalf("insert voice_session %s: %v", vsID, err)
+	}
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO capture_sessions (
+			id, tenant_id, room_id, created_by_actor_id, status, voice_session_id,
+			requested_transcript_start_offset_ms, transcript_start_offset_ms, transcript_end_offset_ms
+		) VALUES ($1, $2, $3, $4, 'finalized', $5, 0, 0, 60000)
+	`, captureID, actor.tenantID, actor.roomID, actor.humanActorID, vsID); err != nil {
+		t.Fatalf("insert capture_session %s: %v", captureID, err)
+	}
+	if templateID != "" {
+		if _, err := f.pool.Exec(ctx, `
+			INSERT INTO public.meeting_summary_configs (tenant_id, owner_actor_id, capture_session_id, template_id, length_mode)
+			VALUES ($1, $2, $3, $4, 'concise')
+		`, actor.tenantID, actor.humanActorID, captureID, templateID); err != nil {
+			t.Fatalf("insert meeting_summary_configs %s: %v", captureID, err)
+		}
+	}
+}
+
+func (f *templatesPGFixture) summaryConfigTemplateID(t *testing.T, actor hidePGActorFixture, captureID string) *string {
+	t.Helper()
+	var tplID *string
+	if err := f.pool.QueryRow(t.Context(), `
+		SELECT template_id
+		FROM public.meeting_summary_configs
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND capture_session_id = $3
+	`, actor.tenantID, actor.humanActorID, captureID).Scan(&tplID); err != nil {
+		t.Fatalf("read meeting_summary_configs %s: %v", captureID, err)
+	}
+	return tplID
+}
+
+func (f *templatesPGFixture) readDecisionStatusAndResult(t *testing.T, decisionID string) (string, string) {
+	t.Helper()
+	var status, resultText string
+	if err := f.pool.QueryRow(t.Context(), `
+		SELECT status, COALESCE(result::text, '')
+		FROM decisions
+		WHERE id = $1
+	`, decisionID).Scan(&status, &resultText); err != nil {
+		t.Fatalf("read decision %s: %v", decisionID, err)
+	}
+	return status, resultText
+}
+
 func TestAgentMeetingTemplatesPreferencesPostgresEndToEndLifecycle(t *testing.T) {
 	t.Parallel()
 
@@ -267,11 +321,12 @@ func TestAgentMeetingTemplatesPreferencesPostgresEndToEndLifecycle(t *testing.T)
 	wSerDelGone := doAgentMeetingRequest(f.handler, http.MethodDelete, seriesPath, "th_agent_tpl_pg_a1", `{}`, nil)
 	assertHideAgentError(t, wSerDelGone.Code, wSerDelGone.Header(), wSerDelGone.Body.String(), http.StatusNotFound, "not_found", "series already deleted")
 
-	// Re-create series default pointing at Alice's custom template so Tier C delete proves cascade cleanup!
+	// Re-create series default AND attach a per-meeting summary config referencing Alice's custom template so Tier C delete proves full cascade preview + cleanup!
 	wSerRe := doAgentMeetingRequest(f.handler, http.MethodPut, seriesPath, "th_agent_tpl_pg_a1", `{"template_id":"`+created.Id+`"}`, nil)
 	if wSerRe.Code != http.StatusOK {
 		t.Fatalf("series re-create = %d body=%s", wSerRe.Code, wSerRe.Body.String())
 	}
+	f.seedCaptureAndSummaryConfig(t, f.actor1, "cap_pg_tpl_e2e_1", created.Id)
 
 	// 8. Tier C DELETE /templates/{id}: dry-run preview -> confirmation card -> Sponsor approval -> cascade cleanup!
 	wDelDry := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+created.Id, "th_agent_tpl_pg_a1", `{"dry_run":true}`, nil)
@@ -282,7 +337,7 @@ func TestAgentMeetingTemplatesPreferencesPostgresEndToEndLifecycle(t *testing.T)
 	if err := json.Unmarshal(wDelDry.Body.Bytes(), &delPlan); err != nil {
 		t.Fatal(err)
 	}
-	if !delPlan.RequiresConfirmation || delPlan.AffectedCount != 3 || f.decisionCount(t, f.actor1.tenantID) != 0 {
+	if !delPlan.RequiresConfirmation || delPlan.AffectedCount != 4 || !strings.Contains(delPlan.FrozenDiff.Summary, "resets 1 summary config(s)") || f.decisionCount(t, f.actor1.tenantID) != 0 {
 		t.Fatalf("unexpected delete dry-run plan=%+v decisions=%d", delPlan, f.decisionCount(t, f.actor1.tenantID))
 	}
 
@@ -306,7 +361,25 @@ func TestAgentMeetingTemplatesPreferencesPostgresEndToEndLifecycle(t *testing.T)
 		t.Fatalf("RunDecision: %v", err)
 	}
 
-	// Verify template deleted, preferences reset default_template_id to "auto", and series default cascaded away.
+	// Verify template deleted, preferences reset default_template_id to "auto", series default cascaded away, summary_config reset to NULL, and decision result reports exact cascade counts.
+	decStatus, decResult := f.readDecisionStatusAndResult(t, receipt.ApprovalRequestID)
+	var parsedDecResult struct {
+		Data struct {
+			Deleted               bool `json:"deleted"`
+			DefaultReset          bool `json:"default_reset"`
+			SeriesDefaultsRemoved int  `json:"series_defaults_removed"`
+			SummaryConfigsReset   int  `json:"summary_configs_reset"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(decResult), &parsedDecResult); err != nil {
+		t.Fatalf("decode decision result %q: %v", decResult, err)
+	}
+	if decStatus != "succeeded" || !parsedDecResult.Data.Deleted || !parsedDecResult.Data.DefaultReset || parsedDecResult.Data.SeriesDefaultsRemoved != 1 || parsedDecResult.Data.SummaryConfigsReset != 1 {
+		t.Fatalf("unexpected decision status=%q parsed=%+v raw=%s", decStatus, parsedDecResult, decResult)
+	}
+	if gotTpl := f.summaryConfigTemplateID(t, f.actor1, "cap_pg_tpl_e2e_1"); gotTpl != nil {
+		t.Fatalf("expected meeting_summary_configs.template_id = NULL after delete, got %q", *gotTpl)
+	}
 	wAfterList := doAgentMeetingRequest(f.handler, http.MethodGet, "/api/agent/v1/meetings/templates", "th_agent_tpl_pg_a1", "", nil)
 	var afterList teamhubagentapi.AgentMeetingSummaryTemplateListResponse
 	if err := json.Unmarshal(wAfterList.Body.Bytes(), &afterList); err != nil {
@@ -369,7 +442,7 @@ func TestAgentMeetingTemplatesPostgresIsolationEnterpriseTOCTOUAndReplay3226(t *
 		}
 	}
 
-	// 2. Enterprise membership suspension & offboarding blocks reads, writes, AND approved Tier C deletion.
+	// 2. Enterprise membership lifecycle parity: active & invited ALLOWED (matching /v0/*), suspended & offboarded DENIED (403 + approval execution fail-closed).
 	orgID := "org_tpl_sec_1"
 	memID := "em_tpl_sec_a1"
 	if _, err := f.pool.Exec(ctx, `INSERT INTO enterprise_organizations (id, tenant_id, slug, display_name, status) VALUES ($1, $2, 'org-tpl-sec', 'Org Tpl Sec', 'active')`, orgID, f.actor1.tenantID); err != nil {
@@ -379,7 +452,29 @@ func TestAgentMeetingTemplatesPostgresIsolationEnterpriseTOCTOUAndReplay3226(t *
 		memID, orgID, f.actor1.tenantID, f.actor1.accountID, f.actor1.humanActorID); err != nil {
 		t.Fatal(err)
 	}
-	// Open a Tier C delete card while Alice is active, then suspend/offboard Alice before execution.
+	// Verify 'invited' enterprise members retain full parity with /v0/* across reads and writes.
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status = 'invited' WHERE id = $1`, memID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/agent/v1/meetings/preferences", ""},
+		{http.MethodGet, "/api/agent/v1/meetings/templates", ""},
+		{http.MethodPut, "/api/agent/v1/meetings/preferences", `{"auto_summarize_meetings":true}`},
+		{http.MethodPatch, "/api/agent/v1/meetings/templates/" + tplIso.Id, `{"name_en":"Invited Member Edit"}`},
+	} {
+		w := doAgentMeetingRequest(f.handler, tc.method, tc.path, "th_agent_tpl_pg_a1", tc.body, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("invited member %s %s = %d, want 200 body=%s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+	// Restore to active, open a Tier C delete card, then verify suspended and offboarded block access and fail-closed approval execution.
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status = 'active' WHERE id = $1`, memID); err != nil {
+		t.Fatal(err)
+	}
 	wEntCard := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplIso.Id, "th_agent_tpl_pg_a1", `{"operation_id":"op_pg_ent_del"}`, nil)
 	if wEntCard.Code != http.StatusOK {
 		t.Fatalf("ent card = %d %s", wEntCard.Code, wEntCard.Body.String())
@@ -405,6 +500,17 @@ func TestAgentMeetingTemplatesPostgresIsolationEnterpriseTOCTOUAndReplay3226(t *
 	// Even if Sponsor approves the previously-opened card while offboarded, execution fails closed and template survives!
 	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status = 'offboarded', seat_occupied = false, offboarded_at = now() WHERE id = $1`, memID); err != nil {
 		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/agent/v1/meetings/preferences", ""},
+		{http.MethodPut, "/api/agent/v1/meetings/preferences", `{"auto_summarize_meetings":false}`},
+	} {
+		w := doAgentMeetingRequest(f.handler, tc.method, tc.path, "th_agent_tpl_pg_a1", tc.body, nil)
+		assertHideAgentError(t, w.Code, w.Header(), w.Body.String(), http.StatusForbidden, "operation_forbidden", "offboarded "+tc.method+" "+tc.path)
 	}
 	if _, err := f.typedCards.DecideDecision(ctx, f.actor1.accountID, entReceipt.ApprovalRequestID, typedcard.DecisionAnswerCommand{
 		ExpectedVersion: 1,
@@ -537,5 +643,171 @@ func TestAgentMeetingTemplatesPostgresIsolationEnterpriseTOCTOUAndReplay3226(t *
 		if id == "" || id != ids[0] {
 			t.Fatalf("worker %d got approval_request_id=%q, want %q", i, id, ids[0])
 		}
+	}
+}
+
+func TestAgentMeetingTemplatesPostgresDeleteCascadeDriftTOCTOU(t *testing.T) {
+	t.Parallel()
+
+	f := newTemplatesPGFixture(t, "casdrift")
+	ctx := t.Context()
+
+	createTpl := func(slug string) teamhubagentapi.AgentMeetingSummaryTemplate {
+		t.Helper()
+		w := doAgentMeetingRequest(f.handler, http.MethodPost, "/api/agent/v1/meetings/templates", "th_agent_tpl_pg_a1",
+			`{"slug":"`+slug+`","name_en":"Cascade `+slug+`"}`, nil)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", slug, w.Code, w.Body.String())
+		}
+		var out teamhubagentapi.AgentMeetingSummaryTemplate
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	approveAndRun := func(decisionID string) (string, string) {
+		t.Helper()
+		if _, err := f.typedCards.DecideDecision(ctx, f.actor1.accountID, decisionID, typedcard.DecisionAnswerCommand{
+			ExpectedVersion: 1,
+			Decision:        "approve",
+		}); err != nil {
+			t.Fatalf("DecideDecision(%s): %v", decisionID, err)
+		}
+		if _, err := f.typedCards.RunDecision(ctx, decisionID); err != nil {
+			t.Fatalf("RunDecision(%s): %v", decisionID, err)
+		}
+		return f.readDecisionStatusAndResult(t, decisionID)
+	}
+
+	// Case 1: Setting default_template_id AFTER card creation (template row mtpl1 unchanged) -> state_conflict, 0 deletions/resets.
+	tplPref := createTpl("cas_pref_drift")
+	wPrefCard := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplPref.Id, "th_agent_tpl_pg_a1",
+		`{"expected_state_version":"`+tplPref.StateVersion+`","operation_id":"op_cas_pref_1"}`, nil)
+	if wPrefCard.Code != http.StatusOK {
+		t.Fatalf("pref drift card = %d %s", wPrefCard.Code, wPrefCard.Body.String())
+	}
+	prefReceipt := decodePendingConfirmation(t, wPrefCard.Body.Bytes())
+	wSetDefault := doAgentMeetingRequest(f.handler, http.MethodPut, "/api/agent/v1/meetings/preferences", "th_agent_tpl_pg_a1",
+		`{"default_template_id":"`+tplPref.Id+`"}`, nil)
+	if wSetDefault.Code != http.StatusOK {
+		t.Fatalf("set default_template_id = %d %s", wSetDefault.Code, wSetDefault.Body.String())
+	}
+	inspPrefBefore, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplPref.Id)
+	if err != nil || inspPrefBefore.StateVersion != tplPref.StateVersion {
+		t.Fatalf("expected mtpl1 unchanged before approval: got=%q want=%q err=%v", inspPrefBefore.StateVersion, tplPref.StateVersion, err)
+	}
+	statusPref, resPref := approveAndRun(prefReceipt.ApprovalRequestID)
+	if statusPref != "failed" || !strings.Contains(resPref, "state_conflict") {
+		t.Fatalf("pref drift approval status=%q result=%s, want failed state_conflict", statusPref, resPref)
+	}
+	if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplPref.Id); err != nil {
+		t.Fatalf("template deleted despite preference default drift: %v", err)
+	}
+	prefsAfter, err := f.mw.GetPreferencesAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID)
+	if err != nil || prefsAfter.DefaultTemplateID != tplPref.Id {
+		t.Fatalf("default_template_id unexpectedly reset after conflict: prefs=%+v err=%v", prefsAfter, err)
+	}
+
+	// Case 2: Adding a referencing series_default AFTER card creation (mtpl1 unchanged) -> state_conflict, 0 deletions/resets.
+	tplSeries := createTpl("cas_series_drift")
+	wSerCard := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplSeries.Id, "th_agent_tpl_pg_a1",
+		`{"expected_state_version":"`+tplSeries.StateVersion+`","operation_id":"op_cas_ser_1"}`, nil)
+	if wSerCard.Code != http.StatusOK {
+		t.Fatalf("series drift card = %d %s", wSerCard.Code, wSerCard.Body.String())
+	}
+	serReceipt := decodePendingConfirmation(t, wSerCard.Body.Bytes())
+	wAddSeries := doAgentMeetingRequest(f.handler, http.MethodPut, "/api/agent/v1/meetings/series-defaults/cal_cas_drift_1", "th_agent_tpl_pg_a1",
+		`{"template_id":"`+tplSeries.Id+`","length_mode":"concise"}`, nil)
+	if wAddSeries.Code != http.StatusOK {
+		t.Fatalf("add series default = %d %s", wAddSeries.Code, wAddSeries.Body.String())
+	}
+	inspSerBefore, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplSeries.Id)
+	if err != nil || inspSerBefore.StateVersion != tplSeries.StateVersion {
+		t.Fatalf("expected mtpl1 unchanged before approval: got=%q want=%q err=%v", inspSerBefore.StateVersion, tplSeries.StateVersion, err)
+	}
+	statusSer, resSer := approveAndRun(serReceipt.ApprovalRequestID)
+	if statusSer != "failed" || !strings.Contains(resSer, "state_conflict") {
+		t.Fatalf("series drift approval status=%q result=%s, want failed state_conflict", statusSer, resSer)
+	}
+	if inspSerAfter, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplSeries.Id); err != nil || inspSerAfter.SeriesDefaultCount != 1 {
+		t.Fatalf("template or series default mutated despite drift: insp=%+v err=%v", inspSerAfter, err)
+	}
+
+	// Case 2b: Removing a referencing series_default AFTER card creation (mtpl1 unchanged) -> state_conflict, 0 deletions.
+	wSerRemCard := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplSeries.Id, "th_agent_tpl_pg_a1",
+		`{"expected_state_version":"`+tplSeries.StateVersion+`","operation_id":"op_cas_ser_rem_1"}`, nil)
+	if wSerRemCard.Code != http.StatusOK {
+		t.Fatalf("series remove drift card = %d %s", wSerRemCard.Code, wSerRemCard.Body.String())
+	}
+	serRemReceipt := decodePendingConfirmation(t, wSerRemCard.Body.Bytes())
+	wDelSeries := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/series-defaults/cal_cas_drift_1", "th_agent_tpl_pg_a1", `{}`, nil)
+	if wDelSeries.Code != http.StatusOK {
+		t.Fatalf("remove series default = %d %s", wDelSeries.Code, wDelSeries.Body.String())
+	}
+	statusSerRem, resSerRem := approveAndRun(serRemReceipt.ApprovalRequestID)
+	if statusSerRem != "failed" || !strings.Contains(resSerRem, "state_conflict") {
+		t.Fatalf("series remove drift approval status=%q result=%s, want failed state_conflict", statusSerRem, resSerRem)
+	}
+	if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplSeries.Id); err != nil {
+		t.Fatalf("template deleted despite series default removal drift: %v", err)
+	}
+
+	// Case 3: Binding a per-meeting summary_config AFTER card creation (mtpl1 unchanged) -> state_conflict, 0 deletions/resets.
+	tplSummary := createTpl("cas_summary_drift")
+	wSumCard := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplSummary.Id, "th_agent_tpl_pg_a1",
+		`{"expected_state_version":"`+tplSummary.StateVersion+`","operation_id":"op_cas_sum_1"}`, nil)
+	if wSumCard.Code != http.StatusOK {
+		t.Fatalf("summary drift card = %d %s", wSumCard.Code, wSumCard.Body.String())
+	}
+	sumReceipt := decodePendingConfirmation(t, wSumCard.Body.Bytes())
+	f.seedCaptureAndSummaryConfig(t, f.actor1, "cap_pg_cas_drift_1", tplSummary.Id)
+	inspSumBefore, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplSummary.Id)
+	if err != nil || inspSumBefore.StateVersion != tplSummary.StateVersion || inspSumBefore.SummaryConfigCount != 1 {
+		t.Fatalf("expected mtpl1 unchanged and summary_config=1: insp=%+v err=%v", inspSumBefore, err)
+	}
+	statusSum, resSum := approveAndRun(sumReceipt.ApprovalRequestID)
+	if statusSum != "failed" || !strings.Contains(resSum, "state_conflict") {
+		t.Fatalf("summary drift approval status=%q result=%s, want failed state_conflict", statusSum, resSum)
+	}
+	if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplSummary.Id); err != nil {
+		t.Fatalf("template deleted despite summary_config drift: %v", err)
+	}
+	if gotTpl := f.summaryConfigTemplateID(t, f.actor1, "cap_pg_cas_drift_1"); gotTpl == nil || *gotTpl != tplSummary.Id {
+		t.Fatalf("summary_config.template_id unexpectedly reset after conflict: got=%v want=%q", gotTpl, tplSummary.Id)
+	}
+
+	// Case 4 (P3): Replaying pending delete card by operation_id AFTER cascade drift still replays the original card (#3226)
+	// AND approval of that replayed card still fails closed with state_conflict and 0 deletions/resets.
+	tplReplay := createTpl("cas_replay_drift")
+	replayBody := `{"rationale":"Retire unused format","expected_state_version":"` + tplReplay.StateVersion + `","operation_id":"op_cas_replay_1"}`
+	beforeDecisions := f.decisionCount(t, f.actor1.tenantID)
+	wRep1 := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplReplay.Id, "th_agent_tpl_pg_a1", replayBody, nil)
+	if wRep1.Code != http.StatusOK {
+		t.Fatalf("replay drift initial = %d %s", wRep1.Code, wRep1.Body.String())
+	}
+	rep1 := decodePendingConfirmation(t, wRep1.Body.Bytes())
+	// Mutate cascade impact (add series default) without touching template row.
+	wAddRepSer := doAgentMeetingRequest(f.handler, http.MethodPut, "/api/agent/v1/meetings/series-defaults/cal_cas_rep_1", "th_agent_tpl_pg_a1",
+		`{"template_id":"`+tplReplay.Id+`"}`, nil)
+	if wAddRepSer.Code != http.StatusOK {
+		t.Fatalf("add series for replay drift = %d %s", wAddRepSer.Code, wAddRepSer.Body.String())
+	}
+	// Identical retry replays pending receipt (200 OK, same decision ID, 0 duplicate cards).
+	wRep2 := doAgentMeetingRequest(f.handler, http.MethodDelete, "/api/agent/v1/meetings/templates/"+tplReplay.Id, "th_agent_tpl_pg_a1", replayBody, nil)
+	if wRep2.Code != http.StatusOK {
+		t.Fatalf("replay after cascade drift = %d %s", wRep2.Code, wRep2.Body.String())
+	}
+	rep2 := decodePendingConfirmation(t, wRep2.Body.Bytes())
+	if rep2.ApprovalRequestID != rep1.ApprovalRequestID || f.decisionCount(t, f.actor1.tenantID) != beforeDecisions+1 {
+		t.Fatalf("expected identical replayed card without duplicate: rep1=%+v rep2=%+v decisions=%d", rep1, rep2, f.decisionCount(t, f.actor1.tenantID))
+	}
+	// Approving the replayed card MUST fail closed because it freezes the pre-drift ExpectedCascadeDigest!
+	statusRep, resRep := approveAndRun(rep2.ApprovalRequestID)
+	if statusRep != "failed" || !strings.Contains(resRep, "state_conflict") {
+		t.Fatalf("replayed card approval status=%q result=%s, want failed state_conflict", statusRep, resRep)
+	}
+	if inspRepAfter, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplReplay.Id); err != nil || inspRepAfter.SeriesDefaultCount != 1 {
+		t.Fatalf("replayed drifted card unexpectedly mutated template or series default: insp=%+v err=%v", inspRepAfter, err)
 	}
 }

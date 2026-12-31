@@ -72,9 +72,18 @@ var (
 	}
 )
 
-type meetingTemplateDeleteConfirmParams struct {
+type meetingTemplateDeleteIdempotencyParams struct {
 	TenantID   string `json:"tenant_id"`
 	TemplateID string `json:"template_id"`
+}
+
+type meetingTemplateDeleteConfirmParams struct {
+	TenantID              string `json:"tenant_id"`
+	TemplateID            string `json:"template_id"`
+	ExpectedCascadeDigest string `json:"expected_cascade_digest"`
+	DefaultInPreferences  bool   `json:"default_in_preferences,omitempty"`
+	SeriesDefaultsRemoved int    `json:"series_defaults_removed,omitempty"`
+	SummaryConfigsReset   int    `json:"summary_configs_reset,omitempty"`
 }
 
 // registerMeetingTemplateCliActionHandlers binds the Meeting Summary Template
@@ -456,7 +465,7 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 		return
 	}
 
-	paramsBytes, err := json.Marshal(meetingTemplateDeleteConfirmParams{
+	idemParamsBytes, err := json.Marshal(meetingTemplateDeleteIdempotencyParams{
 		TenantID:   auth.TenantID,
 		TemplateID: templateID,
 	})
@@ -502,8 +511,8 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 		ActionCode:           cliActionCodeMeetingsTemplatesDelete,
 		Domain:               "meetings",
 		RiskLevel:            typedcard.CliActionRiskLevelHigh,
-		Params:               paramsBytes,
-		IdempotencyParams:    paramsBytes,
+		Params:               idemParamsBytes,
+		IdempotencyParams:    idemParamsBytes,
 		AgentRationale:       derefString(req.Rationale),
 		RiskFlags:            []string{typedcard.CliActionRiskFlagIrreversible},
 		OperationID:          operationID,
@@ -514,7 +523,10 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 
 	// #3226 ordering invariant: resolve room-agent and shared idempotency
 	// replays or payload conflicts BEFORE live-state existence or built-in
-	// checks so retries remain deterministic after deletion or drift.
+	// checks so retries remain deterministic after deletion or drift. Any
+	// replayed pending card still carries its frozen ExpectedCascadeDigest, so
+	// subsequent cascade drift fails closed at Sponsor approval with
+	// state_conflict and 0 deletions.
 	if !derefBool(req.DryRun) && operationID != "" && a.tryWriteCliConfirmationReplay(c, auth, replaySpec) {
 		return
 	}
@@ -540,18 +552,19 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 	if targetName == "" {
 		targetName = tpl.ID
 	}
-	affectedCount := 1 + inspection.SeriesDefaultCount
+	affectedCount := 1 + inspection.SeriesDefaultCount + inspection.SummaryConfigCount
 	if inspection.IsDefaultInPreferences {
 		affectedCount++
 	}
 	summary := fmt.Sprintf("Permanently delete custom meeting summary template %s (%s)", tpl.ID, targetName)
-	if inspection.IsDefaultInPreferences || inspection.SeriesDefaultCount > 0 {
+	if inspection.IsDefaultInPreferences || inspection.SeriesDefaultCount > 0 || inspection.SummaryConfigCount > 0 {
 		summary = fmt.Sprintf(
-			"Permanently delete custom meeting summary template %s (%s); resets default=%t, removes %d series default(s)",
+			"Permanently delete custom meeting summary template %s (%s); resets default=%t, removes %d series default(s), resets %d summary config(s)",
 			tpl.ID,
 			targetName,
 			inspection.IsDefaultInPreferences,
 			inspection.SeriesDefaultCount,
+			inspection.SummaryConfigCount,
 		)
 	}
 
@@ -562,6 +575,7 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 			dryRunDiffChange("name_en", targetName, "(deleted)"),
 			dryRunDiffChange("default_in_preferences", strconv.FormatBool(inspection.IsDefaultInPreferences), "false"),
 			dryRunDiffChange("series_defaults_removed", strconv.Itoa(inspection.SeriesDefaultCount), "0"),
+			dryRunDiffChange("summary_configs_reset", strconv.Itoa(inspection.SummaryConfigCount), "0"),
 		}
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "meetings_templates_delete",
@@ -584,6 +598,19 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 		return
 	}
 
+	fullParamsBytes, err := json.Marshal(meetingTemplateDeleteConfirmParams{
+		TenantID:              auth.TenantID,
+		TemplateID:            tpl.ID,
+		ExpectedCascadeDigest: inspection.CascadeDigest,
+		DefaultInPreferences:  inspection.IsDefaultInPreferences,
+		SeriesDefaultsRemoved: inspection.SeriesDefaultCount,
+		SummaryConfigsReset:   inspection.SummaryConfigCount,
+	})
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Could not prepare template deletion confirmation")
+		return
+	}
+	replaySpec.Params = fullParamsBytes
 	replaySpec.ExpectedStateVersion = inspection.StateVersion
 	replaySpec.FrozenDiff = []typedcard.CliActionDiffItem{
 		{Field: "template_id", Before: tpl.ID, After: "(deleted)"},
@@ -591,6 +618,7 @@ func (a *App) deleteAgentMeetingTemplate(c *gin.Context) {
 		{Field: "name_en", Before: targetName, After: "(deleted)"},
 		{Field: "default_in_preferences", Before: strconv.FormatBool(inspection.IsDefaultInPreferences), After: "false"},
 		{Field: "series_defaults_removed", Before: strconv.Itoa(inspection.SeriesDefaultCount), After: "0"},
+		{Field: "summary_configs_reset", Before: strconv.Itoa(inspection.SummaryConfigCount), After: "0"},
 	}
 	replaySpec.TargetSummary = summary
 	replaySpec.ActionSummary = summary
@@ -610,6 +638,7 @@ func (a *App) checkMeetingTemplateDeleteTOCTOU(ctx context.Context, req typedcar
 	if err := json.Unmarshal(req.Params, &params); err != nil ||
 		!meetingworkspace.ValidCaptureID(params.TenantID) ||
 		!meetingworkspace.ValidTemplateID(params.TemplateID) ||
+		!meetingworkspace.ValidTemplateDeleteCascadeDigest(params.ExpectedCascadeDigest) ||
 		strings.TrimSpace(req.SponsorActorID) == "" {
 		return fmt.Errorf("%w: invalid meeting template delete parameters", ErrCliActionStateConflict)
 	}
@@ -630,6 +659,9 @@ func (a *App) checkMeetingTemplateDeleteTOCTOU(ctx context.Context, req typedcar
 	if req.ExpectedStateVersion == "" || subtle.ConstantTimeCompare([]byte(inspection.StateVersion), []byte(req.ExpectedStateVersion)) != 1 {
 		return fmt.Errorf("%w: meeting summary template changed before approval", ErrCliActionStateConflict)
 	}
+	if subtle.ConstantTimeCompare([]byte(inspection.CascadeDigest), []byte(params.ExpectedCascadeDigest)) != 1 {
+		return fmt.Errorf("%w: meeting summary template cascade impact changed before approval", ErrCliActionStateConflict)
+	}
 	return nil
 }
 
@@ -642,6 +674,7 @@ func (a *App) executeMeetingTemplateDelete(
 	if err := json.Unmarshal(req.Params, &params); err != nil ||
 		!meetingworkspace.ValidCaptureID(params.TenantID) ||
 		!meetingworkspace.ValidTemplateID(params.TemplateID) ||
+		!meetingworkspace.ValidTemplateDeleteCascadeDigest(params.ExpectedCascadeDigest) ||
 		strings.TrimSpace(req.SponsorActorID) == "" {
 		return cliActionFailed("invalid meeting template delete parameters")
 	}
@@ -655,9 +688,10 @@ func (a *App) executeMeetingTemplateDelete(
 	if svc == nil {
 		return cliActionFailed("meeting workspace service is unavailable")
 	}
-	if err := svc.DeleteTemplateAgent(ctx, params.TenantID, req.SponsorActorID, params.TemplateID, req.ExpectedStateVersion); err != nil {
+	res, err := svc.DeleteTemplateAgent(ctx, params.TenantID, req.SponsorActorID, params.TemplateID, req.ExpectedStateVersion, params.ExpectedCascadeDigest)
+	if err != nil {
 		if errors.Is(err, meetingworkspace.ErrVersionConflict) {
-			return cliActionFailed("state_conflict: meeting summary template changed before approval")
+			return cliActionFailed("state_conflict: meeting summary template or cascade impact changed before approval")
 		}
 		if errors.Is(err, meetingworkspace.ErrNotFound) || errors.Is(err, meetingworkspace.ErrOwnerUnavailable) {
 			return cliActionFailed("state_conflict: meeting summary template is no longer accessible")
@@ -670,9 +704,12 @@ func (a *App) executeMeetingTemplateDelete(
 	return typedcard.DecisionResult{
 		Status: "succeeded",
 		Data: map[string]any{
-			"tenant_id":   params.TenantID,
-			"template_id": params.TemplateID,
-			"deleted":     true,
+			"tenant_id":               params.TenantID,
+			"template_id":             params.TemplateID,
+			"deleted":                 true,
+			"default_reset":           res.DefaultReset,
+			"series_defaults_removed": res.SeriesDefaultsRemoved,
+			"summary_configs_reset":   res.SummaryConfigsReset,
 		},
 	}, nil
 }

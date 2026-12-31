@@ -131,15 +131,6 @@ func TemplateListStateVersion(templates []Template, defaults []SeriesTemplateDef
 	return "mtpls1:" + hex.EncodeToString(sum[:8])
 }
 
-// TemplateInspection summarizes one template and its cascading workspace
-// references for dry-run previews and Tier C delete confirmation cards.
-type TemplateInspection struct {
-	Template               Template
-	StateVersion           string
-	IsDefaultInPreferences bool
-	SeriesDefaultCount     int
-}
-
 // ListTemplatesAgent verifies active owner membership and returns all 6
 // built-in templates, owner custom templates, and recurring series defaults.
 func (s *Service) ListTemplatesAgent(ctx context.Context, tenantID, ownerActorID string) ([]Template, []SeriesTemplateDefault, error) {
@@ -168,51 +159,6 @@ func (s *Service) ResolveTemplateAgent(ctx context.Context, tenantID, ownerActor
 		return Template{}, err
 	}
 	return s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
-}
-
-// InspectTemplateAgent verifies active owner membership and loads one
-// template together with its cascading references (preferences default and
-// recurring series defaults) without mutating DB state.
-func (s *Service) InspectTemplateAgent(
-	ctx context.Context,
-	tenantID, ownerActorID, templateID string,
-) (TemplateInspection, error) {
-	templateID = strings.TrimSpace(templateID)
-	if !ValidTemplateID(templateID) {
-		return TemplateInspection{}, fmt.Errorf("%w: invalid template_id", ErrInvalidInput)
-	}
-	if s.pool != nil {
-		if err := verifyActiveHumanOwner(ctx, s.pool, tenantID, ownerActorID); err != nil {
-			return TemplateInspection{}, err
-		}
-	}
-	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
-	if err != nil {
-		return TemplateInspection{}, err
-	}
-	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
-	if err != nil {
-		return TemplateInspection{}, err
-	}
-	seriesRows, err := s.queries.ListMeetingSeriesTemplateDefaults(ctx, store.ListMeetingSeriesTemplateDefaultsParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-	})
-	if err != nil {
-		return TemplateInspection{}, fmt.Errorf("inspect template series references: %w", err)
-	}
-	seriesCount := 0
-	for _, row := range seriesRows {
-		if row.TemplateID == tpl.ID {
-			seriesCount++
-		}
-	}
-	return TemplateInspection{
-		Template:               tpl,
-		StateVersion:           TemplateStateVersion(tpl),
-		IsDefaultInPreferences: prefs.DefaultTemplateID == tpl.ID,
-		SeriesDefaultCount:     seriesCount,
-	}, nil
 }
 
 // InspectTemplateSlugAgent verifies active owner membership and reports
@@ -885,80 +831,4 @@ func (s *Service) SetTemplateFavoriteAgent(ctx context.Context, input SetTemplat
 		return Template{}, err
 	}
 	return saved, nil
-}
-
-// DeleteTemplateAgent atomically verifies active owner membership, built-in
-// immutability, and expectedStateVersion inside a PreferencesLockKey-guarded
-// transaction, then deletes the custom template and cleans up preferences,
-// recurring series defaults, and per-meeting summary configs.
-func (s *Service) DeleteTemplateAgent(
-	ctx context.Context,
-	tenantID, ownerActorID, templateID, expectedStateVersion string,
-) error {
-	templateID = strings.TrimSpace(templateID)
-	if !s.canBeginTx() || !ValidTemplateID(templateID) || !ValidTemplateStateVersion(templateID, expectedStateVersion) {
-		return fmt.Errorf("%w: invalid template delete parameters", ErrInvalidInput)
-	}
-	if IsBuiltinTemplate(templateID) {
-		return ErrBuiltinTemplateImmutable
-	}
-	return s.runTx(ctx, func(tx pgx.Tx) error {
-		if err := verifyActiveHumanOwner(ctx, tx, tenantID, ownerActorID); err != nil {
-			return err
-		}
-		q := store.New(tx)
-		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
-			return err
-		}
-		existingRow, err := q.GetMeetingSummaryTemplate(ctx, store.GetMeetingSummaryTemplateParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			ID:           templateID,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("read custom template for delete: %w", err)
-		}
-		existing, err := templateFromRow(existingRow)
-		if err != nil {
-			return err
-		}
-		liveVersion := TemplateStateVersion(existing)
-		if subtle.ConstantTimeCompare([]byte(liveVersion), []byte(expectedStateVersion)) != 1 {
-			return &VersionConflictError{CurrentStateVersion: liveVersion}
-		}
-		if _, err := q.DeleteMeetingSummaryTemplate(ctx, store.DeleteMeetingSummaryTemplateParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			ID:           templateID,
-		}); errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		} else if err != nil {
-			return fmt.Errorf("delete custom template: %w", err)
-		}
-		if err := q.ResetDeletedTemplateFromPreferences(ctx, store.ResetDeletedTemplateFromPreferencesParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			TemplateID:   templateID,
-		}); err != nil {
-			return fmt.Errorf("clean template from preferences: %w", err)
-		}
-		if err := q.DeleteSeriesDefaultsForTemplate(ctx, store.DeleteSeriesDefaultsForTemplateParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			TemplateID:   templateID,
-		}); err != nil {
-			return fmt.Errorf("clean template from series defaults: %w", err)
-		}
-		if err := q.ResetSummaryConfigsForTemplate(ctx, store.ResetSummaryConfigsForTemplateParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			TemplateID:   templateID,
-		}); err != nil {
-			return fmt.Errorf("clean template from summary configs: %w", err)
-		}
-		return nil
-	})
 }

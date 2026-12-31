@@ -230,3 +230,73 @@ func TestValidateCreateAndPatchTemplateAgent(t *testing.T) {
 		t.Fatalf("empty name err = %v, want ErrInvalidInput", err)
 	}
 }
+
+func TestTemplateDeleteCascadeDigestDeterminismAndSensitivity(t *testing.T) {
+	t.Parallel()
+
+	d0 := TemplateDeleteCascadeDigest(
+		"mstpl_01",
+		false,
+		[]TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+		},
+		[]string{"cap_2", "cap_1"},
+	)
+	if !ValidTemplateDeleteCascadeDigest(d0) {
+		t.Fatalf("ValidTemplateDeleteCascadeDigest(%q) = false", d0)
+	}
+
+	// Order-invariant across both series defaults and summary config IDs.
+	dReordered := TemplateDeleteCascadeDigest(
+		"mstpl_01",
+		false,
+		[]TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+		},
+		[]string{"cap_1", "cap_2"},
+	)
+	if dReordered != d0 {
+		t.Fatalf("cascade digest must be slice-order invariant: %q != %q", dReordered, d0)
+	}
+
+	// Sensitive to templateID, defaultInPreferences, series defaults, series length mode, and summary configs.
+	for name, other := range map[string]string{
+		"diff_template": TemplateDeleteCascadeDigest("mstpl_02", false, []TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+		}, []string{"cap_1", "cap_2"}),
+		"default_true": TemplateDeleteCascadeDigest("mstpl_01", true, []TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+		}, []string{"cap_1", "cap_2"}),
+		"series_added": TemplateDeleteCascadeDigest("mstpl_01", false, []TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+			{CalendarSeriesID: "cal_c", LengthMode: LengthModeStandard},
+		}, []string{"cap_1", "cap_2"}),
+		"series_mode_changed": TemplateDeleteCascadeDigest("mstpl_01", false, []TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeStandard},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+		}, []string{"cap_1", "cap_2"}),
+		"summary_added": TemplateDeleteCascadeDigest("mstpl_01", false, []TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+		}, []string{"cap_1", "cap_2", "cap_3"}),
+		"summary_removed": TemplateDeleteCascadeDigest("mstpl_01", false, []TemplateDeleteSeriesRef{
+			{CalendarSeriesID: "cal_a", LengthMode: LengthModeConcise},
+			{CalendarSeriesID: "cal_b", LengthMode: LengthModeDetailed},
+		}, []string{"cap_1"}),
+	} {
+		if other == d0 {
+			t.Errorf("%s produced identical cascade digest %q", name, d0)
+		}
+	}
+
+	for _, bad := range []string{"", "mtplcas1:", "mtplcas1:short", "mtpl1:mstpl_01:0123456789abcdef", "mtplcas1:" + strings.Repeat("Z", 64)} {
+		if ValidTemplateDeleteCascadeDigest(bad) {
+			t.Errorf("ValidTemplateDeleteCascadeDigest(%q) = true, want false", bad)
+		}
+	}
+}

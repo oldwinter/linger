@@ -28,6 +28,7 @@ type fakeOwnerMeetingTemplatesState struct {
 	prefs          meetingworkspace.WorkspacePreferences
 	templates      map[string]*meetingworkspace.Template
 	seriesDefaults map[string]*meetingworkspace.SeriesTemplateDefault
+	summaryConfigs map[string]string // captureSessionID -> templateID
 	unavailable    bool
 }
 
@@ -88,6 +89,9 @@ func newFakeAgentMeetingTemplatesService() *fakeAgentMeetingTemplatesService {
 						UpdatedAt:        ts,
 					},
 				},
+				summaryConfigs: map[string]string{
+					"cap_alice_1": "mstpl_alice_1",
+				},
 			},
 			"ten_2|act_bob": {
 				prefs: meetingworkspace.WorkspacePreferences{
@@ -100,6 +104,7 @@ func newFakeAgentMeetingTemplatesService() *fakeAgentMeetingTemplatesService {
 					bobTpl.ID: bobTpl,
 				},
 				seriesDefaults: map[string]*meetingworkspace.SeriesTemplateDefault{},
+				summaryConfigs: map[string]string{},
 			},
 		},
 		replays:      map[string]fakeMeetingReplay{},
@@ -249,6 +254,35 @@ func (f *fakeAgentMeetingTemplatesService) ResolveTemplateAgent(_ context.Contex
 	return f.resolveLocked(st, templateID)
 }
 
+func (f *fakeAgentMeetingTemplatesService) inspectLocked(st *fakeOwnerMeetingTemplatesState, tpl meetingworkspace.Template) meetingworkspace.TemplateInspection {
+	seriesRefs := make([]meetingworkspace.TemplateDeleteSeriesRef, 0)
+	for _, d := range st.seriesDefaults {
+		if d.TemplateID == tpl.ID {
+			seriesRefs = append(seriesRefs, meetingworkspace.TemplateDeleteSeriesRef{
+				CalendarSeriesID: d.CalendarSeriesID,
+				LengthMode:       d.LengthMode,
+			})
+		}
+	}
+	summaryIDs := make([]string, 0)
+	for capID, tID := range st.summaryConfigs {
+		if tID == tpl.ID {
+			summaryIDs = append(summaryIDs, capID)
+		}
+	}
+	isDefault := st.prefs.DefaultTemplateID == tpl.ID
+	return meetingworkspace.TemplateInspection{
+		Template:               tpl,
+		StateVersion:           meetingworkspace.TemplateStateVersion(tpl),
+		IsDefaultInPreferences: isDefault,
+		SeriesDefaultCount:     len(seriesRefs),
+		SeriesDefaultRefs:      seriesRefs,
+		SummaryConfigCount:     len(summaryIDs),
+		SummaryConfigIDs:       summaryIDs,
+		CascadeDigest:          meetingworkspace.TemplateDeleteCascadeDigest(tpl.ID, isDefault, seriesRefs, summaryIDs),
+	}
+}
+
 func (f *fakeAgentMeetingTemplatesService) InspectTemplateAgent(_ context.Context, tenantID, ownerActorID, templateID string) (meetingworkspace.TemplateInspection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -260,18 +294,7 @@ func (f *fakeAgentMeetingTemplatesService) InspectTemplateAgent(_ context.Contex
 	if !ok {
 		return meetingworkspace.TemplateInspection{}, meetingworkspace.ErrNotFound
 	}
-	seriesCount := 0
-	for _, d := range st.seriesDefaults {
-		if d.TemplateID == tpl.ID {
-			seriesCount++
-		}
-	}
-	return meetingworkspace.TemplateInspection{
-		Template:               *tpl,
-		StateVersion:           meetingworkspace.TemplateStateVersion(*tpl),
-		IsDefaultInPreferences: st.prefs.DefaultTemplateID == tpl.ID,
-		SeriesDefaultCount:     seriesCount,
-	}, nil
+	return f.inspectLocked(st, *tpl), nil
 }
 
 func (f *fakeAgentMeetingTemplatesService) InspectTemplateSlugAgent(_ context.Context, tenantID, ownerActorID, slug string) (*meetingworkspace.Template, error) {
@@ -399,23 +422,26 @@ func (f *fakeAgentMeetingTemplatesService) UpdateTemplateAgent(_ context.Context
 	return updated, nil
 }
 
-func (f *fakeAgentMeetingTemplatesService) DeleteTemplateAgent(_ context.Context, tenantID, ownerActorID, templateID, expectedStateVersion string) error {
+func (f *fakeAgentMeetingTemplatesService) DeleteTemplateAgent(_ context.Context, tenantID, ownerActorID, templateID, expectedStateVersion, expectedCascadeDigest string) (meetingworkspace.TemplateDeleteResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st, err := f.ownerLocked(tenantID, ownerActorID)
 	if err != nil {
-		return err
+		return meetingworkspace.TemplateDeleteResult{}, err
 	}
 	if meetingworkspace.IsBuiltinTemplate(templateID) {
-		return meetingworkspace.ErrBuiltinTemplateImmutable
+		return meetingworkspace.TemplateDeleteResult{}, meetingworkspace.ErrBuiltinTemplateImmutable
 	}
 	tpl, ok := st.templates[templateID]
 	if !ok {
-		return meetingworkspace.ErrNotFound
+		return meetingworkspace.TemplateDeleteResult{}, meetingworkspace.ErrNotFound
 	}
-	live := meetingworkspace.TemplateStateVersion(*tpl)
-	if expectedStateVersion != "" && expectedStateVersion != live {
-		return &meetingworkspace.VersionConflictError{CurrentStateVersion: live}
+	insp := f.inspectLocked(st, *tpl)
+	if expectedStateVersion != "" && expectedStateVersion != insp.StateVersion {
+		return meetingworkspace.TemplateDeleteResult{}, &meetingworkspace.VersionConflictError{CurrentStateVersion: insp.StateVersion}
+	}
+	if !meetingworkspace.ValidTemplateDeleteCascadeDigest(expectedCascadeDigest) || expectedCascadeDigest != insp.CascadeDigest {
+		return meetingworkspace.TemplateDeleteResult{}, &meetingworkspace.VersionConflictError{CurrentStateVersion: insp.StateVersion}
 	}
 	f.mutations++
 	delete(st.templates, templateID)
@@ -427,7 +453,16 @@ func (f *fakeAgentMeetingTemplatesService) DeleteTemplateAgent(_ context.Context
 			delete(st.seriesDefaults, sid)
 		}
 	}
-	return nil
+	for capID, tID := range st.summaryConfigs {
+		if tID == templateID {
+			delete(st.summaryConfigs, capID)
+		}
+	}
+	return meetingworkspace.TemplateDeleteResult{
+		DefaultReset:          insp.IsDefaultInPreferences,
+		SeriesDefaultsRemoved: insp.SeriesDefaultCount,
+		SummaryConfigsReset:   insp.SummaryConfigCount,
+	}, nil
 }
 
 func (f *fakeAgentMeetingTemplatesService) SetTemplateFavoriteAgent(_ context.Context, input meetingworkspace.SetTemplateFavoriteAgentInput) (meetingworkspace.Template, error) {
@@ -914,8 +949,11 @@ func TestAgentMeetingTemplatesDryRunAndTierCExecutorTOCTOU(t *testing.T) {
 	if err := json.Unmarshal(wDryDel.Body.Bytes(), &plan); err != nil {
 		t.Fatalf("decode dry-run plan: %v", err)
 	}
-	if !plan.DryRun || !plan.RequiresConfirmation || plan.Action != "meetings_templates_delete" || plan.AffectedCount != 2 {
+	if !plan.DryRun || !plan.RequiresConfirmation || plan.Action != "meetings_templates_delete" || plan.AffectedCount != 3 {
 		t.Fatalf("unexpected delete dry-run plan: %+v", plan)
+	}
+	if !strings.Contains(plan.FrozenDiff.Summary, "resets 1 summary config(s)") {
+		t.Fatalf("delete dry-run summary missing summary config impact: %q", plan.FrozenDiff.Summary)
 	}
 	if !meetingworkspace.ValidTemplateStateVersion("mstpl_alice_1", plan.ExpectedStateVersion) {
 		t.Fatalf("invalid expected_state_version: %q", plan.ExpectedStateVersion)
@@ -932,10 +970,19 @@ func TestAgentMeetingTemplatesDryRunAndTierCExecutorTOCTOU(t *testing.T) {
 		t.Fatalf("stale delete dry-run = %d body=%s", wStale.Code, wStale.Body.String())
 	}
 
-	// Tier C executor TOCTOU checks.
+	insp0, err := svc.InspectTemplateAgent(t.Context(), "ten_1", "act_alice", "mstpl_alice_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tier C executor TOCTOU checks (state version + cascade digest).
 	paramsBytes, _ := json.Marshal(meetingTemplateDeleteConfirmParams{
-		TenantID:   "ten_1",
-		TemplateID: "mstpl_alice_1",
+		TenantID:              "ten_1",
+		TemplateID:            "mstpl_alice_1",
+		ExpectedCascadeDigest: insp0.CascadeDigest,
+		DefaultInPreferences:  insp0.IsDefaultInPreferences,
+		SeriesDefaultsRemoved: insp0.SeriesDefaultCount,
+		SummaryConfigsReset:   insp0.SummaryConfigCount,
 	})
 	req := typedcard.CliActionConfirmationRequest{
 		ActionCode:           cliActionCodeMeetingsTemplatesDelete,
@@ -946,14 +993,36 @@ func TestAgentMeetingTemplatesDryRunAndTierCExecutorTOCTOU(t *testing.T) {
 	if err := app.checkMeetingTemplateDeleteTOCTOU(t.Context(), req); err != nil {
 		t.Fatalf("TOCTOU check should pass before drift: %v", err)
 	}
-	// Drifted version fails closed with ErrCliActionStateConflict.
+	// Missing cascade digest fails closed with ErrCliActionStateConflict.
+	missingCascadeParams, _ := json.Marshal(meetingTemplateDeleteIdempotencyParams{TenantID: "ten_1", TemplateID: "mstpl_alice_1"})
+	missingCascadeReq := req
+	missingCascadeReq.Params = missingCascadeParams
+	if err := app.checkMeetingTemplateDeleteTOCTOU(t.Context(), missingCascadeReq); !errors.Is(err, ErrCliActionStateConflict) {
+		t.Fatalf("missing cascade digest err = %v, want ErrCliActionStateConflict", err)
+	}
+	// Drifted cascade digest (even with identical mtpl1 template version!) fails closed in BOTH checkTOCTOU and execute.
+	staleCascadeParams, _ := json.Marshal(meetingTemplateDeleteConfirmParams{
+		TenantID:              "ten_1",
+		TemplateID:            "mstpl_alice_1",
+		ExpectedCascadeDigest: "mtplcas1:" + strings.Repeat("0", 64),
+	})
+	staleCascadeReq := req
+	staleCascadeReq.Params = staleCascadeParams
+	if err := app.checkMeetingTemplateDeleteTOCTOU(t.Context(), staleCascadeReq); !errors.Is(err, ErrCliActionStateConflict) {
+		t.Fatalf("drifted cascade digest check err = %v, want ErrCliActionStateConflict", err)
+	}
+	resDriftExec, err := app.executeMeetingTemplateDelete(t.Context(), typedcard.ClaimedDecision{TenantID: "ten_1"}, staleCascadeReq)
+	if err != nil || resDriftExec.Status != "failed" || !strings.Contains(resDriftExec.Outcome, "state_conflict") {
+		t.Fatalf("drifted cascade execute = (%+v, %v), want failed state_conflict", resDriftExec, err)
+	}
+	// Drifted template version fails closed with ErrCliActionStateConflict.
 	driftedReq := req
 	driftedReq.ExpectedStateVersion = staleVer
 	if err := app.checkMeetingTemplateDeleteTOCTOU(t.Context(), driftedReq); !errors.Is(err, ErrCliActionStateConflict) {
 		t.Fatalf("drifted TOCTOU err = %v, want ErrCliActionStateConflict", err)
 	}
 	// Built-in target refused even if forged into params.
-	builtinParams, _ := json.Marshal(meetingTemplateDeleteConfirmParams{TenantID: "ten_1", TemplateID: "one_on_one"})
+	builtinParams, _ := json.Marshal(meetingTemplateDeleteConfirmParams{TenantID: "ten_1", TemplateID: "one_on_one", ExpectedCascadeDigest: insp0.CascadeDigest})
 	builtinReq := req
 	builtinReq.Params = builtinParams
 	if err := app.checkMeetingTemplateDeleteTOCTOU(t.Context(), builtinReq); !errors.Is(err, ErrCliActionStateConflict) {
@@ -964,15 +1033,19 @@ func TestAgentMeetingTemplatesDryRunAndTierCExecutorTOCTOU(t *testing.T) {
 	if err != nil || resBadTenant.Status != "failed" {
 		t.Fatalf("tenant mismatch execute = (%+v, %v), want failed", resBadTenant, err)
 	}
-	// Valid execution deletes template and cascades series defaults.
+	// Valid execution deletes template and cascades series defaults & summary configs.
 	resOK, err := app.executeMeetingTemplateDelete(t.Context(), typedcard.ClaimedDecision{TenantID: "ten_1"}, req)
 	if err != nil || resOK.Status != "succeeded" {
 		t.Fatalf("valid execute = (%+v, %v), want succeeded", resOK, err)
 	}
+	resData, ok := resOK.Data.(map[string]any)
+	if !ok || resData["series_defaults_removed"] != 1 || resData["summary_configs_reset"] != 1 || resData["default_reset"] != false {
+		t.Fatalf("unexpected execute cascade counts: %+v", resOK.Data)
+	}
 	if _, stillExists := svc.owners["ten_1|act_alice"].templates["mstpl_alice_1"]; stillExists {
 		t.Fatal("template still present after successful Tier C execution")
 	}
-	if len(svc.owners["ten_1|act_alice"].seriesDefaults) != 0 {
-		t.Fatal("series default referencing deleted template was not cleaned up")
+	if len(svc.owners["ten_1|act_alice"].seriesDefaults) != 0 || len(svc.owners["ten_1|act_alice"].summaryConfigs) != 0 {
+		t.Fatal("series default or summary config referencing deleted template was not cleaned up")
 	}
 }

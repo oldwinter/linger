@@ -37,7 +37,7 @@ type agentMeetingTemplatesService interface {
 	InspectTemplateSlugAgent(ctx context.Context, tenantID, ownerActorID, slug string) (*meetingworkspace.Template, error)
 	CreateTemplateAgent(ctx context.Context, input meetingworkspace.CreateTemplateAgentInput) (meetingworkspace.Template, error)
 	UpdateTemplateAgent(ctx context.Context, input meetingworkspace.UpdateTemplateAgentInput) (meetingworkspace.Template, error)
-	DeleteTemplateAgent(ctx context.Context, tenantID, ownerActorID, templateID, expectedStateVersion string) error
+	DeleteTemplateAgent(ctx context.Context, tenantID, ownerActorID, templateID, expectedStateVersion, expectedCascadeDigest string) (meetingworkspace.TemplateDeleteResult, error)
 	SetTemplateFavoriteAgent(ctx context.Context, input meetingworkspace.SetTemplateFavoriteAgentInput) (meetingworkspace.Template, error)
 	InspectSeriesDefaultAgent(ctx context.Context, tenantID, ownerActorID, seriesID string) (*meetingworkspace.SeriesTemplateDefault, error)
 	PutSeriesDefaultAgent(ctx context.Context, input meetingworkspace.PutSeriesDefaultAgentInput) (meetingworkspace.SeriesTemplateDefault, error)
