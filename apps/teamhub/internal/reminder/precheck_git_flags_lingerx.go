@@ -77,10 +77,66 @@ func hasTrailingBundledShortFlag(arg, targetFlags, allowedPrefixFlags string) bo
 	return true
 }
 
-func parseGitGrepOption(arg string) (setsPattern, needsNextArg bool) {
+// stripLeadingShortFlagChar trims one or more leading prefix bytes from a
+// single-dash short option cluster and returns the remaining cluster. It
+// returns false if arg is not a short cluster or consists solely of prefix.
+func stripLeadingShortFlagChar(arg string, prefix byte) (string, bool) {
+	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
+		return "", false
+	}
+	i := 1
+	for i < len(arg) && arg[i] == prefix {
+		i++
+	}
+	if i >= len(arg) {
+		return "", false
+	}
+	return "-" + arg[i:], true
+}
+
+// parseGitGrepEqLongFlag classifies a `--flag=value` option name for `git grep`
+// against the verified allowlist of value-accepting long flags, failing closed
+// on unrecognized option names.
+func parseGitGrepEqLongFlag(name string) (setsPattern, recognized bool) {
+	if !strings.HasPrefix(name, "--") {
+		return false, false
+	}
+	if isGitLongFlagPrefix("--regexp", name, 5) {
+		return true, true
+	}
+	if name == "--color" {
+		return false, true
+	}
+	for _, opt := range []struct {
+		full   string
+		minLen int
+	}{
+		{"--after-context", 4},
+		{"--before-context", 4},
+		{"--context", 5},
+		{"--max-count", 7},
+		{"--max-depth", 7},
+		{"--threads", 4},
+		{"--parent-basename", 4},
+	} {
+		if isGitLongFlagPrefix(opt.full, name, opt.minLen) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// parseGitGrepOption classifies a bare (non-`=`) option token for `git grep`,
+// returning whether it supplies a pattern, whether it consumes the next argv
+// token as a value, and whether it is a recognized option. Digit bytes
+// (`-NUM` context shortcuts) are included in the boolean short-prefix set so
+// bundled clusters such as `-0eSECRET` and `-n0eSECRET` never desynchronize
+// positional pattern tracking; unrecognized short clusters, bare `-`, and
+// unrecognized bare long options return recognized=false so callers fail closed.
+func parseGitGrepOption(arg string) (setsPattern, needsNextArg, recognized bool) {
 	if strings.HasPrefix(arg, "--") {
 		if isGitLongFlagPrefix("--regexp", arg, 5) {
-			return true, true
+			return true, true, true
 		}
 		for _, opt := range []struct {
 			full   string
@@ -95,26 +151,112 @@ func parseGitGrepOption(arg string) (setsPattern, needsNextArg bool) {
 			{"--parent-basename", 4},
 		} {
 			if isGitLongFlagPrefix(opt.full, arg, opt.minLen) {
-				return false, true
+				return false, true, true
 			}
 		}
-		return false, false
+		if isVerifiedZeroArgBoolGitLongFlag("grep", arg) {
+			return false, false, true
+		}
+		return false, false, false
 	}
-	const grepBoolShortPrefixes = "achilnopqrvwzEFGHILPW"
+	if len(arg) < 2 || arg[0] != '-' {
+		return false, false, false
+	}
+	const grepBoolShortPrefixes = "0123456789achilnopqrvwzEFGHILPW"
 	for i := 1; i < len(arg); i++ {
 		ch := arg[i]
 		switch ch {
 		case 'e':
-			return true, i == len(arg)-1
+			return true, i == len(arg)-1, true
 		case 'A', 'B', 'C', 'm':
-			return false, i == len(arg)-1
+			if i == len(arg)-1 {
+				return false, true, true
+			}
+			// Attached argument consumes the rest of this token and never
+			// consumes the next argv slot; require ASCII digits so malformed
+			// clusters such as `-A2eSECRET` fail closed.
+			return false, false, isAllASCIIDigits(arg[i+1:])
 		default:
 			if strings.IndexByte(grepBoolShortPrefixes, ch) < 0 {
-				return false, false
+				return false, false, false
 			}
 		}
 	}
-	return false, false
+	return false, false, true
+}
+
+// gitGrepPrePathspecOperands extracts the `<rev>...` operands from `git grep`
+// arguments before the pathspec `--` separator. In Git's `grep` grammar, a
+// `--` appearing before any pattern only ends options rather than starting
+// pathspecs; operands after that pattern remain revision/object candidates
+// until a subsequent `--`.
+func gitGrepPrePathspecOperands(subArgs []string) (operands []string, hasPathspecSep bool) {
+	afterOptions := false
+	expectPathVal := false
+	expectNonPathVal := false
+	hasPattern := false
+
+	for _, arg := range subArgs {
+		if expectPathVal {
+			expectPathVal = false
+			continue
+		}
+		if expectNonPathVal {
+			expectNonPathVal = false
+			continue
+		}
+		if !afterOptions {
+			if arg == "--" {
+				if hasPattern {
+					return operands, true
+				}
+				afterOptions = true
+				continue
+			}
+			if arg == "--end-of-options" {
+				afterOptions = true
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if strings.HasPrefix(arg, "--") {
+					if name, _, hasEq := strings.Cut(arg, "="); hasEq {
+						if setsPattern, recognized := parseGitGrepEqLongFlag(name); !recognized || setsPattern {
+							hasPattern = true
+						}
+						continue
+					}
+				}
+				if isGitSeparatePathValueFlag(arg) {
+					expectPathVal = true
+					continue
+				}
+				setsPattern, needsNext, recognized := parseGitGrepOption(arg)
+				if !recognized {
+					// Fail closed if called directly on unvalidated args so an
+					// unrecognized option can never swallow a following operand
+					// as the search pattern.
+					hasPattern = true
+					continue
+				}
+				if setsPattern {
+					hasPattern = true
+				}
+				if needsNext {
+					expectNonPathVal = true
+				}
+				continue
+			}
+		} else if hasPattern && arg == "--" {
+			return operands, true
+		}
+
+		if !hasPattern {
+			hasPattern = true
+			continue
+		}
+		operands = append(operands, arg)
+	}
+	return operands, false
 }
 
 // isGitDiffNonPathLongValueFlag lists diff_opt_parse long options that
@@ -167,12 +309,21 @@ func isGitSubcommandNonPathValueFlag(subcommand, arg string) bool {
 			arg == "--committer" || arg == "--decorate-refs" || arg == "--decorate-refs-exclude" || arg == "-n" {
 			return true
 		}
-		return hasTrailingBundledShortFlag(arg, "SGIl", "abpsuzDRW")
+		// Git's log/show parse_options pass strips only leading `-q` flags before
+		// forwarding the remainder of the cluster to setup_revisions/diff_opt_parse.
+		// Requiring `q` strictly as a leading prefix handles `-qI`, `-qwI`, and
+		// `-qn` without falsely matching invalid bundles such as `-wqI`.
+		if rest, ok := stripLeadingShortFlagChar(arg, 'q'); ok {
+			if rest == "-n" || hasTrailingBundledShortFlag(rest, "SGIl", "abpsuwzDRW") {
+				return true
+			}
+		}
+		return false
 	case "rev-list":
 		if isGitRevCommonNonPathLongValueFlag(arg) || isGitDiffNonPathLongValueFlag(arg) || arg == "--committer" || arg == "-n" {
 			return true
 		}
-		return hasTrailingBundledShortFlag(arg, "SGIl", "abpsuzDRW")
+		return hasTrailingBundledShortFlag(arg, "SGIl", "abpsuwzDRW")
 	case "shortlog":
 		// In shortlog, `-n` (--numbered) and `--committer` are boolean flags,
 		// while `--group` (down to `--g`) and bundled `-S`/`-G`/`-I`/`-l`
@@ -181,12 +332,13 @@ func isGitSubcommandNonPathValueFlag(subcommand, arg string) bool {
 			isGitLongFlagPrefix("--group", arg, 3) {
 			return true
 		}
-		return hasTrailingBundledShortFlag(arg, "SGIl", "abcenpsuzDRW")
+		return hasTrailingBundledShortFlag(arg, "SGIl", "abcenpsuwzDRW")
 	case "diff":
-		if isGitDiffNonPathLongValueFlag(arg) || arg == "-n" {
+		if isGitRevCommonNonPathLongValueFlag(arg) || isGitDiffNonPathLongValueFlag(arg) ||
+			arg == "--committer" || arg == "-n" {
 			return true
 		}
-		return hasTrailingBundledShortFlag(arg, "SGIl", "abpsuzDRW")
+		return hasTrailingBundledShortFlag(arg, "SGIl", "abpsuwzDRW")
 	case "blame":
 		if isGitRevCommonNonPathLongValueFlag(arg) || isGitDiffNonPathLongValueFlag(arg) ||
 			arg == "--committer" || arg == "--ignore-rev" ||
@@ -205,7 +357,7 @@ func isGitSubcommandNonPathValueFlag(subcommand, arg string) bool {
 			isGitLongFlagPrefix("--candidates", arg, 4) ||
 			isGitLongFlagPrefix("--exclude", arg, 5)
 	case "grep":
-		_, needsNext := parseGitGrepOption(arg)
+		_, needsNext, _ := parseGitGrepOption(arg)
 		return needsNext
 	default:
 		return false
@@ -296,6 +448,13 @@ func isVerifiedZeroArgBoolGitFlag(subcommand, flag string) bool {
 	if !strings.HasPrefix(flag, "--") {
 		return isVerifiedZeroArgBoolGitShortFlag(subcommand, flag)
 	}
+	return isVerifiedZeroArgBoolGitLongFlag(subcommand, flag)
+}
+
+func isVerifiedZeroArgBoolGitLongFlag(subcommand, flag string) bool {
+	if !strings.HasPrefix(flag, "--") || strings.ContainsRune(flag, '=') || flag == "--" {
+		return false
+	}
 	switch subcommand {
 	case "status":
 		switch flag {
@@ -377,6 +536,7 @@ func isVerifiedZeroArgBoolGitFlag(subcommand, flag string) bool {
 			"--count", "--no-count", "--color", "--no-color", "--break", "--no-break",
 			"--heading", "--no-heading", "--show-function", "--no-show-function",
 			"--function-context", "--no-function-context", "--and", "--or",
+			"--no-context", "--no-threads", "--no-max-count",
 			"--quiet", "--no-quiet", "--all-match", "--no-all-match", "--null", "--no-null":
 			return true
 		}
@@ -487,11 +647,8 @@ func isVerifiedZeroArgBoolGitShortFlag(subcommand, flag string) bool {
 	case "ls-tree":
 		return isGitShortFlagClusterInSet(flag, "drtzl")
 	case "grep":
-		if isAllASCIIDigits(body) || isGitShortFlagClusterInSet(flag, "viwaIrEGFPnhHlLzocpWq") {
-			return true
-		}
-		return (body[0] == 'A' || body[0] == 'B' || body[0] == 'C' || body[0] == 'm') &&
-			len(body) > 1 && isAllASCIIDigits(body[1:])
+		_, needsNext, recognized := parseGitGrepOption(flag)
+		return recognized && !needsNext
 	case "blame":
 		return isGitShortFlagClusterInSet(flag, "bfnpctlsew")
 	case "show-ref":
@@ -505,4 +662,165 @@ func isVerifiedZeroArgBoolGitShortFlag(subcommand, flag string) bool {
 	default:
 		return false
 	}
+}
+
+func isGitConfirmedBlobDisallowedRefFlag(name string) bool {
+	return name == "--exclude" || name == "--exclude-hidden" || isGitAllRefSelectorFlag(name)
+}
+
+func isVerifiedConfirmedBlobEqFlag(subcommand, name string) bool {
+	if !strings.HasPrefix(name, "--") || isGitConfirmedBlobDisallowedRefFlag(name) {
+		return false
+	}
+	if isGitDiffZeroArgBoolLongFlag(name) || isGitDiffNonPathLongValueFlag(name) {
+		return true
+	}
+	switch name {
+	case "--skip-to", "--rotate-to",
+		"--author", "--committer", "--grep", "--grep-reflog",
+		"--since", "--until", "--after", "--before", "--since-as-filter",
+		"--max-count", "--skip", "--max-age", "--min-age",
+		"--date", "--encoding":
+		return true
+	}
+	if subcommand == "show" {
+		if isGitLogShowZeroArgBoolLongFlag(name) {
+			return true
+		}
+		switch name {
+		case "--format", "--tformat",
+			"--decorate-refs", "--decorate-refs-exclude",
+			"--min-parents", "--max-parents":
+			return true
+		}
+	}
+	return false
+}
+
+// gitSubArgsAllowConfirmedBlobOperandsOnly enforces a strict positive allowlist
+// over every flag in `show` or `diff` before allowing confirmedBlobOperandsOnly
+// to omit protected exclude pathspecs. Any unrecognized, abbreviated,
+// ref-selecting, or unverified flag fails closed so a flag can never silently
+// consume a following `rev:path` blob operand and strip `.env` exclusion.
+func gitSubArgsAllowConfirmedBlobOperandsOnly(subcommand string, subArgs []string) bool {
+	if subcommand != "show" && subcommand != "diff" {
+		return false
+	}
+	expectPathVal := false
+	expectNonPathVal := false
+	for _, arg := range subArgs {
+		if expectPathVal {
+			expectPathVal = false
+			continue
+		}
+		if expectNonPathVal {
+			expectNonPathVal = false
+			continue
+		}
+		if arg == "--" {
+			return false
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			if name, _, hasEq := strings.Cut(arg, "="); hasEq {
+				if !isVerifiedConfirmedBlobEqFlag(subcommand, name) {
+					return false
+				}
+				continue
+			}
+			if isGitConfirmedBlobDisallowedRefFlag(arg) {
+				return false
+			}
+			if arg == "--skip-to" || arg == "--rotate-to" {
+				expectPathVal = true
+				continue
+			}
+			if isGitSubcommandNonPathValueFlag(subcommand, arg) {
+				expectNonPathVal = true
+				continue
+			}
+			if isVerifiedZeroArgBoolGitLongFlag(subcommand, arg) {
+				continue
+			}
+			return false
+		}
+		if subcommand == "show" {
+			if foundL, _, _ := extractGitLineRangeFlag(arg); foundL {
+				return false
+			}
+		}
+		if isGitSubcommandNonPathValueFlag(subcommand, arg) {
+			expectNonPathVal = true
+			continue
+		}
+		if isVerifiedZeroArgBoolGitShortFlag(subcommand, arg) {
+			continue
+		}
+		return false
+	}
+	return !expectPathVal && !expectNonPathVal
+}
+
+// gitSubcommandTakesRevisionOperands reports whether a read-only Git
+// subcommand accepts revision/object operands before `--`, excluding pure
+// pathspec or ref-pattern commands (`status`, `ls-files`, `branch`, `show-ref`).
+func gitSubcommandTakesRevisionOperands(subcommand string) bool {
+	switch subcommand {
+	case "status", "ls-files", "branch", "show-ref":
+		return false
+	default:
+		return true
+	}
+}
+
+func collectGitOutsideSymlinkOperandSpecs(inv parsedReadOnlyGitInvocation) (operands []string, requireRev bool) {
+	if !gitSubcommandTakesRevisionOperands(inv.subcommand) {
+		return nil, false
+	}
+	switch inv.subcommand {
+	case "grep":
+		return gitGrepPrePathspecOperands(inv.subArgs)
+	case "ls-tree":
+		if len(inv.preDoubleDashArgs) == 0 {
+			return nil, false
+		}
+		return inv.preDoubleDashArgs[:1], true
+	case "cat-file":
+		if operand, ok := gitCatFileObjectOperand(inv); ok {
+			return []string{operand}, true
+		}
+		return inv.preDoubleDashArgs, inv.hasDoubleDash
+	default:
+		return inv.preDoubleDashArgs, inv.hasDoubleDash
+	}
+}
+
+func isInvalidGitDotRangeEnds(arg, left, right string) bool {
+	trimmedArg := strings.TrimSpace(arg)
+	trimmedLeft := strings.TrimSpace(left)
+	trimmedRight := strings.TrimSpace(right)
+	return (trimmedLeft == "" && trimmedRight == "") ||
+		strings.HasPrefix(trimmedArg, "-") ||
+		strings.HasPrefix(trimmedLeft, "-") ||
+		strings.HasPrefix(trimmedRight, "-") ||
+		strings.HasPrefix(strings.TrimPrefix(trimmedLeft, "^"), "-") ||
+		strings.HasPrefix(strings.TrimPrefix(trimmedRight, "^"), "-")
+}
+
+func gitCatFileObjectOperand(inv parsedReadOnlyGitInvocation) (string, bool) {
+	if len(inv.positionalArgs) == 1 {
+		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[0]); !isRevPath {
+			return "", false
+		}
+		return inv.positionalArgs[0], true
+	}
+	if len(inv.positionalArgs) == 2 && inv.positionalArgs[0] == "blob" {
+		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[1]); !isRevPath {
+			return "", false
+		}
+		return inv.positionalArgs[1], true
+	}
+	return "", false
 }
