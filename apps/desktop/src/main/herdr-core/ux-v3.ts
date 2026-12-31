@@ -35,6 +35,7 @@ import {
 } from "../companion/workspace-path-guard.js";
 import {
   assertSafeUxV3GitControlFiles,
+  isValidGitRefName,
   resolveSafeUxV3GitDirs,
   UX_V3_GIT_EXEC_BASE,
 } from "./ux-v3-git-guard.js";
@@ -2584,6 +2585,7 @@ export class HerdrCoreUxV3Service {
         ...UX_V3_GIT_EXEC_BASE,
         cwd: shadowDir,
         env,
+        windowsHide: true,
       });
     }
     const altPath = path.join(shadowDir, "objects", "info", "alternates");
@@ -2983,7 +2985,7 @@ async function resolveSafeGitArgsForRepo(
   env: NodeJS.ProcessEnv,
   probeSession?: GitHardeningSession,
 ): Promise<readonly string[]> {
-  await assertSafeUxV3GitControlFiles(cwd, env.GIT_DIR);
+  await assertSafeUxV3GitControlFiles(cwd, env);
   const resolved = await resolveHardenedGitPrefixArgs(cwd, {
     exactEnv: env,
     probeSession,
@@ -3033,6 +3035,7 @@ async function runShadowGitAsync(
     cwd: absRepo,
     env,
     maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+    windowsHide: true,
   });
   return stdout;
 }
@@ -3052,6 +3055,7 @@ async function readTrackedFilesAsync(
         cwd: absRepo,
         env,
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+        windowsHide: true,
       },
     );
     return new Set(stdout.split("\0").filter(Boolean));
@@ -3063,44 +3067,6 @@ async function readTrackedFilesAsync(
 function isPathWithinDir(realBaseDir: string, candidatePath: string): boolean {
   const rel = path.relative(realBaseDir, candidatePath);
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-function isValidGitRefName(ref: string): boolean {
-  if (!ref || ref.length > 1024) return false;
-  if (
-    ref === "@" ||
-    ref.startsWith("-") ||
-    ref.startsWith("/") ||
-    ref.endsWith("/") ||
-    ref.endsWith(".") ||
-    ref.includes("//") ||
-    ref.includes("..") ||
-    ref.includes("@{")
-  ) {
-    return false;
-  }
-  for (let i = 0; i < ref.length; i += 1) {
-    const code = ref.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return false;
-    const ch = ref[i]!;
-    if (
-      ch === "~" ||
-      ch === "^" ||
-      ch === ":" ||
-      ch === "?" ||
-      ch === "*" ||
-      ch === "[" ||
-      ch === "\\"
-    ) {
-      return false;
-    }
-  }
-  for (const seg of ref.split("/")) {
-    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) {
-      return false;
-    }
-  }
-  return true;
 }
 
 async function readContainedRefFile(
@@ -3303,6 +3269,7 @@ async function gitReadOnlyOutput(
       cwd,
       env,
       maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+      windowsHide: true,
     });
     return stdout.trim();
   } catch {
@@ -3322,7 +3289,7 @@ async function isGitAncestorAsync(
     await execFileAsync(
       "git",
       [...prefix, "merge-base", "--is-ancestor", ancestor, descendant],
-      { ...UX_V3_GIT_EXEC_BASE, cwd, env },
+      { ...UX_V3_GIT_EXEC_BASE, cwd, env, windowsHide: true },
     );
     return true;
   } catch {
@@ -3369,6 +3336,7 @@ async function evaluateSquashZeroWriteAsync(
         env: readOnlyEnv,
         encoding: "buffer",
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+        windowsHide: true,
       },
     );
     diffOut = stdout;
@@ -3439,6 +3407,7 @@ async function evaluateSquashZeroWriteAsync(
           env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+          windowsHide: true,
         },
       );
       const { stdout: baseContent } = await execFileAsync(
@@ -3450,6 +3419,7 @@ async function evaluateSquashZeroWriteAsync(
           env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+          windowsHide: true,
         },
       );
       if (!merged.equals(baseContent)) allLanded = false;

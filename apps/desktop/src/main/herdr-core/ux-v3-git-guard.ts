@@ -32,6 +32,44 @@ function isPathWithinDir(realBaseDir: string, candidatePath: string): boolean {
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+export function isValidGitRefName(ref: string): boolean {
+  if (!ref || ref.length > 1024) return false;
+  if (
+    ref === "@" ||
+    ref.startsWith("-") ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.includes("//") ||
+    ref.includes("..") ||
+    ref.includes("@{")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < ref.length; i += 1) {
+    const code = ref.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+    const ch = ref[i]!;
+    if (
+      ch === "~" ||
+      ch === "^" ||
+      ch === ":" ||
+      ch === "?" ||
+      ch === "*" ||
+      ch === "[" ||
+      ch === "\\"
+    ) {
+      return false;
+    }
+  }
+  for (const seg of ref.split("/")) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function readContainedRefFile(
   realBaseDir: string,
   relRefPath: string,
@@ -161,6 +199,17 @@ async function assertSafeControlFilesForDirs(
   }
 }
 
+function extractSubprocessGitDir(
+  extraGitDirOrEnv?: string | Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (typeof extraGitDirOrEnv === "string") return extraGitDirOrEnv;
+  if (!extraGitDirOrEnv) return undefined;
+  for (const [key, value] of Object.entries(extraGitDirOrEnv)) {
+    if (key.toUpperCase() === "GIT_DIR" && value) return value;
+  }
+  return undefined;
+}
+
 /**
  * Non-blocking `lstat` pre-check before any `ux-v3` Git invocation. Fails fast
  * when `.git`, `.gitattributes`, `info/attributes`, or `objects/info/alternates`
@@ -169,7 +218,7 @@ async function assertSafeControlFilesForDirs(
  */
 export async function assertSafeUxV3GitControlFiles(
   cwd: string,
-  extraGitDir?: string,
+  extraGitDirOrEnv?: string | Readonly<Record<string, string | undefined>>,
 ): Promise<void> {
   const cwdReal = await realpath(cwd);
   await assertRegularOrAbsentControlFile(
@@ -193,6 +242,7 @@ export async function assertSafeUxV3GitControlFiles(
       gitDirs.push(boundary.commonDirReal);
     }
   }
+  const extraGitDir = extractSubprocessGitDir(extraGitDirOrEnv);
   if (extraGitDir) {
     gitDirs.push(extraGitDir);
   }
