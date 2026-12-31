@@ -226,12 +226,19 @@ func analyzePowerShellAddTypeRaw(rawSegment string) ([]*permission.Desktop, bool
 		wasQuoted := len(tok) >= 2 && ((tok[0] == '"' && tok[len(tok)-1] == '"') || (tok[0] == '\'' && tok[len(tok)-1] == '\''))
 		normTok := normalizePowerShellToken(tok)
 		if !wasQuoted && strings.HasPrefix(normTok, "-") {
-			flagPart, _, hasColon := strings.Cut(normTok[1:], ":")
+			flagPart, inlineVal, hasColon := strings.Cut(normTok[1:], ":")
 			lowFlag := asciiLowerString(flagPart)
 			switch {
 			case isUnambiguousOptionPrefix(lowFlag, "assemblyname", 1), lowFlag == "an":
+				asmExpr := inlineVal
 				if !hasColon && i+1 < len(toks) {
 					i++
+					asmExpr = toks[i]
+				}
+				foldedAsm, staticAsm := foldPowerShellStringExpr(asmExpr)
+				if !staticAsm || isPowerShellDangerousAddTypeAssembly(asciiLowerString(strings.TrimSpace(foldedAsm))) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell Add-Type dangerous or dynamic assembly load"))
+					return out, true
 				}
 				hasAssemblyOnly = true
 			case isUnambiguousOptionPrefix(lowFlag, "passthru", 2),
@@ -362,7 +369,7 @@ func isPowerShellReflectionSensitiveType(typeLow string) bool {
 // invocation calls (`.GetMethod`, `.GetMethods`, `.GetMember`, `.GetMembers`,
 // `.GetConstructor`, `.GetConstructors`, `.InvokeMember`) targeting sensitive
 // execution types or dynamic receivers.
-func analyzePowerShellDotNetReflection(s, low string) ([]*permission.Desktop, bool) {
+func analyzePowerShellDotNetReflection(s, low string, dotIdx *psDotMethodIndex) ([]*permission.Desktop, bool) {
 	if !strings.Contains(low, "getmethod") &&
 		!strings.Contains(low, "getmember") &&
 		!strings.Contains(low, "getconstructor") &&
@@ -372,16 +379,8 @@ func analyzePowerShellDotNetReflection(s, low string) ([]*permission.Desktop, bo
 	var out []*permission.Desktop
 	handled := false
 	for _, meth := range []string{"getmethod", "getmethods", "getmember", "getmembers", "getconstructor", "getconstructors", "invokemember"} {
-		for pos := 0; pos < len(low); {
-			openParen, nextFrom, ok := findPowerShellDotMethodCallQuoted(s, low, meth, pos)
-			if !ok {
-				break
-			}
-			pos = nextFrom
-			dotPos := openParen - 1
-			for dotPos >= 0 && s[dotPos] != '.' {
-				dotPos--
-			}
+		for _, ci := range dotIdx.byName[meth] {
+			dotPos := dotIdx.calls[ci].dotPos
 			recvEnd := skipASCIIHorizSpaceBack(s, dotPos-1)
 			sensitive := false
 			if recvEnd >= 0 {
@@ -582,12 +581,12 @@ func isStdinExecutingCommand(argv []string) bool {
 		}
 	}
 	switch base {
-	case "sh", "bash", "dash", "zsh", "ash", "ksh", "git-bash", "gitbash":
+	case "sh", "bash", "dash", "zsh", "ash", "ksh", "mksh", "git-bash", "gitbash":
 		posixCmd, directExe, _, ok := unwrapWindowsPosixShellTarget(cur[1:])
 		if !ok {
 			return true
 		}
-		return posixCmd == "" && isPosixStdinDevicePath(directExe)
+		return posixCmd == "" && isPosixFDOrStdinDevicePath(directExe)
 	case "cmd", "commandprompt":
 		_, _, ok := extractWindowsCmdWrappedRestQuoted(cur[1:], nil)
 		return !ok

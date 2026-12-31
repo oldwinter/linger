@@ -262,6 +262,7 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 				isWindowsPowerShellInvokeCommandCmdlet(headExe) ||
 				isWindowsPowerShellCimWmiCmdlet(headExe) ||
 				isWindowsPowerShellAliasCreationCmdlet(headExe) ||
+				isWindowsPowerShellProviderItemCmdlet(headExe) ||
 				isWindowsPowerShellJobCmdlet(headExe) ||
 				isWindowsPowerShellAddTypeCmdlet(headExe)) {
 			return true
@@ -270,7 +271,9 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 			windowsStructuredLauncherKindForExe(headExe) != winStructuredLauncherNone ||
 			windowsWrapperKindForExe(headExe) != winWrapperNone ||
 			isPosixScriptInterpreter(headExe) ||
-			isPosixExternalWrapper(headExe) {
+			isPosixExternalWrapper(headExe) ||
+			isPosixGitCommand(headExe) ||
+			isWindowsMshtaLauncher(headExe) {
 			return true
 		}
 	}

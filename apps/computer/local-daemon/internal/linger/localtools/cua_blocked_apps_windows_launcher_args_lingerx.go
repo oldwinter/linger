@@ -148,6 +148,9 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 			return append(subCands, extraCands...), true
 		}
 		out := append(windowsDesktopCandidatesFromString(headExe, true), extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
+		if isWindowsIndirectLauncher(headExe) || strings.ContainsRune(seg.rawText, '"') {
+			out = append(out, collectNormalizedIndirectLOLBinArgCandidates(headExe, argv, quoted, dialect, depth, allowTailFallback)...)
+		}
 		return append(out, extraCands...), true
 	}
 
@@ -271,6 +274,8 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 	}
 	if subCands, handled := analyzeWindowsCommandInvocationWithFallback(headExe, argv[1:], quotedAfter(quoted, 1), depth+1, allowTailFallback); handled {
 		out = append(out, subCands...)
+	} else if isWindowsIndirectLauncher(headExe) || strings.ContainsRune(seg.rawText, '"') {
+		out = append(out, collectNormalizedIndirectLOLBinArgCandidates(headExe, argv, quoted, dialect, depth, allowTailFallback)...)
 	}
 	return out, true
 }
@@ -530,6 +535,20 @@ func analyzeWindowsCommandInvocationWithFallback(exe string, args []string, quot
 			}
 			return append(exeCands, cands...), true
 		}
+		if isPosixGitCommand(exe) {
+			cands, ok := analyzePosixGitArgsWithFallback(args, depth, allowTailFallback)
+			if !ok {
+				return nil, false
+			}
+			return append(exeCands, cands...), true
+		}
+		if isWindowsMshtaLauncher(exe) {
+			cands, ok := analyzeWindowsMshtaArgsWithFallback(args, depth, allowTailFallback)
+			if !ok {
+				return nil, false
+			}
+			return append(exeCands, cands...), true
+		}
 		switch windowsWrapperKindForExe(exe) {
 		case winWrapperCmd:
 			rest, restQ, ok := extractWindowsCmdWrappedRestQuoted(args, quoted)
@@ -686,81 +705,6 @@ func analyzeWindowsCommandInvocationWithFallback(exe string, args []string, quot
 	return nil, false
 }
 
-// resolveStructuredWindowsLaunchPayloadCandidates inspects EVERY recognized
-// structured launcher and wrapper in launchRefs and takes the UNION of
-// candidates. If any unrecognized indirect launcher is also present alongside
-// a recognized launcher, it returns handled=false while still surfacing all
-// structured candidates via the caller's union path.
-func resolveStructuredWindowsLaunchPayloadCandidatesWithFallback(items []string, launchRefs []string, allowTailFallback bool) ([]*permission.Desktop, bool) {
-	if len(items) == 0 || len(launchRefs) == 0 {
-		return nil, false
-	}
-	var (
-		out                []*permission.Desktop
-		seenStructured     [6]bool
-		seenWrapper        [winWrapperCount]bool
-		recognizedCount    int
-		allHandled         = true
-		hasUnknownIndirect bool
-	)
-	for _, ref := range launchRefs {
-		if kind := windowsStructuredLauncherKindForExe(ref); kind != winStructuredLauncherNone {
-			if seenStructured[kind] {
-				continue
-			}
-			seenStructured[kind] = true
-			recognizedCount++
-			cands, ok := analyzeWindowsStructuredLauncherArgsWithFallback(kind, items, 0, allowTailFallback)
-			if !ok {
-				allHandled = false
-			}
-			out = append(out, cands...)
-			continue
-		}
-		if wk := windowsWrapperKindForExe(ref); wk != winWrapperNone {
-			if seenWrapper[wk] {
-				continue
-			}
-			seenWrapper[wk] = true
-			recognizedCount++
-			cands, ok := analyzeWindowsCommandInvocationWithFallback(ref, items, nil, 0, allowTailFallback)
-			if !ok {
-				allHandled = false
-			}
-			out = append(out, cands...)
-			continue
-		}
-		if isPosixScriptInterpreter(ref) {
-			recognizedCount++
-			cands, ok := analyzePosixScriptInterpreterWithFallback(ref, items, 0, allowTailFallback)
-			if !ok {
-				allHandled = false
-			}
-			out = append(out, cands...)
-			continue
-		}
-		if isPosixExternalWrapper(ref) {
-			recognizedCount++
-			cands, ok := analyzePosixExternalWrapperWithFallback(ref, items, 0, allowTailFallback)
-			if !ok {
-				allHandled = false
-			}
-			out = append(out, cands...)
-			continue
-		}
-		if isWindowsIndirectLauncher(ref) {
-			hasUnknownIndirect = true
-		}
-	}
-	if recognizedCount == 0 {
-		return nil, false
-	}
-	if hasUnknownIndirect || !allHandled {
-		return out, false
-	}
-	return out, true
-}
-
 func extractWindowsPowerShellCommandCandidatesWithFallback(raw string, depth int, allowTailFallback bool) []*permission.Desktop {
 	norm := peelOuterPowerShellGroupWrappers(normalizePowerShellCommandText(raw))
 	if depth > maxWindowsCommandInspectDepth {
@@ -792,6 +736,9 @@ func extractWindowsCommandArgCandidatesWithFallback(raw string, isIndirect bool,
 
 func extractWindowsCommandArgCandidatesPlainWithFallback(raw string, isIndirect bool, depth int, allowTailFallback bool) []*permission.Desktop {
 	if depth > maxWindowsCommandInspectDepth {
+		return nil
+	}
+	if !isIndirect && !strings.ContainsAny(raw, ".:/\\!~-^` \t\r\n") {
 		return nil
 	}
 	rawTrimmed := strings.TrimSpace(raw)
@@ -985,6 +932,9 @@ func windowsDesktopCandidatesFromLaunchPayloadWithFallback(step map[string]any, 
 		} else if isPowerShell {
 			out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(item, 0, allowTailFallback)...)
 		} else {
+			if isIndirect && strings.ContainsRune(item, '"') && !strings.ContainsAny(item, " \t") {
+				out = append(out, windowsDesktopCandidatesFromString(foldWindowsInlineDoubleQuotes(item), true)...)
+			}
 			out = append(out, extractWindowsCommandArgCandidatesWithFallback(item, isIndirect, 0, allowTailFallback)...)
 		}
 	}

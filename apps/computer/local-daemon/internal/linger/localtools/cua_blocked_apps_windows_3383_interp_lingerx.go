@@ -337,12 +337,12 @@ func isPosixPerlStdinExec(args []string) bool {
 		}
 		if tok == "--" {
 			if i+1 < len(args) {
-				return isPosixStdinDevicePath(args[i+1])
+				return isPosixFDOrStdinDevicePath(args[i+1])
 			}
 			return !hasInline
 		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			return isPosixStdinDevicePath(tok)
+			return isPosixFDOrStdinDevicePath(tok)
 		}
 		if strings.HasPrefix(tok, "--") {
 			continue
@@ -374,26 +374,26 @@ func isPosixAwkStdinProgram(args []string) bool {
 		}
 		switch {
 		case tok == "-f" || tok == "--file" || tok == "-E" || tok == "--exec":
-			if i+1 < len(args) && isPosixStdinDevicePath(args[i+1]) {
+			if i+1 < len(args) && isPosixFDOrStdinDevicePath(args[i+1]) {
 				return true
 			}
 			if i+1 < len(args) {
 				i++
 			}
 		case strings.HasPrefix(tok, "-f") && len(tok) > 2:
-			if isPosixStdinDevicePath(tok[2:]) {
+			if isPosixFDOrStdinDevicePath(tok[2:]) {
 				return true
 			}
 		case strings.HasPrefix(tok, "-E") && len(tok) > 2:
-			if isPosixStdinDevicePath(tok[2:]) {
+			if isPosixFDOrStdinDevicePath(tok[2:]) {
 				return true
 			}
 		case strings.HasPrefix(tok, "--file="):
-			if isPosixStdinDevicePath(strings.TrimPrefix(tok, "--file=")) {
+			if isPosixFDOrStdinDevicePath(strings.TrimPrefix(tok, "--file=")) {
 				return true
 			}
 		case strings.HasPrefix(tok, "--exec="):
-			if isPosixStdinDevicePath(strings.TrimPrefix(tok, "--exec=")) {
+			if isPosixFDOrStdinDevicePath(strings.TrimPrefix(tok, "--exec=")) {
 				return true
 			}
 		case tok == "-e" || tok == "--source" || tok == "-F" || tok == "-v" || tok == "-W" || tok == "-i":
@@ -414,14 +414,14 @@ func isPosixSedStdinScript(args []string) bool {
 		if strings.HasPrefix(tok, "--") {
 			switch {
 			case tok == "--file":
-				if i+1 < len(args) && isPosixStdinDevicePath(args[i+1]) {
+				if i+1 < len(args) && isPosixFDOrStdinDevicePath(args[i+1]) {
 					return true
 				}
 				if i+1 < len(args) {
 					i++
 				}
 			case strings.HasPrefix(tok, "--file="):
-				if isPosixStdinDevicePath(strings.TrimPrefix(tok, "--file=")) {
+				if isPosixFDOrStdinDevicePath(strings.TrimPrefix(tok, "--file=")) {
 					return true
 				}
 			case tok == "--expression" || tok == "--line-length":
@@ -442,7 +442,7 @@ func isPosixSedStdinScript(args []string) bool {
 						i++
 						val = args[i]
 					}
-					if isPosixStdinDevicePath(val) {
+					if isPosixFDOrStdinDevicePath(val) {
 						return true
 					}
 					j = len(tok)

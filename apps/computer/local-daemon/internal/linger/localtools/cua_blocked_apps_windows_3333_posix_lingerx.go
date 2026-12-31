@@ -6,56 +6,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
-// extractPosixHereStrings extracts POSIX here-string redirection operands
-// (`<<< word`, `0<<< word`, `<<<word`, `0<<<word`) from a segment's argv while
-// removing the redirection tokens so the underlying shell command (such as
-// `bash -s <<< 1Password` or `<<< 1Password bash`) unwraps cleanly.
-func extractPosixHereStrings(argv []string, quoted []bool) (cleanArgv []string, cleanQuoted []bool, hereStrings []string) {
-	hasHere := false
-	for i, tok := range argv {
-		if i < len(quoted) && quoted[i] {
-			continue
-		}
-		if strings.HasPrefix(tok, "<<<") || strings.HasPrefix(tok, "0<<<") {
-			hasHere = true
-			break
-		}
-	}
-	if !hasHere {
-		return argv, quoted, nil
-	}
-	cleanArgv = make([]string, 0, len(argv))
-	if len(quoted) > 0 {
-		cleanQuoted = make([]bool, 0, len(quoted))
-	}
-	for i := 0; i < len(argv); i++ {
-		tok := argv[i]
-		isQ := i < len(quoted) && quoted[i]
-		if !isQ {
-			if tok == "<<<" || tok == "0<<<" {
-				if i+1 < len(argv) {
-					hereStrings = append(hereStrings, argv[i+1])
-					i++
-				}
-				continue
-			}
-			if rest, ok := strings.CutPrefix(tok, "0<<<"); ok && rest != "" {
-				hereStrings = append(hereStrings, rest)
-				continue
-			}
-			if rest, ok := strings.CutPrefix(tok, "<<<"); ok && rest != "" {
-				hereStrings = append(hereStrings, rest)
-				continue
-			}
-		}
-		cleanArgv = append(cleanArgv, tok)
-		if len(quoted) > 0 {
-			cleanQuoted = append(cleanQuoted, isQ)
-		}
-	}
-	return cleanArgv, cleanQuoted, hereStrings
-}
-
 // analyzePosixHereStringsForCommand inspects here-string payloads fed into
 // stdin-reading shells (`bash`, `sh`, `dash`, `zsh`, `cmd`, `powershell`,
 // `pwsh`), failing closed on unresolved variables while keeping benign
@@ -219,7 +169,7 @@ func skipPosixExternalWrapperPrefix(argv []string, idx int) (int, bool) {
 		}
 		return idx, true
 	default:
-		return idx, false
+		return skipPosixExtraWrapperPrefix(argv, idx)
 	}
 }
 
@@ -290,7 +240,7 @@ func foldSimpleQuotedConcat(raw string, allowDotConcat bool) (string, bool) {
 	n := len(s)
 	terms := 0
 	for i < n {
-		for i < n && (s[i] == ' ' || s[i] == '\t') {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
 			i++
 		}
 		if i >= n {
@@ -298,7 +248,7 @@ func foldSimpleQuotedConcat(raw string, allowDotConcat bool) (string, bool) {
 		}
 		if terms > 0 && allowDotConcat && s[i] == '.' {
 			i++
-			for i < n && (s[i] == ' ' || s[i] == '\t') {
+			for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
 				i++
 			}
 			if i >= n {
@@ -447,7 +397,8 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 			}
 			if ch == '/' {
 				inRegex = false
-				prevNonWS = '/'
+				// Closing regex is a value expression; a following `/` is division.
+				prevNonWS = '"'
 			}
 			continue
 		}
@@ -565,7 +516,7 @@ func analyzePosixAwkArgs(args []string, depth int, allowTailFallback bool) []*pe
 				hasFile = true
 				if i+1 < len(args) {
 					i++
-					if isPosixStdinDevicePath(args[i]) {
+					if isPosixFDOrStdinDevicePath(args[i]) {
 						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX awk stdin script execution"))
 					} else {
 						out = append(out, windowsDesktopCandidatesFromString(args[i], true)...)
@@ -574,7 +525,7 @@ func analyzePosixAwkArgs(args []string, depth int, allowTailFallback bool) []*pe
 			case (strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-E")) && len(tok) > 2:
 				hasFile = true
 				val := tok[2:]
-				if isPosixStdinDevicePath(val) {
+				if isPosixFDOrStdinDevicePath(val) {
 					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX awk stdin script execution"))
 				} else {
 					out = append(out, windowsDesktopCandidatesFromString(val, true)...)
@@ -582,7 +533,7 @@ func analyzePosixAwkArgs(args []string, depth int, allowTailFallback bool) []*pe
 			case strings.HasPrefix(tok, "--file="), strings.HasPrefix(tok, "--exec="):
 				hasFile = true
 				_, val, _ := strings.Cut(tok, "=")
-				if isPosixStdinDevicePath(val) {
+				if isPosixFDOrStdinDevicePath(val) {
 					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX awk stdin script execution"))
 				} else {
 					out = append(out, windowsDesktopCandidatesFromString(val, true)...)
