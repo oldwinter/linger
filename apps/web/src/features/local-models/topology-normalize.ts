@@ -250,6 +250,51 @@ export function extractSafeUnifiedPoolHolders<THolder extends object>(
   return [];
 }
 
+export function normalizeLocalModelsViewPools<
+  TView extends { readonly pools?: readonly unknown[] },
+>(view: TView): TView {
+  if (!isPlainObject(view) || !Array.isArray(view.pools)) return view;
+  let changed = false;
+  const normalizedPools: unknown[] = [];
+  for (const rawPool of view.pools) {
+    if (!isPlainObject(rawPool)) {
+      changed = true;
+      continue;
+    }
+    const rawHolders = rawPool.holders;
+    const safeHolders = Array.isArray(rawHolders)
+      ? rawHolders.filter(isPlainObject)
+      : [];
+    const holdersChanged =
+      !Array.isArray(rawHolders) || safeHolders.length !== rawHolders.length;
+
+    const rawExternal = rawPool.external_holders;
+    const safeExternal = Array.isArray(rawExternal)
+      ? rawExternal.filter(isPlainObject)
+      : undefined;
+    const externalChanged =
+      Array.isArray(rawExternal) && safeExternal?.length !== rawExternal.length;
+
+    if (holdersChanged || externalChanged) {
+      changed = true;
+      normalizedPools.push({
+        ...rawPool,
+        ...(safeExternal !== undefined
+          ? { external_holders: safeExternal }
+          : {}),
+        holders: safeHolders,
+      });
+    } else {
+      normalizedPools.push(rawPool);
+    }
+  }
+  if (!changed) return view;
+  return {
+    ...view,
+    pools: normalizedPools,
+  };
+}
+
 export function extractSafeMeshPeers(
   rawPeers: unknown,
 ): SafeTopologyMeshPeer[] {

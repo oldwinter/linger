@@ -63,13 +63,129 @@ export function localGatewayModelsQueryKey(
   return [...localGatewayQueryKey(tenantId, computerId), "models"] as const;
 }
 
-export function fetchLocalGatewayStatus(
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asOptionalTrimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function normalizeGatewayCapabilities(
+  raw: unknown,
+): LocalGatewayRuntimeCapability[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LocalGatewayRuntimeCapability[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const runtime = asOptionalTrimmed(item.runtime);
+    if (!runtime) continue;
+    const status: LocalGatewayRuntimeStatus =
+      typeof item.status === "string"
+        ? (item.status as LocalGatewayRuntimeStatus)
+        : "direct_only";
+    const reason = asOptionalTrimmed(item.reason);
+    const reasonCode = asOptionalTrimmed(item.reason_code);
+    out.push({
+      ...(item as unknown as LocalGatewayRuntimeCapability),
+      protocol: typeof item.protocol === "string" ? item.protocol : "acp",
+      ...(reason ? { reason } : { reason: undefined }),
+      ...(reasonCode
+        ? { reason_code: reasonCode }
+        : { reason_code: undefined }),
+      runtime: runtime as LocalGatewayRuntimeCapability["runtime"],
+      status,
+      taken_over: item.taken_over === true,
+      takeover_eligible: item.takeover_eligible === true,
+      tier:
+        item.tier === "tier1" || item.tier === "tier2" ? item.tier : "tier2",
+    });
+  }
+  return out;
+}
+
+export function normalizeGatewayModels(raw: unknown): LocalGatewayModel[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LocalGatewayModel[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const id = asOptionalTrimmed(item.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const displayName = asOptionalTrimmed(item.display_name);
+    const ownedBy = asOptionalTrimmed(item.owned_by);
+    const contextWindow =
+      typeof item.context_window === "number" &&
+      Number.isFinite(item.context_window) &&
+      item.context_window > 0
+        ? item.context_window
+        : undefined;
+    out.push({
+      ...(item as unknown as LocalGatewayModel),
+      ...(contextWindow !== undefined
+        ? { context_window: contextWindow }
+        : { context_window: undefined }),
+      ...(displayName
+        ? { display_name: displayName }
+        : { display_name: undefined }),
+      id,
+      ...(ownedBy ? { owned_by: ownedBy } : { owned_by: undefined }),
+    });
+  }
+  return out;
+}
+
+export function normalizeLocalGatewayView(
+  view: LocalGatewayView,
+): LocalGatewayView {
+  if (!isPlainObject(view)) return view;
+  if (!isPlainObject(view.status)) return view;
+  const rawStatus = view.status as unknown as Record<string, unknown>;
+  const capabilities = normalizeGatewayCapabilities(rawStatus.capabilities);
+  const takenOverRuntimes = Array.isArray(rawStatus.taken_over_runtimes)
+    ? rawStatus.taken_over_runtimes.filter(
+        (r): r is string => typeof r === "string" && r.length > 0,
+      )
+    : [];
+  return {
+    ...view,
+    status: {
+      ...view.status,
+      capabilities,
+      model_count:
+        typeof rawStatus.model_count === "number" &&
+        Number.isFinite(rawStatus.model_count) &&
+        rawStatus.model_count >= 0
+          ? rawStatus.model_count
+          : 0,
+      taken_over_runtimes:
+        takenOverRuntimes as LocalGatewayStatus["taken_over_runtimes"],
+    },
+  };
+}
+
+export function normalizeLocalGatewayModelList(
+  list: LocalGatewayModelList,
+): LocalGatewayModelList {
+  if (!isPlainObject(list)) {
+    return { models: [] } as unknown as LocalGatewayModelList;
+  }
+  return {
+    ...list,
+    models: normalizeGatewayModels((list as { models?: unknown }).models),
+  };
+}
+
+export async function fetchLocalGatewayStatus(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   options?: { readonly force?: boolean; readonly signal?: AbortSignal },
 ) {
-  return teamHubData(
+  const data = await teamHubData(
     client.api.GET(localGatewayPath, {
       params: {
         path: { computerId, tenantId },
@@ -78,46 +194,50 @@ export function fetchLocalGatewayStatus(
       signal: options?.signal,
     }),
   );
+  return normalizeLocalGatewayView(data);
 }
 
-export function fetchLocalGatewayModels(
+export async function fetchLocalGatewayModels(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   signal?: AbortSignal,
 ) {
-  return teamHubData(
+  const data = await teamHubData(
     client.api.GET(localGatewayModelsPath, {
       params: { path: { computerId, tenantId } },
       signal,
     }),
   );
+  return normalizeLocalGatewayModelList(data);
 }
 
-export function takeoverLocalGateway(
+export async function takeoverLocalGateway(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   body?: LocalGatewayTakeoverRequest,
 ) {
-  return teamHubData(
+  const data = await teamHubData(
     client.api.POST(localGatewayTakeoverPath, {
       ...(body ? { body } : {}),
       params: { path: { computerId, tenantId } },
     }),
   );
+  return normalizeLocalGatewayView(data);
 }
 
-export function restoreLocalGateway(
+export async function restoreLocalGateway(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
 ) {
-  return teamHubData(
+  const data = await teamHubData(
     client.api.POST(localGatewayRestorePath, {
       params: { path: { computerId, tenantId } },
     }),
   );
+  return normalizeLocalGatewayView(data);
 }
 
 /** Reads the Computer's orthogonal Magpie gateway overlay status and capability matrix. */
@@ -204,13 +324,14 @@ export function formatMagpieAttributionId(
 export function isExternalGatewayPiModel(
   modelId: string | null | undefined,
 ): boolean {
-  const trimmed = (modelId ?? "").trim().toLowerCase();
+  const trimmed =
+    typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
   return trimmed.startsWith(MAGPIE_PROVIDER_PREFIX);
 }
 
 /** Strips the leading `extgw-magpie/` provider prefix from a Pi model ID when present. */
 export function stripExternalGatewayPiPrefix(modelId: string): string {
-  const trimmed = modelId.trim();
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
   return trimmed.toLowerCase().startsWith(MAGPIE_PROVIDER_PREFIX)
     ? trimmed.slice(MAGPIE_PROVIDER_PREFIX.length)
     : trimmed;
@@ -220,7 +341,8 @@ export function stripExternalGatewayPiPrefix(modelId: string): string {
 export function isLocalLibraryPiModel(
   modelId: string | null | undefined,
 ): boolean {
-  const trimmed = (modelId ?? "").trim().toLowerCase();
+  const trimmed =
+    typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
   return (
     trimmed.startsWith("localmodels-lib-") ||
     trimmed.startsWith("localmodels-library/")
@@ -233,10 +355,14 @@ export function isLocalLibraryPiModel(
  * upstream provider slash prefix (`provider/model`). Never guesses when absent.
  */
 export function isMagpieRouteGroupModel(
-  model: Pick<LocalGatewayModel, "id" | "owned_by">,
+  model: Pick<LocalGatewayModel, "id" | "owned_by"> | null | undefined,
 ): boolean {
-  const owner = model.owned_by?.trim().toLowerCase();
-  const id = model.id.trim();
+  if (!isPlainObject(model)) return false;
+  const owner =
+    typeof model.owned_by === "string"
+      ? model.owned_by.trim().toLowerCase()
+      : "";
+  const id = typeof model.id === "string" ? model.id.trim() : "";
   return owner === "magpie" && id.length > 0 && !id.includes("/");
 }
 
@@ -244,7 +370,7 @@ export function isMagpieRouteGroupModel(
 export function countMagpieRouteGroups(
   models: readonly Pick<LocalGatewayModel, "id" | "owned_by">[] | undefined,
 ): number {
-  if (!models?.length) return 0;
+  if (!Array.isArray(models) || models.length === 0) return 0;
   let count = 0;
   for (const model of models) {
     if (isMagpieRouteGroupModel(model)) {

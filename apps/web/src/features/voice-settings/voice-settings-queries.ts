@@ -14,7 +14,10 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 
-import { voiceInventoryItems } from "./voice-inventory";
+import {
+  normalizeLocalSpeechModels,
+  normalizeLocalSpeechView,
+} from "./voice-inventory";
 import { legacySpeechModelId } from "./voice-model-choice";
 
 const voiceSettingsPath = "/v0/tenants/{tenantId}/voice-settings";
@@ -44,7 +47,7 @@ export const DEFAULT_VOICE_SETTINGS: TeamHubVoiceSettings = {
 export function visibleLocalSpeechModels(
   entries: readonly TeamHubLocalSpeechModel[],
 ): TeamHubLocalSpeechModel[] {
-  const models = voiceInventoryItems(entries);
+  const models = normalizeLocalSpeechModels(entries);
   const legacyId = legacySpeechModelId(models);
   function rank(model: TeamHubLocalSpeechModel): number {
     if (model.id === legacyId) return -1;
@@ -566,12 +569,14 @@ export function localSpeechQueryOptions(
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localSpeechPath, {
-          params: { path: { computerId, tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeLocalSpeechView(
+        await teamHubData(
+          client.api.GET(localSpeechPath, {
+            params: { path: { computerId, tenantId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: localSpeechQueryKey(tenantId, computerId),
     refetchOnMount: "always",

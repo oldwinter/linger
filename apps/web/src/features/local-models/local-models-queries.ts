@@ -7,6 +7,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import { modelSourceQueryKey } from "./model-source-queries";
 import { normalizeHubSearchResponse } from "./hub-search-normalize";
+import { normalizeLocalModelsViewPools } from "./topology-normalize";
 
 type Schemas = components["schemas"];
 export type LocalModelsView = Schemas["LocalModelsView"];
@@ -101,12 +102,14 @@ export function localModelsQueryOptions(
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localModelsPath, {
-          params: { path: { computerId, tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeLocalModelsViewPools(
+        await teamHubData(
+          client.api.GET(localModelsPath, {
+            params: { path: { computerId, tenantId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: localModelsQueryKey(tenantId, computerId),
     refetchOnMount: "always",
