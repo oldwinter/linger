@@ -27,7 +27,11 @@ import { cn } from "@/lib/cn";
 
 import {
   ENTITY_CATEGORIES,
+  isPlainObject,
   normalizeClassifierEngine,
+  normalizePrivacyClassifierStatus,
+  sanitizeGlossaryEntries,
+  sanitizePendingAirlockDecisions,
   type DecisionChoice,
   type EntityCategory,
   type GlossaryEntry,
@@ -159,20 +163,26 @@ export function PrivacyAirlockControls({
 
   const policyMode: PrivacyPolicyMode =
     policy && isPrivacyPolicyMode(policy.mode) ? policy.mode : "standard";
-  const totalMasked = sessionAudit?.total_masked ?? 0;
-  const totalRehydrated = sessionAudit?.total_rehydrated ?? 0;
-  const sessionId = sessionAudit?.session_id ?? "";
-  const entityCounts = sessionAudit?.entity_counts ?? {};
-  const safePendingDecisions = Array.isArray(pendingDecisions)
-    ? pendingDecisions.filter((decision): decision is PendingAirlockDecision =>
-        Boolean(decision && typeof decision.decision_id === "string"),
-      )
-    : [];
-  const safeGlossary = Array.isArray(glossary)
-    ? glossary.filter((entry): entry is GlossaryEntry =>
-        Boolean(entry && typeof entry.term === "string"),
-      )
-    : [];
+  const safeClassifierStatus =
+    normalizePrivacyClassifierStatus(classifierStatus);
+  const totalMasked =
+    typeof sessionAudit?.total_masked === "number" &&
+    Number.isFinite(sessionAudit.total_masked)
+      ? sessionAudit.total_masked
+      : 0;
+  const totalRehydrated =
+    typeof sessionAudit?.total_rehydrated === "number" &&
+    Number.isFinite(sessionAudit.total_rehydrated)
+      ? sessionAudit.total_rehydrated
+      : 0;
+  const sessionId =
+    typeof sessionAudit?.session_id === "string" ? sessionAudit.session_id : "";
+  const entityCounts = isPlainObject(sessionAudit?.entity_counts)
+    ? (sessionAudit.entity_counts as Partial<Record<EntityCategory, number>>)
+    : {};
+  const safePendingDecisions =
+    sanitizePendingAirlockDecisions(pendingDecisions);
+  const safeGlossary = sanitizeGlossaryEntries(glossary);
 
   const orgLockedTerms = useMemo(
     () =>
@@ -190,9 +200,10 @@ export function PrivacyAirlockControls({
         !isPrivacyModeAllowedByOrgFloor(modeOption, enterpriseLock.minMode)),
     );
 
-  const activeCategories = ENTITY_CATEGORIES.filter(
-    (category) => (entityCounts[category] ?? 0) > 0,
-  );
+  const activeCategories = ENTITY_CATEGORIES.filter((category) => {
+    const count = entityCounts[category];
+    return typeof count === "number" && Number.isFinite(count) && count > 0;
+  });
 
   function handleSelectPolicyMode(value: string) {
     if (!isPrivacyPolicyMode(value)) return;
@@ -347,8 +358,10 @@ export function PrivacyAirlockControls({
                   {decision.reason}
                 </p>
               ) : null}
-              {!decision.room_id?.trim() ||
-              decision.origin_verified !== true ? (
+              {!(
+                typeof decision.room_id === "string" &&
+                decision.room_id.trim().length > 0
+              ) || decision.origin_verified !== true ? (
                 <p
                   className="text-[11px] text-app-muted"
                   data-privacy-decision-unverified-origin="true"
@@ -551,21 +564,22 @@ export function PrivacyAirlockControls({
                 >
                   {t(m.localClassifierLabel)}
                 </p>
-                {classifierStatus ? (
+                {safeClassifierStatus ? (
                   <StatusPill
                     tone={
                       policyMode === "off"
                         ? "neutral"
-                        : classifierStatus.hot_llm_available
+                        : safeClassifierStatus.hot_llm_available
                           ? "success"
                           : "neutral"
                     }
                   >
                     {policyMode === "off"
                       ? t(privacyPausedBadgeStrings.hotLlmPausedBadge)
-                      : classifierStatus.hot_llm_available
+                      : safeClassifierStatus.hot_llm_available
                         ? t(m.hotLlmReadyBadge, {
-                            model: classifierStatus.hot_llm_model || "local",
+                            model:
+                              safeClassifierStatus.hot_llm_model || "local",
                           })
                         : t(m.hotLlmColdBadge)}
                   </StatusPill>

@@ -1,4 +1,3 @@
-import { errorMessage } from "@linger/service-kit";
 import {
   type QueryClient,
   queryOptions,
@@ -21,8 +20,10 @@ import {
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
+  AutoReviewInvalidResponseError,
   type AutoReviewBreakerAlert,
   type AutoReviewClient,
   type AutoReviewConfigPatchRequest,
@@ -163,8 +164,18 @@ export function formatAutoReviewError(
   t: Translate,
   context: AutoReviewErrorContext = "default",
 ): string {
+  const fallback =
+    context === "dry_run"
+      ? t(m.errorEvaluateFailed)
+      : context === "overview"
+        ? t(m.loadFailed)
+        : t(m.errorGeneric);
+
   if (err instanceof AutoReviewWriteTimeoutError) {
     return t(m.errorTimeout);
+  }
+  if (err instanceof AutoReviewInvalidResponseError) {
+    return fallback;
   }
   if (err instanceof TeamHubTransportError) {
     return t(m.errorNetworkUnreachable);
@@ -197,16 +208,15 @@ export function formatAutoReviewError(
         return t(m.errorTimeout);
       case "FORBIDDEN":
         return t(m.errorForbidden);
+      case "DAEMON_PROXY_FAILED":
       case "SERVICE_UNAVAILABLE":
       case "BAD_GATEWAY":
-        if (context === "dry_run") return t(m.errorEvaluateFailed);
-        if (context === "overview") return t(m.loadFailed);
-        return t(m.errorGeneric);
+        return fallback;
       default:
-        return err.message || t(m.errorGeneric);
+        return formatSafeUiError(err, fallback);
     }
   }
-  return errorMessage(err) || t(m.errorGeneric);
+  return formatSafeUiError(err, fallback);
 }
 
 export interface AutoreviewScope {

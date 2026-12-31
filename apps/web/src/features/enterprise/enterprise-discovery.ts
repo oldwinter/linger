@@ -464,7 +464,7 @@ function asGlossaryEntries(value: unknown): EnterpriseOrgGlossaryEntry[] {
   if (!Array.isArray(value)) return [];
   const entries: EnterpriseOrgGlossaryEntry[] = [];
   for (const item of value) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const raw = item as Record<string, unknown>;
     const term = typeof raw.term === "string" ? raw.term.trim() : "";
     const category =
@@ -486,7 +486,7 @@ function asRegexRules(value: unknown): EnterpriseOrgRegexRule[] {
   if (!Array.isArray(value)) return [];
   const rules: EnterpriseOrgRegexRule[] = [];
   for (const item of value) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const raw = item as Record<string, unknown>;
     const pattern = typeof raw.pattern === "string" ? raw.pattern : "";
     if (!pattern.trim()) continue;
@@ -515,16 +515,20 @@ export function parseEnterpriseCustomRules(
   policy: EnterpriseSecurityPolicy,
 ): ParsedEnterpriseCustomRules {
   const raw =
-    policy.custom_rules && typeof policy.custom_rules === "object"
+    policy.custom_rules &&
+    typeof policy.custom_rules === "object" &&
+    !Array.isArray(policy.custom_rules)
       ? (policy.custom_rules as Record<string, unknown>)
       : {};
-  const locked = new Set(policy.locked_fields ?? []);
+  const locked = new Set(asStringArray(policy.locked_fields));
+  const allowedEgressCidrs = asStringArray(policy.allowed_egress_cidrs);
+  const allowedMcpServers = asStringArray(policy.allowed_mcp_servers);
 
   return {
     network_mode: asNetworkMode(
       raw.network_mode,
-      policy.airgap_zero_egress,
-      (policy.allowed_egress_cidrs ?? []).length > 0,
+      policy.airgap_zero_egress === true,
+      allowedEgressCidrs.length > 0,
     ),
     allowed_egress_domains: asStringArray(raw.allowed_egress_domains),
     privacy_airlock_locked:
@@ -535,7 +539,7 @@ export function parseEnterpriseCustomRules(
           locked.has("dlp_redact_secrets"),
     privacy_min_mode: asPrivacyFloorMode(
       raw.privacy_min_mode,
-      policy.dlp_redact_secrets,
+      policy.dlp_redact_secrets === true,
     ),
     privacy_required_block_categories: asStringArray(
       raw.privacy_required_block_categories,
@@ -547,24 +551,24 @@ export function parseEnterpriseCustomRules(
     ),
     mcp_policy_mode: asMCPPolicyMode(
       raw.mcp_policy_mode,
-      policy.allow_external_mcp,
-      policy.allowed_mcp_servers ?? [],
+      policy.allow_external_mcp === true,
+      allowedMcpServers,
     ),
     allow_external_apps:
       typeof raw.allow_external_apps === "boolean"
         ? raw.allow_external_apps
-        : policy.allow_skill_external_install,
+        : policy.allow_skill_external_install === true,
     allow_external_channels:
       typeof raw.allow_external_channels === "boolean"
         ? raw.allow_external_channels
-        : policy.allow_mobile_relay,
+        : policy.allow_mobile_relay === true,
     allow_local_vault_mounts:
       typeof raw.allow_local_vault_mounts === "boolean"
         ? raw.allow_local_vault_mounts
-        : !policy.airgap_zero_egress,
+        : policy.airgap_zero_egress !== true,
     model_source_policy: asModelSourcePolicy(
       raw.model_source_policy,
-      policy.block_public_cloud_models,
+      policy.block_public_cloud_models === true,
     ),
   };
 }
@@ -572,11 +576,14 @@ export function parseEnterpriseCustomRules(
 export function extractEffectivePrivacyPolicyLock(
   policy: EnterpriseSecurityPolicy | null | undefined,
 ): EffectivePrivacyPolicyLock | null {
-  if (!policy) return null;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+    return null;
+  }
   const parsed = parseEnterpriseCustomRules(policy);
-  const lockedFields = policy.locked_fields ?? [];
+  const lockedFields = asStringArray(policy.locked_fields);
+  const airgapZeroEgress = policy.airgap_zero_egress === true;
   const hasAnyPrivacyConstraint =
-    policy.airgap_zero_egress ||
+    airgapZeroEgress ||
     parsed.privacy_airlock_locked ||
     parsed.privacy_min_mode !== "off" ||
     parsed.privacy_required_block_categories.length > 0 ||
@@ -584,15 +591,21 @@ export function extractEffectivePrivacyPolicyLock(
     parsed.privacy_org_regex_rules.length > 0 ||
     parsed.privacy_disallow_cloud_override ||
     lockedFields.some(
-      (field) => field.startsWith("privacy_") || field === "dlp_redact_secrets",
+      (field) =>
+        typeof field === "string" &&
+        (field.startsWith("privacy_") || field === "dlp_redact_secrets"),
     );
 
   if (!hasAnyPrivacyConstraint) return null;
 
   return {
     active: true,
-    airgapZeroEgress: policy.airgap_zero_egress,
-    policyVersion: policy.policy_version,
+    airgapZeroEgress,
+    policyVersion:
+      typeof policy.policy_version === "number" &&
+      Number.isFinite(policy.policy_version)
+        ? policy.policy_version
+        : 0,
     privacyAirlockLocked: parsed.privacy_airlock_locked,
     minMode: parsed.privacy_min_mode,
     requiredBlockCategories: parsed.privacy_required_block_categories,

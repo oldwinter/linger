@@ -1,16 +1,21 @@
 import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
-import type {
-  ModelPricingRate,
-  PrivacyRouterOverview,
-  SavingsCockpitSnapshot,
+import {
+  createInvalidPrivacyResponseError,
+  isPlainObject,
+  mergeUpdatedSavingsSnapshot,
+  type ModelPricingRate,
+  type PrivacyRouterOverview,
+  type SavingsCockpitSnapshot,
 } from "@/features/privacy-router/api";
 import { privacyRouterOverviewQueryKey } from "@/features/privacy-router/queries";
 import { SavingsCockpitCard } from "@/features/privacy-router/savings-cockpit-card";
+import { buildPrivacyRouterScopeKey } from "@/features/privacy-router/scope-isolation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -37,6 +42,26 @@ export function BackgroundSavingsSection({
   const queryClient = useQueryClient();
   const activeComputerId = computerId ?? "";
   const queryEnabled = Boolean(tenantId && activeComputerId && online);
+  const scopeKey = buildPrivacyRouterScopeKey(tenantId, activeComputerId);
+  const referenceModelInFlightScopesRef = useRef<Set<string> | null>(null);
+  const mountedRef = useRef(true);
+  const [inFlightByScope, setInFlightByScope] = useState<
+    Record<string, boolean>
+  >({});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  function getInFlightScopes(): Set<string> {
+    if (referenceModelInFlightScopesRef.current === null) {
+      referenceModelInFlightScopesRef.current = new Set<string>();
+    }
+    return referenceModelInFlightScopesRef.current;
+  }
 
   const overviewQuery = useQuery({
     enabled: queryEnabled,
@@ -56,45 +81,73 @@ export function BackgroundSavingsSection({
   });
 
   const setReferenceModel = useMutation({
-    mutationFn: (modelId: string) =>
-      teamHubData(
+    mutationFn: async (input: {
+      readonly computerId: string;
+      readonly modelId: string;
+      readonly tenantId: string;
+    }) => {
+      const updatedSavings = await teamHubData(
         client.api.PUT(
           "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model",
           {
-            body: { model_id: modelId },
-            params: { path: { computerId: activeComputerId, tenantId } },
+            body: { model_id: input.modelId },
+            params: {
+              path: {
+                computerId: input.computerId,
+                tenantId: input.tenantId,
+              },
+            },
           },
         ),
-      ),
-    onSuccess: (updatedSavings) => {
-      const key = privacyRouterOverviewQueryKey(tenantId, activeComputerId);
+      );
+      if (!isPlainObject(updatedSavings)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
+      const key = privacyRouterOverviewQueryKey(
+        input.tenantId,
+        input.computerId,
+      );
       const nextSavings = updatedSavings as unknown as SavingsCockpitSnapshot;
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) => {
-        if (!current) return current;
-        const incomingEmpty =
-          nextSavings.total_local_calls === 0 &&
-          nextSavings.total_cloud_calls === 0 &&
-          nextSavings.total_saved_tokens === 0 &&
-          nextSavings.month_saved_usd === 0;
-        const existingHasData =
-          current.savings.total_local_calls > 0 ||
-          current.savings.total_cloud_calls > 0 ||
-          current.savings.total_saved_tokens > 0 ||
-          current.savings.month_saved_usd > 0;
-        if (incomingEmpty && existingHasData) {
-          return {
-            ...current,
-            savings: {
-              ...current.savings,
-              referenceModelId: nextSavings.referenceModelId,
-            },
-          };
-        }
-        return { ...current, savings: nextSavings };
-      });
+      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
+        current ? mergeUpdatedSavingsSnapshot(current, nextSavings) : current,
+      );
       void queryClient.invalidateQueries({ queryKey: key });
+      return nextSavings;
     },
   });
+
+  function handleSelectReferenceModel(modelId: string) {
+    if (!tenantId || !activeComputerId) return;
+    const targetScopeKey = scopeKey;
+    const targetTenantId = tenantId;
+    const targetComputerId = activeComputerId;
+    const inFlightScopes = getInFlightScopes();
+    if (inFlightScopes.has(targetScopeKey)) return;
+    inFlightScopes.add(targetScopeKey);
+    if (mountedRef.current) {
+      setInFlightByScope((prev) => ({ ...prev, [targetScopeKey]: true }));
+    }
+    void (async () => {
+      try {
+        await setReferenceModel.mutateAsync({
+          computerId: targetComputerId,
+          modelId,
+          tenantId: targetTenantId,
+        });
+      } catch {
+        // Error is surfaced through React Query state without uncaught rejections.
+      } finally {
+        inFlightScopes.delete(targetScopeKey);
+        if (mountedRef.current) {
+          setInFlightByScope((prev) => {
+            if (!(targetScopeKey in prev)) return prev;
+            const { [targetScopeKey]: _cleared, ...rest } = prev;
+            return rest;
+          });
+        }
+      }
+    })();
+  }
 
   const privacyRouterUrl = activeComputerId
     ? `/t/${encodeURIComponent(tenantId)}/settings/privacy-router?computer=${encodeURIComponent(activeComputerId)}`
@@ -107,6 +160,7 @@ export function BackgroundSavingsSection({
   )
     ? overview.pricing_models
     : [];
+  const isUpdatingReferenceModel = Boolean(inFlightByScope[scopeKey]);
 
   return (
     <section
@@ -138,10 +192,8 @@ export function BackgroundSavingsSection({
         <Skeleton className="h-44 w-full rounded-2xl" />
       ) : overview?.savings ? (
         <SavingsCockpitCard
-          isUpdatingReferenceModel={setReferenceModel.isPending}
-          onSelectReferenceModel={(modelId) =>
-            setReferenceModel.mutate(modelId)
-          }
+          isUpdatingReferenceModel={isUpdatingReferenceModel}
+          onSelectReferenceModel={handleSelectReferenceModel}
           pricingModels={pricingModels}
           snapshot={overview.savings}
         />
