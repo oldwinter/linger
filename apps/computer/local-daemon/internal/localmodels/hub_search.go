@@ -412,6 +412,14 @@ func newHubSearchClient(req CustomHubSearchRequest, targets []string, timeout ti
 }
 
 func hubCheckRedirect(req *http.Request, via []*http.Request) error {
+	if airgap.Enabled() {
+		host := ""
+		if req != nil && req.URL != nil {
+			host = req.URL.Hostname()
+		}
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "hub_search", host)
+		return airgap.ErrBlocked
+	}
 	if len(via) >= maxHubRedirects {
 		return errors.New("hub redirect limit exceeded")
 	}
@@ -454,6 +462,10 @@ type hubCall struct {
 }
 
 func hubDo(ctx context.Context, client *http.Client, method, rawURL, token string, payload []byte) ([]byte, int, error) {
+	if airgap.Enabled() {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "hub_search", endpointHost(rawURL))
+		return nil, 0, airgap.ErrBlocked
+	}
 	var reader io.Reader
 	if len(payload) > 0 {
 		reader = bytes.NewReader(payload)
@@ -770,8 +782,11 @@ func tokenForHubRequest(hub, rawURL string, req CustomHubSearchRequest, explicit
 		if loopback || host == "huggingface.co" || host == "www.huggingface.co" {
 			return token
 		}
-		if custom := endpointHost(resolveHFEndpoint(req)); custom != "" && strings.EqualFold(custom, host) {
-			return token
+		if customRaw := resolveHFEndpoint(req); customRaw != "" && validateHubEndpoint(customRaw, false) == nil {
+			customHost := strings.ToLower(strings.TrimSuffix(endpointHost(customRaw), "."))
+			if customHost != "" && !isHFMirrorHost(customHost) && strings.EqualFold(customHost, host) {
+				return token
+			}
 		}
 		return ""
 	}
@@ -1722,16 +1737,7 @@ func endpointHost(raw string) string {
 }
 
 func scrubHubText(text string, tokens ...string) string {
-	scrubbed := text
-	for _, token := range tokens {
-		token = strings.TrimSpace(token)
-		if len(token) < 4 {
-			continue
-		}
-		scrubbed = strings.ReplaceAll(scrubbed, "Bearer "+token, "Bearer [REDACTED]")
-		scrubbed = strings.ReplaceAll(scrubbed, token, "[REDACTED]")
-	}
-	return redact.Text(scrubbed)
+	return redact.Text(sanitizeDiagnosticBodySnippet(text, 0, tokens...))
 }
 
 func isTimeoutError(err error) bool {

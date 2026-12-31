@@ -609,12 +609,16 @@ func sha256RegularFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("path is not a regular file")
+	if !isOwnedSingleRegularFile(info) {
+		return "", errors.New("path is not an owned single-link regular file")
 	}
 	hasher := sha256.New()
-	if _, err := io.Copy(hasher, io.LimitReader(file, artifact.MaxUnpackedBytes+1)); err != nil {
+	copied, err := io.Copy(hasher, io.LimitReader(file, artifact.MaxUnpackedBytes+1))
+	if err != nil {
 		return "", err
+	}
+	if copied > artifact.MaxUnpackedBytes {
+		return "", errors.New("file exceeds maximum unpacked size")
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }

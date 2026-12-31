@@ -16,6 +16,19 @@ func openNoFollowReadOnly(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
+func openNoFollowReadWriteExisting(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := f.Stat()
+	if statErr != nil || !isOwnedSingleRegularFile(info) {
+		_ = f.Close()
+		return nil, errors.New("staged partial file must be an owned single-link regular file")
+	}
+	return f, nil
+}
+
 func isOwnedSingleRegularFile(info os.FileInfo) bool {
 	if info == nil || !info.Mode().IsRegular() {
 		return false
