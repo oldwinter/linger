@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,11 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/audit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool/quotamath"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 )
@@ -55,231 +51,6 @@ type orgInferenceRuntime struct {
 
 	mu           sync.RWMutex
 	quotaRecords []InferenceQuota
-}
-
-type persistedQuotaEntry struct {
-	dayKey         string
-	monthKey       string
-	baseDailyReq   int64
-	baseMonthlyReq int64
-	baseDailyTok   int64
-	baseMonthlyTok int64
-}
-
-// persistedQuotaStore synchronizes in-memory atomic reservations with
-// persisted enterprise_inference_usage_daily counters per UTC day and month.
-type persistedQuotaStore struct {
-	repo         Repository
-	orgID        string
-	now          func() time.Time
-	mem          *inferencepool.MemoryQuotaStore
-	hydrateGroup singleflight.Group
-
-	mu             sync.Mutex
-	entries        map[string]persistedQuotaEntry
-	lastPruneDay   string
-	lastPruneMonth string
-}
-
-func newPersistedQuotaStore(repo Repository, orgID string, nowFn func() time.Time) *persistedQuotaStore {
-	return &persistedQuotaStore{
-		repo:    repo,
-		orgID:   orgID,
-		now:     nowFn,
-		mem:     inferencepool.NewMemoryQuotaStore(nowFn),
-		entries: make(map[string]persistedQuotaEntry),
-	}
-}
-
-func (q *persistedQuotaStore) pruneStaleLocked(dayKey, monthKey string) {
-	for id, entry := range q.entries {
-		if entry.monthKey != monthKey {
-			delete(q.entries, id)
-			continue
-		}
-		if entry.dayKey != dayKey {
-			if entry.baseMonthlyReq == 0 && entry.baseMonthlyTok == 0 {
-				delete(q.entries, id)
-				continue
-			}
-			entry.dayKey = ""
-			entry.baseDailyReq = 0
-			entry.baseDailyTok = 0
-			q.entries[id] = entry
-		}
-	}
-	q.lastPruneDay = dayKey
-	q.lastPruneMonth = monthKey
-}
-
-func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID string, quota inferencepool.EffectiveQuota, estimatedTokens int64) (inferencepool.QuotaReservation, error) {
-	now := q.now().UTC()
-	dayKey := now.Format("2006-01-02")
-	monthKey := now.Format("2006-01")
-
-	q.mu.Lock()
-	if q.lastPruneDay != dayKey || q.lastPruneMonth != monthKey {
-		q.pruneStaleLocked(dayKey, monthKey)
-	}
-	entry := q.entries[accountID]
-	needsHydrate := entry.dayKey != dayKey || entry.monthKey != monthKey
-	q.mu.Unlock()
-
-	if needsHydrate && q.repo != nil {
-		if err := ctx.Err(); err != nil {
-			return inferencepool.QuotaReservation{}, err
-		}
-		flightKey := accountID + "\x00" + dayKey + "\x00" + monthKey
-		ch := q.hydrateGroup.DoChan(flightKey, func() (any, error) {
-			// Detach from the first caller's cancellation so one aborted request
-			// does not abort hydration for other coalesced callers.
-			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultQuotaHydrateTimeout)
-			defer cancel()
-
-			q.mu.Lock()
-			cur := q.entries[accountID]
-			needDay := cur.dayKey != dayKey
-			needMonth := cur.monthKey != monthKey
-			q.mu.Unlock()
-			if !needDay && !needMonth {
-				return nil, nil
-			}
-
-			var (
-				dailyTotals   InferenceUsageTotals
-				monthlyTotals InferenceUsageTotals
-				dErr, mErr    error
-			)
-			if needDay {
-				dailyTotals, dErr = q.repo.GetInferenceUsageDailyForAccount(fetchCtx, q.orgID, accountID, now)
-			}
-			if needMonth {
-				monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-				monthlyTotals, mErr = q.repo.GetInferenceUsageRangeForAccount(fetchCtx, q.orgID, accountID, monthStart, now)
-			}
-			if dErr != nil || mErr != nil {
-				return nil, errors.Join(dErr, mErr)
-			}
-
-			q.mu.Lock()
-			if q.lastPruneDay != dayKey || q.lastPruneMonth != monthKey {
-				q.pruneStaleLocked(dayKey, monthKey)
-			}
-			updated := q.entries[accountID]
-			snap := q.mem.GetUsage(fetchCtx, accountID)
-			if needDay && updated.dayKey != dayKey {
-				updated.baseDailyReq = quotamath.SaturatingSubNonNegative(
-					quotamath.ClampNonNegative(dailyTotals.RequestCount),
-					quotamath.ClampNonNegative(snap.DailyRequests),
-				)
-				updated.baseDailyTok = quotamath.SaturatingSubNonNegative(
-					quotamath.ClampNonNegative(dailyTotals.TotalTokens),
-					quotamath.ClampNonNegative(snap.DailyTokens),
-				)
-				updated.dayKey = dayKey
-			}
-			if needMonth && updated.monthKey != monthKey {
-				updated.baseMonthlyReq = quotamath.SaturatingSubNonNegative(
-					quotamath.ClampNonNegative(monthlyTotals.RequestCount),
-					quotamath.ClampNonNegative(snap.MonthlyRequests),
-				)
-				updated.baseMonthlyTok = quotamath.SaturatingSubNonNegative(
-					quotamath.ClampNonNegative(monthlyTotals.TotalTokens),
-					quotamath.ClampNonNegative(snap.MonthlyTokens),
-				)
-				updated.monthKey = monthKey
-			}
-			q.entries[accountID] = updated
-			q.mu.Unlock()
-			return nil, nil
-		})
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return inferencepool.QuotaReservation{}, ctx.Err()
-		}
-	}
-
-	q.mu.Lock()
-	cur := q.entries[accountID]
-	var baseReq, baseMonReq, baseTok, baseMonTok int64
-	if cur.dayKey == dayKey {
-		baseReq = cur.baseDailyReq
-		baseTok = cur.baseDailyTok
-	}
-	if cur.monthKey == monthKey {
-		baseMonReq = cur.baseMonthlyReq
-		baseMonTok = cur.baseMonthlyTok
-	}
-	q.mu.Unlock()
-
-	adjResult := quotamath.AdjustQuotaForPersistedUsage(
-		quotamath.Effective{
-			DailyRequestLimit:   quota.DailyRequestLimit,
-			MonthlyRequestLimit: quota.MonthlyRequestLimit,
-			DailyTokenLimit:     quota.DailyTokenLimit,
-			MonthlyTokenLimit:   quota.MonthlyTokenLimit,
-			MaxConcurrency:      quota.MaxConcurrency,
-			PriorityTier:        int(quota.PriorityTier),
-		},
-		quotamath.Counters{
-			DailyRequests:   baseReq,
-			MonthlyRequests: baseMonReq,
-			DailyTokens:     baseTok,
-			MonthlyTokens:   baseMonTok,
-		},
-	)
-	if adjResult.Exhausted {
-		return inferencepool.QuotaReservation{}, persistedQuotaExceededError(adjResult.ExhaustedScope)
-	}
-
-	adj := quota
-	adj.DailyRequestLimit = adjResult.Remaining.DailyRequestLimit
-	adj.MonthlyRequestLimit = adjResult.Remaining.MonthlyRequestLimit
-	adj.DailyTokenLimit = adjResult.Remaining.DailyTokenLimit
-	adj.MonthlyTokenLimit = adjResult.Remaining.MonthlyTokenLimit
-
-	return q.mem.CheckAndReserve(ctx, accountID, adj, estimatedTokens)
-}
-
-func persistedQuotaExceededError(scope int) error {
-	var (
-		msg        string
-		limitScope string
-		retryAfter time.Duration
-	)
-	switch scope {
-	case quotamath.LimitScopeDailyRequests:
-		msg, limitScope, retryAfter = "daily request quota exceeded", "daily_requests", time.Hour
-	case quotamath.LimitScopeDailyTokens:
-		msg, limitScope, retryAfter = "daily token quota exceeded", "daily_tokens", time.Hour
-	case quotamath.LimitScopeMonthlyTokens:
-		msg, limitScope, retryAfter = "monthly token quota exceeded", "monthly_tokens", 24*time.Hour
-	case quotamath.LimitScopeMonthlyRequests:
-		msg, limitScope, retryAfter = "monthly request quota exceeded", "monthly_requests", 24*time.Hour
-	default:
-		msg, limitScope, retryAfter = fmt.Sprintf("quota exceeded for unexpected scope %d", scope), "unknown", time.Hour
-	}
-	return &inferencepool.PoolError{
-		Code:       inferencepool.ErrCodeQuotaExceeded,
-		Message:    msg,
-		HTTPStatus: http.StatusTooManyRequests,
-		RetryAfter: retryAfter,
-		LimitScope: limitScope,
-		Err:        inferencepool.ErrQuotaExceeded,
-	}
-}
-
-func (q *persistedQuotaStore) CommitUsage(ctx context.Context, res inferencepool.QuotaReservation, usage inferencepool.TokenUsage) error {
-	return q.mem.CommitUsage(ctx, res, usage)
-}
-
-func (q *persistedQuotaStore) ReleaseReservation(ctx context.Context, res inferencepool.QuotaReservation) error {
-	return q.mem.ReleaseReservation(ctx, res)
-}
-
-func (q *persistedQuotaStore) GetUsage(ctx context.Context, accountID string) inferencepool.UsageSnapshot {
-	return q.mem.GetUsage(ctx, accountID)
 }
 
 // CreateInferenceNodeInput holds fields to register a LAN shared inference node.
@@ -969,23 +740,16 @@ func (s *Service) ListPoolModelsForAuth(ctx context.Context, auth InferenceAuthC
 // pipeline (quota check -> priority fair queue -> health-routed failover proxy
 // with transparent SSE streaming and daily usage + audit metering).
 func (s *Service) ProxyChatCompletions(ctx context.Context, auth InferenceAuthContext, body []byte, w InferenceGatewayWriter) error {
-	var envelope struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil || strings.TrimSpace(envelope.Model) == "" {
-		return &inferencepool.PoolError{
-			Code:       inferencepool.ErrCodeInvalidRequest,
-			Message:    "model is required in chat completion request",
-			HTTPStatus: http.StatusBadRequest,
-			Err:        inferencepool.ErrInvalidRequest,
-		}
+	prepared, err := inferencepool.PrepareChatRequest(body)
+	if err != nil {
+		return err
 	}
 
 	rt, err := s.ensureOrgInferenceRuntime(ctx, auth.Org)
 	if err != nil {
 		return err
 	}
-	if !s.isModelPermittedForCaller(rt, auth, strings.TrimSpace(envelope.Model)) {
+	if !s.isModelPermittedForCaller(rt, auth, prepared.Model) {
 		return ErrModelNotAllowed
 	}
 
@@ -998,7 +762,7 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, auth InferenceAuthCo
 		Role:             auth.Member.Role,
 		PriorityOverride: priority,
 	}
-	_, err = rt.pool.ProxyChatCompletions(ctx, caller, body, w)
+	_, err = rt.pool.ProxyChatCompletions(ctx, caller, prepared.ForwardBody, w)
 	return err
 }
 

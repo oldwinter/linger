@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 )
@@ -68,6 +69,9 @@ var (
 	ErrJITDisabled = errors.New("just-in-time provisioning is disabled for this SSO provider")
 	// ErrModelNotAllowed reports an inference request for a model disallowed by token or quota policy.
 	ErrModelNotAllowed = errors.New("model is not permitted by inference token or quota policy")
+	// ErrQuotaStoreUnavailable reports that persisted inference quota usage could
+	// not be hydrated from storage, so the request failed closed.
+	ErrQuotaStoreUnavailable = inferencepool.ErrQuotaStoreUnavailable
 )
 
 // PolicyViolationError wraps a policy.PolicyLockedError with human-readable
