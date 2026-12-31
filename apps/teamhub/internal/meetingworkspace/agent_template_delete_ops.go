@@ -119,7 +119,88 @@ WHERE tenant_id = $1
   AND owner_actor_id = $2
   AND id = $3
 FOR UPDATE`
+
+	lockPreferencesForUpdateSQL = `SELECT 1
+FROM public.meeting_workspace_preferences
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+FOR UPDATE`
+
+	listSeriesRefsForTemplateForUpdateSQL = `SELECT calendar_series_id, length_mode
+FROM public.meeting_series_template_defaults
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND template_id = $3
+ORDER BY calendar_series_id ASC
+FOR UPDATE`
+
+	deleteExactSeriesDefaultsForTemplateSQL = `DELETE FROM public.meeting_series_template_defaults
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND template_id = $3
+  AND calendar_series_id = ANY($4::text[])`
+
+	countRemainingSeriesDefaultsForTemplateSQL = `SELECT count(*)
+FROM public.meeting_series_template_defaults
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND template_id = $3`
+
+	resetExactSummaryConfigsForTemplateSQL = `UPDATE public.meeting_summary_configs
+SET template_id = NULL
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND template_id = $3
+  AND capture_session_id = ANY($4::text[])`
+
+	countRemainingSummaryConfigsForTemplateSQL = `SELECT count(*)
+FROM public.meeting_summary_configs
+WHERE tenant_id = $1
+  AND owner_actor_id = $2
+  AND template_id = $3`
 )
+
+func lockCustomTemplateForShareTx(ctx context.Context, q *store.Queries, tenantID, ownerActorID, templateID string) error {
+	if IsBuiltinTemplate(templateID) {
+		return nil
+	}
+	if err := q.LockMeetingSummaryTemplateForShare(ctx, store.LockMeetingSummaryTemplateForShareParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		TemplateID:   templateID,
+	}); err != nil {
+		return fmt.Errorf("lock custom summary template for share: %w", err)
+	}
+	return nil
+}
+
+func listSeriesRefsForTemplateForUpdate(
+	ctx context.Context,
+	q summaryConfigQueryRower,
+	tenantID, ownerActorID, templateID string,
+) ([]TemplateDeleteSeriesRef, error) {
+	rows, err := q.Query(ctx, listSeriesRefsForTemplateForUpdateSQL, tenantID, ownerActorID, templateID)
+	if err != nil {
+		return nil, fmt.Errorf("lock series defaults referencing template: %w", err)
+	}
+	defer rows.Close()
+
+	refs := make([]TemplateDeleteSeriesRef, 0)
+	for rows.Next() {
+		var seriesID, mode string
+		if err := rows.Scan(&seriesID, &mode); err != nil {
+			return nil, fmt.Errorf("scan locked series default: %w", err)
+		}
+		refs = append(refs, TemplateDeleteSeriesRef{
+			CalendarSeriesID: seriesID,
+			LengthMode:       LengthMode(mode),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate locked series defaults: %w", err)
+	}
+	return refs, nil
+}
 
 func listSummaryConfigIDsForTemplate(
 	ctx context.Context,
@@ -247,9 +328,11 @@ func (s *Service) InspectTemplateAgent(
 // template and cleans up preferences, recurring series defaults, and
 // per-meeting summary configs.
 //
-// Lock order matches ConfirmWebSummaryConfig to remain deadlock-free and
-// phantom-free:
+// Lock order matches UpdatePreferences, PutSeriesDefault, and
+// ConfirmWebSummaryConfig to remain deadlock-free and phantom-free:
 // PreferencesLockKey -> meeting_summary_templates (FOR UPDATE) ->
+// meeting_workspace_preferences (FOR UPDATE) ->
+// meeting_series_template_defaults (ORDER BY calendar_series_id ASC FOR UPDATE) ->
 // meeting_summary_configs (ORDER BY capture_session_id ASC FOR UPDATE).
 func (s *Service) DeleteTemplateAgent(
 	ctx context.Context,
@@ -275,10 +358,10 @@ func (s *Service) DeleteTemplateAgent(
 		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
 			return err
 		}
-		// Acquire FOR UPDATE on the template row BEFORE scanning/locking
-		// meeting_summary_configs so concurrent ConfirmWebSummaryConfig
-		// (which locks meeting_summary_templates FOR SHARE first) cannot
-		// bind a new summary config while we verify cascade impact and delete.
+		// 1. Lock meeting_summary_templates FOR UPDATE first so concurrent
+		// ConfirmWebSummaryConfig / PutSeriesDefault / UpdatePreferences
+		// (which lock meeting_summary_templates FOR SHARE first) cannot bind
+		// new references while we verify cascade impact and delete.
 		var locked int
 		if err := tx.QueryRow(ctx, lockCustomTemplateForUpdateSQL, tenantID, ownerActorID, templateID).Scan(&locked); errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -306,22 +389,28 @@ func (s *Service) DeleteTemplateAgent(
 			return &VersionConflictError{CurrentStateVersion: liveVersion}
 		}
 
+		// 2. Lock meeting_workspace_preferences FOR UPDATE (if row exists).
+		var prefLocked int
+		if err := tx.QueryRow(ctx, lockPreferencesForUpdateSQL, tenantID, ownerActorID).Scan(&prefLocked); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("lock preferences for delete TOCTOU: %w", err)
+		}
 		prefs, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
 		if err != nil {
 			return err
 		}
-		seriesRows, err := q.ListMeetingSeriesTemplateDefaults(ctx, store.ListMeetingSeriesTemplateDefaultsParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-		})
+
+		// 3. Lock referencing meeting_series_template_defaults ORDER BY calendar_series_id ASC FOR UPDATE.
+		seriesRefs, err := listSeriesRefsForTemplateForUpdate(ctx, tx, tenantID, ownerActorID, templateID)
 		if err != nil {
-			return fmt.Errorf("list series defaults for delete TOCTOU: %w", err)
+			return err
 		}
-		seriesRefs := filterSeriesRefsForTemplate(seriesRows, templateID)
+
+		// 4. Lock referencing meeting_summary_configs ORDER BY capture_session_id ASC FOR UPDATE.
 		summaryIDs, err := listSummaryConfigIDsForTemplate(ctx, tx, tenantID, ownerActorID, templateID, true)
 		if err != nil {
 			return err
 		}
+
 		isDefault := prefs.DefaultTemplateID == templateID
 		liveCascadeDigest := TemplateDeleteCascadeDigest(templateID, isDefault, seriesRefs, summaryIDs)
 		if subtle.ConstantTimeCompare([]byte(liveCascadeDigest), []byte(expectedCascadeDigest)) != 1 {
@@ -344,20 +433,49 @@ func (s *Service) DeleteTemplateAgent(
 		}); err != nil {
 			return fmt.Errorf("clean template from preferences: %w", err)
 		}
-		if err := q.DeleteSeriesDefaultsForTemplate(ctx, store.DeleteSeriesDefaultsForTemplateParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			TemplateID:   templateID,
-		}); err != nil {
-			return fmt.Errorf("clean template from series defaults: %w", err)
+
+		// Belt-and-suspenders: delete ONLY the exact locked series default IDs
+		// and assert zero remaining references to templateID before commit.
+		if len(seriesRefs) > 0 {
+			seriesIDs := make([]string, len(seriesRefs))
+			for i, ref := range seriesRefs {
+				seriesIDs[i] = ref.CalendarSeriesID
+			}
+			tag, err := tx.Exec(ctx, deleteExactSeriesDefaultsForTemplateSQL, tenantID, ownerActorID, templateID, seriesIDs)
+			if err != nil {
+				return fmt.Errorf("clean exact locked series defaults: %w", err)
+			}
+			if tag.RowsAffected() != int64(len(seriesIDs)) {
+				return &VersionConflictError{CurrentStateVersion: liveVersion}
+			}
 		}
-		if err := q.ResetSummaryConfigsForTemplate(ctx, store.ResetSummaryConfigsForTemplateParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			TemplateID:   templateID,
-		}); err != nil {
-			return fmt.Errorf("clean template from summary configs: %w", err)
+		var remainingSeries int64
+		if err := tx.QueryRow(ctx, countRemainingSeriesDefaultsForTemplateSQL, tenantID, ownerActorID, templateID).Scan(&remainingSeries); err != nil {
+			return fmt.Errorf("verify remaining series defaults for template: %w", err)
 		}
+		if remainingSeries != 0 {
+			return &VersionConflictError{CurrentStateVersion: liveVersion}
+		}
+
+		// Belt-and-suspenders: reset ONLY the exact locked summary config IDs
+		// and assert zero remaining references to templateID before commit.
+		if len(summaryIDs) > 0 {
+			tag, err := tx.Exec(ctx, resetExactSummaryConfigsForTemplateSQL, tenantID, ownerActorID, templateID, summaryIDs)
+			if err != nil {
+				return fmt.Errorf("clean exact locked summary configs: %w", err)
+			}
+			if tag.RowsAffected() != int64(len(summaryIDs)) {
+				return &VersionConflictError{CurrentStateVersion: liveVersion}
+			}
+		}
+		var remainingSummaries int64
+		if err := tx.QueryRow(ctx, countRemainingSummaryConfigsForTemplateSQL, tenantID, ownerActorID, templateID).Scan(&remainingSummaries); err != nil {
+			return fmt.Errorf("verify remaining summary configs for template: %w", err)
+		}
+		if remainingSummaries != 0 {
+			return &VersionConflictError{CurrentStateVersion: liveVersion}
+		}
+
 		result = TemplateDeleteResult{
 			DefaultReset:          isDefault,
 			SeriesDefaultsRemoved: len(seriesRefs),
@@ -369,4 +487,48 @@ func (s *Service) DeleteTemplateAgent(
 		return TemplateDeleteResult{}, err
 	}
 	return result, nil
+}
+
+func (s *Service) putSeriesDefaultTx(
+	ctx context.Context,
+	q *store.Queries,
+	inTx bool,
+	tenantID, ownerActorID, seriesID, templateID, lengthMode string,
+) (SeriesTemplateDefault, error) {
+	if inTx {
+		if err := lockCustomTemplateForShareTx(ctx, q, tenantID, ownerActorID, templateID); err != nil {
+			return SeriesTemplateDefault{}, err
+		}
+	}
+	prefs, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
+	if err != nil {
+		return SeriesTemplateDefault{}, err
+	}
+	tpl, err := s.resolveTemplateTx(ctx, q, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
+	if err != nil {
+		return SeriesTemplateDefault{}, err
+	}
+	mode := strings.TrimSpace(lengthMode)
+	if mode == "" {
+		mode = string(tpl.DefaultLengthMode)
+	}
+	if !ValidLengthMode(mode) {
+		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid length_mode %q", ErrInvalidInput, mode)
+	}
+	row, err := q.UpsertMeetingSeriesTemplateDefault(ctx, store.UpsertMeetingSeriesTemplateDefaultParams{
+		TenantID:         tenantID,
+		OwnerActorID:     ownerActorID,
+		CalendarSeriesID: seriesID,
+		TemplateID:       tpl.ID,
+		LengthMode:       mode,
+	})
+	if err != nil {
+		return SeriesTemplateDefault{}, fmt.Errorf("upsert series default: %w", err)
+	}
+	return SeriesTemplateDefault{
+		CalendarSeriesID: row.CalendarSeriesID,
+		TemplateID:       row.TemplateID,
+		LengthMode:       LengthMode(row.LengthMode),
+		UpdatedAt:        row.UpdatedAt.Time.UTC(),
+	}, nil
 }

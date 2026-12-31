@@ -868,6 +868,11 @@ func (s *Service) updatePreferencesTx(ctx context.Context, q *store.Queries, ten
 		if tplID == "" || utf8.RuneCountInString(tplID) > 128 {
 			return WorkspacePreferences{}, fmt.Errorf("%w: invalid default_template_id", ErrInvalidInput)
 		}
+		if s.canBeginTx() {
+			if err := lockCustomTemplateForShareTx(ctx, q, tenantID, ownerActorID, tplID); err != nil {
+				return WorkspacePreferences{}, err
+			}
+		}
 		tpl, err := s.resolveTemplateTx(ctx, q, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs)
 		if err != nil {
 			return WorkspacePreferences{}, fmt.Errorf("%w: unknown default_template_id %q", ErrInvalidInput, tplID)
@@ -1289,37 +1294,22 @@ func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, 
 	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes || templateID == "" || utf8.RuneCountInString(templateID) > 128 {
 		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid calendar_series_id or template_id", ErrInvalidInput)
 	}
-	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
-	if err != nil {
+	if !s.canBeginTx() {
+		return s.putSeriesDefaultTx(ctx, s.queries, false, tenantID, ownerActorID, seriesID, templateID, lengthMode)
+	}
+	var saved SeriesTemplateDefault
+	if err := s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
+		var txErr error
+		saved, txErr = s.putSeriesDefaultTx(ctx, q, true, tenantID, ownerActorID, seriesID, templateID, lengthMode)
+		return txErr
+	}); err != nil {
 		return SeriesTemplateDefault{}, err
 	}
-	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
-	if err != nil {
-		return SeriesTemplateDefault{}, err
-	}
-	mode := strings.TrimSpace(lengthMode)
-	if mode == "" {
-		mode = string(tpl.DefaultLengthMode)
-	}
-	if !ValidLengthMode(mode) {
-		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid length_mode %q", ErrInvalidInput, mode)
-	}
-	row, err := s.queries.UpsertMeetingSeriesTemplateDefault(ctx, store.UpsertMeetingSeriesTemplateDefaultParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CalendarSeriesID: seriesID,
-		TemplateID:       tpl.ID,
-		LengthMode:       mode,
-	})
-	if err != nil {
-		return SeriesTemplateDefault{}, fmt.Errorf("upsert series default: %w", err)
-	}
-	return SeriesTemplateDefault{
-		CalendarSeriesID: row.CalendarSeriesID,
-		TemplateID:       row.TemplateID,
-		LengthMode:       LengthMode(row.LengthMode),
-		UpdatedAt:        row.UpdatedAt.Time.UTC(),
-	}, nil
+	return saved, nil
 }
 
 // DeleteSeriesDefault removes a recurring calendar series default override.
@@ -1328,15 +1318,27 @@ func (s *Service) DeleteSeriesDefault(ctx context.Context, tenantID, ownerActorI
 	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes {
 		return fmt.Errorf("%w: invalid calendar_series_id", ErrInvalidInput)
 	}
-	_, err := s.queries.DeleteMeetingSeriesTemplateDefault(ctx, store.DeleteMeetingSeriesTemplateDefaultParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CalendarSeriesID: seriesID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	deleteWith := func(q *store.Queries) error {
+		_, err := q.DeleteMeetingSeriesTemplateDefault(ctx, store.DeleteMeetingSeriesTemplateDefaultParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CalendarSeriesID: seriesID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return err
+	if !s.canBeginTx() {
+		return deleteWith(s.queries)
+	}
+	return s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
+		return deleteWith(q)
+	})
 }
 
 // RecordQuickNotesMemoFusion records when a summary/quick-notes run fused

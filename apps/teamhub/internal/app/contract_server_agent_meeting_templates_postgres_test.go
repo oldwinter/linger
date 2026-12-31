@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,11 +11,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
@@ -809,5 +812,190 @@ func TestAgentMeetingTemplatesPostgresDeleteCascadeDriftTOCTOU(t *testing.T) {
 	}
 	if inspRepAfter, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tplReplay.Id); err != nil || inspRepAfter.SeriesDefaultCount != 1 {
 		t.Fatalf("replayed drifted card unexpectedly mutated template or series default: insp=%+v err=%v", inspRepAfter, err)
+	}
+}
+
+func TestAgentMeetingTemplatesPostgresConcurrentV0WritersSerialization(t *testing.T) {
+	t.Parallel()
+
+	f := newTemplatesPGFixture(t, "v0race")
+	ctx := t.Context()
+
+	createTpl := func(slug string) meetingworkspace.Template {
+		t.Helper()
+		tpl, err := f.mw.CreateTemplate(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.CreateTemplateInput{
+			Slug:   slug,
+			NameEn: "Race " + slug,
+		})
+		if err != nil {
+			t.Fatalf("CreateTemplate(%s): %v", slug, err)
+		}
+		return tpl
+	}
+
+	// Part A: 12 rounds of concurrent v0 PutSeriesDefault vs DeleteTemplateAgent.
+	// Every round MUST linearize cleanly to either:
+	//   (1) PutSeriesDefault first -> DeleteTemplateAgent fails with ErrVersionConflict and 0 deletions (series default survives), OR
+	//   (2) DeleteTemplateAgent first (0 series defaults deleted) -> PutSeriesDefault fails with ErrNotFound.
+	// A committed series default is NEVER silently deleted.
+	for i := range 12 {
+		tpl := createTpl(fmt.Sprintf("race_put_%d", i))
+		insp, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seriesID := fmt.Sprintf("cal_v0_race_put_%d", i)
+
+		start := make(chan struct{})
+		var (
+			putErr error
+			delRes meetingworkspace.TemplateDeleteResult
+			delErr error
+			wg     sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, putErr = f.mw.PutSeriesDefault(ctx, f.actor1.tenantID, f.actor1.humanActorID, seriesID, tpl.ID, "concise")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			delRes, delErr = f.mw.DeleteTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID, insp.StateVersion, insp.CascadeDigest)
+		}()
+		close(start)
+		wg.Wait()
+
+		switch {
+		case putErr == nil && errors.Is(delErr, meetingworkspace.ErrVersionConflict):
+			// PutSeriesDefault won first -> template and series default MUST both survive.
+			if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID); err != nil {
+				t.Fatalf("round %d: template disappeared after ErrVersionConflict: %v", i, err)
+			}
+			def, err := f.mw.InspectSeriesDefaultAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, seriesID)
+			if err != nil || def == nil || def.TemplateID != tpl.ID {
+				t.Fatalf("round %d: committed series default lost after conflict: def=%+v err=%v", i, def, err)
+			}
+		case delErr == nil && errors.Is(putErr, meetingworkspace.ErrNotFound):
+			// DeleteTemplateAgent won first -> 0 series defaults deleted and PutSeriesDefault saw ErrNotFound.
+			if delRes.SeriesDefaultsRemoved != 0 || delRes.DefaultReset || delRes.SummaryConfigsReset != 0 {
+				t.Fatalf("round %d: unexpected cascade counts when delete won first: %+v", i, delRes)
+			}
+			def, err := f.mw.InspectSeriesDefaultAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, seriesID)
+			if err != nil || def != nil {
+				t.Fatalf("round %d: orphan series default persisted after delete won: def=%+v err=%v", i, def, err)
+			}
+		default:
+			t.Fatalf("round %d: non-linearizable outcome putErr=%v delErr=%v delRes=%+v", i, putErr, delErr, delRes)
+		}
+	}
+
+	// Part B: 8 rounds of 3-way concurrent storm: v0 UpdatePreferences + v0 DeleteSeriesDefault + DeleteTemplateAgent.
+	// Proves strict total lock order (zero deadlocks, zero phantoms).
+	for i := range 8 {
+		tpl := createTpl(fmt.Sprintf("race_storm_%d", i))
+		seriesID := fmt.Sprintf("cal_v0_storm_%d", i)
+		if _, err := f.mw.PutSeriesDefault(ctx, f.actor1.tenantID, f.actor1.humanActorID, seriesID, tpl.ID, "standard"); err != nil {
+			t.Fatalf("seed storm series %d: %v", i, err)
+		}
+		insp, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID)
+		if err != nil || insp.SeriesDefaultCount != 1 {
+			t.Fatalf("inspect storm %d: insp=%+v err=%v", i, insp, err)
+		}
+
+		start := make(chan struct{})
+		var (
+			prefErr   error
+			delSerErr error
+			delTplRes meetingworkspace.TemplateDeleteResult
+			delTplErr error
+			wg        sync.WaitGroup
+		)
+		tplIDCopy := tpl.ID
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, prefErr = f.mw.UpdatePreferences(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.UpdatePreferencesInput{
+				DefaultTemplateID: &tplIDCopy,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			delSerErr = f.mw.DeleteSeriesDefault(ctx, f.actor1.tenantID, f.actor1.humanActorID, seriesID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			delTplRes, delTplErr = f.mw.DeleteTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID, insp.StateVersion, insp.CascadeDigest)
+		}()
+		close(start)
+		wg.Wait()
+
+		if delTplErr == nil {
+			if delTplRes.DefaultReset || delTplRes.SeriesDefaultsRemoved != 1 || delTplRes.SummaryConfigsReset != 0 {
+				t.Fatalf("storm %d: unexpected cascade counts when delete won: %+v", i, delTplRes)
+			}
+			if !errors.Is(prefErr, meetingworkspace.ErrInvalidInput) {
+				t.Fatalf("storm %d: UpdatePreferences should fail with ErrInvalidInput after delete, got %v", i, prefErr)
+			}
+			if !errors.Is(delSerErr, meetingworkspace.ErrNotFound) {
+				t.Fatalf("storm %d: DeleteSeriesDefault should fail with ErrNotFound after delete, got %v", i, delSerErr)
+			}
+		} else {
+			if !errors.Is(delTplErr, meetingworkspace.ErrVersionConflict) {
+				t.Fatalf("storm %d: unexpected DeleteTemplateAgent error %v (want ErrVersionConflict)", i, delTplErr)
+			}
+			if prefErr != nil && delSerErr != nil {
+				t.Fatalf("storm %d: DeleteTemplateAgent hit ErrVersionConflict even though both concurrent writers failed (prefErr=%v delSerErr=%v)", i, prefErr, delSerErr)
+			}
+			if _, err := f.mw.InspectTemplateAgent(ctx, f.actor1.tenantID, f.actor1.humanActorID, tpl.ID); err != nil {
+				t.Fatalf("storm %d: template deleted despite ErrVersionConflict: %v", i, err)
+			}
+			// Reset preferences default back to auto before next round.
+			autoID := "auto"
+			if _, err := f.mw.UpdatePreferences(ctx, f.actor1.tenantID, f.actor1.humanActorID, meetingworkspace.UpdatePreferencesInput{
+				DefaultTemplateID: &autoID,
+			}); err != nil {
+				t.Fatalf("storm %d reset default_template_id: %v", i, err)
+			}
+		}
+	}
+
+	// Part C: Deterministic lock-serialization proof.
+	// Hold PreferencesLockKey in a separate PG tx, launch v0 PutSeriesDefault (blocks on PreferencesLockKey),
+	// verify it stays blocked while lock is held, then release and confirm v0 PutSeriesDefault acquires the lock and succeeds cleanly.
+	tplLock := createTpl("race_det_lock")
+	holdTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holdTx.Rollback(ctx) }()
+	if err := store.New(holdTx).AcquireAdvisoryTransactionLock(ctx, meetingworkspace.PreferencesLockKey(f.actor1.tenantID, f.actor1.humanActorID)); err != nil {
+		t.Fatalf("acquire PreferencesLockKey: %v", err)
+	}
+	putDone := make(chan error, 1)
+	go func() {
+		_, err := f.mw.PutSeriesDefault(ctx, f.actor1.tenantID, f.actor1.humanActorID, "cal_det_lock", tplLock.ID, "concise")
+		putDone <- err
+	}()
+	select {
+	case err := <-putDone:
+		t.Fatalf("v0 PutSeriesDefault completed while PreferencesLockKey was held (err=%v); missing advisory lock serialization", err)
+	case <-time.After(120 * time.Millisecond):
+		// Expected: v0 PutSeriesDefault is blocked waiting on PreferencesLockKey.
+	}
+	if err := holdTx.Rollback(ctx); err != nil {
+		t.Fatalf("release PreferencesLockKey: %v", err)
+	}
+	select {
+	case err := <-putDone:
+		if err != nil {
+			t.Fatalf("v0 PutSeriesDefault failed after lock release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("v0 PutSeriesDefault did not finish after PreferencesLockKey release")
 	}
 }

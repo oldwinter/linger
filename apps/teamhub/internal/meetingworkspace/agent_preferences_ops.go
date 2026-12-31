@@ -377,6 +377,9 @@ func (s *Service) applyPreferencesPatchTx(
 		if !ValidTemplateID(tplID) {
 			return WorkspacePreferences{}, fmt.Errorf("%w: invalid default_template_id", ErrInvalidInput)
 		}
+		if err := lockCustomTemplateForShareTx(ctx, q, tenantID, ownerActorID, tplID); err != nil {
+			return WorkspacePreferences{}, err
+		}
 		tpl, err := s.resolveTemplateTx(ctx, q, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs)
 		if errors.Is(err, ErrNotFound) {
 			return WorkspacePreferences{}, fmt.Errorf("%w: default_template_id does not reference an accessible summary template", ErrInvalidInput)
@@ -538,6 +541,9 @@ func (s *Service) PutSeriesDefaultAgent(
 		}
 		q := store.New(tx)
 		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(input.TenantID, input.OwnerActorID)); err != nil {
+			return err
+		}
+		if err := lockCustomTemplateForShareTx(ctx, q, input.TenantID, input.OwnerActorID, templateID); err != nil {
 			return err
 		}
 		prefs, err := s.readPreferencesTx(ctx, q, input.TenantID, input.OwnerActorID)
