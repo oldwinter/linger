@@ -441,7 +441,7 @@ export function OcrTesterCard({
     setCopied(false);
 
     try {
-      const response = await runLocalComputerOcr(
+      const raw: unknown = await runLocalComputerOcr(
         client,
         tenantId,
         computerId,
@@ -452,6 +452,7 @@ export function OcrTesterCard({
         },
         controller.signal,
       );
+      const response = normalizeLocalOcrResponse(raw);
       if (seq !== selectionSeqRef.current || controller.signal.aborted) {
         return;
       }
@@ -460,7 +461,7 @@ export function OcrTesterCard({
         recognizingRef.current = false;
       }
       setRecognizing(false);
-      setResult(normalizeLocalOcrResponse(response));
+      setResult(response);
       setRunError(null);
     } catch (error) {
       if (seq !== selectionSeqRef.current || controller.signal.aborted) {

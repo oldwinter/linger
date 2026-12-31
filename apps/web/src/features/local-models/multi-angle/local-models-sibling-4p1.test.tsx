@@ -44,7 +44,9 @@ import { CustomModelsSection } from "./custom-models-section";
 import {
   buildOcrLineKeys,
   localComputerOcrPath,
+  normalizeLocalOcrLine,
   normalizeLocalOcrResponse,
+  runLocalComputerOcr,
 } from "./ocr-queries";
 import { OcrTesterCard } from "./ocr-tester-card";
 
@@ -1103,9 +1105,102 @@ describe("Chaos QA #3499: web/local-models 4xP1 resilience and synchronous useRe
         provider: "",
         text: "",
       });
+      expect(normalizeLocalOcrLine(null)).toBeNull();
+      expect(normalizeLocalOcrResponse(null)).toEqual({
+        latency_ms: 0,
+        lines: [],
+        model: "",
+        provider: "",
+        text: "",
+      });
       expect(
         buildOcrLineKeys([{ text: "Dup" }, { text: "Dup" }, { text: "Other" }]),
       ).toEqual(["line:Dup", "line:Dup#1", "line:Other"]);
+    });
+
+    it("preserves raw runLocalComputerOcr payloads for downstream callers while OcrTesterCard normalizes non-object responses safely", async () => {
+      let wirePayload: unknown = {
+        latency_ms: 19,
+        lines: null,
+        model: "pp-ocrv6-medium",
+        provider: "metal",
+        text: "  Direct text  ",
+      };
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("POST", localComputerOcrPath, () => wirePayload);
+
+      const rawNonArrayLines: unknown = await runLocalComputerOcr(
+        runtime.client,
+        TENANT_ID,
+        COMPUTER_ID,
+        {
+          image_base64: "ZmFrZQ==",
+          mime_type: "image/png",
+        },
+      );
+      expect(rawNonArrayLines).toEqual({
+        latency_ms: 19,
+        lines: null,
+        model: "pp-ocrv6-medium",
+        provider: "metal",
+        text: "  Direct text  ",
+      });
+
+      wirePayload = null;
+      const rawNullResponse: unknown = await runLocalComputerOcr(
+        runtime.client,
+        TENANT_ID,
+        COMPUTER_ID,
+        {
+          image_base64: "ZmFrZQ==",
+          mime_type: "image/png",
+        },
+      );
+      expect(rawNullResponse).toBeNull();
+
+      const { container } = render(
+        <TestErrorBoundary>
+          <QueryClientProvider client={createQueryClient()}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <OcrTesterCard
+                computerId={COMPUTER_ID}
+                liveStatus={makeOcrReadyStatus()}
+                offline={false}
+                onOpenVisionModels={vi.fn()}
+                readOnly={false}
+                tenantId={TENANT_ID}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </TestErrorBoundary>,
+      );
+
+      const fileInput = container.querySelector(
+        "[data-ocr-file-input]",
+      ) as HTMLInputElement;
+      const sampleFile = new File(["fake-png"], "null-response.png", {
+        type: "image/png",
+      });
+      fireEvent.change(fileInput, { target: { files: [sampleFile] } });
+
+      const runBtn = await screen.findByRole("button", {
+        name: "Recognize text",
+      });
+      fireEvent.click(runBtn);
+
+      await waitFor(
+        () => {
+          expect(
+            container.querySelector("[data-test-error-boundary]"),
+          ).toBeNull();
+          expect(container.querySelector("[data-ocr-result]")).toBeTruthy();
+        },
+        { timeout: 1_500 },
+      );
+      expect(
+        screen.getByText("No readable text was detected in this image."),
+      ).toBeVisible();
+      expect(screen.getByText("0 lines")).toBeVisible();
     });
   });
 });

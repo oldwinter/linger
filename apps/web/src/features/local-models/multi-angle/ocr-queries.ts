@@ -108,21 +108,20 @@ export function buildOcrLineKeys(
   });
 }
 
-export async function runLocalComputerOcr(
+export function runLocalComputerOcr(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   body: LocalOcrRequest,
   signal?: AbortSignal,
 ): Promise<LocalOcrResponse> {
-  const data = await teamHubData(
+  return teamHubData(
     client.api.POST(localComputerOcrPath, {
       body,
       params: { path: { computerId, tenantId } },
       signal,
     }),
   );
-  return normalizeLocalOcrResponse(data);
 }
 
 export function formatOcrProviderLabel(
