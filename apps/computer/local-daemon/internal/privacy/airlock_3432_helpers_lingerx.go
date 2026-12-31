@@ -266,13 +266,23 @@ func isISO8601SecOrFracToken3432(s string) bool {
 // UTC offsets) so benign timestamped logs use the non-charging precheckBenign
 // fast path without skipping secret or binary detection.
 func isISO8601TimestampRun3432(sub []string) bool {
-	if len(sub) < 2 || len(sub) > 5 || !isISO8601DateHourPrefix3432(sub[0]) {
+	if len(sub) < 2 || len(sub) > 6 {
 		return false
 	}
-	if len(sub[1]) != 2 || sub[1][0] < '0' || sub[1][0] > '5' || sub[1][1] < '0' || sub[1][1] > '9' {
+	start := 0
+	if !isISO8601DateHourPrefix3432(sub[0]) {
+		if len(sub) >= 3 && !strings.ContainsAny(sub[0], "+/=") &&
+			isBenignAssignmentLHS3386(sub[0]) && isISO8601DateHourPrefix3432(sub[1]) {
+			start = 1
+		} else {
+			return false
+		}
+	}
+	if len(sub)-start > 5 || len(sub[start+1]) != 2 ||
+		sub[start+1][0] < '0' || sub[start+1][0] > '5' || sub[start+1][1] < '0' || sub[start+1][1] > '9' {
 		return false
 	}
-	for _, tok := range sub[2:] {
+	for _, tok := range sub[start+2:] {
 		if !isISO8601SecOrFracToken3432(tok) {
 			return false
 		}
@@ -333,6 +343,11 @@ func isBenignURLDelimRun3432(sub []string) bool {
 		hostIdx = 0
 	} else if isLowercaseDNSScheme3432(sub[0]) && strings.HasPrefix(sub[1], "//") {
 		hostIdx = 1
+	} else if !strings.ContainsAny(sub[0], "+/=") && isBenignAssignmentLHS3386(sub[0]) && strings.HasPrefix(sub[1], "//") {
+		hostIdx = 1
+	} else if len(sub) >= 3 && !strings.ContainsAny(sub[0], "+/=") && isBenignAssignmentLHS3386(sub[0]) &&
+		isLowercaseDNSScheme3432(sub[1]) && strings.HasPrefix(sub[2], "//") {
+		hostIdx = 2
 	} else {
 		return false
 	}
@@ -379,6 +394,9 @@ func isBenignKeyValueRHS3432(rhs string) bool {
 	if rhs == "" || strings.ContainsAny(rhs, "+=") {
 		return false
 	}
+	if isAllUpperMultiSegExplicitBinary3445(rhs) {
+		return false
+	}
 	if isOrdinaryProseWord(rhs) || isBenignAllUpperWordForValue3432(rhs) || allASCIIBase10(rhs) ||
 		isUUIDShape(rhs) || isGitSHAShape(rhs) || isPureHexString(rhs) || isPureHexOrHyphenHex(rhs) ||
 		isLowercasePrefixHexID(rhs) || isBenignModelPathSegment(rhs) || isDatedProtocolTag(rhs) ||
@@ -419,7 +437,7 @@ func isBenignHyphenUnderscoreToken3432(seg string) bool {
 	if len(seg) < 3 || strings.ContainsAny(seg, "+/=") || hasEdgeOrConsecutiveSlugSep(seg) {
 		return false
 	}
-	if !strings.ContainsAny(seg, "-_") {
+	if !strings.ContainsAny(seg, "-_") || isAllUpperMultiSegExplicitBinary3445(seg) {
 		return false
 	}
 	partStart := 0
@@ -434,7 +452,7 @@ func isBenignHyphenUnderscoreToken3432(seg string) bool {
 		}
 		parts++
 		if isAllUpperASCIIWord(part) {
-			if !isBenignAllUpperWordForValue3432(part) {
+			if !isBenignAllUpperPathSeg3445(part) {
 				return false
 			}
 		} else if !isBenignPathSegmentSubPart3386(part) {
@@ -449,13 +467,16 @@ func isBenignGluedSegment3432(seg string, nextByte byte) bool {
 	if seg == "" {
 		return true
 	}
+	if isAllUpperMultiSegExplicitBinary3445(seg) {
+		return false
+	}
 	if isUUIDShape(seg) || isGitSHAShape(seg) || isPureHexString(seg) || isPureHexOrHyphenHex(seg) ||
 		isLowercasePrefixHexID(seg) || isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) ||
 		isBenignCLIFlagToken3366(seg) || isSafeSnakeCaseCodeIdentifier3305(seg) ||
 		isUpperSnakeCaseIdentifier(seg) || isISO8601DateHourPrefix3432(seg) ||
 		(isLowercaseBenignPathSlug(seg) && !hasEdgeOrConsecutiveSlugSep(seg)) ||
 		isBenignTrailingEqToken3386(seg, nextByte) || isBenignKeyValueToken3432(seg) ||
-		isBenignHyphenUnderscoreToken3432(seg) {
+		isBenignHyphenUnderscoreToken3432(seg) || isHyphenatedTitleCaseHeaderName3445(seg) {
 		return true
 	}
 	return !strings.ContainsAny(seg, "+=") && strings.IndexByte(seg, '/') >= 0 && looksLikeBenignSlashToken(seg)
@@ -641,13 +662,13 @@ func probeDashUnderscoreAffixes3432(
 }
 
 // probeGluedEmbeddedBase643432 replaces probeGluedEmbeddedBase643386 with
-// uniform '=' splitting plus compound '-'/'_' segment and dual-sided affix
+// uniform '=' splitting plus compound '-'/'_'/'+' segment and dual-sided affix
 // probing on both the outer token and every '='-split segment.
 func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
-	if len(tok) < 14 || !strings.ContainsAny(tok, "=-_") {
+	if len(tok) < 14 || !strings.ContainsAny(tok, "=-_+") {
 		return
 	}
-	if isBenignGluedSegment3432(tok, nextByte) {
+	if isBenignGluedSegment3432(tok, nextByte) || isBenignPlusGluedToken3445(tok) {
 		return
 	}
 
@@ -675,28 +696,49 @@ func probeGluedEmbeddedBase643432(tok string, nextByte byte, tryCandidate func(s
 				core := tok[prevEnd:i]
 				if eqEnd-i <= 2 && eqEnd-prevEnd >= 12 {
 					probeInteriorEqLeft3386(core, tok[prevEnd:eqEnd], tryCandidate)
-					if !isBenignAssignmentLHS3386(core) && strings.ContainsAny(core, "-_") {
-						probeDashUnderscoreAffixes3432(tok[prevEnd:eqEnd], tok[eqEnd], tryCandidate, trusted, false)
-						probeDashUnderscoreAffixes3432(core, '=', tryCandidate, trusted, false)
+					if !isBenignAssignmentLHS3386(core) {
+						if strings.ContainsAny(core, "-_") {
+							probeDashUnderscoreAffixes3432(tok[prevEnd:eqEnd], tok[eqEnd], tryCandidate, trusted, false)
+							probeDashUnderscoreAffixes3432(core, '=', tryCandidate, trusted, false)
+						}
+						if strings.IndexByte(core, '+') >= 0 {
+							probePlusAffixes3445(tok[prevEnd:eqEnd], tok[eqEnd], tryCandidate, trusted, false)
+							probePlusAffixes3445(core, '=', tryCandidate, trusted, false)
+						}
 					}
 				} else if eqEnd-i >= 3 && len(core) >= 12 {
 					probeInteriorEqLeft3386(core, "", tryCandidate)
-					if !isBenignAssignmentLHS3386(core) && strings.ContainsAny(core, "-_") {
-						probeDashUnderscoreAffixes3432(core, '=', tryCandidate, trusted, false)
+					if !isBenignAssignmentLHS3386(core) {
+						if strings.ContainsAny(core, "-_") {
+							probeDashUnderscoreAffixes3432(core, '=', tryCandidate, trusted, false)
+						}
+						if strings.IndexByte(core, '+') >= 0 {
+							probePlusAffixes3445(core, '=', tryCandidate, trusted, false)
+						}
 					}
 				}
 				if tail := tok[eqEnd:]; len(tail) >= 12 {
 					probeDashUnderscoreAffixes3432(tail, nextByte, tryCandidate, trusted, true)
+					if strings.IndexByte(tail, '+') >= 0 {
+						probePlusAffixes3445(tail, nextByte, tryCandidate, trusted, false)
+					}
 				}
 				prevEnd = eqEnd
 			} else if prevEnd > 0 && eqEnd-prevEnd >= 12 {
-				probeDashUnderscoreAffixes3432(tok[prevEnd:eqEnd], nextByte, tryCandidate, trusted, true)
+				piece := tok[prevEnd:eqEnd]
+				probeDashUnderscoreAffixes3432(piece, nextByte, tryCandidate, trusted, true)
+				if strings.IndexByte(piece, '+') >= 0 {
+					probePlusAffixes3445(piece, nextByte, tryCandidate, trusted, false)
+				}
 			}
 			i = eqEnd
 		}
 	}
 
 	probeDashUnderscoreAffixes3432(tok, nextByte, tryCandidate, trusted, false)
+	if strings.IndexByte(tok, '+') >= 0 {
+		probePlusAffixes3445(tok, nextByte, tryCandidate, trusted, false)
+	}
 }
 
 // isBenignTrailingEqLHS3432 extends isBenignTrailingEqLHS3386 so 2..3-char
@@ -722,44 +764,10 @@ func isBenignTrailingEqLHS3432(core string, hasRHS bool) bool {
 // if order_status=="done", const value x="1") using the actual following byte
 // from raw so benign code passes without excusing real Base64 or binary blobs.
 func isBenignSpaceSplitTrailingEqRun3432(run []string, nextByte byte, decoded []byte) bool {
-	if len(run) < 2 || hasSevereControlOrNullBinary3386(decoded) {
+	if hasSevereControlOrNullBinary3386(decoded) {
 		return false
 	}
-	last := run[len(run)-1]
-	if len(last) < 2 || !strings.HasSuffix(last, "=") {
-		return false
-	}
-	core := strings.TrimRight(last, "=")
-	eqCount := len(last) - len(core)
-	if core == "" || eqCount < 1 || eqCount > 2 {
-		return false
-	}
-	hasRHS := isAssignmentRHSStartByte3386(nextByte)
-	if eqCount == 2 && !hasRHS {
-		return false
-	}
-	if len(core) == 1 {
-		if !hasRHS {
-			return false
-		}
-		c := core[0]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-			return false
-		}
-	} else if !isBenignTrailingEqLHS3432(core, hasRHS) {
-		return false
-	}
-	for _, tok := range run[:len(run)-1] {
-		if strings.ContainsAny(tok, "+/=") {
-			return false
-		}
-		if !isSpaceSplitBenignWordOrIdent3366(tok) &&
-			!isBenignStructuredAlphaWord3386(tok) &&
-			!isSimpleStructuredIdentToken3378(tok) {
-			return false
-		}
-	}
-	return true
+	return isBenignSpaceSplitTrailingEqRunShape3445(run, nextByte)
 }
 
 func sumTokenLens3432(sub []string) int {

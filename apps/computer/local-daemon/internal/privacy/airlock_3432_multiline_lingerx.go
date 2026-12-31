@@ -5,56 +5,6 @@ import (
 	"unicode/utf8"
 )
 
-func classifyLower4Tok3432(tok string) (inv, nonP, vowel int, midNonPrint, ok bool) {
-	if len(tok) != 4 {
-		return 0, 0, 0, false, false
-	}
-	c0, c1, c2, c3 := tok[0], tok[1], tok[2], tok[3]
-	if c0 < 'a' || c0 > 'z' || c1 < 'a' || c1 > 'z' || c2 < 'a' || c2 > 'z' || c3 < 'a' || c3 > 'z' {
-		return 0, 0, 0, false, false
-	}
-	v0 := int(c0-'a') + 26
-	v1 := int(c1-'a') + 26
-	v2 := int(c2-'a') + 26
-	v3 := int(c3-'a') + 26
-	b0 := byte((v0 << 2) | (v1 >> 4))
-	b1 := byte(((v1 & 0x0f) << 4) | (v2 >> 2))
-	b2 := byte(((v2 & 0x03) << 6) | v3)
-	if (b0 >= 0xC2 && b0 <= 0xCF && b1 >= 0x80 && b1 <= 0xBF) ||
-		(b1 >= 0xC2 && b1 <= 0xDF && b2 >= 0x80 && b2 <= 0xBF) ||
-		(b1 >= 0xE0 && b1 <= 0xEF) || b2 >= 0xC2 {
-		return 0, 0, 0, false, false
-	}
-	if b0 >= 0x80 {
-		inv++
-	}
-	if b1 >= 0x80 {
-		inv++
-	}
-	if b2 >= 0x80 {
-		inv++
-	}
-	p0 := (b0 >= 0x20 && b0 <= 0x7e) || b0 == '\t' || b0 == '\n' || b0 == '\r'
-	p1 := (b1 >= 0x20 && b1 <= 0x7e) || b1 == '\t' || b1 == '\n' || b1 == '\r'
-	p2 := (b2 >= 0x20 && b2 <= 0x7e) || b2 == '\t' || b2 == '\n' || b2 == '\r'
-	if !p0 {
-		nonP++
-	}
-	if !p1 {
-		nonP++
-	}
-	if !p2 {
-		nonP++
-	}
-	if c0 == 'a' || c0 == 'e' || c0 == 'i' || c0 == 'o' || c0 == 'u' ||
-		c1 == 'a' || c1 == 'e' || c1 == 'i' || c1 == 'o' || c1 == 'u' ||
-		c2 == 'a' || c2 == 'e' || c2 == 'i' || c2 == 'o' || c2 == 'u' ||
-		c3 == 'a' || c3 == 'e' || c3 == 'i' || c3 == 'o' || c3 == 'u' {
-		vowel = 1
-	}
-	return inv, nonP, vowel, !p1, true
-}
-
 func isLower4StatsBenign3432(count, invalidUTF8, nonPrintable, strictVowelLines int) bool {
 	totalDec := count * 3
 	if invalidUTF8 == 0 && nonPrintable == 0 {
@@ -78,49 +28,7 @@ func isLower4StatsBenign3432(count, invalidUTF8, nonPrintable, strictVowelLines 
 // Base64 stack decodes strictly to non-auditable, non-magic, non-printable-run,
 // non-binary-threshold bytes so precheckBenign skips 240 KiB buffer copies.
 func isFastBenignLowercaseNarrowStack3432(sub []string) bool {
-	n := len(sub)
-	if n < 64 {
-		return false
-	}
-	var (
-		invalidUTF8      int
-		nonPrintable     int
-		strictVowelLines int
-		prevTok          string
-		prevInv          int
-		prevNonP         int
-		prevVowel        int
-		sameCount        int
-	)
-	for idx, tok := range sub {
-		if idx > 0 && tok == prevTok {
-			sameCount++
-			continue
-		}
-		if sameCount > 0 {
-			invalidUTF8 += sameCount * prevInv
-			nonPrintable += sameCount * prevNonP
-			strictVowelLines += sameCount * prevVowel
-			sameCount = 0
-		}
-		inv, nonP, vw, midNonPrint, ok := classifyLower4Tok3432(tok)
-		if !ok || !midNonPrint {
-			return false
-		}
-		prevTok = tok
-		prevInv = inv
-		prevNonP = nonP
-		prevVowel = vw
-		invalidUTF8 += inv
-		nonPrintable += nonP
-		strictVowelLines += vw
-	}
-	if sameCount > 0 {
-		invalidUTF8 += sameCount * prevInv
-		nonPrintable += sameCount * prevNonP
-		strictVowelLines += sameCount * prevVowel
-	}
-	return isLower4StatsBenign3432(n, invalidUTF8, nonPrintable, strictVowelLines)
+	return isFastBenignProse4Stack3445(sub)
 }
 
 // stripMultilinePrefix3432 strips up to maxMultilinePrefixRounds3386 layered
@@ -322,6 +230,14 @@ func stripMultilinePrefix3432(rawLine string, activeHasPrefix bool) (rest string
 				}
 			}
 			if nextLo, ok := matchYAMLKeyPrefix3432(rawLine, lo, hi); ok {
+				lo = nextLo
+				hasPrefix = true
+				activeKind = multilinePrefixList3378
+				continue
+			}
+			return rawLine[lo:hi], hasPrefix
+		case c0 == '"' || c0 == '\'':
+			if nextLo, ok := matchQuotedYAMLKeyPrefix3445(rawLine, lo, hi); ok {
 				lo = nextLo
 				hasPrefix = true
 				activeKind = multilinePrefixList3378

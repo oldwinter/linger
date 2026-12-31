@@ -398,8 +398,10 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 		return false
 	}
 	hasMagic := hasBinaryFileMagic(decoded)
+	hasExplicitCtrl := hasExplicitControlHeavyBinary3265(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
 		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact) || isCamelCaseCodeIdentifier(compact))) ||
+		(!hasMagic && !hasExplicitCtrl && (isHyphenatedTitleCaseHeaderName3445(compact) || isBenignPlusGluedToken3445(compact))) ||
 		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
@@ -409,10 +411,13 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	if len(compact) <= 64 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
 		return hasProviderIDExplicitBinarySuffix3290(compact)
 	}
-	if strings.ContainsRune(compact, '/') && !hasMagic && looksLikeBenignSlashToken(compact) {
+	if strings.ContainsRune(compact, '/') && !hasMagic && !hasExplicitCtrl && looksLikeBenignSlashToken(compact) {
 		return false
 	}
 	if hasMagic {
+		return true
+	}
+	if hasExplicitCtrl && (!isUpperSnakeCaseIdentifier(compact) || hasUpperSnakeExplicitBinary3338(decoded)) {
 		return true
 	}
 	if len(decoded) >= minBinaryBase64AutoBlockBytes && !isLowercaseBenignPathSlug(compact) &&

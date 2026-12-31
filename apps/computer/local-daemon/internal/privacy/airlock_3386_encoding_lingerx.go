@@ -232,7 +232,7 @@ func isBenignPathSegmentSubPart3386(part string) bool {
 	if part == "" {
 		return true
 	}
-	if isOrdinaryProseWord(part) || isAllUpperASCIIWord(part) ||
+	if isOrdinaryProseWord(part) || isBenignAllUpperPathSeg3445(part) ||
 		isCamelCaseCodeIdentifier(part) || isBenignStructuredAlphaWord3386(part) ||
 		isSingleCaseWordDigitToken3378(part) || isSimpleStructuredIdentToken3378(part) {
 		return true
@@ -274,7 +274,7 @@ func isBenignPathSegmentToken3386(seg string) bool {
 	if len(seg) >= 16 {
 		return false
 	}
-	if isAllUpperASCIIWord(seg) || isUpperSnakeCaseIdentifier(seg) ||
+	if isBenignAllUpperPathSeg3445(seg) || isUpperSnakeCaseIdentifier(seg) ||
 		isSafeSnakeCaseCodeIdentifier3305(seg) || isCamelCaseCodeIdentifier(seg) ||
 		isBenignStructuredAlphaWord3386(seg) || isSingleCaseWordDigitToken3378(seg) ||
 		isSimpleStructuredIdentToken3378(seg) {
