@@ -13,13 +13,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
@@ -38,6 +41,24 @@ const (
 	// MaxGardenFiles bounds the number of static files in a single garden
 	// bundle to prevent zero-byte file-count and manifest-bloat DoS.
 	MaxGardenFiles = 2000
+
+	// MaxReleasesPerGarden bounds how many historical releases are retained for
+	// one garden. Publishing beyond this ceiling automatically prunes the
+	// oldest non-active releases and cleans up their obsolete blobs after commit.
+	MaxReleasesPerGarden = 50
+
+	// maxAssetPathBytes caps the UTF-8 byte length of a sanitized asset path.
+	maxAssetPathBytes = 1024
+
+	// maxAssetSegmentBytes caps each path segment to stay within common
+	// filesystem NAME_MAX limits (255 bytes).
+	maxAssetSegmentBytes = 255
+
+	// gardenReleaseFileMetaOverheadBytes bills per-file blob object metadata
+	// and inode overhead beyond decoded file content and manifest_json bytes.
+	gardenReleaseFileMetaOverheadBytes int64 = 64
+
+	evictQueryChunkSize = 500
 )
 
 var (
@@ -324,33 +345,66 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		return nil, err
 	}
 
-	// Enforce account storage ceiling across all retained releases (not only active versions).
-	quota := s.cfg.QuotaFor(userPlan)
-	if quota.StorageQuotaBytes >= 0 {
-		var usedGardenBytes int64
-		if err := s.db.QueryRow(ctx,
-			`SELECT COALESCE(SUM(r.total_bytes), 0)
-			 FROM garden_releases r
-			 JOIN gardens g ON g.id = r.garden_id
-			 WHERE g.user_id = ?
-			   AND NOT (r.garden_id = ? AND r.version = ?)`,
-			userID, gardenID, version,
-		).Scan(&usedGardenBytes); err != nil {
-			return nil, err
-		}
-		if usedGardenBytes < 0 || usedGardenBytes > quota.StorageQuotaBytes || totalBytes > quota.StorageQuotaBytes-usedGardenBytes {
-			return nil, ErrStorageQuotaExceeded
-		}
-	}
-
 	relID, err := randomHexID("rel_")
 	if err != nil {
 		return nil, err
 	}
 
+	// Build the deterministic release manifest and exact quota charge before
+	// writing any blobs so over-quota publishes fail closed with zero disk/S3 I/O.
 	manifest := make(map[string]manifestEntry, len(assets))
-	writtenKeys := make([]string, 0, len(assets))
+	assetKeys := make([]string, len(assets))
 	newKeySet := make(map[string]struct{}, len(assets))
+	for i, a := range assets {
+		// Scope every publish attempt under a unique release ID so a failed
+		// republish rollback can never overwrite or delete a live release's blobs.
+		key := fmt.Sprintf("gardens/%s/%s/%s/%s", gardenID, version, relID, a.cleanPath)
+		assetKeys[i] = key
+		newKeySet[key] = struct{}{}
+		manifest[a.cleanPath] = manifestEntry{
+			StorageKey:  key,
+			ContentType: a.contentType,
+			SizeBytes:   int64(len(a.data)),
+			SHA256:      a.sha256Hex,
+		}
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, err
+	}
+	billedBytes, billedOverflow := releaseQuotaBytes(totalBytes, manifestBytes, len(assets))
+
+	// Enforce account storage ceiling across all retained releases (including
+	// manifest_json UTF-8 bytes and per-file object metadata overhead).
+	quota := s.cfg.QuotaFor(userPlan)
+	if quota.StorageQuotaBytes >= 0 {
+		if billedOverflow || billedBytes > quota.StorageQuotaBytes {
+			return nil, ErrStorageQuotaExceeded
+		}
+		usedGardenBytes, err := queryUsedGardenQuotaBytes(ctx, s.db.QueryRow, s.db.Driver(), userID, gardenID, version)
+		if err != nil {
+			return nil, err
+		}
+		if usedGardenBytes < 0 || usedGardenBytes > quota.StorageQuotaBytes || billedBytes > quota.StorageQuotaBytes-usedGardenBytes {
+			evictIDs, evErr := selectEvictableReleaseIDs(ctx, s.db.Query, gardenID, version, MaxReleasesPerGarden)
+			if evErr != nil {
+				return nil, evErr
+			}
+			if len(evictIDs) == 0 {
+				return nil, ErrStorageQuotaExceeded
+			}
+			evictableBytes, evBytesErr := queryReleaseQuotaBytesByIDs(ctx, s.db.QueryRow, s.db.Driver(), gardenID, evictIDs)
+			if evBytesErr != nil {
+				return nil, evBytesErr
+			}
+			projectedUsed := usedGardenBytes - evictableBytes
+			if projectedUsed > quota.StorageQuotaBytes || (projectedUsed >= 0 && billedBytes > quota.StorageQuotaBytes-projectedUsed) {
+				return nil, ErrStorageQuotaExceeded
+			}
+		}
+	}
+
+	writtenKeys := make([]string, 0, len(assets))
 	// A disconnected publisher must not cancel rollback or old-release cleanup.
 	// Share one deadline across the entire batch of obsolete blobs.
 	cleanupBlobs := func(keys []string) {
@@ -363,32 +417,23 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 			_ = s.blobs.Delete(cleanupCtx, key)
 		}
 	}
-	for _, a := range assets {
-		// Scope every publish attempt under a unique release ID so a failed
-		// republish rollback can never overwrite or delete a live release's blobs.
-		key := fmt.Sprintf("gardens/%s/%s/%s/%s", gardenID, version, relID, a.cleanPath)
+	for i, a := range assets {
+		key := assetKeys[i]
 		if err := s.blobs.Put(ctx, key, a.data); err != nil {
 			cleanupBlobs(writtenKeys)
 			return nil, fmt.Errorf("store garden asset %q: %w", a.cleanPath, err)
 		}
 		writtenKeys = append(writtenKeys, key)
-		newKeySet[key] = struct{}{}
-		manifest[a.cleanPath] = manifestEntry{
-			StorageKey:  key,
-			ContentType: a.contentType,
-			SizeBytes:   int64(len(a.data)),
-			SHA256:      a.sha256Hex,
-		}
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		cleanupBlobs(writtenKeys)
-		return nil, err
 	}
 
-	var prevManifestJSON string
+	var (
+		prevManifestJSON string
+		evictedManifests []string
+	)
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		prevManifestJSON = ""
+		evictedManifests = nil
 		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
 			return err
 		}
@@ -405,19 +450,40 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		if ownerID != userID {
 			return ErrGardenNotFound
 		}
-		if quota.StorageQuotaBytes >= 0 {
-			var usedGardenBytes int64
+
+		// Bound per-garden release retention atomically inside the transaction.
+		// If the subsequent quota check fails, the transaction rolls back and
+		// leaves all existing releases and blobs untouched.
+		evictIDs, err := selectEvictableReleaseIDs(ctx, tx.Query, gardenID, version, MaxReleasesPerGarden)
+		if err != nil {
+			return err
+		}
+		for _, evictID := range evictIDs {
+			var evictManifest string
 			if err := tx.QueryRow(ctx,
-				`SELECT COALESCE(SUM(r.total_bytes), 0)
-				 FROM garden_releases r
-				 JOIN gardens g ON g.id = r.garden_id
-				 WHERE g.user_id = ?
-				   AND NOT (r.garden_id = ? AND r.version = ?)`,
-				userID, gardenID, version,
-			).Scan(&usedGardenBytes); err != nil {
+				`SELECT manifest_json FROM garden_releases WHERE id = ? AND garden_id = ?`,
+				evictID, gardenID,
+			).Scan(&evictManifest); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
 				return err
 			}
-			if usedGardenBytes < 0 || usedGardenBytes > quota.StorageQuotaBytes || totalBytes > quota.StorageQuotaBytes-usedGardenBytes {
+			if _, err := tx.Exec(ctx,
+				`DELETE FROM garden_releases WHERE id = ? AND garden_id = ?`,
+				evictID, gardenID,
+			); err != nil {
+				return err
+			}
+			evictedManifests = append(evictedManifests, evictManifest)
+		}
+
+		if quota.StorageQuotaBytes >= 0 {
+			usedGardenBytes, err := queryUsedGardenQuotaBytes(ctx, tx.QueryRow, tx.Driver(), userID, gardenID, version)
+			if err != nil {
+				return err
+			}
+			if billedOverflow || usedGardenBytes < 0 || usedGardenBytes > quota.StorageQuotaBytes || billedBytes > quota.StorageQuotaBytes-usedGardenBytes {
 				return ErrStorageQuotaExceeded
 			}
 		}
@@ -442,7 +508,7 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx,
+		_, err = tx.Exec(ctx,
 			`UPDATE gardens
 			 SET active_version = ?, status = 'published', total_bytes = ?, updated_at = ?
 			 WHERE id = ? AND user_id = ?`,
@@ -455,18 +521,34 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		return nil, err
 	}
 
+	obsoleteManifests := make([]string, 0, len(evictedManifests)+1)
 	if prevManifestJSON != "" {
-		var prevManifest map[string]manifestEntry
-		if unmarshalErr := json.Unmarshal([]byte(prevManifestJSON), &prevManifest); unmarshalErr == nil {
-			obsoleteKeys := make([]string, 0, len(prevManifest))
-			for _, entry := range prevManifest {
+		obsoleteManifests = append(obsoleteManifests, prevManifestJSON)
+	}
+	obsoleteManifests = append(obsoleteManifests, evictedManifests...)
+	if len(obsoleteManifests) > 0 {
+		seenObsolete := make(map[string]struct{})
+		obsoleteKeys := make([]string, 0)
+		for _, rawManifest := range obsoleteManifests {
+			var oldManifest map[string]manifestEntry
+			if unmarshalErr := json.Unmarshal([]byte(rawManifest), &oldManifest); unmarshalErr != nil {
+				continue
+			}
+			for _, entry := range oldManifest {
 				if entry.StorageKey == "" {
 					continue
 				}
-				if _, stillUsed := newKeySet[entry.StorageKey]; !stillUsed {
-					obsoleteKeys = append(obsoleteKeys, entry.StorageKey)
+				if _, stillUsed := newKeySet[entry.StorageKey]; stillUsed {
+					continue
 				}
+				if _, dup := seenObsolete[entry.StorageKey]; dup {
+					continue
+				}
+				seenObsolete[entry.StorageKey] = struct{}{}
+				obsoleteKeys = append(obsoleteKeys, entry.StorageKey)
 			}
+		}
+		if len(obsoleteKeys) > 0 {
 			cleanupBlobs(obsoleteKeys)
 		}
 	}
@@ -1197,15 +1279,178 @@ func hasUnsafeRawPath(r *http.Request) bool {
 	return false
 }
 
+func sumNonNegativeInt64(values ...int64) (int64, bool) {
+	var total int64
+	for _, v := range values {
+		if v < 0 || v > math.MaxInt64-total {
+			return math.MaxInt64, true
+		}
+		total += v
+	}
+	return total, false
+}
+
+func releaseQuotaBytes(totalBytes int64, manifestBytes []byte, fileCount int) (int64, bool) {
+	if fileCount < 0 || int64(fileCount) > math.MaxInt64/gardenReleaseFileMetaOverheadBytes {
+		return math.MaxInt64, true
+	}
+	return sumNonNegativeInt64(
+		totalBytes,
+		int64(len(manifestBytes)),
+		int64(fileCount)*gardenReleaseFileMetaOverheadBytes,
+	)
+}
+
+func gardenReleaseQuotaExpr(driver storage.Driver) string {
+	if driver == storage.DriverPostgres {
+		return fmt.Sprintf(
+			`r.total_bytes + OCTET_LENGTH(r.manifest_json) + CAST(r.file_count AS BIGINT) * %d`,
+			gardenReleaseFileMetaOverheadBytes,
+		)
+	}
+	return fmt.Sprintf(
+		`r.total_bytes + LENGTH(CAST(r.manifest_json AS BLOB)) + CAST(r.file_count AS BIGINT) * %d`,
+		gardenReleaseFileMetaOverheadBytes,
+	)
+}
+
+func queryUsedGardenQuotaBytes(
+	ctx context.Context,
+	queryRow func(context.Context, string, ...any) *sql.Row,
+	driver storage.Driver,
+	userID, excludeGardenID, excludeVersion string,
+) (int64, error) {
+	var used int64
+	err := queryRow(ctx,
+		`SELECT COALESCE(SUM(`+gardenReleaseQuotaExpr(driver)+`), 0)
+		 FROM garden_releases r
+		 JOIN gardens g ON g.id = r.garden_id
+		 WHERE g.user_id = ?
+		   AND NOT (r.garden_id = ? AND r.version = ?)`,
+		userID, excludeGardenID, excludeVersion,
+	).Scan(&used)
+	return used, err
+}
+
+func queryReleaseQuotaBytesByIDs(
+	ctx context.Context,
+	queryRow func(context.Context, string, ...any) *sql.Row,
+	driver storage.Driver,
+	gardenID string,
+	ids []string,
+) (int64, error) {
+	var total int64
+	expr := gardenReleaseQuotaExpr(driver)
+	for start := 0; start < len(ids); start += evictQueryChunkSize {
+		end := min(start+evictQueryChunkSize, len(ids))
+		chunk := ids[start:end]
+		var b strings.Builder
+		b.WriteString(`SELECT COALESCE(SUM(`)
+		b.WriteString(expr)
+		b.WriteString(`), 0) FROM garden_releases r WHERE r.garden_id = ? AND r.id IN (`)
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, gardenID)
+		for i, id := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args = append(args, id)
+		}
+		b.WriteByte(')')
+		var part int64
+		if err := queryRow(ctx, b.String(), args...).Scan(&part); err != nil {
+			return 0, err
+		}
+		next, overflow := sumNonNegativeInt64(total, part)
+		if overflow {
+			return math.MaxInt64, nil
+		}
+		total = next
+	}
+	return total, nil
+}
+
+type releaseRowMeta struct {
+	id        string
+	createdAt time.Time
+	validTime bool
+}
+
+func selectEvictableReleaseIDs(
+	ctx context.Context,
+	query func(context.Context, string, ...any) (*sql.Rows, error),
+	gardenID, targetVersion string,
+	maxReleases int,
+) ([]string, error) {
+	if maxReleases <= 0 {
+		return nil, nil
+	}
+	rows, err := query(ctx,
+		`SELECT id, created_at
+		 FROM garden_releases
+		 WHERE garden_id = ? AND version != ?`,
+		gardenID, targetVersion,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var existing []releaseRowMeta
+	for rows.Next() {
+		var id, createdStr string
+		if err := rows.Scan(&id, &createdStr); err != nil {
+			return nil, err
+		}
+		parsed, parseErr := time.Parse(time.RFC3339Nano, createdStr)
+		existing = append(existing, releaseRowMeta{
+			id:        id,
+			createdAt: parsed.UTC(),
+			validTime: parseErr == nil,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	maxOther := maxReleases - 1
+	if len(existing) <= maxOther {
+		return nil, nil
+	}
+	slices.SortFunc(existing, func(a, b releaseRowMeta) int {
+		if a.validTime != b.validTime {
+			if !a.validTime {
+				return -1
+			}
+			return 1
+		}
+		if a.validTime {
+			if a.createdAt.Before(b.createdAt) {
+				return -1
+			}
+			if a.createdAt.After(b.createdAt) {
+				return 1
+			}
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	excess := len(existing) - maxOther
+	out := make([]string, excess)
+	for i := 0; i < excess; i++ {
+		out[i] = existing[i].id
+	}
+	return out, nil
+}
+
 func sanitizeAssetPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") {
+	if trimmed == "" || len(trimmed) > maxAssetPathBytes || !utf8.ValidString(trimmed) || strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") {
 		return "", ErrInvalidAssetPath
 	}
 	parts := strings.Split(trimmed, "/")
 	cleanParts := make([]string, 0, len(parts))
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." || seg == ".git" {
+		if seg == "" || seg == "." || seg == ".." || seg == ".git" || len(seg) > maxAssetSegmentBytes {
 			return "", fmt.Errorf("%w: %q", ErrInvalidAssetPath, raw)
 		}
 		for i := 0; i < len(seg); i++ {
@@ -1216,7 +1461,7 @@ func sanitizeAssetPath(raw string) (string, error) {
 		cleanParts = append(cleanParts, seg)
 	}
 	cleaned := path.Clean(strings.Join(cleanParts, "/"))
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+	if cleaned == "." || cleaned == ".." || len(cleaned) > maxAssetPathBytes || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 		return "", ErrInvalidAssetPath
 	}
 	return cleaned, nil
