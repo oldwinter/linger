@@ -273,11 +273,15 @@ const SENSITIVE_EXACT_NAMES = new Set([
   "id_ecdsa",
   "id_dsa",
   "credentials",
+  "credential.json",
   "credentials.json",
   "devices.json",
   "device-sessions.json",
   "local-account.json",
   "local-identity.key",
+  "owner.json",
+  "user.env",
+  "private.env",
   "secrets.json",
   "secret.json",
   "master.key",
@@ -337,6 +341,127 @@ export function hasWindowsAdsPath(
     ? stripped.slice(2)
     : stripped;
   return afterDrive.includes(":");
+}
+
+export const HOME_SENSITIVE_SUBPATHS = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".azure",
+  ".config/gcloud",
+  ".config/gh",
+  ".linger",
+  ".lingerx",
+  ".orca",
+  ".simplexai",
+  "Library/Keychains",
+  "Library/Application Support/Linger",
+  "Library/Application Support/LingerX",
+  "Library/Application Support/SimplexAI",
+  ".config/Linger",
+  ".config/LingerX",
+  ".config/SimplexAI",
+  ".local/share/Linger",
+  ".local/share/LingerX",
+  ".local/share/SimplexAI",
+  "AppData/Roaming/Linger",
+  "AppData/Roaming/LingerX",
+  "AppData/Roaming/SimplexAI",
+  "AppData/Local/Linger",
+  "AppData/Local/LingerX",
+  "AppData/Local/SimplexAI",
+] as const;
+
+export const HOME_EXACT_PROTECTED_CONTAINERS = [
+  "Library",
+  "Library/Application Support",
+  "AppData",
+  "AppData/Roaming",
+  "AppData/Local",
+] as const;
+
+const HOME_SENSITIVE_SUBPATH_SEGMENTS: readonly (readonly string[])[] =
+  HOME_SENSITIVE_SUBPATHS.map((sub) => sub.toLowerCase().split("/"));
+
+const HOME_EXACT_PROTECTED_CONTAINER_LOWER = new Set<string>(
+  HOME_EXACT_PROTECTED_CONTAINERS.map((c) => c.toLowerCase()),
+);
+
+/**
+ * Reports whether `rawPath` contains any protected user-home app-data segment
+ * sequence from `HOME_SENSITIVE_SUBPATHS` after Windows ADS/dot/space folding.
+ */
+export function hasProtectedHomeSubpathSegment(rawPath: string): boolean {
+  const segsLower = splitCanonicalSecuritySegmentsLower(rawPath);
+  return matchesAnySubpathSegmentPattern(
+    segsLower,
+    HOME_SENSITIVE_SUBPATH_SEGMENTS,
+  );
+}
+
+/**
+ * Reports whether a canonicalized Windows drive path (`C:\Users\<user>\...`)
+ * targets a protected user-home container or app-data subtree.
+ */
+export function isProtectedWindowsUserProfileSubpath(
+  canonicalWinPath: string,
+): boolean {
+  const winPosix = canonicalWinPath
+    .replace(/\\/gu, "/")
+    .replace(/\/+$/u, "")
+    .toLowerCase();
+  const match = /^[a-z]:\/users\/[^/]+\/(.+)$/u.exec(winPosix);
+  if (!match) return false;
+  const userSub = match[1]!;
+  if (HOME_EXACT_PROTECTED_CONTAINER_LOWER.has(userSub)) return true;
+  return HOME_SENSITIVE_SUBPATHS.some((sub) => {
+    const subLower = sub.toLowerCase();
+    return userSub === subLower || userSub.startsWith(`${subLower}/`);
+  });
+}
+
+/**
+ * Splits `rawPath` into lowercased security-canonicalized path segments (with
+ * NTFS ADS suffixes and trailing dots/spaces removed, preserving a leading
+ * Windows drive token).
+ */
+export function splitCanonicalSecuritySegmentsLower(rawPath: string): string[] {
+  const stripped = stripWindowsExtendedPrefix(rawPath).replace(/\\/gu, "/");
+  return stripped
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg, idx) =>
+      idx === 0 && /^[A-Za-z]:$/u.test(seg)
+        ? seg.toLowerCase()
+        : canonicalizeSegmentForSecurityCheck(seg).toLowerCase(),
+    )
+    .filter((seg) => seg.length > 0);
+}
+
+/**
+ * Reports whether any contiguous segment subsequence of `segmentsLower` matches
+ * any lowercased multi-segment `patterns` entry.
+ */
+export function matchesAnySubpathSegmentPattern(
+  segmentsLower: readonly string[],
+  patterns: readonly (readonly string[])[],
+): boolean {
+  for (const pattern of patterns) {
+    if (pattern.length === 0 || segmentsLower.length < pattern.length) continue;
+    for (let i = 0; i <= segmentsLower.length - pattern.length; i += 1) {
+      let matched = true;
+      for (let j = 0; j < pattern.length; j += 1) {
+        if (segmentsLower[i + j] !== pattern[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+  }
+  return false;
 }
 
 export function tryNativeRealpathSync(targetPath: string): string {
@@ -432,7 +557,7 @@ export function isSensitiveFilePath(relPath: string): boolean {
 }
 
 const WINDOWS_RESERVED_DEVICE_NAME_RE =
-  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(?:\.|$)/;
+  /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)[ \t]*(?:\.|$)/;
 
 function toAsciiLowerCase(value: string): string {
   let out = "";

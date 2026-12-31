@@ -5,8 +5,14 @@ import path from "node:path";
 
 import {
   canonicalizeSegmentForSecurityCheck,
+  hasProtectedHomeSubpathSegment,
   hasWindowsAdsPath,
+  HOME_EXACT_PROTECTED_CONTAINERS,
+  HOME_SENSITIVE_SUBPATHS,
+  isProtectedWindowsUserProfileSubpath,
 } from "./companion/workspace-path-guard.js";
+
+export { HOME_EXACT_PROTECTED_CONTAINERS, HOME_SENSITIVE_SUBPATHS };
 import type { WorkspaceGrant } from "./config.js";
 import {
   isAbsolutePlatformPath,
@@ -47,44 +53,141 @@ const POSIX_BLOCKED_SYSTEM_ROOTS = [
   "/private/var/root",
 ] as const;
 
-export const HOME_SENSITIVE_SUBPATHS = [
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".kube",
-  ".docker",
-  ".azure",
-  ".config/gcloud",
-  ".config/gh",
-  ".linger",
-  ".lingerx",
-  ".orca",
-  ".simplexai",
-  "Library/Keychains",
-  "Library/Application Support/Linger",
-  "Library/Application Support/LingerX",
-  "Library/Application Support/SimplexAI",
-  ".config/Linger",
-  ".config/LingerX",
-  ".config/SimplexAI",
-  ".local/share/Linger",
-  ".local/share/LingerX",
-  ".local/share/SimplexAI",
-  "AppData/Roaming/Linger",
-  "AppData/Roaming/LingerX",
-  "AppData/Roaming/SimplexAI",
-  "AppData/Local/Linger",
-  "AppData/Local/LingerX",
-  "AppData/Local/SimplexAI",
-] as const;
+function collectHomeProtectedSubtrees(
+  platform: NodeJS.Platform,
+  normalized: string,
+  normalizedHome: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly exactContainerHit: boolean; readonly subtrees: string[] } {
+  const platformPath = platform === "win32" ? path.win32 : path.posix;
+  const subtrees: string[] = [];
+  if (platform === "win32") {
+    for (const appRoot of [env.APPDATA, env.LOCALAPPDATA]) {
+      if (!appRoot || !isAbsolutePlatformPath(appRoot, "win32")) continue;
+      const canonicalApp = normalizeWorkspacePathForSecurityCompare(
+        appRoot,
+        "win32",
+      );
+      if (sameWorkspaceGrantPath(normalized, canonicalApp, "win32")) {
+        return { exactContainerHit: true, subtrees };
+      }
+      subtrees.push(
+        platformPath.join(canonicalApp, "Linger"),
+        platformPath.join(canonicalApp, "LingerX"),
+        platformPath.join(canonicalApp, "SimplexAI"),
+      );
+    }
+  }
+  if (normalizedHome) {
+    for (const container of HOME_EXACT_PROTECTED_CONTAINERS) {
+      const candidate = normalizeWorkspacePathForSecurityCompare(
+        platformPath.join(normalizedHome, ...container.split("/")),
+        platform,
+      );
+      if (sameWorkspaceGrantPath(normalized, candidate, platform)) {
+        return { exactContainerHit: true, subtrees };
+      }
+    }
+    for (const sub of HOME_SENSITIVE_SUBPATHS) {
+      subtrees.push(platformPath.join(normalizedHome, ...sub.split("/")));
+    }
+  }
+  if (env.LINGER_HOME && isAbsolutePlatformPath(env.LINGER_HOME, platform)) {
+    subtrees.push(
+      normalizeWorkspacePathForSecurityCompare(env.LINGER_HOME, platform),
+    );
+  }
+  return { exactContainerHit: false, subtrees };
+}
 
-const HOME_EXACT_PROTECTED_CONTAINERS = [
-  "Library",
-  "Library/Application Support",
-  "AppData",
-  "AppData/Roaming",
-  "AppData/Local",
-] as const;
+/**
+ * Reports whether `candidate` targets a protected user-home app-data path
+ * (`HOME_SENSITIVE_SUBPATHS`), exact container (`HOME_EXACT_PROTECTED_CONTAINERS`),
+ * `LINGER_HOME`, or Windows `APPDATA`/`LOCALAPPDATA`, folding Windows trailing
+ * dots/spaces/ADS aliases consistently across platforms.
+ */
+export function isProtectedHomeWorkspacePath(
+  candidate: string,
+  options: ValidateWorkspaceGrantPathOptions = {},
+): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || hasControlChars(candidate)) return true;
+  const stripped = stripWindowsExtendedPrefix(trimmed);
+  const winDrivePath = /^[A-Za-z]:[\\/]/u.test(stripped);
+  if (
+    winDrivePath &&
+    isProtectedWindowsUserProfileSubpath(
+      canonicalizeWindowsPathForSecurity(path.win32.normalize(stripped)),
+    )
+  ) {
+    return true;
+  }
+
+  const platform = winDrivePath
+    ? "win32"
+    : (options.platform ?? process.platform);
+  if (!isAbsolutePlatformPath(trimmed, platform)) return false;
+
+  const normalized = normalizeWorkspacePathForSecurityCompare(
+    trimmed,
+    platform,
+  );
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? os.homedir();
+  const normalizedHome =
+    homeDir && isAbsolutePlatformPath(homeDir, platform)
+      ? normalizeWorkspacePathForSecurityCompare(homeDir, platform)
+      : undefined;
+  const rawTempDir = options.tempDir ?? os.tmpdir();
+  const normalizedTempDir =
+    rawTempDir && isAbsolutePlatformPath(rawTempDir, platform)
+      ? normalizeWorkspacePathForSecurityCompare(rawTempDir, platform)
+      : undefined;
+
+  if (
+    normalizedHome &&
+    (sameWorkspaceGrantPath(normalized, normalizedHome, platform) ||
+      isWithinWorkspaceGrant(normalized, normalizedHome, platform))
+  ) {
+    return true;
+  }
+
+  const { exactContainerHit, subtrees } = collectHomeProtectedSubtrees(
+    platform,
+    normalized,
+    normalizedHome,
+    env,
+  );
+  if (exactContainerHit) return true;
+
+  for (const blocked of subtrees) {
+    if (!isAbsolutePlatformPath(blocked, platform)) continue;
+    const canonicalBlocked = normalizeWorkspacePathForSecurityCompare(
+      blocked,
+      platform,
+    );
+    if (isWithinWorkspaceGrant(canonicalBlocked, normalized, platform)) {
+      const insideSandboxedTempDir =
+        options.homeDir === undefined &&
+        normalizedTempDir !== undefined &&
+        !sameWorkspaceGrantPath(canonicalBlocked, normalized, platform) &&
+        isWithinWorkspaceGrant(canonicalBlocked, normalizedTempDir, platform) &&
+        isWithinWorkspaceGrant(normalizedTempDir, normalized, platform);
+      if (!insideSandboxedTempDir) return true;
+    }
+  }
+
+  const segmentTarget =
+    normalizedTempDir !== undefined &&
+    !sameWorkspaceGrantPath(normalizedTempDir, normalized, platform) &&
+    isWithinWorkspaceGrant(normalizedTempDir, normalized, platform)
+      ? (platform === "win32" ? path.win32 : path.posix).relative(
+          normalizedTempDir,
+          normalized,
+        )
+      : normalized;
+  return hasProtectedHomeSubpathSegment(segmentTarget);
+}
 
 /**
  * Normalizes a canonical path for `platform` and strips redundant trailing
@@ -279,7 +382,6 @@ export function validateWorkspaceGrantPath(
     throw new Error("Refusing to grant filesystem root as a workspace");
   }
 
-  const platformPath = platform === "win32" ? path.win32 : path.posix;
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? os.homedir();
   const normalizedHome =
@@ -308,76 +410,28 @@ export function validateWorkspaceGrantPath(
       `${systemDrive}\\ProgramData`,
       `${systemDrive}\\System Volume Information`,
     );
-    if (env.APPDATA && isAbsolutePlatformPath(env.APPDATA, platform)) {
-      const canonicalAppData = normalizeWorkspacePathForSecurityCompare(
-        env.APPDATA,
-        platform,
-      );
-      if (sameWorkspaceGrantPath(normalized, canonicalAppData, platform)) {
-        throw new Error(
-          "Refusing to grant sensitive application data directory as a workspace",
-        );
-      }
-      blockedSubtrees.push(
-        platformPath.join(canonicalAppData, "Linger"),
-        platformPath.join(canonicalAppData, "LingerX"),
-        platformPath.join(canonicalAppData, "SimplexAI"),
-      );
-    }
-    if (
-      env.LOCALAPPDATA &&
-      isAbsolutePlatformPath(env.LOCALAPPDATA, platform)
-    ) {
-      const canonicalLocalAppData = normalizeWorkspacePathForSecurityCompare(
-        env.LOCALAPPDATA,
-        platform,
-      );
-      if (sameWorkspaceGrantPath(normalized, canonicalLocalAppData, platform)) {
-        throw new Error(
-          "Refusing to grant sensitive application data directory as a workspace",
-        );
-      }
-      blockedSubtrees.push(
-        platformPath.join(canonicalLocalAppData, "Linger"),
-        platformPath.join(canonicalLocalAppData, "LingerX"),
-        platformPath.join(canonicalLocalAppData, "SimplexAI"),
-      );
-    }
   } else {
     blockedSubtrees.push(...POSIX_BLOCKED_SYSTEM_ROOTS);
   }
 
-  if (normalizedHome) {
-    for (const container of HOME_EXACT_PROTECTED_CONTAINERS) {
-      const candidate = normalizeWorkspacePathForSecurityCompare(
-        platformPath.join(normalizedHome, ...container.split("/")),
-        platform,
-      );
-      if (sameWorkspaceGrantPath(normalized, candidate, platform)) {
-        throw new Error(
-          "Refusing to grant sensitive system or application container as a workspace",
-        );
-      }
-    }
-    for (const sub of HOME_SENSITIVE_SUBPATHS) {
-      blockedSubtrees.push(
-        platformPath.join(normalizedHome, ...sub.split("/")),
-      );
-    }
+  const homeProtected = collectHomeProtectedSubtrees(
+    platform,
+    normalized,
+    normalizedHome,
+    env,
+  );
+  if (homeProtected.exactContainerHit) {
+    throw new Error(
+      "Refusing to grant sensitive system or application container as a workspace",
+    );
   }
+  blockedSubtrees.push(...homeProtected.subtrees);
 
   const rawTempDir = options.tempDir ?? os.tmpdir();
   const normalizedTempDir =
     rawTempDir && isAbsolutePlatformPath(rawTempDir, platform)
       ? normalizeWorkspacePathForSecurityCompare(rawTempDir, platform)
       : undefined;
-
-  const lingerHome = env.LINGER_HOME;
-  if (lingerHome && isAbsolutePlatformPath(lingerHome, platform)) {
-    blockedSubtrees.push(
-      normalizeWorkspacePathForSecurityCompare(lingerHome, platform),
-    );
-  }
 
   if (options.protectedPaths) {
     for (const extra of options.protectedPaths) {
