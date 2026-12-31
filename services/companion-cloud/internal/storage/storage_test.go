@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -118,6 +119,119 @@ func TestLocalBlobStoreRoundTripAndTraversalGuard(t *testing.T) {
 	for _, bad := range []string{"", "../escape", "a/../b", "/absolute", `a\b`, "a/\x00b"} {
 		if err := store.Put(ctx, bad, payload); err == nil {
 			t.Fatalf("expected error for bad key %q", bad)
+		}
+	}
+}
+
+func TestLocalBlobStoreSymlinkRejectionAndExclusiveTempStaging(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "blobs")
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("untouched-secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	store, err := NewLocalBlobStore(root)
+	if err != nil {
+		t.Fatalf("new local blob store: %v", err)
+	}
+
+	// 1. Symlink directory pointing outside root must be rejected on Put/Get/Stat/Delete.
+	if err := os.Symlink(outsideDir, filepath.Join(root, "escape-dir")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := store.Put(ctx, "escape-dir/outside.txt", []byte("overwrite")); err == nil {
+		t.Fatal("expected Put through symlink directory to fail")
+	}
+	if _, err := store.Get(ctx, "escape-dir/outside.txt"); err == nil {
+		t.Fatal("expected Get through symlink directory to fail")
+	}
+	if _, err := store.Stat(ctx, "escape-dir/outside.txt"); err == nil {
+		t.Fatal("expected Stat through symlink directory to fail")
+	}
+	if err := store.Delete(ctx, "escape-dir/outside.txt"); err == nil {
+		t.Fatal("expected Delete through symlink directory to fail")
+	}
+	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "untouched-secret" {
+		t.Fatalf("outside file modified via symlink dir: %q, %v", got, err)
+	}
+
+	// 2. Symlink leaf inside root must be rejected on Put/Get/Stat/Delete.
+	if err := store.Put(ctx, "real/target", []byte("original-real")); err != nil {
+		t.Fatalf("put real target: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "real", "target"), filepath.Join(root, "real", "link")); err != nil {
+		t.Fatalf("create leaf symlink: %v", err)
+	}
+	if err := store.Put(ctx, "real/link", []byte("overwrite-via-link")); err == nil {
+		t.Fatal("expected Put to symlink leaf to fail")
+	}
+	if _, err := store.Get(ctx, "real/link"); err == nil {
+		t.Fatal("expected Get of symlink leaf to fail")
+	}
+	if _, err := store.Stat(ctx, "real/link"); err == nil {
+		t.Fatal("expected Stat of symlink leaf to fail")
+	}
+	if err := store.Delete(ctx, "real/link"); err == nil {
+		t.Fatal("expected Delete of symlink leaf to fail")
+	}
+	if got, err := store.Get(ctx, "real/target"); err != nil || string(got) != "original-real" {
+		t.Fatalf("real target modified via symlink leaf: %q, %v", got, err)
+	}
+
+	// 3. Failed Put (target is an existing directory) cleans up its own exclusive temp file.
+	if err := os.MkdirAll(filepath.Join(root, "dirclash", "leaf"), 0o750); err != nil {
+		t.Fatalf("mkdir dirclash/leaf: %v", err)
+	}
+	if err := store.Put(ctx, "dirclash/leaf", []byte("will-fail")); err == nil {
+		t.Fatal("expected Put onto existing directory to fail")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "dirclash"))
+	if err != nil {
+		t.Fatalf("readdir dirclash: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".blob-") {
+			t.Fatalf("leaked temp file after failed Put: %s", e.Name())
+		}
+	}
+
+	// 4. Concurrent Puts under -race use distinct exclusive temp files and leave no .blob-* leftovers.
+	const workers = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			key := filepath.ToSlash(filepath.Join("concurrent", "b", "obj_"+string(rune('a'+idx))))
+			data := bytes.Repeat([]byte{byte('A' + idx)}, 256)
+			if err := store.Put(ctx, key, data); err != nil {
+				t.Errorf("concurrent put %d: %v", idx, err)
+				return
+			}
+			got, err := store.Get(ctx, key)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Errorf("concurrent get %d mismatch: len=%d err=%v", idx, len(got), err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	concurrentEntries, err := os.ReadDir(filepath.Join(root, "concurrent", "b"))
+	if err != nil {
+		t.Fatalf("readdir concurrent/b: %v", err)
+	}
+	if len(concurrentEntries) != workers {
+		t.Fatalf("expected %d files in concurrent/b, got %d", workers, len(concurrentEntries))
+	}
+	for _, e := range concurrentEntries {
+		if strings.HasPrefix(e.Name(), ".blob-") {
+			t.Fatalf("leaked temp file after concurrent Puts: %s", e.Name())
 		}
 	}
 }

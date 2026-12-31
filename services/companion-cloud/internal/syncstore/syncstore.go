@@ -3,6 +3,8 @@ package syncstore
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -24,6 +26,7 @@ var (
 	ErrVaultNotFound        = errors.New("vault not found")
 	ErrVaultForbidden       = errors.New("vault belongs to another account")
 	ErrBlobNotFound         = errors.New("blob not found")
+	ErrBlobConflict         = errors.New("blob already exists with different content")
 	ErrBlobTooLarge         = errors.New("blob exceeds maximum object size")
 	ErrStorageQuotaExceeded = errors.New("storage quota exceeded")
 	ErrSnapshotNotFound     = errors.New("snapshot not found")
@@ -441,57 +444,87 @@ func (s *Service) MissingBlobs(ctx context.Context, userID, vaultID string, blob
 }
 
 // PutBlob stores opaque encrypted blob bytes with deduplication and per-plan
-// storage quota enforcement.
+// storage quota enforcement. Each attempt writes to a unique per-call storage
+// key outside the database transaction so concurrent or failing uploads can
+// never overwrite or delete a committed blob.
 func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID string, data []byte) (*PutBlobResult, error) {
 	if !isSafeID(vaultID) || !isSafeID(blobID) {
 		return nil, ErrInvalidIdentifier
 	}
-	if int64(len(data)) > s.cfg.MaxBlobBytes {
+	size := int64(len(data))
+	if size > s.cfg.MaxBlobBytes {
 		return nil, ErrBlobTooLarge
 	}
 	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
 		return nil, err
 	}
 
-	var existingSize int64
-	err := s.db.QueryRow(ctx,
-		`SELECT size_bytes FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
-		vaultID, blobID,
-	).Scan(&existingSize)
-	if err == nil {
-		return &PutBlobResult{
-			VaultID:      vaultID,
-			BlobID:       blobID,
-			SizeBytes:    existingSize,
-			Deduplicated: true,
-		}, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+	dataHash := sha256Hex(data)
+
+	// Fast path: verify against an already-committed blob without creating a
+	// new object or failing quota on idempotent retries.
+	if dupRes, found, err := s.checkExistingBlob(ctx, userID, vaultID, blobID, size, dataHash, data); found || err != nil {
+		return dupRes, err
 	}
 
-	storageKey := blobStorageKey(vaultID, blobID)
-	size := int64(len(data))
-
-	// Check quota before writing object bytes to disk/S3.
+	// Best-effort pre-write quota check before writing bytes to disk/S3. If a
+	// concurrent writer committed this exact blob right after the fast path,
+	// re-check the existing row so idempotent retries still succeed at 100%
+	// quota and conflicting payloads fail with ErrBlobConflict.
 	if err := s.checkStorageQuota(ctx, nil, userID, userPlan, size); err != nil {
+		if errors.Is(err, ErrStorageQuotaExceeded) {
+			if dupRes, found, dupErr := s.checkExistingBlob(ctx, userID, vaultID, blobID, size, dataHash, data); found || dupErr != nil {
+				return dupRes, dupErr
+			}
+		}
 		return nil, err
 	}
-	if err := s.blobs.Put(ctx, storageKey, data); err != nil {
+
+	attemptKey, err := blobAttemptStorageKey(userID, vaultID, blobID, dataHash)
+	if err != nil {
+		return nil, fmt.Errorf("generate blob storage key: %w", err)
+	}
+	if err := s.blobs.Put(ctx, attemptKey, data); err != nil {
 		return nil, fmt.Errorf("persist blob: %w", err)
 	}
 
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	inserted := false
 	deduplicated := false
+	resultSize := size
+	var legacyVerifyKey string
+
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
-		var exists int64
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
+		if err := assertVaultOwnerTx(ctx, tx, userID, vaultID); err != nil {
+			return err
+		}
+		var (
+			existingSize int64
+			existingKey  string
+		)
 		qErr := tx.QueryRow(ctx,
-			`SELECT size_bytes FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+			`SELECT size_bytes, storage_key FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
 			vaultID, blobID,
-		).Scan(&exists)
+		).Scan(&existingSize, &existingKey)
 		if qErr == nil {
-			deduplicated = true
-			size = exists
+			if existingSize != size {
+				return ErrBlobConflict
+			}
+			if existingHash, ok := parseBlobContentHash(existingKey, userID, vaultID, blobID); ok {
+				if subtle.ConstantTimeCompare([]byte(existingHash), []byte(dataHash)) != 1 {
+					return ErrBlobConflict
+				}
+				deduplicated = true
+				resultSize = existingSize
+				return nil
+			}
+			// Legacy row without embedded content digest: verify bytes after
+			// releasing DB locks so storage I/O never runs inside the transaction.
+			legacyVerifyKey = existingKey
+			resultSize = existingSize
 			return nil
 		}
 		if !errors.Is(qErr, sql.ErrNoRows) {
@@ -500,29 +533,41 @@ func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID
 		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, size); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`INSERT INTO sync_blobs (vault_id, blob_id, user_id, size_bytes, storage_key, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?)`,
-			vaultID, blobID, userID, size, storageKey, nowStr,
-		)
-		if storage.IsUniqueViolation(err) {
-			deduplicated = true
-			return nil
+			vaultID, blobID, userID, size, attemptKey, nowStr,
+		); err != nil {
+			return err
 		}
-		return err
+		inserted = true
+		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrStorageQuotaExceeded) {
-			_ = s.blobs.Delete(ctx, storageKey)
-		}
+		s.cleanupUncommittedBlob(ctx, attemptKey)
 		return nil, err
+	}
+	if !inserted {
+		s.cleanupUncommittedBlob(ctx, attemptKey)
+		if legacyVerifyKey != "" {
+			if err := s.verifyLegacyBlobBytes(ctx, legacyVerifyKey, data); err != nil {
+				return nil, err
+			}
+			deduplicated = true
+		}
+		return &PutBlobResult{
+			VaultID:      vaultID,
+			BlobID:       blobID,
+			SizeBytes:    resultSize,
+			Deduplicated: deduplicated,
+		}, nil
 	}
 
 	return &PutBlobResult{
 		VaultID:      vaultID,
 		BlobID:       blobID,
-		SizeBytes:    size,
-		Deduplicated: deduplicated,
+		SizeBytes:    resultSize,
+		Deduplicated: false,
 	}, nil
 }
 
@@ -620,31 +665,36 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
 	commitSize := int64(len(ciphertext) + len(snapshotMetaStr) + len(blobRefsBytes))
+	// Attached snapshot metadata is also stored as a sync_snapshots row, so bill
+	// both rows against the user's quota inside the serialized transaction.
+	quotaBytes := commitSize
+	if snapshotMetaStr != "" {
+		quotaBytes += int64(len(snapshotMetaStr))
+	}
 
 	var (
 		record     *CommitRecord
 		idempotent bool
 	)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		var (
-			ownerID        string
 			latestSeq      int64
 			latestCommitID string
 		)
 		err := tx.QueryRow(ctx,
-			`SELECT user_id, latest_seq, latest_commit_id
+			`SELECT latest_seq, latest_commit_id
 			 FROM sync_vaults
-			 WHERE vault_id = ?`+tx.ForUpdateSuffix(),
-			vaultID,
-		).Scan(&ownerID, &latestSeq, &latestCommitID)
+			 WHERE vault_id = ? AND user_id = ?`+tx.ForUpdateSuffix(),
+			vaultID, userID,
+		).Scan(&latestSeq, &latestCommitID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrVaultNotFound
 			}
 			return err
-		}
-		if ownerID != userID {
-			return ErrVaultNotFound
 		}
 
 		// Check idempotent retry for the same commit_id.
@@ -682,7 +732,7 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 			}
 		}
 
-		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, commitSize); err != nil {
+		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, quotaBytes); err != nil {
 			return err
 		}
 
@@ -824,16 +874,13 @@ func (s *Service) ListCommits(ctx context.Context, userID, vaultID string, after
 
 // CreateSnapshot appends an encrypted snapshot manifest to the vault timeline.
 func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID string, req CreateSnapshotRequest) (*SnapshotRecord, error) {
-	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
-		return nil, err
+	if !isSafeID(vaultID) {
+		return nil, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
 	}
 	if strings.TrimSpace(req.CommitID) == "" || strings.TrimSpace(req.ManifestCiphertext) == "" {
 		return nil, errors.New("commit_id and manifest_ciphertext are required")
 	}
 	size := int64(len(req.ManifestCiphertext))
-	if err := s.checkStorageQuota(ctx, nil, userID, userPlan, size); err != nil {
-		return nil, err
-	}
 	snapID, err := randomHexID("snp_")
 	if err != nil {
 		return nil, err
@@ -847,14 +894,27 @@ func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID 
 		expiresVal = expiresStr
 	}
 
-	if _, err := s.db.Exec(ctx,
-		`INSERT INTO sync_snapshots (
-			snapshot_id, vault_id, user_id, server_seq, commit_id,
-			manifest_ciphertext_b64, size_bytes, created_at, expires_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		snapID, vaultID, userID, req.ServerSeq, req.CommitID,
-		req.ManifestCiphertext, size, nowStr, expiresVal,
-	); err != nil {
+	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		if err := lockUserForQuotaTx(ctx, tx, userID); err != nil {
+			return err
+		}
+		if err := assertVaultOwnerTx(ctx, tx, userID, vaultID); err != nil {
+			return err
+		}
+		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, size); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx,
+			`INSERT INTO sync_snapshots (
+				snapshot_id, vault_id, user_id, server_seq, commit_id,
+				manifest_ciphertext_b64, size_bytes, created_at, expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			snapID, vaultID, userID, req.ServerSeq, req.CommitID,
+			req.ManifestCiphertext, size, nowStr, expiresVal,
+		)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -1346,6 +1406,8 @@ func (s *Service) writeSyncError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusForbidden, "VAULT_FORBIDDEN", err.Error())
 	case errors.Is(err, ErrBlobNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "BLOB_NOT_FOUND", err.Error())
+	case errors.Is(err, ErrBlobConflict):
+		httpx.WriteError(w, http.StatusConflict, "BLOB_CONFLICT", err.Error())
 	case errors.Is(err, ErrSnapshotNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", err.Error())
 	case errors.Is(err, ErrBlobTooLarge):
@@ -1375,10 +1437,50 @@ func (s *Service) assertVaultOwner(ctx context.Context, userID, vaultID string) 
 	return nil
 }
 
+func assertVaultOwnerTx(ctx context.Context, tx *storage.Tx, userID, vaultID string) error {
+	if !isSafeID(vaultID) {
+		return fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
+	}
+	var ownerID string
+	err := tx.QueryRow(ctx, `SELECT user_id FROM sync_vaults WHERE vault_id = ?`, vaultID).Scan(&ownerID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrVaultNotFound
+		}
+		return err
+	}
+	if ownerID != userID {
+		return ErrVaultNotFound
+	}
+	return nil
+}
+
+// lockUserForQuotaTx serializes per-user sync storage quota checks and inserts
+// across concurrent writers (PutBlob, AppendCommit, CreateSnapshot). Callers
+// always acquire users before sync_vaults and child sync_* rows to prevent
+// deadlocks on PostgreSQL while keeping SQLite single-writer transactions clean.
+func lockUserForQuotaTx(ctx context.Context, tx *storage.Tx, userID string) error {
+	var lockedID string
+	err := tx.QueryRow(ctx,
+		`SELECT id FROM users WHERE id = ?`+tx.ForUpdateSuffix(),
+		userID,
+	).Scan(&lockedID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrVaultNotFound
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID, userPlan string, additionalBytes int64) error {
 	quota := s.cfg.QuotaFor(userPlan)
 	if quota.StorageQuotaBytes < 0 {
 		return nil
+	}
+	if additionalBytes < 0 {
+		return errors.New("invalid storage size")
 	}
 	var blobBytes, commitBytes, snapBytes int64
 	queryRow := func(q string, args ...any) *sql.Row {
@@ -1402,12 +1504,76 @@ func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID,
 		return err
 	}
 	used := blobBytes + commitBytes + snapBytes
-	if used+additionalBytes > quota.StorageQuotaBytes {
+	if used > quota.StorageQuotaBytes || additionalBytes > quota.StorageQuotaBytes-used {
 		return &QuotaExceededError{
 			UsedBytes:      used,
 			QuotaBytes:     quota.StorageQuotaBytes,
 			RequestedBytes: additionalBytes,
 		}
+	}
+	return nil
+}
+
+const blobCleanupTimeout = 10 * time.Second
+
+func (s *Service) cleanupUncommittedBlob(ctx context.Context, attemptKey string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), blobCleanupTimeout)
+	defer cancel()
+	_ = s.blobs.Delete(cleanupCtx, attemptKey)
+}
+
+func (s *Service) checkExistingBlob(ctx context.Context, userID, vaultID, blobID string, size int64, dataHash string, data []byte) (*PutBlobResult, bool, error) {
+	var (
+		existingSize int64
+		existingKey  string
+	)
+	err := s.db.QueryRow(ctx,
+		`SELECT size_bytes, storage_key FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+		vaultID, blobID,
+	).Scan(&existingSize, &existingKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if existingSize != size {
+		return nil, true, ErrBlobConflict
+	}
+	if existingHash, ok := parseBlobContentHash(existingKey, userID, vaultID, blobID); ok {
+		if subtle.ConstantTimeCompare([]byte(existingHash), []byte(dataHash)) != 1 {
+			return nil, true, ErrBlobConflict
+		}
+		return &PutBlobResult{
+			VaultID:      vaultID,
+			BlobID:       blobID,
+			SizeBytes:    existingSize,
+			Deduplicated: true,
+		}, true, nil
+	}
+	if err := s.verifyLegacyBlobBytes(ctx, existingKey, data); err != nil {
+		return nil, true, err
+	}
+	return &PutBlobResult{
+		VaultID:      vaultID,
+		BlobID:       blobID,
+		SizeBytes:    existingSize,
+		Deduplicated: true,
+	}, true, nil
+}
+
+func (s *Service) verifyLegacyBlobBytes(ctx context.Context, storageKey string, data []byte) error {
+	existingBytes, err := s.blobs.Get(ctx, storageKey)
+	if err != nil {
+		return fmt.Errorf("verify existing blob content: %w", err)
+	}
+	if len(existingBytes) != len(data) {
+		return ErrBlobConflict
+	}
+	existingSum := sha256.Sum256(existingBytes)
+	incomingSum := sha256.Sum256(data)
+	if subtle.ConstantTimeCompare(existingSum[:], incomingSum[:]) != 1 {
+		return ErrBlobConflict
 	}
 	return nil
 }
@@ -1510,12 +1676,62 @@ func scanCommitRows(rows *sql.Rows) ([]CommitRecord, error) {
 	return commits, rows.Err()
 }
 
-func blobStorageKey(vaultID, blobID string) string {
-	prefix := blobID
-	if len(prefix) > 2 {
-		prefix = prefix[:2]
+func userStorageScope(userID string) string {
+	sum := sha256.Sum256([]byte(userID))
+	return hex.EncodeToString(sum[:16])
+}
+
+func blobStoragePrefix(blobID string) string {
+	if len(blobID) > 2 {
+		return blobID[:2]
 	}
-	return "sync/" + vaultID + "/" + prefix + "/" + blobID
+	return blobID
+}
+
+func blobAttemptPrefix(userID, vaultID, blobID string) string {
+	return "sync-blobs/" + userStorageScope(userID) + "/" + vaultID + "/" + blobStoragePrefix(blobID) + "/" + blobID + "."
+}
+
+func blobAttemptStorageKey(userID, vaultID, blobID, dataHash string) (string, error) {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	return blobAttemptPrefix(userID, vaultID, blobID) + dataHash + "." + hex.EncodeToString(nonce), nil
+}
+
+func parseBlobContentHash(storageKey, userID, vaultID, blobID string) (string, bool) {
+	prefix := blobAttemptPrefix(userID, vaultID, blobID)
+	if !strings.HasPrefix(storageKey, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(storageKey, prefix)
+	// Format: <64 lowercase hex sha256>.<32 lowercase hex attempt nonce>
+	if len(rest) != 64+1+32 || rest[64] != '.' {
+		return "", false
+	}
+	hashHex := rest[:64]
+	nonceHex := rest[65:]
+	if !isLowerHex(hashHex) || !isLowerHex(nonceHex) {
+		return "", false
+	}
+	return hashHex, true
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return len(s) > 0
 }
 
 func isSafeID(s string) bool {
