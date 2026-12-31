@@ -26,8 +26,10 @@ import {
   type GitConfigPair,
 } from "./git-hardening-policy.js";
 import {
+  validateRepoDotGitBoundary,
   validateRepoLocalCoreWorktree,
   verifyConfinedGitTopLevel,
+  verifyConfinedWorktreeMainRoot,
 } from "./git-hardening-worktree.js";
 
 export {
@@ -42,6 +44,7 @@ export {
   hardenedGitPrefixArgs,
   staticHardenedGitConfigPairs,
   verifyConfinedGitTopLevel,
+  verifyConfinedWorktreeMainRoot,
   type DynamicGitConfigResult,
   type GitConfigPair,
 };
@@ -422,16 +425,17 @@ function execGitConfigProbe(
   });
 }
 
-/** Pure-FS check: true iff `cwd/.git` is a regular gitdir pointer whose target directory is missing. */
+/** Pure-FS check: true iff `cwd/.git` is a single-link regular gitdir pointer whose target dir is missing. */
 export async function hasBrokenGitDirFile(cwd: string): Promise<boolean> {
   try {
     const dotGit = path.join(cwd, ".git");
-    const lst = await fsp.lstat(dotGit);
+    const lst = await fsp.lstat(dotGit, { bigint: true });
     if (
       lst.isSymbolicLink() ||
       !lst.isFile() ||
-      lst.size <= 0 ||
-      lst.size > MAX_GITDIR_FILE_BYTES
+      lst.nlink !== 1n ||
+      lst.size <= 0n ||
+      lst.size > BigInt(MAX_GITDIR_FILE_BYTES)
     ) {
       return false;
     }
@@ -622,6 +626,8 @@ async function runDynamicGitConfigProbe(
       invalidGitDir: true,
     };
   }
+  const boundary = await validateRepoDotGitBoundary(cwd, platform);
+  if (!boundary.ok) return boundary;
   if (session) session.probeSpawns += 1;
   try {
     const { stdout } = await execGitConfigProbe(cwd, platform, env, timeout, [
