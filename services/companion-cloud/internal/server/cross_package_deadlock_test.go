@@ -304,7 +304,46 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 			}(i)
 		}
 
-		// 7. Concurrent auth.Login (1 active device seeded; MaxDevices=4 -> strictly 3 more allowed).
+		// 7. Concurrent gardenhost.SwitchVersion, BindCustomDomain, and Unpublish on baseSlug
+		// to prove 0 deadlocks across all gardenhost mutators under the global users -> gardens order.
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, err := gardenSvc.SwitchVersion(ctx, reg.User.ID, baseSlug, fmt.Sprintf("v%d", idx))
+				switch {
+				case err == nil, errors.Is(err, gardenhost.ErrReleaseNotFound):
+				default:
+					recordErr("SwitchVersion", err)
+				}
+			}(i)
+		}
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, err := gardenSvc.BindCustomDomain(ctx, reg.User.ID, config.PlanCompanionPro, baseSlug, fmt.Sprintf("storm-%d-%s.example.org", idx, tag))
+				switch {
+				case err == nil, errors.Is(err, gardenhost.ErrDomainTaken):
+				default:
+					recordErr("BindCustomDomain", err)
+				}
+			}(i)
+		}
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := gardenSvc.Unpublish(ctx, reg.User.ID, baseSlug); err != nil {
+					recordErr("Unpublish", err)
+				}
+			}()
+		}
+
+		// 8. Concurrent auth.Login (1 active device seeded; MaxDevices=4 -> strictly 3 more allowed).
 		for i := 0; i < 6; i++ {
 			wg.Add(1)
 			go func(idx int) {
@@ -433,6 +472,22 @@ func TestP1_3_MixedCrossPackageDeadlockStorm(t *testing.T) {
 
 		if publishOK.Load() != 2 || gardenBytes != 400 {
 			t.Fatalf("garden publishes=%d bytes=%d, want 2 / 400", publishOK.Load(), gardenBytes)
+		}
+		var baseStatus, baseActive string
+		if err := db.QueryRow(ctx, `SELECT status, active_version FROM gardens WHERE slug = ?`, baseSlug).Scan(&baseStatus, &baseActive); err != nil {
+			t.Fatalf("query base garden state: %v", err)
+		}
+		if baseStatus == "published" {
+			var relExists int
+			if err := db.QueryRow(ctx,
+				`SELECT COUNT(*) FROM garden_releases r JOIN gardens g ON g.id = r.garden_id WHERE g.slug = ? AND r.version = ?`,
+				baseSlug, baseActive,
+			).Scan(&relExists); err != nil {
+				t.Fatalf("verify base active_version exists: %v", err)
+			}
+			if relExists != 1 {
+				t.Fatalf("base garden has dangling active_version=%q", baseActive)
+			}
 		}
 		if headerOK.Load() == 0 || (blobOK.Load()+commitOK.Load()+snapOK.Load()) == 0 {
 			t.Fatalf("expected concurrent syncstore progress: headerOK=%d blobOK=%d commitOK=%d snapOK=%d",
