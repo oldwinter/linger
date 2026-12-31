@@ -508,6 +508,11 @@ export function WebhooksManagementSection({
     return t(m.routingPipelineDefault);
   }
 
+  const revealedCallbackUrl =
+    revealedSecret && isValidWebhookEndpoint(revealedSecret.endpoint)
+      ? buildWebhookCallbackUrl(revealedSecret.endpoint.ingest_path)
+      : "";
+
   return (
     <section
       aria-label={t(m.sectionTitle)}
@@ -591,17 +596,17 @@ export function WebhooksManagementSection({
               </span>
               <div className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-foreground">
                 <code className="min-w-0 flex-1 truncate font-mono text-xs select-all">
-                  {buildWebhookCallbackUrl(revealedSecret.endpoint.ingest_path)}
+                  {revealedCallbackUrl}
                 </code>
                 <Button
-                  onClick={() =>
+                  disabled={!revealedCallbackUrl}
+                  onClick={() => {
+                    if (!revealedCallbackUrl) return;
                     void copyWithFeedback(
                       `banner-url:${revealedSecret.endpoint.id}`,
-                      buildWebhookCallbackUrl(
-                        revealedSecret.endpoint.ingest_path,
-                      ),
-                    )
-                  }
+                      revealedCallbackUrl,
+                    );
+                  }}
                   size="compact"
                   tone="secondary"
                   type="button"
@@ -947,9 +952,11 @@ export function WebhooksManagementSection({
                     }
                     data-copied={copiedTarget === urlCopyKey ? "true" : "false"}
                     data-testid={`webhook-copy-url-${endpoint.id}`}
-                    onClick={() =>
-                      void copyWithFeedback(urlCopyKey, callbackUrl)
-                    }
+                    disabled={!callbackUrl}
+                    onClick={() => {
+                      if (!callbackUrl) return;
+                      void copyWithFeedback(urlCopyKey, callbackUrl);
+                    }}
                     size="compact"
                     tone="secondary"
                     type="button"

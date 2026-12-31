@@ -8,6 +8,7 @@ import type { Message } from "@/i18n/messages";
 import {
   formatWebhookError,
   invalidWebhookResponseError,
+  isSafeRelativeWebhookIngestPath,
   isValidWebhookDelivery,
   isValidWebhookEndpoint,
   isValidWebhookEndpointWithSecret,
@@ -22,6 +23,7 @@ import { webhooksMessages as m } from "./webhooks.messages";
 
 export {
   formatWebhookError,
+  isSafeRelativeWebhookIngestPath,
   isValidWebhookDelivery,
   isValidWebhookEndpoint,
   isValidWebhookEndpointWithSecret,
@@ -414,22 +416,35 @@ export function webhookDeliveriesQueryOptions(
 
 /**
  * Resolves a full inbound callback URL from the endpoint's relative
- * `ingest_path` (e.g. `/hooks/v1/wh_...`).
+ * `ingest_path` (e.g. `/hooks/v1/wh_...`). Fails closed to `""` on any
+ * malformed path, invalid base URL, or cross-origin resolution.
  */
 export function buildWebhookCallbackUrl(
   ingestPath: string | null | undefined,
   configuredBaseUrl?: string,
 ): string {
-  if (typeof ingestPath !== "string" || ingestPath.trim().length === 0) {
+  if (!isSafeRelativeWebhookIngestPath(ingestPath)) {
     return "";
   }
-  const normalizedPath = ingestPath.startsWith("/")
-    ? ingestPath
-    : `/${ingestPath}`;
-  return new URL(
-    normalizedPath,
-    resolveTeamHubBaseUrl(configuredBaseUrl),
-  ).toString();
+  try {
+    const base = new URL(resolveTeamHubBaseUrl(configuredBaseUrl));
+    if (base.protocol !== "http:" && base.protocol !== "https:") {
+      return "";
+    }
+    const normalizedPath = ingestPath.startsWith("/")
+      ? ingestPath
+      : `/${ingestPath}`;
+    const resolved = new URL(normalizedPath, base);
+    if (
+      resolved.origin !== base.origin ||
+      resolved.protocol !== base.protocol
+    ) {
+      return "";
+    }
+    return resolved.toString();
+  } catch {
+    return "";
+  }
 }
 
 export function isValidFilterPath(raw: string): boolean {

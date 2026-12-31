@@ -1948,4 +1948,251 @@ describe("WebhooksManagementSection", () => {
       ),
     ).toBe("Webhook service offline");
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "blocks malformed and cross-origin ingest_path payloads across GET, POST, PATCH, and rotate-secret without crashing or hijacking URLs (%s)",
+    async (language) => {
+      await setLanguage(language);
+      try {
+        const zh = language === "zh-CN";
+        const expectedActionFailed = zh
+          ? zhCN.webhooks.actionFailed
+          : "Webhook request failed. Try again.";
+        const hostileIngestPaths = [
+          "//[bad",
+          "\\[bad",
+          "//evil.example/steal",
+          "/\\evil.example/steal",
+          "//host:99999/x",
+          "https://evil.example/x",
+          "javascript:alert(1)",
+          "/v0/webhooks/ingest/\tbad\n",
+        ] as const;
+
+        const runtime = createTestTeamHubRuntime();
+        const tenantId = runtime.seed.tenant.id;
+        const validSlash = makeEndpoint({
+          id: "wh_safe_slash",
+          ingest_path: "/v0/webhooks/ingest/tok_1",
+          name: "Safe Slash Hook",
+          tenant_id: tenantId,
+        });
+        const validRelative = makeEndpoint({
+          id: "wh_safe_rel",
+          ingest_path: "v0/webhooks/ingest/tok_2",
+          name: "Safe Relative Hook",
+          tenant_id: tenantId,
+        });
+        const omittedIngest = makeEndpoint({
+          id: "wh_omitted_ingest",
+          name: "Omitted Ingest Hook",
+          tenant_id: tenantId,
+        });
+        Reflect.deleteProperty(omittedIngest, "ingest_path");
+
+        const hostileListItems = hostileIngestPaths.map((ingestPath, idx) =>
+          makeEndpoint({
+            id: `wh_hostile_${idx}`,
+            ingest_path: ingestPath,
+            name: `Hostile Hook ${idx}`,
+            tenant_id: tenantId,
+          }),
+        );
+
+        runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+          items: [
+            validSlash,
+            validRelative,
+            omittedIngest,
+            ...hostileListItems,
+          ],
+        }));
+
+        let postIndex = 0;
+        runtime.server.on("POST", "/v0/tenants/{tenantId}/webhooks", () => {
+          const ingestPath =
+            hostileIngestPaths[postIndex % hostileIngestPaths.length]!;
+          postIndex += 1;
+          return Response.json(
+            {
+              endpoint: makeEndpoint({
+                id: `wh_bad_create_${postIndex}`,
+                ingest_path: ingestPath,
+                name: "Bad Create Hook",
+                tenant_id: tenantId,
+              }),
+              secret: "whsec_should_not_crash_banner",
+            },
+            { status: 201 },
+          );
+        });
+
+        let rotateIndex = 0;
+        runtime.server.on(
+          "POST",
+          "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
+          ({ params }) => {
+            const ingestPath =
+              hostileIngestPaths[rotateIndex % hostileIngestPaths.length]!;
+            rotateIndex += 1;
+            return Response.json({
+              endpoint: makeEndpoint({
+                id: params.hookId,
+                ingest_path: ingestPath,
+                name: "Safe Slash Hook",
+                tenant_id: tenantId,
+              }),
+              secret: "whsec_bad_rotated_secret",
+            });
+          },
+        );
+
+        let patchIndex = 0;
+        runtime.server.on(
+          "PATCH",
+          "/v0/tenants/{tenantId}/webhooks/{hookId}",
+          ({ params }) => {
+            const ingestPath =
+              hostileIngestPaths[patchIndex % hostileIngestPaths.length]!;
+            patchIndex += 1;
+            return Response.json(
+              makeEndpoint({
+                id: params.hookId,
+                ingest_path: ingestPath,
+                name: "Safe Slash Hook",
+                tenant_id: tenantId,
+              }),
+            );
+          },
+        );
+
+        renderWebhooks(runtime);
+
+        // 1. GET renders valid leading-slash, relative, and omitted-path cards while dropping all hostile items.
+        const slashCard = await screen.findByTestId(
+          "webhook-card-wh_safe_slash",
+        );
+        const relCard = screen.getByTestId("webhook-card-wh_safe_rel");
+        const omittedCard = screen.getByTestId(
+          "webhook-card-wh_omitted_ingest",
+        );
+        expect(slashCard.textContent).toContain("/v0/webhooks/ingest/tok_1");
+        expect(relCard.textContent).toContain("/v0/webhooks/ingest/tok_2");
+        expect(
+          within(omittedCard).getByTestId("webhook-copy-url-wh_omitted_ingest"),
+        ).toBeDisabled();
+
+        for (let idx = 0; idx < hostileIngestPaths.length; idx += 1) {
+          expect(
+            screen.queryByTestId(`webhook-card-wh_hostile_${idx}`),
+          ).toBeNull();
+        }
+        expect(document.body.textContent).not.toContain("evil.example");
+        expect(document.body.textContent).not.toContain("javascript:");
+
+        // 2. POST with malformed/cross-origin ingest_path keeps Create dialog open with localized alert, zero crash.
+        fireEvent.click(screen.getByTestId("webhooks-create-btn"));
+        const createDialog = await screen.findByRole("dialog", {
+          name: zh ? zhCN.webhooks.createDialogTitle : "Create inbound webhook",
+        });
+        fireEvent.change(
+          within(createDialog).getByLabelText(
+            zh ? zhCN.webhooks.nameLabel : "Endpoint name",
+          ),
+          { target: { value: "Bad Create Hook" } },
+        );
+        const createSubmitBtn = within(createDialog).getByRole("button", {
+          name: zh ? zhCN.webhooks.createEndpointSubmit : "Create webhook",
+        });
+        for (let idx = 0; idx < hostileIngestPaths.length; idx += 1) {
+          fireEvent.click(createSubmitBtn);
+          await waitFor(() => expect(postIndex).toBe(idx + 1));
+          const alert = await within(createDialog).findByRole("alert");
+          expect(alert).toHaveTextContent(expectedActionFailed);
+          expect(alert.textContent).not.toMatch(
+            /Invalid URL|TypeError|ingest_path/i,
+          );
+          await waitFor(() => expect(createSubmitBtn).not.toBeDisabled());
+          expect(createDialog).toBeVisible();
+          expect(
+            screen.queryByTestId("webhook-secret-reveal-banner"),
+          ).toBeNull();
+        }
+        fireEvent.click(
+          within(createDialog).getByRole("button", {
+            name: zh ? zhCN.common.cancel : "Cancel",
+          }),
+        );
+
+        // 3. POST /rotate-secret with malformed/cross-origin ingest_path keeps Rotate dialog open with localized alert.
+        fireEvent.click(
+          within(slashCard).getByTestId("webhook-rotate-wh_safe_slash"),
+        );
+        const rotateDialog = await screen.findByRole("dialog", {
+          name: zh
+            ? zhCN.webhooks.rotateConfirmTitle
+            : "Rotate signing secret?",
+        });
+        const rotateConfirmBtn = within(rotateDialog).getByRole("button", {
+          name: zh ? zhCN.webhooks.rotateConfirmAction : "Rotate secret",
+        });
+        for (let idx = 0; idx < hostileIngestPaths.length; idx += 1) {
+          fireEvent.click(rotateConfirmBtn);
+          await waitFor(() => expect(rotateIndex).toBe(idx + 1));
+          const alert = await within(rotateDialog).findByRole("alert");
+          expect(alert).toHaveTextContent(expectedActionFailed);
+          expect(alert.textContent).not.toMatch(
+            /Invalid URL|TypeError|ingest_path/i,
+          );
+          await waitFor(() => expect(rotateConfirmBtn).not.toBeDisabled());
+          expect(rotateDialog).toBeVisible();
+          expect(
+            screen.queryByTestId("webhook-secret-reveal-banner"),
+          ).toBeNull();
+        }
+        fireEvent.click(
+          within(rotateDialog).getByRole("button", {
+            name: zh ? zhCN.common.cancel : "Cancel",
+          }),
+        );
+
+        // 4. PATCH toggle and Edit dialog with malformed/cross-origin ingest_path reject fail-closed.
+        fireEvent.click(within(slashCard).getByRole("switch"));
+        const toggleAlert = await screen.findByRole("alert");
+        expect(toggleAlert).toHaveTextContent(expectedActionFailed);
+        expect(toggleAlert.textContent).not.toMatch(
+          /Invalid URL|TypeError|ingest_path/i,
+        );
+
+        fireEvent.click(
+          within(slashCard).getByRole("button", {
+            name: zh
+              ? uxA11yW1ZhCN.uxA11yW1.editWebhookTarget.replace(
+                  "{name}",
+                  "Safe Slash Hook",
+                )
+              : "Edit Safe Slash Hook",
+          }),
+        );
+        const editDialog = await screen.findByRole("dialog", {
+          name: zh ? zhCN.webhooks.editDialogTitle : "Edit webhook",
+        });
+        fireEvent.click(
+          within(editDialog).getByRole("button", {
+            name: zh ? zhCN.webhooks.saveChanges : "Save changes",
+          }),
+        );
+        const editAlert = await within(editDialog).findByRole("alert");
+        expect(editAlert).toHaveTextContent(expectedActionFailed);
+        expect(editAlert.textContent).not.toMatch(
+          /Invalid URL|TypeError|ingest_path/i,
+        );
+        expect(editDialog).toBeVisible();
+        expect(document.body.textContent).not.toContain("evil.example");
+        expect(document.body.textContent).not.toContain("javascript:");
+      } finally {
+        resetLanguageForTest();
+      }
+    },
+  );
 });
