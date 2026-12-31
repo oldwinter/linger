@@ -878,11 +878,53 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
           branch,
           worktree_root: m.wtRoot,
         });
-      const created = await addWt("linger/sep-dangling");
-      const siblingWt = await addWt("linger/sep-sibling");
-      expect(created.ok && siblingWt.ok).toBe(true);
-      if (!created.ok || !siblingWt.ok) return;
-      const wtDir = realpathSync.native(created.data.path);
+      let wtDir: string;
+      let siblingWtPath: string;
+      let returnedRepoPath: string;
+      if (withCoreWorktree) {
+        const created = await addWt("linger/sep-dangling");
+        const siblingWt = await addWt("linger/sep-sibling");
+        expect(created.ok && siblingWt.ok).toBe(true);
+        if (!created.ok || !siblingWt.ok) return;
+        wtDir = realpathSync.native(created.data.path);
+        siblingWtPath = siblingWt.data.path;
+        returnedRepoPath = created.data.repo_path;
+      } else {
+        // Without bidirectional core.worktree ownership, service.createWorktree
+        // must fail closed; seed linked worktrees via git to still test R5
+        // dangling-worktree removal with 0 git spawns.
+        expect(await addWt("linger/sep-unverified")).toMatchObject({
+          ok: false,
+          status: 403,
+          code: "UNSAFE_GIT_CONFIG",
+        });
+        const wtRaw = path.join(m.wtRoot, "sep-dangling");
+        const sibRaw = path.join(m.wtRoot, "sep-sibling");
+        mkdirSync(m.wtRoot, { recursive: true });
+        runSetupGit(m.repoDir, [
+          "worktree",
+          "add",
+          "-b",
+          "linger/sep-dangling",
+          wtRaw,
+        ]);
+        runSetupGit(m.repoDir, [
+          "worktree",
+          "add",
+          "-b",
+          "linger/sep-sibling",
+          sibRaw,
+        ]);
+        wtDir = realpathSync.native(wtRaw);
+        siblingWtPath = realpathSync.native(sibRaw);
+        const bound = await newService(m.stateDir).bindTerminal(
+          wtDir,
+          "term-sep-dangling",
+        );
+        expect(bound.ok).toBe(true);
+        if (!bound.ok) return;
+        returnedRepoPath = bound.data.repo_path;
+      }
       writeFileSync(path.join(wtDir, ".git"), "gitdir: /nonexistent/target\n");
 
       const shim = maybeAllGitShim(modeDir, "sep-spawns");
@@ -891,11 +933,11 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       mkdirSync(subDir, { recursive: true });
       await assertDanglingRemoveFails500(service, [
         { path: wtDir, force: false },
-        { repo_path: created.data.repo_path, path: wtDir, force: false },
+        { repo_path: returnedRepoPath, path: wtDir, force: false },
         { repo_path: m.repoDir, path: wtDir, force: false },
         { repo_path: subDir, path: wtDir, force: false },
         { repo_path: m.commonDir, path: wtDir, force: false },
-        { repo_path: siblingWt.data.path, path: wtDir, force: false },
+        { repo_path: siblingWtPath, path: wtDir, force: false },
       ]);
       // Also verify relative gitdir pointer in <repo>/.git resolves <data>/worktrees.
       writeFileSync(path.join(m.repoDir, ".git"), "gitdir: ../gitdata\n");
@@ -926,7 +968,7 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
     const canChmod = process.platform !== "win32" && process.getuid?.() !== 0;
     for (const separate of [false, true]) {
       const modeDir = path.join(baseDir, separate ? "sep" : "ord");
-      const m = initModeRepo(modeDir, { separate });
+      const m = initModeRepo(modeDir, { separate, coreWorktree: separate });
       const aaa = path.join(m.wtRoot, "aaa");
       runSetupGit(m.repoDir, ["worktree", "add", "-b", "linger/aaa-wt", aaa]);
       const created = await newService(m.stateDir).createWorktree({

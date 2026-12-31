@@ -34,6 +34,11 @@ import {
   isValidPreOpenRegularFileIdentity,
 } from "../companion/workspace-path-guard.js";
 import {
+  assertSafeUxV3GitControlFiles,
+  resolveSafeUxV3GitDirs,
+  UX_V3_GIT_EXEC_BASE,
+} from "./ux-v3-git-guard.js";
+import {
   terminalStatusWord,
   type HerdrCorePtyUsage,
   type HerdrCoreTerminal,
@@ -2553,7 +2558,10 @@ export class HerdrCoreUxV3Service {
     absRepo: string,
     probeSession?: GitHardeningSession,
   ): Promise<{ readonly shadowDir: string; readonly mainObjectsDir: string }> {
-    const { commonDir } = await resolveGitDirsAsync(absRepo);
+    const { commonDir } = await resolveSafeUxV3GitDirs(
+      absRepo,
+      hasContainedRegularFile,
+    );
     const mainObjectsDir = await realpath(path.join(commonDir, "objects"));
     const objStat = await stat(mainObjectsDir);
     if (!objStat.isDirectory()) {
@@ -2573,9 +2581,9 @@ export class HerdrCoreUxV3Service {
         probeSession,
       );
       await execFileAsync("git", [...prefix, "init", "--bare", shadowDir], {
+        ...UX_V3_GIT_EXEC_BASE,
         cwd: shadowDir,
         env,
-        windowsHide: true,
       });
     }
     const altPath = path.join(shadowDir, "objects", "info", "alternates");
@@ -2615,6 +2623,14 @@ export class HerdrCoreUxV3Service {
       );
       for (const entry of entries) {
         if (entry.name === ".git") continue;
+        if (
+          entry.name === ".gitattributes" &&
+          (entry.isSymbolicLink() || !entry.isFile())
+        ) {
+          throw new Error(
+            "Refusing to run Git: .gitattributes must be a regular non-symlink file",
+          );
+        }
         if (entry.isSymbolicLink()) continue;
         const relSlash = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const full = path.join(dirPath, entry.name);
@@ -2680,7 +2696,10 @@ export class HerdrCoreUxV3Service {
   ): Promise<HerdrCoreLandedResult> {
     await this.#ensureLoaded();
     const absRepo = path.resolve(repoRoot);
-    const { gitDir, commonDir } = await resolveGitDirsAsync(absRepo);
+    const { gitDir, commonDir } = await resolveSafeUxV3GitDirs(
+      absRepo,
+      hasContainedRegularFile,
+    );
     const branchName = branch?.trim() || (await readHeadBranchAsync(gitDir));
     const baseName =
       base?.trim() || (await detectBaseRefAsync(gitDir, commonDir));
@@ -2964,6 +2983,7 @@ async function resolveSafeGitArgsForRepo(
   env: NodeJS.ProcessEnv,
   probeSession?: GitHardeningSession,
 ): Promise<readonly string[]> {
+  await assertSafeUxV3GitControlFiles(cwd, env.GIT_DIR);
   const resolved = await resolveHardenedGitPrefixArgs(cwd, {
     exactEnv: env,
     probeSession,
@@ -3009,10 +3029,10 @@ async function runShadowGitAsync(
   const env = buildShadowGitEnv(shadowDir, absRepo);
   const prefix = await resolveSafeGitArgsForRepo(absRepo, env, probeSession);
   const { stdout } = await execFileAsync("git", [...prefix, ...args], {
+    ...UX_V3_GIT_EXEC_BASE,
     cwd: absRepo,
     env,
     maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-    windowsHide: true,
   });
   return stdout;
 }
@@ -3028,10 +3048,10 @@ async function readTrackedFilesAsync(
       "git",
       [...prefix, "ls-files", "-z"],
       {
+        ...UX_V3_GIT_EXEC_BASE,
         cwd: absRepo,
         env,
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-        windowsHide: true,
       },
     );
     return new Set(stdout.split("\0").filter(Boolean));
@@ -3102,85 +3122,6 @@ async function readContainedRefFile(
     throw new Error("Git ref symlink escapes repository git directory");
   }
   return readBoundedRegularFileUtf8(realTarget, maxBytes);
-}
-
-async function isResolvedDirectory(
-  realBaseDir: string,
-  relName: string,
-): Promise<boolean> {
-  const fullPath = path.resolve(realBaseDir, relName);
-  if (!isPathWithinDir(realBaseDir, fullPath)) return false;
-  const realTarget = await realpath(fullPath).catch(() => null);
-  if (!realTarget) return false;
-  const targetInfo = await stat(realTarget).catch(() => null);
-  return Boolean(targetInfo?.isDirectory());
-}
-
-async function isPlausibleCommonGitDir(realDir: string): Promise<boolean> {
-  const dirInfo = await stat(realDir).catch(() => null);
-  if (!dirInfo?.isDirectory()) return false;
-  if (!(await isResolvedDirectory(realDir, "objects"))) return false;
-  if (
-    await hasContainedRegularFile(
-      realDir,
-      "HEAD",
-      MAX_GIT_REF_FILE_BYTES,
-      isPathWithinDir,
-    )
-  ) {
-    return true;
-  }
-  return hasContainedRegularFile(
-    realDir,
-    "packed-refs",
-    MAX_GIT_PACKED_REFS_BYTES,
-    isPathWithinDir,
-  );
-}
-
-async function resolveGitDirsAsync(
-  repoRoot: string,
-): Promise<{ readonly gitDir: string; readonly commonDir: string }> {
-  const dotGit = path.join(repoRoot, ".git");
-  const info = await lstat(dotGit);
-  let gitDir = dotGit;
-  if (info.isFile()) {
-    const rawFile = await readBoundedRegularFileUtf8(
-      dotGit,
-      MAX_GIT_REF_FILE_BYTES,
-    );
-    const raw = rawFile?.trim() ?? "";
-    if (!raw.startsWith("gitdir:")) throw new Error("Not a git repository");
-    const target = raw.slice("gitdir:".length).trim();
-    if (!target) throw new Error("Not a git repository");
-    gitDir = path.isAbsolute(target) ? target : path.resolve(repoRoot, target);
-  }
-  const realGitDir = await realpath(gitDir);
-  const gitDirInfo = await stat(realGitDir).catch(() => null);
-  if (
-    !gitDirInfo?.isDirectory() ||
-    !(await hasContainedRegularFile(
-      realGitDir,
-      "HEAD",
-      MAX_GIT_REF_FILE_BYTES,
-      isPathWithinDir,
-    ))
-  ) {
-    throw new Error("Not a valid git directory");
-  }
-  let realCommonDir = realGitDir;
-  const rawCommon = await readContainedRefFile(realGitDir, "commondir");
-  if (rawCommon?.trim()) {
-    const commonTarget = rawCommon.trim();
-    const resolvedCommon = path.isAbsolute(commonTarget)
-      ? commonTarget
-      : path.resolve(realGitDir, commonTarget);
-    realCommonDir = await realpath(resolvedCommon);
-  }
-  if (!(await isPlausibleCommonGitDir(realCommonDir))) {
-    throw new Error("Not a valid git common directory");
-  }
-  return { gitDir: realGitDir, commonDir: realCommonDir };
 }
 
 async function readHeadBranchAsync(gitDir: string): Promise<string> {
@@ -3358,10 +3299,10 @@ async function gitReadOnlyOutput(
     const env = buildReadOnlyGitEnv();
     const prefix = await resolveSafeGitArgsForRepo(cwd, env, probeSession);
     const { stdout } = await execFileAsync("git", [...prefix, ...args], {
+      ...UX_V3_GIT_EXEC_BASE,
       cwd,
       env,
       maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-      windowsHide: true,
     });
     return stdout.trim();
   } catch {
@@ -3381,7 +3322,7 @@ async function isGitAncestorAsync(
     await execFileAsync(
       "git",
       [...prefix, "merge-base", "--is-ancestor", ancestor, descendant],
-      { cwd, env, windowsHide: true },
+      { ...UX_V3_GIT_EXEC_BASE, cwd, env },
     );
     return true;
   } catch {
@@ -3423,11 +3364,11 @@ async function evaluateSquashZeroWriteAsync(
         branchOid,
       ],
       {
+        ...UX_V3_GIT_EXEC_BASE,
         cwd: repoRoot,
         env: readOnlyEnv,
         encoding: "buffer",
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-        windowsHide: true,
       },
     );
     diffOut = stdout;
@@ -3493,22 +3434,22 @@ async function evaluateSquashZeroWriteAsync(
           branchBlob,
         ],
         {
+          ...UX_V3_GIT_EXEC_BASE,
           cwd: repoRoot,
           env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-          windowsHide: true,
         },
       );
       const { stdout: baseContent } = await execFileAsync(
         "git",
         [...safePrefix, "cat-file", "blob", baseBlob],
         {
+          ...UX_V3_GIT_EXEC_BASE,
           cwd: repoRoot,
           env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-          windowsHide: true,
         },
       );
       if (!merged.equals(baseContent)) allLanded = false;

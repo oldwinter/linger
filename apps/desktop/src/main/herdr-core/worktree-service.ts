@@ -30,6 +30,7 @@ import {
   hasBrokenGitDirFile,
   runHardenedGitWithStderr,
   unsafeGitConfigError,
+  verifyConfinedWorktreeMainRoot,
   type GitHardeningSession,
   type HardenedGitStderrResult,
 } from "../companion/git-hardening.js";
@@ -173,6 +174,12 @@ const ALLOWED_OPEN_APPS: ReadonlySet<string> = new Set<DesktopWorktreeOpenApp>([
 
 function isNetworkOrDevicePath(rawPath: string): boolean {
   return rawPath.startsWith("\\\\") || rawPath.startsWith("//");
+}
+
+function isBlockedWorktreeRoot(rawPath: string): boolean {
+  return (
+    isNetworkOrDevicePath(rawPath) || isDisallowedAutoWorkspaceRoot(rawPath)
+  );
 }
 
 function isSafeLocalAbsolutePath(
@@ -978,10 +985,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Unable to resolve worktree path.",
       };
     }
-    if (
-      isNetworkOrDevicePath(realPath) ||
-      isDisallowedAutoWorkspaceRoot(realPath)
-    ) {
+    if (isBlockedWorktreeRoot(realPath)) {
       return blockedError("Resolved worktree directory is not permitted.");
     }
     try {
@@ -1031,28 +1035,30 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       tryNativeRealpathSync(topRes.stdout.trim()),
       this.#platform,
     );
-    if (
-      isNetworkOrDevicePath(topReal) ||
-      isDisallowedAutoWorkspaceRoot(topReal)
-    ) {
+    if (isBlockedWorktreeRoot(topReal)) {
       return blockedError("Git repository root is not permitted.");
     }
     const wtList = await this.#listGitWorktrees(topReal, probeSession);
     if (!wtList.ok && wtList.code === "UNSAFE_GIT_CONFIG") return wtList;
-    if (wtList.ok && wtList.entries.length > 0 && !wtList.entries[0]!.bare) {
-      const mainPath = normalizePlatformPath(
-        wtList.entries[0]!.path,
-        this.#platform,
+    const rawMain =
+      wtList.ok && wtList.entries.length > 0 && !wtList.entries[0]!.bare
+        ? normalizePlatformPath(wtList.entries[0]!.path, this.#platform)
+        : undefined;
+    const repoReal = await verifyConfinedWorktreeMainRoot(
+      validated.rootReal,
+      topReal,
+      rawMain,
+      this.#platform,
+    );
+    if (!repoReal) {
+      return unsafeGitConfigError(
+        "Refusing to access Git repository outside verified workspace boundary.",
       );
-      if (
-        isNetworkOrDevicePath(mainPath) ||
-        isDisallowedAutoWorkspaceRoot(mainPath)
-      ) {
-        return blockedError("Main Git repository root is not permitted.");
-      }
-      return { ok: true, repoReal: mainPath };
     }
-    return { ok: true, repoReal: topReal };
+    if (isBlockedWorktreeRoot(repoReal)) {
+      return blockedError("Main Git repository root is not permitted.");
+    }
+    return { ok: true, repoReal };
   }
 
   async #listGitWorktrees(
@@ -1570,10 +1576,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       tryNativeRealpathSync(rawPath),
       this.#platform,
     );
-    if (
-      isNetworkOrDevicePath(targetReal) ||
-      isDisallowedAutoWorkspaceRoot(targetReal)
-    ) {
+    if (isBlockedWorktreeRoot(targetReal)) {
       return blockedError("Resolved worktree path is not permitted.");
     }
     const probeSession = createGitHardeningSession();
@@ -1616,10 +1619,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Main repository working tree cannot be removed.",
       };
     }
-    if (
-      isNetworkOrDevicePath(matched.path) ||
-      isDisallowedAutoWorkspaceRoot(matched.path)
-    ) {
+    if (isBlockedWorktreeRoot(matched.path)) {
       return blockedError("Resolved worktree path is not permitted.");
     }
 
