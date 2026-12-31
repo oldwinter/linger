@@ -3,6 +3,8 @@ import type { TeamHubExternalConnection } from "@/features/teamhub/teamhub-types
 
 import { desktopConnectorOAuth } from "@/lib/desktop-connector-oauth";
 
+import { sanitizeOAuthConnectUrl } from "./oauth-popup";
+
 export { accountIdentityText } from "./account-identity";
 
 const NEEDS_ATTENTION = new Set<TeamHubExternalConnection["status"]>([
@@ -99,10 +101,9 @@ export function connectLinkOpen(authorization: {
 export function usableConnectUrl(authorization?: {
   connect_url?: string;
   connect_expires_at?: string;
-}) {
-  return authorization?.connect_url && connectLinkOpen(authorization)
-    ? authorization.connect_url
-    : undefined;
+}): string | undefined {
+  if (!authorization || !connectLinkOpen(authorization)) return undefined;
+  return sanitizeOAuthConnectUrl(authorization.connect_url) ?? undefined;
 }
 
 /**
