@@ -3124,3 +3124,262 @@ func TestOMLXTuningHookUncooperativeLateStartCompensation(t *testing.T) {
 		t.Fatalf("backend CurrentRestartTuning guard = %d, want 15", got)
 	}
 }
+
+func TestOMLXTuningQuarantineProvisionalSpawnStopRaceAndExplicitStop(t *testing.T) {
+	t.Parallel()
+
+	seedCommittedGuard12 := func(t *testing.T) (*OMLXBackend, map[string]string, OMLXTuningTx) {
+		t.Helper()
+		backend := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"GORACE": "atexit_sleep_ms=0",
+		})
+		baseEnv := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER": "1",
+			"PATH":                    os.Getenv("PATH"),
+		})
+		guard12 := 12
+		applyRes, err := backend.ApplyRuntimeRestartTuningWithToken(context.Background(), baseEnv, OMLXRestartTuningPatch{
+			MemoryGuardGB: &guard12,
+		}, OMLXRestartTuningOptions{
+			DrainTimeout:       2 * time.Second,
+			PollInterval:       10 * time.Millisecond,
+			HealthTimeout:      5 * time.Second,
+			HealthPollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("seed ApplyRuntimeRestartTuningWithToken(12): %v", err)
+		}
+		var tx OMLXTuningTx
+		tx.Record(applyRes)
+		if snap, _, snapErr := backend.Snapshot(context.Background(), time.Now().UTC()); snapErr != nil || len(snap.Models) == 0 {
+			t.Fatalf("seed Snapshot after guard-12 commit: err=%v models=%d", snapErr, len(snap.Models))
+		}
+		return backend, baseEnv, tx
+	}
+
+	spawnProvisionalGuard15 := func(t *testing.T, backend *OMLXBackend, sigDelayMS string) (uint64, uint64) {
+		t.Helper()
+		backend.mu.Lock()
+		entryExtGen := backend.externalStopGen
+		preGen := backend.processGeneration
+		backend.mu.Unlock()
+
+		stopGen, stopErr := backend.stopForTuning(context.Background(), preGen, entryExtGen)
+		if stopErr != nil {
+			t.Fatalf("stopForTuning before provisional spawn: %v", stopErr)
+		}
+		provEnv := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER":          "1",
+			"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": sigDelayMS,
+			"PATH":                             os.Getenv("PATH"),
+		})
+		provOwned := omlxRestartOwnedConfig{
+			MaxConcurrentRequests: 2,
+			MemoryGuardGB:         15,
+		}
+		spawn, _, _, spawnErr := backend.spawnTuningProcess(
+			context.Background(),
+			provEnv,
+			provOwned,
+			stopGen,
+			entryExtGen,
+			OMLXRestartTuningOptions{},
+			defaultOMLXRestartRollbackTimeout,
+		)
+		if spawnErr != nil {
+			t.Fatalf("spawnTuningProcess provisional guard-15: %v", spawnErr)
+		}
+		return spawn.gen, entryExtGen
+	}
+
+	t.Run("in_flight_stopForTuning_raced_by_quarantine_recovers_committed_guard", func(t *testing.T) {
+		t.Parallel()
+		backend, _, _ := seedCommittedGuard12(t)
+		provGen, entryExtGen := spawnProvisionalGuard15(t, backend, "500")
+		delayBackendExitForStopTimeoutTest(backend, 120*time.Millisecond)
+
+		stopDone := make(chan tuningStopResult, 1)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		go func() {
+			gen, err := backend.stopForTuning(stopCtx, provGen, entryExtGen)
+			stopDone <- tuningStopResult{gen: gen, err: err}
+		}()
+
+		waitFor(t, "stopForTuning enters in-flight transition", func() bool {
+			backend.mu.Lock()
+			inFlight := backend.processGeneration == provGen+1 &&
+				backend.tuningStopGen == backend.processGeneration &&
+				backend.deliberateStop
+			backend.mu.Unlock()
+			return inFlight
+		})
+
+		retireCh := backend.quarantineProvisionalSpawn(provGen, entryExtGen)
+		if retireCh == nil {
+			t.Fatal("expected quarantineProvisionalSpawn to claim in-flight provisional child")
+		}
+		if !backend.NeedsManagedRecovery() {
+			t.Fatal("NeedsManagedRecovery must report true immediately while provisional child retires")
+		}
+
+		// Invoke EnsureManagedProcessReady concurrently while delayed exit keeps
+		// both stopForTuning and quarantine retire goroutines active.
+		readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer readyCancel()
+		if err := backend.EnsureManagedProcessReady(readyCtx); err != nil {
+			t.Fatalf("EnsureManagedProcessReady racing in-flight stopForTuning + quarantine: %v", err)
+		}
+
+		stopRes := <-stopDone
+		if !errors.Is(stopRes.err, errOMLXGenerationChanged) {
+			t.Fatalf("superseded stopForTuning err = %v, want errOMLXGenerationChanged", stopRes.err)
+		}
+		<-retireCh
+
+		backend.mu.Lock()
+		deliberate := backend.deliberateStop
+		unexpected := backend.unexpectedExit
+		recoveryNeeded := backend.tuningRecoveryNeeded
+		running := backend.running
+		var cmdLine string
+		if backend.cmd != nil {
+			cmdLine = strings.Join(backend.cmd.Args, " ")
+		}
+		backend.mu.Unlock()
+		if deliberate || unexpected || recoveryNeeded || !running {
+			t.Fatalf("unexpected post-recovery lifecycle flags: running=%v deliberateStop=%v unexpectedExit=%v tuningRecoveryNeeded=%v",
+				running, deliberate, unexpected, recoveryNeeded)
+		}
+		if !strings.Contains(cmdLine, "--memory-guard-gb 12") {
+			t.Fatalf("recovered child cmd %q missing committed --memory-guard-gb 12", cmdLine)
+		}
+		if len(backend.TransientCrashModelIDs()) != 0 {
+			t.Fatalf("tuning quarantine falsely emitted transient crash IDs: %v", backend.TransientCrashModelIDs())
+		}
+	})
+
+	t.Run("quarantine_before_late_stopForTuning_keeps_recovery_without_crash_snapshot", func(t *testing.T) {
+		t.Parallel()
+		backend, _, _ := seedCommittedGuard12(t)
+		provGen, entryExtGen := spawnProvisionalGuard15(t, backend, "0")
+
+		retireCh := backend.quarantineProvisionalSpawn(provGen, entryExtGen)
+		if retireCh == nil {
+			t.Fatal("expected quarantineProvisionalSpawn to retire provisional child")
+		}
+		<-retireCh
+
+		if _, lateErr := backend.stopForTuning(context.Background(), provGen, entryExtGen); !errors.Is(lateErr, errOMLXGenerationChanged) {
+			t.Fatalf("late stopForTuning(provGen) err = %v, want errOMLXGenerationChanged", lateErr)
+		}
+		curGen := backend.currentGeneration()
+		if nopGen, nopErr := backend.stopForTuning(context.Background(), curGen, entryExtGen); nopErr != nil || nopGen != curGen {
+			t.Fatalf("stopForTuning on already-quarantined down generation = (%d, %v), want (%d, nil)", nopGen, nopErr, curGen)
+		}
+
+		// Snapshot while down after tuning quarantine must report unreachable,
+		// never a synthetic crash snapshot that would arm crash auto-restart.
+		snap, _, snapErr := backend.Snapshot(context.Background(), time.Now().UTC())
+		if snapErr == nil || snap.Available || len(backend.TransientCrashModelIDs()) != 0 {
+			t.Fatalf("Snapshot after tuning quarantine falsely produced crash row: avail=%v err=%v crashIDs=%v",
+				snap.Available, snapErr, backend.TransientCrashModelIDs())
+		}
+		if !backend.NeedsManagedRecovery() {
+			t.Fatal("NeedsManagedRecovery must remain true after late stopForTuning calls")
+		}
+
+		readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer readyCancel()
+		if err := backend.EnsureManagedProcessReady(readyCtx); err != nil {
+			t.Fatalf("EnsureManagedProcessReady after quarantine + late stopForTuning: %v", err)
+		}
+		backend.mu.Lock()
+		var cmdLine string
+		if backend.cmd != nil {
+			cmdLine = strings.Join(backend.cmd.Args, " ")
+		}
+		backend.mu.Unlock()
+		if !strings.Contains(cmdLine, "--memory-guard-gb 12") {
+			t.Fatalf("recovered child cmd %q missing committed --memory-guard-gb 12", cmdLine)
+		}
+	})
+
+	t.Run("explicit_Stop_and_Close_still_enforce_errOMLXDeliberateStop", func(t *testing.T) {
+		t.Parallel()
+		backend, _, _ := seedCommittedGuard12(t)
+		provGen, entryExtGen := spawnProvisionalGuard15(t, backend, "500")
+		delayBackendExitForStopTimeoutTest(backend, 80*time.Millisecond)
+
+		stopDone := make(chan tuningStopResult, 1)
+		go func() {
+			gen, err := backend.stopForTuning(context.Background(), provGen, entryExtGen)
+			stopDone <- tuningStopResult{gen: gen, err: err}
+		}()
+		waitFor(t, "stopForTuning active before quarantine + explicit Stop", func() bool {
+			backend.mu.Lock()
+			inFlight := backend.processGeneration == provGen+1 && backend.deliberateStop
+			backend.mu.Unlock()
+			return inFlight
+		})
+
+		retireCh := backend.quarantineProvisionalSpawn(provGen, entryExtGen)
+		if err := backend.Stop(context.Background()); err != nil {
+			t.Fatalf("explicit Stop: %v", err)
+		}
+		if retireCh != nil {
+			<-retireCh
+		}
+		<-stopDone
+
+		if backend.NeedsManagedRecovery() {
+			t.Fatal("NeedsManagedRecovery must be false after explicit Stop")
+		}
+		if err := backend.EnsureManagedProcessReady(context.Background()); !errors.Is(err, errOMLXDeliberateStop) {
+			t.Fatalf("EnsureManagedProcessReady after explicit Stop = %v, want errOMLXDeliberateStop", err)
+		}
+
+		// Also verify Close racing an active RollbackTuningTx shuts down cleanly
+		// without hanging and blocks subsequent EnsureManagedProcessReady.
+		backendClose, _, txClose := seedCommittedGuard12(t)
+		slowEnv := withFakeGoRace(map[string]string{
+			"LINGER_FAKE_OMLX_SERVER":          "1",
+			"LINGER_FAKE_OMLX_HEALTH_DELAY_MS": "600",
+			"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "600",
+			"PATH":                             os.Getenv("PATH"),
+		})
+		genBeforeRb := backendClose.currentGeneration()
+		rbErrCh := make(chan error, 1)
+		go func() {
+			_, err := backendClose.RollbackTuningTx(context.Background(), slowEnv, &txClose, OMLXRestartTuningOptions{
+				DrainTimeout:       2 * time.Second,
+				PollInterval:       10 * time.Millisecond,
+				RollbackTimeout:    2 * time.Second,
+				HealthTimeout:      2 * time.Second,
+				HealthPollInterval: 10 * time.Millisecond,
+			})
+			rbErrCh <- err
+		}()
+		waitFor(t, "RollbackTuningTx spawns provisional generation before Close", func() bool {
+			backendClose.mu.Lock()
+			spawned := backendClose.processGeneration >= genBeforeRb+2 && backendClose.running
+			backendClose.mu.Unlock()
+			return spawned
+		})
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer closeCancel()
+		if err := backendClose.Close(closeCtx); err != nil {
+			t.Fatalf("Close racing RollbackTuningTx: %v", err)
+		}
+		if rbErr := <-rbErrCh; !errors.Is(rbErr, errOMLXBackendClosed) && !errors.Is(rbErr, errOMLXDeliberateStop) {
+			t.Fatalf("RollbackTuningTx under Close = %v, want errOMLXBackendClosed or errOMLXDeliberateStop", rbErr)
+		}
+		if backendClose.Running() || backendClose.hasPendingProvisionalRetire() {
+			t.Fatalf("Close left running=%v pendingRetire=%v", backendClose.Running(), backendClose.hasPendingProvisionalRetire())
+		}
+		if err := backendClose.EnsureManagedProcessReady(context.Background()); !errors.Is(err, errOMLXDeliberateStop) {
+			t.Fatalf("EnsureManagedProcessReady after Close = %v, want errOMLXDeliberateStop", err)
+		}
+	})
+}

@@ -866,8 +866,9 @@ type OMLXBackend struct {
 	// the supervised process exits on its own. Only the latter may produce
 	// a crash row / process recovery. lastLoaded caches the last healthy
 	// snapshot's loaded models so an unexpected exit can report them failed.
-	deliberateStop bool
-	unexpectedExit bool
+	deliberateStop       bool
+	unexpectedExit       bool
+	tuningRecoveryNeeded bool
 	// consecutiveUnhealthy counts consecutive failed health reads while
 	// managed+running; >= 3 distinguishes persistent 503 failure from an
 	// isolated probe blip. healthAccountedGen/Seq ensure each executed
@@ -1679,6 +1680,7 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 	b.running = true
 	b.deliberateStop = false
 	b.unexpectedExit = false
+	b.tuningRecoveryNeeded = false
 	b.consecutiveUnhealthy = 0
 	clear(b.unconfirmedAsyncTimeouts)
 	clear(b.attemptedA8Models)
@@ -1688,7 +1690,7 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 	spawnedGen := b.processGeneration
 	b.healthAccountedGen = spawnedGen
 	b.healthAccountedSeq = 0
-	if baseEnv != nil {
+	if baseEnv != nil && (cfgOverride == nil || b.startEnv == nil) {
 		envClone := make(map[string]string, len(baseEnv))
 		for k, v := range baseEnv {
 			envClone[k] = v
@@ -1815,6 +1817,7 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	// cancelling trackers.
 	if managed {
 		b.deliberateStop = true
+		b.tuningRecoveryNeeded = false
 	} else if !b.backendClosedLocked() {
 		b.markActiveAsyncLoadsUnconfirmedLocked()
 	}
@@ -2271,7 +2274,7 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string, role om
 		if b.deliberateStop {
 			return nil, false, errOMLXDeliberateStop
 		}
-		if exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+		if exitedClosed(b.exited) || b.managedDownForRecoveryLocked() {
 			return nil, false, errOMLXProcessExited
 		}
 	}
@@ -2498,11 +2501,26 @@ func (b *OMLXBackend) beginCancelUnload(op *omlxAsyncLoadOp) (omlxCancelUnloadKe
 	return key, true
 }
 
+func (b *OMLXBackend) managedDownForRecoveryLocked() bool {
+	return !b.running && (b.unexpectedExit || b.tuningRecoveryNeeded)
+}
+
+func (b *OMLXBackend) isExternallyStoppedLocked() bool {
+	if !b.deliberateStop {
+		return false
+	}
+	if b.externalStopGen != 0 && b.externalStopGen == b.processGeneration {
+		return true
+	}
+	return b.processGeneration == 0 ||
+		(b.tuningStopGen != b.processGeneration && b.recoveryStopGen != b.processGeneration)
+}
+
 func (b *OMLXBackend) managedProcessDeadLocked(gen uint64, exited chan struct{}) bool {
 	return gen != b.processGeneration ||
 		exitedClosed(exited) ||
 		b.deliberateStop ||
-		(!b.running && b.unexpectedExit) ||
+		b.managedDownForRecoveryLocked() ||
 		b.backendClosedLocked()
 }
 
@@ -2897,7 +2915,7 @@ func (b *OMLXBackend) asyncOpStillCurrentLocked(op *omlxAsyncLoadOp) bool {
 		default:
 		}
 	}
-	if b.isManagedLocked() && (exitedClosed(b.exited) || (!b.running && b.unexpectedExit)) {
+	if b.isManagedLocked() && (exitedClosed(b.exited) || b.managedDownForRecoveryLocked()) {
 		return false
 	}
 	return true
@@ -3403,8 +3421,11 @@ func (b *OMLXBackend) NeedsManagedRecovery() bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.isManagedLocked() || b.deliberateStop || b.backendClosedLocked() {
+	if !b.isManagedLocked() || b.isExternallyStoppedLocked() || b.backendClosedLocked() {
 		return false
+	}
+	if b.tuningRecoveryNeeded || len(b.pendingProvisionalRetires) > 0 {
+		return true
 	}
 	return (!b.running && (b.unexpectedExit || exitedClosed(b.exited))) || b.consecutiveUnhealthy >= 3
 }
@@ -3434,27 +3455,49 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := b.waitProvisionalRetires(ctx); err != nil {
-		return err
+	var (
+		managed           bool
+		unexpected        bool
+		needsColdRecovery bool
+		deliberate        bool
+		closed            bool
+		running           bool
+		persistent        bool
+		gen               uint64
+		env               map[string]string
+	)
+	for {
+		if err := b.waitProvisionalRetires(ctx); err != nil {
+			return err
+		}
+		b.mu.Lock()
+		if len(b.pendingProvisionalRetires) > 0 {
+			b.mu.Unlock()
+			continue
+		}
+		managed = strings.TrimSpace(b.cfg.BinaryPath) != ""
+		unexpected = b.unexpectedExit
+		needsColdRecovery = b.unexpectedExit || b.tuningRecoveryNeeded
+		deliberate = b.deliberateStop
+		closed = b.backendClosedLocked()
+		running = b.running
+		persistent = b.consecutiveUnhealthy >= 3
+		gen = b.processGeneration
+		env = b.startEnv
+		b.mu.Unlock()
+		break
 	}
-
-	b.mu.Lock()
-	managed := strings.TrimSpace(b.cfg.BinaryPath) != ""
-	unexpected := b.unexpectedExit
-	deliberate := b.deliberateStop
-	running := b.running
-	persistent := b.consecutiveUnhealthy >= 3
-	gen := b.processGeneration
-	env := b.startEnv
-	b.mu.Unlock()
 	if !managed {
 		return nil
 	}
 	if deliberate {
 		return errOMLXDeliberateStop
 	}
+	if closed {
+		return errOMLXBackendClosed
+	}
 	if !running {
-		if !unexpected && !persistent {
+		if !needsColdRecovery && !persistent {
 			return nil
 		}
 		if err := b.startInternal(ctx, env, gen, true); err != nil {
@@ -3472,7 +3515,11 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 			}
 			b.mu.Lock()
 			if b.processGeneration == gen && !b.deliberateStop && !b.running {
-				b.unexpectedExit = true
+				if unexpected {
+					b.unexpectedExit = true
+				} else {
+					b.tuningRecoveryNeeded = true
+				}
 			}
 			b.mu.Unlock()
 			return fmt.Errorf("restart omlx after unexpected exit: %w", err)
@@ -3647,7 +3694,7 @@ func (b *OMLXBackend) terminationCauseLocked(expectGen uint64, exited chan struc
 		if b.backendClosedLocked() {
 			return errOMLXBackendClosed
 		}
-		if exitedClosed(exited) || exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+		if exitedClosed(exited) || exitedClosed(b.exited) || b.managedDownForRecoveryLocked() {
 			return errOMLXProcessExited
 		}
 		return nil
@@ -3732,6 +3779,7 @@ func (b *OMLXBackend) clearManagedFailureIfMatchingSeq(ctx context.Context, expe
 		return false
 	}
 	b.unexpectedExit = false
+	b.tuningRecoveryNeeded = false
 	b.consecutiveUnhealthy = 0
 	if probeSeq > 0 && (b.healthAccountedGen != expectGen || probeSeq > b.healthAccountedSeq) {
 		b.healthAccountedGen = expectGen
@@ -3990,7 +4038,7 @@ func (b *OMLXBackend) beginManagedRequest(
 		b.mu.Unlock()
 		return nil, "", nil, errOMLXGenerationChanged
 	}
-	if exitedClosed(expectExited) || (b.isManagedLocked() && (exitedClosed(b.exited) || (!b.running && b.unexpectedExit))) {
+	if exitedClosed(expectExited) || (b.isManagedLocked() && (exitedClosed(b.exited) || b.managedDownForRecoveryLocked())) {
 		b.mu.Unlock()
 		return nil, "", nil, errOMLXProcessExited
 	}
@@ -4039,7 +4087,7 @@ func (b *OMLXBackend) beginCurrentManagedRequest(ctx context.Context) (context.C
 			b.mu.Unlock()
 			return nil, 0, nil, "", nil, errOMLXDeliberateStop
 		}
-		if exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+		if exitedClosed(b.exited) || b.managedDownForRecoveryLocked() {
 			b.mu.Unlock()
 			return nil, 0, nil, "", nil, errOMLXProcessExited
 		}
@@ -4100,7 +4148,7 @@ func (b *OMLXBackend) beginLoadPostRequest(ctx context.Context, op *omlxAsyncLoa
 		b.mu.Unlock()
 		return nil, "", nil, errOMLXGenerationChanged
 	}
-	if exitedClosed(op.exited) || (b.isManagedLocked() && (exitedClosed(b.exited) || (!b.running && b.unexpectedExit))) {
+	if exitedClosed(op.exited) || (b.isManagedLocked() && (exitedClosed(b.exited) || b.managedDownForRecoveryLocked())) {
 		b.mu.Unlock()
 		return nil, "", nil, errOMLXProcessExited
 	}
@@ -4159,7 +4207,7 @@ func (b *OMLXBackend) beginAsyncPollLocked(parentCtx context.Context, expectGen 
 		if b.deliberateStop {
 			return nil, nil, errOMLXDeliberateStop
 		}
-		if exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+		if exitedClosed(b.exited) || b.managedDownForRecoveryLocked() {
 			return nil, nil, errOMLXProcessExited
 		}
 	}
@@ -6629,6 +6677,7 @@ func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot, exp
 			b.healthAccountedSeq = probeSeq
 		}
 		b.unexpectedExit = false
+		b.tuningRecoveryNeeded = false
 		b.consecutiveUnhealthy = 0
 	}
 }

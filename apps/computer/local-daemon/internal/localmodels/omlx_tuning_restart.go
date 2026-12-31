@@ -123,6 +123,10 @@ func (b *OMLXBackend) stopForTuning(ctx context.Context, expectGen, entryExterna
 		b.mu.Unlock()
 		return 0, errOMLXGenerationChanged
 	}
+	if ctx != nil && ctx.Err() != nil {
+		b.mu.Unlock()
+		return 0, ctx.Err()
+	}
 	cmd := b.cmd
 	exited := b.exited
 	running := b.running
@@ -134,11 +138,14 @@ func (b *OMLXBackend) stopForTuning(ctx context.Context, expectGen, entryExterna
 		return genNow, nil
 	}
 	b.deliberateStop = true
+	b.tuningRecoveryNeeded = true
 	b.advanceGenerationLocked()
 	tuningStopGen := b.processGeneration
 	b.tuningStopGen = tuningStopGen
 	b.cancelInflightRequestsLocked()
 	b.pruneManagedCancelUnloadsLocked()
+	retireDone := make(chan struct{})
+	b.pendingProvisionalRetires = append(b.pendingProvisionalRetires, retireDone)
 	b.mu.Unlock()
 
 	stopErr := b.signalAndWaitStop(ctx, cmd, exited, gracefulTimeout)
@@ -149,7 +156,10 @@ func (b *OMLXBackend) stopForTuning(ctx context.Context, expectGen, entryExterna
 	sameGen := b.processGeneration == tuningStopGen && b.tuningStopGen == tuningStopGen
 	if sameGen && !extStopped && !closedNow {
 		b.deliberateStop = false
+		b.tuningRecoveryNeeded = true
 	}
+	b.removeProvisionalRetireLocked(retireDone)
+	close(retireDone)
 	b.mu.Unlock()
 
 	if closedNow {
@@ -235,23 +245,38 @@ func (b *OMLXBackend) quarantineProvisionalSpawn(expectGen, entryExternalStopGen
 		return nil
 	}
 	b.mu.Lock()
-	if b.processGeneration != expectGen || !b.running || b.cmd == nil || b.cmd.Process == nil {
+	inFlightTuningStop := b.processGeneration == expectGen+1 && b.tuningStopGen == b.processGeneration
+	if b.processGeneration != expectGen && !inFlightTuningStop {
 		b.mu.Unlock()
 		return nil
 	}
 	closed := b.backendClosedLocked()
-	if b.hasExternalStopSinceLocked(entryExternalStopGen) && !closed {
+	extStopped := b.hasExternalStopSinceLocked(entryExternalStopGen)
+	if extStopped && !closed {
 		b.mu.Unlock()
 		return nil
+	}
+	if !b.running || b.cmd == nil || b.cmd.Process == nil {
+		if !closed && !extStopped {
+			b.deliberateStop = false
+			b.tuningRecoveryNeeded = true
+		}
+		var pendingCh <-chan struct{}
+		if n := len(b.pendingProvisionalRetires); n > 0 {
+			pendingCh = b.pendingProvisionalRetires[n-1]
+		}
+		b.mu.Unlock()
+		return pendingCh
 	}
 	cmd := b.cmd
 	exited := b.exited
 	b.cmd = nil
 	b.running = false
-	if !closed {
+	if !closed && !extStopped {
 		b.deliberateStop = false
-		b.unexpectedExit = true
+		b.tuningRecoveryNeeded = true
 	}
+	clear(b.unconfirmedAsyncTimeouts)
 	b.advanceGenerationLocked()
 	b.tuningStopGen = b.processGeneration
 	b.cancelInflightRequestsLocked()
@@ -544,6 +569,13 @@ func (b *OMLXBackend) executeTuningRestartLifecycleLocked(
 			primaryHealthErr = ctx.Err()
 		default:
 			applyRestartOwnedConfig(&b.cfg, nextOwned)
+			if primarySpawn.managed && baseEnv != nil {
+				envClone := make(map[string]string, len(baseEnv))
+				for k, v := range baseEnv {
+					envClone[k] = v
+				}
+				b.startEnv = envClone
+			}
 			if updateGlobalBaseline {
 				b.globalBaselineGuard = nextGlobal
 			}
