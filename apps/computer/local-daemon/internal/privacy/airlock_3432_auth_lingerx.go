@@ -236,7 +236,7 @@ func authTokenCheckEmbeddedBase643432(
 				return true
 			}
 		}
-		if strings.ContainsAny(tok, "=-_") {
+		if strings.ContainsAny(tok, "=-_+/") {
 			hit := false
 			var capTracker opaqueTokenChecker
 			if failClosedCap {
@@ -248,18 +248,40 @@ func authTokenCheckEmbeddedBase643432(
 					return false
 				}
 			}
-			probeGluedEmbeddedBase643432(tok, nextByte, func(cand string) bool {
+			probeCb := func(cand string) bool {
 				if hit {
 					return true
+				}
+				if isOrdinaryProseWord(cand) || isUUIDShape(cand) || isGitSHAShape(cand) ||
+					isPureHexString(cand) || isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) ||
+					isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) ||
+					isISO8601DateHourPrefix3432(cand) || isBenignKeyValueToken3432(cand) {
+					return false
 				}
 				if checkTok(cand) {
 					hit = true
 					return true
 				}
 				return false
-			}, capTracker)
-			if hit {
-				return true
+			}
+			if strings.ContainsAny(tok, "=-_+") {
+				probeGluedEmbeddedBase643432(tok, nextByte, probeCb, capTracker)
+				if hit {
+					return true
+				}
+			}
+			if strings.IndexByte(tok, '/') >= 0 {
+				if strings.HasPrefix(tok, "/") {
+					if noLead := strings.TrimLeft(tok, "/"); len(noLead) >= 12 && noLead != tok {
+						if probeCb(noLead) {
+							return true
+						}
+					}
+				}
+				probeEmbeddedSlashBase643386(tok, false, probeCb, capTracker)
+				if hit {
+					return true
+				}
 			}
 		}
 	}
@@ -334,9 +356,31 @@ func visitAuthTrimmedSpaceSpans3432(full []string, fullLen int, inspect func(sub
 				return true
 			}
 		}
-		return inspect(full, fullLen)
+		if inspect(full, fullLen) {
+			return true
+		}
+		if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
+			for idx := 0; idx < pCount; idx++ {
+				sub := full[pSpans[idx].start:pSpans[idx].end]
+				if inspect(sub, sumTokenLens3432(sub)) {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	return inspect(full, fullLen)
+	if inspect(full, fullLen) {
+		return true
+	}
+	if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
+		for idx := 0; idx < pCount; idx++ {
+			sub := full[pSpans[idx].start:pSpans[idx].end]
+			if inspect(sub, sumTokenLens3432(sub)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // appendCompactShiftedBase64Slots3432 closes delimiter blind spots ((), [], "",

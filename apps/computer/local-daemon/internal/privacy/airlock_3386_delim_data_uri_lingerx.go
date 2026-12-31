@@ -126,13 +126,32 @@ func inspectSpacedPlainDataURICandidates3386(raw string, depth int, trusted opaq
 			}
 			if closeDelim != 0 {
 				nestedDepth := 0
+				inQuote := false
+				escaped := false
 				for k := i + 5; k < spanEnd; k++ {
+					c := raw[k]
+					if k < commaIdx {
+						if inQuote {
+							if escaped {
+								escaped = false
+							} else if c == '\\' {
+								escaped = true
+							} else if c == '"' {
+								inQuote = false
+							}
+							continue
+						}
+						if c == '"' && closeDelim != '"' {
+							inQuote = true
+							continue
+						}
+					}
 					if openDelim == '(' || openDelim == '[' || openDelim == '{' {
-						if raw[k] == openDelim {
+						if c == openDelim {
 							nestedDepth++
 							continue
 						}
-						if raw[k] == closeDelim {
+						if c == closeDelim {
 							if nestedDepth > 0 {
 								nestedDepth--
 								continue
@@ -140,7 +159,7 @@ func inspectSpacedPlainDataURICandidates3386(raw string, depth int, trusted opaq
 							spanEnd = k
 							break
 						}
-					} else if raw[k] == closeDelim {
+					} else if c == closeDelim {
 						if closeDelim == '\'' && !canCloseSingleQuotedCandidate(raw, k, k > commaIdx) {
 							continue
 						}
@@ -248,8 +267,9 @@ func fastAbortLargeMalformedDataURI3386(raw string, trusted opaqueTokenChecker) 
 }
 
 // stripMultilineLineWrapper3386 unwraps per-line trailing comma/semicolon and
-// matching quote/bracket/markdown wrappers (e.g. "QUtJ",\n"QTAw",\n or
-// QUtJ,\nQTAw,\n) when the unwrapped token is compact Base64.
+// up to 16 layers of matching quote/bracket/markdown wrappers (including
+// internal horizontal whitespace such as "( QUtJ )" or "[ QUtJ ]") when the
+// unwrapped token is compact Base64.
 func stripMultilineLineWrapper3386(trimmed string) string {
 	s := trimmed
 	if len(s) >= 2 && (s[len(s)-1] == ',' || s[len(s)-1] == ';') {
@@ -258,41 +278,56 @@ func stripMultilineLineWrapper3386(trimmed string) string {
 			s = cand
 		}
 	}
-	if len(s) >= 4 && strings.HasPrefix(s, `\"`) && strings.HasSuffix(s, `\"`) {
-		if inner := s[2 : len(s)-2]; inner != "" && isCompactBase64Token(inner) {
-			return inner
-		}
-	}
-	if len(s) >= 4 && ((strings.HasPrefix(s, "**") && strings.HasSuffix(s, "**")) ||
-		(strings.HasPrefix(s, "~~") && strings.HasSuffix(s, "~~"))) {
-		if inner := s[2 : len(s)-2]; inner != "" && isCompactBase64Token(inner) {
-			return inner
-		}
-	}
-	if len(s) >= 7 && ((strings.HasPrefix(s, "\u201c") && strings.HasSuffix(s, "\u201d")) ||
-		(strings.HasPrefix(s, "\u2018") && strings.HasSuffix(s, "\u2019"))) {
-		if inner := s[3 : len(s)-3]; inner != "" && isCompactBase64Token(inner) {
-			return inner
-		}
-	}
-	if len(s) >= 3 {
-		open, closeB := s[0], s[len(s)-1]
-		paired := (open == '"' && closeB == '"') ||
-			(open == '\'' && closeB == '\'') ||
-			(open == '`' && closeB == '`') ||
-			(open == '(' && closeB == ')') ||
-			(open == '[' && closeB == ']') ||
-			(open == '{' && closeB == '}') ||
-			(open == '<' && closeB == '>') ||
-			(open == '*' && closeB == '*') ||
-			(open == '~' && closeB == '~')
-		if paired {
-			if inner := s[1 : len(s)-1]; inner != "" && isCompactBase64Token(inner) {
-				if !(open == '<' && isAllLowerHTMLCloseTag3386(inner)) {
-					return inner
+	cur := s
+	hadAngle := false
+	peeled := false
+	for layer := 0; layer < maxWrappedNestDepth3445; layer++ {
+		var next string
+		switch {
+		case len(cur) >= 4 && strings.HasPrefix(cur, `\"`) && strings.HasSuffix(cur, `\"`):
+			next = cur[2 : len(cur)-2]
+		case len(cur) >= 4 && ((strings.HasPrefix(cur, "**") && strings.HasSuffix(cur, "**")) ||
+			(strings.HasPrefix(cur, "~~") && strings.HasSuffix(cur, "~~"))):
+			next = cur[2 : len(cur)-2]
+		case len(cur) >= 7 && ((strings.HasPrefix(cur, "\u201c") && strings.HasSuffix(cur, "\u201d")) ||
+			(strings.HasPrefix(cur, "\u2018") && strings.HasSuffix(cur, "\u2019"))):
+			next = cur[3 : len(cur)-3]
+		case len(cur) >= 3:
+			open, closeB := cur[0], cur[len(cur)-1]
+			paired := (open == '"' && closeB == '"') ||
+				(open == '\'' && closeB == '\'') ||
+				(open == '`' && closeB == '`') ||
+				(open == '(' && closeB == ')') ||
+				(open == '[' && closeB == ']') ||
+				(open == '{' && closeB == '}') ||
+				(open == '<' && closeB == '>') ||
+				(open == '*' && closeB == '*') ||
+				(open == '~' && closeB == '~')
+			if paired {
+				if open == '<' {
+					hadAngle = true
 				}
+				next = cur[1 : len(cur)-1]
 			}
 		}
+		if next == "" {
+			break
+		}
+		next = strings.Trim(next, " \t")
+		if next == "" {
+			break
+		}
+		cur = next
+		peeled = true
+		if isCompactBase64Token(cur) {
+			if !(hadAngle && isAllLowerHTMLCloseTag3386(cur)) {
+				return cur
+			}
+			return s
+		}
+	}
+	if peeled && isCompactBase64Token(cur) && !(hadAngle && isAllLowerHTMLCloseTag3386(cur)) {
+		return cur
 	}
 	return s
 }

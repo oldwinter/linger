@@ -823,40 +823,53 @@ func collectExtraContentObjectSlots(m map[string]any, trusted opaqueTokenChecker
 // surrogate pairs) in malformed or non-JSON text so unicode-escaped secrets
 // cannot evade deterministic detection.
 func unescapeJSONUnicodeEscapes(s string) (string, bool) {
-	if !strings.Contains(s, `\u`) {
+	first := strings.Index(s, `\u`)
+	if first < 0 {
 		return s, false
 	}
 	var b strings.Builder
-	b.Grow(len(s))
 	changed := false
-	for i := 0; i < len(s); {
-		if s[i] == '\\' && i+5 < len(s) && s[i+1] == 'u' {
-			r1, ok := parseHex4(s[i+2 : i+6])
-			if ok {
-				changed = true
-				if utf16.IsSurrogate(r1) && r1 >= 0xD800 && r1 <= 0xDBFF &&
-					i+11 < len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
-					if r2, ok2 := parseHex4(s[i+8 : i+12]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
-						b.WriteRune(utf16.DecodeRune(r1, r2))
-						i += 12
-						continue
-					}
-				}
-				if utf16.IsSurrogate(r1) {
-					b.WriteRune(utf8.RuneError)
-				} else {
-					b.WriteRune(r1)
-				}
-				i += 6
+	written := 0
+	for i := first; i+5 < len(s); {
+		rel := strings.Index(s[i:], `\u`)
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if pos+5 >= len(s) {
+			break
+		}
+		r1, ok := parseHex4(s[pos+2 : pos+6])
+		if !ok {
+			i = pos + 2
+			continue
+		}
+		if !changed {
+			b.Grow(len(s))
+			changed = true
+		}
+		b.WriteString(s[written:pos])
+		if utf16.IsSurrogate(r1) && r1 >= 0xD800 && r1 <= 0xDBFF &&
+			pos+11 < len(s) && s[pos+6] == '\\' && s[pos+7] == 'u' {
+			if r2, ok2 := parseHex4(s[pos+8 : pos+12]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+				b.WriteRune(utf16.DecodeRune(r1, r2))
+				written = pos + 12
+				i = written
 				continue
 			}
 		}
-		b.WriteByte(s[i])
-		i++
+		if utf16.IsSurrogate(r1) {
+			b.WriteRune(utf8.RuneError)
+		} else {
+			b.WriteRune(r1)
+		}
+		written = pos + 6
+		i = written
 	}
 	if !changed {
 		return s, false
 	}
+	b.WriteString(s[written:])
 	return b.String(), true
 }
 

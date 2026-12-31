@@ -287,7 +287,11 @@ func findNextDataSchemeASCII3338(s string, from int) int {
 		}
 		colon := pos + rel
 		start := colon - 4
-		if start >= from && equalFoldASCII(s[start:colon], "data") {
+		if start >= from &&
+			(s[colon-1]|0x20) == 'a' &&
+			(s[colon-2]|0x20) == 't' &&
+			(s[colon-3]|0x20) == 'a' &&
+			(s[colon-4]|0x20) == 'd' {
 			return start
 		}
 		pos = colon + 1
@@ -796,6 +800,9 @@ func estimateCanonicalJSONSize3338(v any, depth int) int {
 	}
 	switch typed := v.(type) {
 	case string:
+		if len(typed) >= simdNormalizeCheckMinBytes3338 && !isAllCleanJSONStringASCIIString3338(typed) {
+			return len(typed) + len(typed)/2 + 16
+		}
 		return len(typed) + 2
 	case json.Number:
 		return len(typed) + 1

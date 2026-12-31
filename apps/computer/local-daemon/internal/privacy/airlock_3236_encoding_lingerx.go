@@ -229,6 +229,9 @@ func needsInvisibleOrFullwidthNormalize(s string) bool {
 	if len(s) >= simdNormalizeCheckMinBytes3338 && isAllCleanASCIIAndWS3338(s) {
 		return false
 	}
+	if len(s) >= fastStrictJSONMinBytes3338 {
+		return needsInvisibleOrFullwidthNormalizeFast3445(s)
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 0x80 {
@@ -529,9 +532,12 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	hasCR := strings.IndexByte(trimmed, '\r') >= 0
 	start := 0
 	for start < len(trimmed) {
+		lineStart := start
 		var line string
 		line, start = nextLineBreak3432(trimmed, start, hasCR)
-		line = strings.Trim(line, " \t\r")
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t' || line[len(line)-1] == ' ' || line[len(line)-1] == '\t' || line[len(line)-1] == '\r') {
+			line = strings.Trim(line, " \t\r")
+		}
 		if line == "" {
 			if lineCount > 0 && start < len(trimmed) {
 				return false
@@ -584,6 +590,13 @@ func looksLikeStandaloneBase643236(raw string) bool {
 			allWordOrIdent = false
 		}
 		lineCount++
+		if !sawPad && len(line) <= 4 && start <= len(trimmed) && start-lineStart <= 8 {
+			if reps, nextPos := countRepeatingShortLine3445(trimmed, trimmed[lineStart:start], start); reps > 0 {
+				nonWS += reps * len(line)
+				lineCount += reps
+				start = nextPos
+			}
+		}
 	}
 	if nonWS < 12 {
 		return false
@@ -710,20 +723,10 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		inspectDecodedBase64Bytes(joined, decoded, depth, nil, slots)
 	}
 
-	flushRun := func() {
-		if len(run) < 2 {
-			run = run[:0]
-			runBytes = 0
-			bridgedBlank = false
+	flushLines := func(lines []string, totalLen int, hadBlank bool) {
+		if len(lines) < 2 || totalLen < 12 {
 			return
 		}
-		lines := run
-		totalLen := runBytes
-		hadBlank := bridgedBlank
-		run = run[:0]
-		runBytes = 0
-		bridgedBlank = false
-
 		if isFastBenignLowercaseNarrowStack3432(lines) {
 			return
 		}
@@ -739,13 +742,97 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		if trimStart > 0 && len(lines)-trimStart >= 2 && trimmedLen >= 12 {
 			inspectLines(lines[trimStart:], trimmedLen, hadBlank)
 		}
+		if pSpans, pCount := findPrefixAdvanceSpans3445(lines, totalLen, trimStart, trimStart, len(lines), 0); pCount > 0 {
+			for idx := 0; idx < pCount; idx++ {
+				sub := lines[pSpans[idx].start:pSpans[idx].end]
+				inspectLines(sub, sumTokenLens3432(sub), hadBlank)
+			}
+		}
+	}
+
+	flushRun := func() {
+		if len(run) < 2 {
+			run = run[:0]
+			runBytes = 0
+			bridgedBlank = false
+			return
+		}
+		lines := run
+		totalLen := runBytes
+		hadBlank := bridgedBlank
+		run = run[:0]
+		runBytes = 0
+		bridgedBlank = false
+		flushLines(lines, totalLen, hadBlank)
+	}
+
+	var tableTracker multilineTableTracker3445
+	flushTableCol := func(col []string, colLen int) {
+		flushLines(col, colLen, false)
+	}
+	skipTableTok := func(tok string) bool {
+		return isUUIDShapeStrict(tok) || isGitSHAShape(tok) || isPureHexString(tok) || isDatedProtocolTag(tok) ||
+			(allowBlankLines && (isKnownProviderIDPrefixToken(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) || isCamelCaseCodeIdentifier(tok)))
 	}
 
 	hasCR := strings.IndexByte(raw, '\r') >= 0
+	hasPipe := strings.IndexByte(raw, '|') >= 0
 	start := 0
 	for start < len(raw) {
+		lineStart := start
 		var line string
 		line, start = nextLineBreak3432(raw, start, hasCR)
+		if !tableTracker.active && isPlainShortAlnumLine3445(line) {
+			if len(run) > 0 && runHasPrefix {
+				flushRun()
+			}
+			if len(run) == 0 {
+				runHasPrefix = false
+			}
+			run = append(run, line)
+			runBytes += len(line)
+			if len(run) == 16 && start <= len(raw) && raw[lineStart:start] != "" {
+				pat := raw[lineStart:start]
+				if reps, nextPos := countRepeatingShortLine3445(raw, pat, start); reps >= 64 {
+					// Preserve exact mod-4 length parity: keep 48 + (reps % 4)
+					// additional copies (total >= 64 lines, >= 48 decoded bytes)
+					// and record oversized_base64 if logical length exceeds cap.
+					logicalTotal := runBytes + reps*len(line)
+					if logicalTotal > maxEncoded {
+						if trusted != nil {
+							trusted(strictOversizedBase64RecordKind, "oversized_base64")
+						}
+						run = run[:0]
+						runBytes = 0
+						start = nextPos
+						continue
+					}
+					keep := 48 + (reps % 4)
+					for k := 0; k < keep; k++ {
+						run = append(run, line)
+					}
+					runBytes += keep * len(line)
+					start = nextPos
+				}
+			}
+			continue
+		}
+		if hasPipe {
+			if cells, nCells, isTable := splitMultilineTableCells3445(line); isTable {
+				flushRun()
+				tableTracker.feedRow(cells, nCells, allowBlankLines, skipTableTok, flushTableCol)
+				continue
+			}
+		}
+		if tableTracker.active {
+			if strings.Trim(line, " \t\r") == "" {
+				sawBlank = true
+				if allowBlankLines {
+					continue
+				}
+			}
+			tableTracker.flushAll(flushTableCol)
+		}
 		trimmed, lineHasPrefix := stripMultilinePrefix3432(line, len(run) > 0 && runHasPrefix)
 		if trimmed == "" {
 			sawBlank = true
@@ -782,6 +869,7 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 			flushRun()
 		}
 	}
+	tableTracker.flushAll(flushTableCol)
 	flushRun()
 	return sawBlank
 }

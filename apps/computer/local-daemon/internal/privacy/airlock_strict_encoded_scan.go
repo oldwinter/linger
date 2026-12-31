@@ -68,9 +68,7 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 			return
 		}
 	}
-	if looksLikeStandaloneBase64(raw) {
-		appendStandaloneBase64InspectionSlotsDepth(raw, depth, trusted, slots)
-	}
+	appendStandaloneBase64InspectionSlotsDepth(raw, depth, trusted, slots)
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
 	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
 	appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots)
@@ -261,9 +259,19 @@ func appendStandaloneBase64InspectionSlotsDepth(raw string, depth int, trusted o
 	}
 }
 
+const (
+	embeddedB64LoMask3445 uint64 = delimTokLoMask3432 | (uint64(1) << '=')
+	embeddedB64HiMask3445 uint64 = delimTokHiMask3432
+)
+
 func isEmbeddedBase64Byte(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-		c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
+	if c < 64 {
+		return (embeddedB64LoMask3445 & (uint64(1) << c)) != 0
+	}
+	if c < 128 {
+		return (embeddedB64HiMask3445 & (uint64(1) << (c - 64))) != 0
+	}
+	return false
 }
 
 // appendEmbeddedBase64InspectionSlots scans raw in a single O(N) pass for
@@ -301,7 +309,8 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if !isSyntacticallyDecodableBase643378(cand) {
 			return false
 		}
-		benignSlash := !strings.ContainsAny(cand, "+=") && strings.IndexByte(cand, '/') >= 0 && looksLikeBenignSlashToken(cand)
+		benignSlash := (!strings.ContainsAny(cand, "+=") && strings.IndexByte(cand, '/') >= 0 && looksLikeBenignSlashToken(cand)) ||
+			isHyphenatedTitleCaseHeaderName3445(cand) || isBenignPlusGluedToken3445(cand)
 		if !benignSlash {
 			candidates++
 			if candidates > maxEmbeddedBase64Candidates {
@@ -345,13 +354,28 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		return tryCandidateWithTracker(cand, trusted)
 	}
 
-	for i := 0; i < len(raw); {
-		if !isEmbeddedBase64Byte(raw[i]) {
+	var chunk [4096]byte
+	chunkStart := 0
+	chunkEnd := 0
+	n := len(raw)
+	for i := 0; i < n; {
+		if i < chunkStart || i >= chunkEnd {
+			chunkStart = i
+			chunkEnd = i + copy(chunk[:], raw[i:])
+		}
+		if !isEmbeddedBase64Byte(chunk[i-chunkStart]) {
 			i++
 			continue
 		}
 		start := i
-		for i < len(raw) && isEmbeddedBase64Byte(raw[i]) {
+		for i < n {
+			if i >= chunkEnd {
+				chunkStart = i
+				chunkEnd = i + copy(chunk[:], raw[i:])
+			}
+			if !isEmbeddedBase64Byte(chunk[i-chunkStart]) {
+				break
+			}
 			i++
 		}
 		tok := raw[start:i]
@@ -522,27 +546,47 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 		if closeDelim != 0 {
 			seenComma := false
 			commaIdx := -1
-			parenDepth := 0
+			nestedDepth := 0
+			inQuote := false
+			escaped := false
+			trackBracket := prev == '(' || prev == '[' || prev == '{'
 			for j < n && !isASCIIWhitespace(s[j]) {
-				if s[j] == ',' {
-					if !seenComma {
+				c := s[j]
+				if !seenComma {
+					if inQuote {
+						if escaped {
+							escaped = false
+						} else if c == '\\' {
+							escaped = true
+						} else if c == '"' {
+							inQuote = false
+						}
+						j++
+						continue
+					}
+					if c == '"' && closeDelim != '"' {
+						inQuote = true
+						j++
+						continue
+					}
+					if c == ',' {
 						commaIdx = j
+						seenComma = true
 					}
-					seenComma = true
 				}
-				if closeDelim == ')' {
-					if s[j] == '(' {
-						parenDepth++
+				if trackBracket {
+					if c == prev {
+						nestedDepth++
 						j++
 						continue
 					}
-					if s[j] == ')' && parenDepth > 0 {
-						parenDepth--
+					if c == closeDelim && nestedDepth > 0 {
+						nestedDepth--
 						j++
 						continue
 					}
 				}
-				if s[j] == closeDelim {
+				if c == closeDelim {
 					if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, seenComma) {
 						j++
 						continue
@@ -557,39 +601,21 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			if !seenComma && j < n && (s[j] == ' ' || s[j] == '\t') {
 				if hdrComma, ok := findDataURIHeaderCommaWithOWS3432(s, i+5); ok && hdrComma > j &&
 					shouldInspectOWSDataURIHeader3432(s, i+5, hdrComma) {
-					closedBefore := false
-					for k := j; k < hdrComma; k++ {
-						if closeDelim == ')' {
-							if s[k] == '(' {
-								parenDepth++
-								continue
-							}
-							if s[k] == ')' && parenDepth > 0 {
-								parenDepth--
-								continue
-							}
-						}
-						if s[k] == closeDelim {
-							if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, k, false) {
-								continue
-							}
-							closedBefore = true
-							break
-						}
-					}
+					closedBefore, hdrDepth := scanDataURIHeaderOWSClosedBefore3445(s, i+5, hdrComma, prev, closeDelim)
 					if !closedBefore {
 						seenComma = true
 						commaIdx = hdrComma
+						nestedDepth = hdrDepth
 						j = hdrComma + 1
 						for j < n && !isASCIIWhitespace(s[j]) {
-							if closeDelim == ')' {
-								if s[j] == '(' {
-									parenDepth++
+							if trackBracket {
+								if s[j] == prev {
+									nestedDepth++
 									j++
 									continue
 								}
-								if s[j] == ')' && parenDepth > 0 {
-									parenDepth--
+								if s[j] == closeDelim && nestedDepth > 0 {
+									nestedDepth--
 									j++
 									continue
 								}

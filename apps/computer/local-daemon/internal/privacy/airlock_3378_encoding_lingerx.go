@@ -391,7 +391,8 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		benignStructuredRun := !hasPadOrStdSym && !narrow &&
 			(allSingleCaseOrBenign || (allBenignOrSimpleIdent && wordOrIdentCount > 0))
 		precheckBenign := allOrdinaryProse || benignStructuredRun || isBenignPlusCodeRun3366(sub) ||
-			isBenignURLDelimRun3432(sub) || isISO8601TimestampRun3432(sub) ||
+			isBenignKeywordLedPlusCodeRun3445(sub) || isBenignURLDelimRun3432(sub) ||
+			isISO8601TimestampRun3432(sub) || isBenignHTTPHeaderDelimRun3445(sub) ||
 			(allWordOrIdent && !hasPadOrStdSym && !narrow)
 		if !precheckBenign && !runCharged {
 			if runsChecked >= maxSpaceSplitB64Runs3366 {
@@ -515,11 +516,33 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				inspectRun(sub, subLen)
 			}
 			inspectRun(full, fullLen)
+			if !budgetExhausted {
+				if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
+					for idx := 0; idx < pCount && !budgetExhausted; idx++ {
+						sub := full[pSpans[idx].start:pSpans[idx].end]
+						inspectRun(sub, sumTokenLens3432(sub))
+					}
+				}
+			}
 			return
 		}
 		inspectRun(full, fullLen)
+		if !budgetExhausted {
+			if pSpans, pCount := findPrefixAdvanceSpans3445(full, fullLen, trimStart, trimStartExt, trimEnd, 0); pCount > 0 {
+				for idx := 0; idx < pCount && !budgetExhausted; idx++ {
+					sub := full[pSpans[idx].start:pSpans[idx].end]
+					inspectRun(sub, sumTokenLens3432(sub))
+				}
+			}
+		}
 	}
 
-	scanUnifiedWrappedRuns3432(raw, &budgetExhausted, flushWithTrim)
+	onWrapDepthExceeded := func() {
+		budgetExhausted = true
+		if trusted != nil {
+			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+		}
+	}
+	scanUnifiedWrappedRuns3432(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded)
 	scanUnifiedDelimitedRuns3432(raw, &budgetExhausted, flushWithTrim)
 }
