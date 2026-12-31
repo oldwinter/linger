@@ -302,8 +302,131 @@ const strictHumanGrantedCTEsSQL = `
 		 AND binding.status = 'active'
 		 AND binding.binding_kind IN ('wiki_source', 'wiki_page')
 	),
+	tenant_captures AS MATERIALIZED (
+		SELECT cap.id AS capture_id, cap.tenant_id, cap.room_id,
+		       cap.created_by_actor_id, cap.created_at, cap.hidden_at,
+		       cap.transcript_document_id, cap.document_id, cap.source_audio_document_id,
+		       p.id AS actor_id
+		FROM principal p
+		JOIN capture_sessions cap
+		  ON cap.tenant_id = p.tenant_id
+	),
+	capture_rooms AS MATERIALIZED (
+		SELECT tc.capture_id, tc.tenant_id, tc.room_id, tc.actor_id,
+		       tc.created_at, access_room.id AS access_room_id,
+		       (
+		           tc.created_by_actor_id = tc.actor_id
+		           AND (
+		               access_room.direct_human_actor_id = tc.actor_id
+		               OR access_room.channel_human_actor_id = tc.actor_id
+		               OR (access_room.side_chat_kind = 'btw' AND access_room.owner_human_actor_id = tc.actor_id)
+		           )
+		       ) AS is_personal_creator,
+		       membership.membership_epoch_id, membership.joined_at,
+		       COALESCE(parent_floor.floor_room_seq, 0::bigint) AS parent_floor_seq,
+		       COALESCE(room_floor.floor_room_seq, 0::bigint) AS room_floor_seq
+		FROM tenant_captures tc
+		JOIN rooms room
+		  ON room.id = tc.room_id AND room.tenant_id = tc.tenant_id
+		 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+		 AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = tc.actor_id)
+		JOIN rooms access_room
+		  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+		 AND access_room.tenant_id = room.tenant_id
+		 AND access_room.parent_room_id IS NULL
+		 AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+		 AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = tc.actor_id)
+		LEFT JOIN room_members membership
+		  ON membership.tenant_id = tc.tenant_id AND membership.room_id = access_room.id AND membership.actor_id = tc.actor_id
+		LEFT JOIN room_membership_event_floors parent_floor
+		  ON parent_floor.membership_epoch_id = membership.membership_epoch_id AND parent_floor.room_id = access_room.id
+		LEFT JOIN room_membership_event_floors room_floor
+		  ON room_floor.membership_epoch_id = membership.membership_epoch_id AND room_floor.room_id = room.id
+		WHERE tc.hidden_at IS NULL
+	),
+	capture_member_states AS (
+		SELECT rms.room_id,
+		       bool_or(rms.left_at IS NOT NULL AND (cr.membership_epoch_id IS NULL OR rms.participation_epoch_id IS NULL OR rms.participation_epoch_id = cr.membership_epoch_id)) AS departed_personal,
+		       bool_or(rms.left_at IS NOT NULL AND rms.participation_epoch_id = cr.membership_epoch_id) AS departed_member,
+		       bool_or(rms.left_at IS NOT NULL AND rms.participation_epoch_id IS DISTINCT FROM cr.membership_epoch_id) AS had_prior_departure
+		FROM (SELECT DISTINCT cr0.access_room_id, cr0.actor_id, cr0.membership_epoch_id FROM capture_rooms cr0) cr
+		JOIN room_member_states rms
+		  ON rms.room_id = cr.access_room_id AND rms.actor_id = cr.actor_id
+		GROUP BY rms.room_id
+	),
+	capture_rejoin_events AS (
+		SELECT ev.room_id,
+		       bool_or(
+		           (ev.event_type = 'room.member.removed' AND ev.room_seq <= cr.parent_floor_seq)
+		           OR (ev.event_type = 'room.participation.changed' AND ev.payload ->> 'status' = 'left' AND ev.room_seq <= cr.parent_floor_seq)
+		       ) AS had_prior_exit,
+		       COUNT(*) FILTER (WHERE ev.event_type = 'room.member.added') > 1 AS had_multi_add
+		FROM (
+			SELECT DISTINCT cr0.access_room_id, cr0.tenant_id, cr0.actor_id, cr0.parent_floor_seq
+			FROM capture_rooms cr0
+			WHERE cr0.membership_epoch_id IS NOT NULL AND (cr0.parent_floor_seq > 0 OR cr0.room_floor_seq > 0)
+		) cr
+		JOIN room_events ev
+		  ON ev.room_id = cr.access_room_id AND ev.tenant_id = cr.tenant_id
+		 AND ev.resource_id = cr.actor_id
+		 AND ev.event_type IN ('room.member.removed', 'room.participation.changed', 'room.member.added')
+		GROUP BY ev.room_id
+	),
+	capture_starting_seq AS (
+		SELECT cr.capture_id, MIN(cap_ev.room_seq) AS starting_room_seq
+		FROM (
+			SELECT DISTINCT cr0.capture_id, cr0.room_id, cr0.tenant_id
+			FROM capture_rooms cr0
+			WHERE cr0.membership_epoch_id IS NOT NULL AND cr0.room_floor_seq > 0
+		) cr
+		JOIN room_events cap_ev
+		  ON cap_ev.room_id = cr.room_id AND cap_ev.tenant_id = cr.tenant_id
+		 AND cap_ev.event_type = 'capture.session.changed' AND cap_ev.payload ->> 'status' = 'starting'
+		 AND cap_ev.resource_id = cr.capture_id
+		GROUP BY cr.capture_id
+	),
+	allowed_captures AS (
+		SELECT cr.capture_id
+		FROM capture_rooms cr
+		LEFT JOIN capture_member_states cms ON cms.room_id = cr.access_room_id
+		LEFT JOIN capture_rejoin_events cre ON cre.room_id = cr.access_room_id
+		LEFT JOIN capture_starting_seq css ON css.capture_id = cr.capture_id
+		WHERE (cr.is_personal_creator AND NOT COALESCE(cms.departed_personal, false))
+		   OR (
+		       cr.membership_epoch_id IS NOT NULL AND NOT COALESCE(cms.departed_member, false)
+		       AND (
+		           (cr.parent_floor_seq = 0 AND cr.room_floor_seq = 0)
+		           OR NOT (
+		               COALESCE(cms.had_prior_departure, false)
+		               OR COALESCE(cre.had_prior_exit, false)
+		               OR COALESCE(cre.had_multi_add, false)
+		           )
+		           OR (
+		               CASE
+		                   WHEN cr.room_floor_seq > 0 THEN
+		                       CASE
+		                           WHEN css.starting_room_seq IS NOT NULL THEN css.starting_room_seq > cr.room_floor_seq
+		                           ELSE cr.created_at >= cr.joined_at
+		                       END
+		                   ELSE cr.created_at >= cr.joined_at
+		               END
+		           )
+		       )
+		   )
+	),
+	blocked_capture_doc_ids AS MATERIALIZED (
+		SELECT COALESCE(array_agg(DISTINCT doc_ids.document_id), '{}'::text[]) AS ids
+		FROM tenant_captures tc
+		LEFT JOIN allowed_captures ac ON ac.capture_id = tc.capture_id
+		CROSS JOIN LATERAL (
+			VALUES (tc.transcript_document_id), (tc.document_id), (tc.source_audio_document_id)
+		) AS doc_ids(document_id)
+		WHERE ac.capture_id IS NULL
+		  AND doc_ids.document_id IS NOT NULL
+	),
 	granted AS MATERIALIZED (
 		SELECT rg.document_id, MAX(rg.role_rank) AS role_rank
 		FROM raw_grants rg
 		GROUP BY rg.document_id
+		HAVING NOT (rg.document_id = ANY(COALESCE((SELECT ids FROM blocked_capture_doc_ids), '{}'::text[])))
 	)`
