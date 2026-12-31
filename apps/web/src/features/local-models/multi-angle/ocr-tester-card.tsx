@@ -38,6 +38,7 @@ import {
   type LocalMultimodalStatusView,
 } from "../local-models-queries";
 import type { LocalHardwareAccelView } from "./hardware-accel-queries";
+import { ocrActionErrorCopy } from "./custom-models-copy";
 import { localModelsMultiAngleMessages as m } from "./multi-angle.messages";
 import {
   buildOcrLineKeys,
@@ -464,7 +465,14 @@ export function OcrTesterCard({
       setResult(response);
       setRunError(null);
     } catch (error) {
-      if (seq !== selectionSeqRef.current || controller.signal.aborted) {
+      const isAbort =
+        (error instanceof DOMException || error instanceof Error) &&
+        error.name === "AbortError";
+      if (
+        seq !== selectionSeqRef.current ||
+        controller.signal.aborted ||
+        isAbort
+      ) {
         return;
       }
       if (abortControllerRef.current === controller) {
@@ -472,11 +480,7 @@ export function OcrTesterCard({
         recognizingRef.current = false;
       }
       setRecognizing(false);
-      setRunError(
-        error instanceof Error && error.message
-          ? error.message
-          : t(m.ocrTesterRunFailed),
-      );
+      setRunError(ocrActionErrorCopy(error, t));
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;

@@ -258,23 +258,35 @@ export function resolvePinnedRetrievalFootprint({
 
   let omlxEngine: LocalMultimodalEngineView | undefined;
   if (liveConnected && Array.isArray(liveStatus?.engines)) {
-    omlxEngine = liveStatus.engines.find((eng) => eng.id === "omlx");
+    omlxEngine = liveStatus.engines.find(
+      (eng) => Boolean(eng) && typeof eng === "object" && eng.id === "omlx",
+    );
   }
 
   const omlxRetrievalModels: LocalMultimodalModelView[] = [];
   if (liveConnected && Array.isArray(liveStatus?.models)) {
     for (const mdl of liveStatus.models) {
-      if (mdl.modality === "retrieval" && mdl.engine === "omlx") {
+      if (
+        mdl &&
+        typeof mdl === "object" &&
+        mdl.modality === "retrieval" &&
+        mdl.engine === "omlx"
+      ) {
         omlxRetrievalModels.push(mdl);
       }
     }
   }
   const installedRetrievalModels = omlxRetrievalModels.filter(
-    (mdl) => mdl.installed,
+    (mdl) => mdl.installed === true,
   );
 
   const catalogReserveBytes = omlxRetrievalModels.reduce(
-    (sum, mdl) => sum + Math.max(0, mdl.estimated_peak_bytes),
+    (sum, mdl) =>
+      sum +
+      Math.max(
+        0,
+        normalizeNonNegativeFiniteBytes(mdl.estimated_peak_bytes) ?? 0,
+      ),
     0,
   );
   const arbiterReserveBytes = Math.max(
@@ -478,7 +490,12 @@ export function resolvePinnedRetrievalFootprint({
       );
     }
     const installedPeakBytes = installedRetrievalModels.reduce(
-      (sum, mdl) => sum + Math.max(0, mdl.estimated_peak_bytes),
+      (sum, mdl) =>
+        sum +
+        Math.max(
+          0,
+          normalizeNonNegativeFiniteBytes(mdl.estimated_peak_bytes) ?? 0,
+        ),
       0,
     );
     const omlxEstBytes =

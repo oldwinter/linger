@@ -1,10 +1,15 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import type { Translate } from "@/i18n/language";
 
 import { localModelsMessages } from "../local-models.messages";
 import { localModelsCustomHubMessages as m } from "./custom-hub.messages";
+import { localModelsMultiAngleMessages as ma } from "./multi-angle.messages";
 
 type Schemas = components["schemas"];
 type LocalCustomModelCategory = Schemas["LocalCustomModelCategory"];
@@ -91,6 +96,139 @@ export function customErrorCopy(error: unknown, t: Translate): string {
     }
   }
   return t(m.errorGeneric);
+}
+
+function normalizedErrorCode(error: TeamHubError): string {
+  return typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
+}
+
+export function multimodalActionErrorCopy(
+  error: unknown,
+  t: Translate,
+): string {
+  if (error instanceof TeamHubTransportError) {
+    return t(teamHubErrorMessages.unreachable);
+  }
+  if (error instanceof TeamHubError) {
+    switch (normalizedErrorCode(error)) {
+      case "UNAUTHENTICATED":
+        return t(teamHubErrorMessages.unauthenticated);
+      case "FORBIDDEN":
+      case "COMPUTER_NOT_OWNED":
+      case "LOCAL_AI_FORBIDDEN":
+        return t(localModelsMessages.refusalForbidden);
+      case "RATE_LIMITED":
+        return t(teamHubErrorMessages.rateLimited);
+      case "AIRGAP_BLOCKED":
+      case "HUB_SEARCH_AIRGAP_BLOCKED":
+        return t(m.errorAirgap);
+      case "BUILTIN_MODEL_PROTECTED":
+        return t(m.errorBuiltinProtected);
+      case "LOCAL_COMPUTER_OFFLINE":
+      case "COMPUTER_OFFLINE":
+        return t(localModelsMessages.refusalOffline);
+      case "COMPUTER_NOT_FOUND":
+      case "LOCAL_COMPUTER_NOT_FOUND":
+        return t(localModelsMessages.refusalComputerNotFound);
+      case "DISK_INSUFFICIENT":
+      case "LOCAL_MODELS_DISK_INSUFFICIENT":
+        return t(localModelsMessages.refusalDiskInsufficient);
+      case "MEMORY_INSUFFICIENT":
+      case "LOCAL_MODELS_MEMORY_INSUFFICIENT":
+        return t(localModelsMessages.refusalMemoryInsufficient);
+      case "JOB_RUNNING":
+      case "LOCAL_MODELS_JOB_RUNNING":
+      case "CONFLICT_IN_PROGRESS":
+        return t(localModelsMessages.refusalJobRunning);
+      case "INVALID_STATE":
+      case "LOCAL_MODELS_INVALID_STATE":
+        return t(localModelsMessages.refusalInvalidState);
+      case "PLATFORM_UNSUPPORTED":
+      case "LOCAL_MODELS_PLATFORM_UNSUPPORTED":
+      case "LOCAL_MULTIMODAL_MANAGE_UNSUPPORTED":
+        return t(localModelsMessages.refusalPlatformUnsupported);
+      case "MODEL_UNKNOWN":
+      case "TARGET_UNKNOWN":
+      case "NOT_FOUND":
+        return t(localModelsMessages.refusalModelUnknown);
+      case "NETWORK_UNAVAILABLE":
+        return t(m.errorNetworkUnavailable);
+      case "LOCAL_MEDIA_TIMEOUT":
+      case "LOCAL_AI_CONTROL_TIMEOUT":
+      case "LOCAL_AI_CONTROL_EXPIRED":
+      case "GATEWAY_TIMEOUT":
+        return t(m.errorTimeout);
+      case "BAD_GATEWAY":
+      case "SERVICE_UNAVAILABLE":
+      case "DAEMON_UNAVAILABLE":
+      case "UPSTREAM_UNAVAILABLE":
+      case "LOCAL_MEDIA_UNAVAILABLE":
+        return t(localModelsMessages.refusalServiceUnavailable);
+      default:
+        return t(localModelsMessages.multimodalManageFallbackError);
+    }
+  }
+  return t(localModelsMessages.multimodalManageFallbackError);
+}
+
+export function ocrActionErrorCopy(error: unknown, t: Translate): string {
+  if (error instanceof TeamHubTransportError) {
+    return t(teamHubErrorMessages.unreachable);
+  }
+  if (error instanceof TeamHubError) {
+    switch (normalizedErrorCode(error)) {
+      case "UNAUTHENTICATED":
+        return t(teamHubErrorMessages.unauthenticated);
+      case "FORBIDDEN":
+      case "COMPUTER_NOT_OWNED":
+      case "LOCAL_AI_FORBIDDEN":
+        return t(ma.ocrTesterReadOnlyHint);
+      case "RATE_LIMITED":
+        return t(teamHubErrorMessages.rateLimited);
+      case "AIRGAP_BLOCKED":
+      case "HUB_SEARCH_AIRGAP_BLOCKED":
+        return t(m.errorAirgap);
+      case "LOCAL_COMPUTER_OFFLINE":
+      case "COMPUTER_OFFLINE":
+        return t(localModelsMessages.refusalOffline);
+      case "COMPUTER_NOT_FOUND":
+      case "LOCAL_COMPUTER_NOT_FOUND":
+        return t(localModelsMessages.refusalComputerNotFound);
+      case "PAYLOAD_TOO_LARGE":
+      case "FILE_TOO_LARGE":
+      case "IMAGE_TOO_LARGE":
+      case "HTTP_413":
+        return t(ma.ocrTesterFileTooLarge);
+      case "UNSUPPORTED_FILE_TYPE":
+      case "UNSUPPORTED_MEDIA_TYPE":
+      case "UNSUPPORTED_MIME_TYPE":
+      case "INVALID_IMAGE_FORMAT":
+        return t(ma.ocrTesterUnsupportedType);
+      case "EMPTY_FILE":
+      case "EMPTY_IMAGE":
+        return t(ma.ocrTesterEmptyFile);
+      case "NETWORK_UNAVAILABLE":
+        return t(m.errorNetworkUnavailable);
+      case "LOCAL_MEDIA_TIMEOUT":
+      case "LOCAL_AI_CONTROL_TIMEOUT":
+      case "LOCAL_AI_CONTROL_EXPIRED":
+      case "OCR_TIMEOUT":
+      case "GATEWAY_TIMEOUT":
+        return t(m.errorTimeout);
+      case "BAD_GATEWAY":
+      case "SERVICE_UNAVAILABLE":
+      case "DAEMON_UNAVAILABLE":
+      case "UPSTREAM_UNAVAILABLE":
+      case "LOCAL_MEDIA_UNAVAILABLE":
+        return t(localModelsMessages.refusalServiceUnavailable);
+      case "LOCAL_OCR_UNSUPPORTED":
+      case "PLATFORM_UNSUPPORTED":
+        return t(localModelsMessages.refusalPlatformUnsupported);
+      default:
+        return t(ma.ocrTesterRunFailed);
+    }
+  }
+  return t(ma.ocrTesterRunFailed);
 }
 
 export function stateBadge(
