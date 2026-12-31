@@ -11,8 +11,6 @@ import (
 	_ "image/png" // Cua and the Linux driver capture PNG.
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -148,11 +146,9 @@ func (op *operation) browserScreenshot(ctx context.Context) *permission.Screensh
 	if err != nil {
 		return nil
 	}
-	output := filepath.Clean(op.activeBrowserOutput())
+	output := op.activeBrowserOutput()
 	for _, link := range screenshotLink.FindAllStringSubmatch(string(result), -1) {
-		if path := filepath.Join(op.spec.WorkingDirectory, filepath.FromSlash(link[1])); filepath.Dir(path) == output {
-			_ = os.Remove(path)
-		}
+		_ = removeConfinedBrowserOutputFile(op.spec.WorkingDirectory, output, link[1], ".jpeg")
 	}
 	return screenshotFromResult(result)
 }
