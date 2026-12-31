@@ -13,7 +13,11 @@ WHERE d.tenant_id = sqlc.arg(tenant_id)::text
   AND d.status = 'active'
   AND (
     (sqlc.arg(scope_kind)::text = 'personal'
-      AND d.owner_actor_id = sqlc.arg(actor_id)::text AND p.id IS NOT NULL)
+      AND d.owner_actor_id = sqlc.arg(actor_id)::text AND p.id IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM resolve_human_document_access_v2(sqlc.arg(account_id)::text, d.id) a
+        WHERE a.can_read
+      ))
     OR (sqlc.arg(scope_kind)::text = 'shared'
       AND d.owner_actor_id <> sqlc.arg(actor_id)::text
       AND EXISTS (

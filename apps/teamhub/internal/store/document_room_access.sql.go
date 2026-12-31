@@ -431,7 +431,9 @@ WITH authorized_room AS MATERIALIZED (
            ) AS is_personal_creator,
            membership.membership_epoch_id, membership.joined_at,
            COALESCE(parent_floor.floor_room_seq, 0::bigint) AS parent_floor_seq,
-           COALESCE(room_floor.floor_room_seq, 0::bigint) AS room_floor_seq
+           COALESCE(room_floor.floor_room_seq, 0::bigint) AS room_floor_seq,
+           parent_floor.updated_at AS parent_floor_updated_at,
+           room_floor.updated_at AS room_floor_updated_at
     FROM linked_captures lc
     JOIN public.rooms room
       ON room.id = lc.room_id AND room.tenant_id = lc.tenant_id
@@ -470,7 +472,7 @@ WITH authorized_room AS MATERIALIZED (
     JOIN public.room_member_states prior_dep
       ON prior_dep.room_id = cr.access_room_id AND prior_dep.actor_id = cr.actor_id
      AND prior_dep.left_at IS NOT NULL AND prior_dep.participation_epoch_id IS DISTINCT FROM cr.membership_epoch_id
-    WHERE cr.membership_epoch_id IS NOT NULL AND (cr.parent_floor_seq > 0 OR cr.room_floor_seq > 0)
+    WHERE cr.membership_epoch_id IS NOT NULL AND (cr.parent_floor_seq > 0 OR cr.room_floor_seq > 0 OR cr.parent_floor_updated_at IS NOT NULL OR cr.room_floor_updated_at IS NOT NULL)
     UNION
     SELECT DISTINCT cr.access_room_id
     FROM capture_rooms cr
@@ -478,7 +480,7 @@ WITH authorized_room AS MATERIALIZED (
       ON prior_rem.room_id = cr.access_room_id AND prior_rem.tenant_id = cr.tenant_id
      AND prior_rem.event_type = 'room.member.removed' AND prior_rem.resource_id = cr.actor_id
      AND prior_rem.room_seq <= cr.parent_floor_seq
-    WHERE cr.membership_epoch_id IS NOT NULL AND (cr.parent_floor_seq > 0 OR cr.room_floor_seq > 0)
+    WHERE cr.membership_epoch_id IS NOT NULL AND (cr.parent_floor_seq > 0 OR cr.room_floor_seq > 0 OR cr.parent_floor_updated_at IS NOT NULL OR cr.room_floor_updated_at IS NOT NULL)
     UNION
     SELECT DISTINCT cr.access_room_id
     FROM capture_rooms cr
@@ -486,19 +488,39 @@ WITH authorized_room AS MATERIALIZED (
       ON prior_left.room_id = cr.access_room_id AND prior_left.tenant_id = cr.tenant_id
      AND prior_left.event_type = 'room.participation.changed' AND prior_left.resource_id = cr.actor_id
      AND prior_left.payload ->> 'status' = 'left' AND prior_left.room_seq <= cr.parent_floor_seq
-    WHERE cr.membership_epoch_id IS NOT NULL AND (cr.parent_floor_seq > 0 OR cr.room_floor_seq > 0)
+    WHERE cr.membership_epoch_id IS NOT NULL AND (cr.parent_floor_seq > 0 OR cr.room_floor_seq > 0 OR cr.parent_floor_updated_at IS NOT NULL OR cr.room_floor_updated_at IS NOT NULL)
     UNION
     SELECT cr.access_room_id
     FROM (
         SELECT DISTINCT access_room_id, tenant_id, actor_id
         FROM capture_rooms
-        WHERE membership_epoch_id IS NOT NULL AND (parent_floor_seq > 0 OR room_floor_seq > 0)
+        WHERE membership_epoch_id IS NOT NULL AND (parent_floor_seq > 0 OR room_floor_seq > 0 OR parent_floor_updated_at IS NOT NULL OR room_floor_updated_at IS NOT NULL)
     ) cr
     JOIN public.room_events prior_add
       ON prior_add.room_id = cr.access_room_id AND prior_add.tenant_id = cr.tenant_id
      AND prior_add.event_type = 'room.member.added' AND prior_add.resource_id = cr.actor_id
     GROUP BY cr.access_room_id
     HAVING COUNT(*) > 1
+), capture_rejoin_timestamps AS (
+    SELECT cr.access_room_id,
+           MAX(rejoin_ev.occurred_at) AS rejoin_event_at
+    FROM (
+        SELECT DISTINCT access_room_id, tenant_id, actor_id, parent_floor_seq
+        FROM capture_rooms
+        WHERE membership_epoch_id IS NOT NULL
+          AND (parent_floor_seq > 0 OR room_floor_seq > 0 OR parent_floor_updated_at IS NOT NULL OR room_floor_updated_at IS NOT NULL)
+    ) cr
+    JOIN public.room_events rejoin_ev
+      ON rejoin_ev.room_id = cr.access_room_id
+     AND rejoin_ev.tenant_id = cr.tenant_id
+     AND rejoin_ev.resource_id = cr.actor_id
+     AND rejoin_ev.room_seq <= cr.parent_floor_seq
+     AND (
+         (rejoin_ev.event_type = 'room.participation.changed' AND rejoin_ev.payload ->> 'status' IN ('left', 'joined'))
+         OR rejoin_ev.event_type = 'room.member.removed'
+         OR rejoin_ev.event_type = 'room.member.added'
+     )
+    GROUP BY cr.access_room_id
 ), capture_starting_seq AS (
     SELECT cr.capture_id, MIN(cap_ev.room_seq) AS starting_room_seq
     FROM (
@@ -517,21 +539,32 @@ WITH authorized_room AS MATERIALIZED (
     LEFT JOIN capture_departed_personal cdp ON cdp.access_room_id = cr.access_room_id
     LEFT JOIN capture_departed_member cdm ON cdm.access_room_id = cr.access_room_id
     LEFT JOIN capture_rejoin_rooms crr ON crr.access_room_id = cr.access_room_id
+    LEFT JOIN capture_rejoin_timestamps crt ON crt.access_room_id = cr.access_room_id
     LEFT JOIN capture_starting_seq css ON css.capture_id = cr.capture_id
     WHERE (cr.is_personal_creator AND cdp.access_room_id IS NULL)
        OR (
            cr.membership_epoch_id IS NOT NULL AND cdm.access_room_id IS NULL
            AND (
-               (cr.parent_floor_seq = 0 AND cr.room_floor_seq = 0)
-               OR crr.access_room_id IS NULL
+               (cr.parent_floor_seq = 0 AND cr.room_floor_seq = 0 AND cr.parent_floor_updated_at IS NULL AND cr.room_floor_updated_at IS NULL)
+               OR (cr.parent_floor_updated_at IS NULL AND cr.room_floor_updated_at IS NULL AND crr.access_room_id IS NULL)
                OR (
                    CASE
                        WHEN cr.room_floor_seq > 0 THEN
                            CASE
                                WHEN css.starting_room_seq IS NOT NULL THEN css.starting_room_seq > cr.room_floor_seq
-                               ELSE cr.created_at >= cr.joined_at
+                               ELSE cr.created_at >= GREATEST(
+                                   cr.joined_at,
+                                   COALESCE(cr.parent_floor_updated_at, cr.joined_at),
+                                   COALESCE(cr.room_floor_updated_at, cr.joined_at),
+                                   COALESCE(crt.rejoin_event_at, cr.joined_at)
+                               )
                            END
-                       ELSE cr.created_at >= cr.joined_at
+                       ELSE cr.created_at >= GREATEST(
+                           cr.joined_at,
+                           COALESCE(cr.parent_floor_updated_at, cr.joined_at),
+                           COALESCE(cr.room_floor_updated_at, cr.joined_at),
+                           COALESCE(crt.rejoin_event_at, cr.joined_at)
+                       )
                    END
                )
            )

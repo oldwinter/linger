@@ -275,8 +275,21 @@ func inspectTrashMoveDocumentTx(
 				return libraryTrashMoveDocRow{ID: documentID}, nil
 			}
 		}
-	} else if !isEffectiveOwner {
-		return libraryTrashMoveDocRow{ID: documentID}, nil
+	} else {
+		if !isEffectiveOwner {
+			return libraryTrashMoveDocRow{ID: documentID}, nil
+		}
+		blocked, blockErr := store.New(tx).IsCaptureDocumentBlockedForHuman(ctx, store.IsCaptureDocumentBlockedForHumanParams{
+			AccountID:      accountID,
+			DocumentID:     documentID,
+			PinnedTenantID: tenantID,
+		})
+		if blockErr != nil {
+			return libraryTrashMoveDocRow{}, blockErr
+		}
+		if blocked {
+			return libraryTrashMoveDocRow{ID: documentID}, nil
+		}
 	}
 	row.Accessible = true
 	return row, nil
@@ -318,7 +331,21 @@ func inspectTrashRestoreDocumentTx(
 		&actorID, &ownerActorID, &status, &title, &updatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrNotFound
+		return "", "", "", "", time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return "", "", "", "", time.Time{}, err
+	}
+	blocked, blockErr := store.New(tx).IsCaptureDocumentBlockedForHuman(ctx, store.IsCaptureDocumentBlockedForHumanParams{
+		AccountID:      accountID,
+		DocumentID:     documentID,
+		PinnedTenantID: tenantID,
+	})
+	if blockErr != nil {
+		return "", "", "", "", time.Time{}, blockErr
+	}
+	if blocked {
+		return "", "", "", "", time.Time{}, ErrNotFound
 	}
 	return
 }

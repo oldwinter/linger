@@ -355,6 +355,19 @@ func (s *Service) ListPersonalWiki(ctx context.Context, input ListPersonalWikiIn
 		                     AND principal.tenant_id=wiki.tenant_id
 		                     AND principal.kind='human'
 		WHERE principal.account_id=$1 AND wiki.tenant_id=$2 AND wiki.deleted_at IS NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.actor_id=principal.id
+		        AND em.status <> 'active'
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND principal.account_id IS NOT NULL
+		        AND em.account_id=principal.account_id
+		        AND em.status <> 'active'
+		  )
 	`, input.AccountID, input.TenantID).Scan(&wikiID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// No source has been added yet, so the Wiki root does not exist.
@@ -363,7 +376,7 @@ func (s *Service) ListPersonalWiki(ctx context.Context, input ListPersonalWikiIn
 	if err != nil {
 		return Page[Document]{}, err
 	}
-	listed, err := listPersonalWikiIDs(ctx, tx, wikiID, input.Limit, cursor)
+	listed, err := listPersonalWikiIDs(ctx, tx, input.AccountID, wikiID, input.Limit, cursor)
 	if err != nil {
 		return Page[Document]{}, err
 	}

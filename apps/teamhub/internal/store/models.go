@@ -2408,6 +2408,21 @@ type MemorySourceRevokedAnotherMeAgent struct {
 	AgentManagementID       pgtype.Text `json:"agent_management_id"`
 }
 
+type MemorySourceSubjectConversationMessage struct {
+	AgentManagementID       pgtype.Text        `json:"agent_management_id"`
+	AgentActorID            string             `json:"agent_actor_id"`
+	RepresentedHumanActorID pgtype.Text        `json:"represented_human_actor_id"`
+	ID                      string             `json:"id"`
+	TenantID                string             `json:"tenant_id"`
+	RoomID                  string             `json:"room_id"`
+	AuthorActorID           string             `json:"author_actor_id"`
+	AuthorDisplayName       string             `json:"author_display_name"`
+	AuthorKind              string             `json:"author_kind"`
+	MessageKind             string             `json:"message_kind"`
+	Body                    string             `json:"body"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+}
+
 type MemorySourceSubjectRecording struct {
 	AgentManagementID      pgtype.Text        `json:"agent_management_id"`
 	CaptureID              string             `json:"capture_id"`
@@ -3148,9 +3163,10 @@ type RoomMemberState struct {
 }
 
 type RoomMembershipEventFloor struct {
-	MembershipEpochID string `json:"membership_epoch_id"`
-	RoomID            string `json:"room_id"`
-	FloorRoomSeq      int64  `json:"floor_room_seq"`
+	MembershipEpochID string             `json:"membership_epoch_id"`
+	RoomID            string             `json:"room_id"`
+	FloorRoomSeq      int64              `json:"floor_room_seq"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
 type RoomReminder struct {

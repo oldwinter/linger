@@ -117,20 +117,26 @@ func TestMemorySourceViewsCarryMemoryAuthorization(t *testing.T) {
 		SELECT agent_management_id,human_is_tenant_member
 		FROM memory_source.another_me_subjects WHERE tenant_id='tenant_document_a'`,
 		[][]any{{"management_me_a", true}})
-	// Membership of the Human or its Another Me admits a Room; deletion removes it.
+	// Active Human membership admits a Room (lingering AnotherMe without its
+	// Human is excluded); deletion removes it.
 	assertMemorySourceRows(t, pool, `
 		SELECT room_id,agent_is_member,represented_human_is_member FROM memory_source.subject_rooms
 		WHERE agent_management_id='management_me_a' ORDER BY room_id`,
-		[][]any{{"room_memory_a", false, true}, {"room_memory_agent", true, false}})
+		[][]any{{"room_memory_a", false, true}})
 	assertMemorySourceRows(t, pool, `
 		SELECT id,author_display_name,author_kind FROM memory_source.conversation_messages
 		WHERE room_id='room_memory_a'`,
 		[][]any{{"message_memory_a", "Human A", "human"}})
-	// Private questions and task requests reach only the recorder's own Another Me.
+	assertMemorySourceRows(t, pool, `
+		SELECT id,author_display_name,author_kind FROM memory_source.subject_conversation_messages
+		WHERE agent_management_id='management_me_a' ORDER BY id`,
+		[][]any{{"message_memory_a", "Human A", "human"}})
+	// Private questions and task requests reach only the recorder's own Another Me;
+	// hidden captures and rooms where the represented Human is absent stay excluded.
 	assertMemorySourceRows(t, pool, `
 		SELECT capture_id,private_questions IS NOT NULL,private_changed_at IS NOT NULL,title
 		FROM memory_source.subject_recordings WHERE agent_management_id='management_me_a' ORDER BY capture_id`,
-		[][]any{{"capture_memory_a", true, true, "Sprint review"}, {"capture_memory_c", false, false, nil}})
+		[][]any{{"capture_memory_a", true, true, "Sprint review"}})
 	assertMemorySourceRows(t, pool, `
 		SELECT private_questions->0->>'kind',private_questions->0->>'task_sent'
 		FROM memory_source.subject_recordings WHERE agent_management_id='management_me_a' AND capture_id='capture_memory_a'`,
@@ -141,7 +147,7 @@ func TestMemorySourceViewsCarryMemoryAuthorization(t *testing.T) {
 		  AND memory_source.human_can_read_document('actor_human_a',tenant_id,recording_document_id)
 		  AND memory_source.human_can_read_document('actor_human_a',tenant_id,transcript_document_id)
 		ORDER BY id`,
-		[][]any{{"capture_memory_a", "Sprint review"}, {"capture_memory_c", nil}})
+		[][]any{{"capture_memory_a", "Sprint review"}})
 	assertMemorySourceRows(t, pool, `
 		SELECT memory_source.human_can_read_document('actor_me_a','tenant_document_a','document_memory_page')`,
 		[][]any{{false}})

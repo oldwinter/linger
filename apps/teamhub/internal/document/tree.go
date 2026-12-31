@@ -74,6 +74,90 @@ type DeleteFolderInput struct {
 	Recursive                        bool
 }
 
+const getMyTreeSQL = `
+		WITH principal AS MATERIALIZED (
+			SELECT actor.id, actor.tenant_id
+			FROM actors actor
+			LEFT JOIN enterprise_memberships em_actor
+			  ON em_actor.tenant_id = actor.tenant_id
+			 AND em_actor.actor_id = actor.id
+			 AND em_actor.status <> 'active'
+			LEFT JOIN enterprise_memberships em_acct
+			  ON em_acct.tenant_id = actor.tenant_id
+			 AND em_acct.account_id = actor.account_id
+			 AND em_acct.status <> 'active'
+			WHERE actor.account_id = $1
+			  AND actor.tenant_id = $2
+			  AND actor.kind = 'human'
+			  AND em_actor.id IS NULL
+			  AND em_acct.id IS NULL
+		),
+		placed_docs AS MATERIALIZED (
+			SELECT DISTINCT p.document_id, p.tenant_id
+			FROM document_placements p
+			JOIN principal ON principal.id = p.owner_human_actor_id AND principal.tenant_id = p.tenant_id
+			WHERE p.scope_kind = 'personal'
+			  AND p.node_kind = 'document'
+			  AND p.deleted_at IS NULL
+			  AND p.document_id IS NOT NULL
+		),
+		placed_capture_docs AS MATERIALIZED (
+			SELECT pd.document_id
+			FROM placed_docs pd
+			JOIN capture_sessions cap
+			  ON cap.transcript_document_id = pd.document_id
+			 AND cap.tenant_id = pd.tenant_id
+			UNION
+			SELECT pd.document_id
+			FROM placed_docs pd
+			JOIN capture_sessions cap
+			  ON cap.document_id = pd.document_id
+			 AND cap.tenant_id = pd.tenant_id
+			UNION
+			SELECT pd.document_id
+			FROM placed_docs pd
+			JOIN capture_sessions cap
+			  ON cap.source_audio_document_id = pd.document_id
+			 AND cap.tenant_id = pd.tenant_id
+		),
+		placed_capture_id_array AS MATERIALIZED (
+			SELECT COALESCE(array_agg(pcd.document_id), '{}'::text[]) AS ids
+			FROM placed_capture_docs pcd
+		),
+		allowed_placed_captures AS MATERIALIZED (
+			SELECT access.document_id
+			FROM placed_capture_id_array pc
+			CROSS JOIN LATERAL resolve_human_documents_access_v2($1, pc.ids) access
+			WHERE cardinality(pc.ids) > 0
+		),
+		blocked_placed_captures AS MATERIALIZED (
+			SELECT pcd.document_id
+			FROM placed_capture_docs pcd
+			LEFT JOIN allowed_placed_captures apc ON apc.document_id = pcd.document_id
+			WHERE apc.document_id IS NULL
+		)
+		SELECT placement.id,placement.node_kind,coalesce(placement.name,''),
+		       coalesce(placement.document_id,''),placement.parent_id,placement.sort_key,
+		       placement.created_at,placement.updated_at,
+		       coalesce(document.title,''),coalesce(document.format,''),
+		       coalesce(CASE WHEN document.format='blocknote' THEN document.native_representation_format ELSE document.format END,''),
+		       coalesce(document.status,''),coalesce(owner.id,''),coalesce(owner.kind,''),
+		       coalesce(owner.display_name,''),coalesce(greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)),placement.updated_at),
+		       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id),
+		       CASE WHEN placement.node_kind='document' THEN ` + documentSizeBytesExprSQL + ` ELSE 0::bigint END
+		FROM principal actor
+		JOIN document_placements placement
+		  ON placement.owner_human_actor_id=actor.id
+		 AND placement.tenant_id=actor.tenant_id
+		LEFT JOIN documents document ON document.id=placement.document_id
+		                            AND document.tenant_id=placement.tenant_id
+		LEFT JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
+		LEFT JOIN blocked_placed_captures bpc ON bpc.document_id=placement.document_id
+		WHERE placement.scope_kind='personal' AND placement.deleted_at IS NULL
+		  AND (placement.node_kind='folder' OR (document.status='active' AND bpc.document_id IS NULL))
+		ORDER BY coalesce(placement.parent_id,''),placement.sort_key,placement.id
+	`
+
 func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
 	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
 		return nil, ErrInvalidInput
@@ -86,40 +170,7 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 	if _, _, err := personalTreePrincipal(ctx, tx, accountID, tenantID); err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT placement.id,placement.node_kind,coalesce(placement.name,''),
-		       coalesce(placement.document_id,''),placement.parent_id,placement.sort_key,
-		       placement.created_at,placement.updated_at,
-		       coalesce(document.title,''),coalesce(document.format,''),
-		       coalesce(CASE WHEN document.format='blocknote' THEN document.native_representation_format ELSE document.format END,''),
-		       coalesce(document.status,''),coalesce(owner.id,''),coalesce(owner.kind,''),
-		       coalesce(owner.display_name,''),coalesce(greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)),placement.updated_at),
-		       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id),
-		       CASE WHEN placement.node_kind='document' THEN `+documentSizeBytesExprSQL+` ELSE 0::bigint END
-		FROM document_placements placement
-		JOIN actors actor ON actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human'
-		                 AND actor.id=placement.owner_human_actor_id
-		                 AND actor.tenant_id=placement.tenant_id
-		LEFT JOIN documents document ON document.id=placement.document_id
-		                            AND document.tenant_id=placement.tenant_id
-		LEFT JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
-		WHERE placement.scope_kind='personal' AND placement.deleted_at IS NULL
-		  AND (placement.node_kind='folder' OR document.status='active')
-		  AND NOT EXISTS (
-		      SELECT 1 FROM enterprise_memberships em
-		      WHERE em.tenant_id=actor.tenant_id
-		        AND em.actor_id=actor.id
-		        AND em.status IN ('suspended', 'offboarded')
-		  )
-		  AND NOT EXISTS (
-		      SELECT 1 FROM enterprise_memberships em
-		      WHERE em.tenant_id=actor.tenant_id
-		        AND actor.account_id IS NOT NULL
-		        AND em.account_id=actor.account_id
-		        AND em.status IN ('suspended', 'offboarded')
-		  )
-		ORDER BY coalesce(placement.parent_id,''),placement.sort_key,placement.id
-	`, accountID, tenantID)
+	rows, err := tx.Query(ctx, getMyTreeSQL, accountID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -382,19 +433,27 @@ func getPersonalPlacement(ctx context.Context, tx pgx.Tx, accountID, placementID
 		WHERE placement.id=$2 AND placement.scope_kind='personal' AND placement.deleted_at IS NULL
 		  AND ($4='' OR placement.tenant_id=$4)
 		  AND (NOT $3 OR placement.node_kind='folder')
-		  AND (placement.node_kind='folder' OR document.status='active')
+		  AND (placement.node_kind='folder' OR (
+		      document.status='active'
+		      AND (
+		          (NOT EXISTS (SELECT 1 FROM capture_sessions cap WHERE cap.transcript_document_id=document.id AND cap.tenant_id=document.tenant_id)
+		           AND NOT EXISTS (SELECT 1 FROM capture_sessions cap WHERE cap.document_id=document.id AND cap.tenant_id=document.tenant_id)
+		           AND NOT EXISTS (SELECT 1 FROM capture_sessions cap WHERE cap.source_audio_document_id=document.id AND cap.tenant_id=document.tenant_id))
+		          OR EXISTS (SELECT 1 FROM resolve_human_document_access_v2($1, document.id) access WHERE access.can_read)
+		      )
+		  ))
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
 		        AND em.actor_id=actor.id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
 		        AND actor.account_id IS NOT NULL
 		        AND em.account_id=actor.account_id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		FOR UPDATE OF placement
 	`, accountID, placementID, requireFolder, tenantID).Scan(
@@ -423,14 +482,14 @@ func personalTreePrincipal(ctx context.Context, tx treeQuerier, accountID, tenan
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
 		        AND em.actor_id=actor.id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM enterprise_memberships em
 		      WHERE em.tenant_id=actor.tenant_id
 		        AND actor.account_id IS NOT NULL
 		        AND em.account_id=actor.account_id
-		        AND em.status IN ('suspended', 'offboarded')
+		        AND em.status <> 'active'
 		  )`, accountID, tenantID).Scan(&actorID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrNotFound
