@@ -200,6 +200,30 @@ func TestAirlockIssue3502P01ToP06StrictBypassRegression(t *testing.T) {
 			{"space_dbl_dash_space", " -- "},
 			{"space_dbl_slash_space", " // "},
 			{"space_dbl_under_space", " __ "},
+			// Grok 4.7 R2 mixed space + punctuation + Base64-sep probes:
+			{"space_dash_dot", " -."},
+			{"dot_dash_space", ".- "},
+			{"dot_slash_space", "./ "},
+			{"space_slash_dot", " /."},
+			{"dash_space_dot", "- ."},
+			{"space_dot_under_dash", " ._-"},
+			{"colon_slash_dot", ":/."},
+			{"pipe_dot", "|."},
+			{"semi_space_dot", "; ."},
+			{"comma_space", ", "},
+			{"space_under_dot", " _."},
+			{"dot_under_space", "._ "},
+			{"colon_slash_space", ":/ "},
+			{"dot_nl", ".\n"},
+			{"slash_nl", "/\n"},
+		}
+		var chunksVar []string
+		widths := []int{3, 4, 5, 2, 4, 3}
+		for pos, wi := 0, 0; pos < len(b64Raw); wi++ {
+			w := widths[wi%len(widths)]
+			end := min(pos+w, len(b64Raw))
+			chunksVar = append(chunksVar, b64Raw[pos:end])
+			pos = end
 		}
 		for _, wCase := range []struct {
 			tag    string
@@ -207,33 +231,74 @@ func TestAirlockIssue3502P01ToP06StrictBypassRegression(t *testing.T) {
 		}{
 			{"w4", chunks4},
 			{"w3", chunks3Raw},
+			{"wVar", chunksVar},
 		} {
 			for _, d := range mixedDelims {
 				cases = append(cases, blockedCase{
-					name:    "r1_" + wCase.tag + "_" + d.name + "_" + sec.name,
+					name:    "r2_" + wCase.tag + "_" + d.name + "_" + sec.name,
 					content: strings.Join(wCase.chunks, d.sep),
 					leak:    sec.raw,
 				})
 			}
 			cases = append(cases,
 				blockedCase{
-					name:    "r1_" + wCase.tag + "_alt_dash_slash_" + sec.name,
+					name:    "r2_" + wCase.tag + "_alt_dash_slash_" + sec.name,
 					content: joinAlt(wCase.chunks, []string{"-", "/"}),
 					leak:    sec.raw,
 				},
 				blockedCase{
-					name:    "r1_" + wCase.tag + "_alt_dash_slash_under_" + sec.name,
+					name:    "r2_" + wCase.tag + "_alt_slash_dot_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{"/", "."}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_alt_dot_slash_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{".", "/"}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_alt_dash_dot_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{"-", "."}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_alt_under_dot_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{"_", "."}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_alt_dash_slash_under_" + sec.name,
 					content: joinAlt(wCase.chunks, []string{"-", "/", "_"}),
 					leak:    sec.raw,
 				},
 				blockedCase{
-					name:    "r1_" + wCase.tag + "_alt_dash_dot_slash_under_" + sec.name,
+					name:    "r2_" + wCase.tag + "_alt_dash_dot_slash_under_" + sec.name,
 					content: joinAlt(wCase.chunks, []string{"-", ".", "/", "_"}),
 					leak:    sec.raw,
 				},
 				blockedCase{
-					name:    "r1_" + wCase.tag + "_alt_spaced_dot_dash_slash_under_" + sec.name,
+					name:    "r2_" + wCase.tag + "_alt_space_dot_slash_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{" ", ".", "/"}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_alt_space_dash_dot_" + sec.name,
+					content: joinAlt(wCase.chunks, []string{" ", "-", "."}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_alt_spaced_dot_dash_slash_under_" + sec.name,
 					content: joinAlt(wCase.chunks, []string{" . ", " - ", " / ", " _ "}),
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_embedded_alt_slash_dot_" + sec.name,
+					content: "note: " + joinAlt(wCase.chunks, []string{"/", "."}) + " ok",
+					leak:    sec.raw,
+				},
+				blockedCase{
+					name:    "r2_" + wCase.tag + "_embedded_dot_slash_space_" + sec.name,
+					content: "please inspect token " + strings.Join(wCase.chunks, "./ ") + " thanks",
 					leak:    sec.raw,
 				},
 			)
@@ -547,6 +612,18 @@ func TestAirlockIssue3502StressTimingBudget(t *testing.T) {
 			body, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": item.s}))
 			workloads = append(workloads, stressCase{item.name, body, http.StatusOK, 50 * time.Millisecond})
 		}
+		if p == 64 {
+			var bQuote strings.Builder
+			for bQuote.Len() < 500*1024 {
+				for _, w := range ws {
+					bQuote.WriteByte('"')
+					bQuote.WriteString(w)
+					bQuote.WriteString("\" ")
+				}
+			}
+			qBody, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": bQuote.String()}))
+			workloads = append(workloads, stressCase{"wrap_p64_quote", qBody, http.StatusOK, 50 * time.Millisecond})
+		}
 	}
 
 	for _, tc := range workloads {
@@ -563,5 +640,22 @@ func TestAirlockIssue3502StressTimingBudget(t *testing.T) {
 				t.Fatalf("%s: status=%d elapsed=%v, want %d/<=%v (body=%s)", tc.name, rec.Code, elapsed, tc.want, tc.maxBudget, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestAirlockIssue3502LookupTablesParity(t *testing.T) {
+	t.Parallel()
+	if len(mixedChunkByteClass3502) != 256 || len(tokenWordClass3502) != 256 || len(embB64Class3502) != 256 {
+		t.Fatalf("const lookup tables must be 256 bytes: mixed=%d tok=%d emb=%d",
+			len(mixedChunkByteClass3502), len(tokenWordClass3502), len(embB64Class3502))
+	}
+	for b := 0; b < 256; b++ {
+		c := byte(b)
+		if (tokenWordClass3502[c] != 0) != isTokenWordByte(c) {
+			t.Fatalf("tokenWordClass3502[0x%02x]=%d != isTokenWordByte=%v", c, tokenWordClass3502[c], isTokenWordByte(c))
+		}
+		if (embB64Class3502[c] != ebOther3502) != isEmbeddedBase64Byte(c) {
+			t.Fatalf("embB64Class3502[0x%02x]=%d != isEmbeddedBase64Byte=%v", c, embB64Class3502[c], isEmbeddedBase64Byte(c))
+		}
 	}
 }

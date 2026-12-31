@@ -91,6 +91,10 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 		return
 	}
 	appendDelimitedOrQuotedBase64Slots3378(raw, depth, trusted, slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return
+	}
+	scanMixedAlnumShortChunkRuns3502(raw, depth, trusted, slots)
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -392,7 +396,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			nextAbortCheck = i + 4096
 		}
 		c := raw[i]
-		if !isEmbeddedBase64Byte(c) {
+		if embB64Class3502[c] == ebOther3502 {
 			i++
 			if c == '\n' {
 				if !localExhausted && !lineDirty {
@@ -414,29 +418,31 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		maxSlashSegLen := 0
 		lastURLSym := -1
 		for i < n {
-			ch := raw[i]
-			if !isEmbeddedBase64Byte(ch) {
+			cls := embB64Class3502[raw[i]]
+			if cls == ebOther3502 {
 				break
 			}
-			switch {
-			case ch == '/':
-				if i-segStart > maxSlashSegLen {
-					maxSlashSegLen = i - segStart
+			if cls > ebLowerDigit3502 {
+				switch cls {
+				case ebUpper3502:
+					hasUpper = true
+				case ebSlash3502:
+					if i-segStart > maxSlashSegLen {
+						maxSlashSegLen = i - segStart
+					}
+					segStart = i + 1
+					slashCnt++
+				case ebDash3502:
+					dashCnt++
+					lastURLSym = i - start
+				case ebUnder3502:
+					underCnt++
+					lastURLSym = i - start
+				case ebPlus3502:
+					hasPlus = true
+				case ebEq3502:
+					hasEq = true
 				}
-				segStart = i + 1
-				slashCnt++
-			case ch == '-':
-				dashCnt++
-				lastURLSym = i - start
-			case ch == '_':
-				underCnt++
-				lastURLSym = i - start
-			case ch == '+':
-				hasPlus = true
-			case ch == '=':
-				hasEq = true
-			case ch >= 'A' && ch <= 'Z':
-				hasUpper = true
 			}
 			i++
 		}

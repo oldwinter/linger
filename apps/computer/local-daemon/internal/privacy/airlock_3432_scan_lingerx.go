@@ -410,12 +410,12 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			cDelim := raw[i]
 			cNext := raw[i+1]
 			if dk := delimKindByte3432(cDelim); dk != delimNone3432 {
-				if isDelimTokByte3432(cNext) {
+				if isASCIIAlnum3502(cNext) {
 					delimKind = dk
 					nextPos = i + 1
 					hasDelim = true
 				} else if cNext == ' ' && dk != delimSQuote3432 && dk != delimEq3432 &&
-					i+2 < n && isDelimTokByte3432(raw[i+2]) {
+					i+2 < n && isASCIIAlnum3502(raw[i+2]) {
 					if dk == delimDot3432 {
 						delimKind = delimDotSpaced3502
 					} else {
@@ -424,14 +424,14 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 					nextPos = i + 2
 					hasDelim = true
 				}
-			} else if cDelim == '\t' && isDelimTokByte3432(cNext) {
+			} else if cDelim == '\t' && isASCIIAlnum3502(cNext) {
 				delimKind = delimTab3502
 				nextPos = i + 1
 				hasDelim = true
-			} else if cDelim == ' ' && isDelimTokByte3432(cNext) && cNext != '-' && cNext != '/' && cNext != '_' {
+			} else if cDelim == ' ' && isASCIIAlnum3502(cNext) {
 				nextPos = i + 1
 				skipSlowDelim = true
-			} else if cDelim == ' ' && cNext == '=' && i+3 < n && raw[i+2] == ' ' && isDelimTokByte3432(raw[i+3]) {
+			} else if cDelim == ' ' && cNext == '=' && i+3 < n && raw[i+2] == ' ' && isASCIIAlnum3502(raw[i+3]) {
 				delimKind = delimEq3432
 				nextPos = i + 3
 				hasDelim = true

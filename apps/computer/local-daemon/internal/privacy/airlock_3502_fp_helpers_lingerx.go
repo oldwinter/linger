@@ -610,22 +610,51 @@ func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) 
 		}
 		slash := pos + rel
 		start := slash
-		for start > pos && isStdBase64TokenByte(input[start-1]) {
+		hasDigit := false
+		hasPlusEq := false
+		for start > pos {
+			ch := input[start-1]
+			if !isStdBase64TokenByte(ch) {
+				break
+			}
+			if ch >= '0' && ch <= '9' {
+				hasDigit = true
+			} else if ch == '+' || ch == '=' {
+				hasPlusEq = true
+			}
 			start--
 		}
 		end := slash + 1
-		for end < n && isStdBase64TokenByte(input[end]) {
+		for end < n {
+			ch := input[end]
+			if !isStdBase64TokenByte(ch) {
+				break
+			}
+			if ch >= '0' && ch <= '9' {
+				hasDigit = true
+			} else if ch == '+' || ch == '=' {
+				hasPlusEq = true
+			}
 			end++
 		}
 		pos = end
-		raw := input[start:end]
-		trimmed := strings.TrimRight(raw, "=")
-		if len(raw)-len(trimmed) > 2 || strings.ContainsRune(trimmed, '=') {
+		// hasHighEntropyShapeSampled requires at least one ASCII digit when
+		// '/' is present (cannot be allHex), so digit-less or short spans
+		// skip immediately without allocation or path classification.
+		if !hasDigit || end-start < minLen {
 			continue
+		}
+		raw := input[start:end]
+		trimmed := raw
+		if hasPlusEq {
+			trimmed = strings.TrimRight(raw, "=")
+			if len(raw)-len(trimmed) > 2 || strings.IndexByte(trimmed, '=') >= 0 {
+				continue
+			}
 		}
 		candidate := trimmed
 		candStart := start
-		if strings.HasPrefix(candidate, "/") {
+		if len(candidate) > 0 && candidate[0] == '/' {
 			noLead := strings.TrimLeft(candidate, "/")
 			candStart += len(candidate) - len(noLead)
 			candidate = noLead
@@ -633,7 +662,7 @@ func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) 
 		if len(candidate) < minLen {
 			continue
 		}
-		if isFastLowerSlashPath3502(raw) && !strings.ContainsAny(raw, "+=") && (start == 0 || input[start] == '/') {
+		if !hasPlusEq && (start == 0 || input[start] == '/') && isFastLowerSlashPath3502(raw) {
 			continue
 		}
 		if isBenignSlashPath(input, start, end, raw) {

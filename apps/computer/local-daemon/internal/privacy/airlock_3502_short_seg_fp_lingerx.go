@@ -430,7 +430,7 @@ func needsShortSegProbe3502(tok string, slashCnt, dashCnt, underCnt int, hasUppe
 				break
 			}
 			c0 := tok[p]
-			if c0 >= 'g' && c0 <= 'v' && c0 != 'i' {
+			if c0 >= 'g' && c0 <= 'v' {
 				continue
 			}
 			if p+1 < n {
@@ -449,8 +449,11 @@ func needsShortSegProbe3502(tok string, slashCnt, dashCnt, underCnt int, hasUppe
 			}
 			var q0, q1, q2, q3 byte
 			got := 0
+			quanta := 0
+			needCont := 0
 			badChar := false
-			for j := p; j < n && got < 4; j++ {
+			validUTF8 := true
+			for j := p; j < n && quanta < 4; j++ {
 				ch := tok[j]
 				if (ch == '/' && mask&shortSegMaskSlash3502 != 0) ||
 					(ch == '-' && mask&shortSegMaskDash3502 != 0) ||
@@ -476,52 +479,69 @@ func needsShortSegProbe3502(tok string, slashCnt, dashCnt, underCnt int, hasUppe
 				switch got {
 				case 0:
 					q0 = v
+					got = 1
+					continue
 				case 1:
 					q1 = v
+					got = 2
+					continue
 				case 2:
 					q2 = v
+					got = 3
+					continue
 				default:
 					q3 = v
+					got = 0
 				}
-				got++
+				b0 := (q0 << 2) | (q1 >> 4)
+				b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
+				b2 := ((q2 & 0x03) << 6) | q3
+				if quanta == 0 {
+					if (b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
+						(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
+						(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
+						(b0 == 0x7f && b1 == 'E') {
+						return true
+					}
+				}
+				for k := 0; k < 3; k++ {
+					var b byte
+					switch k {
+					case 0:
+						b = b0
+					case 1:
+						b = b1
+					default:
+						b = b2
+					}
+					if needCont > 0 {
+						if b < 0x80 || b > 0xbf {
+							validUTF8 = false
+							break
+						}
+						needCont--
+					} else if b >= 0x80 {
+						if b < 0xc2 || b > 0xf4 {
+							validUTF8 = false
+							break
+						}
+						if b <= 0xdf {
+							needCont = 1
+						} else if b <= 0xef {
+							needCont = 2
+						} else {
+							needCont = 3
+						}
+					}
+				}
+				if !validUTF8 {
+					break
+				}
+				quanta++
 			}
-			if badChar || got < 4 {
-				continue
-			}
-			b0 := (q0 << 2) | (q1 >> 4)
-			b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
-			b2 := ((q2 & 0x03) << 6) | q3
-			if (b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
-				(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
-				(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
-				(b0 == 0x7f && b1 == 'E') {
+			if !badChar && validUTF8 && quanta > 0 {
 				return true
 			}
-			if (b0 >= 0x80 && b0 <= 0xc1) || b0 >= 0xf5 {
-				continue
-			}
-			if b0 < 0x80 {
-				if (b1 >= 0x80 && b1 <= 0xc1) || b1 >= 0xf5 {
-					continue
-				}
-				if b1 < 0x80 && ((b2 >= 0x80 && b2 <= 0xc1) || b2 >= 0xf5) {
-					continue
-				}
-				if b1 >= 0xc2 && b1 <= 0xdf && (b2 < 0x80 || b2 > 0xbf) {
-					continue
-				}
-				return true
-			}
-			if b0 <= 0xdf {
-				if b1 < 0x80 || b1 > 0xbf {
-					continue
-				}
-				return true
-			}
-			if b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf {
-				continue
-			}
-			return true
 		}
 	}
 	return false

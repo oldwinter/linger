@@ -316,8 +316,6 @@ type prose4Stream3464 struct {
 	capturedBadLen int
 
 	cacheKey  [prose4CacheCap3464]uint64
-	cacheWrap [prose4CacheCap3464]string
-	cacheTok  [prose4CacheCap3464]string
 	cacheInv  [prose4CacheCap3464]uint8
 	cacheNonP [prose4CacheCap3464]uint8
 	cacheVw   [prose4CacheCap3464]uint8
@@ -496,8 +494,8 @@ func (s *prose4Stream3464) enter(run []string) bool {
 func (s *prose4Stream3464) lookupWrapCache(wrapSlice string) (tok string, inv, nonP, vw int, ok bool) {
 	key := prose4WrapKey3464(wrapSlice)
 	slot := prose4CacheSlot3464(key)
-	if s.cacheKey[slot] == key && s.cacheWrap[slot] == wrapSlice {
-		return s.cacheTok[slot], int(s.cacheInv[slot]), int(s.cacheNonP[slot]), int(s.cacheVw[slot]), true
+	if s.cacheKey[slot] == key {
+		return wrapSlice[1:5], int(s.cacheInv[slot]), int(s.cacheNonP[slot]), int(s.cacheVw[slot]), true
 	}
 	return "", 0, 0, 0, false
 }
@@ -505,7 +503,7 @@ func (s *prose4Stream3464) lookupWrapCache(wrapSlice string) (tok string, inv, n
 func (s *prose4Stream3464) lookupTokCache(tok string) (inv, nonP, vw int, ok bool) {
 	key := prose4TokKey3464(tok)
 	slot := prose4CacheSlot3464(key)
-	if s.cacheKey[slot] == key && s.cacheTok[slot] == tok {
+	if s.cacheKey[slot] == key {
 		return int(s.cacheInv[slot]), int(s.cacheNonP[slot]), int(s.cacheVw[slot]), true
 	}
 	return 0, 0, 0, false
@@ -520,8 +518,6 @@ func (s *prose4Stream3464) recordToken(startPos int, wrapSlice, tok string, inv,
 	}
 	cSlot := prose4CacheSlot3464(key)
 	s.cacheKey[cSlot] = key
-	s.cacheWrap[cSlot] = wrapSlice
-	s.cacheTok[cSlot] = tok
 	s.cacheInv[cSlot] = uint8(inv)
 	s.cacheNonP[cSlot] = uint8(nonP)
 	s.cacheVw[cSlot] = uint8(vw)

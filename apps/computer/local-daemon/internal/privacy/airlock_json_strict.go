@@ -303,7 +303,20 @@ func looksLikeJSONContainerOrString(s string) bool {
 		return false
 	}
 	switch trimmed[0] {
-	case '{', '[', '"':
+	case '{', '[':
+		return true
+	case '"':
+		// Large (>4 KiB) unescaped multi-quote prose/wrapped-token streams
+		// without JSON escapes or containers (e.g. `"word" "word" ...`) reveal
+		// no hidden JSON structure beyond what raw/wrapped scanners inspect,
+		// whereas running json.NewDecoder on 70k string literals amplifies CPU.
+		if len(trimmed) > 4096 &&
+			strings.IndexByte(trimmed, '\\') < 0 &&
+			strings.IndexByte(trimmed, '{') < 0 &&
+			strings.IndexByte(trimmed, '[') < 0 &&
+			strings.IndexByte(trimmed[1:len(trimmed)-1], '"') >= 0 {
+			return false
+		}
 		return true
 	default:
 		return false

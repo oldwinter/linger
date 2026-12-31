@@ -249,21 +249,47 @@ func TestByokAndSSEExternalGatewayProxyIssue3502Matrix(t *testing.T) {
 				{"space_dash_space", " - "},
 				{"space_slash_space", " / "},
 				{"space_under_space", " _ "},
+				// Grok 4.7 R2 mixed space + punct + Base64-sep probes:
+				{"space_dash_dot", " -."},
+				{"dot_dash_space", ".- "},
+				{"dot_slash_space", "./ "},
+				{"space_slash_dot", " /."},
+				{"space_dash_slash_space", " -/ "},
+				{"colon_slash_dot", ":/."},
+				{"pipe_dot", "|."},
+				{"semi_space_dot", "; ."},
+				{"dash_space_dot", "- ."},
+				{"space_dot_under_dash", " ._-"},
 			} {
 				blockedCases = append(blockedCases, blockedCase{
-					name: "r1_" + wCase.tag + "_" + d.name + "_" + sec.name,
+					name: "r2_" + wCase.tag + "_" + d.name + "_" + sec.name,
 					body: chatContent(strings.Join(wCase.chunks, d.sep)),
 					leak: sec.raw,
 				})
 			}
 			blockedCases = append(blockedCases,
 				blockedCase{
-					name: "r1_" + wCase.tag + "_alt_dash_slash_" + sec.name,
+					name: "r2_" + wCase.tag + "_alt_dash_slash_" + sec.name,
 					body: chatContent(joinAlt(wCase.chunks, []string{"-", "/"})),
 					leak: sec.raw,
 				},
 				blockedCase{
-					name: "r1_" + wCase.tag + "_alt_dash_dot_slash_" + sec.name,
+					name: "r2_" + wCase.tag + "_alt_slash_dot_" + sec.name,
+					body: chatContent(joinAlt(wCase.chunks, []string{"/", "."})),
+					leak: sec.raw,
+				},
+				blockedCase{
+					name: "r2_" + wCase.tag + "_alt_dash_dot_" + sec.name,
+					body: chatContent(joinAlt(wCase.chunks, []string{"-", "."})),
+					leak: sec.raw,
+				},
+				blockedCase{
+					name: "r2_" + wCase.tag + "_alt_under_dot_" + sec.name,
+					body: chatContent(joinAlt(wCase.chunks, []string{"_", "."})),
+					leak: sec.raw,
+				},
+				blockedCase{
+					name: "r2_" + wCase.tag + "_alt_dash_dot_slash_" + sec.name,
 					body: chatContent(joinAlt(wCase.chunks, []string{"-", ".", "/"})),
 					leak: sec.raw,
 				},

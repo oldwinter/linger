@@ -198,17 +198,19 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 		c := s[i]
 		if c < utf8.RuneSelf {
 			if c >= 0x20 && c != '"' && c != '\\' {
-				runStart := i
 				maxRun := min(n, i+(len(outBuf)-8-outLen))
+				outBuf[outLen] = c
+				outLen++
 				i++
 				for i < maxRun {
 					ch := s[i]
 					if ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\' {
 						break
 					}
+					outBuf[outLen] = ch
+					outLen++
 					i++
 				}
-				outLen += copy(outBuf[outLen:], s[runStart:i])
 				continue
 			}
 			outBuf[outLen] = '\\'

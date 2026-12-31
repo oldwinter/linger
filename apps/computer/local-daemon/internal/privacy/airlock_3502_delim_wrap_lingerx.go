@@ -162,6 +162,10 @@ func repeatDelimKind3502(singleKind uint8, repLen int) uint8 {
 	}
 }
 
+func isASCIIAlnum3502(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
 // isPureB64SepToken3502 reports whether tok is a 1..8-byte pure separator token
 // made exclusively of Base64-alphabet separator symbols ('-', '/', '_', '+'),
 // such as "-", "/", "_", "-/", "/-", "-_", "_/", "--", "//", or "__".
@@ -184,8 +188,9 @@ func isPureB64SepToken3502(tok string) bool {
 // punctuation delimiters (;;;;;, |||||, ....., >>>, **, %%, ~~, etc.),
 // arbitrary multi-char non-base64 punctuation operator runs (<=>, <->, ->, =>,
 // :=, <=, >=, <>, !=, !==, etc.), single delimiters (~, *, %, <, >, etc.),
-// space-padded dot/separator runs (" . ", ". ", " .", " - ", " / ", " _ ",
-// " -/ ", " /- "), surrounding horizontal whitespace, and tab separators in
+// mixed space+punctuation+Base64-sep runs (" -.", ".- ", "./ ", " /.", " _.",
+// "._ ", ":/ ", " ._-", ":/.", "|.", "; .", " -/ ", " . ", ". ", " .", " - ",
+// " / ", " _ "), surrounding horizontal whitespace, and tab separators in
 // O(runLen).
 func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok bool) {
 	n := len(raw)
@@ -234,12 +239,22 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 				}
 				break
 			}
-			if sepEnd > look && sepEnd < n && (raw[sepEnd] == ' ' || raw[sepEnd] == '\t') {
-				if next, valid := skipAfter(sepEnd); valid {
-					if hasPunct {
+			// Accept if bounded by trailing whitespace (" - ", " / ", " -/ ",
+			// " -. ") OR if the run ends with non-base64 punctuation (" -.",
+			// " /.", " _.") followed directly by the next Base64 token.
+			if sepEnd > look {
+				if hasPunct && isUnifiedDelimPunct3502(raw[sepEnd-1]) {
+					if next, valid := skipAfter(sepEnd); valid {
 						return delimMultiPunct3502, next, true
 					}
-					return delimSpaceSep3502, next, true
+				}
+				if sepEnd < n && (raw[sepEnd] == ' ' || raw[sepEnd] == '\t') {
+					if next, valid := skipAfter(sepEnd); valid {
+						if hasPunct {
+							return delimMultiPunct3502, next, true
+						}
+						return delimSpaceSep3502, next, true
+					}
 				}
 			}
 		}
@@ -256,7 +271,7 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 	if d == '-' {
 		runEnd := look + 1
 		for runEnd < n && (isUnifiedDelimPunct3502(raw[runEnd]) ||
-			(raw[runEnd] == '-' && runEnd+1 < n && isUnifiedDelimPunct3502(raw[runEnd+1]))) {
+			((raw[runEnd] == '-' || raw[runEnd] == '/' || raw[runEnd] == '_') && runEnd+1 < n && isUnifiedDelimPunct3502(raw[runEnd+1]))) {
 			runEnd++
 		}
 		next, valid := skipAfter(runEnd)
@@ -273,8 +288,10 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 		return delimNone3432, look, false
 	}
 
-	// Scan the full maximal run of consecutive non-base64 punctuation bytes
-	// (plus interior '-' when bridged into punctuation, such as "<->").
+	// Scan the full maximal run of consecutive non-base64 punctuation bytes,
+	// allowing immediately-adjacent '-', '/', '_' (such as ".- ", "./ ", "._ ",
+	// ":/ ", "._-", ":/.", "<->") and interior horizontal whitespace bridging
+	// two punctuation bytes (such as "; .", "| .").
 	runEnd := look + 1
 	allSame := true
 	for runEnd < n {
@@ -286,10 +303,44 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 			runEnd++
 			continue
 		}
-		if ch == '-' && runEnd+1 < n && isUnifiedDelimPunct3502(raw[runEnd+1]) {
-			allSame = false
-			runEnd++
-			continue
+		if ch == '-' || ch == '/' || ch == '_' {
+			// Do not consume "</" from an HTML closing tag such as "</b>" or
+			// "</span>" as a compound punctuation delimiter.
+			if ch == '/' && raw[runEnd-1] == '<' {
+				k := runEnd + 1
+				for k < n && k-(runEnd+1) < maxHTMLTagNameLen3502 &&
+					((raw[k] >= 'a' && raw[k] <= 'z') || (raw[k] >= 'A' && raw[k] <= 'Z') || (raw[k] >= '0' && raw[k] <= '9')) {
+					k++
+				}
+				if k > runEnd+1 && k < n && raw[k] == '>' {
+					break
+				}
+			}
+			// Consume adjacent -/_// after non-base64 punctuation (not after
+			// whitespace) as part of a compound separator (e.g. ".- ", "./ ",
+			// "._ ", ":/ ", "._-", ":/.").
+			if isUnifiedDelimPunct3502(raw[runEnd-1]) || raw[runEnd-1] == '-' || raw[runEnd-1] == '/' || raw[runEnd-1] == '_' {
+				allSame = false
+				runEnd++
+				continue
+			}
+			break
+		}
+		if ch == ' ' || ch == '\t' {
+			// Do not bridge single-quote wrappers ("'a' 'b'") into delimited
+			// runs; wrapped single-quoted runs are already scanned by
+			// scanUnifiedWrappedRuns3464.
+			if d != '\'' {
+				wsEnd := runEnd + 1
+				for wsEnd < n && (raw[wsEnd] == ' ' || raw[wsEnd] == '\t') {
+					wsEnd++
+				}
+				if wsEnd < n && isUnifiedDelimPunct3502(raw[wsEnd]) && raw[wsEnd] != '\'' {
+					allSame = false
+					runEnd = wsEnd + 1
+					continue
+				}
+			}
 		}
 		break
 	}
