@@ -8,6 +8,7 @@ import {
 import {
   useDesktopIMessage,
   type DesktopIMessageApi,
+  type DesktopIMessageSetResult,
   type DesktopIMessageStatus,
 } from "./desktop-imessage";
 
@@ -31,10 +32,15 @@ function install(status: Partial<DesktopIMessageStatus> = {}) {
       push = callback;
       return () => {};
     }),
-    set: vi.fn(async (patch: { enabled?: boolean; handles?: string[] }) => ({
-      ok: true as const,
-      status: { ...current, ...patch },
-    })),
+    set: vi.fn(
+      async (patch: {
+        enabled?: boolean;
+        handles?: string[];
+      }): Promise<DesktopIMessageSetResult> => ({
+        ok: true,
+        status: { ...current, ...patch },
+      }),
+    ),
     act: vi.fn(async () => current),
   } satisfies DesktopIMessageApi;
   (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
@@ -452,5 +458,114 @@ describe("DesktopIMessageCard", () => {
     await act(async () => {
       resolvePendingSet({ ok: true, status: await api.getStatus() });
     });
+  });
+
+  it("sends strictly one imessage.set on same-frame double-clicks for remove and add, and unlocks on resolve or error", async () => {
+    const current: DesktopIMessageStatus = {
+      ...STATUS,
+      enabled: true,
+      handles: ["me@icloud.com", "other@example.com"],
+      runtime: "ready",
+      fullDisk: "denied",
+      messagesAutomation: "granted",
+      iMessageSignedIn: "yes",
+      ready: false,
+      bridge: "stopped",
+    };
+    const { api } = install(current);
+    render(<DesktopIMessageCard />);
+
+    const removeBtn = await screen.findByRole("button", {
+      name: "Remove me@icloud.com",
+    });
+
+    let rejectRemove!: (err: Error) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectRemove = reject;
+        }),
+    );
+
+    // Same-frame double-click on Remove must fire strictly 1x api.set.
+    act(() => {
+      removeBtn.click();
+      removeBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(1);
+
+    // Rejecting unlocks cleanly so a follow-up remove works.
+    await act(async () => {
+      rejectRemove(new Error("transient"));
+      await Promise.resolve();
+    });
+
+    let resolveRemove!: (
+      value: Awaited<ReturnType<DesktopIMessageApi["set"]>>,
+    ) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRemove = resolve;
+        }),
+    );
+    act(() => {
+      removeBtn.click();
+      removeBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveRemove({
+        ok: true,
+        status: { ...current, handles: ["other@example.com"] },
+      });
+      await Promise.resolve();
+    });
+
+    // Same-frame double-click on Add dialog Submit must fire strictly 1x api.set.
+    fireEvent.click(screen.getByRole("button", { name: "Add sender" }));
+    const input = screen.getByRole("textbox", {
+      name: "Phone number or email",
+    });
+    fireEvent.change(input, { target: { value: "new@example.com" } });
+    const addBtn = screen.getByRole("button", { name: "Add" });
+
+    let resolveAdd!: (
+      value: Awaited<ReturnType<DesktopIMessageApi["set"]>>,
+    ) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAdd = resolve;
+        }),
+    );
+    act(() => {
+      addBtn.click();
+      addBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveAdd({
+        ok: false,
+        code: "invalid_handle",
+        message: "invalid",
+      });
+      await Promise.resolve();
+    });
+
+    // Unlocked after invalid_handle response -> follow-up submit works.
+    api.set.mockResolvedValueOnce({
+      ok: true,
+      status: {
+        ...current,
+        handles: ["other@example.com", "new@example.com"],
+      },
+    });
+    act(() => {
+      addBtn.click();
+      addBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(4);
   });
 });

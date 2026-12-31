@@ -416,4 +416,54 @@ describe("TokenPairingChannelCard synchronous in-flight mutation locks", () => {
     second.resolve({ data: { ...binding, enabled: false } });
     await waitFor(() => expect(toggle).toBeEnabled());
   });
+
+  it("handles null pairing_code on save and refresh without crashing formatCodeDisplay", async () => {
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const binding = {
+      id: "imc_tg_null_code",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      pairing_active: false,
+      pairing_expires_at: expiresAt,
+      runtime_status: "connected",
+    };
+    const api = {
+      POST: vi.fn(async () => ({
+        data: {
+          binding,
+          pairing_code: null,
+          pairing_expires_at: expiresAt,
+        },
+      })),
+      PUT: vi.fn(async () => ({
+        data: {
+          binding,
+          pairing_code: null,
+          pairing_expires_at: expiresAt,
+        },
+      })),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    const view = renderCard(api);
+    fireEvent.change(screen.getByLabelText("Bot Token"), {
+      target: { value: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+    });
+    fireEvent.submit(screen.getByTestId("telegram-token-form"));
+    await waitFor(() => expect(api.PUT).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("telegram-pairing-code")).toBeNull();
+    view.unmount();
+
+    renderCard(api, binding);
+    fireEvent.click(screen.getByRole("button", { name: "Generate new code" }));
+    await waitFor(() => expect(api.POST).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("telegram-pairing-code")).toBeNull();
+    expect(
+      screen.getByText(
+        "No active pairing code. Generate a new code to pair your Telegram account.",
+      ),
+    ).toBeVisible();
+  });
 });

@@ -92,7 +92,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
   const [error, setError] = useState<DesktopIMessageError>();
   const [pending, setPending] = useState(false);
   const mountedRef = useRef(true);
-  const pendingCountRef = useRef(0);
+  const setInFlightRef = useRef(false);
   const inFlightActions = useRef(
     new Map<DesktopIMessageAction, Promise<void>>(),
   );
@@ -101,6 +101,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      setInFlightRef.current = false;
     };
   }, []);
 
@@ -133,8 +134,8 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
 
   const set = useCallback(
     async (patch: DesktopIMessagePatch): Promise<boolean> => {
-      if (!api) return false;
-      pendingCountRef.current += 1;
+      if (!api || setInFlightRef.current) return false;
+      setInFlightRef.current = true;
       if (mountedRef.current) {
         setPending(true);
         setError(undefined);
@@ -151,8 +152,8 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
         if (mountedRef.current) setError("failed");
         return false;
       } finally {
-        pendingCountRef.current -= 1;
-        if (pendingCountRef.current === 0 && mountedRef.current) {
+        setInFlightRef.current = false;
+        if (mountedRef.current) {
           setPending(false);
         }
       }
