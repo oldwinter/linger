@@ -3,6 +3,8 @@ export const GIT_CONFIG_PROBE_MAX_BUFFER = 256 * 1024;
 export const MAX_DYNAMIC_GIT_DRIVERS = 256;
 export const MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES = 1024;
 export const MAX_DYNAMIC_GIT_OVERRIDE_BYTES = 16 * 1024;
+export const UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE =
+  "Untrusted repository git config rejected.";
 
 export const DANGEROUS_CONFIG_PROBE_REGEX =
   "^(filter|hook|diff|merge|includeif)\\.|^(core\\.attributesfile|core\\.worktree|include\\.path|alias\\.remote-[^.]*|protocol\\..*\\.allow|remote\\..*\\.(promisor|vcs)|submodule\\..*\\.ignore)$";

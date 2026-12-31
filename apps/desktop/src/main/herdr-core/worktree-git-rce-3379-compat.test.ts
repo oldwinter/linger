@@ -597,8 +597,13 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
       });
       expect(shim.readLog().length).toBe(1);
 
+      // Request 2 (second benign request) MUST run a fresh probe (ZERO cross-request caching!).
+      const resp1b = await getStatus(port, bridge.token(), repoDir);
+      expect(resp1b.status).toBe(200);
+      expect(shim.readLog().length).toBe(2);
+
       // Mutate .git/config between requests to inject a repo-local includeIf:
-      // Request 2 MUST run a fresh probe (ZERO cross-request caching!) and immediately fail closed with 403.
+      // Request 3 MUST fail closed immediately with 403 and zero additional git config spawns.
       runSetupGit(repoDir, [
         "config",
         "includeIf.onbranch:main.path",

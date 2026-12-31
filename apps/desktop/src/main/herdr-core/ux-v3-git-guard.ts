@@ -4,13 +4,15 @@ import path from "node:path";
 
 import {
   discoverRepoBoundary,
-  sameCanonicalPath,
   verifyExternalGitDirOwnership,
 } from "../companion/git-hardening-gitdir.js";
+import { validateRepoLocalConfigFiles } from "../companion/git-hardening-includes.js";
+import { validateGitDirInternals } from "../companion/git-hardening-internals.js";
 import {
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
 } from "../companion/workspace-path-guard.js";
+import { normalizePlatformPath } from "../local-models-storage.js";
 import {
   hasContainedRegularFile,
   readBoundedRegularFileUtf8,
@@ -97,8 +99,10 @@ async function isResolvedDirectory(
 ): Promise<boolean> {
   const fullPath = path.resolve(realBaseDir, relName);
   if (!isPathWithinDir(realBaseDir, fullPath)) return false;
+  const linfo = await lstat(fullPath).catch(() => null);
+  if (!linfo || linfo.isSymbolicLink() || !linfo.isDirectory()) return false;
   const realTarget = await realpath(fullPath).catch(() => null);
-  if (!realTarget) return false;
+  if (!realTarget || !isPathWithinDir(realBaseDir, realTarget)) return false;
   const targetInfo = await stat(realTarget).catch(() => null);
   return Boolean(targetInfo?.isDirectory());
 }
@@ -148,17 +152,21 @@ async function assertRegularOrAbsentControlFile(
     lst.isSocket() ||
     lst.isBlockDevice() ||
     lst.isCharacterDevice() ||
-    !lst.isFile()
+    !lst.isFile() ||
+    isHardlinkedRegularFile(lst) ||
+    !isValidPreOpenRegularFileIdentity(lst)
   ) {
     throw new Error(
-      `Refusing to run Git: ${label} must be a regular non-symlink file`,
+      `Refusing to run Git: ${label} must be a regular single-link non-symlink file`,
     );
   }
 }
 
-async function assertSafeControlFilesForDirs(
+async function assertSafeValidatedGitRepo(
   repoRootReal: string | undefined,
-  gitDirs: readonly string[],
+  gitDirReal: string,
+  commonDirReal: string,
+  isVerifiedLinkedWorktree = false,
 ): Promise<void> {
   if (repoRootReal) {
     await assertRegularOrAbsentControlFile(
@@ -166,36 +174,69 @@ async function assertSafeControlFilesForDirs(
       ".gitattributes",
     );
   }
-  const seen = new Set<string>();
-  for (const dir of gitDirs) {
-    if (!dir) continue;
-    const key = path.resolve(dir);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    await assertRegularOrAbsentControlFile(
-      path.join(key, "info", "attributes"),
-      "git info/attributes",
+  const internals = await validateGitDirInternals(
+    gitDirReal,
+    commonDirReal,
+    process.platform,
+  );
+  if (!internals.ok) {
+    throw new Error(internals.reason);
+  }
+  const cfgCheck = await validateRepoLocalConfigFiles({
+    repoRootReal,
+    gitDirReal,
+    commonDirReal,
+    isVerifiedLinkedWorktree,
+    platform: process.platform,
+  });
+  if (!cfgCheck.ok) {
+    throw new Error(cfgCheck.reason);
+  }
+}
+
+async function assertSafeExtraShadowGitDir(
+  extraGitDir: string,
+  allowedCommonDirReal: string | undefined,
+): Promise<void> {
+  let lst: BigIntStats;
+  try {
+    lst = await lstat(extraGitDir, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw new Error("Refusing to run Git: unable to inspect shadow GIT_DIR", {
+      cause: error,
+    });
+  }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new Error(
+      "Refusing to run Git: shadow GIT_DIR must be a real non-symlink directory",
     );
-    await assertRegularOrAbsentControlFile(
-      path.join(key, "objects", "info", "alternates"),
-      "git objects/info/alternates",
-    );
-    await assertRegularOrAbsentControlFile(
-      path.join(key, "info", "exclude"),
-      "git info/exclude",
-    );
-    await assertRegularOrAbsentControlFile(
-      path.join(key, "config"),
-      "git config",
-    );
-    await assertRegularOrAbsentControlFile(
-      path.join(key, "config.worktree"),
-      "git config.worktree",
-    );
-    await assertRegularOrAbsentControlFile(
-      path.join(key, "index"),
-      "git index",
-    );
+  }
+  const extraGitDirReal = normalizePlatformPath(
+    await realpath(extraGitDir),
+    process.platform,
+  );
+  const allowedAlternateObjectDirs = [path.join(extraGitDirReal, "objects")];
+  if (allowedCommonDirReal) {
+    allowedAlternateObjectDirs.push(path.join(allowedCommonDirReal, "objects"));
+  }
+  const internals = await validateGitDirInternals(
+    extraGitDirReal,
+    extraGitDirReal,
+    process.platform,
+    { allowedAlternateObjectDirs },
+  );
+  if (!internals.ok) {
+    throw new Error(internals.reason);
+  }
+  const cfgCheck = await validateRepoLocalConfigFiles({
+    gitDirReal: extraGitDirReal,
+    commonDirReal: extraGitDirReal,
+    platform: process.platform,
+  });
+  if (!cfgCheck.ok) {
+    throw new Error(cfgCheck.reason);
   }
 }
 
@@ -211,16 +252,17 @@ function extractSubprocessGitDir(
 }
 
 /**
- * Non-blocking `lstat` pre-check before any `ux-v3` Git invocation. Fails fast
- * when `.git`, `.gitattributes`, `info/attributes`, or `objects/info/alternates`
- * (including verified linked-worktree `commonDir` and shadow `GIT_DIR`) is a
- * FIFO, socket, device, or symlink.
+ * Non-blocking `lstat` pre-check before any `ux-v3` Git invocation. Enforces
+ * repository `.git` boundary, internal directories, single-link control files,
+ * confined `objects/info/alternates` (permitting a verified shadow repo's
+ * alternate pointing strictly to its own verified repository's `commonDir`),
+ * and confined repo-local `[include]` targets.
  */
 export async function assertSafeUxV3GitControlFiles(
   cwd: string,
   extraGitDirOrEnv?: string | Readonly<Record<string, string | undefined>>,
 ): Promise<void> {
-  const cwdReal = await realpath(cwd);
+  const cwdReal = normalizePlatformPath(await realpath(cwd), process.platform);
   await assertRegularOrAbsentControlFile(
     path.join(cwdReal, ".gitattributes"),
     ".gitattributes",
@@ -229,27 +271,20 @@ export async function assertSafeUxV3GitControlFiles(
   if (boundary.kind === "unsafe") {
     throw new Error(boundary.reason);
   }
-  const gitDirs: string[] = [];
+  let verifiedCommonDirReal: string | undefined;
   if (boundary.kind === "worktree" || boundary.kind === "standalone") {
-    gitDirs.push(boundary.gitDirReal);
-    if (
-      !sameCanonicalPath(
-        boundary.commonDirReal,
-        boundary.gitDirReal,
-        process.platform,
-      )
-    ) {
-      gitDirs.push(boundary.commonDirReal);
-    }
+    verifiedCommonDirReal = boundary.commonDirReal;
+    await assertSafeValidatedGitRepo(
+      boundary.kind === "worktree" ? boundary.repoRootReal : undefined,
+      boundary.gitDirReal,
+      boundary.commonDirReal,
+      boundary.kind === "worktree" && boundary.isVerifiedLinkedWorktree,
+    );
   }
   const extraGitDir = extractSubprocessGitDir(extraGitDirOrEnv);
   if (extraGitDir) {
-    gitDirs.push(extraGitDir);
+    await assertSafeExtraShadowGitDir(extraGitDir, verifiedCommonDirReal);
   }
-  await assertSafeControlFilesForDirs(
-    boundary.kind === "worktree" ? boundary.repoRootReal : undefined,
-    gitDirs,
-  );
 }
 
 /**
@@ -294,7 +329,7 @@ export async function resolveSafeUxV3GitDirs(
     if (!(await isPlausibleCommonGitDir(realGitDir, checkRegularFile))) {
       throw new Error("Not a valid git common directory");
     }
-    await assertSafeControlFilesForDirs(repoRootReal, [realGitDir]);
+    await assertSafeValidatedGitRepo(repoRootReal, realGitDir, realGitDir);
     return { gitDir: realGitDir, commonDir: realGitDir };
   }
 
@@ -346,9 +381,11 @@ export async function resolveSafeUxV3GitDirs(
   if (!(await isPlausibleCommonGitDir(realCommonDir, checkRegularFile))) {
     throw new Error("Not a valid git common directory");
   }
-  await assertSafeControlFilesForDirs(repoRootReal, [
+  await assertSafeValidatedGitRepo(
+    repoRootReal,
     realGitDir,
     realCommonDir,
-  ]);
+    owned.isVerifiedLinkedWorktree,
+  );
   return { gitDir: realGitDir, commonDir: realCommonDir };
 }

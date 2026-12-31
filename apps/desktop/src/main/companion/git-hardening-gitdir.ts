@@ -19,6 +19,10 @@ import {
   parseCoreWorktreeValuesFromConfigText,
 } from "./git-hardening-config-parse.js";
 import {
+  isContainedRealDirectory,
+  validateGitDirInternals,
+} from "./git-hardening-internals.js";
+import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
   isDisallowedPosixSystemPath,
@@ -206,15 +210,14 @@ export async function lstatPresence(
   }
 }
 
-async function hasGitObjectAndRefDirs(dirReal: string): Promise<boolean> {
-  const isDir = (sub: string) =>
-    fsp
-      .stat(path.join(dirReal, sub))
-      .then((s) => s.isDirectory())
-      .catch(() => false);
+async function hasGitObjectAndRefDirs(
+  dirReal: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
   return (
-    (await isDir("objects")) &&
-    ((await isDir("refs")) || (await isDir("reftable")))
+    (await isContainedRealDirectory(dirReal, ["objects"], platform)) &&
+    ((await isContainedRealDirectory(dirReal, ["refs"], platform)) ||
+      (await isContainedRealDirectory(dirReal, ["reftable"], platform)))
   );
 }
 
@@ -225,8 +228,12 @@ async function hasValidHeadFile(dirReal: string): Promise<boolean> {
 
 export async function hasPlausibleGitDirStructure(
   dirReal: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
-  return (await hasValidHeadFile(dirReal)) && hasGitObjectAndRefDirs(dirReal);
+  return (
+    (await hasValidHeadFile(dirReal)) &&
+    hasGitObjectAndRefDirs(dirReal, platform)
+  );
 }
 
 async function looksLikeAnyGitDir(dirReal: string): Promise<boolean> {
@@ -236,7 +243,12 @@ async function looksLikeAnyGitDir(dirReal: string): Promise<boolean> {
   if ((await lstatPresence(path.join(dirReal, "commondir"))) !== "absent") {
     return true;
   }
-  return hasGitObjectAndRefDirs(dirReal);
+  const hasObjects =
+    (await lstatPresence(path.join(dirReal, "objects"))) !== "absent";
+  const hasRefs =
+    (await lstatPresence(path.join(dirReal, "refs"))) !== "absent" ||
+    (await lstatPresence(path.join(dirReal, "reftable"))) !== "absent";
+  return hasObjects && hasRefs;
 }
 
 async function isSafeStandaloneGitDir(
@@ -247,7 +259,9 @@ async function isSafeStandaloneGitDir(
   if ((await lstatPresence(path.join(dirReal, "commondir"))) !== "absent") {
     return false;
   }
-  return hasPlausibleGitDirStructure(dirReal);
+  if (!(await hasPlausibleGitDirStructure(dirReal, platform))) return false;
+  const internals = await validateGitDirInternals(dirReal, dirReal, platform);
+  return internals.ok;
 }
 
 async function resolveConfigCoreWorktreeSingleRoot(
@@ -336,7 +350,7 @@ export async function readSafeCommonDir(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
-      return (await hasPlausibleGitDirStructure(gitDirReal))
+      return (await hasPlausibleGitDirStructure(gitDirReal, platform))
         ? { ok: true, commonDirReal: gitDirReal, hasCommonDirFile: false }
         : fail(
             "Refusing to run Git: repository git directory structure could not be verified.",
@@ -387,7 +401,7 @@ export async function readSafeCommonDir(
       "Refusing to run Git: nested commondir indirection is not permitted.",
     );
   }
-  return (await hasPlausibleGitDirStructure(commonDirReal))
+  return (await hasPlausibleGitDirStructure(commonDirReal, platform))
     ? { ok: true, commonDirReal, hasCommonDirFile: true }
     : fail(
         "Refusing to run Git: repository commondir target is not a valid Git directory.",
@@ -481,6 +495,12 @@ async function verifyLinkedWorktreeOwnership(
       "Refusing to run Git: linked worktree gitdir back-pointer does not match workspace .git.",
     );
   }
+  const internals = await validateGitDirInternals(
+    gitDirReal,
+    commonRes.commonDirReal,
+    platform,
+  );
+  if (!internals.ok) return internals;
   return {
     ok: true,
     commonDirReal: commonRes.commonDirReal,
@@ -528,7 +548,7 @@ async function verifySubmoduleParentBoundaries(
           lst.isSymbolicLink() ||
           !lst.isDirectory() ||
           isDisallowedWorktreeTarget(parentRoot, platform) ||
-          !(await hasPlausibleGitDirStructure(parent)) ||
+          !(await hasPlausibleGitDirStructure(parent, platform)) ||
           !isPathWithinRoot(parentRoot, repoRootReal, platform) ||
           sameCanonicalPath(parentRoot, repoRootReal, platform)
         ) {
@@ -610,15 +630,22 @@ export async function verifyExternalGitDirOwnership(
     isPathWithinRoot(repoRootReal, gitDirReal, platform) &&
     !sameCanonicalPath(repoRootReal, gitDirReal, platform);
   if (strictlyInsideRepo && commonPresence === "absent") {
-    return (await hasPlausibleGitDirStructure(gitDirReal))
-      ? {
-          ok: true,
-          commonDirReal: gitDirReal,
-          isVerifiedLinkedWorktree: false,
-        }
-      : fail(
-          "Refusing to run Git: in-workspace gitdir structure could not be verified.",
-        );
+    if (!(await hasPlausibleGitDirStructure(gitDirReal, platform))) {
+      return fail(
+        "Refusing to run Git: in-workspace gitdir structure could not be verified.",
+      );
+    }
+    const internals = await validateGitDirInternals(
+      gitDirReal,
+      gitDirReal,
+      platform,
+    );
+    if (!internals.ok) return internals;
+    return {
+      ok: true,
+      commonDirReal: gitDirReal,
+      isVerifiedLinkedWorktree: false,
+    };
   }
   if (isDisallowedWorktreeTarget(repoRootReal, platform)) {
     return fail(
@@ -628,7 +655,7 @@ export async function verifyExternalGitDirOwnership(
   if (commonPresence === "present") {
     return verifyLinkedWorktreeOwnership(repoRootReal, gitDirReal, platform);
   }
-  if (!(await hasPlausibleGitDirStructure(gitDirReal))) {
+  if (!(await hasPlausibleGitDirStructure(gitDirReal, platform))) {
     return fail(
       "Refusing to run Git: external gitdir structure could not be verified.",
     );
@@ -649,6 +676,12 @@ export async function verifyExternalGitDirOwnership(
     platform,
   );
   if (!parentCheck.ok) return parentCheck;
+  const internals = await validateGitDirInternals(
+    gitDirReal,
+    gitDirReal,
+    platform,
+  );
+  if (!internals.ok) return internals;
   return {
     ok: true,
     commonDirReal: gitDirReal,
@@ -719,6 +752,17 @@ async function inspectDotGitEntry(
           "Refusing to run Git: .git directory resolved outside repository root.",
         );
       }
+      if (!(await hasGitObjectAndRefDirs(gitDirReal, platform))) {
+        return unsafe(
+          "Refusing to run Git: .git objects or refs directory is invalid or a symlink.",
+        );
+      }
+      const internals = await validateGitDirInternals(
+        gitDirReal,
+        gitDirReal,
+        platform,
+      );
+      if (!internals.ok) return unsafe(internals.reason);
       return {
         kind: "valid",
         gitDirReal,

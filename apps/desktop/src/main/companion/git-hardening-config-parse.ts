@@ -1,3 +1,5 @@
+import { UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE } from "./git-hardening-policy.js";
+
 // eslint-disable-next-line no-control-regex
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 
@@ -152,4 +154,80 @@ export function parseCoreWorktreeValuesFromConfigText(
     }
   }
   return { ok: true, values };
+}
+
+/**
+ * Pure-FS parser extracting all repo-local `[include] path` values and
+ * rejecting any `[includeIf ...]` section or malformed config section header
+ * without spawning Git.
+ */
+export function parseRepoLocalIncludesFromConfigText(
+  rawConfig: string,
+):
+  | { readonly ok: true; readonly includePaths: readonly string[] }
+  | ConfigParseFailure {
+  const cleaned = rawConfig.startsWith("\uFEFF")
+    ? rawConfig.slice(1)
+    : rawConfig;
+  const includePaths: string[] = [];
+  let inIncludeSection = false;
+
+  for (const logicalLine of joinGitConfigContinuationLines(cleaned)) {
+    let rest = logicalLine.trimStart();
+    while (rest.length > 0) {
+      if (rest[0] === "#" || rest[0] === ";") break;
+      if (rest[0] === "[") {
+        const closeIdx = findSectionHeaderClose(rest);
+        if (closeIdx === -1) {
+          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+        }
+        const headerBody = rest.slice(1, closeIdx);
+        const plainMatch = /^([A-Za-z][A-Za-z0-9-]*)$/u.exec(headerBody);
+        const subMatch = plainMatch
+          ? null
+          : /^([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+"|\.)/u.exec(headerBody);
+        const sectionName = (
+          plainMatch?.[1] ??
+          subMatch?.[1] ??
+          ""
+        ).toLowerCase();
+        if (!sectionName || sectionName === "includeif") {
+          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+        }
+        inIncludeSection = sectionName === "include" && plainMatch !== null;
+        rest = rest.slice(closeIdx + 1).trimStart();
+        continue;
+      }
+      if (!inIncludeSection) break;
+      const keyMatch = /^([A-Za-z][A-Za-z0-9-]*)(.*)$/u.exec(rest);
+      if (!keyMatch) {
+        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+      }
+      const key = keyMatch[1]!.toLowerCase();
+      const afterKey = keyMatch[2]!.trimStart();
+      if (afterKey.length === 0 || afterKey[0] === "#" || afterKey[0] === ";") {
+        if (key === "path") {
+          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+        }
+        break;
+      }
+      if (afterKey[0] !== "=") {
+        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+      }
+      if (key === "path") {
+        const parsedVal = parseGitConfigValue(afterKey.slice(1));
+        if (
+          !parsedVal.ok ||
+          !parsedVal.value ||
+          CONTROL_CHAR_RE.test(parsedVal.value) ||
+          parsedVal.value.includes("\uFFFD")
+        ) {
+          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+        }
+        includePaths.push(parsedVal.value);
+      }
+      break;
+    }
+  }
+  return { ok: true, includePaths };
 }
