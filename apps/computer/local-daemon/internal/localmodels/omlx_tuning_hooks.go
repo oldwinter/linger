@@ -707,6 +707,66 @@ func (b *OMLXBackend) assessHealthForSnapshot(ctx context.Context, snapGen uint6
 	}
 }
 
+const fenceReleaseInlineSettleBudget = 250 * time.Millisecond
+
+func (l *Library) releaseTuningFence(ctx context.Context) {
+	var (
+		doneCh         chan struct{}
+		startReconcile bool
+	)
+	waitInline := ctx == nil || ctx.Err() == nil
+	l.mu.Lock()
+	if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
+		l.crashRestart.fenceCount--
+		if l.crashRestart.fenceCount == 0 {
+			l.crashRestart.generation++
+			l.crashRestart.fenceDrainChans = nil
+			if l.ctx != nil && l.ctx.Err() == nil && !l.closed && !l.closing.Load() && l.stoppingCount == 0 {
+				if l.crashRestart.fenceReconcileDone == nil {
+					l.crashRestart.fenceReconcileDone = make(chan struct{})
+				}
+				if waitInline {
+					doneCh = l.crashRestart.fenceReconcileDone
+				}
+				l.crashRestart.fenceReconcilePending = true
+				if !l.crashRestart.fenceReconcileRunning {
+					l.crashRestart.fenceReconcileRunning = true
+					l.wg.Add(1)
+					startReconcile = true
+				}
+			}
+		}
+	}
+	l.mu.Unlock()
+	if startReconcile {
+		go l.runFenceReleaseReconcile()
+	}
+	if doneCh == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	budget := fenceReleaseInlineSettleBudget
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return
+			}
+			if rem < budget {
+				budget = rem
+			}
+		}
+	}
+	timer := time.NewTimer(budget)
+	defer stopAndDrainTimer(timer)
+	select {
+	case <-doneCh:
+	case <-ctxDone:
+	case <-timer.C:
+	}
+}
+
 func (l *Library) runFenceReleaseReconcile() {
 	defer l.wg.Done()
 	for {
@@ -716,11 +776,17 @@ func (l *Library) runFenceReleaseReconcile() {
 			if l.crashRestart != nil {
 				l.crashRestart.fenceReconcilePending = false
 				l.crashRestart.fenceReconcileRunning = false
+				if l.crashRestart.fenceReconcileDone != nil {
+					close(l.crashRestart.fenceReconcileDone)
+					l.crashRestart.fenceReconcileDone = nil
+				}
 			}
 			l.mu.Unlock()
 			return
 		}
 		l.crashRestart.fenceReconcilePending = false
+		batchDone := l.crashRestart.fenceReconcileDone
+		l.crashRestart.fenceReconcileDone = nil
 		baseCtx := l.ctx
 		timeout := l.statusTimeout
 		l.mu.Unlock()
@@ -730,5 +796,8 @@ func (l *Library) runFenceReleaseReconcile() {
 		reconcileCtx, cancel := context.WithTimeout(baseCtx, timeout)
 		l.Refresh(reconcileCtx)
 		cancel()
+		if batchDone != nil {
+			close(batchDone)
+		}
 	}
 }

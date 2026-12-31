@@ -132,6 +132,8 @@ func (b *OMLXBackend) stopForTuning(ctx context.Context, expectGen, entryExterna
 	running := b.running
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	if !running || cmd == nil || cmd.Process == nil {
+		b.running = false
+		b.cmd = nil
 		clear(b.unconfirmedAsyncTimeouts)
 		genNow := b.processGeneration
 		b.mu.Unlock()
@@ -245,8 +247,9 @@ func (b *OMLXBackend) quarantineProvisionalSpawn(expectGen, entryExternalStopGen
 		return nil
 	}
 	b.mu.Lock()
-	inFlightTuningStop := b.processGeneration == expectGen+1 && b.tuningStopGen == b.processGeneration
-	if b.processGeneration != expectGen && !inFlightTuningStop {
+	atExpectGen := b.processGeneration == expectGen
+	atPostStopGen := b.processGeneration == expectGen+1 && b.tuningStopGen == b.processGeneration
+	if !atExpectGen && !atPostStopGen {
 		b.mu.Unlock()
 		return nil
 	}
@@ -257,13 +260,26 @@ func (b *OMLXBackend) quarantineProvisionalSpawn(expectGen, entryExternalStopGen
 		return nil
 	}
 	if !b.running || b.cmd == nil || b.cmd.Process == nil {
+		needAdvance := atExpectGen || (atPostStopGen && (b.deliberateStop || len(b.pendingProvisionalRetires) > 0))
 		if !closed && !extStopped {
 			b.deliberateStop = false
+			b.unexpectedExit = false
 			b.tuningRecoveryNeeded = true
+		}
+		if needAdvance {
+			clear(b.unconfirmedAsyncTimeouts)
+			b.advanceGenerationLocked()
+			b.tuningStopGen = b.processGeneration
+			b.cancelInflightRequestsLocked()
+			b.pruneManagedCancelUnloadsLocked()
 		}
 		var pendingCh <-chan struct{}
 		if n := len(b.pendingProvisionalRetires); n > 0 {
 			pendingCh = b.pendingProvisionalRetires[n-1]
+		} else if needAdvance {
+			closedCh := make(chan struct{})
+			close(closedCh)
+			pendingCh = closedCh
 		}
 		b.mu.Unlock()
 		return pendingCh
@@ -274,6 +290,7 @@ func (b *OMLXBackend) quarantineProvisionalSpawn(expectGen, entryExternalStopGen
 	b.running = false
 	if !closed && !extStopped {
 		b.deliberateStop = false
+		b.unexpectedExit = false
 		b.tuningRecoveryNeeded = true
 	}
 	clear(b.unconfirmedAsyncTimeouts)

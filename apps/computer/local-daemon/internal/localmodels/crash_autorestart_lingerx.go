@@ -334,11 +334,12 @@ type crashAutoRestartManager struct {
 	// outermost fence acquisition, shared by nested acquisitions so every
 	// acquire waits for the actual workers captured at first entry.
 	fenceDrainChans []chan struct{}
-	// fenceReconcileRunning/Pending coalesce post-fence-release snapshots
+	// fenceReconcileRunning/Pending/Done coalesce post-fence-release snapshots
 	// into one bounded background worker so fence release never blocks callers
-	// on wedged transports.
+	// on wedged transports while fast healthy refreshes still settle inline.
 	fenceReconcileRunning bool
 	fenceReconcilePending bool
+	fenceReconcileDone    chan struct{}
 }
 
 func newCrashAutoRestartManager() *crashAutoRestartManager {
@@ -1171,27 +1172,7 @@ func (l *Library) FenceCrashAutoRestartsForTuningContext(ctx context.Context, re
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			startReconcile := false
-			l.mu.Lock()
-			if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
-				l.crashRestart.fenceCount--
-				if l.crashRestart.fenceCount == 0 {
-					l.crashRestart.generation++
-					l.crashRestart.fenceDrainChans = nil
-					if l.ctx != nil && l.ctx.Err() == nil && !l.closed && !l.closing.Load() && l.stoppingCount == 0 {
-						l.crashRestart.fenceReconcilePending = true
-						if !l.crashRestart.fenceReconcileRunning {
-							l.crashRestart.fenceReconcileRunning = true
-							l.wg.Add(1)
-							startReconcile = true
-						}
-					}
-				}
-			}
-			l.mu.Unlock()
-			if startReconcile {
-				go l.runFenceReleaseReconcile()
-			}
+			l.releaseTuningFence(ctx)
 		})
 	}, nil
 }

@@ -3189,73 +3189,91 @@ func TestOMLXTuningQuarantineProvisionalSpawnStopRaceAndExplicitStop(t *testing.
 		if spawnErr != nil {
 			t.Fatalf("spawnTuningProcess provisional guard-15: %v", spawnErr)
 		}
+		waitFor(t, "provisional guard-15 child serves healthy HTTP and installs signal handler", func() bool {
+			hCtx, hCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer hCancel()
+			return backend.Healthy(hCtx)
+		})
 		return spawn.gen, entryExtGen
 	}
 
 	t.Run("in_flight_stopForTuning_raced_by_quarantine_recovers_committed_guard", func(t *testing.T) {
 		t.Parallel()
-		backend, _, _ := seedCommittedGuard12(t)
-		provGen, entryExtGen := spawnProvisionalGuard15(t, backend, "500")
-		delayBackendExitForStopTimeoutTest(backend, 120*time.Millisecond)
+		for _, sigDelayMS := range []string{"500", "0"} {
+			backend, _, _ := seedCommittedGuard12(t)
+			provGen, entryExtGen := spawnProvisionalGuard15(t, backend, sigDelayMS)
+			delayBackendExitForStopTimeoutTest(backend, 120*time.Millisecond)
 
-		stopDone := make(chan tuningStopResult, 1)
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer stopCancel()
-		go func() {
-			gen, err := backend.stopForTuning(stopCtx, provGen, entryExtGen)
-			stopDone <- tuningStopResult{gen: gen, err: err}
-		}()
+			stopDone := make(chan tuningStopResult, 1)
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			go func() {
+				gen, err := backend.stopForTuning(stopCtx, provGen, entryExtGen)
+				stopDone <- tuningStopResult{gen: gen, err: err}
+			}()
 
-		waitFor(t, "stopForTuning enters in-flight transition", func() bool {
+			waitFor(t, "stopForTuning enters in-flight transition", func() bool {
+				backend.mu.Lock()
+				inFlight := backend.processGeneration == provGen+1 &&
+					backend.tuningStopGen == backend.processGeneration &&
+					backend.deliberateStop
+				backend.mu.Unlock()
+				return inFlight
+			})
+			if sigDelayMS == "0" {
+				// Deterministically exercise the already-reaped (!b.running)
+				// in-flight stopForTuning race seen on Windows and loaded CI.
+				waitFor(t, "provisional child reaped while delayed stopForTuning remains in flight", func() bool {
+					return !backend.Running()
+				})
+			}
+
+			retireCh := backend.quarantineProvisionalSpawn(provGen, entryExtGen)
+			if retireCh == nil {
+				stopCancel()
+				t.Fatalf("sigDelay=%s: expected quarantineProvisionalSpawn to claim in-flight provisional child", sigDelayMS)
+			}
+			if !backend.NeedsManagedRecovery() {
+				stopCancel()
+				t.Fatalf("sigDelay=%s: NeedsManagedRecovery must report true immediately while provisional child retires", sigDelayMS)
+			}
+
+			// Invoke EnsureManagedProcessReady concurrently while delayed exit keeps
+			// both stopForTuning and quarantine retire goroutines active.
+			readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			readyErr := backend.EnsureManagedProcessReady(readyCtx)
+			readyCancel()
+			if readyErr != nil {
+				stopCancel()
+				t.Fatalf("sigDelay=%s: EnsureManagedProcessReady racing in-flight stopForTuning + quarantine: %v", sigDelayMS, readyErr)
+			}
+
+			stopRes := <-stopDone
+			stopCancel()
+			if !errors.Is(stopRes.err, errOMLXGenerationChanged) {
+				t.Fatalf("sigDelay=%s: superseded stopForTuning err = %v, want errOMLXGenerationChanged", sigDelayMS, stopRes.err)
+			}
+			<-retireCh
+
 			backend.mu.Lock()
-			inFlight := backend.processGeneration == provGen+1 &&
-				backend.tuningStopGen == backend.processGeneration &&
-				backend.deliberateStop
+			deliberate := backend.deliberateStop
+			unexpected := backend.unexpectedExit
+			recoveryNeeded := backend.tuningRecoveryNeeded
+			running := backend.running
+			var cmdLine string
+			if backend.cmd != nil {
+				cmdLine = strings.Join(backend.cmd.Args, " ")
+			}
 			backend.mu.Unlock()
-			return inFlight
-		})
-
-		retireCh := backend.quarantineProvisionalSpawn(provGen, entryExtGen)
-		if retireCh == nil {
-			t.Fatal("expected quarantineProvisionalSpawn to claim in-flight provisional child")
-		}
-		if !backend.NeedsManagedRecovery() {
-			t.Fatal("NeedsManagedRecovery must report true immediately while provisional child retires")
-		}
-
-		// Invoke EnsureManagedProcessReady concurrently while delayed exit keeps
-		// both stopForTuning and quarantine retire goroutines active.
-		readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer readyCancel()
-		if err := backend.EnsureManagedProcessReady(readyCtx); err != nil {
-			t.Fatalf("EnsureManagedProcessReady racing in-flight stopForTuning + quarantine: %v", err)
-		}
-
-		stopRes := <-stopDone
-		if !errors.Is(stopRes.err, errOMLXGenerationChanged) {
-			t.Fatalf("superseded stopForTuning err = %v, want errOMLXGenerationChanged", stopRes.err)
-		}
-		<-retireCh
-
-		backend.mu.Lock()
-		deliberate := backend.deliberateStop
-		unexpected := backend.unexpectedExit
-		recoveryNeeded := backend.tuningRecoveryNeeded
-		running := backend.running
-		var cmdLine string
-		if backend.cmd != nil {
-			cmdLine = strings.Join(backend.cmd.Args, " ")
-		}
-		backend.mu.Unlock()
-		if deliberate || unexpected || recoveryNeeded || !running {
-			t.Fatalf("unexpected post-recovery lifecycle flags: running=%v deliberateStop=%v unexpectedExit=%v tuningRecoveryNeeded=%v",
-				running, deliberate, unexpected, recoveryNeeded)
-		}
-		if !strings.Contains(cmdLine, "--memory-guard-gb 12") {
-			t.Fatalf("recovered child cmd %q missing committed --memory-guard-gb 12", cmdLine)
-		}
-		if len(backend.TransientCrashModelIDs()) != 0 {
-			t.Fatalf("tuning quarantine falsely emitted transient crash IDs: %v", backend.TransientCrashModelIDs())
+			if deliberate || unexpected || recoveryNeeded || !running {
+				t.Fatalf("sigDelay=%s: unexpected post-recovery lifecycle flags: running=%v deliberateStop=%v unexpectedExit=%v tuningRecoveryNeeded=%v",
+					sigDelayMS, running, deliberate, unexpected, recoveryNeeded)
+			}
+			if !strings.Contains(cmdLine, "--memory-guard-gb 12") {
+				t.Fatalf("sigDelay=%s: recovered child cmd %q missing committed --memory-guard-gb 12", sigDelayMS, cmdLine)
+			}
+			if len(backend.TransientCrashModelIDs()) != 0 {
+				t.Fatalf("sigDelay=%s: tuning quarantine falsely emitted transient crash IDs: %v", sigDelayMS, backend.TransientCrashModelIDs())
+			}
 		}
 	})
 

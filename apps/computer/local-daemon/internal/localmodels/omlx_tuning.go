@@ -418,7 +418,7 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	replaceOverride bool,
 	ownerModel string,
 	updateOwner bool,
-) (OMLXTuningApplyResult, error) {
+) (applyOut OMLXTuningApplyResult, retErr error) {
 	if b == nil {
 		return OMLXTuningApplyResult{}, errors.New("omlx backend is nil")
 	}
@@ -437,11 +437,18 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	// (including the rollback-to-previous-config path below) so no
 	// automatic load races the process stop/start. Lock order:
 	// crashFence -> b.tuningMu -> b.restartMu -> b.mu.
-	releaseFence, fenceErr := b.acquireRestartFence(ctx, "runtime_restart_tuning")
+	fenceCtx, cancelFenceCtx := context.WithCancel(ctx)
+	defer cancelFenceCtx()
+	releaseFence, fenceErr := b.acquireRestartFence(fenceCtx, "runtime_restart_tuning")
 	if fenceErr != nil {
 		return OMLXTuningApplyResult{}, fenceErr
 	}
-	defer releaseFence()
+	defer func() {
+		if retErr != nil {
+			cancelFenceCtx()
+		}
+		releaseFence()
+	}()
 
 	if err := b.tuningMu.LockContext(ctx); err != nil {
 		return OMLXTuningApplyResult{}, err
@@ -731,7 +738,7 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoadWithToken(
 	preset *ModelPreset,
 	allowRestart bool,
 	opts OMLXRestartTuningOptions,
-) (OMLXTuningApplyResult, error) {
+) (applyOut OMLXTuningApplyResult, retErr error) {
 	if b == nil || !b.IsManaged() {
 		return OMLXTuningApplyResult{}, nil
 	}
@@ -873,11 +880,18 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoadWithToken(
 	}
 	restartCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	releaseFence, fenceErr := b.acquireRestartFence(restartCtx, "runtime_restart_tuning")
+	fenceCtx, cancelFenceCtx := context.WithCancel(restartCtx)
+	defer cancelFenceCtx()
+	releaseFence, fenceErr := b.acquireRestartFence(fenceCtx, "runtime_restart_tuning")
 	if fenceErr != nil {
 		return OMLXTuningApplyResult{}, fenceErr
 	}
-	defer releaseFence()
+	defer func() {
+		if retErr != nil {
+			cancelFenceCtx()
+		}
+		releaseFence()
+	}()
 
 	if err := b.tuningMu.LockContext(restartCtx); err != nil {
 		return OMLXTuningApplyResult{}, err
@@ -909,7 +923,7 @@ func (b *OMLXBackend) RollbackTuningTx(
 	baseEnv map[string]string,
 	tx *OMLXTuningTx,
 	opts OMLXRestartTuningOptions,
-) (rolledBack bool, err error) {
+) (rolledBack bool, retErr error) {
 	if b == nil || !b.IsManaged() || tx == nil || !tx.HasMutation() {
 		return false, nil
 	}
@@ -1011,11 +1025,18 @@ func (b *OMLXBackend) RollbackTuningTx(
 	b.mu.Unlock()
 	b.tuningMu.Unlock()
 
-	releaseFence, fenceErr := b.acquireRestartFence(rbExecCtx, "runtime_restart_tuning")
+	fenceCtx, cancelFenceCtx := context.WithCancel(rbExecCtx)
+	defer cancelFenceCtx()
+	releaseFence, fenceErr := b.acquireRestartFence(fenceCtx, "runtime_restart_tuning")
 	if fenceErr != nil {
 		return false, fenceErr
 	}
-	defer releaseFence()
+	defer func() {
+		if retErr != nil {
+			cancelFenceCtx()
+		}
+		releaseFence()
+	}()
 
 	if err := b.tuningMu.LockContext(rbExecCtx); err != nil {
 		return false, err

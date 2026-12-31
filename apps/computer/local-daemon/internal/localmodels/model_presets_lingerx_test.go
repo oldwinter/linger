@@ -791,6 +791,12 @@ func TestLibraryLoadFailsClosedWhenPresetApplyFails(t *testing.T) {
 	var loadPOSTCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.URL.Path == "/admin/api/activity":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"active_requests":0}`))
 		case r.URL.Path == "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-8b-4bit"}]}`))
@@ -811,8 +817,10 @@ func TestLibraryLoadFailsClosedWhenPresetApplyFails(t *testing.T) {
 	defer srv.Close()
 
 	backend, err := NewOMLXBackend(OMLXConfig{
-		BinaryPath:            "/usr/local/bin/omlx",
-		BaseURL:               srv.URL,
+		BinaryPath:            filepath.Join(stateDir, "missing-omlx"),
+		Host:                  "127.0.0.1",
+		Port:                  freeLoopbackPort(t),
+		HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 		TotalMemoryBytes:      24 << 30,
 		MemoryGuardGB:         15,
 		HotCacheMaxSize:       "1GB",
