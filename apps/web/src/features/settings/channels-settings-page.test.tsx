@@ -880,4 +880,65 @@ describe("ChannelsSettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify" }));
     await waitFor(() => expect(verifyPostCount).toBe(2));
   });
+
+  it("survives malformed channels and local-computers payloads without crashing", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: [null, 123, "wechat", "telegram"],
+          plugins: [
+            null,
+            {
+              id: "wechat",
+              name: "WeChat",
+              capabilities: "text",
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [
+            {},
+            {
+              id: "imc_tg_bad_user",
+              provider: "telegram",
+              enabled: true,
+              bot_username: 12345,
+              runtime_status: "connected",
+            },
+          ],
+        },
+      })),
+    };
+
+    const view1 = renderPage(api, "/t/ten-malformed/settings/channels", [
+      null as never,
+      {
+        computer_id: "comp_1",
+        status: "online",
+        local_plugins: [null],
+      },
+    ]);
+
+    expect(
+      await screen.findByRole("switch", { name: "Use Telegram" }),
+    ).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Use WeChat" })).toBeVisible();
+    view1.unmount();
+
+    const nonArrayPluginsApi = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: {},
+          bindings: [{}],
+        },
+      })),
+    };
+    renderPage(nonArrayPluginsApi, "/t/ten-malformed/settings/channels");
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+  });
 });

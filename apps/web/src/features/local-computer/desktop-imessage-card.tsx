@@ -675,6 +675,7 @@ function IMessageSenders({
   const t = useT();
   const account = status.iMessageAccount;
   const canPair = Boolean(account) && isIMessageSetUp(status);
+  const removeInFlightRef = useRef(false);
   const [addOpen, setAddOpen] = useState(false);
   if (addOpen && !status.enabled) {
     setAddOpen(false);
@@ -718,11 +719,17 @@ function IMessageSenders({
                 aria-label={t(m.removeHandle, { handle })}
                 data-voice-risk="never"
                 disabled={imessage.pending}
-                onClick={() =>
-                  void imessage.set({
-                    handles: status.handles.filter((item) => item !== handle),
-                  })
-                }
+                onClick={() => {
+                  if (imessage.pending || removeInFlightRef.current) return;
+                  removeInFlightRef.current = true;
+                  void imessage
+                    .set({
+                      handles: status.handles.filter((item) => item !== handle),
+                    })
+                    .finally(() => {
+                      removeInFlightRef.current = false;
+                    });
+                }}
                 size="compactIcon"
                 tone="ghost"
               >
@@ -780,6 +787,7 @@ function IMessageAddHandleDialog({
   const [draft, setDraft] = useState("");
   const hasDraft = Boolean(draft.trim());
   const mountedRef = useRef(true);
+  const submitInFlightRef = useRef(false);
   const clearErrorRef = useRef(imessage.clearError);
   useEffect(() => {
     clearErrorRef.current = imessage.clearError;
@@ -789,6 +797,7 @@ function IMessageAddHandleDialog({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      submitInFlightRef.current = false;
       clearErrorRef.current();
     };
   }, []);
@@ -800,12 +809,17 @@ function IMessageAddHandleDialog({
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    if (!hasDraft || imessage.pending) return;
-    if (
-      (await imessage.set({ handles: [...handles, draft] })) &&
-      mountedRef.current
-    ) {
-      handleClose();
+    if (!hasDraft || imessage.pending || submitInFlightRef.current) return;
+    submitInFlightRef.current = true;
+    try {
+      if (
+        (await imessage.set({ handles: [...handles, draft] })) &&
+        mountedRef.current
+      ) {
+        handleClose();
+      }
+    } finally {
+      submitInFlightRef.current = false;
     }
   }
 
