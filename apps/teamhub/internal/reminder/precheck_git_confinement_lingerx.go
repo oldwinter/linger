@@ -139,19 +139,27 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 			if isBannedReadOnlyGitFlag(subcommand, arg) {
 				return parsedReadOnlyGitInvocation{}, false
 			}
-			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
-				prevBareFlag = ""
-				if isGitPathValueFlag(name) {
-					if eqVal != "" {
-						if !validateGitPathOperandLexical(eqVal) {
+			if strings.HasPrefix(arg, "--") {
+				if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
+					prevBareFlag = ""
+					if isGitPathValueFlag(name) {
+						if eqVal != "" {
+							if !validateGitPathOperandLexical(eqVal) {
+								return parsedReadOnlyGitInvocation{}, false
+							}
+							inv.flagPathArgs = append(inv.flagPathArgs, eqVal)
+						}
+					} else if subcommand == "grep" {
+						setsPattern, recognized := parseGitGrepEqLongFlag(name)
+						if !recognized {
 							return parsedReadOnlyGitInvocation{}, false
 						}
-						inv.flagPathArgs = append(inv.flagPathArgs, eqVal)
+						if setsPattern {
+							grepHasExplicitPattern = true
+						}
 					}
-				} else if subcommand == "grep" && isGitLongFlagPrefix("--regexp", name, 5) {
-					grepHasExplicitPattern = true
+					continue
 				}
-				continue
 			}
 			if isGitSeparatePathValueFlag(arg) {
 				prevBareFlag = ""
@@ -173,7 +181,10 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 				}
 			}
 			if subcommand == "grep" {
-				hasPattern, needsNext := parseGitGrepOption(arg)
+				hasPattern, needsNext, recognized := parseGitGrepOption(arg)
+				if !recognized {
+					return parsedReadOnlyGitInvocation{}, false
+				}
 				if hasPattern {
 					grepHasExplicitPattern = true
 				}
@@ -849,34 +860,6 @@ func gitProtectedExcludePathspecs() []string {
 		)
 	}
 	return excludes
-}
-
-func isInvalidGitDotRangeEnds(arg, left, right string) bool {
-	trimmedArg := strings.TrimSpace(arg)
-	trimmedLeft := strings.TrimSpace(left)
-	trimmedRight := strings.TrimSpace(right)
-	return (trimmedLeft == "" && trimmedRight == "") ||
-		strings.HasPrefix(trimmedArg, "-") ||
-		strings.HasPrefix(trimmedLeft, "-") ||
-		strings.HasPrefix(trimmedRight, "-") ||
-		strings.HasPrefix(strings.TrimPrefix(trimmedLeft, "^"), "-") ||
-		strings.HasPrefix(strings.TrimPrefix(trimmedRight, "^"), "-")
-}
-
-func gitCatFileObjectOperand(inv parsedReadOnlyGitInvocation) (string, bool) {
-	if len(inv.positionalArgs) == 1 {
-		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[0]); !isRevPath {
-			return "", false
-		}
-		return inv.positionalArgs[0], true
-	}
-	if len(inv.positionalArgs) == 2 && inv.positionalArgs[0] == "blob" {
-		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[1]); !isRevPath {
-			return "", false
-		}
-		return inv.positionalArgs[1], true
-	}
-	return "", false
 }
 
 func withGitCeilingEnv(procVars []string, resolvedRoot string) []string {

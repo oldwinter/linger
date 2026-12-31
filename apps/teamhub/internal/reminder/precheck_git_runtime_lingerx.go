@@ -740,9 +740,11 @@ func verifyConfinedGitObjectOperands(
 			}
 		}
 		allConfirmedBlobs := len(inv.preDoubleDashArgs) > 0 &&
+			!inv.hasDoubleDash &&
 			len(inv.preDoubleDashArgs) == len(inv.positionalArgs) &&
 			(inv.subcommand == "show" || len(inv.preDoubleDashArgs) == 2) &&
-			(inv.subcommand != "show" || len(inv.lineRangeSpecs) == 0)
+			(inv.subcommand != "show" || len(inv.lineRangeSpecs) == 0) &&
+			gitSubArgsAllowConfirmedBlobOperandsOnly(inv.subcommand, inv.subArgs)
 
 		for _, arg := range inv.preDoubleDashArgs {
 			rev, pathPart, isIndexStage, isRevPath := splitGitRevPathSpec(arg)
