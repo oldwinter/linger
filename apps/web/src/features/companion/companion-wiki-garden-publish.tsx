@@ -1,4 +1,5 @@
 import {
+  Alert02Icon,
   CheckmarkCircle02Icon,
   CloudUploadIcon,
   Copy01Icon,
@@ -16,6 +17,13 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { wikiLivingMessages as m } from "@/features/wiki/wiki-living.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import {
+  isRejectedUrlInput,
+  normalizeSecretFindings,
+  sanitizeCompanionPublicUrl,
+} from "@/lib/garden-payload-guards";
+
+import { companionGardenUrlMessages as urlM } from "./companion-garden-url.messages";
 
 import {
   companionRootQueryKey,
@@ -140,14 +148,26 @@ export function useCompanionWikiGardenPublish({
       setErrorMessage(null);
       if (outcome.blocked) {
         setPublished(null);
+        const safeFindings = normalizeSecretFindings(
+          outcome.response?.findings,
+        );
         onBlocked({
           blocked: true,
-          code: outcome.response.code,
-          findings: outcome.response.findings.map((finding) => ({
+          code:
+            typeof outcome.response?.code === "string"
+              ? outcome.response.code
+              : "GARDEN_SECRET_SCAN_BLOCKED",
+          findings: safeFindings.map((finding) => ({
             ...finding,
-            severity: finding.severity === "critical" ? "critical" : "high",
+            severity:
+              finding.severity.trim().toLowerCase() === "critical"
+                ? "critical"
+                : "high",
           })),
-          message: outcome.response.message,
+          message:
+            typeof outcome.response?.message === "string"
+              ? outcome.response.message
+              : t(m.gardenCompanionPublishFailed),
         });
         return;
       }
@@ -162,11 +182,12 @@ export function useCompanionWikiGardenPublish({
     },
   });
 
-  const copyUrl = async (url: string | undefined) => {
-    if (!url) return;
+  const copyUrl = async (url: unknown) => {
+    const safeUrl = sanitizeCompanionPublicUrl(url);
+    if (!safeUrl) return;
     window.clearTimeout(copyTimerRef.current);
     try {
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(safeUrl);
       setCopyState("copied");
     } catch {
       setCopyState("failed");
@@ -206,6 +227,12 @@ export function CompanionWikiGardenPublishBanner({
 }) {
   const { copyState, copyUrl: onCopyUrl, errorMessage, published } = state;
   const t = useT();
+  const safePublicUrl = published
+    ? sanitizeCompanionPublicUrl(published.public_url)
+    : null;
+  const hasRejectedPublicUrl = published
+    ? isRejectedUrlInput(published.public_url, safePublicUrl)
+    : false;
   return (
     <>
       {published ? (
@@ -223,28 +250,30 @@ export function CompanionWikiGardenPublishBanner({
             <p className="font-semibold">
               {t(m.gardenCompanionPublishedTitle)}
             </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                className="h-auto min-h-11 sm:min-h-8"
-                onClick={() => void onCopyUrl(published.public_url)}
-                size="compact"
-                tone="secondary"
-              >
-                <Icon
-                  icon={
-                    copyState === "copied" ? CheckmarkCircle02Icon : Copy01Icon
-                  }
-                  size={13}
-                />
-                <span>
-                  {copyState === "copied"
-                    ? t(m.gardenCompanionCopiedLink)
-                    : copyState === "failed"
-                      ? t(m.gardenCopyFailed)
-                      : t(m.gardenCompanionCopyLink)}
-                </span>
-              </Button>
-              {published.public_url ? (
+            {safePublicUrl ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  className="h-auto min-h-11 sm:min-h-8"
+                  onClick={() => void onCopyUrl(safePublicUrl)}
+                  size="compact"
+                  tone="secondary"
+                >
+                  <Icon
+                    icon={
+                      copyState === "copied"
+                        ? CheckmarkCircle02Icon
+                        : Copy01Icon
+                    }
+                    size={13}
+                  />
+                  <span>
+                    {copyState === "copied"
+                      ? t(m.gardenCompanionCopiedLink)
+                      : copyState === "failed"
+                        ? t(m.gardenCopyFailed)
+                        : t(m.gardenCompanionCopyLink)}
+                  </span>
+                </Button>
                 <a
                   className={cn(
                     "inline-flex min-h-11 items-center gap-1 rounded-md border",
@@ -252,26 +281,45 @@ export function CompanionWikiGardenPublishBanner({
                     "text-app-ink hover:bg-app-hover sm:min-h-8",
                     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   )}
-                  href={published.public_url}
+                  href={safePublicUrl}
                   rel="noopener noreferrer"
                   target="_blank"
                 >
                   <Icon icon={LinkSquare02Icon} size={13} />
                   <span>{t(m.gardenCompanionOpenLink)}</span>
                 </a>
-              ) : null}
-            </div>
+              </div>
+            ) : null}
           </div>
-          <p className="mt-1 opacity-90">{t(m.gardenCompanionPublishedHint)}</p>
-          {published.public_url ? (
+          {safePublicUrl ? (
+            <p className="mt-1 opacity-90">
+              {t(m.gardenCompanionPublishedHint)}
+            </p>
+          ) : null}
+          {safePublicUrl ? (
             <code
               className={cn(
                 "mt-2 block overflow-x-auto rounded border border-current/20",
                 "bg-app-surface px-2.5 py-1.5 font-mono text-[11px] text-app-ink",
               )}
             >
-              {published.public_url}
+              {safePublicUrl}
             </code>
+          ) : null}
+          {hasRejectedPublicUrl ? (
+            <div
+              className={cn(
+                "mt-2 flex items-start gap-2 rounded-md border px-2.5 py-2",
+                "border-[var(--app-status-danger-border)]",
+                "bg-[var(--app-status-danger-surface)]",
+                "text-[var(--app-status-danger-text)]",
+              )}
+              data-testid="garden-companion-unsafe-url-notice"
+              role="alert"
+            >
+              <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
+              <span>{t(urlM.unsafePublicUrlNotice)}</span>
+            </div>
           ) : null}
           <div className="mt-2">
             <CompanionManageLink

@@ -1092,16 +1092,22 @@ describe("WikiGardenExportDialog", () => {
     }
   });
 
-  it("blocks unsafe share_path payloads from rendering anchor links or copyable URLs", async () => {
-    const unsafePayloads = [
+  it("blocks unsafe share_path payloads including cross-origin https, WHATWG authority forms, and non-string objects", async () => {
+    const unsafePayloads: readonly unknown[] = [
       "data:text/html,<script>alert(1)</script>",
       "javascript:alert(1)",
       "file:///etc/passwd",
       "//evil.example/phish",
       "/\\evil.example",
       "http://evil.example/snap",
+      "https://evil.example/phish",
+      "https:///@evil.example/phish",
+      "https:evil.example/phish",
+      "https:/evil.example/phish",
+      "https:///evil.example/phish",
       "https://user:pass@example.com/snap",
       "/garden/s/control\nchar",
+      { nested: 1 },
     ];
 
     for (const payload of unsafePayloads) {
@@ -1179,13 +1185,15 @@ describe("WikiGardenExportDialog", () => {
       const dialog = screen.getByRole("dialog");
       expect(dialog.querySelector("a[href]")).toBeNull();
       expect(dialog.querySelector("code")).toBeNull();
-      expect(dialog.textContent).not.toContain(payload);
+      if (typeof payload === "string") {
+        expect(dialog.textContent).not.toContain(payload);
+      }
 
       rendered.unmount();
     }
   });
 
-  it("renders valid relative and https share_path URLs with safe anchor attributes", async () => {
+  it("renders valid same-origin relative share_path URLs with safe anchor attributes", async () => {
     const cases = [
       {
         sharePath: "/garden/s/snap-demo-01",
@@ -1193,9 +1201,9 @@ describe("WikiGardenExportDialog", () => {
         expectedCodeSuffix: "/garden/s/snap-demo-01",
       },
       {
-        sharePath: "https://garden.example.com/s/snap-demo-02",
-        expectedHref: "https://garden.example.com/s/snap-demo-02",
-        expectedCodeSuffix: "https://garden.example.com/s/snap-demo-02",
+        sharePath: "/s/garden/snap-demo-02?view=full#top",
+        expectedHref: "/s/garden/snap-demo-02?view=full#top",
+        expectedCodeSuffix: "/s/garden/snap-demo-02?view=full#top",
       },
     ];
 
@@ -1279,6 +1287,203 @@ describe("WikiGardenExportDialog", () => {
 
       rendered.unmount();
     }
+  });
+
+  it("sanitizes hosted Companion public_url in banner and survives object-typed public_url (#3496)", async () => {
+    const unsafeUrls: readonly unknown[] = [
+      "data:text/html,<script>alert(1)</script>",
+      "javascript:alert(1)",
+      "https:///@evil.example/phish",
+      "https:evil.example/phish",
+      "http://evil.example/phish",
+      "//evil.example/phish",
+      "/\\evil.example/phish",
+      { nested: 1 },
+    ];
+
+    for (const unsafeUrl of unsafeUrls) {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+        () => ({
+          items: [
+            {
+              page_key: "topics/architecture.md",
+              document_id: "doc_arch_1",
+              slug: "architecture",
+              title: "Architecture Notes",
+              collection: "topics",
+              eligible: true,
+              publish_approved: true,
+              frontmatter_publish: false,
+              allowlisted: true,
+              updated_at: "2026-12-30T08:00:00Z",
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+        () => ({ items: [] }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/companion/gardens/publish",
+        () => ({
+          slug: "qa-garden",
+          title: "QA Garden",
+          local_only: false,
+          public_url: unsafeUrl,
+          page_count: 1,
+          bundle_sha256: "a".repeat(64),
+          csp_policy: "default-src 'none'",
+          published_at: "2026-12-30T12:00:00Z",
+          files: [],
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const rendered = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiGardenExportDialog
+              initialSection="snapshots"
+              onClose={vi.fn()}
+              tenantId="tenant_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText("Pages included in next snapshot (1)");
+      fireEvent.click(
+        screen.getByRole("button", { name: "Publish hosted to Companion" }),
+      );
+      const banner = await screen.findByTestId(
+        "garden-companion-published-banner",
+      );
+
+      expect(
+        screen.queryByRole("link", { name: "Open hosted Garden" }),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Copy hosted URL" }),
+      ).toBeNull();
+      expect(banner.querySelector("code")).toBeNull();
+      expect(
+        screen.getByTestId("garden-companion-unsafe-url-notice"),
+      ).toHaveTextContent(
+        "Hosted Garden link hidden: the server returned an unsupported or unsafe URL format.",
+      );
+
+      rendered.unmount();
+    }
+  });
+
+  it("renders alert card cleanly on malformed HTTP 422 findings and malformed HTTP 200 redactions (#3496)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-export",
+      () => ({
+        blocked: false,
+        pages: [
+          {
+            document_id: "document_wiki_1",
+            page_key: "topics/hybrid-search.md",
+            slug: "hybrid-search",
+            title: "Hybrid Search ADR",
+            collection: "topics",
+            updated_at: "2026-12-30T12:00:00Z",
+            original_markdown: "# ADR\n",
+            sanitized_markdown: "# ADR\n",
+            redactions: [
+              null,
+              "bad",
+              { kind: null, description: { nested: 1 }, count: "bad" },
+              { kind: 123, description: null, count: 2 },
+              {
+                kind: "personal_emails",
+                description: "Emails",
+                count: 1,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({
+        items: [
+          {
+            page_key: "topics/hybrid-search.md",
+            document_id: "doc_topic_1",
+            slug: "hybrid-search",
+            title: "Hybrid Search ADR",
+            collection: "topics",
+            eligible: true,
+            publish_approved: true,
+            frontmatter_publish: false,
+            allowlisted: true,
+            updated_at: "2026-12-30T08:00:00Z",
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      () => ({ items: [] }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      () =>
+        new Response(
+          JSON.stringify({
+            blocked: true,
+            code: "SECRET_SCAN_BLOCKED",
+            message: "Blocked",
+            findings: [
+              null,
+              { rule: 999, severity: 888, masked_location: 777 },
+              {
+                file: { nested: 1 },
+                rule: { nested: 2 },
+                severity: null,
+                masked_location: { nested: 3 },
+              },
+            ],
+          }),
+          {
+            status: 422,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    renderDialog(runtime);
+    await screen.findByText("Secret scan passed");
+    expect(screen.getByText("123 (2)")).toBeVisible();
+    expect(
+      screen.getByText("Redacted personal email addresses (1)"),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Public snapshots" }));
+    await screen.findByText("Pages included in next snapshot (1)");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Publish immutable snapshot" }),
+    );
+    await screen.findByText("Export blocked: potential secrets detected");
+    expect(screen.getByText("777")).toBeVisible();
+    expect(screen.getByText(/888 \u00b7 999/)).toBeVisible();
+    expect(screen.getByText("redacted")).toBeVisible();
   });
 
   it("renders allowlist and snapshots cleanly when approvals omit collection or include malformed entries", async () => {

@@ -14,6 +14,7 @@ import {
   SettingsStatusBadge,
 } from "@/features/settings/settings-ui";
 import { cn } from "@/lib/cn";
+import { normalizeSecretFindings } from "@/lib/garden-payload-guards";
 
 import type { CompanionSecretBlockedResponse } from "./companion-queries";
 
@@ -33,6 +34,7 @@ export function CompanionSecretBlockedCard({
   summary: string;
   title: string;
 }) {
+  const findings = normalizeSecretFindings(blocked?.findings);
   return (
     <div
       className={cn(
@@ -48,25 +50,27 @@ export function CompanionSecretBlockedCard({
         <div className="min-w-0 flex-1 space-y-1.5">
           <p className="font-semibold">{title}</p>
           <p className="opacity-90">{summary}</p>
-          <ul className="space-y-1">
-            {blocked.findings.map((finding) => (
-              <li
-                className={cn(
-                  "flex flex-wrap items-center justify-between gap-2",
-                  "rounded-md border border-border bg-card",
-                  "px-2.5 py-1.5 font-mono text-[11px] text-foreground",
-                )}
-                key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
-              >
-                <span className="[overflow-wrap:anywhere]">
-                  {finding.masked_location}
-                </span>
-                <span className="text-muted-foreground">
-                  {finding.severity} · {finding.rule}
-                </span>
-              </li>
-            ))}
-          </ul>
+          {findings.length > 0 ? (
+            <ul className="space-y-1">
+              {findings.map((finding, index) => (
+                <li
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2",
+                    "rounded-md border border-border bg-card",
+                    "px-2.5 py-1.5 font-mono text-[11px] text-foreground",
+                  )}
+                  key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}:${index}`}
+                >
+                  <span className="[overflow-wrap:anywhere]">
+                    {finding.masked_location}
+                  </span>
+                  <span className="text-muted-foreground">
+                    {finding.severity} &middot; {finding.rule}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       </div>
     </div>

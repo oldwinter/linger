@@ -9,6 +9,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { isRejectedUrlInput } from "@/lib/garden-payload-guards";
 
 import { wikiLivingMessages as m } from "./wiki-living.messages";
 import { buildAbsoluteShareUrl, sanitizeWikiSharePath } from "./wiki-share-url";
@@ -38,10 +39,10 @@ export function WikiGardenSnapshotBanner({
   const t = useT();
   const safeHref = sanitizeWikiSharePath(snapshot.share_path);
   const safeAbsoluteUrl = buildAbsoluteShareUrl(snapshot.share_path);
-  const hasRejectedSharePath =
-    !safeHref &&
-    typeof snapshot.share_path === "string" &&
-    snapshot.share_path.trim().length > 0;
+  const hasRejectedSharePath = isRejectedUrlInput(
+    snapshot.share_path,
+    safeHref,
+  );
 
   return (
     <div

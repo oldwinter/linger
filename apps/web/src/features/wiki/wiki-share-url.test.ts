@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  formatMaskedLocation,
+  lookupMessage,
+  normalizeFindingFileKey,
+  REDACTION_KIND_MESSAGES,
+} from "./wiki-garden-format";
+import {
   buildAbsoluteShareUrl,
   normalizeWikiGardenPublishApprovals,
   normalizeWikiGardenSnapshots,
@@ -20,16 +26,14 @@ describe("sanitizeWikiSharePath", () => {
     ).toBe("/s/garden/token_abc?view=full#top");
   });
 
-  it("accepts credential-free https URLs", () => {
-    expect(sanitizeWikiSharePath("https://garden.example.com/s/snap-01")).toBe(
-      "https://garden.example.com/s/snap-01",
-    );
-    expect(
-      sanitizeWikiSharePath("https://garden.example.com:8443/s/1?a=1#frag"),
-    ).toBe("https://garden.example.com:8443/s/1?a=1#frag");
-  });
-
   it.each([
+    ["cross-origin https URL", "https://evil.example/phish"],
+    ["arbitrary external https URL", "https://garden.example.com/s/snap-01"],
+    ["WHATWG scheme without slashes", "https:evil.example/phish"],
+    ["WHATWG single-slash authority", "https:/evil.example/phish"],
+    ["WHATWG triple-slash authority", "https:///evil.example/phish"],
+    ["WHATWG triple-slash with @", "https:///@evil.example/phish"],
+    ["WHATWG scheme with @", "https:@evil.example/phish"],
     ["data URI", "data:text/html,<script>alert(1)</script>"],
     ["javascript URI", "javascript:alert(1)"],
     ["trimmed javascript URI", "   javascript:alert(1)   "],
@@ -63,7 +67,7 @@ describe("sanitizeWikiSharePath", () => {
     expect(sanitizeWikiSharePath(undefined)).toBeNull();
     expect(sanitizeWikiSharePath(null)).toBeNull();
     expect(sanitizeWikiSharePath(42)).toBeNull();
-    expect(sanitizeWikiSharePath({})).toBeNull();
+    expect(sanitizeWikiSharePath({ nested: 1 })).toBeNull();
   });
 });
 
@@ -74,13 +78,25 @@ describe("buildAbsoluteShareUrl", () => {
     ).toBe("http://127.0.0.1:4179/garden/s/snap-demo-01");
   });
 
-  it("preserves validated https URLs directly", () => {
+  it("rejects cross-origin https and WHATWG authority URLs", () => {
     expect(
       buildAbsoluteShareUrl(
-        "https://garden.example.com/s/snap-01",
+        "https://evil.example/phish",
         "http://127.0.0.1:4179",
       ),
-    ).toBe("https://garden.example.com/s/snap-01");
+    ).toBeNull();
+    expect(
+      buildAbsoluteShareUrl(
+        "https:///@evil.example/phish",
+        "http://127.0.0.1:4179",
+      ),
+    ).toBeNull();
+    expect(
+      buildAbsoluteShareUrl(
+        "https:evil.example/phish",
+        "http://127.0.0.1:4179",
+      ),
+    ).toBeNull();
   });
 
   it("returns null for unsafe share paths instead of concatenating origin + raw", () => {
@@ -104,6 +120,21 @@ describe("buildAbsoluteShareUrl", () => {
     ).toBeNull();
     expect(buildAbsoluteShareUrl("/garden/s/snap-demo-01", "null")).toBeNull();
     expect(buildAbsoluteShareUrl("/garden/s/snap-demo-01", "")).toBeNull();
+  });
+});
+
+describe("wiki-garden-format defensive guards", () => {
+  it("handles non-string inputs without throwing", () => {
+    expect(lookupMessage(REDACTION_KIND_MESSAGES, null)).toBeNull();
+    expect(lookupMessage(REDACTION_KIND_MESSAGES, undefined)).toBeNull();
+    expect(lookupMessage(REDACTION_KIND_MESSAGES, 999)).toBeNull();
+    expect(lookupMessage(REDACTION_KIND_MESSAGES, { nested: 1 })).toBeNull();
+    const t = ((msg: { source: string }) => msg.source) as never;
+    expect(formatMaskedLocation(null, t)).toBe("");
+    expect(formatMaskedLocation(777, t)).toBe("");
+    expect(formatMaskedLocation({ nested: 1 }, t)).toBe("");
+    expect(normalizeFindingFileKey(null)).toBe("");
+    expect(normalizeFindingFileKey({ nested: 1 })).toBe("");
   });
 });
 

@@ -47,19 +47,21 @@ export const SECRET_RULE_MESSAGES = {
 
 export function lookupMessage<T extends Record<string, unknown>>(
   table: T,
-  key: string,
+  key: unknown,
 ): T[keyof T] | null {
+  if (typeof key !== "string") return null;
   const normalized = key.trim().toLowerCase();
   return Object.hasOwn(table, normalized) ? table[normalized as keyof T] : null;
 }
 
-export function formatMaskedLocation(raw: string, t: Translate): string {
+export function formatMaskedLocation(raw: unknown, t: Translate): string {
+  if (typeof raw !== "string") return "";
   return raw.replace(/\[redacted (\d+) chars\]/giu, (_, count: string) =>
     t(m.gardenMaskedChars, { count }),
   );
 }
 
-export function normalizeFindingFileKey(raw: string | undefined): string {
+export function normalizeFindingFileKey(raw: unknown): string {
   if (typeof raw !== "string") return "";
   return raw
     .trim()
