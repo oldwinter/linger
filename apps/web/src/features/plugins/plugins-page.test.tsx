@@ -1245,3 +1245,278 @@ it("keeps a finished import and a confirmed execution switch when the list is be
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   }
 });
+
+describe("PluginsPage hardening (P1-05, P1-06, P1-07)", () => {
+  afterEach(() => {
+    cleanup();
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
+
+  it("renders list and details safely when local_plugins contains null entries and null array fields (P1-05)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          status: "online",
+          local_plugins: [
+            null as never,
+            {
+              id: "dsh",
+              name: "Malformed Plugin",
+              source: "local",
+              enabled: false,
+              installed: true,
+              status: "authentication_required",
+              capabilities: ["runtime", null as never],
+              allowed_env: null as never,
+              configured_env_keys: null as never,
+              models: null as never,
+              channels: [null as never],
+              connectors: [null as never],
+              skills: [null as never],
+            },
+          ],
+        },
+      ],
+    }));
+
+    renderPlugins(fixture);
+    const link = await screen.findByRole("link", { name: "Malformed Plugin" });
+    expect(link).toBeVisible();
+    fireEvent.click(link);
+    expect(
+      await screen.findByRole("heading", { name: "Malformed Plugin" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Uninstall Malformed Plugin" }),
+    ).toBeEnabled();
+  });
+
+  it("synchronously locks same-frame double-clicks across toggle, policy, connector actions, and uninstall (P1-06)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const computerId = items[0]!.computer_id;
+    let dshPlugin: TeamHubLocalComputerPlugin = {
+      ...readyDshHarness,
+      id: "dsh",
+      name: "DSH Runtime",
+      enabled: true,
+      allowed_env: [],
+      configured_env_keys: [],
+      capabilities: ["runtime", "skill"],
+    };
+    const connPlugin: TeamHubLocalComputerPlugin = {
+      id: "conn-plugin",
+      name: "Conn Plugin",
+      fingerprint: "f".repeat(64),
+      source: "local",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      capabilities: ["connector"],
+      allowed_env: [],
+      configured_env_keys: [],
+      models: [],
+      connectors: [
+        {
+          id: "remote-mcp",
+          name: "Remote MCP",
+          transport: "http",
+          status: "ready",
+          tool_count: 3,
+          authorization: "ready",
+          has_saved_grant: true,
+        },
+      ],
+    };
+    let allowUnverified = false;
+    const calls: Array<{ pluginId: string; body: Record<string, unknown> }> =
+      [];
+    const gate: { release?: () => void } = {};
+
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          status: "online",
+          allow_unverified_plugins: allowUnverified,
+          local_plugins: [dshPlugin, connPlugin],
+        },
+      ],
+    }));
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      async ({ params, request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const pluginId = params.pluginId ?? "";
+        calls.push({ pluginId, body });
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        if (pluginId === "local-policy") {
+          allowUnverified = Boolean(body.allow_unverified);
+          return {
+            computer_id: computerId,
+            viewer_is_owner: true,
+            online: true,
+            allow_unverified: allowUnverified,
+            plugin: { ...dshPlugin, id: "local-policy" },
+          };
+        }
+        if (pluginId === "dsh" && typeof body.enabled === "boolean") {
+          dshPlugin = { ...dshPlugin, enabled: body.enabled };
+          return {
+            computer_id: computerId,
+            viewer_is_owner: true,
+            online: true,
+            plugin: dshPlugin,
+          };
+        }
+        return {
+          computer_id: computerId,
+          viewer_is_owner: true,
+          online: true,
+          plugin: pluginId === "conn-plugin" ? connPlugin : dshPlugin,
+        };
+      },
+    );
+
+    renderPlugins(fixture);
+
+    // 1. Enable/disable toggle double-click -> strictly 1x POST
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable DSH Runtime",
+    });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    gate.release?.();
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    // 2. Allow unverified policy switch double-click -> strictly 1x POST
+    const policySwitch = screen.getByRole("switch", {
+      name: "Allow unverified local plugins",
+    });
+    fireEvent.click(policySwitch);
+    fireEvent.click(policySwitch);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]?.pluginId).toBe("local-policy");
+    gate.release?.();
+    await waitFor(() => expect(policySwitch).toBeEnabled());
+
+    // 3. Connector Sign in again & Disconnect double-clicks -> strictly 1x POST each
+    fireEvent.click(screen.getByRole("link", { name: "Conn Plugin" }));
+    const signInAgain = await screen.findByRole("button", {
+      name: "Sign in again",
+    });
+    fireEvent.click(signInAgain);
+    fireEvent.click(signInAgain);
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]).toEqual({
+      pluginId: "conn-plugin",
+      body: {
+        authorize_connector: "remote-mcp",
+        fingerprint: connPlugin.fingerprint,
+      },
+    });
+    gate.release?.();
+    await waitFor(() => expect(signInAgain).toBeEnabled());
+
+    const disconnectBtn = screen.getByRole("button", {
+      name: "Disconnect on this Computer",
+    });
+    fireEvent.click(disconnectBtn);
+    fireEvent.click(disconnectBtn);
+    await waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3]).toEqual({
+      pluginId: "conn-plugin",
+      body: {
+        disconnect_connector: "remote-mcp",
+        fingerprint: connPlugin.fingerprint,
+      },
+    });
+    gate.release?.();
+    await waitFor(() => expect(disconnectBtn).toBeEnabled());
+
+    // 4. Uninstall confirmation double-click -> strictly 1x POST
+    fireEvent.click(screen.getByRole("link", { name: "Plugins" }));
+    fireEvent.click(await screen.findByRole("link", { name: "DSH Runtime" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Uninstall DSH Runtime" }),
+    );
+    const confirmUninstall = await screen.findByRole("button", {
+      name: "Uninstall",
+    });
+    fireEvent.click(confirmUninstall);
+    fireEvent.click(confirmUninstall);
+    await waitFor(() => expect(calls).toHaveLength(5));
+    expect(calls[4]).toEqual({
+      pluginId: "dsh",
+      body: { uninstall: true, fingerprint: dshPlugin.fingerprint },
+    });
+    gate.release?.();
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "DSH Runtime" })).toBeNull(),
+    );
+  });
+
+  it("sanitizes 502 raw Unix socket errors and handles malformed 200 OK {} without V8 TypeError (P1-07)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const plugin: TeamHubLocalComputerPlugin = {
+      ...readyDshHarness,
+      id: "dsh",
+      name: "DSH Runtime",
+      enabled: false,
+      allowed_env: [],
+      configured_env_keys: [],
+      capabilities: ["runtime", "skill"],
+    };
+    let attempt = 0;
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [{ ...items[0]!, status: "online", local_plugins: [plugin] }],
+    }));
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return teamHubErrorResponse(
+            502,
+            "LOCAL_PLUGIN_UNAVAILABLE",
+            "dial unix /Users/victim/.lingerx/run/daemon.sock: connect: ENOENT",
+          );
+        }
+        return {};
+      },
+    );
+
+    renderPlugins(fixture);
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable DSH Runtime",
+    });
+    fireEvent.click(toggle);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Update LingerX on this computer to configure external local plugins.",
+    );
+    expect(alert.textContent).not.toMatch(
+      /\/Users\/victim|daemon\.sock|ENOENT|dial unix/,
+    );
+
+    // Second click receives malformed `200 OK {}` without throwing raw V8 TypeError.
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(attempt).toBe(2));
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
