@@ -522,8 +522,8 @@ func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
 	defer s.pendingScrubFileMu.Unlock()
 
 	s.mu.RLock()
-	scrubLoaded := s.pendingScrubsLoadedScopes[scope]
-	metaLoaded := s.pendingMetaLoadedScopes[scope]
+	scrubLoaded := s.workspaceScope == scope && s.cacheStore != nil && !s.biometricLocked && s.pendingScrubsLoadedCache[scope] == s.cacheStore
+	metaLoaded := s.workspaceScope == scope && s.cacheStore != nil && !s.biometricLocked && s.pendingMetaLoadedCache[scope] == s.cacheStore
 	var (
 		allSnap       map[string]map[string]bool
 		confSnap      map[string]map[string]bool
@@ -756,10 +756,10 @@ func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session 
 	s.mu.Lock()
 	if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
 		if scrubErr == nil {
-			if s.pendingScrubsLoadedScopes == nil {
-				s.pendingScrubsLoadedScopes = map[string]bool{}
+			if s.pendingScrubsLoadedCache == nil {
+				s.pendingScrubsLoadedCache = map[string]*cache.Store{}
 			}
-			s.pendingScrubsLoadedScopes[session.Scope] = true
+			s.pendingScrubsLoadedCache[session.Scope] = cs
 			for rid, ids := range diskConfirmed {
 				if len(ids) == 0 {
 					continue
@@ -773,13 +773,13 @@ func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session 
 				}
 			}
 		} else {
-			delete(s.pendingScrubsLoadedScopes, session.Scope)
+			delete(s.pendingScrubsLoadedCache, session.Scope)
 		}
 		if metaErr == nil {
-			if s.pendingMetaLoadedScopes == nil {
-				s.pendingMetaLoadedScopes = map[string]bool{}
+			if s.pendingMetaLoadedCache == nil {
+				s.pendingMetaLoadedCache = map[string]*cache.Store{}
 			}
-			s.pendingMetaLoadedScopes[session.Scope] = true
+			s.pendingMetaLoadedCache[session.Scope] = cs
 			for rid, ids := range diskMeta.InferredScrubs {
 				if len(ids) == 0 {
 					continue
@@ -796,7 +796,7 @@ func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session 
 				s.recordOutboxLaggingMinAttemptsLocked(id, att)
 			}
 		} else {
-			delete(s.pendingMetaLoadedScopes, session.Scope)
+			delete(s.pendingMetaLoadedCache, session.Scope)
 		}
 		for id := range s.exhaustedOutboxItems {
 			exhaustedToAck = append(exhaustedToAck, id)
@@ -877,7 +877,9 @@ func (s *AppStore) ensurePendingSidecarsLoadedCore(ctx context.Context, session 
 	}
 	s.mu.RLock()
 	sameWS := s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation)
-	loaded := sameWS && s.pendingScrubsLoadedScopes[session.Scope] && s.pendingMetaLoadedScopes[session.Scope]
+	loaded := sameWS &&
+		s.pendingScrubsLoadedCache[session.Scope] == session.Cache &&
+		s.pendingMetaLoadedCache[session.Scope] == session.Cache
 	s.mu.RUnlock()
 	if !sameWS {
 		return sidecarReconcileEffects{}, cache.ErrStopOutboxDrain

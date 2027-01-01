@@ -39,8 +39,8 @@ type outboxRuntimeState struct {
 	inFlightCacheScrubConfirmed    map[string]map[string]int
 	workspacePendingCacheScrubs    map[string]map[string]map[string]bool
 	workspacePendingScrubConfirmed map[string]map[string]map[string]bool
-	pendingScrubsLoadedScopes      map[string]bool
-	pendingMetaLoadedScopes        map[string]bool
+	pendingScrubsLoadedCache       map[string]*cache.Store
+	pendingMetaLoadedCache         map[string]*cache.Store
 	pendingScrubFileMu             sync.Mutex
 	testBeforeHydrateReconcile     func()
 	testReadSidecarFile            func(string) ([]byte, error)
@@ -675,17 +675,13 @@ func (s *AppStore) scrubPendingJobLiveRoomStateLocked(
 	return changed
 }
 
-// invalidateSidecarLoadedScopesIfLocked clears cached sidecar readiness for
-// scope after locking so biometric unlock must re-validate both disk sidecars
-// and fail closed if either became unreadable, 0-byte, or malformed while locked.
-func (s *AppStore) invalidateSidecarLoadedScopesIfLocked(scope string) {
+// invalidateSidecarLoadedCacheLocked clears cached sidecar readiness for scope
+// on biometric lock/unlock, workspace reset, and cache remount so subsequent
+// unlock/replay must re-validate both disk sidecars and fail closed on errors.
+func (s *AppStore) invalidateSidecarLoadedCacheLocked(scope string) {
 	if strings.TrimSpace(scope) == "" {
 		return
 	}
-	s.mu.Lock()
-	if s.biometricLocked {
-		delete(s.pendingScrubsLoadedScopes, scope)
-		delete(s.pendingMetaLoadedScopes, scope)
-	}
-	s.mu.Unlock()
+	delete(s.pendingScrubsLoadedCache, scope)
+	delete(s.pendingMetaLoadedCache, scope)
 }

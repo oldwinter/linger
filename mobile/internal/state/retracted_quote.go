@@ -674,6 +674,11 @@ func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string)
 		if rid == "" {
 			continue
 		}
+		// Never resurrect a draft cleared or edited concurrently (e.g. via
+		// ClearDraftIfSeq or SetDraftWithMetaFor) before hydration acquires s.mu.
+		if s.roomDraftSeq[rid] > 0 {
+			continue
+		}
 		if _, hasText := s.roomDrafts[rid]; hasText {
 			continue
 		}

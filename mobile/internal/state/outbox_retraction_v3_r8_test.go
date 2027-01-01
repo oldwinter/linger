@@ -28,6 +28,7 @@ type v3r8FaultDB struct {
 
 	failDraftWriteRemaining atomic.Int32
 	failAllScrubWrites      atomic.Bool
+	scrubTxFailures         atomic.Int32
 	draftWriteErr           error
 	scrubWriteErr           error
 }
@@ -56,7 +57,8 @@ func (d *v3r8FaultDB) Execute(ctx context.Context, sql string, args ...any) erro
 		if strings.Contains(upper, "DELETE FROM MESSAGES") ||
 			strings.Contains(upper, "UPDATE MESSAGES") ||
 			strings.Contains(upper, "ROOM_DRAFT_META") ||
-			strings.Contains(upper, "UPDATE ROOMS") {
+			strings.Contains(upper, "UPDATE ROOMS") ||
+			strings.Contains(upper, "INSERT INTO ROOMS") {
 			return d.scrubWriteErr
 		}
 	}
@@ -67,6 +69,25 @@ func (d *v3r8FaultDB) Execute(ctx context.Context, sql string, args ...any) erro
 		d.failDraftWriteRemaining.Store(0)
 	}
 	return d.DB.Execute(ctx, sql, args...)
+}
+
+func (d *v3r8FaultDB) Transaction(ctx context.Context, stmts []cache.Statement) error {
+	if d.failAllScrubWrites.Load() {
+		for _, stmt := range stmts {
+			upper := strings.ToUpper(stmt.SQL)
+			if strings.Contains(upper, "DELETE FROM MESSAGES") ||
+				strings.Contains(upper, "UPDATE MESSAGES") ||
+				strings.Contains(upper, "ROOM_DRAFT_META") ||
+				strings.Contains(upper, "UPDATE ROOMS") ||
+				strings.Contains(upper, "INSERT INTO ROOMS") ||
+				strings.Contains(upper, "DELETE FROM SEARCH_FTS") ||
+				strings.Contains(upper, "DELETE FROM ENTITY_EMBEDDINGS") {
+				d.scrubTxFailures.Add(1)
+				return d.scrubWriteErr
+			}
+		}
+	}
+	return d.DB.Transaction(ctx, stmts)
 }
 
 func TestV3R8_1HydrationAndRetryOrderingNeverPublishStaleInferredDraftAfterRecovery(t *testing.T) {
@@ -427,7 +448,7 @@ func TestV3R8_2BiometricUnlockFailedRereadInvalidatesReadinessAndRetainsCorruptS
 func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testing.T) {
 	t.Parallel()
 
-	t.Run("reply-only-draft-and-message-reference-with-failed-sqlite-scrub", func(t *testing.T) {
+	t.Run("message-reply-reference-only", func(t *testing.T) {
 		t.Parallel()
 
 		srv, err := testutil.NewFakeServer(false)
@@ -451,17 +472,15 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 		waitInitialConnectSettled(t, ctx, st1)
 
 		scope := st1.OutboxSession().Scope
-		// Draft references msg_r8f3_reply_target ONLY via ReplyToID (plain draft body).
-		st1.SetDraftWithMetaFor(ctx, "room_general", "plain reply-only draft body", "msg_r8f3_reply_target", nil)
 		st1.Close()
 
 		sidecarPath := filepath.Join(dataDir, "cache", "workspaces-v1", scope+".pending-scrubs.json")
-		rawScrub, _ := json.Marshal(map[string][]string{"room_general": {"msg_r8f3_reply_target"}})
+		rawScrub, _ := json.Marshal(map[string][]string{"room_general": {"msg_r8f3_msg_target"}})
 		if err := os.WriteFile(sidecarPath, rawScrub, 0o600); err != nil {
 			t.Fatalf("WriteFile sidecar: %v", err)
 		}
 
-		scrubErr := errors.New("sqlite persistent scrub write failure")
+		scrubErr := errors.New("sqlite persistent transaction scrub failure")
 		var wrappedDB2 atomic.Pointer[v3r8FaultDB]
 		opener2 := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
 			db, oErr := baseOpener(oCtx, path, busyTimeout)
@@ -492,19 +511,17 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 		}
 		waitInitialConnectSettled(t, ctx, st2)
 
-		// Also seed a live RAM room message whose ONLY reference is ReplyToMessageID.
-		replyID := "msg_r8f3_reply_target"
+		// Strictly isolate message-only ReplyToMessageID mutation: ZERO draft, ZERO draftMeta, ZERO pins.
+		replyID := "msg_r8f3_msg_target"
 		st2.mu.Lock()
+		delete(st2.roomDrafts, "room_general")
+		delete(st2.roomDraftMeta, "room_general")
+		delete(st2.roomPins, "room_general")
 		st2.roomMessages["room_general"] = []api.Message{
-			{ID: "msg_r8f3_holder", RoomID: "room_general", RawMessage: "plain message", ReplyToMessageID: &replyID},
+			{ID: "msg_r8f3_holder", RoomID: "room_general", RawMessage: "plain survivor", ReplyToMessageID: &replyID},
 		}
 		st2.mu.Unlock()
 
-		if got := st2.GetDraftMeta("room_general").ReplyToID; got != "msg_r8f3_reply_target" {
-			t.Fatalf("expected hydrated reply-only draft ref before recovery, got %q", got)
-		}
-
-		// Force SQLite scrub failure during recovery while sidecar becomes readable!
 		db2 := wrappedDB2.Load()
 		if db2 == nil {
 			t.Fatal("expected wrapped DB 2")
@@ -525,11 +542,17 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 
 		failRead.Store(false)
 		if _, err := st2.DrainMessageOutbox(ctx); err != nil {
-			t.Fatalf("DrainMessageOutbox recovery: %v", err)
+			t.Fatalf("DrainMessageOutbox message-reply recovery: %v", err)
 		}
 
-		if got := st2.GetDraftMeta("room_general").ReplyToID; got != "" {
-			t.Fatalf("expected reply-only draft ref cleared in live RAM, got %q", got)
+		if got := db2.scrubTxFailures.Load(); got < 1 {
+			t.Fatalf("expected SQLite Transaction scrub failure to be injected, got %d tx failures", got)
+		}
+		if got := st2.PendingCacheScrubCount(); got != 1 {
+			t.Fatalf("expected pending scrub retained after failed SQLite Transaction, got %d", got)
+		}
+		if _, statErr := os.Stat(sidecarPath); statErr != nil {
+			t.Fatalf("expected sidecar retained while SQLite Transaction failed: %v", statErr)
 		}
 		st2.mu.RLock()
 		gotMsgs := append([]api.Message(nil), st2.roomMessages["room_general"]...)
@@ -538,17 +561,14 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 			t.Fatalf("expected live RAM message ReplyToMessageID cleared, got %+v", gotMsgs)
 		}
 		if got := notifyCount.Load(); got < 1 {
-			t.Fatalf("V3-R8-F3 regression: reply-only RAM mutation emitted 0 notifications when SQLite scrub failed")
+			t.Fatal("V3-R8-F3/R9-F3 regression: message-only ReplyTo RAM mutation emitted 0 notifications when SQLite Transaction failed")
 		}
 		if !notifierLockFree.Load() {
-			t.Fatal("V3-R8-F1/F3 regression: notifier ran while holding messageDrainMu")
-		}
-		if _, statErr := os.Stat(sidecarPath); statErr != nil {
-			t.Fatalf("expected sidecar retained while SQLite scrub failed: %v", statErr)
+			t.Fatal("V3-R7-F1/R8-F3 regression: notifier ran while holding messageDrainMu")
 		}
 	})
 
-	t.Run("pin-reference-only-mutation-with-failed-sqlite-scrub", func(t *testing.T) {
+	t.Run("pin-reference-only", func(t *testing.T) {
 		t.Parallel()
 
 		srv, err := testutil.NewFakeServer(false)
@@ -580,7 +600,7 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 			t.Fatalf("WriteFile sidecar: %v", err)
 		}
 
-		scrubErr := errors.New("sqlite persistent scrub write failure")
+		scrubErr := errors.New("sqlite persistent transaction scrub failure")
 		var wrappedDB2 atomic.Pointer[v3r8FaultDB]
 		opener2 := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
 			db, oErr := baseOpener(oCtx, path, busyTimeout)
@@ -611,18 +631,18 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 		}
 		waitInitialConnectSettled(t, ctx, st2)
 
-		// Seed a live RAM pin whose ONLY mutation is scrubbing its ReplyTo/Context reference.
+		// Strictly isolate pin-only ReplyToMessageID mutation: ZERO draft, ZERO draftMeta, ZERO roomMessages.
 		pinRef := "msg_r8f3_pin_target"
 		st2.mu.Lock()
+		delete(st2.roomDrafts, "room_general")
+		delete(st2.roomDraftMeta, "room_general")
+		delete(st2.roomMessages, "room_general")
 		st2.roomPins["room_general"] = []api.Message{
 			{
 				ID:               "msg_r8f3_pin_holder",
 				RoomID:           "room_general",
 				RawMessage:       "pinned survivor",
 				ReplyToMessageID: &pinRef,
-				ContextMessages: []api.MessageContextPreview{
-					{MessageID: "msg_r8f3_pin_target", RawMessage: "withdrawn preview"},
-				},
 			},
 		}
 		st2.mu.Unlock()
@@ -650,17 +670,147 @@ func TestV3R8_3ReferenceOnlyRamMutationsNotifyEvenWhenSqliteScrubFails(t *testin
 			t.Fatalf("DrainMessageOutbox pin recovery: %v", err)
 		}
 
+		if got := db2.scrubTxFailures.Load(); got < 1 {
+			t.Fatalf("expected SQLite Transaction scrub failure to be injected, got %d tx failures", got)
+		}
+		if got := st2.PendingCacheScrubCount(); got != 1 {
+			t.Fatalf("expected pending scrub retained after failed SQLite Transaction, got %d", got)
+		}
+		if _, statErr := os.Stat(sidecarPath); statErr != nil {
+			t.Fatalf("expected sidecar retained while SQLite Transaction failed: %v", statErr)
+		}
 		st2.mu.RLock()
 		gotPins := append([]api.Message(nil), st2.roomPins["room_general"]...)
 		st2.mu.RUnlock()
-		if len(gotPins) != 1 || gotPins[0].ReplyToMessageID != nil || len(gotPins[0].ContextMessages) != 0 {
-			t.Fatalf("expected live RAM pin reference cleared, got %+v", gotPins)
+		if len(gotPins) != 1 || gotPins[0].ReplyToMessageID != nil {
+			t.Fatalf("expected live RAM pin ReplyToMessageID cleared, got %+v", gotPins)
 		}
 		if got := notifyCount.Load(); got < 1 {
-			t.Fatalf("V3-R8-F3 regression: pin-reference RAM mutation emitted 0 notifications when SQLite scrub failed")
+			t.Fatal("V3-R8-F3/R9-F3 regression: pin-only ReplyTo RAM mutation emitted 0 notifications when SQLite Transaction failed")
 		}
 		if !notifierLockFree.Load() {
-			t.Fatal("V3-R8-F1/F3 regression: notifier ran while holding messageDrainMu")
+			t.Fatal("V3-R7-F1/R8-F3 regression: notifier ran while holding messageDrainMu")
+		}
+	})
+
+	t.Run("draft-reply-reference-only", func(t *testing.T) {
+		t.Parallel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+
+		baseOpener := cache.NewFastTestOpener()
+		dataDir := t.TempDir()
+		prefsBackend := config.NewMemoryPreferencesBackend()
+		secretsBackend := config.NewMemorySecretsBackend()
+		cfg1 := config.NewStore(prefsBackend, secretsBackend)
+		st1 := NewAppStore(Options{ConfigStore: cfg1, DataDir: dataDir, CacheOpener: baseOpener})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st1.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect st1: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st1)
+
+		scope := st1.OutboxSession().Scope
+		// Draft references msg_r8f3_draft_target ONLY via ReplyToID (plain body unchanged).
+		st1.SetDraftWithMetaFor(ctx, "room_general", "plain reply-only draft body", "msg_r8f3_draft_target", nil)
+		st1.Close()
+
+		sidecarPath := filepath.Join(dataDir, "cache", "workspaces-v1", scope+".pending-scrubs.json")
+		rawScrub, _ := json.Marshal(map[string][]string{"room_general": {"msg_r8f3_draft_target"}})
+		if err := os.WriteFile(sidecarPath, rawScrub, 0o600); err != nil {
+			t.Fatalf("WriteFile sidecar: %v", err)
+		}
+
+		scrubErr := errors.New("sqlite persistent transaction scrub failure")
+		var wrappedDB2 atomic.Pointer[v3r8FaultDB]
+		opener2 := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+			db, oErr := baseOpener(oCtx, path, busyTimeout)
+			if oErr != nil {
+				return nil, oErr
+			}
+			w := &v3r8FaultDB{DB: db, scrubWriteErr: scrubErr}
+			wrappedDB2.Store(w)
+			return w, nil
+		}
+
+		var failRead atomic.Bool
+		failRead.Store(true)
+		cfg2 := config.NewStore(prefsBackend, secretsBackend)
+		st2 := NewAppStore(Options{ConfigStore: cfg2, DataDir: dataDir, CacheOpener: opener2})
+		t.Cleanup(st2.Close)
+		st2.mu.Lock()
+		st2.testReadSidecarFile = func(p string) ([]byte, error) {
+			if failRead.Load() {
+				return nil, errors.New("initial EACCES")
+			}
+			return os.ReadFile(p)
+		}
+		st2.mu.Unlock()
+
+		if _, err := st2.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect st2: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st2)
+
+		// Strictly isolate draft-reply-only mutation: ZERO roomMessages, ZERO roomPins.
+		st2.mu.Lock()
+		delete(st2.roomMessages, "room_general")
+		delete(st2.roomPins, "room_general")
+		st2.mu.Unlock()
+
+		if got := st2.GetDraftMeta("room_general").ReplyToID; got != "msg_r8f3_draft_target" {
+			t.Fatalf("expected hydrated draft ReplyToID before recovery, got %q", got)
+		}
+
+		db2 := wrappedDB2.Load()
+		if db2 == nil {
+			t.Fatal("expected wrapped DB 2")
+		}
+		db2.failAllScrubWrites.Store(true)
+
+		var (
+			notifyCount      atomic.Int32
+			notifierLockFree atomic.Bool
+		)
+		st2.SetNotifier(func() {
+			notifyCount.Add(1)
+			if st2.messageDrainMu.TryLock() {
+				st2.messageDrainMu.Unlock()
+				notifierLockFree.Store(true)
+			}
+		})
+
+		failRead.Store(false)
+		if _, err := st2.DrainMessageOutbox(ctx); err != nil {
+			t.Fatalf("DrainMessageOutbox draft-reply recovery: %v", err)
+		}
+
+		if got := db2.scrubTxFailures.Load(); got < 1 {
+			t.Fatalf("expected SQLite Transaction scrub failure to be injected, got %d tx failures", got)
+		}
+		if got := st2.PendingCacheScrubCount(); got != 1 {
+			t.Fatalf("expected pending scrub retained after failed SQLite Transaction, got %d", got)
+		}
+		if _, statErr := os.Stat(sidecarPath); statErr != nil {
+			t.Fatalf("expected sidecar retained while SQLite Transaction failed: %v", statErr)
+		}
+		if got := st2.GetDraft("room_general"); got != "plain reply-only draft body" {
+			t.Fatalf("expected plain draft body preserved, got %q", got)
+		}
+		if got := st2.GetDraftMeta("room_general").ReplyToID; got != "" {
+			t.Fatalf("expected draft ReplyToID cleared in live RAM, got %q", got)
+		}
+		if got := notifyCount.Load(); got < 1 {
+			t.Fatal("V3-R8-F3/R9-F3 regression: draft-reply-only RAM mutation emitted 0 notifications when SQLite Transaction failed")
+		}
+		if !notifierLockFree.Load() {
+			t.Fatal("V3-R7-F1/R8-F3 regression: notifier ran while holding messageDrainMu")
 		}
 	})
 }

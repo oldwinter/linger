@@ -43,6 +43,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 		}
 		s.workspaceDraftMeta[s.workspaceScope] = cloneDraftMetaMap(s.roomDraftMeta)
 		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
+		s.invalidateSidecarLoadedCacheLocked(s.workspaceScope)
 	}
 	s.workspaceScope = ""
 	s.recheckIdentity = false
@@ -362,6 +363,7 @@ func (s *AppStore) bindWorkspaceSession(
 		_ = cs.Close()
 		return OutboxSession{}, false, context.Canceled
 	}
+	s.invalidateSidecarLoadedCacheLocked(scope)
 	s.cacheStore = cs
 	boundSession = s.outboxSessionLocked()
 	s.mu.Unlock()
@@ -716,6 +718,7 @@ func (s *AppStore) setBiometricLockedLocked(locked bool) {
 	}
 	if locked && s.workspaceScope != "" {
 		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
+		s.invalidateSidecarLoadedCacheLocked(s.workspaceScope)
 	}
 	s.biometricLocked = locked
 	if locked {
@@ -726,6 +729,7 @@ func (s *AppStore) setBiometricLockedLocked(locked bool) {
 			s.pushMgr.ResetLiveActivityState()
 		}
 	} else if s.workspaceScope != "" {
+		s.invalidateSidecarLoadedCacheLocked(s.workspaceScope)
 		s.restorePendingScrubsForScopeLocked(s.workspaceScope)
 	}
 	s.invalidateRefreshLocked()
@@ -774,7 +778,6 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.mu.Unlock()
 	if locked && lockScope != "" {
 		s.snapshotAndSyncPendingCacheScrubsFile(lockScope)
-		s.invalidateSidecarLoadedScopesIfLocked(lockScope)
 	}
 	if !locked && unlockCache != nil {
 		_, _ = s.reconcilePendingCacheScrubsOnMount(s.closeContext(), unlockSession, unlockCache)
