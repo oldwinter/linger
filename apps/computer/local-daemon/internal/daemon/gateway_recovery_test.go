@@ -20,6 +20,47 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 )
 
+// deadlineStalledConn blocks Write until SetWriteDeadline expires. The
+// transport still applies its real write deadline; the stall does not depend
+// on payload size or the race detector's masking time.
+type deadlineStalledConn struct {
+	net.Conn
+	deadline time.Time
+	frames   atomic.Int32
+}
+
+func (c *deadlineStalledConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *deadlineStalledConn) Write(payload []byte) (int, error) {
+	// The first WebSocket data frame is runner.hello. The next data frame is
+	// the background recorded event. That write honors the deadline the
+	// transport just set. Later reconnects use an ordinary socket.
+	if c.deadline.IsZero() || !isWebSocketDataFrame(payload) || c.frames.Add(1) == 1 {
+		return c.Conn.Write(payload)
+	}
+	wait := time.Until(c.deadline)
+	if wait < 0 {
+		wait = 0
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	<-timer.C
+	return 0, stalledWriteTimeout{}
+}
+
+func isWebSocketDataFrame(payload []byte) bool {
+	return len(payload) >= 2 && payload[0]&0x0f == 1
+}
+
+type stalledWriteTimeout struct{}
+
+func (stalledWriteTimeout) Error() string   { return "write deadline exceeded" }
+func (stalledWriteTimeout) Timeout() bool   { return true }
+func (stalledWriteTimeout) Temporary() bool { return true }
+
 func TestDaemonReconnectsAndReplaysRecordedEventAfterBackgroundWriteTimeout(t *testing.T) {
 	t.Parallel()
 	ledger := NewMemoryLedger()
@@ -39,7 +80,7 @@ func TestDaemonReconnectsAndReplaysRecordedEventAfterBackgroundWriteTimeout(t *t
 		ConnectionEpoch: operation.ConnectionEpoch, RunnerRevision: operation.RunnerRevision,
 		Generation: operation.Generation, ExecutionLeaseID: operation.ExecutionLeaseID,
 		WorkspaceGrantID: operation.WorkspaceGrantID, RuntimeType: operation.RuntimeType,
-		Payload: json.RawMessage(`{"output":"` + strings.Repeat("x", 2*1024*1024) + `"}`),
+		Payload: json.RawMessage(`{"output":"recorded"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +121,7 @@ func TestDaemonReconnectsAndReplaysRecordedEventAfterBackgroundWriteTimeout(t *t
 			return
 		}
 		if epoch == 1 {
-			peerReady <- peer.NetConn().(*net.TCPConn).SetReadBuffer(1024)
+			peerReady <- nil
 			<-releaseFirstPeer
 			return
 		}
@@ -107,15 +148,17 @@ func TestDaemonReconnectsAndReplaysRecordedEventAfterBackgroundWriteTimeout(t *t
 			WriteTimeout: 100 * time.Millisecond,
 			Dialer: &websocket.Dialer{NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				connection, err := (&net.Dialer{}).DialContext(ctx, network, address)
-				// Only constrain the stalled connection. A tiny send buffer on
-				// the healthy replacement can itself time out on a large replay.
-				if err == nil && dialAttempts.Add(1) == 1 {
-					err = connection.(*net.TCPConn).SetWriteBuffer(1024)
-					if err != nil {
-						_ = connection.Close()
-					}
+				if err != nil {
+					return nil, err
 				}
-				return connection, err
+				// Stall only the first socket. Its Write honors SetWriteDeadline,
+				// so the real WriteTimeout closes that connection. The replacement
+				// is an ordinary socket and replays the recorded payload without
+				// racing a multi-megabyte mask against the same deadline.
+				if dialAttempts.Add(1) == 1 {
+					return &deadlineStalledConn{Conn: connection}, nil
+				}
+				return connection, nil
 			}},
 		},
 		RetryDelay: func(int) time.Duration { return 0 },
