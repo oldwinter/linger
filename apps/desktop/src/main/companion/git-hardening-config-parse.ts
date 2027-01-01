@@ -8,91 +8,234 @@ interface ConfigParseFailure {
   readonly reason: string;
 }
 
-const fail = (reason: string): ConfigParseFailure => ({ ok: false, reason });
-
-function joinGitConfigContinuationLines(rawConfig: string): readonly string[] {
-  const logical: string[] = [];
-  let acc = "";
-  for (const line of rawConfig.replace(/\r\n/gu, "\n").split("\n")) {
-    let slashes = 0;
-    for (let i = line.length - 1; i >= 0 && line[i] === "\\"; i -= 1) {
-      slashes += 1;
-    }
-    if (slashes % 2 === 1) {
-      acc += line.slice(0, -1);
-      continue;
-    }
-    logical.push(acc + line);
-    acc = "";
-  }
-  if (acc.length > 0) logical.push(acc);
-  return logical;
+interface ParsedGitConfigEntry {
+  readonly section: string;
+  readonly hasSubsection: boolean;
+  readonly key: string;
+  readonly hasValue: boolean;
+  readonly value: string;
 }
 
-function parseGitConfigValue(
-  rawAfterEq: string,
-): { readonly ok: true; readonly value: string } | { readonly ok: false } {
-  let i = 0;
-  while (
-    i < rawAfterEq.length &&
-    (rawAfterEq[i] === " " || rawAfterEq[i] === "\t")
-  ) {
-    i += 1;
+type LexGitConfigResult =
+  | {
+      readonly ok: true;
+      readonly entries: readonly ParsedGitConfigEntry[];
+      readonly hasIncludeIfSection: boolean;
+    }
+  | ConfigParseFailure;
+
+const fail = (reason: string): ConfigParseFailure => ({ ok: false, reason });
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isKeyChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 45 // '-'
+  );
+}
+
+function isSectionHeaderChar(code: number): boolean {
+  return isKeyChar(code) || code === 46; // '.'
+}
+
+/**
+ * Single-pass character-level Git config lexer matching `git` `config.c`:
+ * - `#` and `;` outside double quotes start a comment that ends strictly at
+ *   raw `\n` (never continued by a trailing `\`).
+ * - Backslash escapes (`\"`, `\\`, `\n`, `\t`, `\b`) and `\`+`\n` line
+ *   continuations are handled identically both inside and outside double quotes.
+ * - Fails closed on bare `\r`, NUL bytes, unknown escape sequences, dangling
+ *   `\` at EOF, unclosed double quotes, and malformed section/key syntax.
+ */
+function lexGitConfig(rawConfig: string): LexGitConfigResult {
+  const reject = (): ConfigParseFailure =>
+    fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  const start = rawConfig.startsWith("\uFEFF") ? 1 : 0;
+
+  let hasCr = false;
+  for (let k = start; k < rawConfig.length; k += 1) {
+    const code = rawConfig.charCodeAt(k);
+    if (code === 0) return reject();
+    if (code === 13) {
+      if (rawConfig.charCodeAt(k + 1) !== 10) return reject();
+      hasCr = true;
+    }
   }
-  let inQuotes = false;
-  const chars: string[] = [];
-  let nonTrimLen = 0;
-  for (; i < rawAfterEq.length; i += 1) {
-    const ch = rawAfterEq[i]!;
-    if (inQuotes) {
-      if (ch === "\\") {
+
+  const sliced = start === 0 ? rawConfig : rawConfig.slice(start);
+  const text = hasCr ? sliced.replace(/\r\n/gu, "\n") : sliced;
+  const len = text.length;
+
+  const entries: ParsedGitConfigEntry[] = [];
+  let currentSection = "";
+  let currentHasSubsection = false;
+  let hasIncludeIfSection = false;
+  let i = 0;
+
+  const skipHorizWs = (): void => {
+    while (i < len && (text[i] === " " || text[i] === "\t")) {
+      i += 1;
+    }
+  };
+
+  const skipCommentToEol = (): void => {
+    while (i < len && text[i] !== "\n") {
+      i += 1;
+    }
+  };
+
+  while (i < len) {
+    while (
+      i < len &&
+      (text[i] === " " || text[i] === "\t" || text[i] === "\n")
+    ) {
+      i += 1;
+    }
+    if (i >= len) break;
+
+    const ch = text[i]!;
+    if (ch === "#" || ch === ";") {
+      skipCommentToEol();
+      continue;
+    }
+
+    if (ch === "[") {
+      i += 1;
+      const nameStart = i;
+      while (i < len && isSectionHeaderChar(text.charCodeAt(i))) {
         i += 1;
-        if (i >= rawAfterEq.length) return { ok: false };
-        const esc = rawAfterEq[i]!;
+      }
+      const rawName = text.slice(nameStart, i);
+      if (rawName.length === 0 || i >= len) return reject();
+
+      const dotIdx = rawName.indexOf(".");
+      const baseName = (
+        dotIdx === -1 ? rawName : rawName.slice(0, dotIdx)
+      ).toLowerCase();
+      if (baseName.length === 0) return reject();
+      let hasSub = dotIdx !== -1;
+
+      if (text[i] === "]") {
+        i += 1;
+      } else if (text[i] === " " || text[i] === "\t") {
+        skipHorizWs();
+        if (i >= len || text[i] !== '"') return reject();
+        hasSub = true;
+        i += 1;
+        let closed = false;
+        while (i < len) {
+          const sc = text[i]!;
+          if (sc === "\n") return reject();
+          if (sc === "\\") {
+            i += 1;
+            if (i >= len || text[i] === "\n") return reject();
+            i += 1;
+          } else if (sc === '"') {
+            i += 1;
+            closed = true;
+            break;
+          } else {
+            i += 1;
+          }
+        }
+        if (!closed || i >= len || text[i] !== "]") return reject();
+        i += 1;
+      } else {
+        return reject();
+      }
+
+      currentSection = baseName;
+      currentHasSubsection = hasSub;
+      if (baseName === "includeif") hasIncludeIfSection = true;
+      continue;
+    }
+
+    if (!isAsciiAlpha(text.charCodeAt(i))) return reject();
+    const keyStart = i;
+    i += 1;
+    while (i < len && isKeyChar(text.charCodeAt(i))) {
+      i += 1;
+    }
+    const key = text.slice(keyStart, i).toLowerCase();
+    skipHorizWs();
+
+    if (i >= len || text[i] === "\n") {
+      entries.push({
+        section: currentSection,
+        hasSubsection: currentHasSubsection,
+        key,
+        hasValue: false,
+        value: "",
+      });
+      if (i < len) i += 1;
+      continue;
+    }
+
+    if (text[i] !== "=") return reject();
+    i += 1;
+
+    let inQuotes = false;
+    let started = false;
+    const chars: string[] = [];
+    let nonTrimLen = 0;
+
+    while (i < len) {
+      const vc = text[i]!;
+      if (vc === "\n") {
+        if (inQuotes) return reject();
+        i += 1;
+        break;
+      }
+      if (!inQuotes && (vc === "#" || vc === ";")) {
+        skipCommentToEol();
+        if (i < len && text[i] === "\n") i += 1;
+        break;
+      }
+      if (vc === '"') {
+        inQuotes = !inQuotes;
+        started = true;
+        i += 1;
+        continue;
+      }
+      if (vc === "\\") {
+        i += 1;
+        if (i >= len) return reject();
+        const esc = text[i]!;
+        i += 1;
+        if (esc === "\n") continue;
+        started = true;
         if (esc === "\\" || esc === '"') chars.push(esc);
         else if (esc === "n") chars.push("\n");
         else if (esc === "t") chars.push("\t");
         else if (esc === "b") chars.push("\b");
-        else return { ok: false };
+        else return reject();
         nonTrimLen = chars.length;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        chars.push(ch);
-        nonTrimLen = chars.length;
+        continue;
       }
-    } else if (ch === "#" || ch === ";") {
-      break;
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else {
-      chars.push(ch);
-      if (ch !== " " && ch !== "\t") nonTrimLen = chars.length;
-    }
-  }
-  return inQuotes
-    ? { ok: false }
-    : { ok: true, value: chars.slice(0, nonTrimLen).join("") };
-}
-
-function findSectionHeaderClose(line: string): number {
-  let inQuotes = false;
-  for (let i = 1; i < line.length; i += 1) {
-    const ch = line[i]!;
-    if (inQuotes) {
-      if (ch === "\\") {
+      if (!inQuotes && (vc === " " || vc === "\t")) {
+        if (started) chars.push(vc);
         i += 1;
-        if (i >= line.length) return -1;
-      } else if (ch === '"') {
-        inQuotes = false;
+        continue;
       }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === "]") {
-      return i;
+      started = true;
+      chars.push(vc);
+      nonTrimLen = chars.length;
+      i += 1;
     }
+
+    if (inQuotes) return reject();
+    entries.push({
+      section: currentSection,
+      hasSubsection: currentHasSubsection,
+      key,
+      hasValue: true,
+      value: chars.slice(0, nonTrimLen).join(""),
+    });
   }
-  return -1;
+
+  return { ok: true, entries, hasIncludeIfSection };
 }
 
 /**
@@ -104,53 +247,27 @@ export function parseCoreWorktreeValuesFromConfigText(
 ):
   | { readonly ok: true; readonly values: readonly string[] }
   | ConfigParseFailure {
-  const values: string[] = [];
-  let inCoreSection = false;
+  const lexed = lexGitConfig(rawConfig);
+  if (!lexed.ok || lexed.hasIncludeIfSection) {
+    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  }
 
-  for (const logicalLine of joinGitConfigContinuationLines(rawConfig)) {
-    let rest = logicalLine.trimStart();
-    while (rest.length > 0) {
-      if (rest[0] === "#" || rest[0] === ";") break;
-      if (rest[0] === "[") {
-        const closeIdx = findSectionHeaderClose(rest);
-        if (closeIdx === -1) {
-          return fail("Refusing to run Git: malformed git config section.");
-        }
-        const coreMatch = /^\s*([A-Za-z][A-Za-z0-9-]*)\s*$/u.exec(
-          rest.slice(1, closeIdx),
-        );
-        inCoreSection = coreMatch?.[1]?.toLowerCase() === "core";
-        rest = rest.slice(closeIdx + 1).trimStart();
-        continue;
+  const values: string[] = [];
+  for (const entry of lexed.entries) {
+    if (
+      entry.section === "core" &&
+      !entry.hasSubsection &&
+      entry.key === "worktree"
+    ) {
+      if (
+        !entry.hasValue ||
+        !entry.value ||
+        CONTROL_CHAR_RE.test(entry.value) ||
+        entry.value.includes("\uFFFD")
+      ) {
+        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
       }
-      if (!inCoreSection) break;
-      const keyMatch = /^([A-Za-z][A-Za-z0-9-]*)(.*)$/u.exec(rest);
-      if (!keyMatch) {
-        return fail("Refusing to run Git: malformed [core] config entry.");
-      }
-      const key = keyMatch[1]!.toLowerCase();
-      const afterKey = keyMatch[2]!.trimStart();
-      if (afterKey.length === 0 || afterKey[0] === "#" || afterKey[0] === ";") {
-        if (key === "worktree") {
-          return fail("Refusing to run Git: core.worktree requires a path.");
-        }
-        break;
-      }
-      if (afterKey[0] !== "=") {
-        return fail("Refusing to run Git: malformed [core] assignment.");
-      }
-      if (key === "worktree") {
-        const parsedVal = parseGitConfigValue(afterKey.slice(1));
-        if (
-          !parsedVal.ok ||
-          !parsedVal.value ||
-          CONTROL_CHAR_RE.test(parsedVal.value)
-        ) {
-          return fail("Refusing to run Git: invalid core.worktree value.");
-        }
-        values.push(parsedVal.value);
-      }
-      break;
+      values.push(entry.value);
     }
   }
   return { ok: true, values };
@@ -158,7 +275,7 @@ export function parseCoreWorktreeValuesFromConfigText(
 
 /**
  * Pure-FS parser extracting all repo-local `[include] path` values and
- * rejecting any `[includeIf ...]` section or malformed config section header
+ * rejecting any `[includeIf ...]` section or malformed config syntax
  * without spawning Git.
  */
 export function parseRepoLocalIncludesFromConfigText(
@@ -166,67 +283,27 @@ export function parseRepoLocalIncludesFromConfigText(
 ):
   | { readonly ok: true; readonly includePaths: readonly string[] }
   | ConfigParseFailure {
-  const cleaned = rawConfig.startsWith("\uFEFF")
-    ? rawConfig.slice(1)
-    : rawConfig;
-  const includePaths: string[] = [];
-  let inIncludeSection = false;
+  const lexed = lexGitConfig(rawConfig);
+  if (!lexed.ok || lexed.hasIncludeIfSection) {
+    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  }
 
-  for (const logicalLine of joinGitConfigContinuationLines(cleaned)) {
-    let rest = logicalLine.trimStart();
-    while (rest.length > 0) {
-      if (rest[0] === "#" || rest[0] === ";") break;
-      if (rest[0] === "[") {
-        const closeIdx = findSectionHeaderClose(rest);
-        if (closeIdx === -1) {
-          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-        }
-        const headerBody = rest.slice(1, closeIdx);
-        const plainMatch = /^([A-Za-z][A-Za-z0-9-]*)$/u.exec(headerBody);
-        const subMatch = plainMatch
-          ? null
-          : /^([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+"|\.)/u.exec(headerBody);
-        const sectionName = (
-          plainMatch?.[1] ??
-          subMatch?.[1] ??
-          ""
-        ).toLowerCase();
-        if (!sectionName || sectionName === "includeif") {
-          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-        }
-        inIncludeSection = sectionName === "include" && plainMatch !== null;
-        rest = rest.slice(closeIdx + 1).trimStart();
-        continue;
-      }
-      if (!inIncludeSection) break;
-      const keyMatch = /^([A-Za-z][A-Za-z0-9-]*)(.*)$/u.exec(rest);
-      if (!keyMatch) {
+  const includePaths: string[] = [];
+  for (const entry of lexed.entries) {
+    if (
+      entry.section === "include" &&
+      !entry.hasSubsection &&
+      entry.key === "path"
+    ) {
+      if (
+        !entry.hasValue ||
+        !entry.value ||
+        CONTROL_CHAR_RE.test(entry.value) ||
+        entry.value.includes("\uFFFD")
+      ) {
         return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
       }
-      const key = keyMatch[1]!.toLowerCase();
-      const afterKey = keyMatch[2]!.trimStart();
-      if (afterKey.length === 0 || afterKey[0] === "#" || afterKey[0] === ";") {
-        if (key === "path") {
-          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-        }
-        break;
-      }
-      if (afterKey[0] !== "=") {
-        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-      }
-      if (key === "path") {
-        const parsedVal = parseGitConfigValue(afterKey.slice(1));
-        if (
-          !parsedVal.ok ||
-          !parsedVal.value ||
-          CONTROL_CHAR_RE.test(parsedVal.value) ||
-          parsedVal.value.includes("\uFFFD")
-        ) {
-          return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-        }
-        includePaths.push(parsedVal.value);
-      }
-      break;
+      includePaths.push(entry.value);
     }
   }
   return { ok: true, includePaths };
