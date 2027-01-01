@@ -513,7 +513,7 @@ func (a *App) publicWebhookAuthority(c *gin.Context) (webhook.Authority, bool) {
 }
 
 func (a *App) agentWebhookAuthority(c *gin.Context, action string) (webhook.Authority, bool) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentWebhookBearer(c, action)
 	if !ok {
 		return webhook.Authority{}, false
 	}

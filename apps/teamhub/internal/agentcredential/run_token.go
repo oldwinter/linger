@@ -640,11 +640,11 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 	}
 
 	var p Principal
-	var representedHumanActorID, createdByActorID string
+	var representedHumanActorID, createdByActorID, computerID string
 	var regRevision int64
 	err = tx.QueryRow(ctx, `SELECT reg.tenant_id, reg.actor_id, reg.agent_management_id, reg.agent_type,
  COALESCE(reg.user_artifact_owner_actor_id, ''), COALESCE(reg.represented_human_actor_id, ''),
- reg.created_by_actor_id, reg.assignment_revision
+ reg.created_by_actor_id, COALESCE(reg.computer_id, ''), reg.assignment_revision
  FROM agent_run_tokens rt
  JOIN agent_registrations reg
    ON reg.actor_id = rt.agent_actor_id
@@ -665,7 +665,7 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 		claims.RunID, claims.AssignmentRevision, now,
 	).Scan(
 		&p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType,
-		&p.UserArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &regRevision,
+		&p.UserArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &computerID, &regRevision,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
@@ -688,6 +688,12 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 	if err := validateExpectedIdentity(ctx, p); err != nil {
 		return Principal{}, err
 	}
+	if err := hydrateEnterpriseIdentityInTx(ctx, tx, &p, representedHumanActorID, createdByActorID, computerID); err != nil {
+		if errors.Is(err, ErrAuditorForbidden) {
+			return p, err
+		}
+		return Principal{}, err
+	}
 	return p, nil
 }
 
@@ -695,18 +701,25 @@ func revalidateRunTokenInTx(ctx context.Context, tx interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, principal Principal) (Principal, error) {
 	var (
-		runID             string
-		contextKind       string
-		contextID         string
-		participantTaskID string
-		policyMode        string
-		taintRaw          []byte
-		storedRev         int64
-		regRev            int64
+		runID                    string
+		contextKind              string
+		contextID                string
+		participantTaskID        string
+		policyMode               string
+		taintRaw                 []byte
+		storedRev                int64
+		regRev                   int64
+		agentType                string
+		userArtifactOwnerActorID string
+		representedHumanActorID  string
+		createdByActorID         string
+		computerID               string
 	)
 	now := runTokenNow(ctx, nil)
 	err := tx.QueryRow(ctx, `SELECT rt.run_id, rt.context_kind, rt.context_id, rt.participant_task_id,
- rt.policy_mode, rt.external_taint, rt.assignment_revision, reg.assignment_revision
+ rt.policy_mode, rt.external_taint, rt.assignment_revision, reg.assignment_revision,
+ reg.agent_type, COALESCE(reg.user_artifact_owner_actor_id, ''),
+ COALESCE(reg.represented_human_actor_id, ''), reg.created_by_actor_id, COALESCE(reg.computer_id, '')
  FROM agent_run_tokens rt
  JOIN agent_registrations reg
    ON reg.actor_id = rt.agent_actor_id
@@ -722,7 +735,10 @@ func revalidateRunTokenInTx(ctx context.Context, tx interface {
    AND `+activeEnterpriseMembershipSQL("reg")+`
  FOR SHARE OF rt, reg`,
 		principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, now,
-	).Scan(&runID, &contextKind, &contextID, &participantTaskID, &policyMode, &taintRaw, &storedRev, &regRev)
+	).Scan(
+		&runID, &contextKind, &contextID, &participantTaskID, &policyMode, &taintRaw, &storedRev, &regRev,
+		&agentType, &userArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &computerID,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
 	}
@@ -754,6 +770,19 @@ func revalidateRunTokenInTx(ctx context.Context, tx interface {
 	}
 	verified := principal
 	verified.PlacementBound = true
+	if verified.AgentType == "" {
+		verified.AgentType = agentType
+	}
+	if verified.UserArtifactOwnerActorID == "" {
+		verified.UserArtifactOwnerActorID = userArtifactOwnerActorID
+	}
+	bindPrincipalSponsorActorID(&verified, representedHumanActorID, createdByActorID)
+	if err := hydrateEnterpriseIdentityInTx(ctx, tx, &verified, representedHumanActorID, createdByActorID, computerID); err != nil {
+		if errors.Is(err, ErrAuditorForbidden) {
+			return verified, err
+		}
+		return Principal{}, err
+	}
 	if principal.RunToken != nil {
 		claimsCopy := *principal.RunToken
 		verified.RunToken = &claimsCopy

@@ -343,7 +343,14 @@ func TestCrossAgentReadRejectsActiveNonOwnerExternalLinkInTx(t *testing.T) {
 		queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
 			if strings.Contains(sql, "FROM agent_access_credentials") {
 				return stubCrossAgentRow{scanFn: func(dest ...any) error {
-					*(dest[0].(*bool)) = true
+					if len(dest) != 5 {
+						return errors.New("unexpected agent_access_credentials scan column count")
+					}
+					*(dest[0].(*string)) = "general"
+					*(dest[1].(*string)) = ""
+					*(dest[2].(*string)) = ""
+					*(dest[3].(*string)) = "actor_owner"
+					*(dest[4].(*string)) = ""
 					return nil
 				}}
 			}

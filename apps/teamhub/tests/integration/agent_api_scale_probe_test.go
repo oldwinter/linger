@@ -50,7 +50,7 @@ func (s *scaleTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx
 	defer s.mu.Unlock()
 	o := s.observations[id]
 	o.Queries++
-	if strings.Contains(data.SQL, "SELECT true FROM agent_access_credentials") {
+	if strings.Contains(data.SQL, "FROM agent_access_credentials") && strings.Contains(data.SQL, "WHERE credential.id=$1") {
 		o.Revalidations++
 	}
 	if strings.Contains(data.SQL, "WITH registration AS MATERIALIZED") {

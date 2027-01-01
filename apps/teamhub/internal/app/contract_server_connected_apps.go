@@ -24,7 +24,7 @@ const agentConnectedAppsRequestMaxBytes = 1 << 20
 
 func (a *App) listAgentConnectedApps(c *gin.Context) {
 	startedAt := time.Now()
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalAppsBearer(c)
 	if !ok {
 		return
 	}
@@ -49,7 +49,7 @@ func agentListConnectedAppsResponse(result []agentconnectedapps.ConnectedApp) te
 
 func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 	startedAt := time.Now()
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalAppsBearer(c)
 	if !ok {
 		return
 	}
@@ -154,7 +154,7 @@ func agentSearchAppToolsResponse(result []agentconnectedapps.AppTool) teamhubage
 
 func (a *App) executeAgentConnectedAppTool(c *gin.Context) {
 	startedAt := time.Now()
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalAppsBearer(c)
 	if !ok {
 		return
 	}

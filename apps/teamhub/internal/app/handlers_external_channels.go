@@ -313,7 +313,7 @@ func (a *App) listAgentExternalThreadContext(c *gin.Context) {
 // Agent CLI handlers (/api/agent/v1/external-channels/*).
 
 func (a *App) listAgentCliExternalAskers(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -334,7 +334,7 @@ func (a *App) listAgentCliExternalAskers(c *gin.Context) {
 }
 
 func (a *App) allowAgentCliExternalAsker(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -357,7 +357,7 @@ func (a *App) allowAgentCliExternalAsker(c *gin.Context) {
 }
 
 func (a *App) revokeAgentCliExternalAsker(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -387,7 +387,7 @@ func (a *App) revokeAgentCliExternalAsker(c *gin.Context) {
 }
 
 func (a *App) listAgentCliExternalChannelBindings(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -407,7 +407,7 @@ func (a *App) listAgentCliExternalChannelBindings(c *gin.Context) {
 }
 
 func (a *App) createAgentCliExternalChannelBinding(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -438,7 +438,7 @@ func (a *App) createAgentCliExternalChannelBinding(c *gin.Context) {
 }
 
 func (a *App) deleteAgentCliExternalChannelBinding(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -455,7 +455,7 @@ func (a *App) deleteAgentCliExternalChannelBinding(c *gin.Context) {
 }
 
 func (a *App) listAgentCliExternalThreads(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -485,7 +485,7 @@ func (a *App) listAgentCliExternalThreads(c *gin.Context) {
 }
 
 func (a *App) leaveAgentCliExternalThread(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -503,7 +503,7 @@ func (a *App) leaveAgentCliExternalThread(c *gin.Context) {
 }
 
 func (a *App) bindAgentCliExternalThreadWorkItem(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
@@ -521,7 +521,7 @@ func (a *App) bindAgentCliExternalThreadWorkItem(c *gin.Context) {
 }
 
 func (a *App) prepareAgentCliExternalReply(c *gin.Context) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentExternalChannelBearer(c)
 	if !ok {
 		return
 	}
