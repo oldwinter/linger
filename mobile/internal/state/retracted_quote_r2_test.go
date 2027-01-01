@@ -632,7 +632,13 @@ func TestR2_P1_4_InFlightOnlineSendRaceCancelsAndNeverCachesQuote(t *testing.T) 
 		}))
 		defer srv.Close()
 
-		store, _ := newTestStore(nil)
+		notifyCh := make(chan struct{}, 4)
+		store, _ := newTestStore(func() {
+			select {
+			case notifyCh <- struct{}{}:
+			default:
+			}
+		})
 		defer store.Close()
 		client, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, AllowPlainHTTP: true})
 		if err != nil {
@@ -657,7 +663,7 @@ func TestR2_P1_4_InFlightOnlineSendRaceCancelsAndNeverCachesQuote(t *testing.T) 
 
 		select {
 		case <-postFlushed:
-		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
 			t.Fatal("timed out waiting for POST 201 flush")
 		}
 
@@ -667,13 +673,22 @@ func TestR2_P1_4_InFlightOnlineSendRaceCancelsAndNeverCachesQuote(t *testing.T) 
 			t.Fatalf("expected ErrQuotedMessageWithdrawn, got %v", sendErr)
 		}
 
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		// readRoomBodies updates RAM, writes SQLite via writeRoomMessagesToCache,
+		// and then invokes s.notify(); wait for notification so SQLite has committed.
+		for {
 			msgs, _ := store.RoomMessages("room_a")
-			if catchupGets.Load() >= 1 && len(msgs) == 1 && msgs[0].ID == "msg_server_accepted" {
+			cached, cErr := cs.ListMessages(ctx, "room_a", 50)
+			if catchupGets.Load() >= 1 &&
+				len(msgs) == 1 && msgs[0].ID == "msg_server_accepted" &&
+				cErr == nil && len(cached) == 1 && cached[0].ID == "msg_server_accepted" {
 				break
 			}
-			time.Sleep(15 * time.Millisecond)
+			select {
+			case <-notifyCh:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for catchup reconciliation (gets=%d ram=%+v cached=%+v err=%v)",
+					catchupGets.Load(), msgs, cached, cErr)
+			}
 		}
 		if got := catchupGets.Load(); got < 1 {
 			t.Fatalf("expected unconditional catchup GET after canceled POST retraction, got %d", got)

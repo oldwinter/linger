@@ -178,11 +178,12 @@ type AppStore struct {
 	platformFields
 
 	mu sync.RWMutex
-	// cacheWriteMu serializes SQLite cache writes (RLock) against retraction
-	// scrubs (exclusive Lock) so concurrent UpsertRooms/UpsertMessages never
-	// block each other while stale writers can never resurrect withdrawn data.
-	// Lock ordering invariant: ALWAYS acquire cacheWriteMu BEFORE s.mu.
-	cacheWriteMu                sync.RWMutex
+	// Strict acyclic lock hierarchy:
+	//   messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu -> edgeStreamMu
+	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
+	cacheWriteMu sync.RWMutex
+	outboxMu     sync.RWMutex
+	retractedEmitState
 	sessionTheme                *config.ThemePreference
 	sessionLang                 *config.LanguagePreference
 	connGen                     uint64
@@ -234,6 +235,7 @@ type AppStore struct {
 	testBeforeCacheUpsert       func(roomID string)
 	testBeforeOnlineMessagePost func(roomID string)
 	testUpdateOutboxPayloadHook func(ctx context.Context, cs *cache.Store, id int64, payload any) error
+	outboxRetractionTestHooks
 	roomCatchupRetryBaseDelay   time.Duration
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
@@ -298,6 +300,8 @@ type AppStore struct {
 	computers             []api.LocalComputer
 	computersLoaded       bool
 	pausedTargetOutbox    map[int64]pausedOutboxMarker
+	committedOutboxItems  map[int64]struct{}
+	committedOutboxOrder  []int64
 	localModels           *api.LocalModelsView
 	cacheStats            cache.CacheStats
 	offlineViewingCache   bool
@@ -2344,20 +2348,13 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.phase != prevPhase ||
 		s.offlineViewingCache != prevOffline ||
 		s.transientError != prevErr
-	if st == realtime.StateConnected {
+	if st == realtime.StateConnected && needHydrate {
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
-	if st == realtime.StateConnected {
-		if needHydrate {
-			s.scheduleCoalescedRefresh(ctx, gen)
-			s.endBackgroundDrain()
-		} else {
-			s.bgWG.Go(func() {
-				defer s.endBackgroundDrain()
-				s.drainOutboxes(ctx)
-			})
-		}
+	if st == realtime.StateConnected && needHydrate {
+		s.scheduleCoalescedRefresh(ctx, gen)
+		s.endBackgroundDrain()
 	}
 	if changed {
 		s.notify()
@@ -2425,7 +2422,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
 	if len(rooms) > 0 && len(s.rooms) == 0 {
-		s.rooms = rooms
+		s.rooms = s.scrubRoomsForCacheLocked(rooms)
 	}
 	if len(wis) > 0 && len(s.workItems) == 0 {
 		s.workItems = wis
