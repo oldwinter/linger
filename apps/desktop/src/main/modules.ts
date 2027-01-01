@@ -30,6 +30,15 @@ export interface ComputerUseApp {
   readonly windowIds: readonly number[];
 }
 
+export interface ExternalForegroundLeaseStatus {
+  readonly active: boolean;
+  readonly holderId: string;
+  readonly ownerKind: string;
+  readonly mode: string;
+  readonly deferLocalUnifiedMemory: boolean;
+  readonly expiresAt?: string;
+}
+
 export type StopReason = "quit" | "update" | "logout";
 
 /** The local instance name the desktop shell installs and manages. */
@@ -67,6 +76,9 @@ export interface BusEvents {
   "computer.binary_rotation_pending": [];
   "computer_use.changed": [apps: readonly ComputerUseApp[]];
   "deferred-upgrade.changed": [];
+  "foreground_lease.changed": [
+    lease: ExternalForegroundLeaseStatus | undefined,
+  ];
   "diagnostics.changed": [];
   "dock-visibility.changed": [state: DockVisibilityStateSnapshot];
   "driver-update.busy": [busy: boolean];

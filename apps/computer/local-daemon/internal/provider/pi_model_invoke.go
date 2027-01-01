@@ -29,7 +29,19 @@ func piModelInvokeEnvironment(installed ModelInvokeRuntime, request ModelInvokeR
 	if toolsNode := strings.TrimSpace(localworkspace.EnvLookup(installed.Environment, "LINGER_TOOLS_NODE_PATH")); toolsNode != "" && filepath.IsAbs(toolsNode) {
 		scrubbed["LINGER_TOOLS_NODE_PATH"] = toolsNode
 	}
-	return localworkspace.PiSourceEnvironment(scrubbed)
+	env, err := localworkspace.PiSourceEnvironment(scrubbed)
+	if err != nil {
+		return nil, err
+	}
+	for key := range env {
+		if strings.EqualFold(key, native.PiSkydivePriorityEnvKey) {
+			delete(env, key)
+		}
+	}
+	if priority := native.NormalizeSkydivePriority(request.InferencePriority); priority != "" && native.IsManagedLocalKitModel(request.Model) {
+		env[native.PiSkydivePriorityEnvKey] = priority
+	}
+	return env, nil
 }
 
 func invokePiModel(
@@ -90,7 +102,7 @@ func invokePiModel(
 		}
 	}
 	reqOpts = native.ApplyLocalOMLXRequestOptions(reqOpts, request.Model, request.LocalEngine, request.ReasoningEffort)
-	if reqOpts.NeedsExtension() {
+	if reqOpts.NeedsExtension() || (isOMLX && environment[native.PiSkydivePriorityEnvKey] != "") {
 		extensionFile, err = native.WritePiRequestOptionsExtension(scratch, reqOpts)
 		if err != nil {
 			if errors.Is(err, native.ErrPiInvalidOutputSchema) {
@@ -112,6 +124,12 @@ func invokePiModel(
 		}
 		if request.OMLXCacheOff {
 			environment[native.PiOMLXCacheOffEnvKey] = "1"
+		}
+	}
+	if extensionFile == "" && environment[native.PiSkydivePriorityEnvKey] != "" && native.IsManagedLocalKitModel(request.Model) {
+		extensionFile, err = native.WritePiPriorityExtension(scratch)
+		if err != nil {
+			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi priority extension"}
 		}
 	}
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))

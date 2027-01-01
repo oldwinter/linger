@@ -352,3 +352,21 @@ func TestFormatTriageSummaryFenceBoundsAndBoundaryNeutralization(t *testing.T) {
 		})
 	}
 }
+
+func TestBoundedEventDataKeepsWholeFollowUps(t *testing.T) {
+	t.Parallel()
+	const base = "a line\n<12>\n" + "\u00e9"
+	const first = "\n<follow_up_event index=\"1\">\nreply\n</follow_up_event>"
+	const second = "\n<follow_up_event index=\"2\">\nsecond reply\n</follow_up_event>"
+	const marker = "\n[Event truncated]"
+	text := base + first + second
+	for i := 0; i <= utf8.RuneCountInString(text); i++ {
+		got := boundedEventData(text, i)
+		if !utf8.ValidString(got) || utf8.RuneCountInString(got) > i {
+			t.Fatalf("invalid result at %d: %q", i, got)
+		}
+		if i >= utf8.RuneCountInString(base+marker) && got != base+marker && got != base+first+marker && got != text {
+			t.Fatalf("partial follow-up at %d: %q", i, got)
+		}
+	}
+}

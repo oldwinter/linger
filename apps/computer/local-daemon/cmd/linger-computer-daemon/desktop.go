@@ -56,24 +56,25 @@ type desktopIdentity struct {
 // desktopStatus is one JSON line a Desktop-owned Daemon writes to stdout or the
 // Desktop control socket.
 type desktopStatus struct {
-	Type                  string                      `json:"type"`
-	GatewayState          string                      `json:"gateway_state"`
-	DaemonMode            string                      `json:"daemon_mode,omitempty"`
-	ActiveOperations      int                         `json:"active_operations"`
-	ExecutingOperations   *int                        `json:"executing_operations,omitempty"`
-	ActiveModelInvokes    int                         `json:"active_model_invokes"`
-	ActiveGatewayRequests *int                        `json:"active_gateway_requests,omitempty"`
-	LocalModelBusyIDs     []string                    `json:"local_model_busy_ids,omitempty"`
-	HerdrCoreWorkingIDs   []string                    `json:"herdr_core_working_ids,omitempty"`
-	HerdrCoreWatchOnline  *bool                       `json:"herdr_core_watch_online,omitempty"`
-	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
-	PID                   int                         `json:"pid,omitempty"`
-	ExecutablePath        string                      `json:"executable_path,omitempty"`
-	BinarySHA256          string                      `json:"binary_sha256,omitempty"`
-	AppVersion            string                      `json:"app_version,omitempty"`
-	DaemonVersion         string                      `json:"daemon_version,omitempty"`
-	ComputerID            string                      `json:"computer_id,omitempty"`
-	BridgeProtocolVersion int                         `json:"bridge_protocol_version,omitempty"`
+	Type                  string                                      `json:"type"`
+	GatewayState          string                                      `json:"gateway_state"`
+	DaemonMode            string                                      `json:"daemon_mode,omitempty"`
+	ActiveOperations      int                                         `json:"active_operations"`
+	ExecutingOperations   *int                                        `json:"executing_operations,omitempty"`
+	ActiveModelInvokes    int                                         `json:"active_model_invokes"`
+	ActiveGatewayRequests *int                                        `json:"active_gateway_requests,omitempty"`
+	LocalModelBusyIDs     []string                                    `json:"local_model_busy_ids,omitempty"`
+	HerdrCoreWorkingIDs   []string                                    `json:"herdr_core_working_ids,omitempty"`
+	HerdrCoreWatchOnline  *bool                                       `json:"herdr_core_watch_online,omitempty"`
+	ComputerUseApps       []localtools.ComputerUseApp                 `json:"computer_use_apps,omitempty"`
+	PID                   int                                         `json:"pid,omitempty"`
+	ExecutablePath        string                                      `json:"executable_path,omitempty"`
+	BinarySHA256          string                                      `json:"binary_sha256,omitempty"`
+	AppVersion            string                                      `json:"app_version,omitempty"`
+	DaemonVersion         string                                      `json:"daemon_version,omitempty"`
+	ComputerID            string                                      `json:"computer_id,omitempty"`
+	BridgeProtocolVersion int                                         `json:"bridge_protocol_version,omitempty"`
+	ForegroundLease       *localtools.ExternalForegroundLeaseSnapshot `json:"foreground_lease,omitempty"`
 }
 
 type desktopStatusSource interface {
@@ -81,6 +82,10 @@ type desktopStatusSource interface {
 	ActiveOperationCount() int
 	ActiveModelInvokeCount() int
 	ActiveComputerUseApps() []localtools.ComputerUseApp
+}
+
+type desktopForegroundLeaseSource interface {
+	ExternalForegroundLeaseStatus() localtools.ExternalForegroundLeaseSnapshot
 }
 
 type daemonModeStatusSource interface {
@@ -142,28 +147,44 @@ func (p desktopRuntimeProxy) toOverride() computerconfig.RuntimeProxyOverride {
 // desktopLine is any line the Desktop app writes to the Daemon's stdin or
 // Desktop control socket.
 type desktopLine struct {
-	Type                  string                        `json:"type"`
-	AuthToken             string                        `json:"auth_token,omitempty"`
-	BridgeProtocolVersion int                           `json:"bridge_protocol_version,omitempty"`
-	Features              []string                      `json:"features"`
-	ID                    string                        `json:"id"`
-	OK                    bool                          `json:"ok"`
-	Permissions           []localtools.LingerPermission `json:"permissions"`
-	Error                 string                        `json:"error"`
-	Reason                string                        `json:"reason"`
-	BundleID              string                        `json:"bundle_id"`
-	PID                   int                           `json:"pid"`
-	Python                string                        `json:"python"`
-	ModuleDirectory       string                        `json:"module_dir"`
-	Enabled               *bool                         `json:"enabled,omitempty"`
-	Module                string                        `json:"module,omitempty"`
-	Mode                  string                        `json:"mode,omitempty"`
-	Source                string                        `json:"source,omitempty"`
-	StopManagedServices   bool                          `json:"stop_managed_services"`
-	HTTPSProxy            string                        `json:"https_proxy,omitempty"`
-	HTTPProxy             string                        `json:"http_proxy,omitempty"`
-	NoProxy               string                        `json:"no_proxy,omitempty"`
-	RuntimeProxy          *desktopRuntimeProxy          `json:"runtime_proxy,omitempty"`
+	Action                  string                        `json:"action"`
+	HolderID                string                        `json:"holder_id"`
+	OwnerKind               string                        `json:"owner_kind"`
+	TTLMS                   int64                         `json:"ttl_ms"`
+	DeferLocalUnifiedMemory bool                          `json:"defer_local_unified_memory"`
+	Type                    string                        `json:"type"`
+	AuthToken               string                        `json:"auth_token,omitempty"`
+	BridgeProtocolVersion   int                           `json:"bridge_protocol_version,omitempty"`
+	Features                []string                      `json:"features"`
+	ID                      string                        `json:"id"`
+	OK                      bool                          `json:"ok"`
+	Permissions             []localtools.LingerPermission `json:"permissions"`
+	Error                   string                        `json:"error"`
+	Reason                  string                        `json:"reason"`
+	BundleID                string                        `json:"bundle_id"`
+	PID                     int                           `json:"pid"`
+	Python                  string                        `json:"python"`
+	ModuleDirectory         string                        `json:"module_dir"`
+	Enabled                 *bool                         `json:"enabled,omitempty"`
+	Module                  string                        `json:"module,omitempty"`
+	Mode                    string                        `json:"mode,omitempty"`
+	Source                  string                        `json:"source,omitempty"`
+	StopManagedServices     bool                          `json:"stop_managed_services"`
+	HTTPSProxy              string                        `json:"https_proxy,omitempty"`
+	HTTPProxy               string                        `json:"http_proxy,omitempty"`
+	NoProxy                 string                        `json:"no_proxy,omitempty"`
+	RuntimeProxy            *desktopRuntimeProxy          `json:"runtime_proxy,omitempty"`
+}
+
+func (l desktopLine) foregroundLeaseRequest() localtools.ExternalForegroundLeaseRequest {
+	return localtools.ExternalForegroundLeaseRequest{
+		Action:                  l.Action,
+		HolderID:                l.HolderID,
+		OwnerKind:               l.OwnerKind,
+		Mode:                    l.Mode,
+		TTLMS:                   l.TTLMS,
+		DeferLocalUnifiedMemory: l.DeferLocalUnifiedMemory,
+	}
 }
 
 func (l desktopLine) runtimeProxyOverride() (computerconfig.RuntimeProxyOverride, bool) {
@@ -196,24 +217,26 @@ type desktopChannel struct {
 	mu sync.Mutex
 	// permissions is set once the app's hello announced permission requests;
 	// an app without it never answers them.
-	permissions, prepareKit   bool
-	closed                    bool
-	shutdownReason            string
-	pending                   map[string]chan desktopLine
-	onStopComputerUseApp      func(bundleID string, pid int)
-	onStopAllComputerUse      func()
-	onDrainEnter              func(reason string)
-	onDrainEnterSnapshot      func(reason string) (bool, int, int)
-	onDrainExit               func()
-	onInterruptForUpdate      func(reason string)
-	onInterruptForUpdateStart func(reason string) func()
-	onShutdownStart           func(reason string) func()
-	onAirgapSet               func(enabled bool, source string) error
-	onModuleSet               func(module string, enabled bool) error
-	onDaemonModeSet           func(mode string) (string, int, int, error)
-	onSetWorldRadioAirGapped  func(enabled bool)
-	onRuntimeProxyUpdate      func(override computerconfig.RuntimeProxyOverride)
-	onPrepareShutdown         func(stopManagedServices bool)
+	permissions, prepareKit     bool
+	closed                      bool
+	shutdownReason              string
+	pending                     map[string]chan desktopLine
+	onStopComputerUseApp        func(bundleID string, pid int)
+	onStopAllComputerUse        func()
+	onDrainEnter                func(reason string)
+	onDrainEnterSnapshot        func(reason string) (bool, int, int)
+	onDrainExit                 func()
+	onInterruptForUpdate        func(reason string)
+	onInterruptForUpdateStart   func(reason string) func()
+	onShutdownStart             func(reason string) func()
+	onAirgapSet                 func(enabled bool, source string) error
+	onModuleSet                 func(module string, enabled bool) error
+	onDaemonModeSet             func(mode string) (string, int, int, error)
+	onSetWorldRadioAirGapped    func(enabled bool)
+	onRuntimeProxyUpdate        func(override computerconfig.RuntimeProxyOverride)
+	onPrepareShutdown           func(stopManagedServices bool)
+	onForegroundLease           func(req localtools.ExternalForegroundLeaseRequest)
+	onForegroundLeaseReleaseAll func()
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -258,11 +281,15 @@ func (c *desktopChannel) readWithShutdown(stdin io.Reader, shutdown func(reason 
 	c.closed = true
 	reason := c.shutdownReason
 	startCb := c.onShutdownStart
+	releaseAll := c.onForegroundLeaseReleaseAll
 	for id, reply := range c.pending {
 		close(reply)
 		delete(c.pending, id)
 	}
 	c.mu.Unlock()
+	if releaseAll != nil {
+		releaseAll()
+	}
 	var wait func()
 	if startCb != nil {
 		wait = startCb(reason)
@@ -404,6 +431,15 @@ func (c *desktopChannel) receive(line desktopLine) {
 		c.mu.Unlock()
 		if cb != nil {
 			go cb()
+		}
+	case "desktop.foreground_lease":
+		cb := c.onForegroundLease
+		req := line.foregroundLeaseRequest()
+		c.mu.Unlock()
+		// Execute synchronously on the stdin reader goroutine so acquire/release
+		// messages and EOF auto-release preserve strict FIFO ordering.
+		if cb != nil {
+			cb(req)
 		}
 	case "drain_enter":
 		c.mu.Unlock()
@@ -617,7 +653,14 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 		}
 		herdrWatchOnline = hs.HerdrCoreWatchOnline()
 	}
+	var foregroundLease *localtools.ExternalForegroundLeaseSnapshot
+	if ls, ok := source.(desktopForegroundLeaseSource); ok {
+		if lease := ls.ExternalForegroundLeaseStatus(); lease.Active {
+			foregroundLease = &lease
+		}
+	}
 	return desktopStatus{
+		ForegroundLease:       foregroundLease,
 		Type:                  "status",
 		GatewayState:          source.GatewayState(),
 		DaemonMode:            mode,
@@ -649,6 +692,10 @@ func cloneOptionalInt(v *int) *int {
 
 func cloneDesktopStatus(current desktopStatus) desktopStatus {
 	snapshot := current
+	if current.ForegroundLease != nil {
+		lease := *current.ForegroundLease
+		snapshot.ForegroundLease = &lease
+	}
 	snapshot.ExecutingOperations = cloneOptionalInt(current.ExecutingOperations)
 	snapshot.ActiveGatewayRequests = cloneOptionalInt(current.ActiveGatewayRequests)
 	snapshot.LocalModelBusyIDs = slices.Clone(current.LocalModelBusyIDs)
@@ -746,7 +793,22 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 			return false
 		}
 	}
-	return true
+	return foregroundLeaseEqual(a.ForegroundLease, b.ForegroundLease)
+}
+
+func foregroundLeaseEqual(a, b *localtools.ExternalForegroundLeaseSnapshot) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Active == b.Active &&
+		a.HolderID == b.HolderID &&
+		a.OwnerKind == b.OwnerKind &&
+		a.Mode == b.Mode &&
+		a.DeferLocalUnifiedMemory == b.DeferLocalUnifiedMemory &&
+		a.ExpiresAt.Equal(b.ExpiresAt)
 }
 
 type desktopUpdateDrainController interface {

@@ -110,4 +110,47 @@ describe("channel-payload-guards", () => {
     ]);
     expect(targets.get("plugin.p_ok.chat")?.capabilities).toEqual(["text"]);
   });
+
+  it("applies per-package local execution exceptions when unverified plugins are globally disabled", () => {
+    const targets = buildPairedChannelTargets({
+      dataPresent: true,
+      isPending: false,
+      supportedProviders: [],
+      plugins: [],
+      bindings: [],
+      computers: [
+        {
+          computer_id: "comp_1",
+          status: "online",
+          allow_unverified_plugins: false,
+          local_plugins: [
+            {
+              id: "blocked_local",
+              source: "local",
+              fingerprint: "fp_blocked",
+              enabled: true,
+              channels: [{ id: "chat", name: "Blocked", status: "pairable" }],
+            },
+            {
+              id: "approved_marketplace",
+              source: "local",
+              allow_unverified: true,
+              fingerprint: "fp_approved",
+              enabled: true,
+              channels: [{ id: "chat", name: "Approved", status: "pairable" }],
+            },
+          ],
+        },
+      ],
+      dedicatedProviders: new Set(),
+      openParam: undefined,
+      pinnedComputerId: null,
+      resolveChannelName: (_provider, fallback) => fallback,
+      canPairLocalChannel: (_plugin, channel) => channel.status === "pairable",
+    });
+
+    expect(Array.from(targets.keys())).toEqual([
+      "plugin.approved_marketplace.chat",
+    ]);
+  });
 });

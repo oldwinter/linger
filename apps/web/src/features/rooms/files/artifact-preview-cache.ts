@@ -4,6 +4,7 @@ import { registerTeamHubCacheCleaner } from "../teamhub-cache-cleanup";
 
 export interface ArtifactReadingPosition {
   pageNumber?: number;
+  pageOffsetRatio?: number;
   scale?: number;
   scrollTop?: number;
   scrollLeft?: number;

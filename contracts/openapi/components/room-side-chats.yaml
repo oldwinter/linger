@@ -11,6 +11,7 @@ components:
     SideChatRunState:
       type: string
       enum: [running, idle]
+      x-enum-varnames: [SideChatRunStateRunning, SideChatRunStateIdle]
       description: >-
         Current Meta Agent execution state for this Side Chat.
     SideChatEphemeralFilter:

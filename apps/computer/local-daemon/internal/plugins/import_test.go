@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestImportedSkillSurvivesDiscoveryAndOwnerChanges(t *testing.T) {
@@ -162,6 +164,107 @@ func TestMonitorRechecksAllDependencyContentOnLaunch(t *testing.T) {
 	check(cold, false)
 }
 
+// Installed programs hold tens of thousands of files, which Windows can take
+// minutes to read. Different bytes under the same size and time show whether a
+// check read them again.
+func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
+	opts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	root := filepath.Join(opts.PluginsDirectory, "notes")
+	entry := filepath.Join(root, dependencies, "demo", "entry.js")
+	settled := time.Now().Add(-time.Hour)
+	write := func(contents string, modified time.Time) {
+		t.Helper()
+		writePublicationFile(t, entry, contents)
+		if err := os.Chtimes(entry, modified, modified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"notes","name":"Notes","allowed_env":[{"key":"TOKEN","label":"Key","secret":true}]}`)
+	writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Test notes\n---\nTest.")
+	m := NewManager(opts)
+	defer m.Close()
+	m.Discover(t.Context(), nil)
+	reviewed, err := hashTree(root, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("first", settled)
+	fp, err := hashTree(root, packageContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A failed install is rolled back, so it must leave no check behind.
+	notes := m.active["notes"].spec
+	unsaved := storedState{Plugins: map[string]storedPluginEntry{"notes": {Fingerprint: notes.fingerprint, Env: map[string]string{"TOKEN": strings.Repeat("x", maxStoreBytes)}}}}
+	if err := m.acceptRuntime(unsaved, notes, reviewed); err == nil || len(m.readChecks()) != 0 {
+		t.Fatalf("kept the check of a failed install: %v", err)
+	}
+	if err := m.acceptRuntime(storedState{}, notes, reviewed); err != nil {
+		t.Fatal(err)
+	}
+
+	write("other", settled)
+	if got := m.Discover(t.Context(), nil).Plugins[0].Fingerprint; got != fp {
+		t.Fatal("discovery after an install read every dependency again")
+	}
+	save := ConfigureInput{PluginID: "notes", Fingerprint: fp, Enabled: new(true), EnvEntries: []wire.PluginEnvEntry{{Key: "TOKEN", Value: "test"}}}
+	if diag, err := m.Configure(t.Context(), save); err != nil || !diag.Enabled {
+		t.Fatalf("saving a key read every dependency again: %v", err)
+	}
+	if !m.active["notes"].spec.matchesFingerprint() {
+		t.Fatal("starting a process read every dependency again")
+	}
+	restarted := NewManager(opts)
+	defer restarted.Close()
+	restarted.StartupSnapshot(t.Context())
+	if spec := restarted.active["notes"].spec; spec.fingerprint != fp || !spec.matchesFingerprint() {
+		t.Fatal("a restart read every dependency again")
+	}
+
+	// A save can read the package and then fail. A monitor sweep that overlaps or
+	// follows it must keep that result, or a retry would read everything again.
+	seen := m.readChecks()
+	overlapping, err := scanLocalManifests(m.pluginsDir, "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	touched := settled.Add(time.Minute)
+	write("first", touched)
+	if _, err := m.lookupSpecForConfigure("notes"); err != nil {
+		t.Fatal(err)
+	}
+	m.recordChecks(seen, overlapping...)
+	m.lastScan = time.Time{}
+	m.MonitorSnapshot(t.Context())
+	write("other", touched)
+	if !m.active["notes"].spec.matchesFingerprint() || m.readChecks()["notes"].Stamp != m.active["notes"].spec.stamp {
+		t.Fatal("a monitor sweep discarded a newer check")
+	}
+
+	write("other", settled)
+	if _, err := m.lookupSpecForConfigure("notes"); err != nil {
+		t.Fatal(err)
+	}
+	changed := m.readChecks()["notes"]
+	m.lastScan = time.Time{}
+	m.MonitorSnapshot(t.Context())
+	if changed.Fingerprint == fp || m.readChecks()["notes"] != changed {
+		t.Fatal("a monitor sweep saved the result it reused")
+	}
+	if m.active["notes"].spec.matchesFingerprint() || m.Discover(t.Context(), nil).Plugins[0].Enabled {
+		t.Fatal("missed a changed dependency of the same size")
+	}
+	// A lost or damaged record costs one full read and never the grant.
+	write("first", settled)
+	m.Discover(t.Context(), nil)
+	for _, record := range []string{"damaged", fmt.Sprintf(`{"notes":{"stamp":%q}}`, m.readChecks()["notes"].Stamp)} {
+		writePublicationFile(t, filepath.Join(opts.StateDirectory, checksFileName), record)
+		if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint != fp || !got.Enabled {
+			t.Fatalf("lost the grant of an unchanged package: %+v", got)
+		}
+	}
+}
+
 func TestRejectLinkedSkillsRoot(t *testing.T) {
 	root, external := t.TempDir(), t.TempDir()
 	if err := os.Mkdir(filepath.Join(external, "notes"), 0700); err != nil {
@@ -252,6 +355,15 @@ func TestUnsupportedPlatformCannotActivateAnInstalledGrant(t *testing.T) {
 	}
 }
 
+func TestPackageExecutableNeedsExecuteBitsOnlyWhereTheHostHasThem(t *testing.T) {
+	spec := Spec{ID: "sample", sourcePath: filepath.Join(t.TempDir(), "sample")}
+	writePublicationFile(t, filepath.Join(spec.sourcePath, "bin", "tool"), "test")
+	_, path, _ := spec.packageExecutable("tool", false, "bin")
+	if found := path != ""; found != (runtime.GOOS == "windows") {
+		t.Fatalf("bundled command without execute bits found = %v on %s", found, runtime.GOOS)
+	}
+}
+
 func TestPackageMetadataUsesOnlyDiscoveredCapabilitiesAndBundledFiles(t *testing.T) {
 	root := t.TempDir()
 	write := func(name, data string, perm os.FileMode) {
@@ -288,7 +400,7 @@ connectors:
 			t.Fatal("arguments escaped into the public metadata")
 		}
 	}
-	check(`"runs_local_code":false`, `"capabilities":["connector","skill"]`, `"platforms":["macos","linux"]`)
+	check(`"runs_local_code":false`, `"capabilities":["connector","skill"]`, `"platforms":["macos","linux"]`, `"connector_urls":["https://example.org/mcp"]`)
 	write("skills/docs/scripts/tool.sh", "exit 1", 0600)
 	check(`"runs_local_code":true`)
 	write("manifest.yaml", `id: sample
@@ -299,7 +411,7 @@ requirements: [node]
 connectors:
   - {id: local, name: Local, transport: stdio, command: search, npm_package: "tool@1.2.3"}
 `, 0600)
-	check(`"requirements":["node","sample"]`, `"npm_packages":["tool@1.2.3"]`)
+	check(`"requirements":["node","sample"]`, `"npm_packages":["tool@1.2.3"]`, `"connector_urls":[]`)
 	write("runtime/node_modules/.bin/search", "exit 1", 0700)
 	check(`"npm_packages":["tool@1.2.3"]`)
 	write("bin/sample", "exit 1", 0700)
@@ -325,5 +437,117 @@ connectors:
 	}
 	if specs := LoadLocalManifests(root); len(specs) != 1 || !specs[0].unverified || specs[0].Command != "" {
 		t.Fatal("unsupported package must remain removable but inert")
+	}
+}
+
+// writeReceipt records the current contents as Desktop does after a
+// marketplace install.
+func writeReceipt(t *testing.T, root, repo string) {
+	t.Helper()
+	digest, err := hashTree(root, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePublicationFile(t, filepath.Join(root, receiptFile), fmt.Sprintf(`{"id":"demo","version":"1.0.0","repo":%q,"contentDigest":%q}`, repo, digest))
+}
+
+func TestOnlyUnmodifiedOfficialPackagesRunWithoutTheSwitch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, root string)
+		runs    bool
+	}{
+		"official":           {func(t *testing.T, root string) { writeReceipt(t, root, officialMarketplace) }, true},
+		"no receipt":         {func(*testing.T, string) {}, false},
+		"other marketplace":  {func(t *testing.T, root string) { writeReceipt(t, root, "example/linger-plugins") }, false},
+		"unreadable receipt": {func(t *testing.T, root string) { writePublicationFile(t, filepath.Join(root, receiptFile), "{") }, false},
+		"mismatched digest": {func(t *testing.T, root string) {
+			writePublicationFile(t, filepath.Join(root, receiptFile), `{"repo":"simplexai-labs/linger-plugins","contentDigest":"invalid"}`)
+		}, false},
+		"edited contents": {func(t *testing.T, root string) {
+			writeReceipt(t, root, officialMarketplace)
+			writePublicationFile(t, filepath.Join(root, "bin", "chat"), "edited")
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewManager(Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()})
+			defer m.Close()
+			root := filepath.Join(m.pluginsDir, "demo")
+			writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"demo","name":"Demo","channels":[{"id":"chat","name":"Chat","command":"chat","transport":"stdio"}]}`)
+			writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes\n---\nTest")
+			writePublicationFile(t, filepath.Join(root, "skills", "notes", "scripts", "run.sh"), "fixture")
+			writePublicationFile(t, filepath.Join(root, "bin", "chat"), "fixture")
+			if err := os.Chmod(filepath.Join(root, "bin", "chat"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tc.prepare(t, root)
+			if diag := m.Discover(t.Context(), nil).Plugins[0]; diag.Enabled || m.ActiveSkills().Root != "" || diag.Channels[0].Status == "pairable" {
+				t.Fatal("a marketplace install must not enable the plugin")
+			}
+			check := func(diag wire.PluginDiagnostic, runs bool) {
+				t.Helper()
+				mounted := m.ActiveSkills().Root != ""
+				if (diag.Status == "ready") != runs || (diag.Channels[0].Status == "pairable") != runs || mounted != runs {
+					t.Fatalf("runs=%v, mounted=%v: %+v", runs, mounted, diag)
+				}
+				if (diag.AllowUnverified != nil) != tc.runs {
+					t.Fatalf("reported permission %v", diag.AllowUnverified)
+				}
+			}
+			check(enablePackage(t, m, "demo"), tc.runs)
+			for _, allow := range []bool{true, false} {
+				if _, err := m.Configure(t.Context(), ConfigureInput{PluginID: LocalPolicyPluginID, AllowUnverified: &allow}); err != nil {
+					t.Fatal(err)
+				}
+				// Turning the switch off takes effect before the next scan.
+				if !allow {
+					check(m.CurrentSnapshot().Plugins[0], tc.runs)
+				}
+				check(m.Discover(t.Context(), nil).Plugins[0], allow || tc.runs)
+			}
+			if m.CurrentSnapshot().AllowUnverified {
+				t.Fatal("the plugin changed the reported switch")
+			}
+		})
+	}
+}
+
+func TestInstallationDigestUsesLogicalIDAndDoesNotWeakenConsent(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "notes")
+	digest := func() string {
+		t.Helper()
+		got, err := InstallationDigest(dir, "notes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if digest() != "" {
+		t.Fatal("occupied empty destination")
+	}
+	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"notes","name":"Notes","command":"sample"}`)
+	original := digest()
+	writePublicationFile(t, filepath.Join(root, ".linger-source"), original)
+	if original == "" || digest() != original {
+		t.Fatal("receipt must not invalidate its own content digest")
+	}
+	if full, err := hashTree(root, packageContents); err != nil || full == original {
+		t.Fatalf("the grant must cover the receipt: %v", err)
+	}
+	before, _ := hashTree(root, packageContents)
+	writePublicationFile(t, filepath.Join(root, "runtime", "node_modules", "sample", "index.js"), "sample")
+	if digest() != original {
+		t.Fatal("installed programs are not part of the published package")
+	}
+	if after, err := hashTree(root, packageContents); err != nil || after == before {
+		t.Fatalf("the grant must cover installed programs: %v", err)
+	}
+	writePublicationFile(t, filepath.Join(root, "bin", "sample"), "sample")
+	if digest() == original {
+		t.Fatal("missed a local change")
+	}
+	writePublicationFile(t, filepath.Join(dir, "zzz.YML"), "id: notes\nname: Other\ncommand: other\n")
+	if _, err := InstallationDigest(dir, "notes"); err == nil {
+		t.Fatal("ignored a flat manifest sorted after the package")
 	}
 }

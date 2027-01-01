@@ -1110,6 +1110,8 @@ export function projectPluginDiagnostic(plugin: PluginDiagnostic) {
     ...(plugin.subscription_url
       ? { subscription_url: plugin.subscription_url }
       : {}),
+    ...(plugin.sign_in ? { sign_in: plugin.sign_in } : {}),
+    ...(plugin.install ? { install: plugin.install } : {}),
     ...(plugin.docs_url ? { docs_url: plugin.docs_url } : {}),
   };
 }
@@ -1125,6 +1127,8 @@ export interface LocalPluginConfigureCommand {
   readonly uninstall?: boolean;
   readonly envEntries?: readonly PluginEnvEntry[];
   readonly authorizeConnector?: string;
+  readonly signIn?: boolean;
+  readonly install?: boolean;
   readonly disconnectConnector?: string;
   readonly clearEnvKeys?: readonly string[];
   readonly signal?: AbortSignal;

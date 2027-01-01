@@ -461,6 +461,7 @@ export const runnerGatewayEnvelopeSchema = {
         "runtime_diagnostics_pending",
         "self_hosted_models",
         "local_plugins",
+        "local_plugin_setup",
         "mcp_diagnosis",
         "mcp_tools_baseline",
       ],
@@ -13206,6 +13207,12 @@ export const runnerGatewayEnvelopeSchema = {
             authorize_connector: {
               $ref: "#/$defs/PluginId",
             },
+            sign_in: {
+              type: "boolean",
+            },
+            install: {
+              type: "boolean",
+            },
             enabled: {
               type: "boolean",
             },
@@ -13512,6 +13519,31 @@ export const runnerGatewayEnvelopeSchema = {
         },
       },
     },
+    PluginInstall: {
+      type: "object",
+      additionalProperties: false,
+      required: ["state", "packages"],
+      properties: {
+        state: {
+          enum: ["available", "installing", "failed"],
+        },
+        packages: {
+          type: "array",
+          maxItems: 17,
+          items: {
+            type: "string",
+            maxLength: 256,
+          },
+        },
+        progress: {
+          $ref: "#/$defs/RuntimeSetupProgress",
+        },
+        message: {
+          type: "string",
+          maxLength: 512,
+        },
+      },
+    },
     PluginDiagnostic: {
       type: "object",
       additionalProperties: false,
@@ -13579,6 +13611,8 @@ export const runnerGatewayEnvelopeSchema = {
           type: "boolean",
         },
         allow_unverified: {
+          description:
+            "True when this plugin may run local programs whatever the Computer-wide switch says. Otherwise the switch decides.",
           type: "boolean",
         },
         install_hint: {
@@ -13597,6 +13631,12 @@ export const runnerGatewayEnvelopeSchema = {
         subscription_url: {
           type: "string",
           maxLength: 512,
+        },
+        sign_in: {
+          enum: ["available", "pending", "failed", "signed_in"],
+        },
+        install: {
+          $ref: "#/$defs/PluginInstall",
         },
         docs_url: {
           type: "string",

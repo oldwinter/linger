@@ -121,6 +121,7 @@ import {
   getMagpieInstallSpec,
   MAGPIE_RELEASES_URL,
 } from "./magpie-install-gate.js";
+import type { PluginMarketplace } from "./plugin-marketplace.js";
 import type { LocalPluginImporterHost } from "./local-plugins.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -586,6 +587,7 @@ export class DesktopIpcModule implements Module {
   readonly #artifactFiles: ArtifactFilesHost | undefined;
   readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
+  readonly #marketplace: PluginMarketplace | undefined;
   readonly #localPluginImporter: LocalPluginImporterHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
@@ -624,6 +626,7 @@ export class DesktopIpcModule implements Module {
     artifactFiles?: ArtifactFilesHost;
     agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
+    marketplace?: PluginMarketplace;
     localPluginImporter?: LocalPluginImporterHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
@@ -670,6 +673,7 @@ export class DesktopIpcModule implements Module {
     this.#artifactFiles = options.artifactFiles;
     this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
+    this.#marketplace = options.marketplace;
     this.#localPluginImporter = options.localPluginImporter;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
@@ -2112,19 +2116,25 @@ export class DesktopIpcModule implements Module {
     }
     const localPluginImporter = this.#localPluginImporter;
     if (localPluginImporter) {
+      const checkComputer = (expectedId: unknown) => () => {
+        if (
+          typeof expectedId !== "string" ||
+          !expectedId ||
+          ctx.config.get().computerId !== expectedId
+        ) {
+          throw new Error(
+            "The selected Computer changed. Select this Computer and try again.",
+          );
+        }
+      };
       handleMainFrame(IPC.pluginImportZip, (expectedId) =>
-        localPluginImporter.importZip(() => {
-          if (
-            typeof expectedId !== "string" ||
-            !expectedId ||
-            ctx.config.get().computerId !== expectedId
-          ) {
-            throw new Error(
-              "The selected Computer changed. Select this Computer and try again.",
-            );
-          }
-        }),
+        localPluginImporter.importZip(checkComputer(expectedId)),
       );
+      const marketplace = this.#marketplace;
+      if (marketplace)
+        handleMainFrame(IPC.pluginMarketplace, (expectedId, input) =>
+          marketplace.run(input, checkComputer(expectedId)),
+        );
     }
     const push = (): void => {
       sendToWindow(IPC.computerStatusEvent, status());

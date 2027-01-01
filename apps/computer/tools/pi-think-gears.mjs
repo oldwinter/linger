@@ -139,7 +139,14 @@ function extractErrorStatusCode(errorMessage, extractStructured) {
 function uiResultNeedsPlanningGear(event) {
   if (!event || !isUiExecToolName(event.toolName) || event.isError) return true;
   const m = extractUiExecObservationMeta(event);
-  if (m.errorCode || m.escalation || m.hasUnknownActions || m.stateReset) {
+  if (
+    m.errorCode ||
+    m.escalation ||
+    m.hasUnknownActions ||
+    m.stateReset ||
+    m.noChangeStreak > 0 ||
+    m.hadAdvisorGuidance
+  ) {
     return true;
   }
   const { textBlocks } = estimateContentCharsAndImages(event.content);

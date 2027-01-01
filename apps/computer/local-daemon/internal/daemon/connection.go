@@ -599,6 +599,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.compactionTokenDetails.Store(slices.Contains(command.ServiceFeatures, serviceFeatureCompactionTokenDetails))
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
 	d.localPlugins.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePlugins))
+	d.localPluginSetup.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePluginSetup))
 	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
 	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
 	d.hostMemoryPressurePolicyFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressurePolicy))
@@ -826,7 +827,7 @@ func (d *Daemon) updateRuntimeInventory(
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
 		WindowsGitBash:  d.WindowsGitBashReport(),
-		PluginInventory: publishedInventory,
+		PluginInventory: d.negotiatedPluginInventory(publishedInventory),
 		Payload:         payload,
 	}
 	if d.cliTools.Load() {
@@ -1022,6 +1023,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 		d.localPlugins.Store(false)
+		d.localPluginSetup.Store(false)
 		d.localGatewayV1.Store(false)
 		d.systemTelemetryPinnedSource.Store(false)
 		cleared = true
@@ -1400,7 +1402,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		helloFiltered = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
 	}
 	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, gates)
-	inventory := d.pluginInventory
+	inventory := d.negotiatedPluginInventory(d.pluginInventory)
 	if !gates.localPlugins {
 		inventory = nil
 	}

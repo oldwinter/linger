@@ -1248,11 +1248,12 @@ jobs:
       - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/process/sandbox ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
       - run: go test -trimpath -v ./internal/provider -run '^(TestWindowsAntigravityProbeUsesPrivateTempBase|TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders)$'
       - run: go test -trimpath -v ./internal/provider/native -run '^TestOwnedCommand'
+      - run: go test -trimpath -v ./internal/plugins -run '^(TestPackageExecutableNeedsExecuteBitsOnlyWhereTheHostHasThem|TestUnchangedDependenciesAreReadOnce)$'
       - name: Compile remaining non-executed Windows packages and tests
         run: |
           set -euo pipefail
           mapfile -t complement < <(
-            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/process/sandbox$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$|/internal/provider/native$)'
+            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/process/sandbox$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$|/internal/provider/native$|/internal/plugins$)'
           )
           if [ "${#complement[@]}" -gt 0 ]; then
             go test -trimpath -run '^$' "${complement[@]}"

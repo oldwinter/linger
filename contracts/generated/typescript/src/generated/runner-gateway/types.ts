@@ -130,6 +130,7 @@ export type ServiceFeature =
   | "runtime_diagnostics_pending"
   | "self_hosted_models"
   | "local_plugins"
+  | "local_plugin_setup"
   | "mcp_diagnosis"
   | "mcp_tools_baseline";
 export type JsonValue =
@@ -955,6 +956,8 @@ export type CapabilityPlugin = LocalSkillCommandIdentity & {
   plugin_id: PluginId;
   disconnect_connector?: PluginId;
   authorize_connector?: PluginId;
+  sign_in?: boolean;
+  install?: boolean;
   enabled?: boolean;
   allow_unverified?: boolean;
   uninstall?: boolean;
@@ -3850,6 +3853,9 @@ export interface PluginDiagnostic {
   plugin_version?: string;
   icon_svg?: string;
   uninstalled?: boolean;
+  /**
+   * True when this plugin may run local programs whatever the Computer-wide switch says. Otherwise the switch decides.
+   */
   allow_unverified?: boolean;
   install_hint?: string;
   /**
@@ -3866,6 +3872,8 @@ export interface PluginDiagnostic {
     | [string, string, string, string, string, string, string]
     | [string, string, string, string, string, string, string, string];
   subscription_url?: string;
+  sign_in?: "available" | "pending" | "failed" | "signed_in";
+  install?: PluginInstall;
   docs_url?: string;
   /**
    * @maxItems 16
@@ -4386,6 +4394,153 @@ export interface PluginDiagnostic {
       | "PLUGIN_PACKAGE_UNVERIFIED";
     message: string;
   };
+}
+export interface PluginInstall {
+  state: "available" | "installing" | "failed";
+  /**
+   * @maxItems 17
+   */
+  packages:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+  progress?: RuntimeSetupProgress;
+  message?: string;
+}
+export interface RuntimeSetupProgress {
+  completed: number;
+  total?: number;
 }
 export interface PluginEnvKeySpec {
   key: string;
@@ -6749,10 +6904,6 @@ export interface RuntimeSetupStatus {
   accepts_code?: boolean;
   progress?: RuntimeSetupProgress;
   error?: AgentRunnerError;
-}
-export interface RuntimeSetupProgress {
-  completed: number;
-  total?: number;
 }
 /**
  * Outcome of executing a read-only Routine precheck command inside an authorized WorkspaceGrant on the Local Computer Daemon.

@@ -111,7 +111,27 @@ func (w modelWriter) Write(ctx context.Context, owner roomagent.ModelCallOwner, 
 	if err != nil {
 		return Notes{}, err
 	}
-	return Parse(raw)
+	return parseGenerated(raw, outputLanguage)
+}
+
+func parseGenerated(raw []byte, language string) (Notes, error) {
+	return parseGeneratedWithBounds(raw, language, maxSections, maxBullets)
+}
+
+func parseGeneratedWithBounds(raw []byte, language string, sectionLimit, bulletLimit int) (Notes, error) {
+	notes, err := ParseWithBounds(raw, sectionLimit, bulletLimit)
+	if err != nil || language != "zh-CN" {
+		return notes, err
+	}
+	notes.Title = simplify(notes.Title)
+	for i := range notes.Sections {
+		section := &notes.Sections[i]
+		section.Heading = simplify(section.Heading)
+		for j, bullet := range section.Bullets {
+			section.Bullets[j] = simplify(bullet)
+		}
+	}
+	return notes, nil
 }
 
 func (w modelWriter) WriteFused(ctx context.Context, owner roomagent.ModelCallOwner, captureID string, opts WriteOptions) (Notes, error) {
@@ -166,7 +186,7 @@ func (w modelWriter) WriteFused(ctx context.Context, owner roomagent.ModelCallOw
 	if err != nil {
 		return Notes{}, err
 	}
-	return ParseWithBounds(raw, bounds.MaxSections, bounds.MaxBullets)
+	return parseGeneratedWithBounds(raw, opts.OutputLanguage, bounds.MaxSections, bounds.MaxBullets)
 }
 
 func truncateTranscript(transcript string) string {
