@@ -40,18 +40,28 @@ print_sanitized_pg_log() {
   if [[ -n ${HOME:-} && -d $HOME ]]; then
     home_real=$(cd -- "$HOME" 2>/dev/null && pwd -P || true)
   fi
+  # Pass literal redaction targets via ENVIRON (never awk -v) so backslashes
+  # such as Windows paths (C:\Users\team\name) or \n/\t tokens are never unescaped.
   sanitized=$(
     tail -n 200 -- "$log_file" | LC_ALL=C \
-      PG_REDACT_PASSWORD="${PGPASSWORD:-}" \
-      PG_REDACT_TOKEN="${TEAMHUB_TEST_RUN_TOKEN:-}" \
-      PG_REDACT_ROOT="${root:-}" \
-      PG_REDACT_ROOT_REAL="$root_real" \
-      PG_REDACT_HOME="${HOME:-}" \
-      PG_REDACT_HOME_REAL="$home_real" \
+      WITH_TEST_DB_REDACT_PGPASSWORD="${PGPASSWORD:-}" \
+      WITH_TEST_DB_REDACT_RUN_TOKEN="${TEAMHUB_TEST_RUN_TOKEN:-}" \
+      WITH_TEST_DB_REDACT_ROOT_RAW="${root:-}" \
+      WITH_TEST_DB_REDACT_ROOT_REAL="$root_real" \
+      WITH_TEST_DB_REDACT_HOME_RAW="${HOME:-}" \
+      WITH_TEST_DB_REDACT_HOME_REAL="$home_real" \
       awk '
-        function strip_trailing_slash(p) {
-          while (length(p) > 1 && substr(p, length(p), 1) == "/") {
-            p = substr(p, 1, length(p) - 1)
+        function strip_trailing_sep(p,    last) {
+          while (length(p) > 1) {
+            last = substr(p, length(p), 1)
+            if (last == "/") {
+              p = substr(p, 1, length(p) - 1)
+            } else if (last == "\\") {
+              if (length(p) == 3 && substr(p, 2, 1) == ":") break
+              p = substr(p, 1, length(p) - 1)
+            } else {
+              break
+            }
           }
           return p
         }
@@ -65,7 +75,7 @@ print_sanitized_pg_log() {
           }
           return out str
         }
-        function redact_uri_creds(str,    out, lower, at_pos, sep_pos, i, ch) {
+        function redact_uri_credentials(str,    out, lower, at_pos, sep_pos, i, ch) {
           out = ""
           while (length(str) > 0) {
             lower = tolower(str)
@@ -78,7 +88,7 @@ print_sanitized_pg_log() {
                 ch = substr(str, i, 1)
                 if (ch == "@") {
                   at_pos = i
-                } else if (ch ~ /[ \t\r\n"\047\/?#]/) {
+                } else if (ch ~ /[ \t\r\n"\047\/?#,;)>]/) {
                   sep_pos = i
                   break
                 }
@@ -96,7 +106,7 @@ print_sanitized_pg_log() {
         }
         function redact_secret_pairs(str,    lower) {
           lower = tolower(str)
-          if (match(lower, /(password|authorization|set-cookie|cookie|secret|token|api_key|apikey)["\047]?[ \t]*[:=]/)) {
+          if (match(lower, /(password|authorization|set-cookie|cookie|secret|token|api_key|api-key|apikey)["\047]?[ \t]*[:=]/)) {
             str = substr(str, 1, RSTART + RLENGTH - 1) "[redacted]"
             lower = tolower(str)
           }
@@ -108,16 +118,16 @@ print_sanitized_pg_log() {
           return str
         }
         BEGIN {
-          pw = ENVIRON["PG_REDACT_PASSWORD"]
-          tok = ENVIRON["PG_REDACT_TOKEN"]
-          root_dir = strip_trailing_slash(ENVIRON["PG_REDACT_ROOT"])
-          root_real = strip_trailing_slash(ENVIRON["PG_REDACT_ROOT_REAL"])
-          home_dir = strip_trailing_slash(ENVIRON["PG_REDACT_HOME"])
-          home_real = strip_trailing_slash(ENVIRON["PG_REDACT_HOME_REAL"])
-          if (root_dir == "/") root_dir = ""
-          if (root_real == "/") root_real = ""
-          if (home_dir == "/") home_dir = ""
-          if (home_real == "/") home_real = ""
+          pw = ENVIRON["WITH_TEST_DB_REDACT_PGPASSWORD"]
+          tok = ENVIRON["WITH_TEST_DB_REDACT_RUN_TOKEN"]
+          root_raw = strip_trailing_sep(ENVIRON["WITH_TEST_DB_REDACT_ROOT_RAW"])
+          root_real = strip_trailing_sep(ENVIRON["WITH_TEST_DB_REDACT_ROOT_REAL"])
+          home_raw = strip_trailing_sep(ENVIRON["WITH_TEST_DB_REDACT_HOME_RAW"])
+          home_real = strip_trailing_sep(ENVIRON["WITH_TEST_DB_REDACT_HOME_REAL"])
+          if (root_raw == "/" || root_raw == "\\") root_raw = ""
+          if (root_real == "/" || root_real == "\\") root_real = ""
+          if (home_raw == "/" || home_raw == "\\") home_raw = ""
+          if (home_real == "/" || home_real == "\\") home_real = ""
           max_lines = 12
           count = 0
         }
@@ -131,10 +141,10 @@ print_sanitized_pg_log() {
           if (length(pw) > 0) line = replace_literal(line, pw, "[redacted]")
           if (length(tok) > 0) line = replace_literal(line, tok, "[redacted]")
           if (length(root_real) > 0) line = replace_literal(line, root_real, "[pg-temp-root]")
-          if (length(root_dir) > 0) line = replace_literal(line, root_dir, "[pg-temp-root]")
+          if (length(root_raw) > 0) line = replace_literal(line, root_raw, "[pg-temp-root]")
           if (length(home_real) > 0) line = replace_literal(line, home_real, "[home]")
-          if (length(home_dir) > 0) line = replace_literal(line, home_dir, "[home]")
-          line = redact_uri_creds(line)
+          if (length(home_raw) > 0) line = replace_literal(line, home_raw, "[home]")
+          line = redact_uri_credentials(line)
           line = redact_secret_pairs(line)
           if (length(line) > 300) {
             line = substr(line, 1, 297) "..."

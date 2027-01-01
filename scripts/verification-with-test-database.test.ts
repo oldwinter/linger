@@ -133,6 +133,7 @@ async function createFakePgFixture(options?: {
   readonly pgCtlStartMode?:
     | "succeed"
     | "fail-with-secrets"
+    | "fail-multi-and-backslash"
     | "fail-missing-log"
     | "fail-empty-log";
 }): Promise<FakePgFixture> {
@@ -218,6 +219,30 @@ mkdir -p "$data_dir"
       printf '2027-01-01 14:21:17.811 CST [77333] FATAL:  postmaster became multithreaded during startup\\n'
       printf '2027-01-01 14:21:17.811 CST [77333] HINT:  Set the LC_ALL environment variable to a valid locale.\\n'
       printf '\\n'
+    } > "$log_file"
+    printf 'pg_ctl: could not start server\\nExamine the log output.\\n' >&2
+    exit 1
+  `;
+  } else if (mode === "fail-multi-and-backslash") {
+    pgCtlStartBehavior = `
+    pg_root=$(dirname "$log_file")
+    {
+      printf 'PG_ROOT=%s\\n' "$pg_root"
+      printf 'PGPASSWORD=%s\\n' "\${PGPASSWORD:-}"
+      printf 'TEAMHUB_TEST_RUN_TOKEN=%s\\n' "\${TEAMHUB_TEST_RUN_TOKEN:-}"
+    } > ${JSON.stringify(secretsFile)}
+    pad=$(printf 'z%.0s' {1..265})
+    {
+      printf 'LOG: primary=postgres://u1:secret1@127.0.0.1:5432/db replica=https://u2:secret2@example.com/hook\\n'
+      printf 'LOG: list=postgres://a1:s1@127.0.0.1:5432/db,postgresql://a2:s2@127.0.0.2:5432/db;http://a3:s3@example.test/p\\n'
+      printf 'LOG: clean=postgres://127.0.0.1:5432/db dirty=https://u3:secret3@example.com/cb\\n'
+      printf 'LOG: token=first_secret password=second_secret\\n'
+      printf 'LOG: Authorization: Bearer tok1; TOKEN=tok2\\n'
+      printf 'LOG: Bearer lone_tok1; Bearer lone_tok2\\n'
+      printf 'LOG: x-api-key: key_one; api_key=key_two\\n'
+      printf 'LOG: backslash home=%s\\\\pg.conf run=%s pw=%s\\n' "\${HOME:-}" "\${TEAMHUB_TEST_RUN_TOKEN:-}" "\${PGPASSWORD:-}"
+      printf 'LOG: %s postgres://tail:tail_uri_secret@127.0.0.1:5432/db\\n' "$pad"
+      printf '2027-01-01 14:21:17.811 CST [77333] FATAL:  postmaster became multithreaded during startup\\n'
     } > "$log_file"
     printf 'pg_ctl: could not start server\\nExamine the log output.\\n' >&2
     exit 1
@@ -556,6 +581,108 @@ describe("scripts/verification/with-test-database.sh", () => {
     const tailSection = result.stderr.split(`${header}\n`)[1] ?? "";
     const tailLines = tailSection.trimEnd().split("\n");
     expect(tailLines.length).toBeGreaterThan(0);
+    expect(tailLines.length).toBeLessThanOrEqual(12);
+    for (const line of tailLines) {
+      expect(line.length).toBeLessThanOrEqual(300);
+    }
+  });
+
+  it("redacts multiple URIs, multiple secret pairs, and backslash-containing literal values via ENVIRON", async () => {
+    const fixture = await createFakePgFixture({
+      pgCtlStartMode: "fail-multi-and-backslash",
+    });
+    const fakeToolsBin = path.join(fixture.root, "tools-bin");
+    await mkdir(fakeToolsBin, { recursive: true });
+    await writeExecutable(
+      path.join(fakeToolsBin, "openssl"),
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "rand" && "\${2:-}" == "-hex" && "\${3:-}" == "20" ]]; then
+  printf '%s\\n' 'pw\\tval\\\\end'
+  exit 0
+fi
+if [[ "\${1:-}" == "rand" && "\${2:-}" == "-hex" && "\${3:-}" == "16" ]]; then
+  printf '%s\\n' 'tok\\nval'
+  exit 0
+fi
+exit 1
+`,
+    );
+
+    const port = await allocatePort();
+    const windowsHome = "C:\\Users\\team\\name";
+    const result = spawnSync("bash", [scriptPath, fixture.childScript], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: {
+        PATH: `${fakeToolsBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        HOME: windowsHome,
+        TMPDIR: fixture.fakeTmp,
+        E2E_REAL_PG_BIN: fixture.pgBin,
+        TEAMHUB_TEST_POSTGRES_PORT: String(port),
+      },
+    });
+
+    expect(result.status).toBe(1);
+
+    const secrets = parseEnvDump(await readFile(fixture.secretsFile, "utf8"));
+    expect(secrets.PG_ROOT).toBeTruthy();
+    expect(secrets.PGPASSWORD).toBe("pw\\tval\\\\end");
+    expect(secrets.TEAMHUB_TEST_RUN_TOKEN).toBe("tok\\nval");
+    expect(existsSync(secrets.PG_ROOT!)).toBe(false);
+
+    expect(result.stderr).toContain(
+      "LOG: primary=postgres://[redacted]@127.0.0.1:5432/db replica=https://[redacted]@example.com/hook",
+    );
+    expect(result.stderr).toContain(
+      "LOG: list=postgres://[redacted]@127.0.0.1:5432/db,postgresql://[redacted]@127.0.0.2:5432/db;http://[redacted]@example.test/p",
+    );
+    expect(result.stderr).toContain(
+      "LOG: clean=postgres://127.0.0.1:5432/db dirty=https://[redacted]@example.com/cb",
+    );
+    expect(result.stderr).toContain("LOG: token=[redacted]");
+    expect(result.stderr).toContain("LOG: Authorization:[redacted]");
+    expect(result.stderr).toContain("LOG: Bearer [redacted]");
+    expect(result.stderr).toContain("LOG: x-api-key:[redacted]");
+    expect(result.stderr).toContain(
+      "LOG: backslash home=[home]\\pg.conf run=[redacted] pw=[redacted]",
+    );
+    expect(result.stderr).toContain(
+      "FATAL:  postmaster became multithreaded during startup",
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    for (const forbidden of [
+      "u1:secret1",
+      "secret1",
+      "u2:secret2",
+      "secret2",
+      "u3:secret3",
+      "secret3",
+      "a1:s1",
+      "a2:s2",
+      "a3:s3",
+      "first_secret",
+      "second_secret",
+      "tok1",
+      "tok2",
+      "lone_tok1",
+      "lone_tok2",
+      "key_one",
+      "key_two",
+      "tok\\nval",
+      "pw\\tval\\\\end",
+      windowsHome,
+      "tail:tail_uri",
+      "tail_uri_secret",
+    ]) {
+      expect(combined).not.toContain(forbidden);
+    }
+
+    const header =
+      "with-test-database.sh: temporary PostgreSQL startup log (sanitized tail):";
+    const tailSection = result.stderr.split(`${header}\n`)[1] ?? "";
+    const tailLines = tailSection.trimEnd().split("\n");
     expect(tailLines.length).toBeLessThanOrEqual(12);
     for (const line of tailLines) {
       expect(line.length).toBeLessThanOrEqual(300);
