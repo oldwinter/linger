@@ -207,15 +207,19 @@ type AppStore struct {
 	closedWhileVerifiedKey          config.CredentialBinding
 	closedWhileVerifiedToken        string
 	secretFlushActive               bool
+	inFlightSecretOp                *pendingSecretOp
 	nextVerifiedLifetimeGen         uint64
 	verifiedLifetimeGen             uint64
-	minValidVerifiedGen             uint64
+	minValidVerifiedGenByHost       map[hostSecretKey]uint64
+	minValidAuthEpochByHost         map[hostSecretKey]uint64
 	verifiedProofKey                map[uint64]config.CredentialBinding
 	verifiedProofToken              map[uint64]string
 	verifiedProofHost               map[uint64]config.HostProfile
 	verifiedHostOpGen               map[uint64]uint64
 	lastVerifiedGenByConn           map[uint64]uint64
-	persistedSecret                 string
+	lastVerifiedGenByHost           map[hostSecretKey]uint64
+	connHostByGen                   map[uint64]hostSecretKey
+	persistedSecretByHost           map[hostSecretKey]string
 	workspaceNoisePriv              []byte
 	drainDepth                      int
 	deferHostIODepth                int
@@ -1613,7 +1617,10 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.BindCredentials(token, noisePriv)
-	s.persistedSecret = token
+	hostKey := makeHostSecretKey(profile.ID, profile.AddedAt)
+	s.recordConnHostLocked(myGen, hostKey)
+	seedAuthEpoch := s.reserveNextAuthEpochForHostLocked(hostKey)
+	s.setPersistedSecretLocked(profile.ID, profile.AddedAt, token)
 	s.workspaceNoisePriv = append([]byte(nil), noisePriv...)
 	s.identityHostID = profile.ID
 	s.profileAddedAt = profile.AddedAt
@@ -1667,7 +1674,6 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.connSessionCtx = nil
 			s.identityHostID = ""
 			s.workspaceKey = config.CredentialBinding{}
-			s.persistedSecret = ""
 			s.workspaceNoisePriv = nil
 			s.phase = PhaseDisconnected
 			s.sseState = realtime.StateDisconnected
@@ -1749,6 +1755,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		return err
 	}
+	client.AdvanceAuthEpochTo(seedAuthEpoch)
 	clientPtr.Store(client)
 
 	// Probe 3-tier failover (LAN -> Tailscale -> Noise_XK E2EE Relay) whenever
@@ -2106,7 +2113,6 @@ func (s *AppStore) detachDisconnectLocked() disconnectCleanup {
 	s.verifiedLifetimeGen = 0
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.CredentialBinding{}
-	s.persistedSecret = ""
 	s.workspaceNoisePriv = nil
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected

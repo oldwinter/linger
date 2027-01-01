@@ -6,10 +6,129 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
 
+type hostSecretKey struct {
+	hostID  string
+	addedAt int64
+}
+
+func makeHostSecretKey(hostID string, addedAt time.Time) hostSecretKey {
+	var nanos int64
+	if !addedAt.IsZero() {
+		nanos = addedAt.UTC().UnixNano()
+	}
+	return hostSecretKey{hostID: hostID, addedAt: nanos}
+}
+
+func (s *AppStore) setPersistedSecretLocked(hostID string, addedAt time.Time, secret string) {
+	if hostID == "" || secret == "" {
+		return
+	}
+	if s.persistedSecretByHost == nil {
+		s.persistedSecretByHost = map[hostSecretKey]string{}
+	}
+	s.persistedSecretByHost[makeHostSecretKey(hostID, addedAt)] = secret
+}
+
+func (s *AppStore) persistedSecretForHostLocked(hostID string, addedAt time.Time) string {
+	if hostID == "" || s.persistedSecretByHost == nil {
+		return ""
+	}
+	return s.persistedSecretByHost[makeHostSecretKey(hostID, addedAt)]
+}
+
+func (s *AppStore) deletePersistedSecretForHostLocked(hostID string, addedAt time.Time) {
+	if hostID == "" || s.persistedSecretByHost == nil {
+		return
+	}
+	delete(s.persistedSecretByHost, makeHostSecretKey(hostID, addedAt))
+}
+
+func (s *AppStore) recordConnHostLocked(connGen uint64, hk hostSecretKey) {
+	if connGen == 0 || hk.hostID == "" {
+		return
+	}
+	if s.connHostByGen == nil {
+		s.connHostByGen = map[uint64]hostSecretKey{}
+	}
+	s.connHostByGen[connGen] = hk
+}
+
+func (s *AppStore) hostKeyForConnLocked(connGen, vGen uint64) hostSecretKey {
+	if connGen != 0 && connGen == s.connGen {
+		if s.identityHostID != "" {
+			return makeHostSecretKey(s.identityHostID, s.profileAddedAt)
+		}
+		if hk, ok := s.connHostByGen[connGen]; ok && hk.hostID != "" {
+			return hk
+		}
+		if s.cfg != nil {
+			if active, ok := s.cfg.ActiveHost(); ok && active.ID != "" {
+				return makeHostSecretKey(active.ID, active.AddedAt)
+			}
+		}
+	}
+	if connGen != 0 {
+		if hk, ok := s.connHostByGen[connGen]; ok && hk.hostID != "" {
+			return hk
+		}
+	}
+	if vGen != 0 {
+		if vHost, ok := s.verifiedProofHost[vGen]; ok && vHost.ID != "" {
+			return makeHostSecretKey(vHost.ID, vHost.AddedAt)
+		}
+	}
+	return hostSecretKey{}
+}
+
+func (s *AppStore) minValidVerifiedGenForHostLocked(hk hostSecretKey) uint64 {
+	if hk.hostID == "" || s.minValidVerifiedGenByHost == nil {
+		return 0
+	}
+	return s.minValidVerifiedGenByHost[hk]
+}
+
+func (s *AppStore) isVerifiedGenRevokedForHostLocked(hk hostSecretKey, vGen uint64) bool {
+	if vGen == 0 {
+		return false
+	}
+	return vGen < s.minValidVerifiedGenForHostLocked(hk)
+}
+
+func (s *AppStore) minValidAuthEpochForHostLocked(hk hostSecretKey) uint64 {
+	if hk.hostID == "" || s.minValidAuthEpochByHost == nil {
+		return 0
+	}
+	return s.minValidAuthEpochByHost[hk]
+}
+
+func (s *AppStore) advanceMinValidAuthEpochForHostLocked(hk hostSecretKey, minEpoch uint64) {
+	if hk.hostID == "" || minEpoch == 0 {
+		return
+	}
+	if s.minValidAuthEpochByHost == nil {
+		s.minValidAuthEpochByHost = map[hostSecretKey]uint64{}
+	}
+	if minEpoch > s.minValidAuthEpochByHost[hk] {
+		s.minValidAuthEpochByHost[hk] = minEpoch
+	}
+}
+
+func (s *AppStore) reserveNextAuthEpochForHostLocked(hk hostSecretKey) uint64 {
+	next := s.minValidAuthEpochForHostLocked(hk) + 1
+	if next == 0 {
+		next = 1
+	}
+	s.advanceMinValidAuthEpochForHostLocked(hk, next)
+	return next
+}
+
 func (s *AppStore) beginVerifiedLifetimeLocked(connGen uint64, h config.HostProfile, key config.CredentialBinding, token string, scopeChanged bool) (vGen uint64, mintedNew bool) {
+	hk := makeHostSecretKey(h.ID, h.AddedAt)
+	s.recordConnHostLocked(connGen, hk)
+	minValid := s.minValidVerifiedGenForHostLocked(hk)
 	if !scopeChanged &&
 		s.verifiedLifetimeGen != 0 &&
-		!s.isVerifiedGenRevokedLocked(s.verifiedLifetimeGen) &&
+		!s.isVerifiedGenRevokedForHostLocked(hk, s.verifiedLifetimeGen) &&
 		s.lastVerifiedGenByConn[connGen] == s.verifiedLifetimeGen {
 		vGen = s.verifiedLifetimeGen
 		if s.verifiedProofHost != nil {
@@ -26,8 +145,8 @@ func (s *AppStore) beginVerifiedLifetimeLocked(connGen uint64, h config.HostProf
 		}
 		return vGen, false
 	}
-	if s.nextVerifiedLifetimeGen < s.minValidVerifiedGen {
-		s.nextVerifiedLifetimeGen = s.minValidVerifiedGen
+	if s.nextVerifiedLifetimeGen < minValid {
+		s.nextVerifiedLifetimeGen = minValid
 	} else {
 		s.nextVerifiedLifetimeGen++
 	}
@@ -40,6 +159,10 @@ func (s *AppStore) beginVerifiedLifetimeLocked(connGen uint64, h config.HostProf
 		s.lastVerifiedGenByConn = map[uint64]uint64{}
 	}
 	s.lastVerifiedGenByConn[connGen] = vGen
+	if s.lastVerifiedGenByHost == nil {
+		s.lastVerifiedGenByHost = map[hostSecretKey]uint64{}
+	}
+	s.lastVerifiedGenByHost[hk] = vGen
 	if s.verifiedProofKey == nil {
 		s.verifiedProofKey = map[uint64]config.CredentialBinding{}
 	}
@@ -64,52 +187,96 @@ func (s *AppStore) beginVerifiedLifetimeLocked(connGen uint64, h config.HostProf
 	return vGen, true
 }
 
-// revokeActiveVerifiedLifetimeLocked advances the monotonic minValidVerifiedGen
-// watermark on explicit auth expiration, revocation, unpair, or account switch
-// so older verified lifetimes remain permanently fenced without bounded-map
-// eviction. When invoked for the active connection, it also bumps the client's
-// authEpoch and rolls back any unpersisted in-memory token to persistedSecret.
+func (s *AppStore) revokeHostKeyVerifiedLifetimeLocked(hk hostSecretKey) {
+	if hk.hostID == "" {
+		return
+	}
+	nextMin := s.nextVerifiedLifetimeGen + 1
+	if s.minValidVerifiedGenByHost == nil {
+		s.minValidVerifiedGenByHost = map[hostSecretKey]uint64{}
+	}
+	if nextMin > s.minValidVerifiedGenByHost[hk] {
+		s.minValidVerifiedGenByHost[hk] = nextMin
+	}
+	delete(s.lastVerifiedGenByHost, hk)
+	s.advanceMinValidAuthEpochForHostLocked(hk, s.minValidAuthEpochForHostLocked(hk)+1)
+	s.pruneVerifiedLifetimeMapsLocked()
+}
+
+// revokeActiveVerifiedLifetimeLocked advances the per-host monotonic
+// minValidVerifiedGenByHost and minValidAuthEpochByHost watermarks on explicit
+// auth expiration, revocation, unpair, or account switch so older lifetimes
+// for that exact host stay permanently fenced without invalidating another
+// host's benignly disconnected queued renewal. When invoked for the active
+// connection, it atomically bumps authEpoch and rolls back any unpersisted
+// in-memory token to that host's persistedSecretByHost entry.
 func (s *AppStore) revokeActiveVerifiedLifetimeLocked(connGen uint64) {
 	if connGen == s.connGen {
-		nextMin := s.nextVerifiedLifetimeGen + 1
-		if nextMin > s.minValidVerifiedGen {
-			s.minValidVerifiedGen = nextMin
+		hk := s.hostKeyForConnLocked(connGen, s.verifiedLifetimeGen)
+		if hk.hostID != "" {
+			nextMin := s.nextVerifiedLifetimeGen + 1
+			if s.minValidVerifiedGenByHost == nil {
+				s.minValidVerifiedGenByHost = map[hostSecretKey]uint64{}
+			}
+			if nextMin > s.minValidVerifiedGenByHost[hk] {
+				s.minValidVerifiedGenByHost[hk] = nextMin
+			}
+			delete(s.lastVerifiedGenByHost, hk)
 		}
 		if connGen != 0 {
 			delete(s.lastVerifiedGenByConn, connGen)
 		}
 		s.verifiedLifetimeGen = 0
 		if s.client != nil {
-			s.client.BumpAuthEpoch()
-			if s.persistedSecret != "" {
-				s.client.SetTokenSilent(s.persistedSecret)
+			var minEpoch uint64
+			var persisted string
+			if hk.hostID != "" {
+				minEpoch = s.minValidAuthEpochForHostLocked(hk) + 1
+				persisted = s.persistedSecretByHost[hk]
 			}
+			newEpoch := s.client.BumpAuthEpochAndSetTokenSilent(minEpoch, persisted, persisted != "")
+			if hk.hostID != "" {
+				s.advanceMinValidAuthEpochForHostLocked(hk, newEpoch)
+			}
+		} else if hk.hostID != "" {
+			s.advanceMinValidAuthEpochForHostLocked(hk, s.minValidAuthEpochForHostLocked(hk)+1)
 		}
 	} else if connGen != 0 {
-		if oldVGen := s.lastVerifiedGenByConn[connGen]; oldVGen != 0 {
+		oldVGen := s.lastVerifiedGenByConn[connGen]
+		hk := s.hostKeyForConnLocked(connGen, oldVGen)
+		if oldVGen != 0 {
 			delete(s.lastVerifiedGenByConn, connGen)
 			delete(s.verifiedProofKey, oldVGen)
 			delete(s.verifiedProofToken, oldVGen)
 			delete(s.verifiedProofHost, oldVGen)
 			delete(s.verifiedHostOpGen, oldVGen)
-			if oldVGen+1 > s.minValidVerifiedGen && (s.verifiedLifetimeGen == 0 || oldVGen < s.verifiedLifetimeGen) {
-				s.minValidVerifiedGen = oldVGen + 1
+			if hk.hostID != "" {
+				activeSameHost := s.verifiedLifetimeGen != 0 && s.hostKeyForConnLocked(s.connGen, s.verifiedLifetimeGen) == hk
+				if !activeSameHost || oldVGen < s.verifiedLifetimeGen {
+					if s.minValidVerifiedGenByHost == nil {
+						s.minValidVerifiedGenByHost = map[hostSecretKey]uint64{}
+					}
+					if oldVGen+1 > s.minValidVerifiedGenByHost[hk] {
+						s.minValidVerifiedGenByHost[hk] = oldVGen + 1
+					}
+				}
 			}
+		}
+		if hk.hostID != "" && s.hostKeyForConnLocked(s.connGen, s.verifiedLifetimeGen) != hk {
+			s.advanceMinValidAuthEpochForHostLocked(hk, s.minValidAuthEpochForHostLocked(hk)+1)
 		}
 	}
 	s.pruneVerifiedLifetimeMapsLocked()
 }
 
-func (s *AppStore) isVerifiedGenRevokedLocked(vGen uint64) bool {
-	if vGen == 0 {
-		return false
-	}
-	return vGen < s.minValidVerifiedGen
-}
-
 func (s *AppStore) setVerifiedProofKeyLocked(vGen uint64, key config.CredentialBinding, token string) {
-	if vGen == 0 || key == (config.CredentialBinding{}) || vGen < s.minValidVerifiedGen {
+	if vGen == 0 || key == (config.CredentialBinding{}) {
 		return
+	}
+	if vHost, ok := s.verifiedProofHost[vGen]; ok && vHost.ID != "" {
+		if s.isVerifiedGenRevokedForHostLocked(makeHostSecretKey(vHost.ID, vHost.AddedAt), vGen) {
+			return
+		}
 	}
 	if s.verifiedProofKey == nil {
 		s.verifiedProofKey = map[uint64]config.CredentialBinding{}
@@ -133,9 +300,128 @@ func (s *AppStore) verifiedProofKeyForOpLocked(op pendingSecretOp) config.Creden
 	return op.prevWorkspaceKey
 }
 
+func (s *AppStore) bindPendingPreBindSecretOpsLocked(
+	connGen uint64,
+	h config.HostProfile,
+	prevEpoch, newEpoch, newVGen uint64,
+	prevKey config.CredentialBinding,
+) {
+	hCopy := h
+	upgrade := func(op *pendingSecretOp) {
+		if op == nil {
+			return
+		}
+		if op.connGen == connGen &&
+			op.verifiedGen == 0 &&
+			op.hostID == h.ID &&
+			(op.addedAt.IsZero() || op.addedAt.Equal(h.AddedAt)) &&
+			op.authEpoch == prevEpoch {
+			op.authEpoch = newEpoch
+			op.verifiedGen = newVGen
+			op.verifiedHost = &hCopy
+			op.prevWorkspaceKey = prevKey
+		}
+	}
+	upgrade(s.inFlightSecretOp)
+	for i := range s.pendingPostDrainSecrets {
+		upgrade(&s.pendingPostDrainSecrets[i])
+	}
+}
+
+func (s *AppStore) isPendingSecretOpRevokedLocked(op pendingSecretOp) bool {
+	hk := makeHostSecretKey(op.hostID, op.addedAt)
+	if op.verifiedGen != 0 {
+		return s.isVerifiedGenRevokedForHostLocked(hk, op.verifiedGen)
+	}
+	// Pre-bind /me renewals (verifiedGen == 0) must never bypass fencing.
+	if s.closed || s.connGen != op.connGen || op.authEpoch == 0 {
+		return true
+	}
+	if s.client != nil && op.authEpoch < s.client.AuthEpoch() {
+		return true
+	}
+	if op.authEpoch < s.minValidAuthEpochForHostLocked(hk) {
+		return true
+	}
+	return false
+}
+
+// selectVariantBRepairTargetLocked selects the exact replacement secret for
+// (op.hostID, op.addedAt) after a revoked SaveSecret write completed in flight.
+// Every fallback tier is strictly scoped to (op.hostID, op.addedAt) so another
+// host's secret is never written into op.hostID.
+func (s *AppStore) selectVariantBRepairTargetLocked(op pendingSecretOp) (string, time.Time, string) {
+	hk := makeHostSecretKey(op.hostID, op.addedAt)
+	minValid := s.minValidVerifiedGenForHostLocked(hk)
+
+	if !s.closed && s.phase != PhaseExpired &&
+		s.outboxSessionLocked().Verified &&
+		s.verifiedLifetimeGen != 0 && s.verifiedLifetimeGen >= minValid &&
+		s.identityHostID == op.hostID {
+		if active, ok := s.cfg.ActiveHost(); ok &&
+			active.ID == op.hostID &&
+			(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) {
+			targetTok := s.verifiedProofToken[s.verifiedLifetimeGen]
+			if targetTok == "" {
+				targetTok = s.persistedSecretForHostLocked(active.ID, active.AddedAt)
+			}
+			if targetTok == "" && s.client != nil {
+				targetTok = s.client.Token()
+			}
+			if targetTok != "" {
+				if targetTok == op.secret {
+					return "", time.Time{}, ""
+				}
+				return active.ID, active.AddedAt, targetTok
+			}
+		}
+	}
+
+	if s.closed && s.closedWhileVerifiedHost != nil &&
+		s.closedWhileVerifiedGen != 0 && s.closedWhileVerifiedGen >= minValid &&
+		s.closedWhileVerifiedHost.ID == op.hostID &&
+		(op.addedAt.IsZero() || s.closedWhileVerifiedHost.AddedAt.Equal(op.addedAt)) &&
+		s.closedWhileVerifiedToken != "" {
+		if s.closedWhileVerifiedToken == op.secret {
+			return "", time.Time{}, ""
+		}
+		return s.closedWhileVerifiedHost.ID, s.closedWhileVerifiedHost.AddedAt, s.closedWhileVerifiedToken
+	}
+
+	if s.cfg.HostOpGen(op.hostID) != op.hostOpGen {
+		return "", time.Time{}, ""
+	}
+
+	latestVGen := s.lastVerifiedGenByHost[hk]
+	if connVGen := s.lastVerifiedGenByConn[op.connGen]; connVGen > latestVGen {
+		if vHost, ok := s.verifiedProofHost[connVGen]; ok &&
+			vHost.ID == op.hostID &&
+			(op.addedAt.IsZero() || vHost.AddedAt.Equal(op.addedAt)) {
+			latestVGen = connVGen
+		}
+	}
+	if latestVGen != 0 && latestVGen >= minValid {
+		if vTok := s.verifiedProofToken[latestVGen]; vTok != "" {
+			if vHost, ok := s.verifiedProofHost[latestVGen]; ok &&
+				vHost.ID == op.hostID &&
+				(op.addedAt.IsZero() || vHost.AddedAt.Equal(op.addedAt)) {
+				if vTok == op.secret {
+					return "", time.Time{}, ""
+				}
+				return vHost.ID, vHost.AddedAt, vTok
+			}
+		}
+	}
+
+	if persisted := s.persistedSecretForHostLocked(op.hostID, op.addedAt); persisted != "" && persisted != op.secret {
+		return op.hostID, op.addedAt, persisted
+	}
+	return "", time.Time{}, ""
+}
+
 func (s *AppStore) pruneVerifiedLifetimeMapsLocked() {
-	for g := range s.verifiedProofKey {
-		if g < s.minValidVerifiedGen {
+	for g, vHost := range s.verifiedProofHost {
+		if s.isVerifiedGenRevokedForHostLocked(makeHostSecretKey(vHost.ID, vHost.AddedAt), g) {
 			delete(s.verifiedProofKey, g)
 			delete(s.verifiedProofToken, g)
 			delete(s.verifiedProofHost, g)
@@ -143,8 +429,17 @@ func (s *AppStore) pruneVerifiedLifetimeMapsLocked() {
 		}
 	}
 	if len(s.verifiedProofKey) > 64 {
+		pinned := map[uint64]bool{s.verifiedLifetimeGen: true}
+		if s.inFlightSecretOp != nil && s.inFlightSecretOp.verifiedGen != 0 {
+			pinned[s.inFlightSecretOp.verifiedGen] = true
+		}
+		for _, op := range s.pendingPostDrainSecrets {
+			if op.verifiedGen != 0 {
+				pinned[op.verifiedGen] = true
+			}
+		}
 		for g := range s.verifiedProofKey {
-			if g != s.verifiedLifetimeGen && g+64 < s.nextVerifiedLifetimeGen {
+			if !pinned[g] && g+64 < s.nextVerifiedLifetimeGen {
 				delete(s.verifiedProofKey, g)
 				delete(s.verifiedProofToken, g)
 				delete(s.verifiedProofHost, g)
@@ -153,8 +448,25 @@ func (s *AppStore) pruneVerifiedLifetimeMapsLocked() {
 		}
 	}
 	for c, vGen := range s.lastVerifiedGenByConn {
-		if vGen < s.minValidVerifiedGen || (len(s.lastVerifiedGenByConn) > 64 && c != s.connGen && c+64 < s.connGen) {
+		hk := s.hostKeyForConnLocked(c, vGen)
+		if (hk.hostID != "" && s.isVerifiedGenRevokedForHostLocked(hk, vGen)) ||
+			(len(s.lastVerifiedGenByConn) > 64 && c != s.connGen && c+64 < s.connGen) {
 			delete(s.lastVerifiedGenByConn, c)
+			if c != s.connGen {
+				delete(s.connHostByGen, c)
+			}
+		}
+	}
+	if len(s.connHostByGen) > 64 {
+		for c := range s.connHostByGen {
+			if c != s.connGen && c+64 < s.connGen {
+				delete(s.connHostByGen, c)
+			}
+		}
+	}
+	for hk, vGen := range s.lastVerifiedGenByHost {
+		if s.isVerifiedGenRevokedForHostLocked(hk, vGen) {
+			delete(s.lastVerifiedGenByHost, hk)
 		}
 	}
 }
@@ -167,7 +479,8 @@ func (s *AppStore) handleTokenChanged(hostID string, addedAt time.Time, myGen ui
 		s.mu.Unlock()
 		return
 	}
-	if reqAuthEpoch != 0 && s.client != nil && s.client.AuthEpoch() != reqAuthEpoch {
+	hk := makeHostSecretKey(hostID, addedAt)
+	if reqAuthEpoch == 0 || (s.client != nil && s.client.AuthEpoch() != reqAuthEpoch) || reqAuthEpoch < s.minValidAuthEpochForHostLocked(hk) {
 		s.mu.Unlock()
 		return
 	}
@@ -181,7 +494,7 @@ func (s *AppStore) handleTokenChanged(hostID string, addedAt time.Time, myGen ui
 		secret:    newToken,
 		noisePriv: append([]byte(nil), noisePriv...),
 	}
-	if s.phase != PhaseExpired && s.outboxSessionLocked().Verified && s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedLocked(s.verifiedLifetimeGen) {
+	if s.phase != PhaseExpired && s.outboxSessionLocked().Verified && s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedForHostLocked(hk, s.verifiedLifetimeGen) {
 		hCopy := active
 		op.verifiedGen = s.verifiedLifetimeGen
 		op.verifiedHost = &hCopy
@@ -190,7 +503,7 @@ func (s *AppStore) handleTokenChanged(hostID string, addedAt time.Time, myGen ui
 		// Benign SetOnline(false) paused live verification while a request on
 		// this connection was already in flight; preserve the active verified
 		// lifetime chain as long as it was not revoked or replaced.
-		if vGen := s.lastVerifiedGenByConn[myGen]; vGen != 0 && !s.isVerifiedGenRevokedLocked(vGen) {
+		if vGen := s.lastVerifiedGenByConn[myGen]; vGen != 0 && !s.isVerifiedGenRevokedForHostLocked(hk, vGen) {
 			if vOpGen, ok := s.verifiedHostOpGen[vGen]; ok && vOpGen == hostOpGen {
 				if vHost, ok := s.verifiedProofHost[vGen]; ok && vHost.ID == hostID && vHost.AddedAt.Equal(addedAt) {
 					hCopy := vHost

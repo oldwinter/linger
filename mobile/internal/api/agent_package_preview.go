@@ -392,7 +392,7 @@ func (c *Client) PreviewChatAgentPackage(ctx context.Context, tenantID string, r
 		defer cancel()
 	}
 
-	httpReq, err := c.buildRequest(ctx, http.MethodPost, fullURL, bytes.NewReader(payload), map[string]string{
+	httpReq, reqAuthEpoch, err := c.buildRequestWithAuthEpoch(ctx, http.MethodPost, fullURL, bytes.NewReader(payload), map[string]string{
 		"Content-Type":  "application/json",
 		"Cache-Control": "no-store",
 	})
@@ -407,7 +407,6 @@ func (c *Client) PreviewChatAgentPackage(ctx context.Context, tenantID string, r
 	if httpClient == nil {
 		httpClient = c.http
 	}
-	reqAuthEpoch := c.AuthEpoch()
 	start := time.Now()
 	resp, err := httpClient.Do(httpReq)
 	rtt := time.Since(start)

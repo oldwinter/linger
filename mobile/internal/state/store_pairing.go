@@ -355,12 +355,15 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	if s.cfg.HostOpGen(profile.ID) != opGen {
 		superseded = true
 		s.mu.Unlock()
-	} else if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
-		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
-		cleanup = s.detachDisconnectLocked()
-		needDisconnect = true
-		s.mu.Unlock()
 	} else {
+		if err == nil {
+			s.setPersistedSecretLocked(profile.ID, profile.AddedAt, secret)
+		}
+		if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
+			(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
+			cleanup = s.detachDisconnectLocked()
+			needDisconnect = true
+		}
 		s.mu.Unlock()
 	}
 	s.pairingMu.Unlock()
@@ -634,8 +637,11 @@ func (s *AppStore) RotateActiveToken(ctx context.Context) error {
 	}
 	if err == nil {
 		s.workspaceKey = config.BindCredentials(resp.Token, noise)
-		s.persistedSecret = resp.Token
+		s.setPersistedSecretLocked(ah.ID, ah.AddedAt, resp.Token)
 		s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+		if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedForHostLocked(makeHostSecretKey(ah.ID, ah.AddedAt), s.verifiedLifetimeGen) {
+			s.setVerifiedProofKeyLocked(s.verifiedLifetimeGen, s.workspaceKey, resp.Token)
+		}
 	} else {
 		s.transientError = api.PresentError(err)
 		s.mu.Unlock()
@@ -716,6 +722,8 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 	} else {
 		if err == nil {
 			delete(s.hostProbes, hostID)
+			s.deletePersistedSecretForHostLocked(host.ID, host.AddedAt)
+			s.revokeHostKeyVerifiedLifetimeLocked(makeHostSecretKey(host.ID, host.AddedAt))
 		}
 		liveActive, hasLiveActive := s.cfg.ActiveHost()
 		stillLiveHost := s.identityHostID == hostID ||

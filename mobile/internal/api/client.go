@@ -779,34 +779,8 @@ func (c *Client) ProbeAndSelectEndpoint(ctx context.Context, lanTimeout time.Dur
 }
 
 func (c *Client) buildRequest(ctx context.Context, method, fullURL string, body io.Reader, extraHeaders map[string]string) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
-	if err != nil {
-		return nil, err
-	}
-	// Explicitly omit Origin and Sec-Fetch-Site so Companion Gateway CSRF checks pass.
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Accept", "application/json")
-
-	c.mu.RLock()
-	mode := c.mode
-	token := c.token
-	c.mu.RUnlock()
-
-	if token != "" {
-		switch mode {
-		case AuthModeCompanion:
-			req.Header.Set("Authorization", "Bearer "+token)
-		case AuthModeDirect:
-			req.Header.Set("Cookie", SessionCookieName+"="+token)
-		}
-	}
-	for k, v := range extraHeaders {
-		if strings.EqualFold(k, "Origin") || strings.EqualFold(k, "Sec-Fetch-Site") {
-			continue
-		}
-		req.Header.Set(k, v)
-	}
-	return req, nil
+	req, _, err := c.buildRequestWithAuthEpoch(ctx, method, fullURL, body, extraHeaders)
+	return req, err
 }
 
 // validatePathSegmentID validates a single path-segment resource identifier
@@ -945,8 +919,7 @@ func (c *Client) doJSONWithStatus(ctx context.Context, client *http.Client, meth
 	if err != nil {
 		return 0, err
 	}
-	reqAuthEpoch := c.AuthEpoch()
-	req, err := c.buildRequest(ctx, method, fullURL, bodyReader, mergedHeaders)
+	req, reqAuthEpoch, err := c.buildRequestWithAuthEpoch(ctx, method, fullURL, bodyReader, mergedHeaders)
 	if err != nil {
 		return 0, err
 	}

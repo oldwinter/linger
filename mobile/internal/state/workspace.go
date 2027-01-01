@@ -363,12 +363,26 @@ func (s *AppStore) bindWorkspaceSessionUnderLock(
 			s.notify()
 		})
 	}
-	var liveTok string
+	var boundTok string
 	if me != nil {
-		liveTok = client.Token()
-		if liveTok != "" {
-			if liveKey := config.BindCredentials(liveTok, s.workspaceNoisePriv); liveKey != (config.CredentialBinding{}) {
-				s.workspaceKey = liveKey
+		persistedTok := s.persistedSecretForHostLocked(h.ID, h.AddedAt)
+		liveTok := ""
+		if client != nil {
+			liveTok = client.Token()
+		}
+		switch {
+		case liveTok != "" && liveTok == persistedTok:
+			boundTok = liveTok
+		case persistedTok != "":
+			// Never publish workspace proof for an unsaved /me cookie renewal
+			// until SaveSecret succeeds; stay bound to the last-persisted secret.
+			boundTok = persistedTok
+		case liveTok != "" && h.Mode != config.HostModeDirect:
+			boundTok = liveTok
+		}
+		if boundTok != "" {
+			if boundKey := config.BindCredentials(boundTok, s.workspaceNoisePriv); boundKey != (config.CredentialBinding{}) {
+				s.workspaceKey = boundKey
 			}
 		}
 		if !s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) {
@@ -378,22 +392,13 @@ func (s *AppStore) bindWorkspaceSessionUnderLock(
 	}
 	boundSession := s.outboxSessionLocked()
 	if me != nil && boundSession.Verified {
-		newVGen, mintedNew := s.beginVerifiedLifetimeLocked(gen, h, s.workspaceKey, liveTok, changed)
+		newVGen, mintedNew := s.beginVerifiedLifetimeLocked(gen, h, s.workspaceKey, boundTok, changed)
 		if mintedNew && client != nil {
+			hk := makeHostSecretKey(h.ID, h.AddedAt)
 			prevEpoch := client.AuthEpoch()
-			newEpoch := client.BumpAuthEpoch()
-			hCopy := h
-			for i := range s.pendingPostDrainSecrets {
-				op := &s.pendingPostDrainSecrets[i]
-				if op.connGen == gen && op.verifiedGen == 0 && op.hostID == h.ID &&
-					(op.addedAt.IsZero() || op.addedAt.Equal(h.AddedAt)) &&
-					(op.authEpoch == 0 || op.authEpoch == prevEpoch) {
-					op.authEpoch = newEpoch
-					op.verifiedGen = newVGen
-					op.verifiedHost = &hCopy
-					op.prevWorkspaceKey = s.workspaceKey
-				}
-			}
+			newEpoch := client.BumpAuthEpochAndSetTokenSilent(s.minValidAuthEpochForHostLocked(hk)+1, "", false)
+			s.advanceMinValidAuthEpochForHostLocked(hk, newEpoch)
+			s.bindPendingPreBindSecretOpsLocked(gen, h, prevEpoch, newEpoch, newVGen, s.workspaceKey)
 		}
 	}
 	open := s.cacheStore == nil

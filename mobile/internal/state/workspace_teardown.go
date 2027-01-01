@@ -426,43 +426,39 @@ func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey con
 	if s.cfg == nil {
 		return false
 	}
-	if op.verifiedGen != 0 && s.isVerifiedGenRevokedLocked(op.verifiedGen) {
+	if s.isPendingSecretOpRevokedLocked(op) {
 		return false
 	}
 	if s.cfg.HostOpGen(op.hostID) != op.hostOpGen {
 		return false
 	}
+	hk := makeHostSecretKey(op.hostID, op.addedAt)
+	s.setPersistedSecretLocked(op.hostID, op.addedAt, op.secret)
 	if !s.closed {
 		active, activeOK := s.cfg.ActiveHost()
 		if activeOK && active.ID == op.hostID &&
 			(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
 			s.connGen == op.connGen && s.identityHostID == op.hostID {
-			if s.phase == PhaseExpired {
-				// Re-verifying GET /v0/me renewed the session cookie before
-				// bindWorkspaceSession cleared PhaseExpired: keep workspaceKey
-				// aligned with the newly persisted secret without writing proof
-				// until bindWorkspaceSession verifies the workspace.
-				if op.verifiedGen == 0 && (op.authEpoch == 0 || s.client == nil || s.client.AuthEpoch() == op.authEpoch) {
-					s.workspaceKey = nextKey
-					s.persistedSecret = op.secret
-				}
+			if s.phase == PhaseExpired || op.verifiedGen == 0 {
+				// Re-verifying or initial GET /v0/me renewed the session cookie
+				// before bindWorkspaceSession verified the workspace: keep
+				// workspaceKey aligned with the newly persisted secret without
+				// writing proof until bindWorkspaceSession verifies.
+				s.workspaceKey = nextKey
 				return false
 			}
 			s.workspaceKey = nextKey
-			s.persistedSecret = op.secret
 			if s.outboxSessionLocked().Verified {
 				s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
-				if op.verifiedGen != 0 {
-					s.setVerifiedProofKeyLocked(op.verifiedGen, nextKey, op.secret)
-				}
-				if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedLocked(s.verifiedLifetimeGen) {
+				s.setVerifiedProofKeyLocked(op.verifiedGen, nextKey, op.secret)
+				if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedForHostLocked(hk, s.verifiedLifetimeGen) {
 					s.setVerifiedProofKeyLocked(s.verifiedLifetimeGen, nextKey, op.secret)
 				}
 				return true
 			}
 			// Benign SetOnline(false) paused the workspace without revoking
 			// auth or changing accounts: advance the verified lifetime proof.
-			if op.verifiedGen != 0 && op.verifiedHost != nil {
+			if op.verifiedHost != nil {
 				prevKey := s.verifiedProofKeyForOpLocked(op)
 				if s.cfg.RememberWorkspaceIfPreviousMatches(*op.verifiedHost, prevKey, nextKey) {
 					s.setVerifiedProofKeyLocked(op.verifiedGen, nextKey, op.secret)
@@ -485,7 +481,7 @@ func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey con
 		s.closedWhileVerifiedConnGen == op.connGen &&
 		s.closedWhileVerifiedHost.ID == op.hostID &&
 		(op.addedAt.IsZero() || s.closedWhileVerifiedHost.AddedAt.Equal(op.addedAt)) {
-		if s.closedWhileVerifiedGen == 0 || !s.isVerifiedGenRevokedLocked(s.closedWhileVerifiedGen) {
+		if s.closedWhileVerifiedGen == 0 || !s.isVerifiedGenRevokedForHostLocked(hk, s.closedWhileVerifiedGen) {
 			target = s.closedWhileVerifiedHost
 			vGen = s.closedWhileVerifiedGen
 			prevKey = s.closedWhileVerifiedKey
@@ -503,7 +499,10 @@ func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey con
 		if vGen != 0 {
 			s.setVerifiedProofKeyLocked(vGen, nextKey, op.secret)
 		}
-		if s.closed && s.closedWhileVerifiedConnGen == op.connGen {
+		if s.closed && s.closedWhileVerifiedHost != nil &&
+			s.closedWhileVerifiedConnGen == op.connGen &&
+			s.closedWhileVerifiedHost.ID == op.hostID &&
+			(op.addedAt.IsZero() || s.closedWhileVerifiedHost.AddedAt.Equal(op.addedAt)) {
 			s.closedWhileVerifiedKey = nextKey
 			s.closedWhileVerifiedToken = op.secret
 		}
@@ -517,6 +516,7 @@ func (s *AppStore) popPendingSecretOpOrClearActive() (pendingSecretOp, bool) {
 	defer s.mu.Unlock()
 	if s.deferHostIOActiveLocked() || len(s.pendingPostDrainSecrets) == 0 {
 		s.secretFlushActive = false
+		s.inFlightSecretOp = nil
 		return pendingSecretOp{}, false
 	}
 	op := s.pendingPostDrainSecrets[0]
@@ -525,18 +525,34 @@ func (s *AppStore) popPendingSecretOpOrClearActive() (pendingSecretOp, bool) {
 	if len(s.pendingPostDrainSecrets) == 0 {
 		s.pendingPostDrainSecrets = nil
 	}
+	opCopy := op
+	s.inFlightSecretOp = &opCopy
 	return op, true
 }
 
 func (s *AppStore) executePendingSecretOp(op pendingSecretOp) {
+	clearedInFlight := false
+	defer func() {
+		if !clearedInFlight {
+			s.mu.Lock()
+			s.inFlightSecretOp = nil
+			s.mu.Unlock()
+		}
+	}()
 	if s.cfg == nil {
 		return
 	}
 	// Variant A: never write an already-expired/revoked renewal to SecretsBackend.
-	s.mu.RLock()
-	preRevoked := (op.verifiedGen != 0 && s.isVerifiedGenRevokedLocked(op.verifiedGen)) ||
-		(op.verifiedGen == 0 && op.authEpoch != 0 && s.connGen == op.connGen && s.client != nil && s.client.AuthEpoch() != op.authEpoch)
-	s.mu.RUnlock()
+	s.mu.Lock()
+	if s.inFlightSecretOp != nil {
+		op = *s.inFlightSecretOp
+	}
+	preRevoked := s.isPendingSecretOpRevokedLocked(op)
+	if preRevoked {
+		s.inFlightSecretOp = nil
+		clearedInFlight = true
+	}
+	s.mu.Unlock()
 	if preRevoked {
 		return
 	}
@@ -551,46 +567,16 @@ func (s *AppStore) executePendingSecretOp(op pendingSecretOp) {
 		repairToken  string
 	)
 	s.mu.Lock()
-	if op.verifiedGen != 0 && s.isVerifiedGenRevokedLocked(op.verifiedGen) {
-		// Variant B: expiry (and possibly re-verification) happened while
-		// SaveSecret was in flight on secretsIOMu. Re-persist the live verified
-		// (or closed-while-verified / prior persisted) token so SecretsBackend
-		// stays strictly in parity with workspace proof on disk.
-		if !s.closed && s.phase != PhaseExpired &&
-			s.outboxSessionLocked().Verified &&
-			s.verifiedLifetimeGen >= s.minValidVerifiedGen &&
-			s.client != nil && s.identityHostID == op.hostID {
-			if active, ok := s.cfg.ActiveHost(); ok && active.ID == op.hostID && (op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) {
-				if liveTok := s.client.Token(); liveTok != "" && liveTok != op.secret {
-					repairHostID = active.ID
-					repairAdded = active.AddedAt
-					repairToken = liveTok
-				}
-			}
-		} else if s.closed && s.closedWhileVerifiedHost != nil &&
-			s.closedWhileVerifiedGen >= s.minValidVerifiedGen &&
-			s.closedWhileVerifiedHost.ID == op.hostID &&
-			(op.addedAt.IsZero() || s.closedWhileVerifiedHost.AddedAt.Equal(op.addedAt)) &&
-			s.closedWhileVerifiedToken != "" && s.closedWhileVerifiedToken != op.secret {
-			repairHostID = s.closedWhileVerifiedHost.ID
-			repairAdded = s.closedWhileVerifiedHost.AddedAt
-			repairToken = s.closedWhileVerifiedToken
-		} else if s.cfg.HostOpGen(op.hostID) == op.hostOpGen {
-			if latestVGen := s.lastVerifiedGenByConn[op.connGen]; latestVGen >= s.minValidVerifiedGen {
-				if vTok := s.verifiedProofToken[latestVGen]; vTok != "" && vTok != op.secret {
-					if vHost, ok := s.verifiedProofHost[latestVGen]; ok && vHost.ID == op.hostID && (op.addedAt.IsZero() || vHost.AddedAt.Equal(op.addedAt)) {
-						repairHostID = vHost.ID
-						repairAdded = vHost.AddedAt
-						repairToken = vTok
-					}
-				}
-			}
-			if repairToken == "" && s.persistedSecret != "" && s.persistedSecret != op.secret {
-				repairHostID = op.hostID
-				repairAdded = op.addedAt
-				repairToken = s.persistedSecret
-			}
-		}
+	if s.inFlightSecretOp != nil {
+		op = *s.inFlightSecretOp
+		s.inFlightSecretOp = nil
+		clearedInFlight = true
+	}
+	if s.isPendingSecretOpRevokedLocked(op) {
+		// Variant B: expiry, revocation, or supersession happened while
+		// SaveSecret was in flight on secretsIOMu. Re-persist the exact
+		// replacement token for (op.hostID, op.addedAt) only.
+		repairHostID, repairAdded, repairToken = s.selectVariantBRepairTargetLocked(op)
 	} else {
 		needFlush = s.applyRenewedSecretProofLocked(op, nextKey)
 	}
@@ -598,8 +584,8 @@ func (s *AppStore) executePendingSecretOp(op pendingSecretOp) {
 	if repairToken != "" {
 		if s.cfg.SaveSecretIfAddedAt(repairHostID, repairAdded, repairToken) == nil {
 			s.mu.Lock()
-			if s.identityHostID == repairHostID {
-				s.persistedSecret = repairToken
+			if s.cfg.HostOpGen(repairHostID) == op.hostOpGen {
+				s.setPersistedSecretLocked(repairHostID, repairAdded, repairToken)
 			}
 			s.mu.Unlock()
 		}
@@ -797,6 +783,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 			if saved, ok := s.cfg.Host(hostID); ok &&
 				saved.HostPublicKey == expectedHostPubKey &&
 				saved.AddedAt.Equal(expectedAddedAt) {
+				s.revokeHostKeyVerifiedLifetimeLocked(makeHostSecretKey(hostID, expectedAddedAt))
 				if s.forgetWorkspaceProofInMemoryLocked(hostID, expectedAddedAt, config.CredentialBinding{}) {
 					teardowns = append(teardowns, workspaceTeardown{needsPrefsFlush: true})
 				}

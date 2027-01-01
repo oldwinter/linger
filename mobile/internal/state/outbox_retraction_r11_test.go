@@ -390,7 +390,7 @@ func TestV2R11_2MinValidVerifiedGenFencesStaleOpAcross70ExpiryReverifyCycles(t *
 		runRealCycle(70)
 
 		st.mu.RLock()
-		minValid := st.minValidVerifiedGen
+		minValid := st.minValidVerifiedGenForHostLocked(makeHostSecretKey(activeHost.ID, activeHost.AddedAt))
 		mapLen := len(st.verifiedProofKey)
 		st.mu.RUnlock()
 		if minValid < 70 {

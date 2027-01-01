@@ -517,9 +517,14 @@ func (s *AppStore) Close() {
 			s.closedWhileVerifiedConnGen = s.connGen
 			s.closedWhileVerifiedGen = s.verifiedLifetimeGen
 			s.closedWhileVerifiedKey = s.workspaceKey
-			if s.client != nil {
-				s.closedWhileVerifiedToken = s.client.Token()
+			closedTok := s.verifiedProofToken[s.verifiedLifetimeGen]
+			if closedTok == "" {
+				closedTok = s.persistedSecretForHostLocked(active.ID, active.AddedAt)
 			}
+			if closedTok == "" && s.client != nil {
+				closedTok = s.client.Token()
+			}
+			s.closedWhileVerifiedToken = closedTok
 		}
 	}
 	s.mu.Unlock()
