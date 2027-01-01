@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -945,5 +946,143 @@ func TestStreamManagerExpiresOnRelayPhoneRevocation(t *testing.T) {
 				t.Fatalf("expected StreamManager to stop after 1 revoked dial, got %d", got)
 			}
 		})
+	}
+}
+
+func TestRunPresentationTrackerEvictsLRUBeyondCap(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"event_ordinal":1,"type":"step","title":"ok"}],"published_through_ordinal":1}`))
+	}))
+	defer ts.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	tracker := realtime.NewRunPresentationTracker(client, nil)
+	ctx := context.Background()
+
+	// Fill to the 64-run cap.
+	for i := 1; i <= 64; i++ {
+		runID := fmt.Sprintf("run_%03d", i)
+		if err := tracker.SyncRun(ctx, "room_1", runID); err != nil {
+			t.Fatalf("SyncRun(%s): %v", runID, err)
+		}
+		if got := tracker.LastOrdinal(runID); got != 1 {
+			t.Fatalf("LastOrdinal(%s) = %d, want 1", runID, got)
+		}
+	}
+
+	// Touch run_001 so it becomes MRU and run_002 becomes LRU.
+	if err := tracker.SyncRun(ctx, "room_1", "run_001"); err != nil {
+		t.Fatalf("SyncRun(run_001 touch): %v", err)
+	}
+
+	// Inserting run_065 must evict run_002 while keeping run_001 and run_065.
+	if err := tracker.SyncRun(ctx, "room_1", "run_065"); err != nil {
+		t.Fatalf("SyncRun(run_065): %v", err)
+	}
+	if got := tracker.LastOrdinal("run_002"); got != 0 {
+		t.Fatalf("expected LRU run_002 to be evicted (ordinal 0), got %d", got)
+	}
+	if got := tracker.LastOrdinal("run_001"); got != 1 {
+		t.Fatalf("expected recently touched run_001 to stay tracked (ordinal 1), got %d", got)
+	}
+	if got := tracker.LastOrdinal("run_065"); got != 1 {
+		t.Fatalf("expected new run_065 to be tracked (ordinal 1), got %d", got)
+	}
+
+	// Concurrent SyncRun + LastOrdinal calls stay race-free and keep old entries evicted.
+	var wg sync.WaitGroup
+	for i := 66; i <= 110; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Sprintf("run_%03d", idx)
+			_ = tracker.SyncRun(ctx, "room_1", id)
+			_ = tracker.LastOrdinal(id)
+		}(i)
+	}
+	wg.Wait()
+
+	trackedCount := 0
+	for i := 1; i <= 110; i++ {
+		if tracker.LastOrdinal(fmt.Sprintf("run_%03d", i)) > 0 {
+			trackedCount++
+		}
+	}
+	if trackedCount > 64 {
+		t.Fatalf("expected tracked runs bounded to <= 64, got %d", trackedCount)
+	}
+}
+
+func TestVoiceSessionStreamRunOnceUnblocksOnContextCancel(t *testing.T) {
+	t.Parallel()
+	releaseServer := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: voice.ready\ndata: {}\n\n"))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		// Deliberately ignore r.Context().Done() to simulate an idle/non-responsive
+		// stream where only client-side resp.Body.Close() unblocks ReadSSE.
+		<-releaseServer
+	}))
+	defer func() {
+		close(releaseServer)
+		ts.Close()
+	}()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	readyCh := make(chan struct{}, 1)
+	vs := realtime.NewVoiceSessionStream(client, "vs_cancel", realtime.VoiceStreamCallbacks{
+		OnReady: func() {
+			select {
+			case readyCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- vs.RunOnce(ctx)
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for voice.ready")
+	}
+
+	cancel()
+	select {
+	case runErr := <-done:
+		if runErr == nil {
+			t.Fatal("expected non-nil error when RunOnce is canceled while idle")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("VoiceSessionStream.RunOnce did not unblock promptly on context cancellation")
 	}
 }

@@ -24,7 +24,30 @@ const (
 	keepalivePingWriteTimeout = 2 * time.Second
 	defaultKeepaliveInterval  = 25 * time.Second
 	sendQueueDepth            = 256
+	// DefaultMaxStreamRecvBuffer bounds unread response body bytes buffered on one
+	// stream if a consumer stops reading resp.Body.
+	DefaultMaxStreamRecvBuffer = 32 << 20
+	maxStreamRecvChunks        = 16384
 )
+
+var (
+	// ErrStreamRecvBufferExceeded indicates an inbound stream exceeded its
+	// configured unread receive buffer limit.
+	ErrStreamRecvBufferExceeded = errors.New("relay stream receive buffer exceeded")
+	controlPongFrame            = mustEncodeControlPong()
+)
+
+func mustEncodeControlPong() []byte {
+	payload, err := json.Marshal(ControlMessage{Type: "pong"})
+	if err != nil {
+		panic(err)
+	}
+	frame, err := EncodeFrame(FrameControl, ControlStream, payload)
+	if err != nil {
+		panic(err)
+	}
+	return frame
+}
 
 // HelloPayload is sent encrypted inside Noise_XK message 3 to either pair a
 // new phone with an invite or resume an already paired phone session.
@@ -210,6 +233,8 @@ type DialConfig struct {
 	// s.mu and before Closed() unblocks) so Transport can clear its active session
 	// pointer and advance routeSeq immediately.
 	OnClosed func(*Session)
+	// MaxStreamRecvBuffer optionally overrides DefaultMaxStreamRecvBuffer per stream.
+	MaxStreamRecvBuffer int
 }
 
 // Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
@@ -226,6 +251,7 @@ type Session struct {
 	onRevoked          func(error)
 	onClosed           func(*Session)
 	onClosedDone       chan struct{}
+	maxStreamRecvBytes int
 	revocationNotified atomic.Bool
 	installedSeqVal    atomic.Uint64
 	superseded         atomic.Bool
@@ -236,6 +262,8 @@ type Session struct {
 
 	out         chan []byte
 	urgent      chan []byte
+	pongCh      chan struct{}
+	rttSignalCh chan struct{}
 	keepaliveCh chan uint64
 	suspendCh   chan struct{}
 
@@ -361,32 +389,39 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		return fail(CloseProtocol, "handshake", fmt.Errorf("%w: unexpected welcome type %q", ErrHandshake, welcome.Type))
 	}
 
+	maxStreamRecv := cfg.MaxStreamRecvBuffer
+	if maxStreamRecv <= 0 {
+		maxStreamRecv = DefaultMaxStreamRecvBuffer
+	}
 	sessionCtx, sessionCancel := context.WithCancelCause(context.Background())
 	s := &Session{
-		wire:             w,
-		send:             sendCipher,
-		recv:             recvCipher,
-		welcome:          welcome,
-		routeLabel:       cfg.RouteLabel,
-		endpoint:         cfg.EndpointURL,
-		onApproved:       cfg.OnApproved,
-		onRTTUpdated:     cfg.OnRTTUpdated,
-		onRevoked:        cfg.OnRevoked,
-		onClosed:         cfg.OnClosed,
-		onClosedDone:     make(chan struct{}),
-		ctx:              sessionCtx,
-		cancel:           sessionCancel,
-		closed:           make(chan struct{}),
-		out:              make(chan []byte, sendQueueDepth),
-		urgent:           make(chan []byte, sendQueueDepth),
-		keepaliveCh:      make(chan uint64, 1),
-		suspendCh:        make(chan struct{}, 1),
-		nextStreamID:     1,
-		streams:          make(map[uint32]*clientStream),
-		pending:          welcome.Type == "pending",
-		confirmationCode: welcome.Code,
-		approvedCh:       make(chan struct{}),
-		lastRTT:          initialRTT,
+		wire:               w,
+		send:               sendCipher,
+		recv:               recvCipher,
+		welcome:            welcome,
+		routeLabel:         cfg.RouteLabel,
+		endpoint:           cfg.EndpointURL,
+		onApproved:         cfg.OnApproved,
+		onRTTUpdated:       cfg.OnRTTUpdated,
+		onRevoked:          cfg.OnRevoked,
+		onClosed:           cfg.OnClosed,
+		onClosedDone:       make(chan struct{}),
+		maxStreamRecvBytes: maxStreamRecv,
+		ctx:                sessionCtx,
+		cancel:             sessionCancel,
+		closed:             make(chan struct{}),
+		out:                make(chan []byte, sendQueueDepth),
+		urgent:             make(chan []byte, sendQueueDepth),
+		pongCh:             make(chan struct{}, 1),
+		rttSignalCh:        make(chan struct{}, 1),
+		keepaliveCh:        make(chan uint64, 1),
+		suspendCh:          make(chan struct{}, 1),
+		nextStreamID:       1,
+		streams:            make(map[uint32]*clientStream),
+		pending:            welcome.Type == "pending",
+		confirmationCode:   welcome.Code,
+		approvedCh:         make(chan struct{}),
+		lastRTT:            initialRTT,
 	}
 	if !s.pending {
 		s.approvedOnce.Do(func() { close(s.approvedCh) })
@@ -730,7 +765,14 @@ func (s *Session) recordPong() {
 		}
 	}
 	if cb != nil {
-		go cb(rtt)
+		if s.rttSignalCh != nil {
+			select {
+			case s.rttSignalCh <- struct{}{}:
+			default:
+			}
+		} else {
+			go cb(rtt)
+		}
 	}
 }
 
@@ -749,6 +791,14 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 			s.keepaliveLoop(keepalive, keepaliveTimeout)
 		}()
 	}
+	var rttDone chan struct{}
+	if s.onRTTUpdated != nil && s.rttSignalCh != nil {
+		rttDone = make(chan struct{})
+		go func() {
+			defer close(rttDone)
+			s.rttNotifyLoop()
+		}()
+	}
 	err := s.readLoop()
 	s.shutdown(err)
 	if s.onClosedDone != nil {
@@ -758,7 +808,31 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 	if keepaliveDone != nil {
 		<-keepaliveDone
 	}
+	if rttDone != nil {
+		<-rttDone
+	}
 	s.wire.Close(CloseNormal, "")
+}
+
+func (s *Session) rttNotifyLoop() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.rttSignalCh:
+			if s.ctx.Err() != nil {
+				return
+			}
+			s.mu.Lock()
+			rtt := s.lastRTT
+			closing := s.closing
+			s.mu.Unlock()
+			if closing {
+				return
+			}
+			s.onRTTUpdated(rtt)
+		}
+	}
 }
 
 func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
@@ -898,6 +972,8 @@ func (s *Session) writeLoop() {
 		)
 		select {
 		case plaintext = <-s.urgent:
+		case <-s.pongCh:
+			plaintext = controlPongFrame
 		case pingGen = <-s.keepaliveCh:
 			isPing = true
 		default:
@@ -905,6 +981,8 @@ func (s *Session) writeLoop() {
 			case <-s.ctx.Done():
 				return
 			case plaintext = <-s.urgent:
+			case <-s.pongCh:
+				plaintext = controlPongFrame
 			case pingGen = <-s.keepaliveCh:
 				isPing = true
 			case plaintext = <-s.out:
@@ -1016,10 +1094,12 @@ func (s *Session) handleFrame(f Frame) error {
 		}
 		switch msg.Type {
 		case "ping":
-			go func() {
-				encoded, _ := json.Marshal(ControlMessage{Type: "pong"})
-				_ = s.enqueue(s.ctx, s.urgent, FrameControl, ControlStream, encoded)
-			}()
+			// Coalesce pong replies through a 1-slot channel served by writeLoop
+			// instead of spawning an unbounded goroutine per control ping.
+			select {
+			case s.pongCh <- struct{}{}:
+			default:
+			}
 		case "pong":
 			s.recordPong()
 		case "approved":
@@ -1041,7 +1121,10 @@ func (s *Session) handleFrame(f Frame) error {
 		}
 		st.deliverResponse(head)
 	case FrameData:
-		st.deliverData(f.Payload)
+		if err := st.deliverDataOwned(f.Payload); err != nil {
+			s.removeStream(f.Stream)
+			s.sendResetAsync(f.Stream, "RECV_BUFFER_OVERFLOW")
+		}
 	case FrameEnd:
 		st.deliverEOF()
 		s.removeStream(f.Stream)
@@ -1302,6 +1385,9 @@ type clientStream struct {
 	cond          *sync.Cond
 	respDelivered bool
 	chunks        [][]byte
+	chunkHead     int
+	bufferedBytes int
+	maxRecvBytes  int
 	eof           bool
 	err           error
 	sendWindow    int64
@@ -1309,13 +1395,18 @@ type clientStream struct {
 
 func newClientStream(reqCtx context.Context, s *Session, id uint32) *clientStream {
 	ctx, cancel := context.WithCancelCause(s.ctx)
+	maxRecv := DefaultMaxStreamRecvBuffer
+	if s != nil && s.maxStreamRecvBytes > 0 {
+		maxRecv = s.maxStreamRecvBytes
+	}
 	st := &clientStream{
-		session:    s,
-		id:         id,
-		ctx:        ctx,
-		cancel:     cancel,
-		respReady:  make(chan struct{}),
-		sendWindow: StreamWindow,
+		session:      s,
+		id:           id,
+		ctx:          ctx,
+		cancel:       cancel,
+		respReady:    make(chan struct{}),
+		maxRecvBytes: maxRecv,
+		sendWindow:   StreamWindow,
 	}
 	st.cond = sync.NewCond(&st.mu)
 	var stopReq func() bool
@@ -1366,13 +1457,47 @@ func (st *clientStream) waitResponse(reqCtx context.Context) (ResponseHead, erro
 	}
 }
 
-func (st *clientStream) deliverData(payload []byte) {
-	st.mu.Lock()
-	if !st.eof && st.err == nil && len(payload) > 0 {
-		st.chunks = append(st.chunks, append([]byte(nil), payload...))
-		st.cond.Broadcast()
+func (st *clientStream) clearChunksLocked() {
+	clear(st.chunks)
+	st.chunks = nil
+	st.chunkHead = 0
+	st.bufferedBytes = 0
+}
+
+func (st *clientStream) deliverData(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
 	}
+	return st.deliverDataOwned(append([]byte(nil), payload...))
+}
+
+func (st *clientStream) deliverDataOwned(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	st.mu.Lock()
+	if st.eof || st.err != nil {
+		st.mu.Unlock()
+		return nil
+	}
+	limit := st.maxRecvBytes
+	if limit <= 0 {
+		limit = DefaultMaxStreamRecvBuffer
+	}
+	queued := len(st.chunks) - st.chunkHead
+	if queued >= maxStreamRecvChunks || len(payload) > limit-st.bufferedBytes {
+		st.err = ErrStreamRecvBufferExceeded
+		st.clearChunksLocked()
+		st.cond.Broadcast()
+		st.mu.Unlock()
+		st.cancel(ErrStreamRecvBufferExceeded)
+		return ErrStreamRecvBufferExceeded
+	}
+	st.chunks = append(st.chunks, payload)
+	st.bufferedBytes += len(payload)
+	st.cond.Broadcast()
 	st.mu.Unlock()
+	return nil
 }
 
 func (st *clientStream) deliverEOF() {
@@ -1380,7 +1505,7 @@ func (st *clientStream) deliverEOF() {
 	if !st.respDelivered && st.err == nil {
 		st.err = io.ErrUnexpectedEOF
 		st.eof = true
-		st.chunks = nil
+		st.clearChunksLocked()
 		st.cond.Broadcast()
 		st.mu.Unlock()
 		st.cancel(io.ErrUnexpectedEOF)
@@ -1396,7 +1521,7 @@ func (st *clientStream) abort(cause error) {
 	if st.err == nil {
 		st.err = cause
 	}
-	st.chunks = nil
+	st.clearChunksLocked()
 	st.cond.Broadcast()
 	st.mu.Unlock()
 	st.cancel(cause)
@@ -1458,13 +1583,27 @@ func (st *clientStream) takeWindow(reqCtx context.Context, want int) (int, error
 
 func (st *clientStream) nextChunk() ([]byte, error) {
 	st.mu.Lock()
-	for len(st.chunks) == 0 && !st.eof && st.err == nil {
+	for st.chunkHead >= len(st.chunks) && !st.eof && st.err == nil {
 		st.cond.Wait()
 	}
-	if len(st.chunks) > 0 {
-		chunk := st.chunks[0]
-		st.chunks[0] = nil
-		st.chunks = st.chunks[1:]
+	if st.chunkHead < len(st.chunks) {
+		chunk := st.chunks[st.chunkHead]
+		st.chunks[st.chunkHead] = nil
+		st.chunkHead++
+		st.bufferedBytes -= len(chunk)
+		if st.chunkHead == len(st.chunks) {
+			if cap(st.chunks) > 64 {
+				st.chunks = nil
+			} else {
+				st.chunks = st.chunks[:0]
+			}
+			st.chunkHead = 0
+		} else if st.chunkHead >= 32 && st.chunkHead*2 >= len(st.chunks) {
+			n := copy(st.chunks, st.chunks[st.chunkHead:])
+			clear(st.chunks[n:])
+			st.chunks = st.chunks[:n]
+			st.chunkHead = 0
+		}
 		st.mu.Unlock()
 		return chunk, nil
 	}
@@ -1534,7 +1673,7 @@ func (r *streamBodyReader) abortAndReset(cause error, code string) {
 		r.stream.mu.Lock()
 		finished := r.stream.eof || r.stream.err != nil
 		if finished {
-			r.stream.chunks = nil
+			r.stream.clearChunksLocked()
 		}
 		r.stream.mu.Unlock()
 		r.session.removeStream(r.stream.id)

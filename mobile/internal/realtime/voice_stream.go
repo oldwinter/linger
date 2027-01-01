@@ -60,6 +60,12 @@ func (s *VoiceSessionStream) RunOnce(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	// Ensure context cancellation unblocks an idle SSE scanner immediately.
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = resp.Body.Close()
+	})
+	defer stopClose()
+
 	return ReadSSE(resp.Body, func(frame SSEEvent) bool {
 		if frame.Comment != "" {
 			return true

@@ -17,6 +17,8 @@ type RunStatusEventPayload struct {
 	StopReason   string `json:"stop_reason,omitempty"`
 }
 
+const maxTrackedRunOrdinals = 64
+
 // RunPresentationTracker reacts to agent_run.status_changed events and
 // incrementally pulls GET /v0/rooms/:id/runs/:runId/runtime-presentation-events?after=<ordinal>.
 type RunPresentationTracker struct {
@@ -25,6 +27,7 @@ type RunPresentationTracker struct {
 
 	mu       sync.Mutex
 	ordinals map[string]int64
+	order    []string
 }
 
 // NewRunPresentationTracker creates a RunPresentationTracker.
@@ -95,6 +98,28 @@ func (t *RunPresentationTracker) SyncRun(ctx context.Context, roomID, runID stri
 	if maxOrd > t.ordinals[runID] {
 		t.ordinals[runID] = maxOrd
 	}
+	t.touchRunLocked(runID)
 	t.mu.Unlock()
 	return nil
+}
+
+func (t *RunPresentationTracker) touchRunLocked(runID string) {
+	if _, exists := t.ordinals[runID]; !exists {
+		return
+	}
+	for i, id := range t.order {
+		if id == runID {
+			copy(t.order[i:], t.order[i+1:])
+			t.order[len(t.order)-1] = runID
+			return
+		}
+	}
+	t.order = append(t.order, runID)
+	for len(t.order) > maxTrackedRunOrdinals {
+		oldest := t.order[0]
+		copy(t.order, t.order[1:])
+		t.order[len(t.order)-1] = ""
+		t.order = t.order[:len(t.order)-1]
+		delete(t.ordinals, oldest)
+	}
 }

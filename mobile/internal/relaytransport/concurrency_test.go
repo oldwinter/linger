@@ -782,3 +782,398 @@ func TestTransportConcurrentReconnectCoalescesSession(t *testing.T) {
 		t.Fatalf("expected exactly 2 host connections (initial + 1 coalesced reconnect), got %d", calls)
 	}
 }
+
+func handshakeInMemoryPairWithConfig(
+	t *testing.T,
+	customize func(*DialConfig),
+) (sess *Session, serverWire *inMemoryWire, serverRecv, serverSend *noise.CipherState) {
+	t.Helper()
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientWire, srvWire := newInMemoryWirePair()
+
+	type serverResult struct {
+		recv *noise.CipherState
+		send *noise.CipherState
+		err  error
+	}
+	resCh := make(chan serverResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		first, err := srvWire.Read(ctx)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		if err := srvWire.Write(ctx, second); err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		third, err := srvWire.Read(ctx)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		_, rCipher, sCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_mem_cfg"})
+		welcomeCT, err := sCipher.Encrypt(nil, nil, welcomeRaw)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		if err := srvWire.Write(ctx, welcomeCT); err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		resCh <- serverResult{recv: rCipher, send: sCipher}
+	}()
+
+	cfg := DialConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		Wire:              clientWire,
+		KeepaliveInterval: -1,
+	}
+	if customize != nil {
+		customize(&cfg)
+	}
+	sess, err = Dial(context.Background(), cfg)
+	if err != nil {
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("Dial in-memory: %v", err)
+	}
+	res := <-resCh
+	if res.err != nil {
+		_ = sess.Close()
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("server handshake: %v", res.err)
+	}
+	t.Cleanup(func() {
+		srvWire.Close(CloseNormal, "")
+		_ = sess.Close()
+	})
+	return sess, srvWire, res.recv, res.send
+}
+
+// TestSessionStreamRecvBufferByteCapResetsOnlyOffendingStream verifies that an
+// inbound stream exceeding MaxStreamRecvBuffer is aborted with
+// ErrStreamRecvBufferExceeded, releases buffered memory, emits FrameReset
+// RECV_BUFFER_OVERFLOW, and leaves the session and sibling streams healthy.
+func TestSessionStreamRecvBufferByteCapResetsOnlyOffendingStream(t *testing.T) {
+	t.Parallel()
+	const recvCap = 4096
+	sess, srvWire, srvRecv, srvSend := handshakeInMemoryPairWithConfig(t, func(cfg *DialConfig) {
+		cfg.MaxStreamRecvBuffer = recvCap
+	})
+
+	type resetEvent struct {
+		stream uint32
+		code   string
+	}
+	resetCh := make(chan resetEvent, 4)
+
+	var sendMu sync.Mutex
+	sendFrame := func(kind FrameType, stream uint32, payload []byte) error {
+		encoded, err := EncodeFrame(kind, stream, payload)
+		if err != nil {
+			return err
+		}
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		ct, err := srvSend.Encrypt(nil, nil, encoded)
+		if err != nil {
+			return err
+		}
+		return srvWire.Write(context.Background(), ct)
+	}
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			ct, err := srvWire.Read(context.Background())
+			if err != nil {
+				return
+			}
+			plain, err := srvRecv.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			f, err := DecodeFrame(plain)
+			if err != nil {
+				return
+			}
+			switch f.Kind {
+			case FrameRequest:
+				var head RequestHead
+				_ = json.Unmarshal(f.Payload, &head)
+				respRaw, _ := json.Marshal(ResponseHead{Status: http.StatusOK})
+				_ = sendFrame(FrameResponse, f.Stream, respRaw)
+				if head.Path == "/flood" {
+					// Flood 5 KiB (> 4 KiB cap) without waiting for consumer reads.
+					chunk := bytes.Repeat([]byte("F"), 1024)
+					for range 5 {
+						_ = sendFrame(FrameData, f.Stream, chunk)
+					}
+				} else {
+					_ = sendFrame(FrameData, f.Stream, []byte("healthy-sibling"))
+					_ = sendFrame(FrameEnd, f.Stream, nil)
+				}
+			case FrameReset:
+				var rp ResetPayload
+				_ = json.Unmarshal(f.Payload, &rp)
+				resetCh <- resetEvent{stream: f.Stream, code: rp.Code}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		srvWire.Close(CloseNormal, "")
+		<-srvDone
+	})
+
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://mobile.invalid/flood", nil)
+	resp1, err := sess.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("RoundTrip(/flood): %v", err)
+	}
+
+	// Wait for the client to detect the overflow and reset the offending stream.
+	select {
+	case ev := <-resetCh:
+		if ev.code != "RECV_BUFFER_OVERFLOW" {
+			t.Fatalf("expected FrameReset RECV_BUFFER_OVERFLOW, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FrameReset RECV_BUFFER_OVERFLOW")
+	}
+
+	_, readErr := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if !errors.Is(readErr, ErrStreamRecvBufferExceeded) {
+		t.Fatalf("resp1.Body read err=%v, want ErrStreamRecvBufferExceeded", readErr)
+	}
+
+	// Sibling request on the SAME session must still succeed cleanly.
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://mobile.invalid/healthy", nil)
+	resp2, err := sess.RoundTrip(req2)
+	if err != nil {
+		t.Fatalf("RoundTrip(/healthy) after sibling overflow: %v", err)
+	}
+	body2, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil || resp2.StatusCode != http.StatusOK || string(body2) != "healthy-sibling" {
+		t.Fatalf("healthy sibling mismatch: status=%d body=%q err=%v", resp2.StatusCode, body2, err)
+	}
+}
+
+// TestSessionStreamRecvChunkCapAndQueueCompaction verifies chunkHead compaction
+// preserves exact FIFO ordering and maxStreamRecvChunks fails closed with
+// ErrStreamRecvBufferExceeded even for tiny payloads below the byte cap.
+func TestSessionStreamRecvChunkCapAndQueueCompaction(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	s := &Session{ctx: ctx, cancel: cancel, maxStreamRecvBytes: 1 << 20}
+
+	// 1. Staggered produce/consume exercising chunkHead >= 32 compaction and empty reset.
+	st := newClientStream(context.Background(), s, 1)
+	defer st.finish(nil)
+
+	const total = 200
+	sent := 0
+	for batch := 0; batch < total; batch += 40 {
+		for j := 0; j < 40; j++ {
+			msg := fmt.Sprintf("msg-%03d", sent)
+			if err := st.deliverData([]byte(msg)); err != nil {
+				t.Fatalf("deliverData(%d): %v", sent, err)
+			}
+			sent++
+		}
+		// Consume 35 chunks to trigger head compaction while 5 remain queued.
+		for j := 0; j < 35; j++ {
+			got, err := st.nextChunk()
+			want := fmt.Sprintf("msg-%03d", batch/40*35+j)
+			if err != nil || string(got) != want {
+				t.Fatalf("nextChunk got=(%q, %v), want=(%q, nil)", got, err, want)
+			}
+		}
+	}
+	// Drain remaining 25 queued chunks.
+	for idx := total - 25; idx < total; idx++ {
+		got, err := st.nextChunk()
+		want := fmt.Sprintf("msg-%03d", idx)
+		if err != nil || string(got) != want {
+			t.Fatalf("drain nextChunk got=(%q, %v), want=(%q, nil)", got, err, want)
+		}
+	}
+	st.mu.Lock()
+	if st.bufferedBytes != 0 || st.chunkHead != 0 || len(st.chunks) != 0 {
+		t.Fatalf("expected empty stream queue after drain, got len=%d head=%d bytes=%d", len(st.chunks), st.chunkHead, st.bufferedBytes)
+	}
+	st.mu.Unlock()
+
+	// 2. Exceeding maxStreamRecvChunks with 1-byte chunks (16 KiB << 1 MiB byte cap)
+	// must trigger ErrStreamRecvBufferExceeded and clear all buffered slices.
+	stCap := newClientStream(context.Background(), s, 3)
+	defer stCap.finish(nil)
+	oneByte := []byte("x")
+	for i := 0; i < maxStreamRecvChunks; i++ {
+		if err := stCap.deliverDataOwned(oneByte); err != nil {
+			t.Fatalf("deliverDataOwned(%d) unexpectedly failed: %v", i, err)
+		}
+	}
+	if err := stCap.deliverDataOwned(oneByte); !errors.Is(err, ErrStreamRecvBufferExceeded) {
+		t.Fatalf("expected ErrStreamRecvBufferExceeded at chunk %d, got %v", maxStreamRecvChunks+1, err)
+	}
+	stCap.mu.Lock()
+	if len(stCap.chunks) != 0 || stCap.chunkHead != 0 || stCap.bufferedBytes != 0 {
+		t.Fatalf("expected cleared buffers after chunk cap overflow, got len=%d head=%d bytes=%d", len(stCap.chunks), stCap.chunkHead, stCap.bufferedBytes)
+	}
+	stCap.mu.Unlock()
+	if !errors.Is(context.Cause(stCap.ctx), ErrStreamRecvBufferExceeded) {
+		t.Fatalf("expected stream ctx canceled with ErrStreamRecvBufferExceeded, got %v", context.Cause(stCap.ctx))
+	}
+}
+
+// TestSessionControlPingCoalescesPongAndRTTCallbackLifecycle verifies that burst
+// control pings emit coalesced pongs via pongCh without spawning goroutines and
+// that OnRTTUpdated runs on a single joined goroutine that never fires after Close.
+func TestSessionControlPingCoalescesPongAndRTTCallbackLifecycle(t *testing.T) {
+	t.Parallel()
+	var (
+		rttCalls       atomic.Int32
+		afterCloseFlag atomic.Bool
+		firedAfterStop atomic.Bool
+		rttReady       = make(chan struct{}, 1)
+	)
+	sess, srvWire, srvRecv, srvSend := handshakeInMemoryPairWithConfig(t, func(cfg *DialConfig) {
+		cfg.OnRTTUpdated = func(time.Duration) {
+			if afterCloseFlag.Load() {
+				firedAfterStop.Store(true)
+			}
+			rttCalls.Add(1)
+			select {
+			case rttReady <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	pongCh := make(chan struct{}, 32)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			ct, err := srvWire.Read(context.Background())
+			if err != nil {
+				return
+			}
+			plain, err := srvRecv.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			f, err := DecodeFrame(plain)
+			if err != nil {
+				return
+			}
+			if f.Stream == ControlStream && f.Kind == FrameControl {
+				var msg ControlMessage
+				if json.Unmarshal(f.Payload, &msg) == nil && msg.Type == "pong" {
+					select {
+					case pongCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		srvWire.Close(CloseNormal, "")
+		<-srvDone
+	})
+
+	sendControl := func(typ string) {
+		t.Helper()
+		payload, _ := json.Marshal(ControlMessage{Type: typ})
+		encoded, err := EncodeFrame(FrameControl, ControlStream, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct, err := srvSend.Encrypt(nil, nil, encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srvWire.Write(context.Background(), ct); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Burst 16 control pings from the peer; client must reply with control pong(s).
+	for range 16 {
+		sendControl("ping")
+	}
+	select {
+	case <-pongCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced control pong")
+	}
+
+	// Trigger client Ping and reply with burst control pongs to exercise rttNotifyLoop.
+	if err := sess.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	for range 8 {
+		sendControl("pong")
+	}
+	select {
+	case <-rttReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRTTUpdated callback")
+	}
+
+	// Close must join rttNotifyLoop before returning so no callback fires post-Close.
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	afterCloseFlag.Store(true)
+	if rttCalls.Load() == 0 {
+		t.Fatal("expected at least one OnRTTUpdated callback before Close")
+	}
+	if firedAfterStop.Load() {
+		t.Fatal("OnRTTUpdated fired after Session.Close() returned")
+	}
+}
