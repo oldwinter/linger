@@ -88,11 +88,20 @@ excluding the root `.linger-source` receipt that stores that digest and the
 A marketplace receipt records package contents, not an authenticated author.
 A package whose `.linger-source` names the
 official marketplace (`simplexai-labs/linger-plugins`) and still matches the
-recorded digest needs no switch, and
-turning the switch off does not stop it. It reports `allow_unverified: true` in
-the inventory. A local ZIP, another marketplace, a missing receipt or an edited
-package needs the switch. Every plugin still starts disabled, and the owner
-enables each one for its reviewed fingerprint.
+recorded digest needs no switch while no `runtime/` folder is present, and
+turning the switch off does not stop it. When a `runtime/` folder is present,
+official marketplace eligibility requires both a matching official receipt and a
+matching `official_runtime_fingerprint` recorded in
+`<StateDirectory>/local-plugins.json` by a reviewed program installation. Eligible
+packages report `allow_unverified: true` in the inventory. A local ZIP, another
+marketplace, a missing receipt, an edited package, or an unbound `runtime/`
+folder needs the switch. An official plugin that already has a `runtime/` folder
+whose prior `sealed-v2` store entry predates `official_runtime_fingerprint`
+fails closed (`allow_unverified` omitted, local execution blocked while the
+switch is off) because an ordinary grant alone cannot establish official runtime
+provenance; recover safely through a reviewed marketplace reinstall or upgrade
+followed by program installation. Every plugin still starts disabled, and the
+owner enables each one for its reviewed fingerprint.
 
 When neither the package nor the Computer provides a command, the inventory
 reports `install` with its npm packages and the state `available`,
@@ -117,21 +126,23 @@ manifests have no package folder and show their `install_hint` instead.
 
 The full package hash binds consent to the manifest, Skills, binaries,
 lockfiles, dependency contents and npm links. An install reads every byte and,
-for official marketplace packages, binds the installed `runtime/` fingerprint in
-`<StateDirectory>/local-plugins.json`. Routine non-security discovery of
-un-granted, non-official packages still reads the package's own files and npm
-launchers while comparing the name, size and modification time of each
-dependency against `<StateDirectory>/plugin-checks.json` so tens of thousands of
-unchanged dependencies are not re-read unnecessarily on Windows; losing
-`plugin-checks.json` costs one full read. Security-critical boundaries—owner
-configuration, consent carry-forward on explicit discovery and restart, official
-marketplace exception verification, process launches and restarts, and browser
-sign-in—always hash the actual dependency bytes rather than relying on cached
-file metadata, so any byte edit (even with unchanged size and modification time)
-changes the fingerprint, revokes prior consent and revokes any official
-marketplace exception. The one-minute monitor checks package files and npm
-launchers between full 15-minute dependency checks, while every new process
-launch still rehashes the full package.
+for official marketplace packages, binds the installed `runtime/` fingerprint
+(`official_runtime_fingerprint`) in `<StateDirectory>/local-plugins.json`.
+Routine non-security discovery of un-granted, non-official packages still reads
+the package's own files and npm launchers while comparing the name, size and
+modification time of each dependency against `<StateDirectory>/plugin-checks.json`
+so tens of thousands of unchanged dependencies are not re-read unnecessarily on
+Windows; losing `plugin-checks.json` costs one full read. Explicit discovery,
+daemon startup, owner configuration, browser sign-in, and every new process
+launch or probe immediately verify installed dependency bytes on disk rather
+than relying on cached file metadata, so any byte edit (even with unchanged size
+and modification time) changes the fingerprint, revokes prior consent and
+revokes any official marketplace exception. Between 15-minute full dependency
+checks, the one-minute scheduled monitor sweep checks package files and npm
+launchers and may keep previously published discovery metadata until that
+interval expires, while every new runtime, channel or connector launch, probe,
+owner action or browser sign-in still hashes the full package on disk
+immediately.
 Dependency caches are included in the reviewed bytes.
 Bundled commands cannot resolve into these caches. Keep mutable application
 data outside the package. Owner actions notify the monitor without scanning

@@ -1088,7 +1088,163 @@ describe("PluginSetupDialog", () => {
     );
   });
 
-  it("replaces a stale LOCAL_PLUGIN_INVALID_CONFIG sign-in refusal with the execution policy alert once refreshed", async () => {
+  it("keeps legitimate Save & enable LOCAL_PLUGIN_INVALID_CONFIG errors visible for a locally blocked composite plugin", async () => {
+    const composite: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["runtime", "skill"],
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      fingerprint: "reviewed",
+      sign_in: "available",
+    };
+    const onSave = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "LOCAL_PLUGIN_INVALID_CONFIG",
+        message: "Local plugin settings exceed the size limit.",
+        status: 400,
+      }),
+    );
+    const onClose = vi.fn();
+    render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("DeepSeek API key"), {
+      target: { value: "oversized-value" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save & enable" }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onClose).not.toHaveBeenCalled();
+    const alerts = screen.getAllByRole("alert");
+    expect(
+      alerts.some((el) =>
+        /rejected this configuration/i.test(el.textContent ?? ""),
+      ),
+    ).toBe(true);
+    expect(
+      alerts.some((el) =>
+        /Allow unverified local plugins/i.test(el.textContent ?? ""),
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps legitimate Save & enable LOCAL_PLUGIN_INVALID_CONFIG errors visible for an HTTP connector with a blocked pending install", async () => {
+    const connectorPlugin: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["connector"],
+      source: "local",
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      fingerprint: "reviewed",
+      connectors: [
+        {
+          id: "docs",
+          name: "Docs",
+          transport: "http",
+          status: "disabled",
+          tool_count: 0,
+        },
+      ],
+      install: { state: "available", packages: ["tools@1.0.0"] },
+    };
+    const onSave = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "LOCAL_PLUGIN_INVALID_CONFIG",
+        message: "Local plugin settings exceed the size limit.",
+        status: 400,
+      }),
+    );
+    const onClose = vi.fn();
+    render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([connectorPlugin]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={connectorPlugin}
+        onSave={onSave}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("DeepSeek API key"), {
+      target: { value: "typed" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save & enable" }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onClose).not.toHaveBeenCalled();
+    const alerts = screen.getAllByRole("alert");
+    expect(
+      alerts.some((el) =>
+        /rejected this configuration/i.test(el.textContent ?? ""),
+      ),
+    ).toBe(true);
+    expect(
+      alerts.some((el) =>
+        /Allow unverified local plugins/i.test(el.textContent ?? ""),
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps failed sign-in cancellation LOCAL_PLUGIN_INVALID_CONFIG errors visible while sign-in is blocked", async () => {
+    const composite: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["runtime", "skill"],
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      fingerprint: "reviewed",
+      sign_in: "pending",
+    };
+    const onSave = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "LOCAL_PLUGIN_INVALID_CONFIG",
+        message: "Plugin contents changed.",
+        status: 400,
+      }),
+    );
+    render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledExactlyOnceWith({
+        fingerprint: "reviewed",
+        sign_in: false,
+      }),
+    );
+    const alerts = screen.getAllByRole("alert");
+    expect(
+      alerts.some((el) =>
+        /rejected this configuration/i.test(el.textContent ?? ""),
+      ),
+    ).toBe(true);
+  });
+
+  it("clears a stale LOCAL_PLUGIN_INVALID_CONFIG sign-in refusal on ON -> OFF -> ON without resurrecting it", async () => {
     const composite: TeamHubLocalComputerPlugin = {
       ...dshHarness,
       capabilities: ["runtime", "skill"],
@@ -1139,5 +1295,93 @@ describe("PluginSetupDialog", () => {
     const alerts = screen.getAllByRole("alert");
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toHaveTextContent(/Allow unverified local plugins/);
+
+    // Turning unverified execution back ON must not resurrect the cleared refusal.
+    view.rerender(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: true,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("clears a stale LOCAL_PLUGIN_INVALID_CONFIG install refusal on ON -> OFF -> ON without resurrecting it", async () => {
+    const connectorPlugin: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["connector"],
+      source: "local",
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      fingerprint: "reviewed",
+      connectors: [
+        {
+          id: "docs",
+          name: "Docs",
+          transport: "http",
+          status: "disabled",
+          tool_count: 0,
+        },
+      ],
+      install: { state: "available", packages: ["tools@1.0.0"] },
+    };
+    const onSave = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "LOCAL_PLUGIN_INVALID_CONFIG",
+        message: "Local execution is disabled on this Computer.",
+        status: 400,
+      }),
+    );
+    const view = render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([connectorPlugin]),
+          allow_unverified_plugins: true,
+        }}
+        plugin={connectorPlugin}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The computer rejected this configuration.",
+    );
+
+    view.rerender(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([connectorPlugin]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={connectorPlugin}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/Allow unverified local plugins/);
+
+    // Turning unverified execution back ON must not resurrect the cleared refusal.
+    view.rerender(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([connectorPlugin]),
+          allow_unverified_plugins: true,
+        }}
+        plugin={connectorPlugin}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

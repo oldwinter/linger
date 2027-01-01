@@ -423,6 +423,76 @@ func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 	}
 }
 
+func TestLegacyOfficialRuntimeStoreEntryFailsClosedUntilRebound(t *testing.T) {
+	opts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	root := filepath.Join(opts.PluginsDirectory, "legacy")
+	entry := filepath.Join(root, dependencies, "demo", "entry.js")
+	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"legacy","name":"Legacy","channels":[{"id":"chat","name":"Chat","command":"chat","transport":"stdio"}]}`)
+	writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Legacy notes\n---\nTest.")
+	writePublicationFile(t, filepath.Join(root, "skills", "notes", "scripts", "run.sh"), "fixture")
+	writePublicationFile(t, filepath.Join(root, "bin", "chat"), "fixture")
+	if err := os.Chmod(filepath.Join(root, "bin", "chat"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, root, officialMarketplace)
+	reviewed, err := hashTree(root, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePublicationFile(t, entry, "first")
+	fp, err := hashTree(root, packageContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a legacy sealed-v2 store entry that predates OfficialRuntimeFingerprint.
+	legacyStore, err := json.Marshal(sealedStore{
+		Schema: sealedSchema,
+		Plugins: map[string]sealedEntry{
+			"legacy": {
+				Fingerprint: fp,
+				Enabled:     boolPtrForTest(true),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePublicationFile(t, filepath.Join(opts.StateDirectory, storeFileName), string(legacyStore)+"\n")
+
+	restarted := NewManager(opts)
+	defer restarted.Close()
+	restarted.StartupSnapshot(t.Context())
+	if got := restarted.active["legacy"]; got.spec.official || got.localGrant != 0 || got.localAllowed() || got.publicDiagnostic().AllowUnverified != nil || got.diagnostic.Status != "error" || restarted.ActiveSkills().Root != "" {
+		t.Fatalf("legacy unbound official runtime did not fail closed on restart: %+v", got)
+	}
+	if diag := restarted.Discover(t.Context(), nil).Plugins[0]; !diag.Enabled || diag.AllowUnverified != nil || diag.Status != "error" || restarted.active["legacy"].localGrant != 0 {
+		t.Fatalf("legacy unbound official runtime did not fail closed on discover: %+v", diag)
+	}
+	if diag, err := restarted.Configure(t.Context(), ConfigureInput{PluginID: "legacy", Fingerprint: fp, Enabled: new(true)}); err != nil || diag.AllowUnverified != nil || diag.Status != "error" || restarted.active["legacy"].localGrant != 0 {
+		t.Fatalf("legacy unbound official runtime did not fail closed on configure: %+v err=%v", diag, err)
+	}
+
+	// Recovery via reviewed runtime acceptance binds OfficialRuntimeFingerprint.
+	state, err := restarted.loadGrants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.acceptRuntime(state, restarted.active["legacy"].spec, reviewed); err != nil {
+		t.Fatal(err)
+	}
+	recovered := NewManager(opts)
+	defer recovered.Close()
+	recovered.StartupSnapshot(t.Context())
+	got := recovered.active["legacy"]
+	if !got.spec.official || got.localGrant == 0 || !recovered.canLaunch("legacy", got.localGrant) || recovered.ActiveSkills().Root == "" {
+		t.Fatalf("official runtime failed to recover after reviewed acceptance: %+v", got)
+	}
+	if diag := recovered.Discover(t.Context(), nil).Plugins[0]; !diag.Enabled || diag.AllowUnverified == nil || !*diag.AllowUnverified || diag.Status != "ready" {
+		t.Fatalf("recovered official runtime did not report official eligibility: %+v", diag)
+	}
+}
+
 func TestRejectLinkedSkillsRoot(t *testing.T) {
 	root, external := t.TempDir(), t.TempDir()
 	if err := os.Mkdir(filepath.Join(external, "notes"), 0700); err != nil {

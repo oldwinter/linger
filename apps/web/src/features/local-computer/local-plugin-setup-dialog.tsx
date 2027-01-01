@@ -50,6 +50,12 @@ import { SetupProgress } from "./setup-progress";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
 type PluginSignInState = keyof typeof signInLabels;
+type PluginSetupErrorAction = "save" | "install" | "sign_in" | "cancel";
+interface PluginSetupError {
+  action: PluginSetupErrorAction;
+  message: string;
+  code?: string;
+}
 
 export interface PluginSetupDialogProps {
   computer: LocalComputer;
@@ -303,10 +309,7 @@ export function PluginSetupDialog({
   const [busy, setBusy] = useState<"save" | "setup" | null>(null);
   const saving = busy !== null;
   const savingRef = useRef(false);
-  const [errorState, setErrorState] = useState<{
-    message: string;
-    code?: string;
-  } | null>(null);
+  const [errorState, setErrorState] = useState<PluginSetupError | null>(null);
 
   useEffect(() => {
     savingRef.current = false;
@@ -345,14 +348,16 @@ export function PluginSetupDialog({
   const blocked = runtimeBlockedByPolicy(computer, normalizedPlugin);
   const installBlocked = Boolean(install) && executionBlocked;
   const signInBlocked = Boolean(browserSignIn) && executionBlocked;
-  const errorMessage =
-    errorState &&
-    !(
-      errorState.code === "LOCAL_PLUGIN_INVALID_CONFIG" &&
-      (signInBlocked || installBlocked)
-    )
-      ? errorState.message
-      : null;
+  const stalePolicyStartRefusal =
+    errorState?.code === "LOCAL_PLUGIN_INVALID_CONFIG" &&
+    ((errorState.action === "sign_in" && signInBlocked) ||
+      (errorState.action === "install" && installBlocked));
+  if (stalePolicyStartRefusal) {
+    setErrorState(null);
+  }
+  const errorMessage = stalePolicyStartRefusal
+    ? null
+    : (errorState?.message ?? null);
   // The owner consents to the contents this dialog opened with.
   const [reviewed, setReviewed] = useState(plugin.fingerprint);
   const [wasInstalling, setWasInstalling] = useState(installing);
@@ -391,12 +396,13 @@ export function PluginSetupDialog({
         isStandaloneRuntime(normalizedPlugin) &&
         view?.plugin?.status === "authentication_required"
       ) {
-        setErrorState({ message: authError });
+        setErrorState({ action: "save", message: authError });
         return;
       }
       onClose();
     } catch (error) {
       setErrorState({
+        action: "save",
         message: localPluginErrorText(error, t, authError),
         ...(error instanceof TeamHubError ? { code: error.code } : {}),
       });
@@ -416,6 +422,12 @@ export function PluginSetupDialog({
         (request.install === true || request.sign_in === true))
     )
       return;
+    const action: PluginSetupErrorAction =
+      request.install === true
+        ? "install"
+        : request.sign_in === true
+          ? "sign_in"
+          : "cancel";
     savingRef.current = true;
     setErrorState(null);
     setBusy("setup");
@@ -426,6 +438,7 @@ export function PluginSetupDialog({
       });
     } catch (error) {
       setErrorState({
+        action,
         message: localPluginErrorText(
           error,
           t,
