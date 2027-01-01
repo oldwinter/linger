@@ -41,6 +41,10 @@ func (r *Runtime) handleAttachmentDownload(ctx context.Context, action string, p
 		}
 		result, err = r.store.DownloadAttachment(ctx, a, r.emitAttachmentProgress)
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		code := classifyErrorCode(err)
+		return nil, code, errors.New(code)
+	}
 	if err != nil {
 		return nil, err.Error(), err
 	}

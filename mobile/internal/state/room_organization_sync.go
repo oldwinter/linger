@@ -473,7 +473,9 @@ func (s *AppStore) Close() {
 	s.StopDiscovery()
 	s.StopPushBridge()
 	s.closeEdgeStreams()
-	s.Disconnect()
+	s.mu.Lock()
+	s.selection++
+	s.closeConnectionLocked("") // Shutdown retains the saved owner's downloads.
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()
 }

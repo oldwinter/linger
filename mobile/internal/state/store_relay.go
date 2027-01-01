@@ -68,10 +68,8 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 	)
 	s.mu.Lock()
 	if s.connGen != gen {
-		// Even after teardown (Close/Disconnect) or a connGen bump, purge the
-		// persisted workspace proof if s.cfg still holds the exact revoked
-		// pairing identity (hostID, HostPublicKey, AddedAt). Never touch a
-		// brand-new re-pairing whose HostPublicKey or AddedAt differs.
+		// A late revocation invalidates proof and downloads even after Close.
+		// Match the exact saved pairing so a replacement stays untouched.
 		if s.cfg != nil && hostID != "" && expectedHostPubKey != "" && !expectedAddedAt.IsZero() {
 			if saved, ok := s.cfg.Host(hostID); ok &&
 				saved.HostPublicKey == expectedHostPubKey &&
@@ -94,6 +92,8 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 					s.streamCancel = nil
 					s.stream = nil
 					shouldNotify = true
+				} else {
+					_ = s.attachments.removeScope(config.WorkspaceScope(saved, saved.AccountID, saved.TenantID))
 				}
 			}
 		}

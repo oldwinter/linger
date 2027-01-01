@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +12,40 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
+
+func TestAttachmentDownloadSizeLimit(t *testing.T) {
+	a := MessageAttachment{DocumentVersionID: "version", Available: true, SHA256: strings.Repeat("a", 64), SizeBytes: 512 << 20}
+	if err := a.ValidateDownload(); err != nil {
+		t.Fatalf("maximum size rejected: %v", err)
+	}
+	a.SizeBytes++
+	if err := a.ValidateDownload(); !errors.Is(err, ErrInvalidAttachment) {
+		t.Fatalf("oversized attachment returned %v", err)
+	}
+}
+
+type revokedAttachmentTransport struct{}
+
+func (revokedAttachmentTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, &relaytransport.CloseError{Code: relaytransport.CloseRefused, Reason: "PHONE_REMOVED"}
+}
+
+func TestOpenAttachmentPreservesPhoneRevocation(t *testing.T) {
+	client, err := NewClient(ClientConfig{BaseURL: "https://example.test", Mode: AuthModeCompanion, Token: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.sseHTTP.Transport = revokedAttachmentTransport{}
+	a := MessageAttachment{DocumentVersionID: "version", Available: true, SHA256: strings.Repeat("a", 64)}
+	_, _, err = client.OpenAttachment(t.Context(), a, 0)
+	if !errors.Is(err, ErrUnauthorized) || !relaytransport.IsPhoneRevokedError(err) {
+		t.Fatalf("lost unauthorized or phone revocation classification: %v", err)
+	}
+}
 
 func TestOpenAttachmentStrongRange(t *testing.T) {
 	content := []byte("immutable attachment")

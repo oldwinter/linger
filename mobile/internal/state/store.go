@@ -1508,7 +1508,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		sessCancel()
 		return context.Canceled
 	}
-	profile = current
+	profile, previousScope := current, s.attachmentScopeLocked()
 	if err := s.cfg.SetActiveHost(hostID); err != nil {
 		s.mu.Unlock()
 		connCancel()
@@ -1521,7 +1521,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.observedIdentitySeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
-	s.resetWorkspaceLocked()
+	s.switchWorkspaceLocked(previousScope, config.WorkspaceScope(profile, profile.AccountID, profile.TenantID))
 	s.workspaceKey = config.BindCredentials(token, noisePriv)
 	s.identityHostID = profile.ID
 	s.profileAddedAt = profile.AddedAt
@@ -1820,7 +1820,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		if errors.Is(connCtx.Err(), context.Canceled) {
 			s.mu.Lock()
 			if s.connGen == myGen && s.client == client {
-				s.disconnectLocked()
+				s.closeConnectionLocked("") // Canceling a reconnect keeps the saved owner.
 			} else {
 				s.mu.Unlock()
 			}
@@ -1944,8 +1944,8 @@ func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, pr
 	return true
 }
 
-// disconnectLocked consumes the lock and closes detached resources outside it.
-func (s *AppStore) disconnectLocked() {
+// closeConnectionLocked consumes the lock and closes detached resources outside it.
+func (s *AppStore) closeConnectionLocked(revokedScope string) {
 	s.connGen++
 	s.observedAccountID = ""
 	s.observedIdentitySeq = 0
@@ -1967,7 +1967,7 @@ func (s *AppStore) disconnectLocked() {
 	s.client = nil
 	cs := s.cacheStore
 	s.cacheStore = nil
-	s.resetWorkspaceLocked()
+	s.switchWorkspaceLocked(revokedScope, "")
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected

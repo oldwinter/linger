@@ -15,18 +15,22 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
+// MaxAttachmentDownloadBytes matches TeamHub's 512 MiB document limit.
+const MaxAttachmentDownloadBytes = 512 << 20
+
 var (
 	ErrInvalidAttachment   = errors.New("INVALID_ATTACHMENT")
 	ErrAttachmentRange     = errors.New("RANGE_NOT_SATISFIABLE")
 	ErrAttachmentIntegrity = errors.New("INTEGRITY_MISMATCH")
 	ErrAttachmentForbidden = errors.New("FORBIDDEN")
+	ErrAttachmentNotFound  = errors.New("NOT_FOUND")
 	ErrAttachmentDownload  = errors.New("DOWNLOAD_FAILED")
 )
 
 // ValidateDownload checks the immutable identity before any cache or HTTP access.
 func (a MessageAttachment) ValidateDownload() error {
 	id, err := validatePathSegmentID("document_version_id", a.DocumentVersionID)
-	if err != nil || id != a.DocumentVersionID || a.SizeBytes < 0 || !a.Available ||
+	if err != nil || id != a.DocumentVersionID || a.SizeBytes < 0 || a.SizeBytes > MaxAttachmentDownloadBytes || !a.Available ||
 		len(a.SHA256) != 64 || strings.ToLower(a.SHA256) != a.SHA256 {
 		return ErrInvalidAttachment
 	}
@@ -64,7 +68,7 @@ func (c *Client) OpenAttachment(ctx context.Context, a MessageAttachment, offset
 	// Share the pinned streaming transport and redirect policy without the JSON timeout.
 	resp, err := c.sseHTTP.Do(req)
 	if relaytransport.IsPhoneRevokedError(err) {
-		return nil, 0, ErrUnauthorized
+		return nil, 0, fmt.Errorf("%w: %w", ErrUnauthorized, err)
 	}
 	if err != nil {
 		return nil, 0, ErrAttachmentDownload
@@ -84,6 +88,9 @@ func attachmentResponseStart(resp *http.Response, offset, size int64, etag strin
 		return 0, ErrUnauthorized
 	case http.StatusForbidden:
 		return 0, ErrAttachmentForbidden
+	case http.StatusNotFound:
+		// TeamHub also uses 404 when the caller lost access to the document.
+		return 0, ErrAttachmentNotFound
 	case http.StatusRequestedRangeNotSatisfiable:
 		return 0, ErrAttachmentRange
 	case http.StatusOK:

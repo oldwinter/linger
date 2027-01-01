@@ -348,16 +348,18 @@ func TestAttachmentDownloadCancel(t *testing.T) {
 }
 
 func TestAttachmentDownloadRevocation(t *testing.T) {
-	for _, reason := range []string{"account", "logout", "unpair", "cache clear", "401", "403"} {
+	for _, reason := range []string{"account", "logout", "unpair", "cache clear", "401", "403", "404"} {
 		t.Run(reason, func(t *testing.T) {
 			f := newDownloadFixture(t)
+			want := map[string]string{"401": "UNAUTHORIZED", "403": "FORBIDDEN", "404": "NOT_FOUND"}[reason]
 			var calls atomic.Int32
 			canceled := make(chan struct{})
 			f.serve(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v0/document-versions/complete/content":
-					if calls.Add(1) > 1 && reason == "403" {
-						w.WriteHeader(403)
+					if calls.Add(1) > 1 && (reason == "403" || reason == "404") {
+						status, _ := strconv.Atoi(reason)
+						w.WriteHeader(status)
 						return
 					}
 					fmt.Fprint(w, attachmentBody)
@@ -401,13 +403,9 @@ func TestAttachmentDownloadRevocation(t *testing.T) {
 				dispatchWorkTestAction[any](t, f.rt, "host.unpair", map[string]string{"host_id": host.ID})
 			case "cache clear":
 				dispatchWorkTestAction[any](t, f.rt, "cache.clear", nil)
-			case "401", "403":
+			case "401", "403", "404":
 				revoked := f.action(t, "download", downloadMetadata("denied"))
 				failed := f.wait(t, revoked.DownloadID, "failed")
-				want := "FORBIDDEN"
-				if reason == "401" {
-					want = "UNAUTHORIZED"
-				}
 				if failed.Code != want || failed.RelativePath != "" {
 					t.Fatalf("error=%+v", failed)
 				}
@@ -426,15 +424,110 @@ func TestAttachmentDownloadRevocation(t *testing.T) {
 				if next.RelativePath == first.RelativePath || next.WorkspaceScope == first.WorkspaceScope || calls.Load() != 2 {
 					t.Fatal("account switch reused prior cache")
 				}
-			case "403":
+			case "403", "404":
 				denied := f.wait(t, f.action(t, "download", complete).DownloadID, "failed")
-				if denied.Code != "FORBIDDEN" || calls.Load() != 2 {
+				if denied.CacheHit || denied.Code != want || calls.Load() != 2 {
 					t.Fatal("revocation bypassed TeamHub")
 				}
 			case "401", "logout", "unpair":
 				if _, _, err := dispatchChatJSON(t, f.rt, "attachments.download", complete); err == nil {
 					t.Fatal("download after logout")
 				}
+			}
+		})
+	}
+}
+
+func TestAttachmentCancelPausedAfterRecheck(t *testing.T) {
+	f := newDownloadFixture(t)
+	f.serve(servePrefix)
+	a := downloadMetadata("paused")
+	start := f.action(t, "download", a)
+	f.wait(t, start.DownloadID, "downloading")
+	f.action(t, "pause", a)
+	f.wait(t, start.DownloadID, "paused")
+	f.rt.store.SetOnline(false)
+	f.rt.store.SetOnline(true)
+	current := f.rt.store.ReplaySession(t.Context())
+	if !current.Verified || current.Scope != start.WorkspaceScope || current.Generation != start.WorkspaceGeneration+2 {
+		t.Fatalf("expected a reverified owner after two generation changes, got generation %d", current.Generation)
+	}
+	if status := f.action(t, "pause", a); status.WorkspaceGeneration != current.Generation {
+		t.Errorf("paused status has stale generation %d", status.WorkspaceGeneration)
+	}
+	if status := f.action(t, "cancel", a); status.WorkspaceGeneration != current.Generation {
+		t.Fatalf("cancel has stale generation %d", status.WorkspaceGeneration)
+	}
+	if p := f.wait(t, start.DownloadID, "canceled"); p.WorkspaceGeneration != current.Generation || len(f.files(t, "*")) != 0 {
+		t.Fatal("cancel did not clear the prefix and notify the current workspace")
+	}
+}
+
+func TestAttachmentRestartAndReconnect(t *testing.T) {
+	for _, mode := range []string{"restart", "reconnect", "restart-active", "reconnect-active"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newDownloadFixture(t)
+			full, partial := downloadMetadata("full"), downloadMetadata("partial")
+			var fullCalls, partialCalls atomic.Int32
+			stopped := make(chan struct{})
+			f.serve(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v0/document-versions/full/content":
+					fullCalls.Add(1)
+					fmt.Fprint(w, attachmentBody)
+				case "/v0/document-versions/partial/content":
+					if partialCalls.Add(1) == 1 {
+						servePrefix(w, r)
+						close(stopped)
+						return
+					}
+					if r.Header.Get("Range") != "bytes=7-" || r.Header.Get("If-Range") != strconv.Quote(partial.SHA256) {
+						t.Error("lost conditional range across reconnect")
+					}
+					w.Header().Set("ETag", strconv.Quote(partial.SHA256))
+					http.ServeContent(w, r, "report.pdf", time.Time{}, strings.NewReader(attachmentBody))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			first := f.wait(t, f.action(t, "download", full).DownloadID, "completed")
+			job := f.action(t, "download", partial)
+			f.wait(t, job.DownloadID, "downloading")
+			if !strings.HasSuffix(mode, "-active") {
+				f.action(t, "pause", partial)
+				f.wait(t, job.DownloadID, "paused")
+			}
+			if strings.HasPrefix(mode, "restart") {
+				cfg, err := json.Marshal(f.rt.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.rt.Stop(); err != nil {
+					t.Fatal(err)
+				}
+				if len(f.files(t, "*")) != 2 {
+					t.Fatal("clean shutdown removed the cache or prefix")
+				}
+				rt, err := StartWithOptions(cfg, f.host, StartOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = rt.Stop() })
+				f.rt = rt
+			}
+			dispatchWorkTestAction[any](t, f.rt, "host.reconnect", nil)
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old transfer still running")
+			}
+			hit := f.action(t, "download", full)
+			if !hit.CacheHit || hit.RelativePath != first.RelativePath || fullCalls.Load() != 1 {
+				t.Fatal("reopening the verified file required a new request")
+			}
+			p := f.wait(t, f.action(t, "resume", partial).DownloadID, "completed")
+			if !p.Resumed || partialCalls.Load() != 2 || len(f.files(t, "*.part")) != 0 {
+				t.Fatal("reopening the prefix did not finish a verified resume")
 			}
 		})
 	}

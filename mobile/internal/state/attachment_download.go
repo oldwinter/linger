@@ -27,11 +27,6 @@ type AttachmentProgress struct {
 	Code                string `json:"code,omitempty"`
 }
 
-var (
-	errAttachmentPaused   = errors.New("paused")
-	errAttachmentCanceled = errors.New("canceled")
-)
-
 // AppStore.mu protects registration, progress, reset and publication. Workers
 // hold no locks across HTTP, hashing or callbacks into a reentrant native host.
 type attachmentDownloads struct {
@@ -45,12 +40,14 @@ type attachmentDownloads struct {
 type attachmentJob struct {
 	metadata api.MessageAttachment
 	progress AttachmentProgress
-	cancel   context.CancelCauseFunc
+	cancel   context.CancelFunc
+	paused   bool
+	canceled bool
 }
 
 func (d *attachmentDownloads) purge(scope string) error {
 	for _, job := range d.jobs {
-		job.cancel(context.Canceled)
+		job.cancel()
 	}
 	d.jobs = nil
 	return d.removeScope(scope)
@@ -71,6 +68,10 @@ func (d *attachmentDownloads) removeScope(scope string) error {
 // DownloadAttachment starts or joins one writer for this workspace and version.
 // The transfer outlives dispatch but never the session that authorized it.
 func (s *AppStore) DownloadAttachment(ctx context.Context, a api.MessageAttachment, emit func(AttachmentProgress)) (AttachmentProgress, error) {
+	return s.downloadAttachment(ctx, a, emit, (*cache.AttachmentFiles).Cached)
+}
+
+func (s *AppStore) downloadAttachment(ctx context.Context, a api.MessageAttachment, emit func(AttachmentProgress), cached func(*cache.AttachmentFiles, context.Context) (bool, error)) (AttachmentProgress, error) {
 	if err := a.ValidateDownload(); err != nil {
 		return AttachmentProgress{}, err
 	}
@@ -109,7 +110,7 @@ func (s *AppStore) DownloadAttachment(ctx context.Context, a api.MessageAttachme
 		d.jobs = make(map[string]*attachmentJob)
 	}
 	d.nextID++
-	run, cancel := context.WithCancelCause(session.Lifetime)
+	run, cancel := context.WithCancel(session.Lifetime)
 	job := &attachmentJob{
 		metadata: a, cancel: cancel,
 		progress: AttachmentProgress{
@@ -122,37 +123,37 @@ func (s *AppStore) DownloadAttachment(ctx context.Context, a api.MessageAttachme
 
 	// Reserve the writer before hashing. A verified hit is returned directly
 	// to the caller, and joiners receive the same result via the event.
-	hit, err := files.Cached(run)
+	hit, err := cached(files, run)
 	s.mu.Lock()
 	p := job.progress
-	if d.jobs[a.DocumentVersionID] != job || !s.sameWorkspaceSessionLocked(session) || ctx.Err() != nil {
+	if d.jobs[a.DocumentVersionID] != job || !s.sameWorkspaceSessionLocked(session) {
 		if d.jobs[a.DocumentVersionID] == job {
 			delete(d.jobs, a.DocumentVersionID)
 		}
 		s.mu.Unlock()
 		files.Close()
-		cancel(nil)
+		cancel()
 		return AttachmentProgress{}, errors.New("WORKSPACE_CHANGED")
 	}
 	if hit && run.Err() == nil {
 		delete(d.jobs, a.DocumentVersionID)
 		s.mu.Unlock()
 		defer files.Close()
-		cancel(nil)
+		cancel()
 		p.State, p.Downloaded, p.Percent = "cache_hit", a.SizeBytes, 100
 		p.RelativePath, p.CacheHit = files.RelativePath(), true
 		emit(p)
-		return p, nil
+		return p, ctx.Err()
 	}
 	s.bgWG.Go(func() {
-		defer cancel(nil)
+		defer cancel()
 		defer files.Close()
 		run, stop := context.WithTimeout(run, time.Hour)
 		defer stop()
 		s.runAttachment(run, session, job, files, emit, err)
 	})
 	s.mu.Unlock()
-	return p, nil
+	return p, ctx.Err()
 }
 
 // StopAttachment requests a pause or cancellation. The terminal event follows
@@ -165,11 +166,17 @@ func (s *AppStore) StopAttachment(ctx context.Context, id string, pause bool, em
 		s.mu.Unlock()
 		return AttachmentProgress{}, errors.New("DOWNLOAD_NOT_FOUND")
 	}
+	if job.progress.State == "paused" {
+		job.progress.WorkspaceGeneration = session.Generation
+	}
 	p := job.progress
 	if pause {
-		job.cancel(errAttachmentPaused)
+		job.paused = true
+		job.cancel()
 	} else if p.State != "paused" {
-		job.cancel(errAttachmentCanceled)
+		// Cancel supersedes pause even if the writer is already unwinding.
+		job.canceled = true
+		job.cancel()
 	} else {
 		files, err := cache.OpenAttachmentFiles(s.attachments.dir, session.Scope, job.metadata)
 		if err == nil {
@@ -221,31 +228,35 @@ func (s *AppStore) runAttachment(ctx context.Context, session OutboxSession, job
 		return
 	}
 	delete(d.jobs, a.DocumentVersionID)
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return
+	}
 	var stopStream context.CancelFunc
 	switch {
 	case errors.Is(err, api.ErrUnauthorized):
 		stopStream = s.revokeSessionLocked(err)
 		p.State, p.Code = "failed", "UNAUTHORIZED"
-	case errors.Is(err, api.ErrAttachmentForbidden):
+	case errors.Is(err, api.ErrAttachmentForbidden), errors.Is(err, api.ErrAttachmentNotFound):
 		_ = d.purge(session.Scope)
 		p.State, p.Code = "failed", "FORBIDDEN"
+		if errors.Is(err, api.ErrAttachmentNotFound) {
+			p.Code = "NOT_FOUND"
+		}
 	case errors.Is(err, api.ErrAttachmentIntegrity), errors.Is(err, api.ErrAttachmentRange):
 		p.State, p.Code = "failed", err.Error()
 		if files.Discard() != nil {
 			p.Code = "ATTACHMENT_CACHE_FAILED"
 		}
-	case errors.Is(context.Cause(ctx), errAttachmentCanceled):
+	case job.canceled:
 		p.State = "canceled"
 		if files.Discard() != nil {
 			p.State, p.Code = "failed", "ATTACHMENT_CACHE_FAILED"
 		}
-	case errors.Is(context.Cause(ctx), errAttachmentPaused):
+	case job.paused:
 		p.State = "paused"
 		job.progress = p
 		d.jobs[a.DocumentVersionID] = job
-	case !s.sameWorkspaceSessionLocked(session):
-		s.mu.Unlock()
-		return
 	case ctx.Err() != nil || errors.Is(err, api.ErrAttachmentDownload):
 		p.State, p.Code = "failed", "DOWNLOAD_FAILED"
 	case err != nil || files.Publish() != nil:
