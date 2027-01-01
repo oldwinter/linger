@@ -10,7 +10,152 @@ fi
 bin=$E2E_REAL_PG_BIN
 port=${TEAMHUB_TEST_POSTGRES_PORT:?missing isolated port}
 [[ $port =~ ^[0-9]+$ && $port -gt 1024 && $port -lt 65536 && $port != 54339 && $port != 5432 ]]
-[[ $("$bin/postgres" --version) == *"PostgreSQL) 17."* ]]
+
+# Isolate PostgreSQL binaries from missing or macOS encoding-only locale vars
+# (which make Homebrew libintl query CoreFoundation/cfprefsd and spawn a thread
+# before postmaster's pthread_is_threaded_np guard) and host PG* overrides,
+# without mutating the downstream test command's environment.
+run_pg() {
+  (
+    unset LANGUAGE LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME \
+      PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER \
+      PGSERVICE PGSERVICEFILE PGPASSFILE PGOPTIONS \
+      PGSSLMODE PGSSLCERT PGSSLKEY PGSSLROOTCERT PGSSLCRL PGSSLCRLDIR \
+      PGSSLSNI PGSSLMINPROTOCOLVERSION PGSSLMAXPROTOCOLVERSION \
+      PGGSSENCMODE PGGSSLIB PGCHANNELBINDING PGREQUIREPEER PGREQUIRESSL \
+      PGKRBSRVNAME PGDATA PGCLIENTENCODING PGAPPNAME PGCONNECT_TIMEOUT \
+      PGTARGETSESSIONATTRS
+    export LC_ALL=C LANG=C
+    exec "$@"
+  )
+}
+
+print_sanitized_pg_log() {
+  local log_file=$1
+  [[ -s $log_file ]] || return 0
+  local root_real="" home_real="" sanitized=""
+  if [[ -n ${root:-} && -d $root ]]; then
+    root_real=$(cd -- "$root" 2>/dev/null && pwd -P || true)
+  fi
+  if [[ -n ${HOME:-} && -d $HOME ]]; then
+    home_real=$(cd -- "$HOME" 2>/dev/null && pwd -P || true)
+  fi
+  sanitized=$(
+    tail -n 200 -- "$log_file" | LC_ALL=C \
+      PG_REDACT_PASSWORD="${PGPASSWORD:-}" \
+      PG_REDACT_TOKEN="${TEAMHUB_TEST_RUN_TOKEN:-}" \
+      PG_REDACT_ROOT="${root:-}" \
+      PG_REDACT_ROOT_REAL="$root_real" \
+      PG_REDACT_HOME="${HOME:-}" \
+      PG_REDACT_HOME_REAL="$home_real" \
+      awk '
+        function strip_trailing_slash(p) {
+          while (length(p) > 1 && substr(p, length(p), 1) == "/") {
+            p = substr(p, 1, length(p) - 1)
+          }
+          return p
+        }
+        function replace_literal(str, needle, repl,    out, pos, nlen) {
+          nlen = length(needle)
+          if (nlen == 0) return str
+          out = ""
+          while ((pos = index(str, needle)) > 0) {
+            out = out substr(str, 1, pos - 1) repl
+            str = substr(str, pos + nlen)
+          }
+          return out str
+        }
+        function redact_uri_creds(str,    out, lower, at_pos, sep_pos, i, ch) {
+          out = ""
+          while (length(str) > 0) {
+            lower = tolower(str)
+            if (match(lower, /(postgresql|postgres|https|http):\/\//)) {
+              out = out substr(str, 1, RSTART + RLENGTH - 1)
+              str = substr(str, RSTART + RLENGTH)
+              at_pos = 0
+              sep_pos = length(str) + 1
+              for (i = 1; i <= length(str); i++) {
+                ch = substr(str, i, 1)
+                if (ch == "@") {
+                  at_pos = i
+                } else if (ch ~ /[ \t\r\n"\047\/?#]/) {
+                  sep_pos = i
+                  break
+                }
+              }
+              if (at_pos > 0 && at_pos < sep_pos) {
+                out = out "[redacted]@"
+                str = substr(str, at_pos + 1)
+              }
+            } else {
+              out = out str
+              break
+            }
+          }
+          return out
+        }
+        function redact_secret_pairs(str,    lower) {
+          lower = tolower(str)
+          if (match(lower, /(password|authorization|set-cookie|cookie|secret|token|api_key|apikey)["\047]?[ \t]*[:=]/)) {
+            str = substr(str, 1, RSTART + RLENGTH - 1) "[redacted]"
+            lower = tolower(str)
+          }
+          if (match(lower, /(^|[^a-z0-9_])bearer[ \t]+[^ \t]+/)) {
+            if (match(lower, /(^|[^a-z0-9_])bearer[ \t]+/)) {
+              str = substr(str, 1, RSTART + RLENGTH - 1) "[redacted]"
+            }
+          }
+          return str
+        }
+        BEGIN {
+          pw = ENVIRON["PG_REDACT_PASSWORD"]
+          tok = ENVIRON["PG_REDACT_TOKEN"]
+          root_dir = strip_trailing_slash(ENVIRON["PG_REDACT_ROOT"])
+          root_real = strip_trailing_slash(ENVIRON["PG_REDACT_ROOT_REAL"])
+          home_dir = strip_trailing_slash(ENVIRON["PG_REDACT_HOME"])
+          home_real = strip_trailing_slash(ENVIRON["PG_REDACT_HOME_REAL"])
+          if (root_dir == "/") root_dir = ""
+          if (root_real == "/") root_real = ""
+          if (home_dir == "/") home_dir = ""
+          if (home_real == "/") home_real = ""
+          max_lines = 12
+          count = 0
+        }
+        {
+          line = $0
+          gsub(/\033\[[0-9;?]*[A-Za-z]/, "", line)
+          gsub(/[\001-\010\013-\037\177]/, "", line)
+          sub(/^[ \t]+/, "", line)
+          sub(/[ \t]+$/, "", line)
+          if (line == "") next
+          if (length(pw) > 0) line = replace_literal(line, pw, "[redacted]")
+          if (length(tok) > 0) line = replace_literal(line, tok, "[redacted]")
+          if (length(root_real) > 0) line = replace_literal(line, root_real, "[pg-temp-root]")
+          if (length(root_dir) > 0) line = replace_literal(line, root_dir, "[pg-temp-root]")
+          if (length(home_real) > 0) line = replace_literal(line, home_real, "[home]")
+          if (length(home_dir) > 0) line = replace_literal(line, home_dir, "[home]")
+          line = redact_uri_creds(line)
+          line = redact_secret_pairs(line)
+          if (length(line) > 300) {
+            line = substr(line, 1, 297) "..."
+          }
+          count++
+          buf[(count - 1) % max_lines] = line
+        }
+        END {
+          start = count > max_lines ? count - max_lines : 0
+          for (i = start; i < count; i++) {
+            print buf[i % max_lines]
+          }
+        }
+      '
+  ) || true
+  if [[ -n $sanitized ]]; then
+    printf 'with-test-database.sh: temporary PostgreSQL startup log (sanitized tail):\n%s\n' "$sanitized" >&2
+  fi
+}
+
+[[ $(run_pg "$bin/postgres" --version) == *"PostgreSQL) 17."* ]]
 root=$(mktemp -d "${TMPDIR:-/tmp}/linger-agent-pg.XXXXXXXX")
 child=
 cleanup() {
@@ -21,7 +166,7 @@ cleanup() {
     wait "$child" || true
   fi
   if [[ -e $root/data/postmaster.pid ]]; then
-    "$bin/pg_ctl" -D "$root/data" -m immediate -w stop || exit 1
+    run_pg "$bin/pg_ctl" -D "$root/data" -m immediate -w stop || exit 1
   fi
   rm -rf -- "$root"
 }
@@ -34,10 +179,13 @@ export PGPASSWORD TEAMHUB_TEST_RUN_TOKEN
 export TEAMHUB_ARTIFACT_STORAGE_ROOT="$root/artifacts"
 mkdir "$TEAMHUB_ARTIFACT_STORAGE_ROOT"
 printf '%s\n' "$PGPASSWORD" > "$root/password"
-"$bin/initdb" -D "$root/data" -U teamhub --pwfile="$root/password" -A scram-sha-256 --no-locale -E UTF8 >/dev/null
-"$bin/pg_ctl" -D "$root/data" -l "$root/server.log" -w -o "-h 127.0.0.1 -k '' -p $port -F -c max_connections=128" start
-"$bin/createdb" -h 127.0.0.1 -p "$port" -U teamhub teamhub_test_control
-"$bin/psql" -X -h 127.0.0.1 -p "$port" -U teamhub -d teamhub_test_control -v ON_ERROR_STOP=1 \
+run_pg "$bin/initdb" -D "$root/data" -U teamhub --pwfile="$root/password" -A scram-sha-256 --no-locale -E UTF8 >/dev/null
+if ! run_pg "$bin/pg_ctl" -D "$root/data" -l "$root/server.log" -w -o "-h 127.0.0.1 -k '' -p $port -F -c max_connections=128" start; then
+  print_sanitized_pg_log "$root/server.log"
+  exit 1
+fi
+run_pg "$bin/createdb" -h 127.0.0.1 -p "$port" -U teamhub teamhub_test_control
+run_pg "$bin/psql" -X -h 127.0.0.1 -p "$port" -U teamhub -d teamhub_test_control -v ON_ERROR_STOP=1 \
   -c 'create table teamhub_test_sentinel(run_token text primary key)' \
   -c "insert into teamhub_test_sentinel values ('$TEAMHUB_TEST_RUN_TOKEN')" >/dev/null
 export TEST_DATABASE_URL="postgres://teamhub:$PGPASSWORD@127.0.0.1:$port/teamhub_test_control?sslmode=disable"
