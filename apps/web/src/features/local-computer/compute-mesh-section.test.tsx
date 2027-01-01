@@ -177,7 +177,8 @@ describe("ComputeMeshSection", () => {
 
     renderSection("comp-zh", runtime, false);
 
-    expect(await screen.findByText("Mesh unavailable")).toBeVisible();
+    expect(await screen.findByText(zhCN.computeMesh.loadError)).toBeVisible();
+    expect(screen.queryByText("Mesh unavailable")).toBeNull();
     failed = false;
     fireEvent.click(
       screen.getByRole("button", { name: zhCN.computeMesh.retry }),
@@ -285,5 +286,65 @@ describe("ComputeMeshSection", () => {
     putGate.resolve?.();
     await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
     expect(putCalls).toBe(1);
+  });
+
+  it("sanitizes raw host socket and ENOENT errors in both load and game-mode alerts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failLoad = true;
+    runtime.server
+      .on("GET", "/v0/local-computers/{computerId}/compute-mesh", () => {
+        if (failLoad) {
+          return teamHubErrorResponse(
+            502,
+            "COMPUTE_MESH_UNAVAILABLE",
+            "dial unix /var/run/linger-mesh.sock: connect: ENOENT",
+          );
+        }
+        return {
+          computer_id: "comp-sec",
+          peers: [],
+          game_mode: {
+            enabled: false,
+            state: "disabled",
+            active_action: "none",
+          },
+          is_local_fallback: false,
+          online: true,
+          supported: true,
+        };
+      })
+      .on(
+        "PUT",
+        "/v0/local-computers/{computerId}/compute-mesh/game-mode",
+        () =>
+          teamHubErrorResponse(
+            502,
+            "COMPUTE_MESH_UNAVAILABLE",
+            "dial unix /var/run/linger-mesh.sock: connect: ENOENT",
+          ),
+      );
+
+    renderSection("comp-sec", runtime, true);
+
+    const loadAlert = await screen.findByRole("alert");
+    expect(loadAlert).toHaveTextContent("Could not load Compute Mesh status.");
+    expect(loadAlert.textContent).not.toMatch(
+      /\/var\/run|linger-mesh\.sock|ENOENT|dial unix/,
+    );
+
+    failLoad = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const toggle = await screen.findByRole("switch", {
+      name: "Toggle Game Mode Auto-Yield",
+    });
+    fireEvent.click(toggle);
+
+    const updateAlert = await screen.findByRole("alert");
+    expect(updateAlert).toHaveTextContent(
+      "Could not update Game Mode setting.",
+    );
+    expect(updateAlert.textContent).not.toMatch(
+      /\/var\/run|linger-mesh\.sock|ENOENT|dial unix/,
+    );
   });
 });

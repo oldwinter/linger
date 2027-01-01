@@ -337,4 +337,39 @@ describe("What this Mac can do", () => {
       await runtime.client.listTenantLocalComputers("tenant-northstar");
     expect(computersPage.items[0]?.workspace_grants).toEqual([]);
   });
+
+  it("synchronously locks same-frame double-clicks on permission actions and unlocks on settle", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let postCalls = 0;
+    let releaseFirst!: () => void;
+    let current = status("not_determined");
+    runtime.server.on("GET", permissionsPath, () => current);
+    runtime.server.on("POST", permissionsPath, () => {
+      postCalls += 1;
+      if (postCalls === 1) {
+        return new Promise<ComputerPermissionStatus>((resolve) => {
+          releaseFirst = () => resolve(current);
+        });
+      }
+      current = status("granted");
+      return current;
+    });
+
+    renderPage(runtime);
+
+    const requestBtn = await screen.findByRole("button", {
+      name: "Ask macOS for Screen Recording",
+    });
+    fireEvent.click(requestBtn);
+    fireEvent.click(requestBtn);
+    await waitFor(() => expect(postCalls).toBe(1));
+
+    releaseFirst();
+    await waitFor(() => expect(requestBtn).toBeEnabled());
+
+    // Unlocks cleanly so a subsequent click works.
+    fireEvent.click(requestBtn);
+    await waitFor(() => expect(postCalls).toBe(2));
+    await waitFor(() => expect(screen.getAllByText("Granted")).toHaveLength(2));
+  });
 });

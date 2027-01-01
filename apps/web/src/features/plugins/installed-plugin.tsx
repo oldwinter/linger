@@ -3,7 +3,7 @@ import {
   PlugSocketIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import {
   canPairChannel,
   hasAcpRuntimeCapability,
   needsRuntimeSetup,
+  normalizeLocalPlugin,
   resolvePluginCapabilities,
   usableWithoutInstall,
 } from "@/features/local-computer/local-plugin";
@@ -58,13 +59,24 @@ function pluginIssue(plugin: TeamHubLocalComputerPlugin) {
     return plugin.status === "error"
       ? pluginsMessages.statusNeedsAttention
       : null;
-  if (plugin.connectors?.length && !hasAcpRuntimeCapability(plugin)) {
-    const connectorError = plugin.connectors.some((c) => c.status === "error");
+  const connectors = Array.isArray(plugin.connectors)
+    ? plugin.connectors.filter(
+        (c): c is NonNullable<typeof c> => Boolean(c) && typeof c === "object",
+      )
+    : [];
+  if (connectors.length && !hasAcpRuntimeCapability(plugin)) {
+    const connectorError = connectors.some((c) => c.status === "error");
     if (plugin.status !== "error" || connectorError) return null;
   }
+  const allowedEnv = Array.isArray(plugin.allowed_env)
+    ? plugin.allowed_env.filter(
+        (field): field is NonNullable<typeof field> =>
+          Boolean(field) && typeof field === "object",
+      )
+    : [];
   if (plugin.status === "authentication_required")
     // An account replaces the key, so ask for a key only where it is in use.
-    return plugin.allowed_env.some(
+    return allowedEnv.some(
       (field) =>
         field.required &&
         field.secret &&
@@ -80,7 +92,7 @@ function pluginIssue(plugin: TeamHubLocalComputerPlugin) {
 
 export function PluginRow({
   online,
-  plugin,
+  plugin: rawPlugin,
   search,
   disabled,
   onConfigure,
@@ -94,8 +106,9 @@ export function PluginRow({
   onToggle: (enabled: boolean) => void;
 }) {
   const t = useT();
+  const plugin = normalizeLocalPlugin(rawPlugin) ?? rawPlugin;
   const issue = pluginIssue(plugin);
-  const connectors = plugin.connectors ?? [];
+  const connectors = Array.isArray(plugin.connectors) ? plugin.connectors : [];
   const connector = connectors.length === 1 ? connectors[0] : undefined;
   const states = connectors.map((c) => connectorState(online, plugin, c));
   const state =
@@ -208,7 +221,7 @@ export function PluginDetails({
   repository,
   online,
   disabled,
-  plugin,
+  plugin: rawPlugin,
   onConfigure,
   onRetryCredentials,
   onAuthorize,
@@ -222,13 +235,21 @@ export function PluginDetails({
   const t = useT();
   const [searchParams] = useSearchParams();
   const [confirming, setConfirming] = useState(false);
+  const confirmSubmitRef = useRef(false);
+  const plugin = normalizeLocalPlugin(rawPlugin) ?? rawPlugin;
+  const allowedEnv = Array.isArray(plugin.allowed_env)
+    ? plugin.allowed_env
+    : [];
+  const connectors = Array.isArray(plugin.connectors) ? plugin.connectors : [];
+  const channels = Array.isArray(plugin.channels) ? plugin.channels : [];
+  const skills = Array.isArray(plugin.skills) ? plugin.skills : [];
   const issue = pluginIssue(plugin);
   const canConfigure =
     Boolean(plugin.install) ||
-    plugin.allowed_env.length > 0 ||
+    allowedEnv.length > 0 ||
     Boolean(plugin.docs_url) ||
     (Boolean(plugin.install_hint) &&
-      !plugin.connectors?.some((c) => c.authorization)) ||
+      !connectors.some((c) => c.authorization)) ||
     hasAcpRuntimeCapability(plugin);
 
   const about = [
@@ -297,13 +318,16 @@ export function PluginDetails({
             disabled={disabled}
             tone="danger"
             data-voice-risk="never"
-            onClick={() => setConfirming(true)}
+            onClick={() => {
+              confirmSubmitRef.current = false;
+              setConfirming(true);
+            }}
           >
             {t(pluginsMessages.uninstall)}
           </Button>
         </div>
       </header>
-      {plugin.channels?.map((channel) => (
+      {channels.map((channel) => (
         <SettingRow key={channel.id} label={channel.name}>
           {online && canPairChannel(plugin, channel) ? (
             <Link
@@ -333,10 +357,10 @@ export function PluginDetails({
           ) : null}
         </SettingRow>
       ))}
-      {plugin.connectors?.length ? (
+      {connectors.length ? (
         <SettingsSection title={t(pluginsMessages.connectorSection)}>
           <div className="divide-y divide-border border-t border-border">
-            {plugin.connectors.map((connector) => {
+            {connectors.map((connector) => {
               const state = connectorState(online, plugin, connector);
               const action = connectorDetailAction(state, connector);
               return (
@@ -381,17 +405,19 @@ export function PluginDetails({
           </div>
         </SettingsSection>
       ) : null}
-      {plugin.skills?.length ? (
+      {skills.length ? (
         <SettingsSection title={t(pluginsMessages.skillsSection)}>
           <div className="divide-y divide-border border-t border-border">
-            {plugin.skills.map((skill) => (
+            {skills.map((skill) => (
               <SettingRow
                 key={skill.name}
                 className="px-0 [overflow-wrap:anywhere]"
                 leading={<Icon icon={SparklesIcon} size={20} />}
                 label={"/" + skill.name}
                 description={
-                  skill.description.trim() !== plugin.description?.trim()
+                  (typeof skill.description === "string"
+                    ? skill.description.trim()
+                    : "") !== plugin.description?.trim()
                     ? skill.description
                     : undefined
                 }
@@ -430,6 +456,8 @@ export function PluginDetails({
                 data-voice-risk="never"
                 disabled={disabled}
                 onClick={() => {
+                  if (confirmSubmitRef.current || disabled) return;
+                  confirmSubmitRef.current = true;
                   setConfirming(false);
                   onUninstall();
                 }}

@@ -153,7 +153,7 @@ describe("RemoveComputerDialog", () => {
       screen.getByRole("button", { name: "Move 2 Agents and remove" }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Failed: Agent has an active Run",
+      "Failed: That step did not go through.",
     );
     expect(updateTenantAgent).toHaveBeenCalledTimes(1);
     expect(onConfirm).not.toHaveBeenCalled();
@@ -254,10 +254,76 @@ describe("RemoveComputerDialog", () => {
     fireEvent.click(dialog);
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("synchronously locks same-frame double-clicks on Delete and remove and sanitizes ENOENT errors", async () => {
+    let deleteCalls = 0;
+    let releaseDelete!: () => void;
+    const deleteTenantAgent = vi.fn(() => {
+      deleteCalls += 1;
+      if (deleteCalls === 1) {
+        return new Promise<Response>((resolve) => {
+          releaseDelete = () =>
+            resolve(
+              teamHubErrorResponse(
+                502,
+                "LOCAL_DAEMON_ERROR",
+                "unlink /Users/victim/.lingerx/daemon.sock: ENOENT",
+              ),
+            );
+        });
+      }
+      return undefined;
+    });
+    const onConfirm = vi.fn();
+    renderDialog({
+      agents: [agent("actor-a", "Agent A")],
+      error: new Error("unlink /Users/victim/.lingerx/daemon.sock: ENOENT"),
+      handlers: { deleteTenantAgent },
+      onConfirm,
+    });
+
+    // Top-level dialog error prop is sanitized and leaks no host socket paths.
+    const initialAlert = screen.getByRole("alert");
+    expect(initialAlert).toHaveTextContent("That step did not go through.");
+    expect(initialAlert.textContent).not.toMatch(
+      /\/Users\/victim|daemon\.sock|ENOENT|unlink/,
+    );
+
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Target for Agent A" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Delete this Agent instead" }),
+    );
+
+    const deleteButton = screen.getByRole("button", {
+      name: "Delete and remove",
+    });
+    fireEvent.click(deleteButton);
+    fireEvent.click(deleteButton);
+    await waitFor(() => expect(deleteCalls).toBe(1));
+
+    releaseDelete();
+    expect(
+      await screen.findByText("Failed: That step did not go through."),
+    ).toBeVisible();
+    const alerts = screen.getAllByRole("alert");
+    for (const alert of alerts) {
+      expect(alert.textContent).not.toMatch(
+        /\/Users\/victim|daemon\.sock|ENOENT|unlink/,
+      );
+    }
+
+    // Lock releases cleanly so Retry can proceed.
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    expect(deleteCalls).toBe(2);
+  });
 });
 
 function renderDialog({
   agents,
+  error,
   handlers = {},
   computers = [oldComputer(), computer("computer-new", "New Mac")],
   onClose = vi.fn(),
@@ -266,6 +332,7 @@ function renderDialog({
   pending = false,
 }: {
   agents: TeamHubTenantAgent[];
+  error?: Error | null;
   handlers?: {
     deleteTenantAgent?: TestRouteHandler;
     updateTenantAgent?: TestRouteHandler;
@@ -295,6 +362,7 @@ function renderDialog({
           agents={agents}
           computer={computers[0]!}
           computers={computers}
+          error={error}
           onClose={onClose}
           onConfirm={onConfirm}
           onConnect={onConnect}
