@@ -33,6 +33,7 @@ func (s *AppStore) advanceWorkspaceLocked() {
 func (s *AppStore) resetWorkspaceLocked() {
 	s.advanceWorkspaceLocked()
 	if s.workspaceScope != "" {
+		_ = s.attachments.purge(s.workspaceScope)
 		s.statusMessage = ""
 		if s.workspaceDrafts == nil {
 			s.workspaceDrafts = make(map[string]map[string]string)
@@ -613,6 +614,18 @@ func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 		s.mu.Unlock()
 		return true
 	}
+	streamCancel := s.revokeSessionLocked(err)
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
+	return false
+}
+
+// revokeSessionLocked expires the owner before another action can use the client.
+// The caller stops the detached stream and notifies observers outside s.mu.
+func (s *AppStore) revokeSessionLocked(err error) context.CancelFunc {
 	s.invalidateRefreshLocked()
 	s.expireWorkspaceLocked()
 	if relaytransport.IsPhoneRevokedError(err) {
@@ -622,15 +635,47 @@ func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 	streamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
-	s.mu.Unlock()
-	if streamCancel != nil {
-		streamCancel()
-	}
-	s.notify()
-	return false
+	return streamCancel
 }
 
 func (s *AppStore) invalidateRefreshLocked() {
 	s.refreshSeq++
 	s.appliedRefreshSeq = s.refreshSeq
+}
+
+// ClearCache cancels transfers and removes the active workspace's files and tables.
+func (s *AppStore) ClearCache(ctx context.Context) error {
+	s.mu.Lock()
+	v := sessionFor(ctx, s.outboxSessionLocked())
+	cs, session := v.Cache, s.routineSession
+	if v.Scope != "" {
+		if err := s.attachments.purge(v.Scope); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	s.mu.Unlock()
+	if cs == nil {
+		return nil
+	}
+	if session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+	}
+	if err := cs.Clear(ctx); err != nil {
+		return err
+	}
+	st, _ := cs.Stats(ctx)
+	s.mu.Lock()
+	if s.cacheStore == cs && s.routineSession == session {
+		if session != nil {
+			session.pages = nil
+			session.retry = nil
+		}
+		s.routines = nil
+		s.cacheStats = st
+	}
+	s.mu.Unlock()
+	s.notify()
+	return nil
 }

@@ -139,6 +139,7 @@ type Snapshot struct {
 
 // Options configures AppStore construction.
 type Options struct {
+	AttachmentCacheDir      string
 	ConfigStore             *config.Store
 	DataDir                 string
 	DeviceName              string
@@ -162,6 +163,7 @@ type Options struct {
 
 // AppStore owns all runtime services and thread-safe application state.
 type AppStore struct {
+	attachments       attachmentDownloads
 	cfg               *config.Store
 	dataDir           string
 	deviceName        string
@@ -395,6 +397,9 @@ type AppStore struct {
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
 func NewAppStore(opts Options) *AppStore {
+	if opts.AttachmentCacheDir == "" && opts.DataDir != "" {
+		opts.AttachmentCacheDir = filepath.Join(opts.DataDir, "cache")
+	}
 	cfgStore := opts.ConfigStore
 	if cfgStore == nil {
 		cfgStore = config.NewStore(nil, nil)
@@ -425,6 +430,7 @@ func NewAppStore(opts Options) *AppStore {
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &AppStore{
+		attachments:           attachmentDownloads{dir: opts.AttachmentCacheDir},
 		cfg:                   cfgStore,
 		closeCtx:              closeCtx,
 		closeCancel:           closeCancel,
@@ -862,36 +868,6 @@ func (s *AppStore) Cache() *cache.Store {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.outboxSessionLocked().Cache
-}
-
-// ClearCache wipes cached tables in the active host's SQLite store and refreshes CacheStats.
-func (s *AppStore) ClearCache(ctx context.Context) error {
-	s.mu.RLock()
-	cs, session := sessionFor(ctx, s.outboxSessionLocked()).Cache, s.routineSession
-	s.mu.RUnlock()
-	if cs == nil {
-		return nil
-	}
-	if session != nil {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-	}
-	if err := cs.Clear(ctx); err != nil {
-		return err
-	}
-	st, _ := cs.Stats(ctx)
-	s.mu.Lock()
-	if s.cacheStore == cs && s.routineSession == session {
-		if session != nil {
-			session.pages = nil
-			session.retry = nil
-		}
-		s.routines = nil
-		s.cacheStats = st
-	}
-	s.mu.Unlock()
-	s.notify()
-	return nil
 }
 
 // Notify triggers a UI repaint callback when child screen controllers mutate state.
@@ -2082,11 +2058,15 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 	}
 	unpairCtx, unpairCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer unpairCancel()
-	s.mu.RLock()
+	s.mu.Lock()
 	activeHost, hasActive := s.cfg.ActiveHost()
 	client := s.outboxSessionLocked().Client
 	valid := s.selectionCurrentLocked(ctx)
-	s.mu.RUnlock()
+	if valid && hasActive && activeHost.ID == hostID {
+		s.attachments.unpairing = s.selection
+		_ = s.attachments.purge(s.workspaceScope)
+	}
+	s.mu.Unlock()
 	if !valid {
 		return context.Canceled
 	}
@@ -2109,6 +2089,9 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		return context.Canceled
 	}
 	active, ok := s.cfg.ActiveHost()
+	if !ok || active.ID != hostID || s.workspaceScope == "" {
+		_ = s.attachments.removeScope(config.WorkspaceScope(host, host.AccountID, host.TenantID))
+	}
 	err := s.cfg.RemoveHost(hostID)
 	if err == nil {
 		delete(s.hostProbes, hostID)
