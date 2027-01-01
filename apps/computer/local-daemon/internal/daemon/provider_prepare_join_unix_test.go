@@ -21,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // joinProviderFixture runs the real provider.Executor with a runtime home root and
@@ -61,6 +62,19 @@ var (
 	joinScriptsErr   error
 )
 
+// waitRuntimeHomesIdle waits for in-flight touches of a provider root and
+// every home directory already created under it.
+func waitRuntimeHomesIdle(providerRoot string) {
+	localworkspace.WaitRuntimeHomeIdle(providerRoot)
+	entries, err := os.ReadDir(providerRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		localworkspace.WaitRuntimeHomeIdle(filepath.Join(providerRoot, entry.Name()))
+	}
+}
+
 func cachedJoinScript(t *testing.T, runtime string) string {
 	t.Helper()
 	joinScriptsOnce.Do(func() {
@@ -79,7 +93,9 @@ func cachedJoinScript(t *testing.T, runtime string) string {
 			"antigravity": joinAntigravityScript,
 		} {
 			p := filepath.Join(dir, name)
-			if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+			// A child publishes the script so this process never holds a writer
+			// fd that a sibling fork can inherit into execve (golang/go#22315).
+			if err := writeExecutableFromChild(p, body); err != nil {
 				joinScriptsErr = err
 				return
 			}
@@ -147,6 +163,9 @@ func newJoinProviderFixtureWithContext(t *testing.T, runtime, contextKey string)
 		// The Codex stop path queues its last diagnostics record into the
 		// Runtime home asynchronously; it must land before TempDir removal.
 		native.FlushTimings()
+		// Lease release touches each home after the parked process is gone.
+		// That Chtimes must finish before TempDir RemoveAll.
+		waitRuntimeHomesIdle(filepath.Join(root, "runtime-homes", runtime))
 	})
 	return fixture
 }
@@ -960,6 +979,8 @@ func newCrossRuntimeJoinFixture(t *testing.T, contextKey, codexRelease string) (
 		_, _ = native.StopParkedResidentsForContext(contextKey)
 		d.WaitForOperations()
 		native.FlushTimings()
+		waitRuntimeHomesIdle(filepath.Join(root, "runtime-homes", "codex"))
+		waitRuntimeHomesIdle(filepath.Join(root, "runtime-homes", "antigravity"))
 	})
 	return d, stream, codexLaunchLog, agyLaunchLog, agyRelease, codexPIDFile
 }

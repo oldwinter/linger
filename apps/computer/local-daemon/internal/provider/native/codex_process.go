@@ -19,6 +19,10 @@ import (
 
 const codexPipeDrainGrace = 10 * time.Second
 
+// codexOwnedCommand builds one app-server command. Tests replace it to inject
+// a start error before the kernel sees the command.
+var codexOwnedCommand = ownedCommand
+
 var (
 	// codexStopGrace bounds each step of stopping a process; tests lower it.
 	codexStopGrace = newCodexTunable(10 * time.Second)
@@ -136,42 +140,45 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 	}
 	inv := profileInvocation(executable, nil, profile.Env).WithSandbox(profile.SandboxPolicy, profile.SandboxApplyOptions, profile.OnSandboxCleanup)
 	procCtx, cancel := context.WithCancel(context.Background())
-	cmd := ownedCommand(procCtx, inv, args...)
-	cmd.Dir = spec.Dir
-	cmd.WaitDelay = codexPipeDrainGrace
-	stdinR, stdinW, err := os.Pipe()
-	if err != nil {
-		cancel()
-		releaseEarly()
-		return nil, fmt.Errorf("start Codex: %w", err)
-	}
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		cancel()
-		_ = stdinR.Close()
-		_ = stdinW.Close()
-		releaseEarly()
-		return nil, fmt.Errorf("start Codex: %w", err)
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		cancel()
-		for _, f := range []*os.File{stdinR, stdinW, stdoutR, stdoutW} {
-			_ = f.Close()
+	// Each ETXTBSY attempt needs a fresh exec.Cmd and its own pipes. Start
+	// consumes a failed command, and a sibling fork can still hold the
+	// writer's descriptor of a script that was just published (golang/go#22315).
+	var stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW *os.File
+	closePipes := func(files ...*os.File) {
+		for _, file := range files {
+			if file != nil {
+				_ = file.Close()
+			}
 		}
-		releaseEarly()
-		return nil, fmt.Errorf("start Codex: %w", err)
 	}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
-	startErr := process.Start(cmd)
-	_ = stdinR.Close()
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
+	cmd, startErr := process.StartWithETXTBSYRetry(procCtx, func() (*exec.Cmd, error) {
+		var pipeErr error
+		stdinR, stdinW, pipeErr = os.Pipe()
+		if pipeErr != nil {
+			return nil, pipeErr
+		}
+		stdoutR, stdoutW, pipeErr = os.Pipe()
+		if pipeErr != nil {
+			closePipes(stdinR, stdinW)
+			stdinR, stdinW = nil, nil
+			return nil, pipeErr
+		}
+		stderrR, stderrW, pipeErr = os.Pipe()
+		if pipeErr != nil {
+			closePipes(stdinR, stdinW, stdoutR, stdoutW)
+			stdinR, stdinW, stdoutR, stdoutW = nil, nil, nil, nil
+			return nil, pipeErr
+		}
+		built := codexOwnedCommand(procCtx, inv, args...)
+		built.Dir = spec.Dir
+		built.WaitDelay = codexPipeDrainGrace
+		built.Stdin, built.Stdout, built.Stderr = stdinR, stdoutW, stderrW
+		return built, nil
+	})
+	closePipes(stdinR, stdoutW, stderrW)
 	if startErr != nil {
 		cancel()
-		_ = stdinW.Close()
-		_ = stdoutR.Close()
-		_ = stderrR.Close()
+		closePipes(stdinW, stdoutR, stderrR)
 		releaseEarly()
 		return nil, fmt.Errorf("start Codex: %w", ExplainExecError(startErr))
 	}
