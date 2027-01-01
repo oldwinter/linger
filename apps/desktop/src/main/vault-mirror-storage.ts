@@ -10,6 +10,7 @@ import {
   type LocalModelsStorageHost,
   isAbsolutePlatformPath,
   isPathWithinRoot,
+  isWindowsUncPath,
   normalizePlatformPath,
 } from "./local-models-storage.js";
 import { LOCAL_INSTANCE } from "./modules.js";
@@ -218,6 +219,13 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
     }
     const resolvedRoot = await this.#resolveCanonicalVaultMirrorRoot();
     if (!resolvedRoot.ok) return resolvedRoot.result;
+    if (
+      this.#platform === "win32" &&
+      isWindowsUncPath(targetPath) &&
+      !isWindowsUncPath(resolvedRoot.rootReal)
+    ) {
+      return { ok: false, code: "OUTSIDE_ROOT" };
+    }
 
     let targetReal: string;
     try {
@@ -229,7 +237,12 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
       return { ok: false, code: "OPEN_FAILED", message: errorMessage(error) };
     }
 
-    if (!isPathWithinRoot(resolvedRoot.rootReal, targetReal, this.#platform)) {
+    if (
+      (this.#platform === "win32" &&
+        isWindowsUncPath(targetReal) &&
+        !isWindowsUncPath(resolvedRoot.rootReal)) ||
+      !isPathWithinRoot(resolvedRoot.rootReal, targetReal, this.#platform)
+    ) {
       return { ok: false, code: "OUTSIDE_ROOT" };
     }
 
@@ -298,6 +311,13 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
     ) {
       return { ok: false, result: { ok: false, code: "INVALID_PATH" } };
     }
+    if (
+      this.#platform === "win32" &&
+      isWindowsUncPath(targetDir) &&
+      !isWindowsUncPath(rootReal)
+    ) {
+      return { ok: false, result: { ok: false, code: "OUTSIDE_ROOT" } };
+    }
     let targetReal: string;
     try {
       targetReal = await this.#fs.realpath(targetDir);
@@ -314,7 +334,12 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
         },
       };
     }
-    if (!isPathWithinRoot(rootReal, targetReal, this.#platform)) {
+    if (
+      (this.#platform === "win32" &&
+        isWindowsUncPath(targetReal) &&
+        !isWindowsUncPath(rootReal)) ||
+      !isPathWithinRoot(rootReal, targetReal, this.#platform)
+    ) {
       return { ok: false, result: { ok: false, code: "OUTSIDE_ROOT" } };
     }
     let targetStat: { isDirectory(): boolean; isFile(): boolean };

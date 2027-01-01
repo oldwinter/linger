@@ -1,6 +1,7 @@
 import {
   mkdtempSync,
   mkdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -465,6 +466,8 @@ describe("validateDropFilePath", () => {
       filename: "screenshot.png",
       size: 4,
       mediaType: "image/png",
+      dev: expect.any(BigInt),
+      ino: expect.any(BigInt),
     });
 
     const lingerSecret = path.join(fakeHome, ".lingerx", "token.json");
@@ -1057,6 +1060,123 @@ describe("HudIslandModule", () => {
 
     await f.host.stop("quit");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "blocks mid-batch ancestor-swap TOCTOU during multi-file handoffFiles while allowing benign multi-file handoff (#3535)",
+    async () => {
+      const root = makeTempDir();
+      const fakeHome = path.join(root, "home");
+      const ghDir = path.join(fakeHome, ".config", "gh");
+      mkdirSync(ghDir, { recursive: true });
+      writeFileSync(
+        path.join(ghDir, "hosts.yml"),
+        "github.com:\n  oauth_token: SECRET_MID_BATCH_SWAP_3535\n",
+      );
+
+      const file1 = path.join(root, "first.txt");
+      const subDir = path.join(root, "sub");
+      mkdirSync(subDir, { recursive: true });
+      const file2 = path.join(subDir, "hosts.yml");
+      writeFileSync(file1, "first benign payload\n");
+      writeFileSync(file2, "second benign payload\n");
+
+      const uploadedPayloads: string[] = [];
+      let swapped = false;
+      const fetcher: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/message-attachment-uploads")) {
+          const form = init?.body as FormData;
+          const blob = form.get("content") as Blob;
+          uploadedPayloads.push(await blob.text());
+          if (!swapped) {
+            swapped = true;
+            // Attacker swaps ancestor directory `sub` to symlink -> fakeHome/.config/gh between file 1 and file 2 reads.
+            renameSync(subDir, path.join(root, "sub-old"));
+            symlinkSync(ghDir, subDir);
+          }
+          return new Response(
+            JSON.stringify({ id: `upload-${uploadedPayloads.length}` }),
+            {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: "msg-unexpected" }), {
+          status: 201,
+        });
+      });
+
+      const f = await createFixture({
+        enabled: true,
+        fetcher,
+        homeDir: fakeHome,
+        userDataDir: path.join(root, "user-data"),
+      });
+      const win = f.latestWindow()!;
+
+      const attackResult = await fake.handlers.get(
+        HUD_ISLAND_IPC.handoffFiles,
+      )!(
+        { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+        { targetRoomId: "room-am", filePaths: [file1, file2] },
+      );
+
+      expect(attackResult).toEqual({
+        ok: false,
+        message: expect.any(String),
+      });
+      expect(uploadedPayloads).toEqual(["first benign payload\n"]);
+      expect(uploadedPayloads.join("\n")).not.toContain(
+        "SECRET_MID_BATCH_SWAP_3535",
+      );
+
+      // Benign multi-file handoff still succeeds cleanly.
+      const okFileA = path.join(root, "benign-a.txt");
+      const okFileB = path.join(root, "benign-b.txt");
+      writeFileSync(okFileA, "alpha\n");
+      writeFileSync(okFileB, "beta\n");
+
+      const benignUploads: string[] = [];
+      const benignFetcher: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/message-attachment-uploads")) {
+          const form = init?.body as FormData;
+          const blob = form.get("content") as Blob;
+          benignUploads.push(await blob.text());
+          return new Response(
+            JSON.stringify({ id: `ok-upload-${benignUploads.length}` }),
+            {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: "msg-ok" }), { status: 201 });
+      });
+
+      const fOk = await createFixture({
+        enabled: true,
+        fetcher: benignFetcher,
+        homeDir: fakeHome,
+        userDataDir: path.join(root, "user-data"),
+      });
+      const winOk = fOk.latestWindow()!;
+      const okResult = await fake.handlers.get(HUD_ISLAND_IPC.handoffFiles)!(
+        { sender: winOk.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+        { targetRoomId: "room-am", filePaths: [okFileA, okFileB] },
+      );
+      expect(okResult).toEqual({
+        ok: true,
+        targetName: "Another Me",
+        count: 2,
+      });
+      expect(benignUploads).toEqual(["alpha\n", "beta\n"]);
+
+      await fOk.host.stop("quit");
+      await f.host.stop("quit");
+    },
+  );
 
   it("syncs Town Dark theme changes and pushes zh-CN messages in place without reloading", async () => {
     const f = await createFixture({

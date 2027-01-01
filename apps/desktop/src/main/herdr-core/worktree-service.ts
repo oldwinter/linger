@@ -38,6 +38,7 @@ import {
   type HardenedGitStderrResult,
 } from "../companion/git-hardening.js";
 import {
+  isSensitiveWorkspaceFilePath,
   validateBigIntFileSize,
   validateOpenedRegularFileIdentity,
   validatePreOpenRegularFileIdentity,
@@ -47,7 +48,6 @@ import {
   hasWindowsAdsPath,
   inspectWorkspaceGit,
   isDisallowedAutoWorkspaceRoot,
-  isSensitiveFilePath,
   listWorkspaceTree,
   MAX_FILE_READ_BYTES,
   MIN_FILE_READ_BYTES,
@@ -1882,17 +1882,20 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "File path is required.",
       };
     }
-    if (
-      hasSensitiveDirectorySegment(validated.rootReal) ||
-      isSensitiveFilePath(norm.relPath)
-    ) {
+    if (isSensitiveWorkspaceFilePath(validated.rootReal, norm.relPath)) {
       return blockedError("Sensitive credential files cannot be read.");
     }
 
     const resolved = resolveConfinedTarget(validated.rootReal, norm.relPath);
     if (!resolved.ok) return resolved;
 
-    if (isSensitiveFilePath(resolved.relFromRoot)) {
+    if (
+      isSensitiveWorkspaceFilePath(
+        validated.rootReal,
+        resolved.relFromRoot,
+        resolved.realPath,
+      )
+    ) {
       return blockedError("Sensitive credential files cannot be read.");
     }
 

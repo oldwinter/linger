@@ -1,5 +1,4 @@
-import { constants as fsConstants } from "node:fs";
-import { lstat, open as openFileAsync, readdir } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,6 +7,12 @@ import type {
   HerdrCoreTerminalHealth,
   HerdrCoreTerminalHealthWindowKind,
 } from "./types.js";
+import {
+  resolveContainedSubdir,
+  withContainedRegularFile,
+  type ContainedSubdirAnchor,
+  type WithContainedRegularFileOptions,
+} from "./ux-v3-file-io.js";
 
 export const FEATURE_HERDR_CORE_PANE_HEALTH_V1 = "herdr_core_pane_health_v1";
 
@@ -150,6 +155,7 @@ export interface PaneHealthEvaluatorOptions {
   readonly homeDir?: string;
   readonly screenIntervalMs?: number;
   readonly maxCacheEntries?: number;
+  readonly fileIoOptions?: WithContainedRegularFileOptions;
 }
 
 interface CacheEntry {
@@ -347,80 +353,66 @@ function buildResumeCmd(agent: string, sessionId: string): string | undefined {
   return undefined;
 }
 
-function transcriptOpenFlags(): number {
-  let flags = fsConstants.O_RDONLY;
-  if (typeof fsConstants.O_NOFOLLOW === "number") {
-    flags |= fsConstants.O_NOFOLLOW;
-  }
-  if (
-    process.platform !== "win32" &&
-    typeof fsConstants.O_NONBLOCK === "number"
-  ) {
-    flags |= fsConstants.O_NONBLOCK;
-  }
-  return flags;
-}
-
 /**
- * Asynchronously reads up to the trailing 64 KiB of a regular transcript file
- * while refusing symlinks and FIFOs (`O_NOFOLLOW` + `O_NONBLOCK` + `lstat`/`fstat`
- * regular-file and `dev`/`ino` verification), matching Go's Channel A guard.
+ * Asynchronously reads up to the trailing 64 KiB of a single-link regular file
+ * strictly confined inside `rootOrAnchor`, reusing `withContainedRegularFile`
+ * for ancestor symlink verification, `realpath` confinement, `O_NOFOLLOW |
+ * O_NONBLOCK`, 64-bit `dev`/`ino` + `nlink === 1` checks, and Linux
+ * `/proc/self/fd` dentry parity.
  */
-async function readBoundedFileTailAsync(filePath: string): Promise<string> {
-  let fh: Awaited<ReturnType<typeof openFileAsync>> | undefined;
-  try {
-    const linfo = await lstat(filePath);
-    if (linfo.isSymbolicLink() || !linfo.isFile() || linfo.size <= 0) {
-      return "";
-    }
-    fh = await openFileAsync(filePath, transcriptOpenFlags());
-    const finfo = await fh.stat();
-    if (!finfo.isFile() || finfo.size <= 0) {
-      return "";
-    }
-    if (
-      process.platform !== "win32" &&
-      (finfo.dev !== linfo.dev || finfo.ino !== linfo.ino)
-    ) {
-      return "";
-    }
-    const start = Math.max(0, finfo.size - TRANSCRIPT_TAIL_BYTES);
-    const length = finfo.size - start;
-    const buffer = Buffer.allocUnsafe(length);
-    let total = 0;
-    while (total < length) {
-      const { bytesRead } = await fh.read(
-        buffer,
-        total,
-        length - total,
-        start + total,
-      );
-      if (bytesRead <= 0) break;
-      total += bytesRead;
-    }
-    let text = buffer.subarray(0, total).toString("utf8");
-    if (start > 0) {
-      const nl = text.indexOf("\n");
-      if (nl !== -1) text = text.slice(nl + 1);
-    }
-    return text;
-  } catch {
-    return "";
-  } finally {
-    if (fh) {
-      await fh.close().catch(() => undefined);
-    }
-  }
+async function readContainedFileTailAsync(
+  rootOrAnchor: ContainedSubdirAnchor,
+  filePath: string,
+  fileIoOptions?: WithContainedRegularFileOptions,
+): Promise<string> {
+  const result = await withContainedRegularFile(
+    rootOrAnchor,
+    filePath,
+    async (fh, fileSize) => {
+      if (fileSize <= 0) return "";
+      const start = Math.max(0, fileSize - TRANSCRIPT_TAIL_BYTES);
+      const length = fileSize - start;
+      const buffer = Buffer.allocUnsafe(length);
+      let total = 0;
+      while (total < length) {
+        const { bytesRead } = await fh.read(
+          buffer,
+          total,
+          length - total,
+          start + total,
+        );
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      let text = buffer.subarray(0, total).toString("utf8");
+      if (start > 0) {
+        const nl = text.indexOf("\n");
+        if (nl !== -1) text = text.slice(nl + 1);
+      }
+      return text;
+    },
+    fileIoOptions,
+  );
+  return result ?? "";
 }
 
 async function readClaudeSessionIdAsync(
   homeDir: string,
   pid: number,
   cwd: string,
+  fileIoOptions?: WithContainedRegularFileOptions,
 ): Promise<string> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "";
   try {
-    const raw = await readBoundedFileTailAsync(
-      path.join(homeDir, ".claude", "sessions", `${pid}.json`),
+    const sessionsAnchor = await resolveContainedSubdir(homeDir, [
+      ".claude",
+      "sessions",
+    ]);
+    if (!sessionsAnchor) return "";
+    const raw = await readContainedFileTailAsync(
+      sessionsAnchor,
+      path.join(sessionsAnchor.rootReal, `${pid}.json`),
+      fileIoOptions,
     );
     if (!raw) return "";
     const parsed = JSON.parse(raw) as {
@@ -447,6 +439,7 @@ async function readTranscriptTailAsync(
   term: HerdrCoreTerminal,
   agent: string,
   initialSessionId: string,
+  fileIoOptions?: WithContainedRegularFileOptions,
 ): Promise<string> {
   if (!homeDir || term.address.includes("/")) return "";
   const cwd =
@@ -462,25 +455,48 @@ async function readTranscriptTailAsync(
       typeof term.foreground?.pid === "number" &&
       term.foreground.pid > 0
     ) {
-      sid = await readClaudeSessionIdAsync(homeDir, term.foreground.pid, cwd);
+      sid = await readClaudeSessionIdAsync(
+        homeDir,
+        term.foreground.pid,
+        cwd,
+        fileIoOptions,
+      );
     }
     if (!UUID_PATTERN.test(sid)) return "";
     const project = cwd.replace(/[^a-zA-Z0-9]/gu, "-");
-    return readBoundedFileTailAsync(
-      path.join(homeDir, ".claude", "projects", project, `${sid}.jsonl`),
+    const projectsAnchor = await resolveContainedSubdir(homeDir, [
+      ".claude",
+      "projects",
+      project,
+    ]);
+    if (!projectsAnchor) return "";
+    return readContainedFileTailAsync(
+      projectsAnchor,
+      path.join(projectsAnchor.rootReal, `${sid}.jsonl`),
+      fileIoOptions,
     );
   }
 
   if (agent === "pi") {
     if (!UUID_PATTERN.test(initialSessionId)) return "";
     const project = `--${cwd.replace(/^[/\\]+/u, "").replace(/[/\\:]/gu, "-")}--`;
-    const projectDir = path.join(homeDir, ".pi", "agent", "sessions", project);
+    const projectAnchor = await resolveContainedSubdir(homeDir, [
+      ".pi",
+      "agent",
+      "sessions",
+      project,
+    ]);
+    if (!projectAnchor) return "";
     try {
       const suffix = `_${initialSessionId}.jsonl`;
-      const allEntries = await readdir(projectDir);
+      const allEntries = await readdir(projectAnchor.rootReal);
       const entries = allEntries.filter((name) => name.endsWith(suffix));
       if (entries.length !== 1) return "";
-      return readBoundedFileTailAsync(path.join(projectDir, entries[0]!));
+      return readContainedFileTailAsync(
+        projectAnchor,
+        path.join(projectAnchor.rootReal, entries[0]!),
+        fileIoOptions,
+      );
     } catch {
       return "";
     }
@@ -616,6 +632,7 @@ export class PaneHealthEvaluator {
   readonly #homeDir: string;
   readonly #screenIntervalMs: number;
   readonly #maxCacheEntries: number;
+  readonly #fileIoOptions: WithContainedRegularFileOptions | undefined;
   readonly #cache = new Map<string, CacheEntry>();
 
   constructor(options: PaneHealthEvaluatorOptions = {}) {
@@ -629,6 +646,7 @@ export class PaneHealthEvaluator {
       1,
       options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES,
     );
+    this.#fileIoOptions = options.fileIoOptions;
   }
 
   get cacheSize(): number {
@@ -687,6 +705,7 @@ export class PaneHealthEvaluator {
       term,
       agent,
       sessionId,
+      this.#fileIoOptions,
     );
     const transcriptHealth = classifyPaneHealthText(
       transcriptTail,

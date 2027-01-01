@@ -48,7 +48,9 @@ import {
   MAX_DROP_TOTAL_BYTES,
   readValidatedDropFile,
   validateDropFilePath,
+  type DropFileIdentity,
   type DropFileValidationResult,
+  type ReadValidatedDropOptions,
 } from "./hud-island-drop.js";
 import {
   buildHudWindowOptions,
@@ -102,7 +104,9 @@ export {
   MAX_DROP_TOTAL_BYTES,
   readValidatedDropFile,
   validateDropFilePath,
+  type DropFileIdentity,
   type DropFileValidationResult,
+  type ReadValidatedDropOptions,
 };
 
 type Schemas = components["schemas"];
@@ -1201,6 +1205,8 @@ export class HudIslandModule implements Module {
       resolvedPath: string;
       filename: string;
       mediaType: string;
+      dev: bigint;
+      ino: bigint;
     }[] = [];
     let declaredBatchBytes = 0;
     for (const filePath of parsed.data.filePaths) {
@@ -1244,6 +1250,12 @@ export class HudIslandModule implements Module {
         const readResult = await readValidatedDropFile(
           file.resolvedPath,
           perFileLimit,
+          {
+            expectedIdentity: { dev: file.dev, ino: file.ino },
+            homeDir: this.#options.homeDir,
+            userDataDir: this.#options.userDataDir,
+            platform: this.#platform,
+          },
         );
         if (!readResult.ok) {
           const messageKey =
