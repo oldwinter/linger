@@ -176,14 +176,12 @@ export function DockedApprovalCard({
   );
 
   const toggleDetails = useCallback(() => {
-    setDetailsOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        matchedRegistered?.triggerExpand?.();
-      }
-      return next;
-    });
-  }, [matchedRegistered]);
+    const next = !detailsOpen;
+    setDetailsOpen(next);
+    if (next) {
+      matchedRegistered?.triggerExpand?.();
+    }
+  }, [detailsOpen, matchedRegistered]);
 
   const handleApprove = useCallback(() => {
     if (approveDisabled || !registeredApprove) return;

@@ -223,11 +223,28 @@
     transform: none;
   }
 
+  .room-message-card:not(
+      [data-reading-mode="direct-borderless"]
+    )[data-current-actor="false"][data-group-start="false"]
+    .room-message-bubble
+    > .message-row-meta {
+    top: -16px;
+  }
+
+  .room-message-card:not(
+      [data-reading-mode="direct-borderless"]
+    )[data-current-actor="false"][data-group-start="false"]
+    .room-message-bubble
+    > .message-row-meta
+    > time {
+    display: none;
+  }
+
   .room-message-card[data-current-actor="true"]
     .room-message-bubble
     > .message-row-meta {
     position: absolute;
-    top: -14px;
+    top: -16px;
     inset-inline-end: 4px;
     inset-inline-start: auto;
     z-index: 20;
@@ -497,6 +514,12 @@
 }
 
 .reading-flow-calm-ring {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-radius: 9999px;
   animation: reading-flow-calm-spin 1.2s linear infinite;
 }
 

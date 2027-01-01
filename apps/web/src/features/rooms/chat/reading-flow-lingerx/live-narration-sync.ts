@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
 import type { ActivityEntry } from "../activity-group/activity-group-model";
 
@@ -14,7 +14,7 @@ export interface ThreadTailActivitySnapshot {
   readonly runIds: ReadonlySet<string>;
 }
 
-const EMPTY_SNAPSHOT: ThreadTailActivitySnapshot = Object.freeze({
+const EMPTY: ThreadTailActivitySnapshot = Object.freeze({
   agentIds: new Set<string>(),
   runIds: new Set<string>(),
 });
@@ -30,64 +30,50 @@ export function makeLiveNarrationRoomKey(
   tenantId: string | undefined,
   roomId: string | undefined,
 ): string | null {
-  const cleanRoom = roomId?.trim();
-  return cleanRoom ? JSON.stringify([tenantId?.trim() ?? "", cleanRoom]) : null;
+  const clean = roomId?.trim();
+  return clean ? `${tenantId?.trim() ?? ""}\0${clean}` : null;
 }
 
-/**
- * Extracts structured agent and task/work-item IDs from a live
- * `AgentActivityGroup` so `RoomExecutionDock` deduplicates strictly by
- * identity without comparing translated prose.
- */
 export function extractActivityGroupSubjectIds(
   entries: readonly ActivityEntry[],
 ): ActiveThreadActivityIdentity {
-  const agentIds = new Set<string>();
-  const runIds = new Set<string>();
-  for (const entry of entries) {
-    if (entry.kind === "background_task") {
-      if (entry.task.assignee_agent_id) {
-        agentIds.add(entry.task.assignee_agent_id);
-      }
-      if (entry.task.task_id) runIds.add(entry.task.task_id);
-      if (entry.task.work_item_id) runIds.add(entry.task.work_item_id);
-    } else if (entry.kind === "memory_update") {
-      if (entry.event.agent.id) agentIds.add(entry.event.agent.id);
-    } else if (
-      entry.kind === "agent_comm" ||
-      entry.kind === "agent_dispatch" ||
-      entry.kind === "agent_progress"
-    ) {
-      if (entry.sender.kind === "agent" && entry.sender.id) {
-        agentIds.add(entry.sender.id);
-      }
-    } else if (entry.kind === "settled_card" || entry.kind === "room_notice") {
-      if (entry.message.author.kind === "agent" && entry.message.author.id) {
-        agentIds.add(entry.message.author.id);
-      }
+  const agents = new Set<string>();
+  const runs = new Set<string>();
+  for (const e of entries) {
+    if (e.kind === "background_task") {
+      if (e.task.assignee_agent_id) agents.add(e.task.assignee_agent_id);
+      if (e.task.task_id) runs.add(e.task.task_id);
+      if (e.task.work_item_id) runs.add(e.task.work_item_id);
+    } else if (e.kind === "memory_update") {
+      if (e.event.agent.id) agents.add(e.event.agent.id);
+    } else {
+      const actor =
+        "sender" in e
+          ? e.sender
+          : "message" in e
+            ? e.message.author
+            : undefined;
+      if (actor?.kind === "agent" && actor.id) agents.add(actor.id);
     }
   }
-  return { agentIds: [...agentIds].sort(), runIds: [...runIds].sort() };
+  return { agentIds: [...agents], runIds: [...runs] };
 }
 
-function syncRoom(roomKey: string): void {
-  const groups = groupsByRoom.get(roomKey);
-  if (!groups || groups.size === 0) {
-    groupsByRoom.delete(roomKey);
-    snapshotByRoom.delete(roomKey);
+function syncRoom(key: string): void {
+  const groups = groupsByRoom.get(key);
+  if (!groups?.size) {
+    groupsByRoom.delete(key);
+    snapshotByRoom.delete(key);
   } else {
     const agentIds = new Set<string>();
     const runIds = new Set<string>();
-    for (const entry of groups.values()) {
-      for (const id of entry.agentIds) agentIds.add(id);
-      for (const id of entry.runIds) runIds.add(id);
+    for (const g of groups.values()) {
+      for (const id of g.agentIds) agentIds.add(id);
+      for (const id of g.runIds) runIds.add(id);
     }
-    snapshotByRoom.set(roomKey, { agentIds, runIds });
+    snapshotByRoom.set(key, { agentIds, runIds });
   }
-  const listeners = listenersByRoom.get(roomKey);
-  if (listeners) {
-    for (const listener of [...listeners]) listener();
-  }
+  listenersByRoom.get(key)?.forEach((fn) => fn());
 }
 
 export function setThreadTailActivityGroup(
@@ -97,49 +83,27 @@ export function setThreadTailActivityGroup(
 ): void {
   if (!roomKey || !groupKey) return;
   const groups = groupsByRoom.get(roomKey);
-  if (
-    !identity ||
-    (identity.agentIds.length === 0 && identity.runIds.length === 0)
-  ) {
-    if (!groups?.delete(groupKey)) return;
-    syncRoom(roomKey);
+  if (!identity || (!identity.agentIds.length && !identity.runIds.length)) {
+    if (groups?.delete(groupKey)) syncRoom(roomKey);
     return;
   }
   const prev = groups?.get(groupKey);
   if (
     prev &&
-    prev.agentIds.join("\0") === identity.agentIds.join("\0") &&
-    prev.runIds.join("\0") === identity.runIds.join("\0")
+    prev.agentIds.join() === identity.agentIds.join() &&
+    prev.runIds.join() === identity.runIds.join()
   ) {
     return;
   }
-  const next = groups ?? new Map<string, ActiveThreadActivityIdentity>();
-  next.set(groupKey, identity);
-  groupsByRoom.set(roomKey, next);
+  if (groups) groups.set(groupKey, identity);
+  else groupsByRoom.set(roomKey, new Map([[groupKey, identity]]));
   syncRoom(roomKey);
 }
 
 export function getThreadTailActivitySnapshot(
   roomKey: string | null,
 ): ThreadTailActivitySnapshot {
-  return (roomKey && snapshotByRoom.get(roomKey)) || EMPTY_SNAPSHOT;
-}
-
-export function subscribeThreadTailActivity(
-  roomKey: string | null,
-  listener: Listener,
-): () => void {
-  if (!roomKey) return () => undefined;
-  let listeners = listenersByRoom.get(roomKey);
-  if (!listeners) {
-    listeners = new Set();
-    listenersByRoom.set(roomKey, listeners);
-  }
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0) listenersByRoom.delete(roomKey);
-  };
+  return (roomKey && snapshotByRoom.get(roomKey)) || EMPTY;
 }
 
 export function isDockRunRepresentedInThread(
@@ -157,6 +121,25 @@ export function isDockRunRepresentedInThread(
   );
 }
 
+export function useRegisterLiveActivityGroup(
+  tenantId: string | undefined,
+  roomId: string | undefined,
+  groupKey: string,
+  live: boolean,
+  entries: readonly ActivityEntry[],
+): void {
+  const roomKey = makeLiveNarrationRoomKey(tenantId, roomId);
+  const ids = useMemo(
+    () => (live && roomKey ? extractActivityGroupSubjectIds(entries) : null),
+    [entries, live, roomKey],
+  );
+  useEffect(() => {
+    if (!roomKey || !ids) return;
+    setThreadTailActivityGroup(roomKey, groupKey, ids);
+    return () => setThreadTailActivityGroup(roomKey, groupKey, null);
+  }, [groupKey, ids, roomKey]);
+}
+
 export function useLiveNarrationDedupe(input: {
   readonly agentId?: string;
   readonly disabled?: boolean;
@@ -165,27 +148,29 @@ export function useLiveNarrationDedupe(input: {
   readonly runStatusId?: string;
   readonly tenantId?: string;
 }): boolean {
-  const roomKey = useMemo(
-    () => makeLiveNarrationRoomKey(input.tenantId, input.roomId),
-    [input.roomId, input.tenantId],
-  );
+  const roomKey = makeLiveNarrationRoomKey(input.tenantId, input.roomId);
   const subscribe = useCallback(
-    (listener: () => void) => subscribeThreadTailActivity(roomKey, listener),
+    (listener: Listener) => {
+      if (!roomKey) return () => undefined;
+      let set = listenersByRoom.get(roomKey);
+      if (!set) {
+        set = new Set();
+        listenersByRoom.set(roomKey, set);
+      }
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (!set.size) listenersByRoom.delete(roomKey);
+      };
+    },
     [roomKey],
   );
   const getSnapshot = useCallback(
     () => getThreadTailActivitySnapshot(roomKey),
     [roomKey],
   );
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  return (
-    !input.disabled &&
-    isDockRunRepresentedInThread(snapshot, {
-      agentId: input.agentId,
-      runId: input.runId,
-      runStatusId: input.runStatusId,
-    })
-  );
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return !input.disabled && isDockRunRepresentedInThread(snap, input);
 }
 
 export function resetLiveNarrationSyncForTest(): void {

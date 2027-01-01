@@ -82,16 +82,10 @@ export function resolvePromptFoldHeightPx(
  * short user messages while never skipping messages that could wrap past 6 lines.
  */
 export function canUserPromptOverflow(plainText: string): boolean {
-  if (!plainText) return false;
-  if (plainText.length >= FAST_PATH_SHORT_CHARS) return true;
-  let newlines = 0;
-  for (let index = 0; index < plainText.length; index += 1) {
-    if (plainText.charCodeAt(index) === 10) {
-      newlines += 1;
-      if (newlines >= FAST_PATH_SHORT_NEWLINES) return true;
-    }
-  }
-  return false;
+  return (
+    plainText.length >= FAST_PATH_SHORT_CHARS ||
+    (plainText.match(/\n/g)?.length ?? 0) >= FAST_PATH_SHORT_NEWLINES
+  );
 }
 
 /**

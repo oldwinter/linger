@@ -1,10 +1,6 @@
 import "@/app/reading-flow-lingerx.css";
 import { CalmProgressRing } from "../reading-flow-lingerx/calm-progress-ring";
-import {
-  extractActivityGroupSubjectIds,
-  makeLiveNarrationRoomKey,
-  setThreadTailActivityGroup,
-} from "../reading-flow-lingerx/live-narration-sync";
+import { useRegisterLiveActivityGroup } from "../reading-flow-lingerx/live-narration-sync";
 import {
   AiBrain02Icon,
   ArrowRight01Icon,
@@ -166,21 +162,13 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
     : countLabel;
 
   const isLiveGroup = settled === false;
-  const narrationRoomKey = useMemo(
-    () => makeLiveNarrationRoomKey(tenantId, roomId),
-    [roomId, tenantId],
+  useRegisterLiveActivityGroup(
+    tenantId,
+    roomId,
+    groupKey,
+    isLiveGroup,
+    entries,
   );
-  const subjectIds = useMemo(
-    () => (isLiveGroup ? extractActivityGroupSubjectIds(entries) : null),
-    [entries, isLiveGroup],
-  );
-  useEffect(() => {
-    if (!narrationRoomKey || !isLiveGroup || !subjectIds) return;
-    setThreadTailActivityGroup(narrationRoomKey, groupKey, subjectIds);
-    return () => {
-      setThreadTailActivityGroup(narrationRoomKey, groupKey, null);
-    };
-  }, [groupKey, isLiveGroup, narrationRoomKey, subjectIds]);
 
   const handleToggle = () => {
     if (expanded) {
