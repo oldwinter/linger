@@ -170,10 +170,27 @@ func (s *Service) processMaterialization(ctx context.Context, captureID string) 
 	if err != nil {
 		return err
 	}
+	err = s.materializeCapture(ctx, job)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	// Account-scoped Capture reads hide deleting Rooms. Only treat the miss
+	// as terminal when the same Tenant's Room exists and is no longer active.
+	if _, activeErr := s.queries.GetActiveRoomForMutation(ctx, job.RoomID); !errors.Is(activeErr, pgx.ErrNoRows) {
+		return err
+	}
+	rooms, lookupErr := s.queries.ListRoomTenants(ctx, []string{job.RoomID})
+	if lookupErr == nil && len(rooms) == 1 && rooms[0].ID == job.RoomID && rooms[0].TenantID == job.TenantID {
+		return document.ErrNotFound
+	}
+	return err
+}
+
+func (s *Service) materializeCapture(ctx context.Context, job store.GetVoiceMediaMaterializationContextRow) error {
 	if !job.AccountID.Valid {
 		return ErrCaptureConflict
 	}
-	latest, err := s.queries.GetLatestVoiceMediaEpochForCapture(ctx, captureID)
+	latest, err := s.queries.GetLatestVoiceMediaEpochForCapture(ctx, job.CaptureSessionID)
 	if err != nil {
 		return err
 	}

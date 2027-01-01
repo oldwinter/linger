@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
@@ -55,6 +57,76 @@ func TestVoiceMaterializationStopsWhenDocumentOwnerIsGone(t *testing.T) {
 	}
 	if state := readVoiceMaterializeState(t, env, deletingCapture); state.attempts != 1 {
 		t.Fatalf("terminal materialization was claimed again: %+v", state)
+	}
+	requireVoiceJobQueued(t, env.pool, voicemedia.StagingCleanupArgs{CaptureSessionID: deletingCapture}, "deleting Room")
+}
+
+func TestVoiceMaterializationStopsAfterRoomDeletion(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, root := newHardwareVoiceCaptureEnvWithStorageAndLimitsAndConfig(t, 1<<20, 1<<30, nil, skipping(app.VoiceJobs))
+	captureID, roomID := seedVoiceMaterialization(t, env, alice, "deleted", true)
+	if status, _, _ := env.request(alice, http.MethodDelete, "/v0/rooms/"+roomID, nil, ""); status != http.StatusNoContent {
+		t.Fatalf("delete Room status=%d", status)
+	}
+	service := newVoiceMaterializeTestService(t, env, root, stubVoiceMaterializer{})
+	for range 2 {
+		if next, err := service.RunJobStepForTest(t.Context(), voicemedia.CaptureMaterializeArgs{CaptureSessionID: captureID}); next != voicemedia.JobDone || err != nil {
+			t.Fatalf("deleted Room next=%v err=%v", next, err)
+		}
+		if state := readVoiceMaterializeState(t, env, captureID); state.captureStatus != "failed" || state.attempts != 1 {
+			t.Fatalf("deleted Room state=%+v", state)
+		}
+	}
+	if count := captureFailedEvents(t, env, roomID, captureID); count != 0 {
+		t.Fatalf("deleted Room events=%d", count)
+	}
+	requireVoiceJobQueued(t, env.pool, voicemedia.StagingCleanupArgs{CaptureSessionID: captureID}, "deleted Room")
+	if voiceJobQueued(t, env.pool, voicemedia.CaptureCompletionArgs{CaptureSessionID: captureID}) {
+		t.Fatal("deleted Room queued completion")
+	}
+}
+
+func TestVoiceMaterializationFinalizesAfterRoomDeletionRollsBack(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, root := newHardwareVoiceCaptureEnvWithStorageAndLimitsAndConfig(t, 1<<20, 1<<30, nil, skipping(app.VoiceJobs))
+	captureID, roomID := seedVoiceMaterialization(t, env, alice, "rollback", true)
+	ctx := t.Context()
+	tx, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	rooms := collaboration.New(env.pool, nil, nil, nil, nil, nil)
+	if err := rooms.DeleteRoomInTx(ctx, tx, "account_alice", roomID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	service := newVoiceMaterializeTestService(t, env, root, stubVoiceMaterializer{})
+	if next, err := service.RunJobStepForTest(ctx, voicemedia.CaptureMaterializeArgs{CaptureSessionID: captureID}); next != voicemedia.JobDone || err != nil {
+		t.Fatalf("after rollback next=%v err=%v", next, err)
+	}
+	if state := readVoiceMaterializeState(t, env, captureID); state.captureStatus != "finalized" || state.attempts != 1 {
+		t.Fatalf("after rollback state=%+v", state)
+	}
+	requireVoiceJobQueued(t, env.pool, voicemedia.CaptureCompletionArgs{CaptureSessionID: captureID}, "after rollback")
+	requireVoiceJobQueued(t, env.pool, voicemedia.StagingCleanupArgs{CaptureSessionID: captureID}, "after rollback")
+}
+
+func TestVoiceMaterializationRetriesNoRowsInActiveRoom(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, root := newHardwareVoiceCaptureEnvWithStorageAndLimitsAndConfig(t, 1<<20, 1<<30, nil, skipping(app.VoiceJobs))
+	captureID, roomID := seedVoiceMaterialization(t, env, alice, "missing", true)
+	service := newVoiceMaterializeTestService(t, env, root, stubVoiceMaterializer{err: pgx.ErrNoRows})
+	if next, err := service.RunJobStepForTest(t.Context(), voicemedia.CaptureMaterializeArgs{CaptureSessionID: captureID}); next != 5*time.Second || !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("active Room next=%v err=%v", next, err)
+	}
+	if state := readVoiceMaterializeState(t, env, captureID); state.captureStatus != "finalizing" || state.attempts != 1 {
+		t.Fatalf("active Room state=%+v", state)
+	}
+	if captureFailedEvents(t, env, roomID, captureID) != 0 || voiceJobQueued(t, env.pool, voicemedia.StagingCleanupArgs{CaptureSessionID: captureID}) {
+		t.Fatal("retry emitted a failure or queued staging cleanup")
 	}
 }
 
