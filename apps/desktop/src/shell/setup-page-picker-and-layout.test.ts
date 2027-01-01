@@ -2712,7 +2712,7 @@ describe("setup page intent-triggered Pi prewarm", () => {
     // Unsupported MIME type shows error and keeps letter preview usable.
     selectFile(new File(["gif"], "avatar.gif", { type: "image/gif" }));
     await vi.waitFor(() => expect(avatarError.hidden).toBe(false));
-    expect(avatarError.textContent).toBe("Could not read that image.");
+    expect(avatarError.textContent).toBe("Choose a JPEG, PNG, or WebP image.");
     expect(avatarImg.hidden).toBe(true);
     expect(avatarPreview.hidden).toBe(false);
 
@@ -2722,7 +2722,7 @@ describe("setup page intent-triggered Pi prewarm", () => {
     });
     selectFile(huge);
     await vi.waitFor(() =>
-      expect(avatarError.textContent).toBe("Could not read that image."),
+      expect(avatarError.textContent).toBe("Choose an image under 5 MB."),
     );
     expect(avatarImg.hidden).toBe(true);
 
@@ -2759,6 +2759,21 @@ describe("setup page intent-triggered Pi prewarm", () => {
       .mockReturnValue(sampleDataUrl);
 
     try {
+      // Encoded JPEG still exceeding the 512 KiB data URL cap shows the too-detailed error.
+      const tooDetailedDataUrl = `data:image/jpeg;base64,${"A".repeat(524_289)}`;
+      toDataUrlSpy.mockReturnValueOnce(tooDetailedDataUrl);
+      toDataUrlSpy.mockReturnValueOnce(tooDetailedDataUrl);
+      toDataUrlSpy.mockReturnValueOnce(tooDetailedDataUrl);
+      selectFile(new File(["png"], "dense.png", { type: "image/png" }));
+      await vi.waitFor(() =>
+        expect(avatarError.textContent).toBe(
+          "That image is too large after compression. Try a smaller one.",
+        ),
+      );
+      expect(avatarImg.hidden).toBe(true);
+      expect(closeBitmap).toHaveBeenCalledTimes(1);
+      closeBitmap.mockClear();
+
       selectFile(new File(["png"], "photo.png", { type: "image/png" }));
       await vi.waitFor(() => expect(avatarImg.hidden).toBe(false));
       expect(avatarImg.getAttribute("src")).toBe(sampleDataUrl);
@@ -2803,6 +2818,160 @@ describe("setup page intent-triggered Pi prewarm", () => {
       }
     }
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "localizes allowlisted avatar validation errors and collapses unknown or prototype errors to unreadable (%s)",
+    async (language) => {
+      const base = welcome(capable);
+      await openPage(base, "welcome", language);
+      $("source-continue").click();
+      $("settings-continue").click();
+      expect(stage()).toBe("profile");
+
+      const expected =
+        language === "zh-CN"
+          ? {
+              unsupported: zhCN.setup.profileAvatarTypeUnsupported,
+              tooLarge: zhCN.setup.profileAvatarTooLarge,
+              tooDetailed: zhCN.setup.profileAvatarTooDetailed,
+              unreadable: zhCN.setup.profileAvatarUnreadable,
+            }
+          : {
+              unsupported: "Choose a JPEG, PNG, or WebP image.",
+              tooLarge: "Choose an image under 5 MB.",
+              tooDetailed:
+                "That image is too large after compression. Try a smaller one.",
+              unreadable: "Could not read that image.",
+            };
+
+      const avatarInput = $("profile-avatar-input") as HTMLInputElement;
+      const avatarError = $("profile-avatar-error");
+      const selectFile = (file: File) => {
+        Object.defineProperty(avatarInput, "files", {
+          configurable: true,
+          value: [file],
+        });
+        avatarInput.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+
+      const globalWithBitmap: { createImageBitmap?: unknown } = globalThis;
+      const origCreateImageBitmap = globalWithBitmap.createImageBitmap;
+      const createBitmapMock = vi.fn().mockResolvedValue({
+        width: 256,
+        height: 256,
+        close: vi.fn(),
+      });
+      globalWithBitmap.createImageBitmap = createBitmapMock;
+      const getContextSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, "getContext")
+        .mockImplementation(
+          () =>
+            ({
+              fillStyle: "",
+              fillRect: vi.fn(),
+              drawImage: vi.fn(),
+            }) as unknown as CanvasRenderingContext2D,
+        );
+      const toDataUrlSpy = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL");
+
+      try {
+        selectFile(new File(["gif"], "avatar.gif", { type: "image/gif" }));
+        await vi.waitFor(() =>
+          expect(avatarError.textContent).toBe(expected.unsupported),
+        );
+
+        selectFile(
+          new File([new Uint8Array(5 * 1024 * 1024 + 1)], "huge.png", {
+            type: "image/png",
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(avatarError.textContent).toBe(expected.tooLarge),
+        );
+
+        toDataUrlSpy.mockReturnValue(
+          `data:image/jpeg;base64,${"A".repeat(524_289)}`,
+        );
+        selectFile(new File(["png"], "dense.png", { type: "image/png" }));
+        await vi.waitFor(() =>
+          expect(avatarError.textContent).toBe(expected.tooDetailed),
+        );
+
+        const leakPattern =
+          /127\.0\.0\.1:18789|file:\/\/\/Users\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|raw_canvas_failure/;
+        const untrustedThrowables: unknown[] = [
+          new Error(
+            "raw_canvas_failure 127.0.0.1:18789 file:///Users/demo/avatar.png /opt/secret/bin Bearer sk_live_synthetic token=secret_val",
+          ),
+          new Error("profileAvatarTypeUnsupported"),
+          Object.assign(new Error("raw_canvas_failure proto"), {
+            code: "__proto__",
+            key: "__proto__",
+            avatarErrorKey: "__proto__",
+          }),
+          Object.assign(new Error("raw_canvas_failure ctor"), {
+            code: "constructor",
+            key: "constructor",
+            avatarErrorKey: "constructor",
+          }),
+          Object.assign(new Error("raw_canvas_failure toString"), {
+            code: "toString",
+            key: "toString",
+            avatarErrorKey: "toString",
+          }),
+          Object.assign(new Error("raw_canvas_failure byok"), {
+            code: "BYOK_AUTH_FAILED",
+            errorCode: "INTERNAL_ERROR",
+          }),
+          Object.create({
+            code: "profileAvatarTypeUnsupported",
+            key: "profileAvatarTypeUnsupported",
+          }),
+          "profileAvatarTypeUnsupported /opt/secret/bin",
+        ];
+
+        for (const thrown of untrustedThrowables) {
+          selectFile(new File(["gif"], "reset.gif", { type: "image/gif" }));
+          await vi.waitFor(() =>
+            expect(avatarError.textContent).toBe(expected.unsupported),
+          );
+
+          toDataUrlSpy.mockImplementationOnce(() => {
+            throw thrown;
+          });
+          selectFile(new File(["png"], "broken.png", { type: "image/png" }));
+          await vi.waitFor(() =>
+            expect(avatarError.textContent).toBe(expected.unreadable),
+          );
+          expect(avatarError.hidden).toBe(false);
+          expect(document.body.textContent).not.toMatch(leakPattern);
+        }
+
+        selectFile(
+          new File(["gif"], "reset-decode.gif", { type: "image/gif" }),
+        );
+        await vi.waitFor(() =>
+          expect(avatarError.textContent).toBe(expected.unsupported),
+        );
+        createBitmapMock.mockRejectedValueOnce(
+          new Error("raw_canvas_failure /opt/secret/bin sk_live_synthetic"),
+        );
+        selectFile(new File(["png"], "corrupt.png", { type: "image/png" }));
+        await vi.waitFor(() =>
+          expect(avatarError.textContent).toBe(expected.unreadable),
+        );
+        expect(document.body.textContent).not.toMatch(leakPattern);
+      } finally {
+        getContextSpy.mockRestore();
+        toDataUrlSpy.mockRestore();
+        if (origCreateImageBitmap === undefined) {
+          delete globalWithBitmap.createImageBitmap;
+        } else {
+          globalWithBitmap.createImageBitmap = origCreateImageBitmap;
+        }
+      }
+    },
+  );
 
   it("blocks advancing from BYOK settings to profile when endpoint check fails, then advances without a second probe on install", async () => {
     const base = welcome(capable);

@@ -9251,14 +9251,37 @@
       let profileAvatarImage = "";
       let profileAvatarError = "";
       let profileAvatarProcessing = false;
+      const PROFILE_AVATAR_ERROR_KEY = Symbol("profileAvatarErrorKey");
+      const PROFILE_AVATAR_ERROR_KEYS = new Set([
+        "profileAvatarTypeUnsupported",
+        "profileAvatarTooLarge",
+        "profileAvatarTooDetailed",
+      ]);
+      const createProfileAvatarValidationError = (key) => {
+        const error = new Error(key);
+        error[PROFILE_AVATAR_ERROR_KEY] = key;
+        return error;
+      };
+      const profileAvatarErrorMessage = (error) => {
+        const key =
+          error instanceof Error &&
+          Object.prototype.hasOwnProperty.call(error, PROFILE_AVATAR_ERROR_KEY)
+            ? error[PROFILE_AVATAR_ERROR_KEY]
+            : "";
+        return typeof key === "string" && PROFILE_AVATAR_ERROR_KEYS.has(key)
+          ? t(key)
+          : t("profileAvatarUnreadable");
+      };
 
       // Matches apps/web/src/features/settings/profile-image.ts prepareProfileImage(file, true).
       const prepareProfileAvatar = async (file) => {
         if (!ALLOWED_AVATAR_TYPES.has(file.type)) {
-          throw new Error(t("profileAvatarTypeUnsupported"));
+          throw createProfileAvatarValidationError(
+            "profileAvatarTypeUnsupported",
+          );
         }
         if (file.size > MAX_AVATAR_FILE_BYTES) {
-          throw new Error(t("profileAvatarTooLarge"));
+          throw createProfileAvatarValidationError("profileAvatarTooLarge");
         }
         let bitmap;
         try {
@@ -9294,7 +9317,7 @@
             const image = canvas.toDataURL("image/jpeg", quality);
             if (image.length <= MAX_AVATAR_DATA_URL_LENGTH) return image;
           }
-          throw new Error(t("profileAvatarTooDetailed"));
+          throw createProfileAvatarValidationError("profileAvatarTooDetailed");
         } finally {
           bitmap.close?.();
         }
@@ -10680,7 +10703,7 @@
         try {
           profileAvatarImage = await prepareProfileAvatar(file);
         } catch (error) {
-          profileAvatarError = safeSetupError(error, "profileAvatarUnreadable");
+          profileAvatarError = profileAvatarErrorMessage(error);
         } finally {
           profileAvatarProcessing = false;
           render();
