@@ -21,6 +21,9 @@ import {
 } from "../../crystal-lingerx.js";
 import { CrystalStore, turnMaterial } from "./files.js";
 
+export const MAX_EXCERPT_CHARS = 160;
+export const MAX_BUNDLE_MESSAGES = 32;
+
 export class CrystalError extends Error {
   constructor(
     readonly code:
@@ -104,8 +107,8 @@ export class CrystalObjects {
   constructor(readonly store: CrystalStore) {}
   overview(): Overview {
     const all = this.store.crystals();
-    if (sweepIdleNuclei(all, this.store.config()))
-      this.store.save("crystals", all);
+    // Compute dormancy purely in memory; never write outside CrystalStore.locked().
+    sweepIdleNuclei(all, this.store.config());
     const byId = new Map<string, Material[]>();
     for (const row of this.store.materials()) {
       const list = byId.get(row.crystalId) ?? [];
@@ -157,10 +160,13 @@ export class CrystalObjects {
     return config;
   }
   createBundle(roomId: string, messageIds: string[]) {
+    const unique = [...new Set(messageIds)];
+    if (unique.length > MAX_BUNDLE_MESSAGES)
+      throw new CrystalError("invalid", 400);
     const bundle = {
       id: "bun_" + randomUUID(),
       roomId,
-      messageIds: [...new Set(messageIds)],
+      messageIds: unique,
     };
     this.store.save("bundles", [...this.store.bundles().slice(-499), bundle]);
     return bundle;
@@ -237,7 +243,7 @@ export class CrystalObjects {
             kind: "note",
             at,
             source: "manual",
-            excerpt: note,
+            excerpt: note.slice(0, MAX_EXCERPT_CHARS),
             refHash: sha256Hex(note).slice(0, 24),
           },
         ]);
@@ -245,13 +251,15 @@ export class CrystalObjects {
         const b = this.store.bundles().find((b) => b.id === input.bundleId);
         if (!b) throw new CrystalError("not_found", 404);
         this.store.addMaterials(
-          b.messageIds.map((anchorId) =>
-            turnMaterial(
-              id,
-              { anchorId, roomId: b.roomId, at, excerpt: "" },
-              "manual",
+          b.messageIds
+            .slice(0, MAX_BUNDLE_MESSAGES)
+            .map((anchorId) =>
+              turnMaterial(
+                id,
+                { anchorId, roomId: b.roomId, at, excerpt: "" },
+                "manual",
+              ),
             ),
-          ),
         );
       }
       c.updatedAt = at;

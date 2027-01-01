@@ -6,14 +6,21 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import type { Material } from "../../crystal-lingerx.js";
 import { CrystalStore } from "./files.js";
-import { CrystalObjects } from "./objects.js";
+import {
+  CrystalObjects,
+  MAX_BUNDLE_MESSAGES,
+  MAX_EXCERPT_CHARS,
+  newCandidate,
+} from "./objects.js";
 
 const scope = { tenantId: "tenant", accountId: "account" };
 let root: string, store: CrystalStore, lock: string;
@@ -96,4 +103,172 @@ it("does not remove a replacement ticket during transaction cleanup", async () =
     writeFileSync(lock, "new-writer");
   });
   expect(readFileSync(lock, "utf8")).toBe("new-writer");
+});
+
+const sampleMaterial = (
+  id: string,
+  refHash: string,
+  excerpt = "fact",
+): Material => ({
+  crystalId: id,
+  kind: "note",
+  refHash,
+  at: 1000,
+  excerpt,
+  source: "manual",
+});
+
+it("does not rewrite materials.jsonl on read when a valid final line lacks a trailing newline", async () => {
+  const ledger = join(store.dir, "materials.jsonl");
+  const first = sampleMaterial("cry_1", "ref1", "first");
+  const second = sampleMaterial("cry_1", "ref2", "second");
+  const rawWithoutTrailingNewline =
+    JSON.stringify(first) + "\n" + JSON.stringify(second);
+  writeFileSync(ledger, rawWithoutTrailingNewline, { mode: 0o600 });
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(ledger, past, past);
+  const mtimeBefore = statSync(ledger).mtimeMs;
+
+  expect(store.materials()).toEqual([first, second]);
+  expect(readFileSync(ledger, "utf8")).toBe(rawWithoutTrailingNewline);
+  expect(statSync(ledger).mtimeMs).toBe(mtimeBefore);
+
+  // Explicit locked write repairs missing trailing newline without losing records.
+  const third = sampleMaterial("cry_1", "ref3", "third");
+  await store.locked(() => store.addMaterials([third]));
+  expect(store.materials()).toEqual([first, second, third]);
+  expect(readFileSync(ledger, "utf8").endsWith("\n")).toBe(true);
+});
+
+it("skips corrupt mid-file and torn trailing JSONL lines without throwing or bricking the scope", async () => {
+  const ledger = join(store.dir, "materials.jsonl");
+  const anchors = join(store.dir, "processed-anchors.jsonl");
+  const first = sampleMaterial("cry_1", "ref1", "first");
+  const second = sampleMaterial("cry_1", "ref2", "second");
+  const brokenLedger = [
+    JSON.stringify(first),
+    "{not-valid-json",
+    JSON.stringify({ crystalId: "cry_1", kind: "invalid" }),
+    JSON.stringify(second),
+    '{"crystalId":"cry_1","kind":"note","ex',
+  ].join("\n");
+  writeFileSync(ledger, brokenLedger, { mode: 0o600 });
+  writeFileSync(anchors, '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n{broken\n"bb', {
+    mode: 0o600,
+  });
+
+  // Read-only replay skips corrupt lines in memory and does not mutate disk.
+  expect(store.materials()).toEqual([first, second]);
+  expect(readFileSync(ledger, "utf8")).toBe(brokenLedger);
+
+  // Subsequent locked writes succeed and atomically heal both ledgers.
+  const third = sampleMaterial("cry_1", "ref3", "third");
+  await store.locked(() => {
+    store.addMaterials([third]);
+    expect(store.claim(["turn-a", "turn-b"])).toEqual(["turn-a", "turn-b"]);
+    expect(store.claim(["turn-a"])).toEqual([]);
+  });
+  expect(store.materials()).toEqual([first, second, third]);
+  const repairedLines = readFileSync(ledger, "utf8").trim().split("\n");
+  expect(repairedLines).toHaveLength(3);
+});
+
+it("never misclassifies a material row carrying a removed key as a tombstone and rejects unsafe keys", async () => {
+  const ledger = join(store.dir, "materials.jsonl");
+  const keeper = sampleMaterial("cry_1", "ref1", "keep");
+  const victim = sampleMaterial("cry_1", "ref2", "delete-me");
+  const ambiguousMaterial = {
+    ...keeper,
+    removed: "cry_1/note:ref1",
+  };
+  const unsafeProtoLine =
+    '{"__proto__":{"polluted":true},"removed":"cry_1/note:ref1"}';
+  writeFileSync(
+    ledger,
+    [
+      JSON.stringify(ambiguousMaterial),
+      JSON.stringify(victim),
+      unsafeProtoLine,
+      JSON.stringify({ type: "tombstone", removed: "cry_1/note:ref2" }),
+    ].join("\n") + "\n",
+    { mode: 0o600 },
+  );
+
+  expect(store.materials()).toEqual([keeper]);
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+  // Compaction strips extraneous keys while keeping the valid material intact.
+  const added = sampleMaterial("cry_1", "ref3", "fresh");
+  await store.locked(() => store.addMaterials([added]));
+  expect(store.materials()).toEqual([keeper, added]);
+  expect(readFileSync(ledger, "utf8")).not.toContain('"removed"');
+});
+
+it("enforces the fixed on-disk byte budget on materials.jsonl", async () => {
+  const first = sampleMaterial("cry_1", "ref1", "a".repeat(120));
+  const second = sampleMaterial("cry_1", "ref2", "b".repeat(120));
+  const third = sampleMaterial("cry_1", "ref3", "c".repeat(120));
+  const lineSize = Buffer.byteLength(JSON.stringify(first) + "\n", "utf8");
+  const bounded = new CrystalStore(
+    root,
+    { tenantId: "t", accountId: "b" },
+    {
+      maxMaterialsBytes: lineSize * 2 + 10,
+    },
+  );
+
+  await bounded.locked(() => bounded.addMaterials([first, second, third]));
+  expect(bounded.materials()).toEqual([first, second]);
+  expect(
+    statSync(join(bounded.dir, "materials.jsonl")).size,
+  ).toBeLessThanOrEqual(bounded.maxMaterialsBytes);
+});
+
+it("truncates manual note excerpts to 160 chars and caps bundle messageIds at 32", async () => {
+  await store.locked(() => {
+    const o = new CrystalObjects(store);
+    const seed = o.createSeed("Orion");
+    const longNote = "  " + "x".repeat(240) + "  ";
+    o.addMaterial(seed.id, { note: longNote });
+    const [noteMaterial] = o.get(seed.id).materials;
+    expect(noteMaterial?.excerpt).toHaveLength(MAX_EXCERPT_CHARS);
+    expect(noteMaterial?.excerpt).toBe("x".repeat(MAX_EXCERPT_CHARS));
+
+    // Exactly 32 unique IDs (even with duplicate entries) succeeds.
+    const exactIds = Array.from(
+      { length: MAX_BUNDLE_MESSAGES },
+      (_, i) => "msg-" + i,
+    );
+    const ok = o.createBundle("room", [...exactIds, "msg-0", "msg-1"]);
+    expect(ok.messageIds).toHaveLength(MAX_BUNDLE_MESSAGES);
+
+    // 33 unique IDs throws CrystalError("invalid", 400).
+    const tooMany = Array.from(
+      { length: MAX_BUNDLE_MESSAGES + 1 },
+      (_, i) => "msg-" + i,
+    );
+    expect(() => o.createBundle("room", tooMany)).toThrow(
+      expect.objectContaining({ code: "invalid", status: 400 }),
+    );
+  });
+});
+
+it("computes idle dormancy in overview() without writing crystals.json on disk", async () => {
+  const staleAt = Date.now() - 30 * 86_400_000;
+  const staleNucleus = newCandidate("StaleOrbit", "nucleus", staleAt);
+  await store.locked(() => store.save("crystals", [staleNucleus]));
+
+  const crystalsFile = join(store.dir, "crystals.json");
+  const rawBefore = readFileSync(crystalsFile, "utf8");
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(crystalsFile, past, past);
+  const mtimeBefore = statSync(crystalsFile).mtimeMs;
+
+  const o = new CrystalObjects(store);
+  const view = o.overview();
+  expect(view.crystals).toMatchObject([{ id: staleNucleus.id, dormant: true }]);
+  // On-disk crystals.json must remain untouched (no unlocked write).
+  expect(readFileSync(crystalsFile, "utf8")).toBe(rawBefore);
+  expect(statSync(crystalsFile).mtimeMs).toBe(mtimeBefore);
+  expect(store.crystals()[0]?.dormant).toBe(false);
 });

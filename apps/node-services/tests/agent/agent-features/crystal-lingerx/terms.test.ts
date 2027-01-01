@@ -1,12 +1,14 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone), baseline b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import {
   CrystalStore,
   CrystalObjects,
+  newCandidate,
+  turnMaterial,
 } from "@linger/service-kit/crystal-store";
 import {
   materialTag,
@@ -123,5 +125,150 @@ it("evicts the oldest one-hit name before a contour or a repeated term", async (
     expect(names).toContain("item1");
     expect(names).not.toContain("item2");
     expect(names).toContain("orion");
+  });
+});
+
+it("bounds total term rows including nucleus terms and drops evicted nucleus materials in-lock", async () => {
+  await store.locked(() => {
+    const now = Date.now();
+    const activeCrystal = newCandidate("activekeep", "nucleus", now);
+    const dormantCrystal = {
+      ...newCandidate("dormantdrop", "nucleus", 5),
+      dormant: true,
+    };
+    const orphanCrystalId = "cry_orphan_coldest";
+
+    // Build 5,002 nucleus rows:
+    // - 1 active non-dormant crystal (must stay protected)
+    // - 1 dormant crystal with old timestamp (evictable)
+    // - 1 orphaned nucleus with oldest timestamp (evictable)
+    // - 4,999 dormant/unreferenced nuclei with newer timestamps
+    const seededTerms = [
+      {
+        name: "activekeep",
+        stage: "nucleus" as const,
+        crystalId: activeCrystal.id,
+        occurrences: [{ ...turn(1), at: 1 }],
+      },
+      {
+        name: "orphandrop",
+        stage: "nucleus" as const,
+        crystalId: orphanCrystalId,
+        occurrences: [{ ...turn(2), at: 2 }],
+      },
+      {
+        name: "dormantdrop",
+        stage: "nucleus" as const,
+        crystalId: dormantCrystal.id,
+        occurrences: [{ ...turn(5), at: 5 }],
+      },
+      ...Array.from({ length: 4999 }, (_, i) => ({
+        name: "nuc" + i,
+        stage: "nucleus" as const,
+        crystalId: "cry_other_" + i,
+        occurrences: [{ ...turn(100 + i), at: 100 + i }],
+      })),
+    ];
+
+    store.save("crystals", [activeCrystal, dormantCrystal]);
+    store.save("terms", seededTerms);
+    store.addMaterials([
+      turnMaterial(activeCrystal.id, turn(1), "historical"),
+      turnMaterial(orphanCrystalId, turn(2), "historical"),
+      turnMaterial(dormantCrystal.id, turn(5), "historical"),
+    ]);
+
+    // Trigger recordTermOccurrences with a mention of the active nucleus.
+    recordTermOccurrences(
+      store,
+      {
+        roomId: "room1",
+        anchorId: "turn-new",
+        at: now + 1,
+        excerpt: "activekeep",
+      },
+      ["activekeep"],
+    );
+
+    const remaining = store.terms();
+    const names = new Set(remaining.map((t) => t.name));
+    expect(remaining).toHaveLength(5000);
+    // Active non-dormant crystal's nucleus row and materials are protected.
+    expect(names.has("activekeep")).toBe(true);
+    // The two coldest unreferenced/dormant nucleus rows were evicted.
+    expect(names.has("orphandrop")).toBe(false);
+    expect(names.has("dormantdrop")).toBe(false);
+    // Their associated materials were dropped in the same locked transaction.
+    const materialIds = new Set(store.materials().map((m) => m.crystalId));
+    expect(materialIds.has(activeCrystal.id)).toBe(true);
+    expect(materialIds.has(orphanCrystalId)).toBe(false);
+    expect(materialIds.has(dormantCrystal.id)).toBe(false);
+  });
+});
+
+it("enforces the on-disk terms.json byte budget inside the locked transaction", async () => {
+  const budget = 1024;
+  const bounded = new CrystalStore(
+    root,
+    { accountId: "bounded", tenantId: "t" },
+    { maxTermsBytes: budget },
+  );
+  await bounded.locked(() => {
+    for (let i = 0; i < 40; i++) {
+      recordTermOccurrences(
+        bounded,
+        {
+          roomId: "room" + (i % 2),
+          anchorId: "anchor-" + i,
+          at: 1000 + i,
+          excerpt: "alpha" + i + " " + "x".repeat(140),
+        },
+        ["alpha" + i],
+      );
+    }
+    const size = statSync(join(bounded.dir, "terms.json")).size;
+    expect(size).toBeLessThanOrEqual(budget);
+    expect(bounded.terms().length).toBeGreaterThan(0);
+    expect(bounded.terms().length).toBeLessThan(40);
+  });
+
+  // Also verify occurrence trimming keeps active non-dormant nuclei within budget.
+  const activeOnly = new CrystalStore(
+    root,
+    { accountId: "active-bounded", tenantId: "t" },
+    { maxTermsBytes: 1200 },
+  );
+  await activeOnly.locked(() => {
+    const now = Date.now();
+    const active = newCandidate("aurora", "nucleus", now);
+    activeOnly.save("crystals", [active]);
+    activeOnly.save("terms", [
+      {
+        name: "aurora",
+        stage: "nucleus",
+        crystalId: active.id,
+        occurrences: Array.from({ length: 12 }, (_, i) => ({
+          roomId: "room" + (i % 2),
+          anchorId: "a-" + i,
+          at: now + i,
+          excerpt: "aurora " + "z".repeat(120),
+        })),
+      },
+    ]);
+    recordTermOccurrences(
+      activeOnly,
+      {
+        roomId: "room1",
+        anchorId: "a-final",
+        at: now + 99,
+        excerpt: "aurora " + "z".repeat(120),
+      },
+      ["aurora"],
+    );
+    expect(
+      statSync(join(activeOnly.dir, "terms.json")).size,
+    ).toBeLessThanOrEqual(1200);
+    expect(activeOnly.terms()[0]?.name).toBe("aurora");
+    expect(activeOnly.terms()[0]!.occurrences.length).toBeLessThan(13);
   });
 });

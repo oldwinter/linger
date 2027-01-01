@@ -182,27 +182,131 @@ export function recordTermOccurrences(
       }
     }
   }
+  const { kept, evictedCrystalIds } = pruneTerms(
+    terms,
+    all,
+    store.maxTermsBytes,
+  );
+  // Free evicted nucleus materials before appending so reclaimed budget is usable.
+  if (evictedCrystalIds.size) {
+    const staleMaterials = store
+      .materials()
+      .filter((m) => evictedCrystalIds.has(m.crystalId));
+    if (staleMaterials.length) store.removeMaterials(staleMaterials);
+  }
   store.addMaterials(rows);
   if (changed) store.save("crystals", all);
-  // Keep nucleus links, then prefer contours and repeated names to one-offs.
-  const unbound = terms.filter((t) => t.stage !== "nucleus");
-  if (unbound.length > 5000) {
-    const rank = (t: Term) =>
-      t.stage === "contour" ? 2 : Number(t.occurrences.length > 1);
-    const evict = new Set(
-      unbound
-        .sort(
-          (a, b) =>
-            rank(a) - rank(b) ||
-            (a.occurrences.at(-1)?.at ?? 0) - (b.occurrences.at(-1)?.at ?? 0),
-        )
-        .slice(0, unbound.length - 5000),
+  store.save("terms", kept);
+}
+
+export const MAX_TERM_ROWS = 5_000;
+
+function arraySerializedBytes(itemBytes: Map<Term, number>, rows: Term[]) {
+  if (!rows.length) return 2;
+  let total = 1;
+  for (const row of rows) total += (itemBytes.get(row) ?? 0) + 1;
+  return total;
+}
+
+// Cap all term rows (including nucleus) at MAX_TERM_ROWS and maxTermsBytes.
+// Evict coldest non-nucleus rows first, then coldest nucleus rows not referenced
+// by a non-dormant crystal (returning their crystalIds for in-lock material cleanup).
+function pruneTerms(terms: Term[], crystals: Crystal[], maxTermsBytes: number) {
+  const activeCrystalIds = new Set(
+    crystals.filter((c) => !c.dormant).map((c) => c.id),
+  );
+  const crystalUpdatedAt = new Map(crystals.map((c) => [c.id, c.updatedAt]));
+  const rankOf = (t: Term) =>
+    t.stage === "contour" ? 2 : Number(t.occurrences.length > 1);
+  const lastActivity = (t: Term) =>
+    Math.max(
+      t.occurrences.at(-1)?.at ?? 0,
+      t.crystalId ? (crystalUpdatedAt.get(t.crystalId) ?? 0) : 0,
     );
-    store.save(
-      "terms",
-      terms.filter((t) => !evict.has(t)),
+
+  const nonNucleus = terms
+    .filter((t) => t.stage !== "nucleus")
+    .sort(
+      (a, b) =>
+        rankOf(a) - rankOf(b) ||
+        (a.occurrences.at(-1)?.at ?? 0) - (b.occurrences.at(-1)?.at ?? 0) ||
+        a.name.localeCompare(b.name),
     );
-  } else store.save("terms", terms);
+  const evictableNucleus = terms
+    .filter(
+      (t) =>
+        t.stage === "nucleus" &&
+        (!t.crystalId || !activeCrystalIds.has(t.crystalId)),
+    )
+    .sort(
+      (a, b) =>
+        lastActivity(a) - lastActivity(b) || a.name.localeCompare(b.name),
+    );
+
+  const evicted = new Set<Term>();
+  const evictedCrystalIds = new Set<string>();
+  const evict = (t: Term) => {
+    evicted.add(t);
+    if (t.stage === "nucleus" && t.crystalId)
+      evictedCrystalIds.add(t.crystalId);
+  };
+
+  let remainingCount = terms.length;
+  let nonIdx = 0;
+  let nucIdx = 0;
+  while (remainingCount > MAX_TERM_ROWS && nonIdx < nonNucleus.length) {
+    evict(nonNucleus[nonIdx++]!);
+    remainingCount--;
+  }
+  while (remainingCount > MAX_TERM_ROWS && nucIdx < evictableNucleus.length) {
+    evict(evictableNucleus[nucIdx++]!);
+    remainingCount--;
+  }
+
+  let kept = evicted.size ? terms.filter((t) => !evicted.has(t)) : [...terms];
+  const itemBytes = new Map<Term, number>();
+  for (const row of kept)
+    itemBytes.set(row, Buffer.byteLength(JSON.stringify(row), "utf8"));
+  let totalBytes = arraySerializedBytes(itemBytes, kept);
+
+  while (totalBytes > maxTermsBytes && nonIdx < nonNucleus.length) {
+    const victim = nonNucleus[nonIdx++]!;
+    if (evicted.has(victim)) continue;
+    evict(victim);
+    totalBytes -= (itemBytes.get(victim) ?? 0) + 1;
+  }
+  while (totalBytes > maxTermsBytes && nucIdx < evictableNucleus.length) {
+    const victim = evictableNucleus[nucIdx++]!;
+    if (evicted.has(victim)) continue;
+    evict(victim);
+    totalBytes -= (itemBytes.get(victim) ?? 0) + 1;
+  }
+  if (evicted.size) kept = terms.filter((t) => !evicted.has(t));
+
+  // If protected active nucleus rows still exceed maxTermsBytes because of
+  // long occurrence histories, trim oldest occurrences before saving.
+  totalBytes = arraySerializedBytes(itemBytes, kept);
+  if (kept.length && totalBytes > maxTermsBytes) {
+    const byOccurrences = [...kept].sort(
+      (a, b) => b.occurrences.length - a.occurrences.length,
+    );
+    for (const row of byOccurrences) {
+      if (totalBytes <= maxTermsBytes) break;
+      if (!row.occurrences.length) continue;
+      let before =
+        itemBytes.get(row) ?? Buffer.byteLength(JSON.stringify(row), "utf8");
+      while (row.occurrences.length > 0 && totalBytes > maxTermsBytes) {
+        const drop = Math.max(1, Math.ceil(row.occurrences.length / 2));
+        row.occurrences = row.occurrences.slice(drop);
+        const after = Buffer.byteLength(JSON.stringify(row), "utf8");
+        totalBytes -= before - after;
+        before = after;
+        itemBytes.set(row, after);
+      }
+    }
+  }
+
+  return { kept, evictedCrystalIds };
 }
 export function activeSeeds(all: Crystal[]) {
   return all
