@@ -1006,7 +1006,7 @@ function MountedPanelTab({
           currentActorId={currentActorId}
           documentId={tab.documentId!}
           tenantId={tenantId}
-          hidden={hidden}
+          hidden={hidden || !sidebarOpen}
           versionId={tab.versionId}
           previewCurrentVersion={tab.previewCurrentVersion}
         />

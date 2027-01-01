@@ -4668,8 +4668,11 @@ type AgentEffectiveResources struct {
 	ConnectedApps bool `json:"connected_apps"`
 
 	// EffectiveSha256 Deterministic digest of the effective Skill set, connected_apps and connected_app_keys; Agent Service compares it at Run boundaries.
-	EffectiveSha256 string                `json:"effective_sha256"`
-	Skills          []AgentEffectiveSkill `json:"skills"`
+	EffectiveSha256 string `json:"effective_sha256"`
+
+	// RuntimeEffectiveSha256 Stable digest covering only the effective Skill set and deployment-level connected_apps capability, omitting per-user connected_app_keys and web_search_key_backends delivered via turn context.
+	RuntimeEffectiveSha256 *string               `json:"runtime_effective_sha256,omitempty"`
+	Skills                 []AgentEffectiveSkill `json:"skills"`
 
 	// WebSearchKeyBackends Sorted IDs of web search backends that currently have a usable saved API key (non-rejected). Folded into effective_sha256 so warm sessions rebuild dynamic instructions when keys are added or removed.
 	WebSearchKeyBackends *[]WebSearchKeyBackend `json:"web_search_key_backends,omitempty"`
@@ -4705,11 +4708,17 @@ type AgentExecutionContext struct {
 	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
+	// LastClaimedRunId Latest Local Run ID claimed on this Execution Context's active native session. Cleared atomically when the Runtime Session is cleared.
+	LastClaimedRunId *string `json:"last_claimed_run_id,omitempty"`
+
 	// MembershipEpochId The Room membership a Room-bound Meta Context is bound to. A new membership rebinds the Context; the Agent Service restarts what it prepared under the previous one.
-	MembershipEpochId       *string                `json:"membership_epoch_id,omitempty"`
-	NextInputSequence       AgentRuntimeInt64      `json:"next_input_sequence"`
-	ReasoningEffortOverride *AgentReasoningEffort  `json:"reasoning_effort_override,omitempty"`
-	Ref                     AgentRuntimeContextRef `json:"ref"`
+	MembershipEpochId *string           `json:"membership_epoch_id,omitempty"`
+	NextInputSequence AgentRuntimeInt64 `json:"next_input_sequence"`
+
+	// PromptDeliveryState Lightweight SHA-256 watermarks of the latest append-only prompt deliveries confirmed in this Execution Context's native session, plus resend markers when an ambiguous Run failure may have appended unconfirmed state to native history.
+	PromptDeliveryState     *AgentExecutionContextPromptDeliveryState `json:"prompt_delivery_state,omitempty"`
+	ReasoningEffortOverride *AgentReasoningEffort                     `json:"reasoning_effort_override,omitempty"`
+	Ref                     AgentRuntimeContextRef                    `json:"ref"`
 
 	// RoomChannel External messaging channel bridged to this Room.
 	RoomChannel             *RoomChannel `json:"room_channel,omitempty"`
@@ -4753,6 +4762,16 @@ type AgentExecutionContextTerminalReason string
 // AgentExecutionContextList defines model for AgentExecutionContextList.
 type AgentExecutionContextList struct {
 	Contexts []AgentExecutionContext `json:"contexts"`
+}
+
+// AgentExecutionContextPromptDeliveryState Lightweight SHA-256 watermarks of the latest append-only prompt deliveries confirmed in this Execution Context's native session, plus resend markers when an ambiguous Run failure may have appended unconfirmed state to native history.
+type AgentExecutionContextPromptDeliveryState struct {
+	// ConfirmedRunId Latest Local Run ID whose prompt delivery state this snapshot durably covers. On resume, confirmed SHA-256 digests are trusted only when confirmed_run_id matches AgentExecutionContext.last_claimed_run_id.
+	ConfirmedRunId                 *string `json:"confirmed_run_id,omitempty"`
+	ContextResourcesResendRequired *bool   `json:"context_resources_resend_required,omitempty"`
+	ContextResourcesSha256         *string `json:"context_resources_sha256,omitempty"`
+	UserMemoryResendRequired       *bool   `json:"user_memory_resend_required,omitempty"`
+	UserMemorySha256               *string `json:"user_memory_sha256,omitempty"`
 }
 
 // AgentIdentity defines model for AgentIdentity.
@@ -6621,6 +6640,11 @@ type InternalIMChannelStatusReportResponse struct {
 	RuntimeStatus IMChannelRuntimeStatus `json:"runtime_status"`
 }
 
+// InternalIMChannelTranscriptionResponse defines model for InternalIMChannelTranscriptionResponse.
+type InternalIMChannelTranscriptionResponse struct {
+	Text string `json:"text"`
+}
+
 // InternalResolveAgentMcpCredentialsResponse defines model for InternalResolveAgentMcpCredentialsResponse.
 type InternalResolveAgentMcpCredentialsResponse struct {
 	Servers []InternalAgentMcpServerCredentials `json:"servers"`
@@ -8280,6 +8304,18 @@ type SetAgentExecutionContextCompactionStateRequest struct {
 	ExpectedSessionRevision *AgentRuntimeInt64 `json:"expected_session_revision,omitempty"`
 }
 
+// SetAgentExecutionContextPromptDeliveryStateRequest defines model for SetAgentExecutionContextPromptDeliveryStateRequest.
+type SetAgentExecutionContextPromptDeliveryStateRequest struct {
+	ContextKey AgentRuntimeContextKey `json:"context_key"`
+
+	// Epoch The epoch a starting Agent Service process opened. Every Runtime write names it; a write naming an earlier epoch is rejected with CONTEXT_FENCED.
+	Epoch                   AgentServiceEpoch  `json:"epoch"`
+	ExpectedSessionRevision *AgentRuntimeInt64 `json:"expected_session_revision,omitempty"`
+
+	// PromptDeliveryState Lightweight SHA-256 watermarks of the latest append-only prompt deliveries confirmed in this Execution Context's native session, plus resend markers when an ambiguous Run failure may have appended unconfirmed state to native history.
+	PromptDeliveryState *AgentExecutionContextPromptDeliveryState `json:"prompt_delivery_state,omitempty"`
+}
+
 // SetAgentExecutionContextResidencyRequest defines model for SetAgentExecutionContextResidencyRequest.
 type SetAgentExecutionContextResidencyRequest struct {
 	ContextKey       AgentRuntimeContextKey    `json:"context_key"`
@@ -9454,6 +9490,9 @@ type DeleteAgentExecutionContextJSONRequestBody = DeleteAgentExecutionContextReq
 
 // FailUnavailableWaitingAgentContextWorkJSONRequestBody defines body for FailUnavailableWaitingAgentContextWork for application/json ContentType.
 type FailUnavailableWaitingAgentContextWorkJSONRequestBody = FailUnavailableWaitingAgentContextWorkRequest
+
+// SetAgentExecutionContextPromptDeliveryStateJSONRequestBody defines body for SetAgentExecutionContextPromptDeliveryState for application/json ContentType.
+type SetAgentExecutionContextPromptDeliveryStateJSONRequestBody = SetAgentExecutionContextPromptDeliveryStateRequest
 
 // ReconcileAgentExecutionContextsJSONRequestBody defines body for ReconcileAgentExecutionContexts for application/json ContentType.
 type ReconcileAgentExecutionContextsJSONRequestBody = ReconcileAgentExecutionContextsRequest

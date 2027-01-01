@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
-import { readFileSync, lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,6 +47,12 @@ import {
   isQuotaCompactionFailure,
   selectCompactionFallbackModel,
 } from "./pi-compaction-fallback.mjs";
+import {
+  SMALL_CONTEXT_WINDOW_MAX_TOKENS,
+  SMALL_WINDOW_CAPPED_TOOLS,
+  registerSmallWindowToolOutputGuard as registerSmallWindowToolOutputGuardImpl,
+  smallWindowToolOutputMaxBytes,
+} from "./pi-tool-output-guard.mjs";
 // The Daemon puts the Computer tools on NODE_PATH so Pi can load this
 // extension. Node has read it by now; put back the value Pi inherited so the
 // commands Pi starts never resolve a package from the tools.
@@ -492,15 +498,45 @@ function getPiSdk() {
   return cachedPiSdk;
 }
 
+// Default-if-absent Windows environment variables that keep Python UTF-8 and
+// stop Git, pip, and gh CLIs from blocking on interactive prompts or pagers.
+export const WINDOWS_AGENT_DEFAULT_ENV = Object.freeze({
+  PYTHONUTF8: "1",
+  PYTHONIOENCODING: "utf-8",
+  GIT_TERMINAL_PROMPT: "0",
+  GCM_INTERACTIVE: "never",
+  GIT_PAGER: "cat",
+  PAGER: "cat",
+  PIP_NO_INPUT: "1",
+  GH_PROMPT_DISABLED: "1",
+});
+
+export function applyWindowsAgentDefaultEnv(env) {
+  const result = { ...(env ?? {}) };
+  const existingLower = new Set(
+    Object.keys(result).map((key) => key.toLowerCase()),
+  );
+  for (const [key, value] of Object.entries(WINDOWS_AGENT_DEFAULT_ENV)) {
+    if (!existingLower.has(key.toLowerCase())) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 // Pi's built-in powershell tool sets [Console]::OutputEncoding but omits
 // $OutputEncoding, so Windows PowerShell 5.1 encodes piped native-command
 // stdin as US-ASCII and corrupts non-ASCII text. UTF8Encoding($false) avoids
-// a leading BOM on piped stdin.
+// a leading BOM on piped stdin. Suppressing progress records avoids noisy
+// progress output, and PS 5.1 file cmdlet defaults avoid UTF-16LE/ANSI writes.
 export const POWERSHELL_UTF8_PREFIX =
-  "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { [Console]::OutputEncoding = $OutputEncoding } catch {}; try { if (-not [Console]::IsInputRedirected) { [Console]::InputEncoding = $OutputEncoding } } catch {}";
+  "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { [Console]::OutputEncoding = $OutputEncoding } catch {}; try { if (-not [Console]::IsInputRedirected) { [Console]::InputEncoding = $OutputEncoding } } catch {}; $ProgressPreference = 'SilentlyContinue'; if ($PSVersionTable.PSEdition -ne 'Core') { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Export-Csv:Encoding'] = 'utf8' }";
+
+export const DEFAULT_WINDOWS_POWERSHELL_TIMEOUT_SEC = 120;
 
 // Overrides Pi's built-in powershell tool on Windows so every PowerShell
-// invocation runs with UTF-8 stdin and stdout encoding.
+// invocation runs with UTF-8 stdin/stdout/file defaults, quiet progress
+// output, non-interactive agent env defaults, and a default 120-second timeout.
 export function registerWindowsPowerShellTool(
   pi,
   {
@@ -518,12 +554,23 @@ export function registerWindowsPowerShellTool(
   ) {
     return false;
   }
-  pi.registerTool(
-    createToolDefinition(cwd, {
-      commandPrefix: POWERSHELL_UTF8_PREFIX,
-      ...(operations ? { operations } : {}),
+  const tool = createToolDefinition(cwd, {
+    commandPrefix: POWERSHELL_UTF8_PREFIX,
+    ...(operations ? { operations } : {}),
+    spawnHook: (context) => ({
+      ...context,
+      env: applyWindowsAgentDefaultEnv(context.env),
     }),
-  );
+  });
+  pi.registerTool({
+    ...tool,
+    async execute(toolCallId, params, ...rest) {
+      if (params?.timeout == null) {
+        params = { ...params, timeout: DEFAULT_WINDOWS_POWERSHELL_TIMEOUT_SEC };
+      }
+      return tool.execute(toolCallId, params, ...rest);
+    },
+  });
   return true;
 }
 
@@ -542,8 +589,9 @@ const WINDOWS_BASH_ENV_KEYS_LOWER = new Set(
 );
 
 export function applyWindowsBashEnv(env) {
+  const defaulted = applyWindowsAgentDefaultEnv(env);
   const cleaned = {};
-  for (const [key, value] of Object.entries(env ?? {})) {
+  for (const [key, value] of Object.entries(defaulted)) {
     if (!WINDOWS_BASH_ENV_KEYS_LOWER.has(key.toLowerCase())) {
       cleaned[key] = value;
     }
@@ -819,6 +867,7 @@ export function applyOrderedActiveTools(pi, next) {
 const TEAMHUB_PROGRAM_PATTERN = /\bteamhub(?:\.(?:exe|cmd))?\b/iu;
 const TEAMHUB_SUBCOMMAND_PATTERN = /^[a-z][a-z0-9-]*$/u;
 const WINDOWS_FIND_PROGRAM_PATTERN = /\bfind(?:\.exe)?\b/iu;
+const WINDOWS_FIND_GUARD_TRIGGER_PATTERN = /[\\/~:$]|\b(?:cd|pushd)\b/iu;
 
 /**
  * Reports whether Pi's Windows powershell tool resolves to Windows PowerShell
@@ -845,7 +894,7 @@ export function isWindowsPowerShell51({
 
 /**
  * Refuses a bash or powershell call that the Daemon's shell-text-hook rejects
- * (corrupted TeamHub text, or on Windows a Git Bash root/proc find search).
+ * (corrupted TeamHub text, or on Windows a hang-prone Git Bash find search).
  * Fast-paths skip the hook (and PowerShell 5.1 detection) unless the command
  * matches a guarded pattern. A hook that cannot run lets the call proceed.
  */
@@ -865,7 +914,7 @@ export async function refuseRewrittenShellText(
     const checkWindowsRootFind =
       platform === "win32" &&
       WINDOWS_FIND_PROGRAM_PATTERN.test(command) &&
-      /[\\/]/u.test(command);
+      WINDOWS_FIND_GUARD_TRIGGER_PATTERN.test(command);
     if (!checkTeamHub && !checkWindowsRootFind) {
       return undefined;
     }
@@ -1096,6 +1145,7 @@ function uiExecCodeSignature(input) {
 const REPEAT_LOOP_WARN_THRESHOLD = 3;
 const REPEAT_LOOP_BLOCK_THRESHOLD = 5;
 const REPEAT_LOOP_MAX_PERIOD = 3;
+const REPEAT_LOOP_BLOCKED_TURNS = 2;
 const REPEAT_LOOP_HISTORY =
   REPEAT_LOOP_MAX_PERIOD * (REPEAT_LOOP_BLOCK_THRESHOLD + 1);
 
@@ -1135,6 +1185,12 @@ function repeatLoopCall(event) {
     input = { ...input, command: input.command.slice(PIPEFAIL_PREFIX.length) };
   }
   return `${event.toolName}\0${stableJson(input)}`;
+}
+
+function readRegion(event) {
+  return event.toolName === "read" && typeof event.input?.path === "string"
+    ? stableJson([event.input.path, Math.max(1, event.input.offset ?? 1)])
+    : undefined;
 }
 
 function repeatLoopResult(event) {
@@ -1178,12 +1234,23 @@ function repeatLoopOf(history) {
   return found;
 }
 
+const LOOP_GUARD_WARNING_BLOCKS = new WeakSet();
+
+function createLoopGuardWarningBlock(text) {
+  const block = { type: "text", text };
+  LOOP_GUARD_WARNING_BLOCKS.add(block);
+  return block;
+}
+
 class FailureLoopTracker {
   #streakSignature = "";
   #streakCount = 0;
   #uiConsecutiveErrors = 0;
   #repeatHistory = [];
   #repeatWarned = false;
+  #pendingReads = new Map();
+  #repeatLock;
+  stopped = false;
 
   reset() {
     this.#streakSignature = "";
@@ -1191,10 +1258,102 @@ class FailureLoopTracker {
     this.#uiConsecutiveErrors = 0;
     this.#repeatHistory = [];
     this.#repeatWarned = false;
+    this.#pendingReads = new Map();
+    this.#repeatLock = undefined;
+    this.stopped = false;
   }
 
   beforeToolCall(event) {
-    return this.#blockFailureLoop(event) ?? this.#blockRepeatLoop(event);
+    // Count actual blocks after Pi has prepared and validated the arguments.
+    // Keep the shell guard's more specific advice if both guards match.
+    const failure = this.#blockFailureLoop(event);
+    const repeat = this.#blockRepeatLoop(event);
+    if (!repeat) return failure;
+    this.#repeatLock.blocked++;
+    // Pi ends a batch only if *all* its calls return terminate.
+    return this.#repeatLock.turns >= REPEAT_LOOP_BLOCKED_TURNS
+      ? { ...(failure ?? repeat), terminate: true }
+      : (failure ?? repeat);
+  }
+
+  onToolStart(event) {
+    // Pi admits parallel calls in request order. Reassemble only short
+    // read-only cycles. Sorting across a write can turn stale reads into
+    // apparent observations of the updated file. Fall back to completion
+    // order for mixed or larger batches and ambiguous IDs.
+    if (event.parentToolCallId !== undefined || !this.#pendingReads) return;
+    const reads = this.#pendingReads;
+    if (
+      event.toolName !== "read" ||
+      reads.size >= REPEAT_LOOP_MAX_PERIOD ||
+      reads.has(event.toolCallId)
+    ) {
+      this.#pendingReads = undefined;
+    } else {
+      reads.set(event.toolCallId, undefined);
+    }
+  }
+
+  onTurnEnd(event) {
+    this.#pendingReads = new Map();
+    this.stopped = false;
+    const lock = this.#repeatLock;
+    if (!lock) return;
+
+    // Blocked calls have no tool_result hook. Every other call must have
+    // actually read unchanged data from the locked round. A single new
+    // result, error or missing execution releases the whole lock.
+    const count = lock.blocked + lock.probes.length;
+    if (
+      event.outcome === "error" ||
+      event.outcome === "aborted" ||
+      !count ||
+      count !== event.toolResults?.length ||
+      count !==
+        event.message.content.filter((part) => part.type === "toolCall").length
+    ) {
+      this.#repeatLock = undefined;
+      return;
+    }
+    this.stopped =
+      !lock.probes.length && lock.turns >= REPEAT_LOOP_BLOCKED_TURNS;
+    lock.turns++;
+    lock.blocked = 0;
+    if (lock.probes.length) {
+      // Change the lock only at the boundary, never in completion order.
+      // Restore the cycle even if a wide batch evicted it from history.
+      for (const region of lock.probes) lock.regions.add(region);
+      lock.probes.length = 0;
+      this.#repeatHistory = lock.history.slice();
+      this.#repeatWarned = true;
+      return;
+    }
+    if (!this.stopped) return;
+
+    // Keep the raw trace, but omit the entire terminal batch as a unit.
+    const resultIds = event.toolResultEntryIds;
+    if (
+      !event.messageEntryId ||
+      !Array.isArray(resultIds) ||
+      resultIds.length !== count
+    )
+      return;
+    const ids = [event.messageEntryId, ...resultIds];
+    if (
+      !ids.every((id) => typeof id === "string" && id.length > 0) ||
+      new Set(ids).size !== ids.length
+    )
+      return;
+    return {
+      entries: [
+        ...(Array.isArray(event?.entries) ? event.entries : []),
+        ...ids.map((targetId) => ({
+          type: "context_edit",
+          targetId,
+          replacement: null,
+        })),
+      ],
+    };
   }
 
   onToolResult(event) {
@@ -1205,7 +1364,7 @@ class FailureLoopTracker {
     return {
       content: [
         ...(Array.isArray(event.content) ? event.content : []),
-        { type: "text", text: note },
+        createLoopGuardWarningBlock(note),
       ],
       ...(event.structuredContent !== undefined
         ? { structuredContent: event.structuredContent }
@@ -1215,20 +1374,33 @@ class FailureLoopTracker {
 
   #blockRepeatLoop(event) {
     if (!repeatLoopWatches(event)) return undefined;
+    // A changed limit was already allowed once to check for new content.
+    // The unchanged probe does not buy another read of this locked region.
+    if (this.#repeatLock?.regions.has(readRegion(event))) {
+      return {
+        block: true,
+        reason:
+          "[Linger loop guard] Blocked: a different read limit returned the same data at this position. Use the result you have, change approach, or stop and explain the blocker to the user.",
+      };
+    }
     const history = this.#repeatHistory;
     const { period, rounds } = repeatLoopOf(history);
     // Any call of the round is blocked, not only the one that would start
     // the next: with the first blocked, running the others would break the
     // pattern in the history and let the loop start again.
+    if (rounds < REPEAT_LOOP_BLOCK_THRESHOLD) return undefined;
+    const round = history.slice(-period);
     const call = repeatLoopCall(event);
-    if (
-      rounds < REPEAT_LOOP_BLOCK_THRESHOLD ||
-      !history
-        .slice(history.length - period)
-        .some((entry) => entry.call === call)
-    ) {
-      return undefined;
-    }
+    if (!round.some((entry) => entry.call === call)) return undefined;
+    // Start tracking at the first block, even in a mixed batch.
+    this.#repeatLock ??= {
+      history: history.slice(),
+      round,
+      regions: new Set(),
+      probes: [],
+      turns: 0,
+      blocked: 0,
+    };
     return {
       block: true,
       reason:
@@ -1246,8 +1418,30 @@ class FailureLoopTracker {
     }
     const call = repeatLoopCall(event);
     const history = this.#repeatHistory;
-    history.push({ call, key: `${call}\0${repeatLoopResult(event)}` });
-    if (history.length > REPEAT_LOOP_HISTORY) history.shift();
+    const result = repeatLoopResult(event);
+    const region = event.isError ? undefined : readRegion(event);
+    const lock = this.#repeatLock;
+    if (
+      region &&
+      lock?.round.findLast((entry) => entry.region === region)?.result ===
+        result
+    ) {
+      lock.probes.push(region);
+    }
+    const entry = { call, key: `${call}\0${result}`, region, result };
+    const reads = this.#pendingReads;
+    if (reads?.has(event.toolCallId)) {
+      reads.set(event.toolCallId, entry);
+      const batch = [...reads.values()];
+      if (batch.includes(undefined)) return undefined;
+      history.push(...batch);
+      reads.clear();
+    } else {
+      history.push(entry);
+    }
+    if (history.length > REPEAT_LOOP_HISTORY) {
+      history.splice(0, history.length - REPEAT_LOOP_HISTORY);
+    }
     const { period, rounds } = repeatLoopOf(history);
     if (rounds < REPEAT_LOOP_WARN_THRESHOLD) {
       this.#repeatWarned = false;
@@ -1367,7 +1561,7 @@ class FailureLoopTracker {
           ? `\n\n[Linger loop guard] mcp__computer__ui_exec failed ${this.#streakCount} times in a row with the same script. Do not retry the same code or call ui_reset; inspect ui.help(), change approach, or reply directly to the user.`
           : `\n\n[Linger loop guard] mcp__computer__ui_exec has failed ${this.#uiConsecutiveErrors} times in a row. Stop guessing; inspect ui.help(), switch to bash/teamhub, or report the blocker to the user.`;
         return {
-          content: [...existingContent, { type: "text", text: msg }],
+          content: [...existingContent, createLoopGuardWarningBlock(msg)],
           ...(event.structuredContent !== undefined
             ? { structuredContent: event.structuredContent }
             : {}),
@@ -1400,10 +1594,9 @@ class FailureLoopTracker {
       return {
         content: [
           ...existingContent,
-          {
-            type: "text",
-            text: `\n\n[Linger loop guard] ${signature} has failed ${this.#streakCount} times in a row. ${guidance}`,
-          },
+          createLoopGuardWarningBlock(
+            `\n\n[Linger loop guard] ${signature} has failed ${this.#streakCount} times in a row. ${guidance}`,
+          ),
         ],
         ...(event.structuredContent !== undefined
           ? { structuredContent: event.structuredContent }
@@ -4829,6 +5022,8 @@ function collectErrorChainStructuredFields(
   }
 }
 
+const MIN_USABLE_REQUEST_MAX_TOKENS = 2048;
+
 export function lengthIndicatesContextOverflow(response, lengthContext = {}) {
   const state = {
     statusCode: undefined,
@@ -4850,29 +5045,57 @@ export function lengthIndicatesContextOverflow(response, lengthContext = {}) {
   if (usage && modelMaxTokens !== undefined && output >= modelMaxTokens) {
     return false;
   }
+  const contextWindow = positiveInt(lengthContext.contextWindow);
+  const input = usage ? finiteNonNegative(usage.input) : 0;
+  const cacheRead = usage ? finiteNonNegative(usage.cacheRead) : 0;
+  const cacheWrite = usage ? finiteNonNegative(usage.cacheWrite) : 0;
+  const total = usage
+    ? finiteNonNegative(usage.totalTokens) ||
+      input + output + cacheRead + cacheWrite
+    : 0;
   const requestMaxTokens = positiveInt(lengthContext.requestMaxTokens);
   if (
     requestMaxTokens !== undefined &&
     modelMaxTokens !== undefined &&
     requestMaxTokens < modelMaxTokens
   ) {
-    return true;
+    // Pi's client-side context safety margin can clamp requestMaxTokens below
+    // modelMaxTokens even when the prompt still leaves full modelMaxTokens room
+    // inside contextWindow. Treat that as an output-cap truncation rather than
+    // context overflow as long as the request still had usable output budget
+    // and total usage stayed below contextWindow.
+    let safetyMarginClamp = false;
+    if (usage && contextWindow !== undefined) {
+      let promptTokens = input + cacheRead + cacheWrite;
+      if (promptTokens === 0 && total > output) {
+        promptTokens = total - output;
+      }
+      const minUsableRequestMaxTokens = Math.min(
+        modelMaxTokens,
+        MIN_USABLE_REQUEST_MAX_TOKENS,
+      );
+      if (
+        promptTokens > 0 &&
+        promptTokens + modelMaxTokens <= contextWindow &&
+        total < contextWindow &&
+        requestMaxTokens >= minUsableRequestMaxTokens
+      ) {
+        safetyMarginClamp = true;
+      }
+    }
+    if (!safetyMarginClamp) {
+      return true;
+    }
   }
-  const contextWindow = positiveInt(lengthContext.contextWindow);
   if (contextWindow === undefined || !usage) {
     return false;
   }
-  const input = finiteNonNegative(usage.input);
-  const cacheRead = finiteNonNegative(usage.cacheRead);
-  const cacheWrite = finiteNonNegative(usage.cacheWrite);
-  const total =
-    finiteNonNegative(usage.totalTokens) ||
-    input + output + cacheRead + cacheWrite;
   if (total >= contextWindow) {
     return true;
   }
   return (
-    output === 0 && input + cacheRead >= Math.floor((contextWindow * 99) / 100)
+    output === 0 &&
+    input + cacheRead + cacheWrite >= Math.floor((contextWindow * 99) / 100)
   );
 }
 
@@ -5445,14 +5668,117 @@ export const AUTO_COMPACTION_KEEP_INSTRUCTIONS = `Keep, for whoever continues th
 - the next step.
 Drop completed and already reported process, and raw tool output. For anything the teamhub CLI can read again, keep only its id.`;
 
+const THINKING_LEVEL_ORDER = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+// Thinking formats where omitting `thinkingLevelMap.off` (as opposed to an
+// explicit `off: null` for CanDisable=false models) signals that omitting
+// `reasoningEffort` disables thinking via the format's default request fields.
+const THINKING_FORMATS_DISABLE_ON_OMITTED_OFF = new Set([
+  "qwen-chat-template",
+  "qwen",
+  "zai",
+  "deepseek",
+  "openrouter",
+  "string-thinking",
+  "together",
+]);
+
+export const SMALL_WINDOW_COMPACTION_BUDGET_INSTRUCTIONS = `Context budget (strict):
+- Consolidate and replace superseded items from the previous summary instead of copying completed probe steps verbatim.
+- Keep the entire summary concise (under 1,000 tokens) while preserving exact file paths, Task IDs, numerical constraints, and the immediate next step.`;
+
+/**
+ * Selects a low-thinking effort level for automatic compaction on small
+ * context windows (<= 65536 tokens) so summary generation does not burn the
+ * output budget on extended reasoning, while never upgrading a lower level and
+ * leaving larger windows untouched.
+ */
+export function resolveCompactionThinkingLevel(
+  model,
+  currentThinkingLevel,
+  contextWindow,
+) {
+  const cw = positiveInt(contextWindow);
+  if (cw === undefined || cw > SMALL_CONTEXT_WINDOW_MAX_TOKENS) {
+    return currentThinkingLevel;
+  }
+  if (!model?.reasoning) {
+    return "off";
+  }
+  if (!currentThinkingLevel || currentThinkingLevel === "off") {
+    return "off";
+  }
+  const levelMap = isPlainRecord(model?.thinkingLevelMap)
+    ? model.thinkingLevelMap
+    : undefined;
+  const offMapped = levelMap?.off;
+  const canDisable =
+    (typeof offMapped === "string" && offMapped.trim() !== "") ||
+    (offMapped === undefined &&
+      THINKING_FORMATS_DISABLE_ON_OMITTED_OFF.has(
+        model?.compat?.thinkingFormat,
+      ));
+  if (canDisable) {
+    return "off";
+  }
+  if (currentThinkingLevel === "minimal") {
+    return "minimal";
+  }
+  if (typeof levelMap?.minimal === "string" && levelMap.minimal.trim() !== "") {
+    return "minimal";
+  }
+  const currentIdx = THINKING_LEVEL_ORDER.indexOf(currentThinkingLevel);
+  const lowIdx = THINKING_LEVEL_ORDER.indexOf("low");
+  if (levelMap?.low !== null && (currentIdx === -1 || currentIdx >= lowIdx)) {
+    return "low";
+  }
+  return currentThinkingLevel;
+}
+
+/**
+ * Caps automatic compaction output tokens on small context windows (<= 65536
+ * tokens) proportionally to the window and compaction thinking level.
+ */
+export function resolveCompactionMaxTokens(
+  modelMaxTokens,
+  contextWindow,
+  compactionThinkingLevel,
+) {
+  const cw = positiveInt(contextWindow);
+  if (cw === undefined || cw > SMALL_CONTEXT_WINDOW_MAX_TOKENS) {
+    return undefined;
+  }
+  const rawCap =
+    compactionThinkingLevel === "off"
+      ? Math.max(1536, Math.floor(cw * 0.0625))
+      : Math.max(2048, Math.floor(cw * 0.08));
+  const modelCap = positiveInt(modelMaxTokens);
+  return modelCap !== undefined ? Math.min(modelCap, rawCap) : rawCap;
+}
+
 /**
  * The instructions an automatic compaction runs with: the ones the event
- * carries when it has any, otherwise the keep requirements above.
+ * carries when it has any, otherwise the keep requirements above. Small
+ * context windows (<= 65536 tokens) append strict anti-bloat budget guidance.
  */
-export function autoCompactionInstructions(customInstructions) {
-  return typeof customInstructions === "string" && customInstructions.trim()
-    ? customInstructions
-    : AUTO_COMPACTION_KEEP_INSTRUCTIONS;
+export function autoCompactionInstructions(customInstructions, contextWindow) {
+  const base =
+    typeof customInstructions === "string" && customInstructions.trim()
+      ? customInstructions
+      : AUTO_COMPACTION_KEEP_INSTRUCTIONS;
+  const cw = positiveInt(contextWindow);
+  if (cw !== undefined && cw <= SMALL_CONTEXT_WINDOW_MAX_TOKENS) {
+    return `${base}\n\n${SMALL_WINDOW_COMPACTION_BUDGET_INSTRUCTIONS}`;
+  }
+  return base;
 }
 
 /**
@@ -5465,6 +5791,7 @@ export function registerCompactionGuard(
     compactFn = (...args) => getPiSdk().compact(...args),
     sleepFn,
     retryDelayMs,
+    failureLoop,
   } = {},
 ) {
   if (typeof pi?.on !== "function") {
@@ -5508,6 +5835,15 @@ export function registerCompactionGuard(
     // recovery or the existing fail-fast verdict before any model request.
     if (retryAt && Date.now() >= retryAt) resetCooldown(ctx);
     if (event?.reason === "threshold" && retryAt) return { cancel: true };
+    // Omitting the terminal batch can trigger a threshold re-estimate.
+    // Don't spend another inference summarizing a Run that just failed.
+    if (
+      event?.reason !== "manual" &&
+      runPhase === "post_run" &&
+      failureLoop?.stopped
+    ) {
+      return { cancel: true };
+    }
     const branch =
       ctx?.sessionManager?.getBranch?.() ?? event?.branchEntries ?? [];
     let preparation = event?.preparation
@@ -5579,8 +5915,25 @@ export function registerCompactionGuard(
 
     const customInstructions = autoCompactionInstructions(
       event.customInstructions,
+      contextWindow,
     );
     const modelMaxTokens = positiveInt(ctx?.model?.maxTokens);
+    const compactionThinkingLevel = resolveCompactionThinkingLevel(
+      ctx.model,
+      ctx.thinkingLevel,
+      contextWindow,
+    );
+    const compactionMaxTokens = resolveCompactionMaxTokens(
+      modelMaxTokens,
+      contextWindow,
+      compactionThinkingLevel,
+    );
+    const compactModel =
+      compactionMaxTokens !== undefined
+        ? { ...ctx.model, maxTokens: compactionMaxTokens }
+        : ctx.model;
+    const effectiveCompactionModelMaxTokens =
+      compactionMaxTokens ?? modelMaxTokens;
     const configuredTimeoutMs = resolveCompactionRequestTimeoutMs(pi);
 
     let lastResponse;
@@ -5622,6 +5975,13 @@ export function registerCompactionGuard(
       const priorOnProviderStreamEvent = options?.onProviderStreamEvent;
       const priorOnPayload = options?.onPayload;
       const effectiveTimeoutMs = options?.timeoutMs ?? configuredTimeoutMs;
+      const requestedMaxTokens = positiveInt(options?.maxTokens);
+      const boundedMaxTokens =
+        compactionMaxTokens !== undefined &&
+        requestedMaxTokens !== undefined &&
+        requestedMaxTokens > compactionMaxTokens
+          ? compactionMaxTokens
+          : undefined;
       const rawFetch = options?.fetch ?? globalThis.fetch;
       const canWrapFetch =
         !NO_CUSTOM_FETCH_APIS.has(model?.api) && typeof rawFetch === "function";
@@ -5637,6 +5997,9 @@ export function registerCompactionGuard(
         : options?.headers;
       const wrappedOptions = {
         ...options,
+        ...(boundedMaxTokens !== undefined
+          ? { maxTokens: boundedMaxTokens }
+          : {}),
         ...(mergedOptionHeaders !== undefined
           ? { headers: mergedOptionHeaders }
           : {}),
@@ -5696,12 +6059,12 @@ export function registerCompactionGuard(
     const compress = (prep) =>
       compactFn(
         prep,
-        ctx.model,
+        compactModel,
         undefined,
         undefined,
         customInstructions,
         event.signal,
-        ctx.thinkingLevel,
+        compactionThinkingLevel,
         wrappedStreamFn,
         undefined,
         { enabled: false, maxRetries: 0 },
@@ -5844,7 +6207,7 @@ export function registerCompactionGuard(
     const result = await runGuardedCompaction({
       preparation,
       contextWindow,
-      modelMaxTokens,
+      modelMaxTokens: effectiveCompactionModelMaxTokens,
       customInstructions,
       signal: event.signal,
       conductCompress,
@@ -6276,6 +6639,14 @@ export function registerThinkingBudgetGears(pi, opts = {}) {
     activeUiFeatures,
     extractRequestMaxTokens,
     extractStructuredFieldsFromText,
+  });
+}
+
+export { SMALL_WINDOW_CAPPED_TOOLS, smallWindowToolOutputMaxBytes };
+
+export function registerSmallWindowToolOutputGuard(pi, opts = {}) {
+  return registerSmallWindowToolOutputGuardImpl(pi, opts, {
+    isLoopGuardWarningBlock: (block) => LOOP_GUARD_WARNING_BLOCKS.has(block),
   });
 }
 
@@ -8651,7 +9022,8 @@ export default async function managedExtension(
   registerProviderRequestTelemetry(pi);
   registerNetworkObservation(pi);
   registerKvCacheTelemetry(pi);
-  registerCompactionGuard(pi);
+  const failureLoop = createFailureLoopTracker();
+  registerCompactionGuard(pi, { failureLoop });
   let descriptor;
   if (!isPrefixWarmup && prefillProgressEnvRaw) {
     try {
@@ -8696,7 +9068,6 @@ export default async function managedExtension(
     }
     return undefined;
   });
-  const failureLoop = createFailureLoopTracker();
   let cachedPowerShell51;
   const isPowerShell51 = () => {
     if (cachedPowerShell51 === undefined) {
@@ -8724,11 +9095,28 @@ export default async function managedExtension(
     if (isComputerUiToolName(event?.toolName)) {
       uiModeActive = true;
     }
+    failureLoop.onToolStart(event);
     enablePipefail(event);
     uiMaskHooks.onToolCall?.(event);
     return undefined;
   });
   pi.on("tool_result", (event) => failureLoop.onToolResult(event));
+  if (!isPrefixWarmup) {
+    registerSmallWindowToolOutputGuard(pi);
+  }
+  // Pi delivers steers without firing before_agent_start.
+  pi.on("message_end", ({ message }) => {
+    if (message?.role === "user") failureLoop.reset();
+  });
+  pi.on("turn_end", (event) => failureLoop.onTurnEnd(event));
+  pi.on("agent_settled", (event, ctx) => {
+    // terminate leaves stopReason as toolUse. Only signal a failure after
+    // Pi has drained any queued user input, before the RPC settlement frame.
+    if (failureLoop.stopped && !event.aborted) {
+      ctx?.ui?.setStatus?.("linger.repeat_loop", "blocked");
+    }
+    failureLoop.reset();
+  });
   let managedMcpHandle = null;
   if (process.env.LINGER_PI_MANAGED_MCP_CONFIG) {
     // Register before mountManagedMcp so context-aware computer server

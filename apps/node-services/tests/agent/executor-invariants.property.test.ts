@@ -1192,6 +1192,10 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
                   release: () => undefined,
                 };
               },
+              publishMedia: () => ({
+                sha256: "0".repeat(64),
+                release: () => undefined,
+              }),
               contentUrl: () =>
                 "https://agent.example/v1/context-content/token",
               handle: async () => new Response(null, { status: 404 }),

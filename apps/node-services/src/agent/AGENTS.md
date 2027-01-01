@@ -275,7 +275,25 @@ request. The Live route must not retry it again, with or without tools.
   hints) is emitted only for `pi` runtimes and only to Computer 0.80.0 or later
   (`FIRST_ROOM_PREFIX_WARMUP_COMPUTER_VERSION`, plus source builds reporting
   `dev`), because older Computers reject unknown envelope fields and close the
-  connection.
+  connection. Compose-intent presence hints (`warmPrefix: true`) wake standby
+  local Pi models on cold activation and on already-ready idle Runtimes
+  (recycling an idle Runtime when the loaded model changes `instructionTier`),
+  while browse-only presence hints skip local model wake. Browse-only presence
+  hints stay on `PRESENCE_PREPARATION_CONCURRENCY` (`2`), while compose-intent
+  presence hints bypass it and instead serialize per `composeScopeKey` (each
+  Local Computer ID, concurrency `1`) outside a bounded global compose pool
+  (`COMPOSE_PRESENCE_CONCURRENCY = 16`) so slow local-model loads never starve
+  browse hints or unrelated Computers. Browse-only presence hints for a Context
+  with an in-flight compose wake skip before acquiring
+  `#presencePreparationOperations` or awaiting `runContext` so repeated
+  same-Room heartbeats cannot pin the global browse slots. Lifecycle operations
+  that queue on
+  `runContext` (`updateAgent`, `deleteAgent`, `subscribeUnbind`, terminal
+  store-sync, `suspendContext`, `startContext`, `resumeContext`, and registry
+  `close`) synchronously abort in-flight compose presence wakes before queuing;
+  permanent teardowns also abort unused preparation activations stickily, while
+  `suspendContext` uses non-sticky `abortUnusedPreparationActivation` so a later
+  `resumeContext` on the same executor succeeds.
 - `local_model_unavailable`, `model_gateway_unavailable`,
   `byok_authentication_failed`, and `runtime_failure_detail` in
   `runner.welcome`'s `service_features` go to every Computer that receives the
@@ -402,7 +420,7 @@ request. The Live route must not retry it again, with or without tools.
   Daemon that sees it emits `run.background_waiting` and
   `run.background_resumed` events. While an Antigravity turn enters
   `waiting_background` (following `end_turn` or a `Stop` hook with
-  `fullyIdle: false` while native background tool calls remain open),
+  `fullyIdle: false` while native non-daemon background tool calls remain open),
   `RunnerOperation` tracks `phase: "waiting_background"` and active
   `background_tools`, `ModelLease.suspend()` yields the `ModelQueue`
   concurrency slot. `ModelLease.resume()` reclaims it through the queue at the
@@ -414,7 +432,15 @@ request. The Live route must not retry it again, with or without tools.
   model waiters before reconciliation, so a late close preserves the new
   connection's queued resumes. Incoming steers wake the session directly with
   `session/prompt` while active turns receive steers via Antigravity's
-  `PreInvocation` hook (`injectSteps`).
+  `PreInvocation` hook (`injectSteps`). Before waiting up to 30 minutes on
+  shell-only open commands in a Room Run, the Daemon may send a read-only
+  `runtime_hook` `stop` probe (`background_wait: true`,
+  `stop_hook_active: true`): `room-reply-guard` checks TeamHub without blocking
+  or mutating `blockedRuns`, `RunLoop` suppresses `replyConfirmed` whenever the
+  Run resumed an earlier attempt or has any queued/applied steer, and
+  `RemoteCodexProvider` returns `{ action: "allow", reply_confirmed: true }` so
+  the Daemon can settle immediately; older Agent Services short-circuit on
+  `stop_hook_active: true` and omit `reply_confirmed` for safe degradation.
 - `dynamic_reasoning_efforts` is advertised to every Computer (a Daemon
   ignores an unknown feature); a Daemon filters `runner.hello` to the legacy
   seven-value set so older Agent Services accept it, and publishes the full
@@ -510,15 +536,19 @@ request. The Live route must not retry it again, with or without tools.
 - For local Pi Run selection and prompt sizing:
   `runtimeModelCatalogForComputer()` overlays `runner.local_models`
   `effective_posture.context_tokens` when `state === "loaded"` and restores
-  nominal `context_tokens` when a model returns to standby. Foreground
-  Context activations (`queued_input`, `trusted_turn`,
-  `preparation_input_recovery`, pending-work recovery, and `prepareNextRun`)
-  call `RunnerGateway.ensureLocalModelLoaded()` (`DEFAULT_LOCAL_MODEL_LOAD_WAIT_MS`,
-  10 minutes matching Daemon `defaultEnsureLoadTimeout`) before resolving
-  `instructionTier` so standby local Pi models load and report their real
-  posture before prompts are rendered (raising `LocalModelUnavailableError` /
-  `local_model_unavailable` if loading fails), while background, presence, and
-  empty restore activations skip model wake. `ensureLocalModelLoaded()` retries
+  nominal `context_tokens` when a model returns to standby. Foreground Context
+  activations (`queued_input`, `trusted_turn`, `preparation_input_recovery`,
+  pending-work recovery, and `prepareNextRun`) and compose-intent presence
+  (`warmPrefix: true` on cold activation or via `wakeLocalModelForPresence` on
+  an already-ready idle Runtime) call `RunnerGateway.ensureLocalModelLoaded()`
+  (`DEFAULT_LOCAL_MODEL_LOAD_WAIT_MS`, 10 minutes matching Daemon
+  `defaultEnsureLoadTimeout`) before resolving `instructionTier` so standby
+  local Pi models load and report their real posture before prompts are
+  rendered (raising `LocalModelUnavailableError` / `local_model_unavailable` if
+  loading fails; compose-intent presence skips opening `loading_local_model`
+  Room status while prepared without a queued Run and abandons cleanly without
+  tearing down an active Context on wake failure), while background, browse-only
+  presence, and empty restore activations skip model wake. `ensureLocalModelLoaded()` retries
   downloaded `"failed"` rows (failing fast only on `absent`, `downloading`, and
   stopped-download error codes `DOWNLOAD_FAILED`, `NETWORK_UNAVAILABLE`,
   `DISK_INSUFFICIENT`), ignores unchanged pre-retry `"failed"` rows from
@@ -604,8 +634,75 @@ request. The Live route must not retry it again, with or without tools.
   rechecks ownership and pending activations after `flush()`), shutdown close
   (`ContextExecutor.stop()` before Runtime state closes), or stale-session clears
   (`onBeforeClear` / `onBeforeSessionClear`, only when clearing), fences compaction
-  writes with `epoch` and Meta `expected_session_revision`, and resets atomically
+  writes with `epoch` and `expected_session_revision`, and resets atomically
   when the native Runtime Session is cleared.
+- Append-only prompt delivery watermarks: `<user-memory>` / `<user-memory-update>`
+  and `<context-resources>` / `<context-resources-update>` (per-user connected
+  apps, connectable apps, `<connected-app-sources>`, and saved web search
+  backends) stay out of `developerInstructions` (`messages[0]`) and are
+  delivered through `prepareInput` so `messages[0]` remains byte-identical
+  across sleep/reactivation and live resource changes do not recycle the active
+  Runtime. `parseAgentEffectiveResources` prefers `runtime_effective_sha256`
+  (covering only Skills and deployment-level `connected_apps`) when present and
+  falls back to legacy `effective_sha256` against older TeamHub builds; TeamHub
+  keeps legacy `effective_sha256` folding per-user app keys and web search
+  backends for rolling-deploy and rollback compatibility with older Agent
+  Services. Ordinary Meta Contexts check `effectiveSha256` and refresh
+  `ContextResourcesTracker` on both activation and `prepareNextRun`;
+  `alter_ego` Task Contexts refresh `ContextResourcesTracker` on activation and
+  each `prepareNextRun` without Skill-digest Runtime replacement (frozen Task
+  Skills stay fixed for the activation); `document` Contexts skip
+  `<context-resources>` and add no `prepareNextRun` resource read.
+  `PromptDeliveryCoordinator` (`agent-features/prompt-delivery.ts`, composing
+  `prompt-delivery-ledger.ts` and `prompt-delivery-store.ts` over the shared
+  CAS queue in `context-state-store.ts` also used by `context-restart`) shares
+  one per-Context 3-state (`absent` / `confirmed(sha)` / `resend_required`)
+  watermark slot across `user-memory-update` and `context-instructions`,
+  hydrating synchronously from `agent_execution_contexts.prompt_delivery_state`
+  and `last_claimed_run_id` (zero added round trips on
+  `user message -> provider_ready`), hydrating cleanly as `absent` when
+  `session_revision === "0"` (proving PostgreSQL has `session IS NULL` so a
+  fresh native session starts without spurious `-update` blocks even if a
+  pre-session Run was claimed), trusting persisted SHA-256 digests on
+  resume only when `prompt_delivery_state.confirmed_run_id` matches
+  `last_claimed_run_id` (otherwise conservatively forcing `resend_required` on
+  supported channels across both same-process rebinds and cold restarts after
+  transient TeamHub outages or crashes, without any process-global invalidation
+  registry), coalescing terminal promotions, `confirmed_run_id` advancement
+  (only once all channels for a claimed Run settle, with `readLastClaimedRunId`
+  fencing unclaimed queued-Run cancellations and ensuring unclosed compaction
+  escalation on offer-less failed claimed Runs, while `onInvalidated` omits
+  `confirmed_run_id` so only `onPersisted` after a committed write proves
+  durable coverage),
+  and ambiguous-failure / uncertain-steer resend markers into one async
+  `POST /v0/agent-runtime/contexts/prompt-delivery` write fenced by `epoch` and
+  `expected_session_revision` (drained on `flush()`, retrying
+  `409 AGENT_RUNTIME_CONFLICT` immediately via microtask when `session_revision`
+  has already advanced and on `flush()`, abandoning non-retryable 4xx and
+  `409 CONTEXT_TERMINAL` responses immediately, and degrading gracefully to
+  in-memory tracking on HTTP `404`/`405`/`501` against older TeamHub builds),
+  confirming durable `*_resend_required: true` markers before idle maintenance
+  compaction inside `RunLoop.compactSession`'s `#maintenance` lock via
+  `prepareMaintenance` (aborting compaction if TeamHub returns a transient
+  failure and turning arriving user input cleanly into `input_arrived`),
+  retaining durable `*_resend_required: true` across both completed idle
+  maintenance compaction (`onMaintenance(completed)`) and successful in-run /
+  pre-start compaction (because Pi retains recent turns across compaction, so
+  clearing to `absent`/`NULL` would suppress subsequent empty-memory or full
+  revocation updates; only `onSessionCleared` resets unconditionally to
+  `absent`/`NULL`), marking active Run offers `compacted` on `succeeded`
+  in-run compaction (so succeeded Runs do not promote pre-compaction offers
+  while post-compaction steers still promote cleanly and failed/canceled Runs
+  keep `resend_required`), and marking active Run offers `uncertain` alongside
+  held-channel `resend_required` escalation on `canceled` or unclosed
+  compactions—which `RunLoop.#consumeRuntimeStatusEvents` closes as
+  `outcome: "canceled"` on stream exit and `finishChannelRun` guards for direct
+  callers—so succeeded Runs cannot overwrite `resend_required` (pre-start
+  `compacting_context` only confirms on `status: "working"`, escalating
+  `retrying_model` and non-`working` pre-start transitions as uncertain, while
+  handoffs reaching `run.started` without native compaction events only confirm
+  on post-start progress events or clean stream end of a succeeded Run and
+  otherwise escalate as uncertain).
 - `antigravity_history` in `runner.welcome`'s `service_features` is advertised
   to every Computer (a Daemon ignores an unknown feature); only a Daemon that
   sees it returns `antigravity_transcript` history inspection results. Agent

@@ -1308,10 +1308,10 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		return ViewRecord{}, fmt.Errorf("resolve assistant visible workspace: %w", visibleResolveErr)
 	}
 	admitStartedAt = time.Now()
-	var sharedTasks []string
+	var preparedShared preparedSharedTask
 	if view.SharedTaskScope != nil {
 		sharedStartedAt := time.Now()
-		sharedTasks, err = s.prepareSharedTask(*view.SharedTaskScope)
+		preparedShared, err = s.prepareSharedTask(ctx, *view.SharedTaskScope)
 		timing.sharedTaskPrepare = time.Since(sharedStartedAt)
 		if err != nil {
 			return ViewRecord{}, err
@@ -1399,7 +1399,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	timing.publish = time.Since(publishStartedAt)
 	if view.SharedTaskScope != nil {
 		linkStartedAt := time.Now()
-		err := s.linkSharedTasks(ctx, view, effectivePlaygroundRoot, sharedTasks)
+		err := s.linkSharedTasks(ctx, view, effectivePlaygroundRoot, preparedShared)
 		timing.sharedTaskLink = time.Since(linkStartedAt)
 		if err != nil {
 			return ViewRecord{}, err

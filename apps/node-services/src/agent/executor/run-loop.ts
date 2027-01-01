@@ -57,7 +57,11 @@ import {
 import type { ExecutionContextRef, TaskSkill } from "./context-ref.js";
 import { renderTaskSkillReminder } from "../prompt/environment-knowledge.js";
 import type { RunStopHookEvaluation } from "../agent-features/compose.js";
-import type { RunStopHookInput } from "../agent-features/contracts.js";
+import type {
+  PrepareInputContext,
+  RunInputDiscardedOutcome,
+  RunStopHookInput,
+} from "../agent-features/contracts.js";
 import {
   awaitedReplyInboxIds,
   awaitsReply,
@@ -188,7 +192,14 @@ const formatMessageForRuntime = (message: Message): string =>
   message.rawMessage ||
   message.segments.map((segment) => segment.content).join("");
 
-export type CompactSessionOptions = ProviderCompactOptions;
+export type CompactSessionOptions = ProviderCompactOptions & {
+  /**
+   * Async pre-flight hook executed inside the idle `#maintenance` lock before
+   * acquiring run capacity or compacting the native session. Aborting via
+   * arriving input turns the compaction into `{ status: "input_arrived" }`.
+   */
+  readonly beforeCompact?: (signal: AbortSignal) => Promise<void>;
+};
 
 export type CompactSessionResult =
   | {
@@ -313,12 +324,20 @@ interface LocalRunExecution {
   preStartStatusActive: boolean;
   startupActivity?: StartupActivity;
   runTimeline?: RunTimeline;
+  unresolvedStartupCompaction?: {
+    readonly id: string;
+    readonly cleanStream: boolean;
+  };
   runtimeStatusEvents: Promise<void> | null;
   removeAbortListener: (() => void) | undefined;
   upstreamCanceled: boolean;
   providerStarted: boolean;
   providerSucceeded: boolean;
   yieldCount: number;
+  inputPrepared: boolean;
+  providerStartAttempted: boolean;
+  definitelyNotStarted: boolean;
+  terminalReported: boolean;
   readonly observedMessages: Message[];
   readonly stopHook: { replyConfirmed: boolean; blocked: boolean };
   readonly emptyTurn: EmptyTurnState;
@@ -350,7 +369,17 @@ export class RunLoop {
   readonly #runtimeStatusPublisher: RuntimeStatusPublisher | undefined;
   readonly #waitingBackgroundIdleTimeoutMs: number;
   readonly #state: ContextRuntimeStatePort;
-  readonly #prepareInput: (message: Message) => Message;
+  readonly #prepareInput: (
+    message: Message,
+    context?: PrepareInputContext,
+  ) => Message;
+  readonly #onRunInputDiscarded:
+    | ((
+        runId: string,
+        messageIds: readonly string[],
+        outcome?: RunInputDiscardedOutcome,
+      ) => void)
+    | undefined;
   readonly #onRunEvent: (event: RunEvent) => readonly RuntimeStatusUpdate[];
   readonly #onRunBeforeStop:
     | ((
@@ -454,7 +483,16 @@ export class RunLoop {
       contextTokens?: number,
     ) => void;
     /** Composed Context-feature input contributions. Required. */
-    readonly prepareInput: (message: Message) => Message;
+    readonly prepareInput: (
+      message: Message,
+      context?: PrepareInputContext,
+    ) => Message;
+    /** Notifies features when prepared inputs were discarded before provider delivery or abandoned/steered with an uncertain outcome. */
+    readonly onRunInputDiscarded?: (
+      runId: string,
+      messageIds: readonly string[],
+      outcome?: RunInputDiscardedOutcome,
+    ) => void;
     /** Composed per-event status projections. Required. */
     readonly onRunEvent: (event: RunEvent) => readonly RuntimeStatusUpdate[];
     /** Composed Runtime stop hooks evaluated before a turn finishes. */
@@ -544,6 +582,7 @@ export class RunLoop {
     }
     this.#state = options.state;
     this.#prepareInput = options.prepareInput;
+    this.#onRunInputDiscarded = options.onRunInputDiscarded;
     this.#onRunEvent = options.onRunEvent;
     this.#onRunBeforeStop = options.onRunBeforeStop;
     this.#onRunClaimed = options.onRunClaimed;
@@ -589,6 +628,8 @@ export class RunLoop {
       // A work-state refresh may still be running; with maintenance set it
       // returns before claiming anything.
       await this.#executionPromise?.catch(() => undefined);
+      if (controller.signal.aborted) return { status: "input_arrived" };
+      await options.beforeCompact?.(signal);
       if (controller.signal.aborted) return { status: "input_arrived" };
       releaseCapacity = await this.#provider.acquireRunCapacity?.(signal);
       // Capacity acquisition may have yielded to an arriving message.
@@ -1367,6 +1408,10 @@ export class RunLoop {
         providerStarted: false,
         providerSucceeded: false,
         yieldCount: 0,
+        inputPrepared: false,
+        providerStartAttempted: false,
+        definitelyNotStarted: false,
+        terminalReported: false,
         observedMessages: [...messages],
         stopHook: { replyConfirmed: false, blocked: false },
         emptyTurn: createEmptyTurnState(),
@@ -1377,6 +1422,26 @@ export class RunLoop {
         await this.#failExecution(execution, error);
       }
     } finally {
+      if (execution) {
+        this.#settleStartupCompaction(execution);
+        if (execution.inputPrepared && !execution.terminalReported) {
+          if (
+            !execution.providerStartAttempted ||
+            execution.definitelyNotStarted
+          ) {
+            this.#reportInputDiscarded(
+              runId,
+              execution.observedMessages.map((message) => message.messageId),
+            );
+          } else {
+            this.#reportInputDiscarded(
+              runId,
+              execution.observedMessages.map((message) => message.messageId),
+              "abandoned_uncertain",
+            );
+          }
+        }
+      }
       if (!this.#unstartedRequeues.has(runId)) {
         this.#preparation.settle(runId);
         this.#openedRuntimeStatusSessions.delete(runId);
@@ -1414,18 +1479,35 @@ export class RunLoop {
       }
     }
     const events = execution.runtimeStatusEvents;
-    if (!events) return;
-    execution.runtimeStatusEvents = null;
-    try {
-      await events;
-    } catch (error) {
-      // Runtime status is advisory. It must never turn a durable terminal
-      // transition into an execution failure.
-      this.#logger.log("warn", "runtime_status.drain_failed", {
-        runId: execution.runId,
-        error,
-      });
+    if (events) {
+      execution.runtimeStatusEvents = null;
+      try {
+        await events;
+      } catch (error) {
+        // Runtime status is advisory. It must never turn a durable terminal
+        // transition into an execution failure.
+        this.#logger.log("warn", "runtime_status.drain_failed", {
+          runId: execution.runId,
+          error,
+        });
+      }
     }
+    this.#settleStartupCompaction(execution);
+  }
+
+  #settleStartupCompaction(execution: LocalRunExecution): void {
+    const unresolved = execution.unresolvedStartupCompaction;
+    if (!unresolved) return;
+    delete execution.unresolvedStartupCompaction;
+    if (
+      execution.providerSucceeded &&
+      unresolved.cleanStream &&
+      !execution.upstreamCanceled
+    ) {
+      this.#notifyStartupCompactionSucceeded(unresolved.id);
+      return;
+    }
+    this.#notifyStartupCompactionUncertain(unresolved.id);
   }
 
   async #reconcileRevocation(
@@ -1445,8 +1527,17 @@ export class RunLoop {
     return execution.upstreamCanceled;
   }
 
-  #finishRevokedExecution(execution: LocalRunExecution): void {
-    this.#reportTerminal(execution.runId, { type: "canceled" });
+  #finishRevokedExecution(
+    execution: LocalRunExecution,
+    definitelyNotStarted = false,
+  ): void {
+    if (definitelyNotStarted) {
+      this.#reportInputDiscarded(
+        execution.runId,
+        execution.observedMessages.map((message) => message.messageId),
+      );
+    }
+    this.#reportTerminal(execution, { type: "canceled" });
     execution.intent.resolveFinished();
     this.#logger.log("info", "local_run.upstream_canceled", {
       runId: execution.runId,
@@ -1461,6 +1552,7 @@ export class RunLoop {
     if (!matchesMessageComputer(execution.messages, this.#computerId)) {
       throw new Error("The selected computer no longer runs this Agent.");
     }
+    execution.inputPrepared = true;
     let input = this.#prepareRunInput(execution);
     try {
       await this.#beforeStartRun?.(runId);
@@ -1690,6 +1782,9 @@ export class RunLoop {
         },
       },
       true,
+      (activityId, cleanStream) => {
+        execution.unresolvedStartupCompaction = { id: activityId, cleanStream };
+      },
     );
     // Settled after run.wait(); suppress premature unhandled rejection if it fails first.
     void execution.runtimeStatusEvents.catch(() => undefined);
@@ -1887,7 +1982,7 @@ export class RunLoop {
   #prepareRunInput(execution: LocalRunExecution): AgentInput {
     const { runId, messages } = execution;
     const prepareMessagesStartedAt = performance.now();
-    const preparedMessages = this.#prepareMessages(messages);
+    const preparedMessages = this.#prepareMessages(messages, runId);
     const prepareMessagesMs = Math.round(
       performance.now() - prepareMessagesStartedAt,
     );
@@ -2001,6 +2096,7 @@ export class RunLoop {
             });
           });
       try {
+        execution.providerStartAttempted = true;
         const run = await this.#provider.startRun(
           activeRunSession(execution, this.#runtimeSession),
           input,
@@ -2034,6 +2130,24 @@ export class RunLoop {
             ...(stopHookCallback
               ? {
                   onStopHook: async (event, signal) => {
+                    // Run-scoped reply status cannot tell whether a reply landed
+                    // before or after a steer (or before a resumed attempt), so
+                    // skip early background-wait settlement whenever this Run
+                    // resumed an earlier attempt or any steer is queued/applied.
+                    const hasSteer = (): boolean =>
+                      execution.resumesAttempt ||
+                      execution.observedMessages.length >
+                        execution.messages.length ||
+                      execution.observedMessages.some(
+                        (message) =>
+                          !execution.initialMessageIds.has(message.messageId),
+                      ) ||
+                      this.#steerOperations.size > 0 ||
+                      (this.#activeExecution?.runId === execution.runId &&
+                        this.#activeExecution.steerOperations.size > 0);
+                    if (event.backgroundWait && hasSteer()) {
+                      return { action: "allow" };
+                    }
                     const evaluation = await stopHookCallback(
                       stopHookInput(
                         event,
@@ -2043,6 +2157,17 @@ export class RunLoop {
                       ),
                       signal,
                     );
+                    if (event.backgroundWait) {
+                      if (
+                        !hasSteer() &&
+                        evaluation.decision.action === "allow" &&
+                        evaluation.replyConfirmed
+                      ) {
+                        execution.stopHook.replyConfirmed = true;
+                        return { action: "allow", replyConfirmed: true };
+                      }
+                      return { action: "allow" };
+                    }
                     if (evaluation.decision.action === "block") {
                       execution.stopHook.replyConfirmed = false;
                       execution.stopHook.blocked = true;
@@ -2324,7 +2449,7 @@ export class RunLoop {
       providerCompletionToTerminalMs: terminalPersistedAt - providerCompletedAt,
     });
     this.#reportTerminal(
-      runId,
+      execution,
       terminal,
       execution.runTimeline?.lastContextTokens(),
     );
@@ -2352,6 +2477,14 @@ export class RunLoop {
       intent.resolveProviderReady(null);
     }
     intent.resolveActivation(null);
+    const definitelyNotStarted =
+      execution.inputPrepared &&
+      execution.yieldCount === 0 &&
+      (!execution.providerStartAttempted ||
+        (error instanceof ProviderRunStartError &&
+          error.effect === "definitely_not_started") ||
+        error instanceof LocalRunPreemptedError);
+    execution.definitelyNotStarted = definitelyNotStarted;
     let terminal = failedRunTerminal(
       error,
       controller.signal,
@@ -2375,7 +2508,7 @@ export class RunLoop {
     if (execution.preStartStatusPublish) await execution.preStartStatusPublish;
     if (!providerCleanupFailed && execution.upstreamCanceled) {
       await this.#settleRuntimeStatusEvents(execution);
-      this.#finishRevokedExecution(execution);
+      this.#finishRevokedExecution(execution, definitelyNotStarted);
       return;
     }
     if (execution.providerSucceeded) {
@@ -2635,7 +2768,7 @@ export class RunLoop {
       );
       if (settled === "upstream_canceled") {
         execution.upstreamCanceled = true;
-        this.#finishRevokedExecution(execution);
+        this.#finishRevokedExecution(execution, definitelyNotStarted);
         return;
       }
       this.#logger.log("info", "local_run.terminal_persisted", {
@@ -2644,14 +2777,20 @@ export class RunLoop {
         observedAtUnixMs: Date.now(),
         resultCode: terminal.type,
       });
-      this.#reportTerminal(runId, terminal);
+      if (definitelyNotStarted) {
+        this.#reportInputDiscarded(
+          runId,
+          execution.observedMessages.map((message) => message.messageId),
+        );
+      }
+      this.#reportTerminal(execution, terminal);
       intent.resolveFinished();
     } catch (terminalError) {
       if (
         !providerCleanupFailed &&
         (await this.#reconcileRevocation(execution, terminalError))
       ) {
-        this.#finishRevokedExecution(execution);
+        this.#finishRevokedExecution(execution, definitelyNotStarted);
         return;
       }
       throw new AggregateError(
@@ -2706,12 +2845,11 @@ export class RunLoop {
     }
     // The Daemon reports a compaction that ends before run.started only as this
     // return to working.
-    if (
+    const compactionConfirmed =
       event.status === "working" &&
-      execution.startupActivity?.title === "context_compaction"
-    )
-      this.#state.onSessionCompacted?.();
-    this.#finishStartupActivity(execution, "succeeded");
+      execution.startupActivity?.title === "context_compaction";
+    if (compactionConfirmed) this.#state.onSessionCompacted?.();
+    this.#finishStartupActivity(execution, "succeeded", compactionConfirmed);
     void this.#queuePreStartUpdate(execution, {
       type: "status.changed",
       status: event.status,
@@ -2728,6 +2866,7 @@ export class RunLoop {
   #finishStartupActivity(
     execution: LocalRunExecution,
     outcome: "succeeded" | "failed" | "canceled",
+    compactionConfirmed = false,
   ): void {
     const phase = execution.startupActivity;
     if (!phase) return;
@@ -2736,6 +2875,48 @@ export class RunLoop {
       type: "activity.finished",
       activityId: phase.id,
       outcome,
+    });
+    if (phase.title === "context_compaction") {
+      if (outcome === "succeeded" && compactionConfirmed) {
+        this.#notifyStartupCompactionSucceeded(phase.id);
+      } else if (!execution.definitelyNotStarted) {
+        this.#notifyStartupCompactionUncertain(phase.id);
+      }
+    }
+  }
+
+  #notifyStartupCompactionSucceeded(activityId: string): void {
+    // Pre-start auto-compaction finished without emitting native compaction
+    // activity events; notify run-event observers (e.g. prompt-delivery
+    // watermark reset) while discarding status updates handled separately.
+    this.#onRunEvent({
+      type: "activity.started",
+      kind: "recovery",
+      activityId,
+      title: "context_compaction",
+    });
+    this.#onRunEvent({
+      type: "activity.finished",
+      activityId,
+      outcome: "succeeded",
+    });
+  }
+
+  #notifyStartupCompactionUncertain(activityId: string): void {
+    // Pre-start auto-compaction started before the Run failed or was canceled
+    // without confirming completion; notify observers with outcome "canceled"
+    // so previously confirmed watermarks escalate to resend_required instead of
+    // clearing to absent/NULL.
+    this.#onRunEvent({
+      type: "activity.started",
+      kind: "recovery",
+      activityId,
+      title: "context_compaction",
+    });
+    this.#onRunEvent({
+      type: "activity.finished",
+      activityId,
+      outcome: "canceled",
     });
   }
 
@@ -2845,15 +3026,21 @@ export class RunLoop {
       readonly onTimeout: (snapshot: WaitingBackgroundTimeoutSnapshot) => void;
     },
     deferFinalUsage = false,
+    onUnresolvedStartupCompaction?: (
+      activityId: string,
+      cleanStream: boolean,
+    ) => void,
   ): Promise<void> {
     let canPublish = !!this.#runtimeStatusPublisher;
     let pending: RuntimeStatusUpdate[] = [];
     const openActivities = new Set<string>();
+    const openNativeCompactions = new Set<string>();
     if (startupCompactionId) openActivities.add(startupCompactionId);
     let nativeCompactionId: string | undefined;
     let wake: (() => void) | null = null;
     let closed = false;
     let revoked = false;
+    let streamFailed = false;
     let shed = 0;
     let firstOutputObserved = false;
     const notify = (): void => {
@@ -3055,19 +3242,27 @@ export class RunLoop {
           event.title === "context_compaction"
         ) {
           nativeCompactionId = event.activityId;
+          openNativeCompactions.add(event.activityId);
         } else if (
           startupCompactionId &&
           !nativeCompactionId &&
           event.type !== "run.started"
         ) {
+          if (event.type === "run.failed") {
+            onUnresolvedStartupCompaction?.(startupCompactionId, false);
+          } else {
+            this.#notifyStartupCompactionSucceeded(startupCompactionId);
+          }
           cancelUnfinishedCompaction();
         }
-        if (
-          event.type === "activity.finished" &&
-          event.activityId === nativeCompactionId &&
-          event.outcome === "succeeded"
-        ) {
-          this.#state.onSessionCompacted?.();
+        if (event.type === "activity.finished") {
+          openNativeCompactions.delete(event.activityId);
+          if (
+            event.activityId === nativeCompactionId &&
+            event.outcome === "succeeded"
+          ) {
+            this.#state.onSessionCompacted?.();
+          }
         }
         for (const update of this.#onRunEvent(event)) {
           if (
@@ -3083,6 +3278,7 @@ export class RunLoop {
         }
       }
     } catch (error) {
+      streamFailed = true;
       this.#logger.log("warn", "runtime_status.event_stream_failed", {
         runId,
         error,
@@ -3094,6 +3290,20 @@ export class RunLoop {
         waitingBackgroundWatchdog.signal.removeEventListener(
           "abort",
           disposeWatchdogOnAbort,
+        );
+      }
+      for (const activityId of openNativeCompactions) {
+        this.#onRunEvent({
+          type: "activity.finished",
+          activityId,
+          outcome: "canceled",
+        });
+      }
+      openNativeCompactions.clear();
+      if (startupCompactionId && !nativeCompactionId) {
+        onUnresolvedStartupCompaction?.(
+          startupCompactionId,
+          !revoked && !streamFailed,
         );
       }
       cancelUnfinishedCompaction();
@@ -3226,10 +3436,14 @@ export class RunLoop {
   /** Ordered input contributions right before Runtime formatting. */
   #prepareMessages(
     messages: NonEmptyReadonlyArray<Message>,
+    runId: string,
   ): NonEmptyReadonlyArray<Message> {
+    const context: PrepareInputContext = { runId };
     return [
-      this.#prepareInput(messages[0]),
-      ...messages.slice(1).map((message) => this.#prepareInput(message)),
+      this.#prepareInput(messages[0], context),
+      ...messages
+        .slice(1)
+        .map((message) => this.#prepareInput(message, context)),
     ];
   }
 
@@ -3345,15 +3559,32 @@ export class RunLoop {
   }
 
   #reportTerminal(
-    runId: string,
+    execution: LocalRunExecution,
     terminal: LocalTurnTerminal,
     contextTokens?: number,
   ): void {
+    execution.terminalReported = true;
     try {
-      if (contextTokens === undefined) this.#onRunTerminal?.(runId, terminal);
-      else this.#onRunTerminal?.(runId, terminal, contextTokens);
+      if (contextTokens === undefined)
+        this.#onRunTerminal?.(execution.runId, terminal);
+      else this.#onRunTerminal?.(execution.runId, terminal, contextTokens);
     } catch (error) {
       this.#logger.log("warn", "local_run.terminal_callback_failed", {
+        runId: execution.runId,
+        error,
+      });
+    }
+  }
+
+  #reportInputDiscarded(
+    runId: string,
+    messageIds: readonly string[],
+    outcome?: RunInputDiscardedOutcome,
+  ): void {
+    try {
+      this.#onRunInputDiscarded?.(runId, messageIds, outcome);
+    } catch (error) {
+      this.#logger.log("warn", "local_run.input_discard_callback_failed", {
         runId,
         error,
       });
@@ -3444,7 +3675,7 @@ export class RunLoop {
       const input: AgentInput = {
         type: "text",
         text: formatMessagesForRuntime(
-          this.#prepareMessages(messages),
+          this.#prepareMessages(messages, target.runId),
           this.#executionContextRef,
         ),
       };
@@ -3486,6 +3717,10 @@ export class RunLoop {
           "effect" in error &&
           error.effect === "definitely_not_applied")
       ) {
+        this.#reportInputDiscarded(
+          target.runId,
+          messages.map((message) => message.messageId),
+        );
         await this.#enqueueSteer(groupId, messages);
         this.#logger.log("warn", "local_run.trusted_steer_enqueued", {
           groupId,
@@ -3494,6 +3729,11 @@ export class RunLoop {
         });
         return;
       }
+      this.#reportInputDiscarded(
+        target.runId,
+        messages.map((message) => message.messageId),
+        "uncertain",
+      );
       await this.#commit(() =>
         this.#state.completeSteer(groupId, target.runId, "uncertain"),
       );

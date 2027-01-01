@@ -76,6 +76,7 @@ import {
 export interface HtmlArtifactWorkbenchProps {
   documentId?: string;
   filename: string;
+  onSwitchToNativePreview?: () => void;
   previewRefreshKey?: number;
   previewUrl?: string;
   textContent?: string;
@@ -825,6 +826,7 @@ function HtmlArtifactWorkbenchInner({
   accountId,
   documentId,
   filename,
+  onSwitchToNativePreview,
   previewUrl,
   textContent,
   versionId,
@@ -1002,6 +1004,7 @@ function HtmlArtifactWorkbenchInner({
           setPreset(nextPreset);
           writeHtmlViewportPreset(accountId, documentId, nextPreset);
         }}
+        onSwitchToNativePreview={onSwitchToNativePreview}
         onToggleErrorDrawer={() => setErrorDrawerOpen((open) => !open)}
         preset={preset}
         scalePercent={Math.round(scale * 100)}
@@ -1418,6 +1421,7 @@ function WorkbenchToolbar({
   mode,
   onSelectMode,
   onSelectPreset,
+  onSwitchToNativePreview,
   onToggleErrorDrawer,
   preset,
   scalePercent,
@@ -1428,6 +1432,7 @@ function WorkbenchToolbar({
   readonly mode: WorkbenchInteractionMode;
   readonly onSelectMode: (mode: WorkbenchInteractionMode) => void;
   readonly onSelectPreset: (preset: HtmlViewportPreset) => void;
+  readonly onSwitchToNativePreview?: () => void;
   readonly onToggleErrorDrawer: () => void;
   readonly preset: HtmlViewportPreset;
   readonly scalePercent: number;
@@ -1554,6 +1559,19 @@ function WorkbenchToolbar({
             </kbd>
           </button>
         </div>
+
+        {onSwitchToNativePreview ? (
+          <button
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border/70 bg-app-canvas px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="html-workbench-switch-native"
+            onClick={onSwitchToNativePreview}
+            title={t(m.switchToNativePreviewTitle)}
+            type="button"
+          >
+            <Icon icon={ComputerIcon} size={13} />
+            <span>{t(m.switchToNativePreview)}</span>
+          </button>
+        ) : null}
       </div>
     </div>
   );

@@ -5,6 +5,7 @@ import {
   composeContextFeatures,
 } from "../../../src/agent/agent-features/compose.js";
 import {
+  computeUserMemorySha256,
   createUserMemoryFeature,
   createUserMemoryTracker,
   USER_MEMORY_COMPACT_INLINE_MAX_BYTES,
@@ -116,27 +117,27 @@ describe("memory.md delivery", () => {
     expect(text.match(/<\/user-memory>/gu)).toHaveLength(1);
   });
 
-  it("says when there is no memory.md yet on turn 1 and injects 0 bytes on turn 2", async () => {
-    const { features } = setup(null);
+  it("omits <user-memory> when there is no memory.md yet and delivers once created", async () => {
+    const { features, memories } = setup(null);
     const prepared = await activate(features);
     expect(prepared.developerInstructions).toEqual([]);
+
     const context = composeContextFeatures({
       context: makeTestFeatureContext().context,
       features,
     });
-    const first = context.prepareInput({
-      ...makeTestMessage("hello"),
-      messageId: "m-1",
-    }).rawMessage;
-    expect(first).toContain('<user-memory version="0">');
-    expect(first).toContain("No memory yet.");
+    expect(context.prepareInput(makeTestMessage("hello")).rawMessage).toBe(
+      "hello",
+    );
     context.onRunTerminal({ runId: "run-1", terminal: { type: "succeeded" } });
-    expect(
-      context.prepareInput({
-        ...makeTestMessage("still here"),
-        messageId: "m-2",
-      }).rawMessage,
-    ).toBe("still here");
+
+    memories.record("agent-1", v1);
+    const second = context.prepareInput({
+      ...makeTestMessage("follow-up"),
+      messageId: "m-2",
+    }).rawMessage;
+    expect(second).toContain('<user-memory version="1">');
+    expect(second).toContain("Meetings in the afternoon");
   });
 
   it("refreshes before each new Run without forcing a new activation", async () => {
@@ -175,6 +176,7 @@ describe("memory.md delivery", () => {
     // Unchanged subsequent turn injects 0 extra bytes.
     const unchanged = { ...makeTestMessage("Any updates?"), messageId: "m-1c" };
     expect(context.prepareInput(unchanged).rawMessage).toBe("Any updates?");
+    context.onRunTerminal({ runId: "run-1b", terminal: { type: "succeeded" } });
 
     // Changed revision injects the delta update once.
     memories.record("agent-1", v2);
@@ -182,7 +184,7 @@ describe("memory.md delivery", () => {
     const updated = context.prepareInput(second).rawMessage;
     expect(updated).toContain('<user-memory-update version="2">');
     expect(updated).toContain("Group weekly reports by project");
-    expect(updated).toContain("replaces any earlier version");
+    expect(updated).toContain("replaces any earlier user memory");
     expect(context.prepareInput(second).rawMessage).toBe(updated);
     // A second input of the same Run does not repeat the update.
     const sameRun = { ...makeTestMessage("And another"), messageId: "m-2b" };
@@ -222,7 +224,7 @@ describe("memory.md delivery", () => {
         ...makeTestMessage("post-compact"),
         messageId: "m-3",
       }).rawMessage,
-    ).toContain('<user-memory version="1">');
+    ).toContain('<user-memory-update version="1">');
     context.onRunTerminal({ runId: "run-2", terminal: { type: "succeeded" } });
     expect(
       context.prepareInput({
@@ -260,9 +262,8 @@ describe("memory.md delivery", () => {
     expect(
       context.prepareInput({ ...makeTestMessage("retry 0"), messageId: "m-0b" })
         .rawMessage,
-    ).toContain('<user-memory version="1">');
+    ).toContain('<user-memory-update version="1">');
     context.onRunTerminal({ runId: "run-0b", terminal: { type: "succeeded" } });
-
     memories.record("agent-1", v2);
     const first = { ...makeTestMessage("Book a meeting"), messageId: "m-1" };
     expect(context.prepareInput(first).rawMessage).toContain(
@@ -290,12 +291,39 @@ describe("memory.md delivery", () => {
         .rawMessage,
     ).toContain('<user-memory version="1">');
     context.onRunTerminal({ runId: "run-0", terminal: { type: "succeeded" } });
-
     memories.record("agent-1", { ...v1, version: 2 });
     expect(
       context.prepareInput({ ...makeTestMessage("x"), messageId: "m-1" })
         .rawMessage,
     ).toBe("x");
+  });
+
+  it("delivers an update when previously delivered memory is cleared", async () => {
+    const { memories, features } = setup();
+    await activate(features);
+    const context = composeContextFeatures({
+      context: makeTestFeatureContext().context,
+      features,
+    });
+    expect(
+      context.prepareInput({ ...makeTestMessage("Init"), messageId: "m-0" })
+        .rawMessage,
+    ).toContain('<user-memory version="1">');
+    context.onRunTerminal({ runId: "run-0", terminal: { type: "succeeded" } });
+
+    memories.record("agent-1", undefined);
+    const cleared = context.prepareInput({
+      ...makeTestMessage("Check"),
+      messageId: "m-1",
+    }).rawMessage;
+    expect(cleared).toContain('<user-memory-update version="0">');
+    expect(cleared).toContain("No memory yet.");
+    context.onRunTerminal({ runId: "run-1", terminal: { type: "succeeded" } });
+
+    expect(
+      context.prepareInput({ ...makeTestMessage("Again"), messageId: "m-2" })
+        .rawMessage,
+    ).toBe("Again");
   });
 
   it("never adds updates to steered notices and ignores older versions", async () => {
@@ -364,7 +392,7 @@ describe("memory.md delivery", () => {
       features,
     });
     const initial = context.prepareInput({
-      ...makeTestMessage("start"),
+      ...makeTestMessage("hello"),
       messageId: "m-init",
     }).rawMessage;
     expect(initial).toContain('<user-memory version="9">');
@@ -376,19 +404,29 @@ describe("memory.md delivery", () => {
     expect(initial.length).toBeLessThan(2_000);
     context.onRunTerminal({ runId: "run-1", terminal: { type: "succeeded" } });
 
+    const oversizedUpdated = oversized.replace(
+      "Keep status updates to one line",
+      "Keep status updates ultra short",
+    );
     memories.record("agent-1", {
       version: 10,
-      markdown: `${oversized}\n- Milestone 40: ${"z".repeat(40)}`,
+      markdown: `${oversizedUpdated}\n- Milestone 40: ${"z".repeat(40)}`,
     });
     const updated = context.prepareInput({
       ...makeTestMessage("check"),
       messageId: "m-min",
     }).rawMessage;
-    // Truncated minimal slice is unchanged when only trailing Milestone 40 was added: 0 bytes!
-    expect(updated).toBe("check");
+    expect(updated).toContain('<user-memory-update version="10">');
+    expect(updated).toContain("if ./memory/ is present");
+    expect(updated).toContain("./memory/me/memory.md");
+    expect(updated).toContain("Keep status updates ultra short");
+    expect(updated).not.toContain("Milestone 40");
+    expect(updated.length).toBeLessThan(2_000);
+    context.onRunTerminal({ runId: "run-2", terminal: { type: "succeeded" } });
 
-    // Moving the same Context to "compact" upgrades from truncated slice to full body on next turn.
-    const compactPrepared = await composeActivationFeatures({
+    // Moving the same Context to "compact" changes the tier in the canonical
+    // digest and delivers the full untruncated memory on the next turn.
+    const fullPrepared = await composeActivationFeatures({
       view: makeTestActivationView(),
       features,
     }).prepare({
@@ -396,26 +434,13 @@ describe("memory.md delivery", () => {
       instructionTier: "compact",
       newSession: false,
     });
-    expect(compactPrepared.developerInstructions).toEqual([]);
-    const upgraded = context.prepareInput({
-      ...makeTestMessage("check upgraded"),
-      messageId: "m-compact",
-    }).rawMessage;
-    expect(upgraded).toContain('<user-memory-update version="10">');
-    expect(upgraded).toContain("Milestone 40");
-    expect(upgraded).not.toContain("truncated from");
-    context.onRunTerminal({ runId: "run-2", terminal: { type: "succeeded" } });
-
-    memories.record("agent-1", {
-      version: 11,
-      markdown: `${oversized}\n- Milestone 41: ${"w".repeat(40)}`,
-    });
+    expect(fullPrepared.developerInstructions).toEqual([]);
     const fullUpdated = context.prepareInput({
       ...makeTestMessage("check again"),
       messageId: "m-full",
     }).rawMessage;
-    expect(fullUpdated).toContain('<user-memory-update version="11">');
-    expect(fullUpdated).toContain("Milestone 41");
+    expect(fullUpdated).toContain('<user-memory-update version="10">');
+    expect(fullUpdated).toContain("Milestone 40");
     expect(fullUpdated).not.toContain("truncated from");
   });
 
@@ -492,7 +517,6 @@ describe("memory.md delivery", () => {
 
   it("injects 0 duplicate bytes when resuming a session after restart while still delivering real updates", async () => {
     const { features, memories } = setup(v1);
-    // Simulate cold process restart resuming an existing native session (newSession: false, empty held map).
     await composeActivationFeatures({
       view: makeTestActivationView(),
       features,
@@ -502,7 +526,14 @@ describe("memory.md delivery", () => {
       newSession: false,
     });
     const context = composeContextFeatures({
-      context: makeTestFeatureContext().context,
+      context: {
+        ...makeTestFeatureContext().context,
+        promptDeliveryState: {
+          userMemorySha256: computeUserMemorySha256(v1, "full"),
+          confirmedRunId: "run-1",
+        },
+        lastClaimedRunId: "run-1",
+      },
       features,
     });
     expect(

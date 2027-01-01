@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubLocalComputerPlugin } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
@@ -1770,7 +1771,6 @@ describe("Connected apps", () => {
       expect.any(String),
     );
   });
-
   it("lazy-loads Inbound Webhooks from the Webhooks tab and surfaces a search shortcut from All", async () => {
     const runtime = await testRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
@@ -2155,6 +2155,67 @@ describe("Connected apps", () => {
     expect(
       screen.queryByRole("region", { name: "Connector provider" }),
     ).toBeNull();
+  });
+
+  it("lists a CLI plugin that uses an outside account without claiming it is signed in", async () => {
+    const runtime = await testRuntime();
+    const [computer] = (
+      await runtime.client.listTenantLocalComputers("tenant-northstar")
+    ).items;
+    const cli = (
+      id: string,
+      name: string,
+      overrides: Partial<TeamHubLocalComputerPlugin> = {},
+    ): TeamHubLocalComputerPlugin => ({
+      id,
+      name,
+      source: "local",
+      installed: true,
+      enabled: true,
+      status: "ready",
+      capabilities: ["skill"],
+      skills: [{ name: id, description: `Use ${name}.` }],
+      allowed_env: [],
+      configured_env_keys: [],
+      models: [],
+      authorization_origins: ["https://login.example.org"],
+      ...overrides,
+    });
+    let status: "online" | "offline" = "online";
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...computer!,
+          display_name: "Test Mac",
+          status,
+          local_plugins: [
+            cli("inbox", "Inbox CLI"),
+            cli("notes", "Notes CLI", { authorization_origins: undefined }),
+            cli("paused", "Paused CLI", { enabled: false }),
+          ],
+        },
+      ],
+    }));
+    const page = renderPage(runtime);
+
+    expect(
+      await screen.findByRole("link", { name: "Inbox CLI" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Signs in from chat \u00b7 Test Mac"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Manage Inbox CLI" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Notes CLI")).toBeNull();
+    expect(screen.queryByText("Paused CLI")).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "Connected only" }));
+    expect(screen.queryByText("Inbox CLI")).toBeNull();
+    page.unmount();
+
+    status = "offline";
+    renderPage(runtime);
+    expect(await screen.findByText("Offline \u00b7 Test Mac")).toBeVisible();
   });
 });
 

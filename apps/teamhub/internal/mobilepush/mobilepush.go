@@ -57,6 +57,7 @@ const (
 // and VerificationAlerts.
 type Store interface {
 	GetMobilePushMessage(ctx context.Context, eventID string) (store.GetMobilePushMessageRow, error)
+	GetMobilePushFailedRun(ctx context.Context, runID string) (store.GetMobilePushFailedRunRow, error)
 	ListPushTargetsForRoom(ctx context.Context, arg store.ListPushTargetsForRoomParams) ([]store.ListPushTargetsForRoomRow, error)
 	ClearPairedPhonePushGrant(ctx context.Context, arg store.ClearPairedPhonePushGrantParams) error
 	GetBrowserTakeoverAlertRoom(ctx context.Context, runID string) (store.GetBrowserTakeoverAlertRoomRow, error)
@@ -128,13 +129,14 @@ type sendRequest struct {
 	Kind         string               `json:"kind"`
 	Handle       Handle               `json:"handle"`
 	LiveActivity *LiveActivityPayload `json:"live_activity,omitempty"`
+	Ciphertext   string               `json:"ciphertext,omitempty"`
 }
 
-// ReplyDelay is how long a reply waits before it may alert, so a Human who
-// reads it in that time is not alerted and a turn's later messages replace
-// it. RunGrace bounds how long a reply waits for a still-working Agent.
+// ReplyDelay is how long a finished reply waits before it may alert, so a
+// Human who reads it in that time is not alerted and a turn's later messages
+// replace it. RunGrace bounds how long a reply waits for a still-working Agent.
 const (
-	ReplyDelay           = 30 * time.Second
+	ReplyDelay           = 10 * time.Second
 	runRecheck           = 30 * time.Second
 	RunGrace             = 10 * time.Minute
 	maxRetryDedupEntries = 4096
@@ -169,6 +171,7 @@ type Worker struct {
 	logger                *slog.Logger
 	present               Presence
 	now                   func() time.Time
+	staticDH              StaticDH
 
 	throttleMu               sync.Mutex
 	liveActivityMinUpdateGap time.Duration
@@ -232,11 +235,18 @@ func (w *Worker) SetNotificationPreferences(prefs SubsessionPreferenceReader) *W
 	return w
 }
 
-// AddWorker registers the message/decision push job, blocked-terminal push job,
-// Live Activity push job, and their shared queue.
+// SetStaticDH installs the computer's static X25519 DH oracle used to seal
+// optional end-to-end encrypted lock-screen preview envelopes.
+func (w *Worker) SetStaticDH(dh StaticDH) {
+	w.staticDH = dh
+}
+
+// AddWorker registers the message/decision, milestone, blocked-terminal, and
+// Live Activity push jobs and their shared queue.
 func AddWorker(workers *river.Workers, queues map[string]river.QueueConfig, worker *Worker) {
 	queues[Queue] = river.QueueConfig{MaxWorkers: 2}
 	river.AddWorker(workers, worker)
+	river.AddWorker(workers, worker.MilestoneWorker())
 	river.AddWorker(workers, &TerminalBlockedWorker{parent: worker})
 	river.AddWorker(workers, &LiveActivityWorker{parent: worker})
 }
@@ -262,8 +272,12 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 		return fmt.Errorf("read pushed message: %w", err)
 	}
 	now := w.currentTime()
+	if facts.HasDecision && len(facts.DeciderActorIds) == 0 {
+		w.clearRetryDelivered(jobRoundKey)
+		return nil
+	}
 	if len(facts.DeciderActorIds) == 0 {
-		if !facts.FromAgent || facts.MessageKind != "conversation" || facts.Superseded {
+		if !facts.FromAgent || facts.MessageKind != "conversation" || facts.Continues || facts.Superseded || facts.MeetingSummaryReady {
 			w.clearRetryDelivered(jobRoundKey)
 			return nil
 		}
@@ -320,24 +334,11 @@ func (w *Worker) deliver(ctx context.Context, facts store.GetMobilePushMessageRo
 			}
 			continue
 		}
-		request := sendRequest{Grant: target.PushGrant, Kind: kind, Handle: Handle{HostID: w.hostID, RoomID: facts.RoomID, EventID: facts.EventID}}
-		status, err := w.send(ctx, target.PushServiceUrl, request)
-		switch {
-		case err != nil:
+		handle := Handle{HostID: w.hostID, RoomID: facts.RoomID, EventID: facts.EventID}
+		preview := BuildMessagePreview(facts, target, kind)
+		if err := w.deliverToTarget(ctx, target, handle, kind, preview); err != nil {
 			failed = errors.Join(failed, err)
-		case status == http.StatusGone || status == http.StatusUnauthorized:
-			if clearErr := w.dropGrant(ctx, target, status); clearErr != nil {
-				failed = errors.Join(failed, clearErr)
-			} else {
-				markDone(targetKey)
-			}
-		case status == http.StatusTooManyRequests:
-			// The phone's quota is spent; the alert is dropped, not retried.
-			markDone(targetKey)
-			w.logger.Info("mobile.push_rate_limited", "phone_id", target.ID)
-		case status >= 300:
-			failed = errors.Join(failed, fmt.Errorf("push service answered %d", status))
-		default:
+		} else {
 			markDone(targetKey)
 		}
 	}
@@ -589,6 +590,35 @@ func SanitizeHandleID(raw, fallback string) string {
 	return out
 }
 
+func (w *Worker) deliverToTarget(ctx context.Context, target store.ListPushTargetsForRoomRow, handle Handle, kind string, preview PreviewPayload) error {
+	request := sendRequest{Grant: target.PushGrant, Kind: kind, Handle: handle}
+	if len(target.PushPublicKey) > 0 && w.staticDH != nil {
+		ct, sealErr := SealPreview(w.staticDH, target.PushPublicKey, handle, kind, preview)
+		if sealErr != nil {
+			if w.logger != nil {
+				w.logger.Warn("mobile.push_preview_seal_failed", "phone_id", target.ID, "error", sealErr)
+			}
+		} else {
+			request.Ciphertext = ct
+		}
+	}
+	status, err := w.send(ctx, target.PushServiceUrl, request)
+	switch {
+	case err != nil:
+		return err
+	case status == http.StatusGone || status == http.StatusUnauthorized:
+		return w.dropGrant(ctx, target, status)
+	case status == http.StatusTooManyRequests:
+		// The phone's quota is spent; the alert is dropped, not retried.
+		w.logger.Info("mobile.push_rate_limited", "phone_id", target.ID)
+		return nil
+	case status >= 300:
+		return fmt.Errorf("push service answered %d", status)
+	default:
+		return nil
+	}
+}
+
 func (w *Worker) dropGrant(ctx context.Context, target store.ListPushTargetsForRoomRow, status int) error {
 	err := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{ID: target.ID, PushGrant: pgtype.Text{String: target.PushGrant, Valid: true}})
 	w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
@@ -596,7 +626,12 @@ func (w *Worker) dropGrant(ctx context.Context, target store.ListPushTargetsForR
 }
 
 // Classify decides which alert, if any, one phone gets for a Message using the
-// default quiet sub-session preference (off).
+// default quiet sub-session preference (off): a pending blocking decision
+// outranks a reply and bypasses per-Room mute, and non-blocking or
+// already-settled decision cards never fall through to reply alerts. A finished
+// reply alerts in the Human's direct chat with an Agent, or in a collaboration
+// Room/Thread according to the effective group mode (per-Room override falling
+// back to the phone's global push_group_mode), and only while unread.
 func Classify(facts store.GetMobilePushMessageRow, target store.ListPushTargetsForRoomRow) string {
 	return ClassifyWithPolicy(facts, target, false)
 }
@@ -614,7 +649,9 @@ func ClassifyWithPolicy(facts store.GetMobilePushMessageRow, target store.ListPu
 			return KindDecision
 		}
 		return ""
-	case !facts.FromAgent || facts.MessageKind != "conversation":
+	case facts.HasDecision:
+		return ""
+	case !facts.FromAgent || facts.MessageKind != "conversation" || facts.Continues || facts.MeetingSummaryReady:
 		return ""
 	case !target.PushReplies || target.ReadThroughRoomSeq >= facts.RoomSeq:
 		return ""
@@ -627,13 +664,36 @@ func ClassifyWithPolicy(facts store.GetMobilePushMessageRow, target store.ListPu
 		}
 	}
 	switch {
-	case facts.FromDirectAgent && facts.DirectHumanActorID == target.HumanActorID:
-		return KindMessage
-	case slices.Contains(facts.MentionedActorIds, target.HumanActorID):
-		return KindMessage
-	default:
+	case facts.DirectHumanActorID != "":
+		if facts.FromDirectAgent && facts.DirectHumanActorID == target.HumanActorID {
+			return KindMessage
+		}
 		return ""
+	default:
+		mode := effectiveGroupPushMode(target)
+		switch mode {
+		case "all":
+			return KindMessage
+		case "mentions":
+			if slices.Contains(facts.MentionedActorIds, target.HumanActorID) ||
+				slices.Contains(facts.RepliedActorIds, target.HumanActorID) {
+				return KindMessage
+			}
+			return ""
+		default:
+			return ""
+		}
 	}
+}
+
+func effectiveGroupPushMode(target store.ListPushTargetsForRoomRow) string {
+	if target.RoomPushMode != "" {
+		return target.RoomPushMode
+	}
+	if target.PushGroupMode != "" {
+		return target.PushGroupMode
+	}
+	return "mentions"
 }
 
 func (w *Worker) send(ctx context.Context, serviceURL string, request sendRequest) (int, error) {

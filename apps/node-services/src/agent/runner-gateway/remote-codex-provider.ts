@@ -34,6 +34,7 @@ import type {
   RunResult,
   RuntimeExecutionFailure,
   RuntimeSession,
+  RuntimeStopHookDecision,
 } from "../executor/provider.js";
 import {
   RuntimeExecutionError,
@@ -767,6 +768,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                 ? request.attempt
                 : 0;
             const stopHookActive = request.stop_hook_active === true;
+            const backgroundWait = request.background_wait === true;
             const runtime =
               typeof request.runtime === "string" ? request.runtime : undefined;
             void stopHook(
@@ -780,10 +782,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
                 ...(request.truncated_partial_reply === true
                   ? { truncatedPartialReply: true as const }
                   : {}),
+                ...(backgroundWait ? { backgroundWait: true } : {}),
               },
               signal ?? this.#closed.signal,
             )
-              .catch((error: unknown): { readonly action: "allow" } => {
+              .catch((error: unknown): RuntimeStopHookDecision => {
                 this.#logger?.log("warn", "runtime_hook.stop_failed", {
                   ...(executionRunRef
                     ? { execution_run_ref: executionRunRef }
@@ -812,7 +815,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
                             }
                           : {}),
                       }
-                    : { action: "allow" },
+                    : {
+                        action: "allow",
+                        ...(decision.replyConfirmed
+                          ? { reply_confirmed: true }
+                          : {}),
+                      },
                   signal ?? this.#closed.signal,
                 ),
               )

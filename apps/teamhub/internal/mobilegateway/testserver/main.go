@@ -161,6 +161,10 @@ func (m *memPushStore) ListBrowserTakeoverRuns(context.Context, store.ListBrowse
 	return nil, nil
 }
 
+func (m *memPushStore) GetMobilePushFailedRun(context.Context, string) (store.GetMobilePushFailedRunRow, error) {
+	return store.GetMobilePushFailedRunRow{}, nil
+}
+
 func handler(pushStore *memPushStore, relays []mobilegateway.Relay) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v0/me", func(w http.ResponseWriter, r *http.Request) {

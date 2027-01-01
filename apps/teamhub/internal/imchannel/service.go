@@ -180,6 +180,7 @@ type Binding struct {
 	Enabled                  bool
 	DisplayLabel             string
 	BotUsername              string
+	LinkedAccountID          string
 	RemoteUserID             string
 	RemoteDisplayName        string
 	PairingActive            bool
@@ -1406,6 +1407,7 @@ func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 	fingerprint := stringField(cfg, "fingerprint")
 	label := stringField(cfg, "display_label")
 	botUsername := stringField(cfg, "bot_username")
+	linkedAccount := stringField(cfg, "bot_id")
 	remoteDisplayName := stringField(cfg, "remote_display_name")
 	remoteUser := stringField(cfg, "remote_user_id")
 	region := ""
@@ -1429,6 +1431,7 @@ func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 		Enabled:                  row.Enabled,
 		DisplayLabel:             label,
 		BotUsername:              botUsername,
+		LinkedAccountID:          linkedAccount,
 		RemoteUserID:             remoteUser,
 		RemoteDisplayName:        remoteDisplayName,
 		PairingActive:            pairingActive,

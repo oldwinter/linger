@@ -151,10 +151,12 @@ export interface RuntimeStopHookEvent {
   readonly stopHookActive: boolean;
   readonly canDraftRoomReply?: true;
   readonly truncatedPartialReply?: true;
+  /** Read-only probe before waiting on lingering background shell commands. */
+  readonly backgroundWait?: boolean;
 }
 
 export type RuntimeStopHookDecision =
-  | { readonly action: "allow" }
+  | { readonly action: "allow"; readonly replyConfirmed?: boolean }
   | {
       readonly action: "block";
       readonly reason: string;

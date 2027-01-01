@@ -76,6 +76,7 @@ export interface VoiceModeControlsProps {
   policy: TeamHubVoiceMediaPolicy | undefined;
   /** True on Slim Desktop builds when optional-voice is installable on demand. */
   slimVoicePackInstallable?: boolean;
+  onVoiceModeStart?: () => void;
 }
 
 let voiceModeControlsRendererForTest:
@@ -311,6 +312,7 @@ function VoiceModeControlsImpl(props: VoiceModeControlsProps) {
   };
   const begin = (next: VoiceModeModes) => {
     if (!voice) return;
+    props.onVoiceModeStart?.();
     setStarting(true);
     setStartError(undefined);
     void voice

@@ -73,7 +73,10 @@ import {
   externalConnectionsQueryOptions,
 } from "./connected-apps-queries";
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
-import { pluginConnectorRows } from "./plugin-connectors";
+import {
+  pluginConnectorRows,
+  type PluginConnectorRow,
+} from "./plugin-connectors";
 import { connectorMessages as m } from "./connectors.messages";
 import {
   googleDirectOAuthQueryOptions,
@@ -297,7 +300,7 @@ export function ConnectedAppsPage() {
     .filter(
       (row) =>
         !hasSearch ||
-        row.connector.name.toLowerCase().includes(normalizedQuery) ||
+        row.name.toLowerCase().includes(normalizedQuery) ||
         row.plugin.name.toLowerCase().includes(normalizedQuery) ||
         row.computer.display_name.toLowerCase().includes(normalizedQuery),
     );
@@ -704,7 +707,7 @@ export function ConnectedAppsPage() {
                   {visiblePluginConnectors.map((row) => (
                     <PluginConnectorCard
                       row={row}
-                      key={`${row.computer.computer_id}:${row.plugin.id}:${row.connector.id}`}
+                      key={`${row.computer.computer_id}:${row.plugin.id}:${row.id}`}
                       tenantId={activeTenantId}
                     />
                   ))}
@@ -1022,17 +1025,11 @@ function PluginConnectorCard({
   row,
   tenantId,
 }: {
-  row: ReturnType<typeof pluginConnectorRows>[number];
+  row: PluginConnectorRow;
   tenantId: string;
 }) {
   const t = useT();
-  const {
-    computer,
-    connector,
-    plugin,
-    connected: ready,
-    statusText: statusLabel,
-  } = row;
+  const { computer, name, plugin, connected, statusText } = row;
   const manageUrl = `/t/${tenantId}/settings/plugins?computer=${encodeURIComponent(
     computer.computer_id,
   )}`;
@@ -1040,35 +1037,41 @@ function PluginConnectorCard({
   return (
     <article className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl px-4 py-3 transition-colors duration-150 hover:bg-accent motion-reduce:transition-none">
       <Link
-        aria-label={connector.name}
+        aria-label={name}
         className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         to={manageUrl}
       >
         <span className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-muted/30 text-foreground">
-          <PluginLogo active={ready} iconSvg={plugin.icon_svg} size={22} />
+          <PluginLogo
+            active={connected !== false}
+            iconSvg={plugin.icon_svg}
+            size={22}
+          />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">
-            {connector.name}
+            {name}
           </span>
           <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-            <span
-              aria-hidden
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                ready
-                  ? "bg-[var(--app-status-success-text)]"
-                  : "bg-[var(--app-status-warning-text)]",
-              )}
-            />
-            <span className="truncate" title={statusLabel}>
-              {statusLabel}
+            {connected === undefined ? null : (
+              <span
+                aria-hidden
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  connected
+                    ? "bg-[var(--app-status-success-text)]"
+                    : "bg-[var(--app-status-warning-text)]",
+                )}
+              />
+            )}
+            <span className="truncate" title={statusText}>
+              {statusText}
             </span>
           </span>
         </span>
       </Link>
       <Link
-        aria-label={t(m.manageApp, { app: connector.name })}
+        aria-label={t(m.manageApp, { app: name })}
         className="inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         to={manageUrl}
       >

@@ -105,6 +105,7 @@ function createFullWindowsArchiveStage(options?: {
     "d3dcompiler_47.dll": "DLL-official-d3dcompiler-bytes",
     "v8_context_snapshot.bin": "V8-official-snapshot-bytes",
     "resources/app.asar": "ASAR-official-bundle-0.18.0",
+    "resources/launcher/LingerX.exe": "MZ-official-launcher-0.18.0",
     "resources/computer/linger-computer-daemon.exe":
       "MZ-official-daemon-helper-0.18.0",
     ...(options?.includeUnpacked
@@ -662,14 +663,18 @@ describe("Issue #3222: Win11 updater cryptographic ZIP-to-Tree binding & hardeni
       const applyGo = readFileSync(applyGoPath, "utf8");
       expect(applyGo).toContain('RetainedArchiveFileName = "archive.zip"');
       expect(applyGo).toContain("cleanupWrapperDir(");
-      const rename2Idx = applyGo.indexOf(
-        "renameWithRetry(ctx, deps.renameFn, validated.stagedDir, validated.installDir",
+      const relaunchIdx = applyGo.indexOf(
+        "relaunchOrRollback(ctx, validated, deps, logger",
       );
       const cleanupCallIdx = applyGo.indexOf(
-        "cleanupWrapperDir(ctx, validated.wrapperDir",
+        "cleanupAfterApply(ctx, validated, launcherSync, deps, logger)",
       );
-      expect(rename2Idx).toBeGreaterThan(-1);
-      expect(cleanupCallIdx).toBeGreaterThan(rename2Idx);
+      expect(relaunchIdx).toBeGreaterThan(-1);
+      expect(cleanupCallIdx).toBeGreaterThan(relaunchIdx);
+      expect(applyGo).toContain(
+        "renameWithRetry(ctx, deps.renameFn, validated.stagedDir, targetAppDir",
+      );
+      expect(applyGo).toContain("cleanupWrapperDir(ctx, validated.wrapperDir");
       expect(applyGo).toContain("FILE_ATTRIBUTE_REPARSE_POINT");
       expect(applyGo).not.toContain("os.RemoveAll(");
 

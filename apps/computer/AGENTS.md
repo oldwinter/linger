@@ -492,16 +492,33 @@
   owned-process cleanup) and `apps/teamhub-cli`'s secondary `validate-private-path`
   fallback when `LINGER_COMPUTER_DAEMON` is configured; its Windows-only
   `apply-windows-update <config-json>`
-  subcommand (`internal/platform/winupdate`) serves Desktop background
-  self-updates by moving its cwd to the config file's folder (Windows
-  refuses to rename a directory that is any process's cwd), waiting for the
-  exiting Desktop PID, preserving
-  `Uninstall Linger.exe` and `resources\stops-services`, swapping `installDir`
-  atomically with bounded retries and rollback, logging Windows Restart
-  Manager (`RmGetList`) lock holders on metadata or rename failures, updating
-  HKCU `DisplayVersion` when `InstallLocation` matches, removing the empty
-  `.Linger-update-*` wrapper, and relaunching `Linger.exe` detached with that
-  same folder as its cwd; nothing else calls either.
+  subcommand (`internal/platform/winupdate`: platform-neutral `layout.go`,
+  Windows orchestration `apply_windows.go`, and Windows filesystem/reparse/registry
+  helpers `fs_windows.go`) serves Desktop background self-updates by moving its
+  cwd to the config file's folder (Windows refuses to rename a directory that is
+  any process's cwd), waiting for the exiting Desktop PID, running bounded-parallel
+  full-tree `ComputeStagedTreeSHA256` verification immediately before promotion
+  when `stagedTreeSha256` is supplied, promoting `stagedDir`
+  into `$INSTDIR\app-<version>` without renaming `installDir` as a whole,
+  atomically advancing `$INSTDIR\current.json`, syncing the zero-lock outer thin
+  launcher (`cmd/linger-win-launcher`, compiled as `resources\launcher\Linger.exe`
+  and copied to `$INSTDIR\Linger.exe`; skipping legacy flat file sweeps unless
+  outer `Linger.exe` is positively confirmed to match the active thin launcher
+  SHA-256), preserving `Uninstall Linger.exe` + `resources\stops-services` +
+  `resources\app\dist\installer\installer.js` compat markers, logging Windows
+  Restart Manager (`RmGetList`) lock holders and writing structured
+  `update-apply-result.json` failure receipts outside `installDir` on failure,
+  updating HKCU `DisplayVersion` when `InstallLocation` matches, sweeping
+  unlocked legacy flat files best-effort once the outer launcher is confirmed
+  replaced, removing the empty `.Linger-update-*` wrapper, retained signed
+  archive, and prior failure receipt on success, and relaunching
+  `app-<version>\Linger.exe` detached with that same folder as its cwd. `cmd/linger-win-launcher` is a
+  pure-Go `-H=windowsgui` thin launcher that resolves `$INSTDIR\current.json`
+  (with highest-SemVer `app-*` fallback), launches `app-<version>\Linger.exe`
+  with `cwd` outside `installDir` and exits immediately on GUI launches (holding
+  zero lock on `$INSTDIR\Linger.exe`), and forwards `--quit` /
+  `ELECTRON_RUN_AS_NODE=1` synchronously for NSIS and legacy uninstaller
+  compatibility; nothing else calls either.
 - Chrome invokes `linger-computer-daemon native-messaging` (or the sibling
   `linger-computer native-messaging` launcher) as the Native Messaging host
   `com.heylinger.computer`. Each running Daemon registers its control socket
@@ -762,11 +779,26 @@
   and adaptive 30/5 FPS per stream; `pauseGate` remains wired in
   `window_share_darwin.go` for mixed-version compatibility),
   and report active apps and stop commands to the Desktop purple tray indicator
-  (`apps/desktop/src/main/tray.ts`, `tray-icon.ts`, `tray-menu.ts`). The same
-  helper binary also exposes a ScreenCaptureKit-free `--query-daemon` JSON-line
-  mode used by `internal/linger/localtools/cua_mac_query_darwin.go` (mirrored in
-  embedded `mac_cg_query_darwin.swift` for unbundled developer runs, with
-  automatic fallback to `/usr/bin/osascript`).
+  (`apps/desktop/src/main/tray.ts`, `tray-icon.ts`, `tray-menu.ts`). To avoid
+  leaving the macOS screen-sharing indicator and PiP card pinned during idle
+  waits, an Operation releases its tray badge and `stop_task` stream without
+  cancelling the Operation or closing the shared helper both immediately upon
+  entering `waiting_background` (`OperationSpec.OnBackgroundWaiting` ->
+  `Manager.ReleaseOperationComputerUse`) and after 90 seconds of CUA inactivity
+  (`defaultCuaOverlayIdleTimeout`, suppressed while any CUA call is in flight
+  or user-paused, and cleaned up under `cuaOverlayMu` on `op.close()`); later
+  CUA calls on the same Operation re-watch cleanly. For Antigravity/ACP
+  `waiting_background`, `Stop(fullyIdle: true)` skips `waitForTools()` for
+  dropped ACP tool updates, `IsDaemon: true` commands do not hold background
+  wait (still running normal Stop hooks and skipping `park()` while children
+  remain), and shell-only open commands on clean stops probe TeamHub read-only
+  (`background_wait: true`, `stop_hook_active: true`) to settle immediately
+  when a visible final Room reply is confirmed while keeping unreplied,
+  `--continuing`, steered, AlterEgo Task, and orchestration-tool waits intact.
+  The same helper binary also exposes a ScreenCaptureKit-free `--query-daemon`
+  JSON-line mode used by `internal/linger/localtools/cua_mac_query_darwin.go`
+  (mirrored in embedded `mac_cg_query_darwin.swift` for unbundled developer
+  runs, with automatic fallback to `/usr/bin/osascript`).
 - `LINGER_COMPUTER_UI_FEATURES` (parsed exclusively in
   `internal/computerconfig/ui_features.go` and forwarded as canonical JSON
   booleans to `extensions/pi-mcp.mjs` and its sibling modules

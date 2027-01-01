@@ -1,9 +1,10 @@
 import { constants as fsConstants } from "node:fs";
-import { copyFile, lstat, mkdir } from "node:fs/promises";
+import { copyFile, lstat, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 
 import {
   STAGED_PREFIX,
+  normalizeCleanupPath,
   stagedWindowsArchivePath,
   verifySignedManifestForStagedUpdate,
   verifyStagedWindowsArchiveTree,
@@ -18,6 +19,10 @@ import {
   renameSwapEntry,
   sha256DigestsEqual,
 } from "./updater-staged-bundle.js";
+import {
+  computeWindowsStagedCriticalSha256,
+  computeWindowsStagedDigests,
+} from "./windows-staged-digest.js";
 
 function isExdev(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === "EXDEV";
@@ -101,6 +106,14 @@ export async function verifyStagedWindowsArchiveBeforeApply(options: {
       "Staged Windows app executable does not match its verified checksum",
     );
   }
+  if (
+    staged.launcherSha256 !== undefined &&
+    !sha256DigestsEqual(verified.launcherSha256, staged.launcherSha256)
+  ) {
+    throw new UpdateVerificationError(
+      "Staged Windows thin launcher does not match its verified checksum",
+    );
+  }
   if (!sha256DigestsEqual(verified.appAsarSha256, staged.appAsarSha256)) {
     throw new UpdateVerificationError(
       "Staged Windows app archive does not match its verified checksum",
@@ -120,6 +133,16 @@ export async function verifyStagedWindowsArchiveBeforeApply(options: {
       "Staged Windows unpacked resources do not match their verified checksum",
     );
   }
+  if (staged.criticalSha256 !== undefined) {
+    const currentCritical = await computeWindowsStagedCriticalSha256(
+      staged.path,
+    );
+    if (!sha256DigestsEqual(currentCritical, staged.criticalSha256)) {
+      throw new UpdateVerificationError(
+        "Staged Windows critical boot files do not match their verified checksum",
+      );
+    }
+  }
   await options.verifyWindowsAppSignature(staged.path);
   return verified;
 }
@@ -127,7 +150,9 @@ export async function verifyStagedWindowsArchiveBeforeApply(options: {
 /**
  * Unpacks a Windows portable ZIP beside `installDir`, retaining the verified
  * `archive.zip` inside `.LingerX-update-<version>` and validating full
- * ZIP-to-tree bijection and Authenticode signature parity before returning.
+ * ZIP-to-tree bijection, parallel tree/critical digests, and Authenticode
+ * signature parity (covering `LingerX.exe`, `resources/launcher/LingerX.exe`,
+ * and `resources/computer/linger-computer-daemon.exe`) before returning.
  */
 export async function stageWindowsArchiveUpdate(options: {
   readonly archive: string;
@@ -135,6 +160,7 @@ export async function stageWindowsArchiveUpdate(options: {
   readonly pkg: UpdatePackage;
   readonly installDir: string;
   readonly platform: string;
+  readonly keepSourceArchive?: boolean;
   readonly trackPath: (target: string) => void;
   readonly discardStage: (stagedDir: string) => Promise<void>;
   readonly extractArchive: (archive: string, appDir: string) => Promise<void>;
@@ -143,6 +169,8 @@ export async function stageWindowsArchiveUpdate(options: {
   {
     readonly path: string;
     readonly archivePath: string;
+    readonly treeSha256: string;
+    readonly criticalSha256: string;
   } & VerifiedStagedWindowsApp
 > {
   const { archive, version, pkg, installDir, platform } = options;
@@ -155,8 +183,19 @@ export async function stageWindowsArchiveUpdate(options: {
   }
   const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
   options.trackPath(stagedParent);
-  await options.discardStage(stagedParent);
-  await mkdir(stagedParent, { recursive: true, mode: 0o700 });
+  const app = path.join(stagedParent, "Linger");
+  const retainedArchive = stagedWindowsArchivePath(app);
+  const sameAsRetained =
+    normalizeCleanupPath(platform, archive) ===
+    normalizeCleanupPath(platform, retainedArchive);
+  if (sameAsRetained) {
+    // Re-extracting from a retained archive already inside stagedParent:
+    // remove only the prior extracted app folder while preserving archive.zip.
+    await options.discardStage(app);
+  } else {
+    await options.discardStage(stagedParent);
+    await mkdir(stagedParent, { recursive: true, mode: 0o700 });
+  }
   try {
     const stagedInfo = await lstat(stagedParent);
     if (stagedInfo.isSymbolicLink() || !stagedInfo.isDirectory()) {
@@ -164,15 +203,19 @@ export async function stageWindowsArchiveUpdate(options: {
         "Staged Windows update wrapper directory is missing or a symbolic link",
       );
     }
-    const app = path.join(stagedParent, "Linger");
-    const retainedArchive = stagedWindowsArchivePath(app);
-    try {
-      await renameSwapEntry(archive, retainedArchive, {
-        platform: fsRetryPlatform(platform),
-      });
-    } catch (error) {
-      if (!isExdev(error)) throw error;
-      await copyFile(archive, retainedArchive, fsConstants.COPYFILE_EXCL);
+    if (!sameAsRetained) {
+      if (options.keepSourceArchive) {
+        await copyFile(archive, retainedArchive, fsConstants.COPYFILE_EXCL);
+      } else {
+        try {
+          await renameSwapEntry(archive, retainedArchive, {
+            platform: fsRetryPlatform(platform),
+          });
+        } catch (error) {
+          if (!isExdev(error)) throw error;
+          await copyFile(archive, retainedArchive, fsConstants.COPYFILE_EXCL);
+        }
+      }
     }
     await options.extractArchive(retainedArchive, app);
     const verified = await verifyStagedWindowsArchiveTree({
@@ -183,12 +226,25 @@ export async function stageWindowsArchiveUpdate(options: {
       pkg,
       platform,
     });
+    const digests = await computeWindowsStagedDigests(app);
     await options.verifyWindowsAppSignature(app);
-    return { path: app, archivePath: retainedArchive, ...verified };
+    return {
+      path: app,
+      archivePath: retainedArchive,
+      treeSha256: digests.treeSha256,
+      criticalSha256: digests.criticalSha256,
+      ...verified,
+    };
   } catch (error) {
-    await options.discardStage(stagedParent);
+    if (sameAsRetained) {
+      await rm(app, { recursive: true, force: true }).catch(() => undefined);
+    } else {
+      await options.discardStage(stagedParent);
+    }
     throw error instanceof UpdateError
       ? error
-      : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
+      : new UpdateError(`Couldn't unpack the update: ${String(error)}`, {
+          cause: error,
+        });
   }
 }

@@ -1246,10 +1246,7 @@ export async function deliverDocument(
   const downloaded = await ctx.teamHub.downloadDocument(
     runner.bindingId,
     documentId,
-    Math.min(
-      MAX_OUTBOUND_DOCUMENT_BYTES,
-      runner.adapter.capabilities.maxMediaBytes ?? Infinity,
-    ),
+    MAX_OUTBOUND_DOCUMENT_BYTES,
     runner.signal,
   );
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {

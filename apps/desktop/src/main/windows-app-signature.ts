@@ -187,6 +187,7 @@ async function resolveWindowsSignatureTargets(
     }
     const resourcesDir = path.join(stagedTarget, "resources");
     const computerDir = path.join(resourcesDir, "computer");
+    const launcherDir = path.join(resourcesDir, "launcher");
     const resourcesInfo = await fsOps
       .lstat(resourcesDir)
       .catch(() => undefined);
@@ -241,11 +242,41 @@ async function resolveWindowsSignatureTargets(
         );
       }
     }
+    const launcherDirInfo = await fsOps
+      .lstat(launcherDir)
+      .catch(() => undefined);
+    if (
+      !launcherDirInfo ||
+      launcherDirInfo.isSymbolicLink() ||
+      !launcherDirInfo.isDirectory()
+    ) {
+      throw new UpdateVerificationError(
+        "Staged Windows launcher directory is missing or invalid",
+      );
+    }
+    let launcherDirReal = path.resolve(launcherDir);
+    if (process.platform === "win32") {
+      try {
+        launcherDirReal = await assertCanonicalChildPath(
+          launcherDir,
+          resourcesReal,
+          fsOps,
+          "Staged Windows launcher directory is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows launcher directory is missing or invalid",
+        );
+      }
+    }
     const exePath = path.join(stagedTarget, "LingerX.exe");
     const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
-    const [exeInfo, helperInfo] = await Promise.all([
+    const launcherPath = path.join(launcherDir, "LingerX.exe");
+    const [exeInfo, helperInfo, launcherInfo] = await Promise.all([
       fsOps.lstat(exePath).catch(() => undefined),
       fsOps.lstat(helperPath).catch(() => undefined),
+      fsOps.lstat(launcherPath).catch(() => undefined),
     ]);
     if (!exeInfo || exeInfo.isSymbolicLink() || !exeInfo.isFile()) {
       throw new UpdateVerificationError(
@@ -265,6 +296,20 @@ async function resolveWindowsSignatureTargets(
     if (helperInfo.nlink !== 1) {
       throw new UpdateVerificationError(
         "Staged Windows update helper must not be hard-linked",
+      );
+    }
+    if (
+      !launcherInfo ||
+      launcherInfo.isSymbolicLink() ||
+      !launcherInfo.isFile()
+    ) {
+      throw new UpdateVerificationError(
+        "Staged Windows thin launcher is missing or invalid",
+      );
+    }
+    if (launcherInfo.nlink !== 1) {
+      throw new UpdateVerificationError(
+        "Staged Windows thin launcher must not be hard-linked",
       );
     }
     if (process.platform === "win32") {
@@ -294,9 +339,23 @@ async function resolveWindowsSignatureTargets(
           "Staged Windows update helper is missing or invalid",
         );
       }
+      try {
+        await assertCanonicalChildPath(
+          launcherPath,
+          launcherDirReal,
+          fsOps,
+          "Staged Windows thin launcher is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows thin launcher is missing or invalid",
+        );
+      }
     }
     return [
       { label: "LingerX.exe", path: exePath },
+      { label: "resources/launcher/LingerX.exe", path: launcherPath },
       { label: "update helper", path: helperPath },
     ];
   }

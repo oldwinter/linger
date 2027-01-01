@@ -6,8 +6,6 @@ import {
   isWindowsShellDialect,
   type ShellDialect,
 } from "./environment-knowledge.js";
-import { webSearchProvidersLine } from "./connected-apps.js";
-import { renderConnectedAppContextSources } from "./personal-context-method.js";
 import { PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL } from "./personal-knowledge-policy.js";
 import type { SplitInstructions } from "./prefix-boundary.js";
 import { serializePromptData } from "./prompt-data.js";
@@ -85,7 +83,7 @@ const STATIC_ENVIRONMENT = (
 Files: ./playground/<room-id>/ (Task outputs read-only: ./playground/<task-id>/). ${
     isWindowsShellDialect(shellDialect)
       ? "Junctions: Get-ChildItem -LiteralPath './playground/<scope>/'. Packages: ./agent (npm --prefix ./agent, uv --directory ./agent; python/py -3); no global installs without consent."
-      : "Symlinks: find -L or trailing /. Packages: ./agent (npm --prefix ./agent, uv --directory ./agent); no global installs without consent."
+      : "Symlinks: trailing / (or ls) or scoped find -L ./playground/<scope> -maxdepth ... (never home/drive roots). Packages: ./agent (npm --prefix ./agent, uv --directory ./agent); no global installs without consent."
   }
 ${STATIC_COMMANDS(connectedApps, shellDialect)}${connectedApps ? `\n- ${CONNECTABLE_APPS_STATIC}` : ""}`;
 
@@ -135,26 +133,7 @@ const currentContext = (input: MetaInstructionsInput): string => {
   const where = `## Current context
 Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Files: ./playground/${input.roomId}/.`;
   const channelNote = minimalExternalChannelNote(input.roomChannel);
-  const hasFeishuMail = input.connectableAppKeys.includes("feishu_mail");
-  const connectable =
-    input.connectableAppKeys.length > 0
-      ? input.connectedApps
-        ? ` Connectable apps: ${input.connectableAppKeys.join(", ")}${hasFeishuMail ? " (use teamhub feishu-mail, never lark-cli mail directly)" : ""}.`
-        : ` Connectable apps: ${input.connectableAppKeys.join(", ")} (run teamhub apps connect <app-key> for an auth card instead of asking for credentials or using the browser; read public pages via teamhub web or browser${hasFeishuMail ? "; use teamhub feishu-mail, never lark-cli mail directly" : ""}).`
-      : "";
-  const apps = input.connectedApps
-    ? `- Connected apps at Run start: ${input.connectedAppKeys.length > 0 ? input.connectedAppKeys.join(", ") : "none"}.${connectable}`
-    : input.connectableAppKeys.length > 0
-      ? `- Connected apps: none.${connectable}`
-      : "";
-  const sources = renderConnectedAppContextSources(
-    input.connectedApps,
-    input.connectedAppKeys,
-  );
-  const webSearch = webSearchProvidersLine(input.webSearchKeyBackends);
-  return [where, channelNote, apps, sources, webSearch]
-    .filter(Boolean)
-    .join("\n\n");
+  return [where, channelNote].filter(Boolean).join("\n\n");
 };
 
 /** Minimal Room Meta recipe for 16K-class context windows. */

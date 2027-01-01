@@ -15,6 +15,9 @@ import {
   type MaintenanceEvent,
   type MaintenanceTrigger,
   type NotificationContextInput,
+  type PrepareInputContext,
+  type PrepareMaintenanceInput,
+  type RunInputDiscardedEvent,
   type RunStopHookDecision,
   type RunStopHookInput,
   type RunTerminalEvent,
@@ -80,12 +83,14 @@ export const assertValidFeatureCatalog = (
       "contributeContextInstructions",
       "contributeNotificationContext",
       "prepareInput",
+      "onRunInputDiscarded",
       "afterInboxInputAccepted",
       "onRunTerminal",
       "onRunEvent",
       "onRunBeforeStop",
       "configureCompaction",
       "decideMaintenance",
+      "prepareMaintenance",
       "onMaintenance",
       "onSessionCleared",
       "onTimer",
@@ -405,7 +410,8 @@ export interface ComposedContextFeatures {
   /** Ordered notification-context contributions. */
   notificationContext(input: NotificationContextInput): readonly string[];
   /** Ordered per-message input contributions merged into the original. */
-  prepareInput(message: Message): Message;
+  prepareInput(message: Message, context?: PrepareInputContext): Message;
+  onRunInputDiscarded(event: RunInputDiscardedEvent): void;
   /**
    * Bind Context sources in declared order. On failure or abort every
    * already-bound source stops in reverse order exactly once.
@@ -429,6 +435,11 @@ export interface ComposedContextFeatures {
    * handler is isolated and counts as no decision.
    */
   decideMaintenance(trigger: MaintenanceTrigger): MaintenanceAction | null;
+  /**
+   * Runs `prepareMaintenance` handlers in declared order before executing a
+   * maintenance action. Propagates thrown errors so the action aborts.
+   */
+  prepareMaintenance(input: PrepareMaintenanceInput): Promise<void>;
   onMaintenance(event: MaintenanceEvent): void;
   onSessionCleared(): void;
   onTimer(name: string): void;
@@ -558,15 +569,27 @@ export const composeContextFeatures = (input: {
         ({ handler }) => handler(boundContext, notificationInput),
       );
     },
-    prepareInput(message) {
+    prepareInput(message, context) {
       let current = message;
       // Pure contributions all read the same original message; the merged
       // result applies them afterwards in declared order.
       for (const { handler } of orderedHandlers(bound, "prepareInput")) {
-        const contribution = handler(boundContext, message);
+        const contribution = handler(boundContext, message, context);
         if (contribution?.text) current = merge(current, contribution);
       }
       return current;
+    },
+    onRunInputDiscarded(event) {
+      for (const { feature, handler } of orderedHandlers(
+        bound,
+        "onRunInputDiscarded",
+      )) {
+        try {
+          handler(boundContext, event);
+        } catch (error) {
+          isolated("feature.run_input_discarded_failed")(feature, error);
+        }
+      }
     },
     async bindSources(bindInput) {
       // One-shot install: with per-instance source ownership there is no
@@ -705,6 +728,12 @@ export const composeContextFeatures = (input: {
         }
       }
       return null;
+    },
+    async prepareMaintenance(prepareInput) {
+      for (const { handler } of orderedHandlers(bound, "prepareMaintenance")) {
+        prepareInput.signal.throwIfAborted();
+        await handler(boundContext, prepareInput);
+      }
     },
     onMaintenance(event) {
       for (const { feature, handler } of orderedHandlers(

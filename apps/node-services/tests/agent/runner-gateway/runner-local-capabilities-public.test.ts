@@ -829,6 +829,7 @@ describe("RunnerGateway", () => {
       const capabilities = new RunnerLocalCapabilities(
         { createId: () => "cmd-id" } as unknown as RunnerGatewayContext,
         {
+          contextViewContent: () => undefined,
           connections: () =>
             ({
               getConnection: () => fakeConnection,

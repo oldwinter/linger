@@ -162,6 +162,9 @@ func (b *APNsBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 		if msg.Level != "" {
 			aps["interruption-level"] = msg.Level
 		}
+		if msg.MutableContent {
+			aps["mutable-content"] = 1
+		}
 		payload, err = json.Marshal(map[string]any{
 			"aps":  aps,
 			"data": msg.Data,

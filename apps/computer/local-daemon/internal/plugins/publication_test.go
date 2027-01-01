@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -139,6 +140,80 @@ func TestPairingViewWireLimits(t *testing.T) {
 	}
 }
 
+func TestPackageCheckStopsWhenCanceled(t *testing.T) {
+	root := t.TempDir()
+	writePublicationFile(t, filepath.Join(root, filepath.FromSlash(dependencies), "index.js"), "code")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	spec := Spec{sourcePath: root}
+	if err := spec.verifyPackage(ctx, Spec{}, packageCheck{}, false); !errors.Is(err, context.Canceled) || spec.fingerprint != "" {
+		t.Fatalf("canceled check returned %v and fingerprint %q", err, spec.fingerprint)
+	}
+}
+
+// countdownContext is canceled after a number of Err calls, so a test can stop
+// a scan at every point where it looks for a cancellation.
+type countdownContext struct {
+	context.Context
+	left int
+}
+
+func (c *countdownContext) Err() error {
+	if c.left == 0 {
+		return context.Canceled
+	}
+	c.left--
+	return nil
+}
+
+func TestCanceledScanKeepsOnlyFinishedChecks(t *testing.T) {
+	root := t.TempDir()
+	opts := Options{StateDirectory: filepath.Join(root, "state"), PluginsDirectory: filepath.Join(root, "plugins"), DisableACP: true}
+	for _, id := range []string{"alpha", "beta"} {
+		writePublicationFile(t, filepath.Join(opts.PluginsDirectory, id, "manifest.json"), fmt.Sprintf(`{"id":%q,"name":"Test","connectors":[{"id":"notes","name":"Notes","transport":"stdio","command":"missing"}]}`, id))
+		writePublicationFile(t, filepath.Join(opts.PluginsDirectory, id, filepath.FromSlash(dependencies), "index.js"), "code")
+	}
+	if err := NewManager(opts).writeStore(storedState{Plugins: map[string]storedPluginEntry{
+		"alpha": {Enabled: new(true), Env: map[string]string{"TOKEN": "test"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	lookup := accessVault
+	defer func() { accessVault = lookup }()
+	accessVault = func(string, string) ([]byte, error) {
+		t.Error("a canceled scan opened the vault")
+		return nil, context.Canceled
+	}
+	partial := false
+	for calls := 0; ; calls++ {
+		ctx := &countdownContext{t.Context(), calls}
+		specs, err := scanLocalManifests(ctx, opts.PluginsDirectory, "", nil, nil, storeVerifyPolicy{})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		for _, spec := range specs {
+			if spec.unverified {
+				t.Fatalf("a cancellation after %d checks rejected %s", calls, spec.ID)
+			}
+		}
+		_ = os.Remove(filepath.Join(opts.StateDirectory, checksFileName))
+		m := NewManager(opts)
+		// Discovery looks once before it starts the scan.
+		snapshot := m.StartupSnapshot(&countdownContext{t.Context(), calls + 1})
+		if saved := m.readChecks(); snapshot.PluginInventory != nil || len(saved) != len(specs) {
+			t.Fatalf("a cancellation after %d checks saved %d of %d finished checks", calls, len(saved), len(specs))
+		}
+		m.Close()
+		partial = partial || len(specs) == 1
+	}
+	if !partial {
+		t.Fatal("no cancellation fell between the packages")
+	}
+}
+
 func TestSkillPublicationChecksStagedBytesBeforeAliasing(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "skills", "notes")
@@ -146,7 +221,7 @@ func TestSkillPublicationChecksStagedBytesBeforeAliasing(t *testing.T) {
 	const doc = "---\nname: notes\ndescription: Notes\n---\nOriginal"
 	writePublicationFile(t, file, doc)
 	spec := Spec{sourcePath: root, Skills: discoverPluginSkills(root)}
-	if err := spec.verifyPackage(Spec{}, packageCheck{}, false); err != nil {
+	if err := spec.verifyPackage(t.Context(), Spec{}, packageCheck{}, false); err != nil {
 		t.Fatal(err)
 	}
 	writePublicationFile(t, file, doc+" changed")

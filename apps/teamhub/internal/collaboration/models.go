@@ -226,6 +226,10 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 		archivedAt := row.ArchivedAt.Time
 		model.ArchivedAt = &archivedAt
 	}
+	if row.PushMode.Valid && row.PushMode.String != "" {
+		pushMode := httpapi.RoomPushMode(row.PushMode.String)
+		model.PushMode = &pushMode
+	}
 	if previewLen := min(len(row.MemberPreviewIds), len(row.MemberPreviewKinds), len(row.MemberPreviewNames)); previewLen > 0 {
 		preview := make([]httpapi.ActorRef, 0, previewLen)
 		for index := range previewLen {

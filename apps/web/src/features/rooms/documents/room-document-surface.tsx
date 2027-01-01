@@ -10,7 +10,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import { useParams } from "react-router";
+import { useNavigate, useParams } from "react-router";
 
 import { Spinner } from "@/components/ui/spinner";
 import { DocumentTableOfContents } from "@/components/document-table-of-contents";
@@ -19,11 +19,25 @@ import "./room-document-blocknote.css";
 import { useLinkedDocumentScroll } from "./room-document-scroll";
 import { useSidebarWidth } from "@/components/ui/use-sidebar-width";
 import { DocumentDeleteDialog } from "@/features/library/document-delete-dialog";
-import { documentLogicalTitle } from "@/features/library/document-display-name";
+import {
+  documentFileName,
+  documentLogicalTitle,
+} from "@/features/library/document-display-name";
+import {
+  canRenameDocument,
+  useDocumentRename,
+} from "@/features/library/use-document-rename";
 import { useRecordRecentDocument } from "@/features/library/use-recent-documents";
+import { selectArtifactRenderer } from "@/features/rooms/files/artifact-renderer-policy";
+import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
+import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
+import { desktopArtifactPreview } from "@/features/rooms/files/native-artifact-preview";
 import { useWikiDocumentLinks } from "@/features/wiki/wiki-document-links";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubDocument,
+  TeamHubDocumentVersion,
+} from "@/features/teamhub/teamhub-types";
 import { libraryMessages } from "@/features/library/library.messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -103,7 +117,7 @@ export function UnifiedDocumentSidebar({
     >
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <DocumentCommentDraftGuard>
-          <UnifiedDocumentPageView model={model} />
+          <UnifiedDocumentPageView model={model} hidden={hidden} />
         </DocumentCommentDraftGuard>
       </div>
       {!hidden && model.document && !model.error ? (
@@ -128,8 +142,10 @@ export function UnifiedDocumentSidebar({
 }
 
 function UnifiedDocumentPageView({
+  hidden = false,
   model,
 }: {
+  hidden?: boolean;
   model: UnifiedDocumentPageModel;
 }) {
   const {
@@ -155,6 +171,8 @@ function UnifiedDocumentPageView({
     trashError,
     trashPending,
   } = model;
+  const navigate = useNavigate();
+  const rename = useDocumentRename(tenantId);
   const documentContentRef = useRef<HTMLDivElement>(null);
   const previewOutline = Boolean(
     document &&
@@ -195,6 +213,40 @@ function UnifiedDocumentPageView({
     (!document ||
       (document.format === "blocknote" &&
         document.representation_format !== "html"));
+  // In the sidebar, the PanelTabStrip already names the open HTML document, so
+  // suppress the duplicate in-card header and let the native hover overlay pill
+  // and OS menu host document actions directly above the HTML viewport.
+  const sidebarHtmlLayout =
+    model.sidebar &&
+    !isWikiPage &&
+    !isMailCanvasTarget(model.canvasTarget) &&
+    !model.error &&
+    isHtmlDocumentPreview(document, model.currentVersion);
+  const openDocumentHref = documentDetailPath({ documentId, tenantId });
+  const sidebarHtmlActions =
+    sidebarHtmlLayout && document
+      ? {
+          busy: model.duplicatePending || model.exportPending,
+          canDelete: document.capabilities.delete,
+          canDuplicate: document.capabilities.duplicate,
+          canExport: document.capabilities.export,
+          canRename: canRenameDocument(document),
+          onCopyLink: () =>
+            void copyDocumentLinkWithFocusWait({
+              documentId,
+              tenantId,
+              title: documentLogicalTitle(document),
+              url: new URL(openDocumentHref, window.location.origin).toString(),
+            }),
+          onDelete: () => setTrashConfirmOpen(true),
+          onDuplicate: () => void model.duplicateDocument(),
+          onExport: () => void model.exportDocument(),
+          onOpenDocument: () => void navigate(openDocumentHref),
+          onRename: () => rename.beginRename(document),
+          onShowHistory: () => setHistoryOpen(true),
+          openDocumentHref,
+        }
+      : undefined;
   const wikiLinks = useWikiDocumentLinks(
     client,
     knowledgeTitle !== undefined ? document : undefined,
@@ -204,7 +256,7 @@ function UnifiedDocumentPageView({
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
       <main className="room-document-main flex min-h-0 min-w-0 flex-1 flex-col bg-app-surface">
-        {bylineLayout ? null : (
+        {bylineLayout || sidebarHtmlLayout ? null : (
           <UnifiedDocumentPageHeader
             documentContentRef={documentContentRef}
             isWikiPage={isWikiPage}
@@ -254,9 +306,11 @@ function UnifiedDocumentPageView({
               ) : undefined
             }
             documentContentRef={documentContentRef}
+            hidden={hidden}
             isWikiPage={isWikiPage}
             knowledgeTitle={knowledgeTitle}
             model={model}
+            sidebarHtmlActions={sidebarHtmlActions}
             wikiLinks={wikiLinks}
           />
           <UnifiedDocumentCommentsSurface
@@ -271,6 +325,7 @@ function UnifiedDocumentPageView({
             tenantId={tenantId}
           />
         </DocumentScrollContainer>
+        {sidebarHtmlLayout ? rename.dialog : null}
         <UnifiedDocumentPageDialogs
           client={client}
           document={document}
@@ -288,6 +343,71 @@ function UnifiedDocumentPageView({
       </main>
     </div>
   );
+}
+
+export async function copyDocumentLinkWithFocusWait(
+  link: {
+    documentId: string;
+    tenantId: string;
+    title: string;
+    url: string;
+  },
+  write: (target: {
+    documentId: string;
+    tenantId: string;
+    title: string;
+    url: string;
+  }) => Promise<void> = writeDocumentLinkClipboard,
+) {
+  const usesDesktopNativeClipboard =
+    write === writeDocumentLinkClipboard &&
+    Boolean(desktopArtifactPreview()?.writeClipboard);
+  if (
+    !usesDesktopNativeClipboard &&
+    typeof window !== "undefined" &&
+    typeof window.document !== "undefined" &&
+    !window.document.hasFocus()
+  ) {
+    window.focus();
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("focus", finish);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, 150);
+      window.addEventListener("focus", finish, { once: true });
+      if (window.document.hasFocus()) finish();
+    });
+  }
+  try {
+    await write(link);
+  } catch {
+    // Clipboard writes can still fail if OS focus moved away before the native
+    // overlay action arrived; never leave an unhandled promise rejection.
+  }
+}
+
+function isHtmlDocumentPreview(
+  document: TeamHubDocument | undefined,
+  currentVersion: TeamHubDocumentVersion | undefined,
+): boolean {
+  if (!document) return false;
+  if (document.representation_format === "html") return true;
+  if (document.format === "blocknote") return false;
+  if (currentVersion) {
+    return (
+      selectArtifactRenderer({
+        filename: currentVersion.filename,
+        mediaType: currentVersion.media_type,
+        sizeBytes: currentVersion.size_bytes,
+      }).kind === "html"
+    );
+  }
+  return /\.html?$/i.test(documentFileName(document));
 }
 
 function DocumentScrollContainer({

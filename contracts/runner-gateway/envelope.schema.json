@@ -459,6 +459,7 @@
         "self_hosted_models",
         "local_plugins",
         "local_plugin_setup",
+        "local_plugin_media",
         "mcp_diagnosis",
         "mcp_tools_baseline"
       ]
@@ -13157,6 +13158,11 @@
           "type": "string",
           "maxLength": 512
         },
+        "language": {
+          "description": "Language tag of the interface the owner pairs from. Only in a pair request, and only to a Computer whose plugin inventory has media_download.",
+          "type": "string",
+          "maxLength": 35
+        },
         "filename": {
           "type": "string",
           "maxLength": 255
@@ -13166,8 +13172,14 @@
           "maxLength": 128
         },
         "data_base64": {
+          "description": "One file to send, of at most 512 KiB before encoding.",
           "type": "string",
           "maxLength": 699052
+        },
+        "data_sha256": {
+          "description": "Names a larger file to send. The Computer downloads it from context_content_url at media/<data_sha256>. Sent instead of data_base64, and only to a Computer whose plugin inventory has media_download.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
         },
         "active": {
           "type": "boolean"
@@ -13200,6 +13212,11 @@
           "type": "string",
           "maxLength": 192
         },
+        "account": {
+          "description": "The account on the external service that Another Me uses, for the owner to read. Only in a paired result, and only when runner.welcome service_features names local_plugin_media.",
+          "type": "string",
+          "maxLength": 192
+        },
         "cursor": {
           "type": "string",
           "maxLength": 512
@@ -13211,6 +13228,19 @@
         "text": {
           "type": "string",
           "maxLength": 16384
+        },
+        "filename": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "media_type": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "data_base64": {
+          "description": "One received attachment of at most 1 MiB before encoding. Sent only when runner.welcome service_features names local_plugin_media.",
+          "type": "string",
+          "maxLength": 1398104
         },
         "challenge": {
           "$ref": "#/$defs/PluginChannelChallenge"
@@ -13530,6 +13560,10 @@
           "items": {
             "$ref": "#/$defs/PluginDiagnostic"
           }
+        },
+        "media_download": {
+          "description": "The Computer can download a file named by data_sha256 and accepts language in a channel request. Sent only when runner.welcome service_features names local_plugin_media.",
+          "type": "boolean"
         },
         "allow_unverified": {
           "type": "boolean"

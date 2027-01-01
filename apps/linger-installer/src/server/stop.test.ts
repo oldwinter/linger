@@ -15,6 +15,7 @@ import { parseInstallerArguments } from "../main.js";
 import { launchInstaller } from "./launch.js";
 import { privateDirectory, privateWrite } from "./storage.js";
 import {
+  bundledDesktopDaemonCandidates,
   defaultWindowsAppDir,
   resolveBundledDesktopDaemonExecutable,
   stopDesktopInstallation,
@@ -648,6 +649,17 @@ test("defaultWindowsAppDir resolves Linger.exe and bundled installer.js under sh
       "darwin",
     ),
   ).toBeUndefined();
+
+  expect(
+    bundledDesktopDaemonCandidates(
+      "C:\\Users\\alice\\.simplexai\\desktop\\node\\v24.14.0\\node.exe",
+      "win32",
+      "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\app-0.2.9\\resources\\app\\dist\\installer\\installer.js",
+    ),
+  ).toEqual([
+    "C:\\Users\\alice\\.simplexai\\desktop\\node\\v24.14.0\\resources\\computer\\linger-computer-daemon.exe",
+    "C:\\Users\\alice\\AppData\\Local\\Programs\\Linger\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe",
+  ]);
 });
 
 test("serializes concurrent stops and coalesces the waiting stop once the first succeeds", async () => {

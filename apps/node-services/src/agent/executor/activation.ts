@@ -44,6 +44,7 @@ import type {
   ActivationFeatureView,
   ContextInstructionFacts,
 } from "../agent-features/contracts.js";
+import type { ContextResourcesTracker } from "../agent-features/prompt-delivery.js";
 import {
   DEFAULT_CLOUD_INSTRUCTION_TIER,
   type InstructionTier,
@@ -290,6 +291,14 @@ export interface ActivatedContextRuntime {
   readonly executionResources?: ExecutionResources;
   /** Called only before claiming a new ordinary Run, never during steer. */
   readonly prepareNextRun?: preparation.PrepareNextRun;
+  /**
+   * Wakes a standby local model before a compose-intent presence prepare
+   * on an already-ready Runtime, reporting whether the loaded model
+   * requires recycling the Runtime for a changed instruction tier.
+   */
+  wakeLocalModelForPresence?(
+    signal: AbortSignal,
+  ): Promise<"unchanged" | "tier_changed">;
   readonly setActiveRunContext: preparation.ActiveRunObserver;
   deactivate(): Promise<void>;
 }
@@ -338,6 +347,7 @@ interface ContextRuntimeActivatorOptions<TRuntimeSettings> {
   ) => ContextRuntimeBackend<TRuntimeSettings>;
   readonly mcpContextResolver?: McpContextResolver;
   readonly agentResourcesResolver?: AgentResourcesResolver;
+  readonly contextResources?: ContextResourcesTracker;
   readonly logger: AgentLogger;
 }
 
@@ -461,6 +471,10 @@ async function activateContextRuntime<TRuntimeSettings>(
     const instructionTier: InstructionTier =
       preflight?.instructionTier ?? DEFAULT_CLOUD_INSTRUCTION_TIER;
     const shellDialect = preflight?.shellDialect;
+    options.contextResources?.setInstructionTier(
+      runtimeInstanceKey,
+      instructionTier,
+    );
     signal.throwIfAborted();
     // A-class activation features own memory.md resolution and
     // Agent Memory projection. They do not depend on the resource,
@@ -659,6 +673,12 @@ async function resolveActivationInputs<TRuntimeSettings>({
     connectedAppKeys = current.connectedAppKeys;
     connectableAppKeys = current.connectableAppKeys;
     webSearchKeyBackends = current.webSearchKeyBackends ?? [];
+    options.contextResources?.record(request.ref.agentId, {
+      connectedApps: current.connectedApps,
+      connectedAppKeys: current.connectedAppKeys,
+      connectableAppKeys: current.connectableAppKeys,
+      webSearchKeyBackends,
+    });
     return current;
   };
   let executionResources: ExecutionResources | undefined;
@@ -756,7 +776,6 @@ const instructedAgent = <TRuntimeSettings>(
   const instructed =
     request.renderDeveloperInstructions &&
     (connectedApps !== undefined ||
-      webSearchKeyBackends.length > 0 ||
       instructionTier !== DEFAULT_CLOUD_INSTRUCTION_TIER ||
       isWindowsShellDialect(shellDialect))
       ? request.renderDeveloperInstructions({
@@ -958,6 +977,11 @@ function createActivatedContextRuntime<TRuntimeSettings>(
   const checksExecutionResources = Boolean(
     agentResourcesResolver && ordinaryMeta && executionResources,
   );
+  const refreshesAlterEgoResources = Boolean(
+    agentResourcesResolver &&
+    options.contextResources &&
+    request.ref.kind === "alter_ego",
+  );
   const checksInstructionTier = backend.resolveInstructionTier !== undefined;
   const checksShellDialect = backend.resolveShellDialect !== undefined;
   const checksPlacement = backend.isPlacementCurrent !== undefined;
@@ -970,6 +994,7 @@ function createActivatedContextRuntime<TRuntimeSettings>(
     instructionTier: scope.instructionTier,
     ...(executionResources ? { executionResources } : {}),
     ...(checksExecutionResources ||
+    refreshesAlterEgoResources ||
     checksInstructionTier ||
     checksShellDialect ||
     checksPlacement
@@ -1002,25 +1027,62 @@ function createActivatedContextRuntime<TRuntimeSettings>(
             if (backend.isPlacementCurrent && !backend.isPlacementCurrent()) {
               return false;
             }
+            if (agentResourcesResolver && ordinaryMeta && executionResources) {
+              const current = await agentResourcesResolver.resolve({
+                agentId: request.ref.agentId,
+                signal: nextSignal,
+              });
+              options.contextResources?.record(request.ref.agentId, {
+                connectedApps: current.connectedApps,
+                connectedAppKeys: current.connectedAppKeys,
+                connectableAppKeys: current.connectableAppKeys,
+                webSearchKeyBackends: current.webSearchKeyBackends ?? [],
+              });
+              // Feature-owned next-Run checks (e.g. the memory.md refresh)
+              // keep their accept-time snapshot as the comparison basis.
+              for (const check of scope.featureChecks) {
+                if (!(await check(nextSignal))) return false;
+              }
+              return (
+                current.effectiveSha256 === executionResources.effectiveSha256
+              );
+            }
             if (
-              !agentResourcesResolver ||
-              !ordinaryMeta ||
-              !executionResources
+              agentResourcesResolver &&
+              options.contextResources &&
+              request.ref.kind === "alter_ego"
             ) {
+              // Refresh connected apps and web search providers for active
+              // AlterEgo Tasks without coupling to Skill-digest replacement;
+              // frozen Task Skills stay fixed for the activation.
+              const current = await agentResourcesResolver.resolve({
+                agentId: request.ref.agentId,
+                signal: nextSignal,
+              });
+              options.contextResources.record(request.ref.agentId, {
+                connectedApps: current.connectedApps,
+                connectedAppKeys: current.connectedAppKeys,
+                connectableAppKeys: current.connectableAppKeys,
+                webSearchKeyBackends: current.webSearchKeyBackends ?? [],
+              });
               return true;
             }
-            const current = await agentResourcesResolver.resolve({
-              agentId: request.ref.agentId,
-              signal: nextSignal,
-            });
-            // Feature-owned next-Run checks (e.g. the memory.md refresh)
-            // keep their accept-time snapshot as the comparison basis.
-            for (const check of scope.featureChecks) {
-              if (!(await check(nextSignal))) return false;
-            }
-            return (
-              current.effectiveSha256 === executionResources.effectiveSha256
+            return true;
+          },
+        }
+      : {}),
+    ...(checksInstructionTier
+      ? {
+          async wakeLocalModelForPresence(
+            wakeSignal: AbortSignal,
+          ): Promise<"unchanged" | "tier_changed"> {
+            const nextTier = await backend.resolveInstructionTier!(
+              AbortSignal.any([wakeSignal, viewSession.healthSignal]),
             );
+            if (nextTier !== undefined && nextTier !== scope.instructionTier) {
+              return "tier_changed";
+            }
+            return "unchanged";
           },
         }
       : {}),

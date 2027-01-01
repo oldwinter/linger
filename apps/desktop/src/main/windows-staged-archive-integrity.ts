@@ -25,6 +25,7 @@ const HASH_CONCURRENCY = 8;
 export interface VerifiedStagedWindowsApp {
   readonly helperSha256: string;
   readonly exeSha256: string;
+  readonly launcherSha256: string;
   readonly appAsarSha256: string;
   readonly appUnpackedSha256?: string;
 }
@@ -184,8 +185,10 @@ export async function verifyStagedWindowsApp(
   const fsOps = options?.fs ?? getUnpatchedFsPromises();
   const resourcesDir = path.join(appDir, "resources");
   const computerDir = path.join(resourcesDir, "computer");
+  const launcherDir = path.join(resourcesDir, "launcher");
   const exePath = path.join(appDir, "LingerX.exe");
   const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
+  const launcherPath = path.join(launcherDir, "LingerX.exe");
   const appAsarPath = path.join(resourcesDir, "app.asar");
   const appUnpackedDir = path.join(resourcesDir, "app.asar.unpacked");
   const appSubDir = path.join(resourcesDir, "app");
@@ -193,8 +196,10 @@ export async function verifyStagedWindowsApp(
     appStat,
     resStat,
     compStat,
+    launcherDirStat,
     exeStat,
     helperStat,
+    launcherStat,
     asarStat,
     unpackedStat,
     appSubDirStat,
@@ -202,8 +207,10 @@ export async function verifyStagedWindowsApp(
     fsOps.lstat(appDir).catch(() => undefined),
     fsOps.lstat(resourcesDir).catch(() => undefined),
     fsOps.lstat(computerDir).catch(() => undefined),
+    fsOps.lstat(launcherDir).catch(() => undefined),
     fsOps.lstat(exePath).catch(() => undefined),
     fsOps.lstat(helperPath).catch(() => undefined),
+    fsOps.lstat(launcherPath).catch(() => undefined),
     fsOps.lstat(appAsarPath).catch(() => undefined),
     fsOps.lstat(appUnpackedDir).catch(() => undefined),
     fsOps.lstat(appSubDir).catch(() => undefined),
@@ -231,6 +238,15 @@ export async function verifyStagedWindowsApp(
     helperStat.size <= 0
   )
     throw new UpdateError("Update package has no update helper");
+  if (
+    !launcherDirStat?.isDirectory() ||
+    launcherDirStat.isSymbolicLink() ||
+    !launcherStat?.isFile() ||
+    launcherStat.isSymbolicLink() ||
+    launcherStat.nlink !== 1 ||
+    launcherStat.size <= 0
+  )
+    throw new UpdateError("Update package has no LingerX launcher");
 
   let appAsarSha256: string;
   let appUnpackedSha256: string | undefined;
@@ -288,13 +304,15 @@ export async function verifyStagedWindowsApp(
     throw new UpdateError("Update package has no resources/app.asar");
   }
 
-  const [hashedHelper, hashedExe] = await Promise.all([
+  const [hashedHelper, hashedExe, hashedLauncher] = await Promise.all([
     sha256RegularFileNoFollow(helperPath, undefined, fsOps),
     sha256RegularFileNoFollow(exePath, undefined, fsOps),
+    sha256RegularFileNoFollow(launcherPath, undefined, fsOps),
   ]);
   return {
     helperSha256: hashedHelper.sha256,
     exeSha256: hashedExe.sha256,
+    launcherSha256: hashedLauncher.sha256,
     appAsarSha256,
     ...(appUnpackedSha256 !== undefined ? { appUnpackedSha256 } : {}),
   };
@@ -303,6 +321,9 @@ export async function verifyStagedWindowsApp(
 function mismatchMessageForRelPath(relPosix: string): string {
   if (relPosix === "LingerX.exe") {
     return "Staged Windows app executable does not match its verified checksum";
+  }
+  if (relPosix === "resources/launcher/LingerX.exe") {
+    return "Staged Windows thin launcher does not match its verified checksum";
   }
   if (relPosix === "resources/computer/linger-computer-daemon.exe") {
     return "Staged Windows update helper does not match its verified checksum";

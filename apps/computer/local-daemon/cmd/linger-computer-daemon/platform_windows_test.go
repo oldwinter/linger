@@ -238,7 +238,7 @@ func TestPlatformEntryApplyWindowsUpdate(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(installDir, "resources"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(stagedDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(stagedDir, "resources", "launcher"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(installDir, "LingerX.exe"), []byte("old"), 0o755); err != nil {
@@ -251,6 +251,9 @@ func TestPlatformEntryApplyWindowsUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(stagedDir, "LingerX.exe"), []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "resources", "launcher", "LingerX.exe"), []byte("launcher"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -277,9 +280,13 @@ func TestPlatformEntryApplyWindowsUpdate(t *testing.T) {
 	if !handled || err != nil {
 		t.Fatalf("platformEntry(apply-windows-update) = (%v, %v), want (true, nil)", handled, err)
 	}
-	gotExe, err := os.ReadFile(filepath.Join(installDir, "LingerX.exe"))
-	if err != nil || string(gotExe) != "new" {
-		t.Fatalf("LingerX.exe = %q (err=%v), want new", string(gotExe), err)
+	gotVersionedExe, err := os.ReadFile(filepath.Join(installDir, "app-0.17.0", "LingerX.exe"))
+	if err != nil || string(gotVersionedExe) != "new" {
+		t.Fatalf("app-0.17.0/LingerX.exe = %q (err=%v), want new", string(gotVersionedExe), err)
+	}
+	gotLauncherExe, err := os.ReadFile(filepath.Join(installDir, "LingerX.exe"))
+	if err != nil || string(gotLauncherExe) != "launcher" {
+		t.Fatalf("outer LingerX.exe = %q (err=%v), want launcher", string(gotLauncherExe), err)
 	}
 	if _, err := os.Stat(filepath.Join(installDir, winupdate.UninstallerFileName)); err != nil {
 		t.Fatalf("uninstaller missing after swap: %v", err)

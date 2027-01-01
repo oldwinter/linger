@@ -61,17 +61,6 @@ export type ArtifactHostResolver = (
   hostname: string,
 ) => Promise<readonly string[]>;
 
-export interface ResolvePublicHostOptions {
-  /**
-   * When routing through an explicit upstream system proxy (such as Clash in
-   * fake-ip + system-proxy mode), allow non-literal domain DNS responses in
-   * RFC 2544 `198.18.0.0/15` while continuing to reject literal `198.18.x.x`
-   * hosts and every loopback, RFC 1918, link-local, metadata, CGNAT, ULA,
-   * unspecified, or multicast address. Never set for direct connections.
-   */
-  readonly allowProxyFakeIpRange?: boolean;
-}
-
 export type PinnedPublicHostResult =
   | {
       readonly ok: true;
@@ -257,7 +246,7 @@ function parseIpv4Part(part: string): number | undefined {
  * IPv4 encodings (32-bit decimal integer, hex, octal, and 2/3-part shorthand
  * forms like `127.1` or `0177.0.0.1`) into four octets.
  */
-function parseIpv4Octets(
+export function parseIpv4Octets(
   raw: string,
 ): readonly [number, number, number, number] | undefined {
   const parts = raw.split(".");
@@ -325,7 +314,7 @@ function parseIpv6Half(tokens: readonly string[]): number[] | undefined {
   return groups;
 }
 
-function expandIpv6Groups(raw: string): readonly number[] | undefined {
+export function expandIpv6Groups(raw: string): readonly number[] | undefined {
   const withoutZone = raw.split("%")[0] ?? "";
   if (!withoutZone.includes(":")) return undefined;
   const halves = withoutZone.split("::");
@@ -439,10 +428,10 @@ const INTERNAL_NON_PUBLIC_HOST_SUFFIXES = [
 
 /**
  * Reports whether `rawIp` falls inside RFC 2544 benchmark range
- * `198.18.0.0/15`, which Clash and similar transparent/fake-ip proxies assign
- * to synthetic DNS answers. Literal requests to `198.18.0.0/15` remain blocked
- * unconditionally; only non-literal hostnames routed through an explicit
- * upstream proxy may opt in via `allowProxyFakeIpRange`.
+ * `198.18.0.0/15` (used by transparent/fake-ip proxies). LingerX enforces
+ * strict local SSRF validation and rejects `198.18.0.0/15` unconditionally
+ * both as literal hosts and as DNS answers without delegating SSRF enforcement
+ * to an upstream proxy.
  */
 export function isBenchmarkFakeIpAddress(rawIp: string): boolean {
   const host = normalizeHostname(rawIp);
@@ -552,15 +541,14 @@ export function matchesServerHostPort(
 
 /**
  * Resolves `hostname` once and pins a single validated global unicast IPv4/IPv6
- * address for socket-level connection, eliminating DNS rebinding TOCTOU windows
- * on direct connections. Rejects `localhost`, literal non-public/alternate
- * numeric IPs (including literal `198.18.0.0/15`), DNS responses containing
- * any loopback/private/link-local/metadata/ULA IP, and DNS failures.
+ * address for socket-level connection, eliminating DNS rebinding TOCTOU windows.
+ * Rejects `localhost`, literal non-public/alternate numeric IPs (including
+ * `198.18.0.0/15`), DNS responses containing any loopback/private/link-local/
+ * metadata/benchmark/ULA IP, and DNS failures fail-closed.
  */
 export async function resolveAndPinPublicHost(
   hostname: string,
   resolveHost: ArtifactHostResolver = defaultArtifactHostResolver,
-  options?: ResolvePublicHostOptions,
 ): Promise<PinnedPublicHostResult> {
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0020\u007f]/.test(hostname)) {
@@ -607,13 +595,6 @@ export async function resolveAndPinPublicHost(
       return { ok: false, reason: "invalid_resolved_ip" };
     }
     if (isNonPublicIpAddress(ip)) {
-      if (options?.allowProxyFakeIpRange && isBenchmarkFakeIpAddress(ip)) {
-        if (!firstAddress) {
-          firstAddress = ip;
-          firstFamily = family;
-        }
-        continue;
-      }
       return { ok: false, reason: "resolved_non_public_ip" };
     }
     if (!firstAddress) {
@@ -791,7 +772,6 @@ export async function isBlockedArtifactRequestAsync(
   requestUrl: string,
   policy: ArtifactNetworkPolicy,
   resolveHost: ArtifactHostResolver = defaultArtifactHostResolver,
-  options?: ResolvePublicHostOptions,
 ): Promise<{ readonly blocked: boolean; readonly reason?: string }> {
   const decision = classifyArtifactRequest(requestUrl, policy);
   if (decision.kind === "allow") {
@@ -815,9 +795,6 @@ export async function isBlockedArtifactRequestAsync(
       return { blocked: true, reason: "invalid_resolved_ip" };
     }
     if (isNonPublicIpAddress(ip)) {
-      if (options?.allowProxyFakeIpRange && isBenchmarkFakeIpAddress(ip)) {
-        continue;
-      }
       return { blocked: true, reason: "resolved_non_public_ip" };
     }
     if (matchesServerHostPort(ip, decision.port, policy.serverUrl)) {

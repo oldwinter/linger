@@ -272,6 +272,16 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 				spec.RegisterToolReviewer = d.wrapToolReviewerForAutoReview(wrapToolReviewerForPolicyMode(spec, proxies.RegisterToolReviewer))
 			}
 			spec.SupportsBackgroundWait = operationBackgroundWait
+			if releaser, ok := d.localTools.(backgroundWaitComputerUseReleaser); ok {
+				opIdentity := mcpproxy.OperationIdentity{
+					OperationID:      command.OperationID,
+					ExecutionLeaseID: command.ExecutionLeaseID,
+					RuntimeType:      spec.Provider,
+				}
+				spec.OnBackgroundWaiting = func() {
+					releaser.ReleaseOperationComputerUse(opIdentity)
+				}
+			}
 			var gwFailureCode string
 			gwFailureCode, err = d.bindExternalGatewayForOperation(&spec)
 			if err != nil {

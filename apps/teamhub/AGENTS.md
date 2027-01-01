@@ -28,7 +28,9 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   An empty request refreshes discovery. `local-policy` accepts only the
   Computer-wide execution policy, and only its reply reports that policy. Keep secret values out of storage and logs.
   Check that the owner retains the target Computer before reopening a paused
-  plugin Channel Room. A removed target requires a new pairing.
+  plugin Channel Room. A removed target requires a new pairing. Saving or
+  resuming a binding advances the `state_revision` of its Room's Context, because
+  the Room and its Context are created before the binding.
   Reject duplicate credential clear keys before dispatch. On reload, omit
   channels and connectors with unknown enum values from the public inventory.
   Store the redacted `plugin_inventory` on the Computer in the same update
@@ -730,8 +732,23 @@ search_key_requested`) with request replay on key save. `include_quota=false`
   `profile_setup_web_search` card (`SetOnboardingWebSearchNeeded` returns false)
   and advances directly from apps to `profile_setup_sources` since local browser
   search works out of the box. Effective Agent resources (`GET /v0/agents/{agentId}/effective-resources`)
-  expose usable saved key backend IDs in `web_search_key_backends` and fold
-  them into `effective_sha256`.
+  expose usable saved key backend IDs in `web_search_key_backends` and granted
+  app keys in `connected_app_keys`. For rolling-deploy and rollback safety,
+  `effective_sha256` keeps the legacy digest folding Skills, `connected_apps`,
+  `connected_app_keys`, and `web_search_key_backends` (for older Agent Services
+  that still bake them into developer instructions), while
+  `runtime_effective_sha256` hashes only the Skill digest and deployment-level
+  `connected_apps` capability so newer Agent Services deliver per-user app and
+  web search key changes via turn context without replacing a live Runtime.
+  Execution Contexts persist lightweight SHA-256 prompt delivery watermarks,
+  mutually exclusive `*_resend_required` flags, and `confirmed_run_id` coverage
+  anchors on `agent_execution_contexts.prompt_delivery_state`
+  (`POST /v0/agent-runtime/contexts/prompt-delivery`, fenced by `epoch` and
+  `expected_session_revision`, returning `409 CONTEXT_TERMINAL` on terminal
+  Contexts), alongside `agent_execution_contexts.last_claimed_run_id` stamped
+  atomically by `ClaimLocalRun` (`RecordAgentExecutionContextClaimedRun`); both
+  `prompt_delivery_state` and `last_claimed_run_id` are cleared atomically with
+  `compaction_state` when `ClearRuntimeSession` clears the session.
   Provider titles and snippets strip HTML with a tokenizer, preserving literal
   comparisons and quoted attribute boundaries. The formatter decodes entities
   once after tokenization and then applies the character limit.
@@ -1055,3 +1072,10 @@ newest_at]`, sampled newest first up to `600` bytes/message and `16 KiB`
   `ContextPrepareKind` even if only one Agent is active/preparable), and
   streams SSE `event: context.prepare` with
   `{"context_key": ..., "warm_prefix": true}`.
+  `openDirectRoom` (`POST /v0/tenants/{tenantId}/direct-rooms`) also triggers
+  best-effort presence prewarm without polluting `roomPresence` push
+  suppression: `201 Created` sends `RoomPresenceIntentCompose` throttled on
+  `roomComposePresence`, and `200 OK` sends browse-only
+  `PrepareRoomPresenceContexts` throttled on `directRoomOpenPresence` when
+  `!roomPresence.presentFor(accountID, roomID, now)`, forgetting the throttle
+  key on error or when `sent == 0`.

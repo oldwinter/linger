@@ -261,6 +261,7 @@ export interface MessageComposerProps {
   /** Current room members. A mention of someone who leaves is lifted out. */
   roomMemberIds?: ReadonlySet<string>;
   onVoiceModePresentation?: (presentation: VoiceModePresentation) => void;
+  onVoiceModeStart?: () => void;
   /**
    * Keeps selected attachments and their uploads alive across remounts, so
    * leaving and reopening the Room does not drop them.
@@ -425,6 +426,7 @@ function useMessageComposer(
     onManageSkills,
     onSkillSelected,
     onVoiceModePresentation,
+    onVoiceModeStart,
     onOpenDocumentContext,
     onCancel,
     onRemoveContextMessage,
@@ -973,6 +975,7 @@ function useMessageComposer(
     onOpenDocumentContext,
     onCancel,
     onRemoveContextMessage,
+    onVoiceModeStart,
     placeholder: placeholder ?? t(composerMessages.messageThisRoom),
     queueModifierHeld,
     resolvingDocumentLinks: draft.resolvingDocumentLinks,
@@ -1724,6 +1727,7 @@ function ComposerSendControls({
     focusSheetState,
     handleFiles,
     onCancel,
+    onVoiceModeStart,
     openFocusSheet,
     promptOptimize,
     queueModifierHeld,
@@ -1839,6 +1843,7 @@ function ComposerSendControls({
                 target={voiceModeTarget}
                 disabled={disabled || submitting}
                 empty={voiceModeEmpty}
+                onVoiceModeStart={onVoiceModeStart}
                 prefix={voicePrefix}
                 policy={voicePolicy}
                 slimVoicePackInstallable={slimVoicePackInstallable}

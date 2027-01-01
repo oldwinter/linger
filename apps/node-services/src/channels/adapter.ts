@@ -16,7 +16,6 @@ export type ChannelPairingStatus =
 
 export interface ChannelCapabilities {
   readonly maxTextChars: number;
-  readonly maxMediaBytes?: number;
   readonly supportsTyping: boolean;
   readonly media?: readonly ("image" | "file")[];
   /**
@@ -44,6 +43,8 @@ export interface InboundChannelAttachment {
   readonly filename: string;
   readonly mediaType?: string;
   readonly bytes: Uint8Array;
+  /** Speech from the sender. Its words become part of the message text. */
+  readonly transcribe?: boolean;
 }
 
 export interface InboundChannelMessage {

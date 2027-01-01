@@ -303,7 +303,13 @@ export interface DeferredBackgroundUpgradeState {
 
 export type DesktopUpdateFailurePhase = "check" | "download" | "install";
 
-export type DesktopUpdateFailureCode = "network" | "server" | "unknown";
+export type DesktopUpdateFailureCode =
+  | "network"
+  | "server"
+  | "locked"
+  | "disk_full"
+  | "permission"
+  | "unknown";
 
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
@@ -333,6 +339,8 @@ export type DesktopUpdateState =
       readonly resumedBytes?: number;
       readonly bytesTotal?: number;
       readonly attempts?: number;
+      readonly lockingApps?: readonly string[];
+      readonly failedVersion?: string;
     };
 
 export interface DesktopUpdateApi {

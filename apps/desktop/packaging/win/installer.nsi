@@ -12,6 +12,9 @@ Caption "$(SETUP_CAPTION)"
 BrandingText "LingerX ${VERSION}"
 OutFile "${OUTPUT}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LingerX"
+!define APP_DIR_NAME "app-${VERSION}"
+!define VERSION_DIR "$INSTDIR\${APP_DIR_NAME}"
+!define CURRENT_POINTER "$INSTDIR\current.json"
 InstallDir "$LOCALAPPDATA\Programs\LingerX"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 !define APP_ID "dev.oldwinter.lingerx.desktop"
@@ -212,24 +215,16 @@ Function SkipWhenUpdating
   Abort
 FunctionEnd
 
-; A running LingerX or bundled Computer helper holds its files open. Probe
-; helpers non-destructively (append-mode open fails on running images without
-; deleting them) before deleting LingerX.exe, so canceling never breaks an
-; existing install and LingerX.exe stays available for fallback --stop.
-!define CUA_DRIVER_EXE "$INSTDIR\resources\cli\computer-tools\cua\cua-driver.exe"
-!define COMPUTER_DAEMON_EXE "$INSTDIR\resources\computer\linger-computer-daemon.exe"
+!include "versioned-layout.nsh"
+
 !macro CLOSE_LINGER UN
 Function ${UN}CloseLinger
   retry:
   ClearErrors
-  IfFileExists "${CUA_DRIVER_EXE}" 0 +4
-  FileOpen $3 "${CUA_DRIVER_EXE}" a
-  IfErrors locked
-  FileClose $3
-  IfFileExists "${COMPUTER_DAEMON_EXE}" 0 +4
-  FileOpen $3 "${COMPUTER_DAEMON_EXE}" a
-  IfErrors locked
-  FileClose $3
+  Call ${UN}ProbeAppLocks
+  Pop $3
+  StrCmp $3 "1" locked
+  ClearErrors
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
@@ -310,14 +305,10 @@ Function ${UN}StopLinger
   StrCpy $1 0
   wait:
   ClearErrors
-  IfFileExists "${CUA_DRIVER_EXE}" 0 +4
-  FileOpen $3 "${CUA_DRIVER_EXE}" a
-  IfErrors wait_locked
-  FileClose $3
-  IfFileExists "${COMPUTER_DAEMON_EXE}" 0 +4
-  FileOpen $3 "${COMPUTER_DAEMON_EXE}" a
-  IfErrors wait_locked
-  FileClose $3
+  Call ${UN}ProbeAppLocks
+  Pop $3
+  StrCmp $3 "1" wait_locked
+  ClearErrors
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
   wait_locked:
@@ -351,12 +342,18 @@ FunctionEnd
 ; by that release's LingerX.exe.
 Function StopEarlierLinger
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
+  Call ResolveActiveVersionDir
   InitPluginsDir
   File "/oname=$PLUGINSDIR\stop.mjs" "${STAGE}\resources\app\dist\installer\installer.js"
   ; The temporary script reads distribution.json beside itself. Use the
   ; installed release's pins, since those are the tools it started.
+  IfFileExists "$ActiveVersionDir\resources\app\dist\installer\distribution.json" 0 check_flat_dist
+  CopyFiles /SILENT "$ActiveVersionDir\resources\app\dist\installer\distribution.json" "$PLUGINSDIR"
+  Goto run_stop
+  check_flat_dist:
   IfFileExists "$INSTDIR\resources\app\dist\installer\distribution.json" 0 +2
   CopyFiles /SILENT "$INSTDIR\resources\app\dist\installer\distribution.json" "$PLUGINSDIR"
+  run_stop:
   StrCpy $R0 "$PLUGINSDIR\stop.mjs"
   Call StopLinger
   done:
@@ -395,12 +392,14 @@ Section "LingerX"
   SetOutPath "$INSTDIR"
   Call StopEarlierLinger
   Call CloseLinger
-  ; An update replaces the whole app folder.
+  ; Install into a versioned app-<version> folder so open handles inside older
+  ; versions or legacy flat directories never block upgrades.
   StrCpy $Replacing 1
-  RMDir /r "$INSTDIR\resources"
+  RMDir /r "${VERSION_DIR}"
   ; Extract the bundled Node.js runtime (with native libzstd) to its final
-  ; destination, then stream-extract the pre-compressed solid .tar.zst payload.
-  SetOutPath "$INSTDIR\resources\runtime\bin"
+  ; destination inside app-${VERSION}, then stream-extract the pre-compressed
+  ; solid .tar.zst payload into ${VERSION_DIR}.
+  SetOutPath "${VERSION_DIR}\resources\runtime\bin"
   File "${STAGE}\resources\runtime\bin\node.exe"
   InitPluginsDir
   File "/oname=$PLUGINSDIR\extract-payload.mjs" "extract-payload.mjs"
@@ -409,9 +408,9 @@ Section "LingerX"
   SetCompress auto
   DetailPrint "Extracting LingerX application files..."
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_FILE", t "$PLUGINSDIR\payload.tar.zst")'
-  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", t "$INSTDIR")'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", t "${VERSION_DIR}")'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_SHA256", t "${PAYLOAD_SHA256}")'
-  nsExec::ExecToLog '"$INSTDIR\resources\runtime\bin\node.exe" "$PLUGINSDIR\extract-payload.mjs"'
+  nsExec::ExecToLog '"${VERSION_DIR}\resources\runtime\bin\node.exe" "$PLUGINSDIR\extract-payload.mjs"'
   Pop $0
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_FILE", n)'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", n)'
@@ -422,9 +421,56 @@ Section "LingerX"
   SetErrorLevel 1
   Abort
   payload_extracted:
+  ; Place the outer thin launcher and point current.json at app-${VERSION}.
   SetOutPath "$INSTDIR"
+  ClearErrors
+  CopyFiles /SILENT /FILESONLY "${VERSION_DIR}\resources\launcher\LingerX.exe" "$INSTDIR\LingerX.exe"
+  IfErrors launcher_copy_failed
+  IfFileExists "$INSTDIR\LingerX.exe" launcher_copy_ok
+  launcher_copy_failed:
+  Abort "Failed to install LingerX launcher."
+  launcher_copy_ok:
+  ClearErrors
+  FileOpen $0 "${CURRENT_POINTER}" w
+  IfErrors pointer_write_failed
+  FileWrite $0 '{"schema":1,"version":"${VERSION}","dir":"${APP_DIR_NAME}"}$\n'
+  FileClose $0
+  IfErrors pointer_write_failed
+  IfFileExists "${CURRENT_POINTER}" pointer_write_ok
+  pointer_write_failed:
+  Abort "Failed to write LingerX version pointer."
+  pointer_write_ok:
+  ; Best-effort sweep of legacy flat runtime leftovers (including pre-versioned
+  ; resources\app payloads) now that outer LingerX.exe and current.json are
+  ; verified; locked files stay for idle startup GC without aborting install.
+  ; Keep in sync with IsLegacyFlatRootCleanupCandidate /
+  ; LegacyFlatResourceSubdirs.
+  RMDir /r "$INSTDIR\resources\app"
+  RMDir /r "$INSTDIR\locales"
+  RMDir /r "$INSTDIR\swiftshader"
+  RMDir /r "$INSTDIR\resources\cli"
+  RMDir /r "$INSTDIR\resources\computer"
+  RMDir /r "$INSTDIR\resources\runtime"
+  RMDir /r "$INSTDIR\resources\launcher"
+  Delete "$INSTDIR\resources\linger.ico"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\*.pak"
+  Delete "$INSTDIR\*.bin"
+  Delete "$INSTDIR\*.dat"
+  Delete "$INSTDIR\vk_swiftshader_icd.json"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\LICENSES.chromium.html"
+  Delete "$INSTDIR\version"
+  ClearErrors
+  ; Preserve root compatibility markers for legacy uninstallers and --quit probing.
+  CreateDirectory "$INSTDIR\resources"
   FileOpen $0 "${STOP_MARKER}" w
   FileClose $0
+  CreateDirectory "$INSTDIR\resources\app\dist\installer"
+  FileOpen $0 "${INSTALLER_SCRIPT}" w
+  FileWrite $0 '// Forwarded by LingerX thin launcher to active app-<version>.$\n'
+  FileClose $0
+  ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall LingerX.exe"
   ; The app writes its notification id into this shortcut (index.ts).
   CreateShortcut "$SMPROGRAMS\LingerX.lnk" "$INSTDIR\LingerX.exe"

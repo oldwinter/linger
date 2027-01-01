@@ -7,7 +7,8 @@ export const channelsMessages = defineMessages("channels", {
   hint: "Each channel chats with Another Me in its own Room.",
   unavailable: "Server channels are unavailable in this deployment.",
   loadFailed: "Could not load channels. Refresh to try again.",
-  accountId: "Account ID",
+  linkedAccount: "Another Me's account",
+  allowedSender: "Only accepts messages from",
   copyId: "Copy",
   reconnectDescription: "Pair again to refresh this connection.",
   disconnect: "Disconnect",
@@ -50,10 +51,6 @@ export const channelsMessages = defineMessages("channels", {
   useChannel: "Use {name}",
   reconnect: "Reconnect",
   openBrowser: "Continue on {host} \u2197",
-  text: "Text",
-  image: "Images",
-  typing: "Typing indicator",
-  file: "Files",
 });
 
 export const scanPairingMessages = defineMessages("scanPairing", {

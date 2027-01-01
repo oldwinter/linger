@@ -58,6 +58,11 @@
     "promptAnnotationsHeader": "请根据以下 {count} 条批注修改「{filename}」（{viewport}）：",
     "promptTargetLabel": "位置",
     "promptTextLabel": "文本",
-    "promptCoordsLabel": "坐标"
+    "promptCoordsLabel": "坐标",
+    "switchToNativePreview": "原生预览",
+    "switchToNativePreviewTitle": "切换到桌面原生预览",
+    "switchToWorkbenchPreview": "工作台",
+    "switchToWorkbenchPreviewTitle": "切回 HTML 工作台（视口、标注、错误控制台）",
+    "nativePreviewToolbarAria": "原生 HTML 预览控制栏"
   }
 }

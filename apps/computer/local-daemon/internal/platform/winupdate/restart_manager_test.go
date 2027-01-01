@@ -1,6 +1,7 @@
 package winupdate
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,5 +57,36 @@ func TestFormatLockingProcesses(t *testing.T) {
 	want := `pid=4242 app="Google Chrome" type=main_window, pid=9001 app="unknown" service="LingerSvc" type=service`
 	if got != want {
 		t.Fatalf("FormatLockingProcesses = %q, want %q", got, want)
+	}
+}
+
+func TestPrependFailingProbeFile(t *testing.T) {
+	root := t.TempDir()
+	outsideDir := t.TempDir()
+	lockedJSON := filepath.Join(root, "resources", "manifest.json")
+	if err := os.MkdirAll(filepath.Dir(lockedJSON), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockedJSON, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.json")
+	if err := os.WriteFile(outsideFile, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	base := []string{
+		filepath.Join(root, "LingerX.exe"),
+		lockedJSON,
+		filepath.Join(root, "ffmpeg.dll"),
+	}
+	got := prependFailingProbeFile(root, &os.PathError{Op: "open", Path: lockedJSON, Err: errors.New("locked")}, base, 2)
+	if len(got) != 2 || got[0] != lockedJSON || got[1] != base[0] {
+		t.Fatalf("prependFailingProbeFile(confined) = %v, want [%s %s]", got, lockedJSON, base[0])
+	}
+
+	escaped := prependFailingProbeFile(root, &os.PathError{Op: "open", Path: outsideFile, Err: errors.New("locked")}, base, 4)
+	if len(escaped) != len(base) || escaped[0] != base[0] {
+		t.Fatalf("prependFailingProbeFile(outside) = %v, want unchanged %v", escaped, base)
 	}
 }

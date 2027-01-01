@@ -51,9 +51,11 @@ from native_bundle import (  # noqa: E402
     flatten_staged_native,
 )
 DAEMON = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-computer-daemon.exe")
+WIN_LAUNCHER = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-win-launcher.exe")
 TEAMHUB_LAUNCHER = os.path.join(DESKTOP, "dist", "teamhub-cli", "teamhub.exe")
 ELECTRON_ARCHIVE_APP = "LingerX/resources/app/"
 ELECTRON_MAIN = "dist/main/index.mjs"
+WIN_ARCHIVE_LAUNCHER = "LingerX/resources/launcher/LingerX.exe"
 TEAMHUB_ARCHIVE_LAUNCHER = "LingerX/resources/app/dist/teamhub-cli/teamhub.exe"
 TEAMHUB_ARCHIVE_LEGACY_CMD = "LingerX/resources/app/dist/teamhub-cli/teamhub.cmd"
 PWSH_VERSION = "7.6.10"
@@ -223,6 +225,11 @@ def verify_electron_archive(archive):
     if not isinstance(package, dict) or package.get("main") != ELECTRON_MAIN:
         sys.exit(f"{os.path.basename(archive)}: {package_entry} must set main to {ELECTRON_MAIN}")
     _verify_archive_entry(archive, ELECTRON_ARCHIVE_APP + ELECTRON_MAIN)
+
+
+def verify_win_launcher_archive(archive):
+    """Exits unless the finished zip holds a non-empty bundled Windows thin launcher."""
+    _verify_archive_entry(archive, WIN_ARCHIVE_LAUNCHER)
 
 
 def verify_pwsh_archive(archive):
@@ -435,6 +442,9 @@ def stage_app(
     computer = os.path.join(resources, "computer")
     os.makedirs(computer)
     shutil.copy2(DAEMON, computer)
+    launcher_dir = os.path.join(resources, "launcher")
+    os.makedirs(launcher_dir)
+    shutil.copy2(WIN_LAUNCHER, os.path.join(launcher_dir, "LingerX.exe"))
     computer_tools.copy(resources, "win32-x64")
     if profile == "slim":
         if windows_shell_out:
@@ -447,12 +457,14 @@ def stage_app(
     os.rename(os.path.join(stage, "electron.exe"), os.path.join(stage, "LingerX.exe"))
     shutil.copy(os.path.join(HERE, "resources.mjs"), workdir)
     wintool(workdir, "node", "resources.mjs", "LingerX/LingerX.exe", "LingerX/resources/linger.ico", version)
+    wintool(workdir, "node", "resources.mjs", "LingerX/resources/launcher/LingerX.exe", "LingerX/resources/linger.ico", version)
     return stage
 
 
 NSIS_ASSETS = (
     "installer.nsi",
     "extract-payload.mjs",
+    "versioned-layout.nsh",
     "linger-nsis-sidebar-164x314.bmp",
     "linger-nsis-header-150x57.bmp",
 )
@@ -569,6 +581,9 @@ def main():
     if not os.path.exists(DAEMON):
         sys.exit("dist/ is missing the daemon for win32-x64; run "
                  "`LINGER_DESKTOP_DAEMON_TARGETS=win32-x64 node build.mjs` first")
+    if not os.path.isfile(WIN_LAUNCHER) or os.path.getsize(WIN_LAUNCHER) <= 0:
+        sys.exit("dist/ is missing dist/computer/win32-x64/linger-win-launcher.exe; run "
+                 "`LINGER_DESKTOP_DAEMON_TARGETS=win32-x64 node build.mjs` first")
     if not os.path.isfile(TEAMHUB_LAUNCHER) or os.path.getsize(TEAMHUB_LAUNCHER) <= 0:
         sys.exit("dist/ is missing dist/teamhub-cli/teamhub.exe for win32-x64; run "
                  "`LINGER_DESKTOP_DAEMON_TARGETS=win32-x64 node build.mjs` first")
@@ -601,6 +616,7 @@ def main():
             build_zip(stage, archive)
             computer_tools.check_archive(archive, "LingerX/resources/", "win32-x64")
             verify_electron_archive(archive)
+            verify_win_launcher_archive(archive)
             verify_teamhub_cli_archive(archive)
             if args.profile == "slim":
                 verify_no_bundled_windows_shell_archive(archive)

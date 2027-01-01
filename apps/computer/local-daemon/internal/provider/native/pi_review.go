@@ -29,6 +29,9 @@ const piProviderRequestStatusKey = "linger.provider_request"
 // emitted when guarded Pi compaction cannot execute or recover within context bounds.
 const piCompactionFailureStatusKey = "linger.compaction_failure"
 
+// Pi's terminate flag stops tool execution without changing the assistant's stop reason.
+const piRepeatLoopStatusKey = "linger.repeat_loop"
+
 // piPrefillProgressStatusKey names the fire-and-forget extension status update
 // carrying per-request queue and context-prefill progress from pi-mcp.mjs.
 const piPrefillProgressStatusKey = "linger.prefill_progress"
@@ -142,6 +145,12 @@ func (p *piProcess) answerDialog(frame []byte) {
 		}
 		return
 	}
+	if request.Method == "setStatus" && request.StatusKey == piRepeatLoopStatusKey && request.StatusText == "blocked" {
+		if turn := p.boundTurn(); turn != nil {
+			turn.observeRepeatLoop()
+		}
+		return
+	}
 	if request.Method == "setStatus" && request.StatusKey == piKVCacheStatusKey {
 		if turn := p.boundTurn(); turn != nil {
 			turn.observeKVCache(request.StatusText)
@@ -192,6 +201,17 @@ func (p *piProcess) answerDialog(frame []byte) {
 		value, _ := json.Marshal(verdict)
 		p.writeFrame(map[string]any{"type": "extension_ui_response", "id": request.ID, "value": string(value)})
 	}()
+}
+
+// Only a pending tool-use turn can be stopped by the managed repeat guard.
+func (t *piTurn) observeRepeatLoop() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.settledClosed || t.assistantStopReason != "toolUse" || t.failure != "" || t.aborted || !t.sawAssistant {
+		return
+	}
+	t.output = ""
+	t.failure = "[Linger loop guard] Stopped after repeated blocked tool requests. Try a different approach or provide new information."
 }
 
 func (p *piProcess) deliverMCPSync(payload string) {

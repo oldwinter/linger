@@ -115,8 +115,12 @@ components:
           type: string
         bot_username:
           type: string
+        linked_account_id:
+          type: string
+          description: The account on the external service that Another Me uses. Absent when the channel did not report it.
         remote_user_id:
           type: string
+          description: The only account on the external service whose messages Another Me accepts.
         remote_display_name:
           type: string
         pairing_active:
@@ -697,6 +701,14 @@ components:
         id:
           type: string
           minLength: 1
+    InternalIMChannelTranscriptionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - text
+      properties:
+        text:
+          type: string
     InternalIMChannelOutboundEvent:
       type: object
       additionalProperties: false
@@ -839,6 +851,10 @@ components:
         session:
           type: string
           description: Owner-scoped session reserved for cleanup before contacting a local plugin.
+        language:
+          type: string
+          maxLength: 35
+          description: Language tag of the interface the owner pairs from.
     InternalIMChannelPairingPollResult:
       type: object
       additionalProperties: false

@@ -104,12 +104,21 @@ func (m *HLSMaterializer) openRecoveryAudio(ctx context.Context, source store.Ca
 	if err = m.downloadOutput(ctx, source, input); err != nil {
 		return nil, err
 	}
+	return m.decodeRecoveryAudio(ctx, directory, input)
+}
+
+// decodeRecoveryAudio decodes input to the 16 kHz mono PCM that every
+// transcriber reads. Its options apply to the output. The result owns directory.
+func (m *HLSMaterializer) decodeRecoveryAudio(ctx context.Context, directory, input string, options ...string) (*recoveryAudio, error) {
 	output := filepath.Join(directory, "source.pcm")
 	ffmpeg, err := m.resolveFFmpeg()
 	if err != nil {
 		return nil, err
 	}
-	if outputBytes, cmdErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", input, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", output); cmdErr != nil {
+	// A playlist would make ffmpeg read other files or addresses.
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-y",
+		"-protocol_whitelist", "file", "-format_whitelist", "aac,amr,flac,matroska,mov,mp3,ogg,wav", "-i", input, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le"}, options...)
+	if outputBytes, cmdErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg, append(args, output)...); cmdErr != nil {
 		if msg := strings.TrimSpace(string(outputBytes)); msg != "" {
 			return nil, fmt.Errorf("decode recovery audio: %w: %s", cmdErr, msg)
 		}

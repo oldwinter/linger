@@ -74,6 +74,12 @@ export interface ContextViewSnapshot {
   release(): void;
 }
 
+/** One file that one Computer can download until released. */
+export interface PublishedMedia {
+  readonly sha256: string;
+  release(): void;
+}
+
 export interface ContextViewSnapshotInput {
   readonly computerId: string;
   readonly plan: RuntimeViewPlan;
@@ -91,6 +97,7 @@ export interface ContextViewSnapshotInput {
  */
 export interface ContextViewContent {
   snapshot(input: ContextViewSnapshotInput): Promise<ContextViewSnapshot>;
+  publishMedia(computerId: string, bytes: Uint8Array): PublishedMedia;
   /** Base URL handed to a Computer for the life of one connection. */
   contentUrl(
     computerId: string,
@@ -154,6 +161,11 @@ export function createContextViewContent(options: {
     );
   const published = new Map<string, Map<string, PublishedView>>();
   const digests = new Map<string, SourceDigest>();
+  const media = new Set<{
+    readonly computerId: string;
+    readonly sha256: string;
+    readonly bytes: Uint8Array;
+  }>();
 
   const sign = (payload: string): string =>
     createHmac("sha256", options.signingKey)
@@ -393,6 +405,11 @@ export function createContextViewContent(options: {
         },
       });
     },
+    publishMedia(computerId, bytes) {
+      const file = { computerId, sha256: sha256Hex(bytes), bytes };
+      media.add(file);
+      return { sha256: file.sha256, release: () => void media.delete(file) };
+    },
     contentUrl(computerId, connectionEpoch, publicOriginOverride) {
       const origin = publicOriginOverride
         ? new URL(publicOriginOverride).origin
@@ -433,6 +450,12 @@ export function createContextViewContent(options: {
         );
       }
       if (!SHA256.test(id)) return notFound();
+      if (kind === "media") {
+        for (const file of media)
+          if (file.computerId === principal.computerId && file.sha256 === id)
+            return fileResponse(file.bytes);
+        return notFound();
+      }
       const views = published.get(principal.computerId);
       if (kind === "views") {
         const view = views?.get(id);
@@ -467,14 +490,18 @@ export function createContextViewContent(options: {
       // The source changed after the snapshot; the next one names its content.
       if (bytes.byteLength !== file.sizeBytes || sha256Hex(bytes) !== id)
         return changed();
-      return new Response(new Uint8Array(bytes), {
-        headers: {
-          "content-type": "application/octet-stream",
-          "cache-control": "no-store",
-        },
-      });
+      return fileResponse(bytes);
     },
   };
+}
+
+function fileResponse(bytes: Uint8Array): Response {
+  return new Response(new Uint8Array(bytes), {
+    headers: {
+      "content-type": "application/octet-stream",
+      "cache-control": "no-store",
+    },
+  });
 }
 
 interface SourceFile {

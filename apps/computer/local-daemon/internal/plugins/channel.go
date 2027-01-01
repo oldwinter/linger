@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -110,13 +112,13 @@ func (m *Manager) stopChannel(k channelKey, p *channelProcess) {
 }
 
 func (c ChannelSpec) permits(r wire.PluginChannelRequest) bool {
-	if r.Method != "pair" && r.VerifyCode != "" || r.Method != "send_media" && r.DataBase64 != "" {
+	if r.Method != "pair" && r.VerifyCode != "" || r.Method != "send_media" && r.DataBase64 != "" || r.DataSHA256 != "" {
 		return false
 	}
 	if r.Method == "pair" {
 		return len(r.VerifyCode) <= 512
 	}
-	if r.Method == "stop" {
+	if r.Method == "stop" || r.Method == "disconnect" {
 		return true
 	}
 	if strings.TrimSpace(r.Peer) == "" {
@@ -132,7 +134,7 @@ func (c ChannelSpec) permits(r wire.PluginChannelRequest) bool {
 		if strings.HasPrefix(r.MediaType, "image/") {
 			kind = "image"
 		}
-		return len(r.DataBase64) > 0 && len(r.DataBase64) <= 699052 && slices.Contains(c.Capabilities, kind)
+		return len(r.DataBase64) > 0 && len(r.DataBase64) <= base64.StdEncoding.EncodedLen(MaxSentMediaBytes) && slices.Contains(c.Capabilities, kind)
 	}
 	return false
 }
@@ -161,6 +163,30 @@ func (k channelKey) sessionDir(fingerprint string) string {
 	return filepath.Join("channel-sessions", k.plugin, fingerprint, k.connector, k.session)
 }
 
+// loginMarketplaceFile names the marketplace of the package that owns a login.
+const loginMarketplaceFile = ".marketplace"
+
+// ownsLogin reports whether a package can use a login paired under fingerprint.
+// Besides the version that paired it, that is an update: an unmodified package
+// from the same marketplace. Desktop installs only a newer release over an
+// existing package, and the owner approves each version before it runs.
+func (m *Manager) ownsLogin(spec Spec, key channelKey, fingerprint string) bool {
+	if spec.fingerprint == fingerprint {
+		return true
+	}
+	if spec.marketplace == "" || !key.valid(fingerprint) {
+		return false
+	}
+	paired, err := privatefs.ReadFile(filepath.Join(m.stateDir, key.sessionDir(fingerprint), loginMarketplaceFile), maxReceiptBytes)
+	return err == nil && string(paired) == spec.marketplace
+}
+
+// valid reports whether the names from a request are safe in a path.
+func (k channelKey) valid(fingerprint string) bool {
+	_, err := hex.DecodeString(fingerprint)
+	return err == nil && len(fingerprint) == 64 && pluginIDPattern.MatchString(k.plugin) && pluginIDPattern.MatchString(k.connector) && dataFileName.MatchString(k.session)
+}
+
 func (m *Manager) removeChannelHome(k connectorKey, fingerprint, session string) error {
 	root, err := os.OpenRoot(m.stateDir)
 	if err == nil {
@@ -170,16 +196,38 @@ func (m *Manager) removeChannelHome(k connectorKey, fingerprint, session string)
 	return err
 }
 
+// signOut lets the plugin end a login at its provider before Linger deletes it.
+// It runs only a package that could still use the login, and its result never
+// matters: the deletion must work without the provider or the plugin.
+func (m *Manager) signOut(ctx context.Context, k connectorKey, fingerprint string, r wire.PluginChannelRequest) {
+	_, p, err := m.channelProcess(k, fingerprint, r)
+	if err != nil {
+		return
+	}
+	p.signOut(ctx, k, r.Session)
+	m.channelMu.Lock()
+	p.inFlight--
+	m.channelMu.Unlock()
+}
+
+func (p *channelProcess) signOut(ctx context.Context, k connectorKey, session string) {
+	ctx, cancel := context.WithTimeout(ctx, channelCallLimit)
+	defer cancel()
+	if _, err := p.rpc.call(ctx, "channel/disconnect", wire.PluginChannelRequest{ChannelID: k.connector, Session: session, Method: "disconnect"}); err != nil {
+		slog.Info("local_plugin.channel_sign_out_unconfirmed", "plugin_id", k.plugin, "channel_id", k.connector)
+	}
+}
+
 // Forgetting a retired grant must work even after the package has been
-// replaced, disabled or removed. Never launch any code on the cleanup path.
+// replaced, disabled or removed, so this never launches any code.
 func (m *Manager) disconnectSession(k connectorKey, fingerprint, session string) (wire.PluginDiagnostic, *wire.PluginChannelResult, error) {
 	d := wire.PluginDiagnostic{ID: k.plugin, Name: k.plugin, Source: "local", Fingerprint: fingerprint, Status: "not_installed", AllowedEnv: []wire.PluginEnvKeySpec{}, ConfiguredEnvKeys: []string{}, Models: []wire.RuntimeModel{}}
-	if _, err := hex.DecodeString(fingerprint); err != nil || len(fingerprint) != 64 || !pluginIDPattern.MatchString(k.plugin) || !pluginIDPattern.MatchString(k.connector) || !dataFileName.MatchString(session) || m.stateDir == "" {
+	key := channelKey{k, session}
+	if !key.valid(fingerprint) || m.stateDir == "" {
 		return d, nil, &PluginError{Code: CodeInvalidConfig, Message: "Invalid channel session."}
 	}
 	m.channelMu.Lock()
 	defer m.channelMu.Unlock()
-	key := channelKey{k, session}
 	if p := m.channels[key]; p != nil && p.fingerprint == fingerprint {
 		m.stopChannel(key, p)
 		if m.channels[key] != nil {
@@ -201,9 +249,12 @@ func (m *Manager) channelProcess(k connectorKey, fingerprint string, r wire.Plug
 	m.cacheMu.Unlock()
 	d := item.publicDiagnostic()
 	denied := &PluginError{Code: CodeInvalidConfig, Message: "Channel unavailable. Check the plugin, local execution policy and required fields."}
-	if !ok || item.localGrant == 0 || fingerprint == "" || item.spec.fingerprint != fingerprint || !dataFileName.MatchString(r.Session) {
+	key := channelKey{k, r.Session}
+	if !ok || item.localGrant == 0 || fingerprint == "" || !dataFileName.MatchString(r.Session) || !m.ownsLogin(item.spec, key, fingerprint) {
 		return d, nil, denied
 	}
+	// The caller matches the answer to the version it asked for.
+	d.Fingerprint = fingerprint
 	i := slices.IndexFunc(item.spec.Channels, func(c ChannelSpec) bool { return c.ID == k.connector })
 	if i < 0 || !item.spec.Channels[i].permits(r) {
 		return d, nil, denied
@@ -211,7 +262,6 @@ func (m *Manager) channelProcess(k connectorKey, fingerprint string, r wire.Plug
 	if r.Method != "stop" && (i >= len(d.Channels) || d.Channels[i].Status != "pairable") {
 		return d, nil, denied
 	}
-	key := channelKey{k, r.Session}
 	p := m.channels[key]
 	if r.Method == "stop" {
 		if p != nil {
@@ -223,7 +273,7 @@ func (m *Manager) channelProcess(k connectorKey, fingerprint string, r wire.Plug
 		return d, nil, nil
 	}
 	// A pairing poll cannot reopen an account, and traffic cannot use a pending login.
-	if p != nil && (r.Method == "pair") != p.provisional {
+	if p != nil && r.Method != "disconnect" && (r.Method == "pair") != p.provisional {
 		return d, nil, denied
 	}
 	if p != nil && p.draining && p.inFlight > 0 {
@@ -281,6 +331,10 @@ func (m *Manager) channelProcess(k connectorKey, fingerprint string, r wire.Plug
 				return d, nil, denied
 			}
 		}
+		if item.spec.fingerprint == fingerprint && item.spec.marketplace != "" {
+			// Without this file, an update only has to pair again.
+			_ = privatefs.WriteFile(filepath.Join(path, loginMarketplaceFile), []byte(item.spec.marketplace), false)
+		}
 		env["LINGER_CHANNEL_HOME"] = home
 		rpc, err := startStdioRPC(context.Background(), exe, c.Args, env)
 		if err != nil {
@@ -303,9 +357,25 @@ func (m *Manager) channelProcess(k connectorKey, fingerprint string, r wire.Plug
 	timer = time.AfterFunc(45*time.Second, func() {
 		m.channelMu.Lock()
 		defer m.channelMu.Unlock()
-		if p.timer == timer {
-			m.stopChannel(key, p)
+		if p.timer != timer {
+			return
 		}
+		if p.inFlight > 0 {
+			// Every call has its own limit, and an upload can take longer than this.
+			timer.Reset(45 * time.Second)
+			return
+		}
+		if p.provisional && !p.draining {
+			// The provider may have linked the account before the owner gave up.
+			// Draining keeps the pairing from completing in the meantime.
+			p.draining = true
+			p.inFlight++
+			m.channelMu.Unlock()
+			p.signOut(context.Background(), k, r.Session)
+			m.channelMu.Lock()
+			p.inFlight--
+		}
+		m.stopChannel(key, p)
 	})
 	p.timer = timer
 	p.inFlight++
@@ -366,12 +436,22 @@ func awaitsPairingInput(c *wire.PluginChannelChallenge) bool {
 	}))
 }
 
+// MaxSentMediaBytes is the largest file a channel can send, which is also the
+// largest one TeamHub stores.
+const MaxSentMediaBytes = 50 * 1024 * 1024
+
 const (
 	maxChannelPeerBytes       = 192
 	maxChannelExternalIDBytes = 256
 	// maxChannelTextChars is the gateway contract's limit in code points.
 	maxChannelTextChars = 16384
 	channelTextCutMark  = "\n[truncated]"
+	// maxChannelMediaBase64 is one received attachment of 1 MiB, encoded.
+	maxChannelMediaBase64 = 1398104
+	channelMediaCutMark   = "[attachment too large]"
+	// TeamHub refuses an upload whose name or media type exceeds these.
+	maxChannelFilenameBytes  = 255
+	maxChannelMediaTypeBytes = 128
 )
 
 // boundInbound makes a received message deliverable and names what it changed.
@@ -383,8 +463,21 @@ func boundInbound(r *wire.PluginChannelResult) string {
 		*r = wire.PluginChannelResult{State: "idle", Cursor: r.Cursor}
 		return "message_skipped"
 	}
-	// PostgreSQL text cannot hold U+0000.
 	change := ""
+	if len(r.DataBase64) > maxChannelMediaBase64 {
+		r.Filename, r.MediaType, r.DataBase64 = "", "", ""
+		r.Text = strings.TrimSpace(r.Text + "\n" + channelMediaCutMark)
+		change = "media_dropped"
+	}
+	r.Filename = strings.ReplaceAll(r.Filename, "\x00", "")
+	if cut := len(r.Filename) - maxChannelFilenameBytes; cut > 0 {
+		// Keep the end, which names the file type.
+		r.Filename = strings.ToValidUTF8(r.Filename[cut:], "")
+	}
+	if len(r.MediaType) > maxChannelMediaTypeBytes {
+		r.MediaType = ""
+	}
+	// PostgreSQL text cannot hold U+0000.
 	if strings.ContainsRune(r.Text, 0) {
 		r.Text = strings.ReplaceAll(r.Text, "\x00", "")
 		change = "text_sanitized"
@@ -396,11 +489,24 @@ func boundInbound(r *wire.PluginChannelResult) string {
 	return "text_truncated"
 }
 
-// ExchangeChannel dispatches one owner-scoped RPC without exposing secrets or Agent tools.
-func (m *Manager) ExchangeChannel(ctx context.Context, id, fingerprint string, r wire.PluginChannelRequest) (wire.PluginDiagnostic, *wire.PluginChannelResult, error) {
+// channelCall is what the plugin reads. A plugin that is not told to attach
+// media describes it in the text instead.
+type channelCall struct {
+	wire.PluginChannelRequest
+	AcceptsMedia bool `json:"accepts_media,omitempty"`
+}
+
+// channelCallLimit bounds one answer. Channels waits 20 seconds for it.
+const channelCallLimit = 18 * time.Second
+
+// ExchangeChannel dispatches one owner-scoped RPC without exposing secrets or
+// Agent tools. acceptsMedia says whether the caller can take a received
+// attachment and the account of a pairing.
+func (m *Manager) ExchangeChannel(ctx context.Context, id, fingerprint string, r wire.PluginChannelRequest, acceptsMedia bool) (wire.PluginDiagnostic, *wire.PluginChannelResult, error) {
 	k := connectorKey{id, r.ChannelID}
 	key := channelKey{k, r.Session}
 	if r.Method == "disconnect" {
+		m.signOut(ctx, k, fingerprint, r)
 		return m.disconnectSession(k, fingerprint, r.Session)
 	}
 	d, p, err := m.channelProcess(k, fingerprint, r)
@@ -410,7 +516,12 @@ func (m *Manager) ExchangeChannel(ctx context.Context, id, fingerprint string, r
 	if p == nil {
 		return d, &wire.PluginChannelResult{State: "stopped"}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	limit := channelCallLimit
+	if r.Method == "send_media" {
+		// The plugin uploads the whole file before it answers.
+		limit = 170 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	// A cancelled receive must not interrupt a send sharing its process.
 	// Drain the transport after the last in-flight call, even if a write stalls.
@@ -436,17 +547,23 @@ func (m *Manager) ExchangeChannel(ctx context.Context, id, fingerprint string, r
 			m.stopChannel(key, p)
 		}
 	}()
-	raw, err := p.rpc.call(ctx, "channel/"+r.Method, r)
+	raw, err := p.rpc.call(ctx, "channel/"+r.Method, channelCall{r, acceptsMedia && r.Method == "receive"})
 	var result wire.PluginChannelResult
 	if err == nil {
 		err = json.Unmarshal(raw, &result)
+	}
+	if !acceptsMedia || r.Method != "receive" || result.State != "message" {
+		result.Filename, result.MediaType, result.DataBase64 = "", "", ""
+	}
+	if !acceptsMedia || r.Method != "pair" || result.State != "paired" {
+		result.Account = ""
 	}
 	if err == nil && r.Method == "receive" && result.State == "message" {
 		if change := boundInbound(&result); change != "" {
 			slog.Warn("local_plugin.channel_message_bounded", "plugin_id", id, "channel_id", r.ChannelID, "change", change)
 		}
 	}
-	if err != nil || (r.Method == "pair" && len(raw) > 32768) || !validChallenge(r.Method, result.Challenge) || len(result.Qr) > 3072 || len(result.Cursor) > 512 || len(result.Peer) > maxChannelPeerBytes || len(result.ExternalID) > maxChannelExternalIDBytes || utf8.RuneCountInString(result.Text) > maxChannelTextChars || !slices.Contains([]string{"waiting", "paired", "idle", "message", "sent", "rejected", "unknown", "failed"}, result.State) {
+	if err != nil || (r.Method == "pair" && len(raw) > 32768) || !validChallenge(r.Method, result.Challenge) || len(result.Qr) > 3072 || len(result.Cursor) > 512 || len(result.Peer) > maxChannelPeerBytes || len(result.Account) > maxChannelPeerBytes || len(result.ExternalID) > maxChannelExternalIDBytes || utf8.RuneCountInString(result.Text) > maxChannelTextChars || !slices.Contains([]string{"waiting", "paired", "idle", "message", "sent", "rejected", "unknown", "failed"}, result.State) {
 		m.channelMu.Lock()
 		if ctx.Err() != nil {
 			p.draining = true

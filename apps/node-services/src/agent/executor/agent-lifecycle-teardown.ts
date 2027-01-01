@@ -42,6 +42,10 @@ export interface AgentTeardownRuntime<TRuntimeSettings> {
   readonly clearDetachedMaintenanceTimers: (agentId: AgentId) => void;
   readonly clearRestoreRetry: (ref: ExecutionContextRef) => void;
   readonly clearRestoreRetriesForAgent?: (agentId: AgentId) => number;
+  readonly abortUnusedPresenceWorkForAgent?: (
+    agentId: AgentId,
+    reason: Error,
+  ) => void;
 }
 
 function tryDecodeAgentContextRef(
@@ -164,6 +168,10 @@ export async function runAgentDeleteTeardown<TRuntimeSettings>(
 
   runtime.deletingAgents.add(agentId);
   try {
+    runtime.abortUnusedPresenceWorkForAgent?.(
+      agentId,
+      new Error("Agent is being deleted"),
+    );
     runtime.clearIdentityRetryTimer(agentId);
     runtime.clearDetachedMaintenanceTimers(agentId);
     const storedRecords: readonly ExecutionContextRecord[] =
@@ -267,6 +275,10 @@ export async function runAgentSuspendTeardown<TRuntimeSettings>(
 ): Promise<"suspended" | "not_found"> {
   runtime.deletingAgents.add(agentId);
   try {
+    runtime.abortUnusedPresenceWorkForAgent?.(
+      agentId,
+      new Error("Agent is being deleted"),
+    );
     runtime.clearIdentityRetryTimer(agentId);
     runtime.clearDetachedMaintenanceTimers(agentId);
     const storedRecords: readonly ExecutionContextRecord[] =

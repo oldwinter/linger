@@ -220,7 +220,7 @@ func TestSharedTaskHygienePrunesDeadDeduplicatesAndVacuumsBloatedSQLite(t *testi
 	liveKey := `["alter_ego","agent-1","task-live"]`
 	liveRec := applyScoped(t, store, scopedView("live-1", liveKey, alterScope("task-live", "room-1")))
 	liveLink := filepath.Join(liveRec.EffectiveWorkspacePath(), "playground", "task-live")
-	liveTarget := filepath.Join(tasksDir, "tenants", SharedTaskKey("tenant-1"), "agents", SharedTaskKey("agent-1"), "rooms", SharedTaskKey("room-1"), "tasks", "task-live")
+	liveTarget := filepath.Join(tasksDir, SharedTaskRoomKey("tenant-1", "agent-1", "room-1"), "task-live")
 	if _, err := os.Lstat(liveLink); err != nil {
 		t.Fatalf("expected live link: %v", err)
 	}

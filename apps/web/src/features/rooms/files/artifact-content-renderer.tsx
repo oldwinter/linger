@@ -1,5 +1,9 @@
 import { PreviewZoom } from "./preview-zoom-lingerx";
-import { MinusSignIcon, PlusSignIcon } from "@hugeicons/core-free-icons";
+import {
+  MinusSignIcon,
+  PlusSignIcon,
+  ViewIcon,
+} from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
@@ -11,6 +15,13 @@ import type { ArtifactRendererKind } from "./artifact-renderer-policy";
 import { renderMermaidSvg } from "../mermaid-preview-adapter";
 import { MermaidSvgPreview } from "../mermaid-svg-preview";
 import { filePreviewMessages as m } from "./file-preview.messages";
+import { htmlArtifactWorkbenchMessages as wm } from "./html-artifact-workbench-lingerx/html-artifact-workbench.messages";
+import {
+  NativeArtifactPreview,
+  desktopArtifactPreview,
+  isHttpDocumentPreviewUrl,
+  type DesktopArtifactPreviewOverlaySpec,
+} from "./native-artifact-preview";
 
 const HtmlArtifactWorkbench = lazy(async () => {
   const module =
@@ -18,15 +29,23 @@ const HtmlArtifactWorkbench = lazy(async () => {
   return { default: module.HtmlArtifactWorkbench };
 });
 
+export type HtmlPreviewEngine = "workbench" | "native";
+
 export interface ArtifactContentRendererProps {
   documentId?: string;
+  documentVersionId?: string;
   filename: string;
+  hidden?: boolean;
+  htmlPreviewEngine?: HtmlPreviewEngine;
   kind: Exclude<
     ArtifactRendererKind,
     "csv" | "download" | "markdown" | "media" | "office" | "pdf"
   >;
   objectUrl?: string;
   onError?: (message: string) => void;
+  onHtmlPreviewEngineChange?: (engine: HtmlPreviewEngine) => void;
+  onOverlayAction?: (actionId: string) => void;
+  overlaySpec?: DesktopArtifactPreviewOverlaySpec | null;
   previewRefreshKey?: number;
   previewUrl?: string;
   textContent?: string;
@@ -35,16 +54,40 @@ export interface ArtifactContentRendererProps {
 
 export function ArtifactContentRenderer({
   documentId,
+  documentVersionId,
   filename,
+  hidden = false,
+  htmlPreviewEngine,
   kind,
   objectUrl,
   onError,
+  onHtmlPreviewEngineChange,
+  onOverlayAction,
+  overlaySpec,
   previewRefreshKey,
   previewUrl,
   textContent,
   versionId,
 }: ArtifactContentRendererProps) {
   const t = useT();
+  const engineScopeKey = `${documentId ?? ""}:${documentVersionId ?? versionId ?? ""}:${previewUrl ?? ""}`;
+  const [uncontrolledEngine, setUncontrolledEngine] = useState<{
+    readonly scopeKey: string;
+    readonly engine: HtmlPreviewEngine;
+  }>({ scopeKey: engineScopeKey, engine: "workbench" });
+  const activeHtmlEngine: HtmlPreviewEngine =
+    htmlPreviewEngine ??
+    (uncontrolledEngine.scopeKey === engineScopeKey
+      ? uncontrolledEngine.engine
+      : "workbench");
+  const selectHtmlEngine = (next: HtmlPreviewEngine) => {
+    if (onHtmlPreviewEngineChange) {
+      onHtmlPreviewEngineChange(next);
+      return;
+    }
+    setUncontrolledEngine({ scopeKey: engineScopeKey, engine: next });
+  };
+
   if (kind === "text") {
     return (
       <pre
@@ -57,6 +100,53 @@ export function ArtifactContentRenderer({
   }
 
   if (kind === "html") {
+    const nativeView = previewUrl ? desktopArtifactPreview() : undefined;
+    const canUseNativeView = Boolean(
+      nativeView && isHttpDocumentPreviewUrl(previewUrl),
+    );
+    if (
+      activeHtmlEngine === "native" &&
+      canUseNativeView &&
+      nativeView &&
+      previewUrl
+    ) {
+      return (
+        <div
+          className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-app-surface"
+          data-html-preview-engine="native"
+        >
+          <div
+            aria-label={t(wm.nativePreviewToolbarAria)}
+            className="flex shrink-0 items-center justify-end gap-1.5 border-b border-border/70 bg-app-surface px-2.5 py-1.5"
+            data-testid="html-native-preview-toolbar"
+            role="toolbar"
+          >
+            <button
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border/70 bg-app-canvas px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="html-preview-switch-workbench"
+              onClick={() => selectHtmlEngine("workbench")}
+              title={t(wm.switchToWorkbenchPreviewTitle)}
+              type="button"
+            >
+              <Icon icon={ViewIcon} size={13} />
+              <span>{t(wm.switchToWorkbenchPreview)}</span>
+            </button>
+          </div>
+          <div className="relative min-h-0 flex-1">
+            <NativeArtifactPreview
+              documentVersionId={documentVersionId ?? versionId}
+              filename={filename}
+              hidden={hidden}
+              onError={onError}
+              onOverlayAction={onOverlayAction}
+              overlaySpec={overlaySpec}
+              previewUrl={previewUrl}
+              view={nativeView}
+            />
+          </div>
+        </div>
+      );
+    }
     if (previewUrl || versionId || documentId) {
       return (
         <Suspense
@@ -65,6 +155,7 @@ export function ArtifactContentRenderer({
               <PreviewZoom key={`${previewUrl}:${previewRefreshKey ?? 0}`}>
                 <iframe
                   className="block h-full min-h-0 w-full border-0 bg-app-surface"
+                  onError={() => onError?.(translate(m.htmlPreviewUnreachable))}
                   sandbox="allow-scripts"
                   src={previewUrl}
                   title={t(m.previewFile, { name: filename })}
@@ -85,6 +176,9 @@ export function ArtifactContentRenderer({
             documentId={documentId}
             filename={filename}
             key={`${documentId ?? filename}:${versionId ?? ""}:${previewUrl ?? ""}:${previewRefreshKey ?? 0}`}
+            onSwitchToNativePreview={
+              canUseNativeView ? () => selectHtmlEngine("native") : undefined
+            }
             previewRefreshKey={previewRefreshKey}
             previewUrl={previewUrl}
             textContent={textContent}

@@ -86,6 +86,7 @@ export const chatMessages = defineMessages("chat", {
   fileTypeVideo: "Video",
   fileTypeWorkflow: "Workflow",
   fileTypeText: "Text",
+  fileTypeScript: "Script",
   fileTypeOnlineDocument: "Online document",
   untitledDocument: "Document",
   // Timeline chrome.

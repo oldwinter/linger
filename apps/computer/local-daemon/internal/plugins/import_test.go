@@ -276,7 +276,7 @@ func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 		t.Fatalf("restored unchanged package did not regain grant: %+v", got)
 	}
 	seen := m.readChecks()
-	overlapping, err := scanLocalManifests(m.pluginsDir, "", nil, nil, storeVerifyPolicy{forceFull: true})
+	overlapping, err := scanLocalManifests(t.Context(), m.pluginsDir, "", nil, nil, storeVerifyPolicy{forceFull: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +367,7 @@ func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 	officialRestart := NewManager(officialOpts)
 	defer officialRestart.Close()
 	officialRestart.StartupSnapshot(t.Context())
-	if got := officialRestart.active["official"]; got.spec.fingerprint == officialFP || got.diagnostic.Enabled || got.spec.official || got.localGrant != 0 {
+	if got := officialRestart.active["official"]; got.spec.fingerprint == officialFP || got.diagnostic.Enabled || got.spec.official() || got.localGrant != 0 {
 		t.Fatalf("restart kept approval or official exception for tampered dependency: %+v", got)
 	}
 	tamperedDiag := om.Discover(t.Context(), nil).Plugins[0]
@@ -463,7 +463,7 @@ func TestLegacyOfficialRuntimeStoreEntryFailsClosedUntilRebound(t *testing.T) {
 	restarted := NewManager(opts)
 	defer restarted.Close()
 	restarted.StartupSnapshot(t.Context())
-	if got := restarted.active["legacy"]; got.spec.official || got.localGrant != 0 || got.localAllowed() || got.publicDiagnostic().AllowUnverified != nil || got.diagnostic.Status != "error" || restarted.ActiveSkills().Root != "" {
+	if got := restarted.active["legacy"]; got.spec.official() || got.localGrant != 0 || got.localAllowed() || got.publicDiagnostic().AllowUnverified != nil || got.diagnostic.Status != "error" || restarted.ActiveSkills().Root != "" {
 		t.Fatalf("legacy unbound official runtime did not fail closed on restart: %+v", got)
 	}
 	if diag := restarted.Discover(t.Context(), nil).Plugins[0]; !diag.Enabled || diag.AllowUnverified != nil || diag.Status != "error" || restarted.active["legacy"].localGrant != 0 {
@@ -485,7 +485,7 @@ func TestLegacyOfficialRuntimeStoreEntryFailsClosedUntilRebound(t *testing.T) {
 	defer recovered.Close()
 	recovered.StartupSnapshot(t.Context())
 	got := recovered.active["legacy"]
-	if !got.spec.official || got.localGrant == 0 || !recovered.canLaunch("legacy", got.localGrant) || recovered.ActiveSkills().Root == "" {
+	if !got.spec.official() || got.localGrant == 0 || !recovered.canLaunch("legacy", got.localGrant) || recovered.ActiveSkills().Root == "" {
 		t.Fatalf("official runtime failed to recover after reviewed acceptance: %+v", got)
 	}
 	if diag := recovered.Discover(t.Context(), nil).Plugins[0]; !diag.Enabled || diag.AllowUnverified == nil || !*diag.AllowUnverified || diag.Status != "ready" {

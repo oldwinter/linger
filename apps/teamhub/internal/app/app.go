@@ -127,6 +127,7 @@ type App struct {
 	broker                          *realtime.Broker
 	roomPresence                    roomPresenceThrottle
 	roomComposePresence             roomPresenceThrottle
+	directRoomOpenPresence          roomPresenceThrottle
 	phoneRoomPresence               roomPresenceThrottle
 	realtimeListener                *realtime.Listener
 	streamsDone                     context.Context
@@ -1200,6 +1201,7 @@ func (a *App) startWorkersNow(ctx context.Context, skip ...Worker) error {
 		push.SetDefaultPushServiceURL(a.mobilePushServiceURL).
 			SetHostName(a.mobileGateway.ComputerName()).
 			SetNotificationPreferences(a.notificationPrefs)
+		push.SetStaticDH(a.mobileGateway.StaticDH)
 	}
 	if runs(JobQueue) {
 		if err := a.startJobs(ctx, runs, push); err != nil {

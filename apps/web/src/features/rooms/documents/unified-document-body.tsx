@@ -39,7 +39,10 @@ import { documentQueryKey } from "../room-queries";
 
 import { DocumentBodySkeleton } from "./document-body-skeleton";
 import { documentPageMessages as m } from "./document-page.messages";
-import { DocumentVersionPreview } from "./document-version-preview";
+import {
+  DocumentVersionPreview,
+  type DocumentSidebarHtmlActions,
+} from "./document-version-preview";
 import { EditableDocumentTitle } from "./editable-document-title";
 import { RoomDocumentBlockNoteEditor } from "./room-document-blocknote-editor-loader";
 import type {
@@ -54,9 +57,11 @@ import { isMailCanvasTarget } from "./canvas/canvas-targets";
 
 interface UnifiedDocumentBodyProps {
   documentContentRef: MutableRefObject<HTMLDivElement | null>;
+  hidden?: boolean;
   isWikiPage: boolean;
   knowledgeTitle: string | undefined;
   model: UnifiedDocumentPageModel;
+  sidebarHtmlActions?: DocumentSidebarHtmlActions;
   /** The actions above a page's title, scrolling away with it. */
   topbar?: ReactNode;
   wikiLinks: ReturnType<typeof useWikiDocumentLinks>;
@@ -68,9 +73,11 @@ interface UnifiedDocumentBodyProps {
  */
 export function UnifiedDocumentBody({
   documentContentRef,
+  hidden = false,
   isWikiPage,
   knowledgeTitle,
   model,
+  sidebarHtmlActions,
   topbar,
   wikiLinks,
 }: UnifiedDocumentBodyProps) {
@@ -214,6 +221,7 @@ export function UnifiedDocumentBody({
             client={client}
             document={activeDocument}
             documentTitle={knowledgeTitle}
+            hidden={hidden}
             knownVersion={currentVersion}
             onRequestLintFix={onRequestLintFix}
             onVersionSaved={(savedVersion) => {
@@ -246,6 +254,7 @@ export function UnifiedDocumentBody({
               });
             }}
             pageResource={wikiPath}
+            sidebarHtmlActions={sidebarHtmlActions}
           />
         </>
       ) : session && document && actor ? (

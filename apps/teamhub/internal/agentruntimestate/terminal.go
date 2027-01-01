@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -147,6 +149,29 @@ func stopRunStatuses(ctx context.Context, queries *store.Queries, runs []store.T
 		}
 		if err := log.publish(ctx, queries); err != nil {
 			return err
+		}
+		isTask := log.run.TaskID.Valid && log.run.TaskID.String != ""
+		if stop.status == "failed" && !isTask && log.publishable {
+			if _, err := queries.GetMobilePushFailedRun(ctx, status.runID); err == nil {
+				args, err := json.Marshal(jobs.MobileMilestonePushArgs{
+					Milestone: jobs.MobileMilestoneRunFailed,
+					EventID:   idgen.New("run_failed"),
+					TenantID:  log.run.TenantID,
+					RoomID:    status.roomID,
+					RunID:     status.runID,
+				})
+				if err != nil {
+					return err
+				}
+				if err := queries.EnqueueMobileMilestonePush(ctx, store.EnqueueMobileMilestonePushParams{
+					TenantID: log.run.TenantID,
+					Args:     args,
+				}); err != nil {
+					return err
+				}
+			} else if !isNoRows(err) {
+				return err
+			}
 		}
 	}
 	return nil

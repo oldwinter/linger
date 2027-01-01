@@ -891,7 +891,8 @@ describe("runPackagedInstallerPiSmoke", () => {
               return;
             }
             res.writeHead(202, { "content-type": "application/json" });
-            res.end(JSON.stringify({ id: jobId, state: "succeeded" }));
+            const state = process.env.LINGER_COMPUTER_DAEMON === ${JSON.stringify(daemonExecutable)} ? "succeeded" : "failed";
+            res.end(JSON.stringify({ id: jobId, state }));
             return;
           }
           res.writeHead(404, { "content-type": "application/json" });
@@ -961,6 +962,7 @@ describe("runPackagedInstallerPiSmoke", () => {
         nodeExecutable: process.execPath,
         daemonExecutable,
         installerEntry,
+        daemonExecutable,
         home,
         bundledPi,
         extension,

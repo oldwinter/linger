@@ -517,8 +517,8 @@ func newAntigravityTurn(
 		turnID: "antigravity-turn-" + piRandomHex(12),
 		hookEP: hookEP,
 		events: make(chan Event, antigravityEventBuffer), outcome: make(chan Outcome, 1),
-		wakeCh: make(chan struct{}, 1), configOptionsCh: make(chan struct{}, 1), done: make(chan struct{}),
-		tools: map[string]BackgroundTool{}, calls: map[string]acpUpdate{}, phase: "running",
+		wakeCh: make(chan struct{}, 1), settleCh: make(chan struct{}), configOptionsCh: make(chan struct{}, 1), done: make(chan struct{}),
+		tools: map[string]BackgroundTool{}, daemonTools: map[string]bool{}, calls: map[string]acpUpdate{}, phase: "running",
 		requests: newModelRequestClock(GranularityDelta),
 	}
 }
@@ -603,6 +603,8 @@ type antigravityTurn struct {
 	events          chan Event
 	outcome         chan Outcome
 	wakeCh          chan struct{}
+	settleCh        chan struct{}
+	settleOnce      sync.Once
 	configOptionsCh chan struct{}
 	done            chan struct{}
 	emitMu          sync.RWMutex
@@ -618,6 +620,16 @@ type antigravityTurn struct {
 	// background is set when the turn enters background wait so the process is
 	// never parked with a background continuation in flight.
 	background bool
+	// fullyIdle is set when the runtime's Stop hook reports fullyIdle=true, so
+	// unclosed ACP tool records do not force a 30-minute background wait.
+	fullyIdle bool
+	// backgroundSettled is set when a background wait is settled early (either
+	// daemon-only tools or a confirmed final Room reply with shell-only open
+	// commands).
+	backgroundSettled bool
+	// backgroundReplyChecked suppresses duplicate read-only StopHook queries
+	// between Stop(fullyIdle=false) and end_turn when no tool activity changed.
+	backgroundReplyChecked bool
 	// sawActivity records whether the prompted turn observed any reasoning,
 	// tool call, or plan. Antigravity surfaces some upstream refusals as a
 	// plain agent_message_chunk followed by end_turn with no usage or activity.
@@ -647,7 +659,11 @@ type antigravityTurn struct {
 	postToolOutput        strings.Builder
 	lastMessageChunk      string
 	tools                 map[string]BackgroundTool
-	calls                 map[string]acpUpdate
+	// daemonTools marks open ACP tool calls explicitly started with
+	// IsDaemon=true; they still stream progress/output but never hold the turn
+	// in waiting_background.
+	daemonTools map[string]bool
+	calls       map[string]acpUpdate
 	// Last progress per started call. Keep the IDs through the turn so a repeated
 	// start cannot reopen a finished activity.
 	publishedTools map[string]string
@@ -707,6 +723,12 @@ func (t *antigravityTurn) triggerWake() {
 	}
 }
 
+func (t *antigravityTurn) triggerSettle() {
+	t.settleOnce.Do(func() {
+		close(t.settleCh)
+	})
+}
+
 func (t *antigravityTurn) takeSteersLocked() []*antigravitySteer {
 	if len(t.steers) == 0 {
 		return nil
@@ -733,13 +755,19 @@ func (t *antigravityTurn) rejectSteersLocked() {
 	t.steers = nil
 }
 
-func (t *antigravityTurn) snapshotToolsLocked() []BackgroundTool {
+func (t *antigravityTurn) waitingToolsLocked() []BackgroundTool {
 	if len(t.tools) == 0 {
 		return nil
 	}
 	tools := make([]BackgroundTool, 0, len(t.tools))
-	for _, tool := range t.tools {
+	for id, tool := range t.tools {
+		if t.daemonTools[id] {
+			continue
+		}
 		tools = append(tools, tool)
+	}
+	if len(tools) == 0 {
+		return nil
 	}
 	sort.Slice(tools, func(i, j int) bool {
 		if !tools[i].StartedAt.Equal(tools[j].StartedAt) {
@@ -748,6 +776,26 @@ func (t *antigravityTurn) snapshotToolsLocked() []BackgroundTool {
 		return tools[i].CallID < tools[j].CallID
 	})
 	return tools
+}
+
+func (t *antigravityTurn) hasWaitingToolsLocked() bool {
+	for id := range t.tools {
+		if !t.daemonTools[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *antigravityTurn) checkBackgroundReplyConfirmed(ctx context.Context, stopHook StopHookFunc) bool {
+	if stopHook == nil || ctx.Err() != nil {
+		return false
+	}
+	decision := stopHook(ctx, StopHookRequest{
+		Runtime:        "antigravity",
+		BackgroundWait: true,
+	})
+	return decision.ReplyConfirmed
 }
 
 func (t *antigravityTurn) emit(event Event) {
@@ -786,8 +834,8 @@ func (t *antigravityTurn) steer(ctx context.Context, request SteerRequest) (Stee
 		return SteerAck{}, err
 	}
 	t.mu.Lock()
-	if t.ended || t.runCtx.Err() != nil || request.ExpectedTurnID != t.turnID {
-		ended := t.ended
+	if t.ended || t.backgroundSettled || t.runCtx.Err() != nil || request.ExpectedTurnID != t.turnID {
+		ended := t.ended || t.backgroundSettled
 		actual := t.turnID
 		if ended {
 			actual = ""
@@ -810,6 +858,9 @@ func (t *antigravityTurn) steer(ctx context.Context, request SteerRequest) (Stee
 	wake := t.phase == "waiting_background"
 	t.mu.Unlock()
 	if fn := antigravityOnSteerQueued; fn != nil {
+		fn()
+	}
+	if fn := acpOnSteerQueued; fn != nil {
 		fn()
 	}
 	if wake {
@@ -992,6 +1043,8 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 		}
 		emitResumed := false
 		trigger := "background_continuation"
+		t.fullyIdle = false
+		t.backgroundReplyChecked = false
 		if t.phase == "waiting_background" {
 			t.phase = "running"
 			if t.wokenByUser {
@@ -1041,78 +1094,141 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 		// Drain ACP stdout notifications written before this out-of-band HTTP
 		// hook so tool state and text message boundaries reflect prior frames.
 		t.proc.drainStdout(stopCtx)
+		cleanStop := (req.TerminationReason == "" || req.TerminationReason == "NO_TOOL_CALL") &&
+			strings.TrimSpace(req.Error) == ""
+		daemonOnly := false
 		if req.FullyIdle != nil && !*req.FullyIdle {
 			t.mu.Lock()
 			if t.ended || t.runCtx.Err() != nil {
 				t.mu.Unlock()
 				return AntigravityHookResponse{}
 			}
-			tools := t.snapshotToolsLocked()
+			tools := t.waitingToolsLocked()
+			hasAnyOpenTools := len(t.tools) > 0
 			hasSteers := len(t.steers) > 0
-			emitWaiting := false
-			if len(tools) > 0 {
-				if hasSteers {
-					// Wake immediately rather than advertising background idle wait when
-					// a steer is already waiting.
-				} else if t.phase != "waiting_background" {
-					t.phase = "waiting_background"
-					t.background = true
-					emitWaiting = true
-				}
+			stopHook := t.spec.StopHook
+			alreadySettled := t.backgroundSettled
+			checkReply := cleanStop && !alreadySettled && !t.backgroundReplyChecked && len(tools) > 0 && !hasSteers && stopHook != nil && allShellBackgroundTools(tools)
+			if checkReply {
+				t.backgroundReplyChecked = true
 			}
+			daemonOnly = cleanStop && !hasSteers && !alreadySettled && len(tools) == 0 && hasAnyOpenTools
 			t.mu.Unlock()
-			if len(tools) > 0 && hasSteers {
-				t.triggerWake()
-			} else if emitWaiting {
-				if t.profile.Logger != nil {
-					t.profile.Logger.Info("antigravity.hook.background_waiting", "session_id", req.ConversationID, "tool_count", len(tools))
+
+			if !daemonOnly {
+				replyConfirmed := false
+				if checkReply {
+					replyConfirmed = t.checkBackgroundReplyConfirmed(stopCtx, stopHook)
 				}
-				t.emit(Event{
-					Kind:            EventBackgroundWaiting,
-					ObservedAt:      time.Now(),
-					BackgroundTools: tools,
-				})
+				t.mu.Lock()
+				if t.ended || t.runCtx.Err() != nil {
+					t.mu.Unlock()
+					return AntigravityHookResponse{}
+				}
+				tools = t.waitingToolsLocked()
+				hasAnyOpenTools = len(t.tools) > 0
+				hasSteers = len(t.steers) > 0
+				if replyConfirmed && !hasSteers && allShellBackgroundTools(tools) {
+					t.background = true
+					t.backgroundSettled = true
+					toolCount := len(tools)
+					t.mu.Unlock()
+					if t.profile.Logger != nil {
+						t.profile.Logger.Info("antigravity.hook.background_wait_settled",
+							"session_id", req.ConversationID, "reason", "reply_confirmed", "tool_count", toolCount)
+					}
+					t.triggerSettle()
+					return AntigravityHookResponse{}
+				}
+				emitWaiting := false
+				if len(tools) > 0 {
+					if hasSteers {
+						// Wake immediately rather than advertising background idle wait when
+						// a steer is already waiting.
+					} else if t.phase != "waiting_background" {
+						t.phase = "waiting_background"
+						t.background = true
+						emitWaiting = true
+					}
+				}
+				t.mu.Unlock()
+				if hasAnyOpenTools && hasSteers {
+					t.triggerWake()
+				} else if emitWaiting {
+					if t.profile.Logger != nil {
+						t.profile.Logger.Info("antigravity.hook.background_waiting", "session_id", req.ConversationID, "tool_count", len(tools))
+					}
+					t.emit(Event{
+						Kind:            EventBackgroundWaiting,
+						ObservedAt:      time.Now(),
+						BackgroundTools: tools,
+					})
+				}
+				return AntigravityHookResponse{}
 			}
-			return AntigravityHookResponse{}
 		}
 		t.mu.Lock()
-		eligible := t.spec.StopHook != nil && !t.ended && t.runCtx.Err() == nil && len(t.tools) == 0 && len(t.steers) == 0 &&
-			(req.TerminationReason == "" || req.TerminationReason == "NO_TOOL_CALL") &&
-			strings.TrimSpace(req.Error) == ""
+		if req.FullyIdle != nil && *req.FullyIdle {
+			t.fullyIdle = true
+		}
+		eligible := cleanStop && t.spec.StopHook != nil && !t.ended && t.runCtx.Err() == nil && (!t.hasWaitingToolsLocked() || t.fullyIdle) && len(t.steers) == 0
 		goalActive := t.goalActive
 		alreadyBlocked := t.stopHookBlocked
 		stopHookActive := antigravityStopHookActive(req, goalActive, alreadyBlocked)
 		stopHook := t.spec.StopHook
 		t.mu.Unlock()
-		if !eligible {
-			return AntigravityHookResponse{}
-		}
-		decision := stopHook(stopCtx, StopHookRequest{
-			Runtime:        "antigravity",
-			StopHookActive: stopHookActive,
-		})
-		if decision.Action == "block" && (!goalActive || !alreadyBlocked) {
-			reason := strings.TrimSpace(decision.Reason)
-			if reason != "" {
-				t.proc.drainStdout(stopCtx)
-				t.mu.Lock()
-				if t.ended || t.runCtx.Err() != nil || (t.goalActive && t.stopHookBlocked) {
+		if eligible {
+			decision := stopHook(stopCtx, StopHookRequest{
+				Runtime:        "antigravity",
+				StopHookActive: stopHookActive,
+			})
+			if decision.Action == "block" && (!goalActive || !alreadyBlocked) {
+				reason := strings.TrimSpace(decision.Reason)
+				if reason != "" {
+					t.proc.drainStdout(stopCtx)
+					t.mu.Lock()
+					if t.ended || t.runCtx.Err() != nil || (t.goalActive && t.stopHookBlocked) {
+						t.mu.Unlock()
+						return AntigravityHookResponse{}
+					}
+					t.fullyIdle = false
+					t.backgroundReplyChecked = false
+					t.stopHookBlocked = true
+					t.textID = ""
 					t.mu.Unlock()
+					if t.profile.Logger != nil {
+						t.profile.Logger.Info("antigravity.hook.stop_blocked",
+							"session_id", req.ConversationID,
+							"execution_num", req.ExecutionNum,
+							"goal_active", goalActive,
+							"stop_hook_active", stopHookActive,
+						)
+					}
+					return AntigravityHookResponse{Decision: "continue", Reason: reason}
+				}
+			}
+		}
+		if daemonOnly {
+			t.mu.Lock()
+			if !t.ended && t.runCtx.Err() == nil && !t.backgroundSettled && len(t.tools) > 0 {
+				if len(t.steers) > 0 {
+					t.mu.Unlock()
+					t.triggerWake()
 					return AntigravityHookResponse{}
 				}
-				t.stopHookBlocked = true
-				t.textID = ""
-				t.mu.Unlock()
-				if t.profile.Logger != nil {
-					t.profile.Logger.Info("antigravity.hook.stop_blocked",
-						"session_id", req.ConversationID,
-						"execution_num", req.ExecutionNum,
-						"goal_active", goalActive,
-						"stop_hook_active", stopHookActive,
-					)
+				if !t.hasWaitingToolsLocked() {
+					t.background = true
+					t.backgroundSettled = true
+					t.mu.Unlock()
+					if t.profile.Logger != nil {
+						t.profile.Logger.Info("antigravity.hook.background_wait_settled",
+							"session_id", req.ConversationID, "reason", "daemon_tools_only")
+					}
+					t.triggerSettle()
+					return AntigravityHookResponse{}
 				}
-				return AntigravityHookResponse{Decision: "continue", Reason: reason}
 			}
+			t.mu.Unlock()
 		}
 		return AntigravityHookResponse{}
 	}
@@ -1686,12 +1802,47 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	releases = append(releases, release)
 
 	var stopReason string
+prompts:
 	for {
 		res, ok := queue.pop()
 		if !ok {
 			select {
 			case <-queue.ready:
 				continue
+			case <-t.settleCh:
+				_, _ = t.cancelPrompt(sessionID)
+				stopReason = "end_turn"
+				grace := time.NewTimer(acpSettleCancelWait)
+			drainSettled:
+				for {
+					if res, ok := queue.pop(); ok {
+						if res.err == nil {
+							_, gotUsage, nonzeroUsage := t.recordPromptUsage(modelName, res.raw, totalUsage, lastUsage, appDataDir, sessionID, &stepTranscriptOffset)
+							if gotUsage {
+								hasUsage = true
+							}
+							if nonzeroUsage {
+								hasNonzeroUsage = true
+							}
+						}
+						if res.gen >= activeGen {
+							break drainSettled
+						}
+						continue
+					}
+					select {
+					case <-queue.ready:
+						continue
+					case <-grace.C:
+						break drainSettled
+					case <-t.proc.conn.closed:
+						break drainSettled
+					case <-t.runCtx.Done():
+						break drainSettled
+					}
+				}
+				grace.Stop()
+				break prompts
 			case <-t.wakeCh:
 				nextLogOffset := antigravityFileOffset(acpLogPath)
 				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
@@ -1748,9 +1899,92 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		sentWakePrompt := false
 		for !sentWakePrompt {
 			t.mu.Lock()
-			openTools := t.snapshotToolsLocked()
+			if t.fullyIdle || t.backgroundSettled {
+				stillWaiting := t.phase == "waiting_background"
+				if stillWaiting {
+					t.phase = "running"
+				}
+				t.mu.Unlock()
+				if stillWaiting {
+					t.emit(Event{Kind: EventBackgroundResumed, ObservedAt: time.Now(), BackgroundTrigger: "background_continuation"})
+				}
+				break
+			}
+			openTools := t.waitingToolsLocked()
 			hasSteers := len(t.steers) > 0
 			wasWaiting := t.phase == "waiting_background"
+			if len(openTools) == 0 {
+				if wasWaiting {
+					t.phase = "running"
+				}
+				t.mu.Unlock()
+				if wasWaiting {
+					t.emit(Event{Kind: EventBackgroundResumed, ObservedAt: time.Now(), BackgroundTrigger: "background_continuation"})
+				}
+				break
+			}
+			if hasSteers {
+				t.mu.Unlock()
+				nextLogOffset := antigravityFileOffset(acpLogPath)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
+				if wakeRelease != nil {
+					releases = append(releases, wakeRelease)
+				}
+				if wakeErr != nil {
+					return promptErrOutcome(wakeErr)
+				}
+				if sent {
+					acpLogOffset = nextLogOffset
+					sentWakePrompt = true
+					break
+				}
+				continue
+			}
+			checkReply := !t.backgroundReplyChecked && t.spec.StopHook != nil && allShellBackgroundTools(openTools)
+			stopHook := t.spec.StopHook
+			if checkReply {
+				t.backgroundReplyChecked = true
+			}
+			t.mu.Unlock()
+
+			if checkReply && t.checkBackgroundReplyConfirmed(t.runCtx, stopHook) {
+				t.mu.Lock()
+				if !t.ended && t.runCtx.Err() == nil && len(t.steers) == 0 && allShellBackgroundTools(t.waitingToolsLocked()) {
+					t.background = true
+					t.backgroundSettled = true
+					wasWaitingNow := t.phase == "waiting_background"
+					if wasWaitingNow {
+						t.phase = "running"
+					}
+					toolCount := len(t.waitingToolsLocked())
+					t.mu.Unlock()
+					if t.profile.Logger != nil {
+						t.profile.Logger.Info("runtime.turn.background_wait_settled",
+							"provider", "antigravity", "source", "end_turn", "reason", "reply_confirmed", "tool_count", toolCount)
+					}
+					if wasWaitingNow {
+						t.emit(Event{Kind: EventBackgroundResumed, ObservedAt: time.Now(), BackgroundTrigger: "background_continuation"})
+					}
+					break
+				}
+				t.mu.Unlock()
+			}
+
+			t.mu.Lock()
+			if t.fullyIdle || t.backgroundSettled {
+				stillWaiting := t.phase == "waiting_background"
+				if stillWaiting {
+					t.phase = "running"
+				}
+				t.mu.Unlock()
+				if stillWaiting {
+					t.emit(Event{Kind: EventBackgroundResumed, ObservedAt: time.Now(), BackgroundTrigger: "background_continuation"})
+				}
+				break
+			}
+			openTools = t.waitingToolsLocked()
+			hasSteers = len(t.steers) > 0
+			wasWaiting = t.phase == "waiting_background"
 			if len(openTools) == 0 {
 				if wasWaiting {
 					t.phase = "running"
@@ -1945,6 +2179,9 @@ func (t *antigravityTurn) sendWakePrompt(
 	if fn := antigravityBeforeWakePrompt; fn != nil {
 		fn()
 	}
+	if fn := acpBeforeWakePrompt; fn != nil {
+		fn()
+	}
 	t.mu.Lock()
 	steers := t.takeSteersLocked()
 	if len(steers) == 0 {
@@ -1953,6 +2190,8 @@ func (t *antigravityTurn) sendWakePrompt(
 	}
 	wasWaiting := t.phase == "waiting_background"
 	t.phase = "running"
+	t.fullyIdle = false
+	t.backgroundReplyChecked = false
 	t.wokenByUser = true
 	t.textID = ""
 	t.lastMessageChunk = ""
@@ -2001,7 +2240,7 @@ func (t *antigravityTurn) sendWakePrompt(
 // the turn is waiting for human input/approval, subject to a 24h wall-clock cap.
 func (t *antigravityTurn) awaitBackgroundOrWake() error {
 	t.mu.Lock()
-	open := len(t.tools) > 0
+	open := !t.fullyIdle && !t.backgroundSettled && t.hasWaitingToolsLocked()
 	t.mu.Unlock()
 	if !open {
 		return nil
@@ -2036,6 +2275,8 @@ func (t *antigravityTurn) awaitBackgroundOrWake() error {
 	}
 	for {
 		select {
+		case <-t.settleCh:
+			return nil
 		case <-t.wakeCh:
 			return errAntigravityWake
 		case <-t.runCtx.Done():
@@ -2062,7 +2303,7 @@ func (t *antigravityTurn) awaitBackgroundOrWake() error {
 				continue
 			}
 			t.mu.Lock()
-			settled := len(t.tools) == 0 && time.Since(t.lastUpdate) >= antigravityQuietWindow
+			settled := t.fullyIdle || t.backgroundSettled || (!t.hasWaitingToolsLocked() && time.Since(t.lastUpdate) >= antigravityQuietWindow)
 			t.mu.Unlock()
 			if settled {
 				return nil
@@ -2156,6 +2397,10 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.lastUpdate = observed
 		switch update.SessionUpdate {
 		case "agent_message_chunk", "agent_thought_chunk", "tool_call", "plan":
+			t.fullyIdle = false
+			if update.SessionUpdate == "tool_call" {
+				t.backgroundReplyChecked = false
+			}
 			if t.phase == "waiting_background" {
 				t.phase = "running"
 				resumedFromWait = true
@@ -2219,6 +2464,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.rememberCall(update)
 		toolName := antigravityToolName(update)
 		callID := antigravityInvocationID(update.ToolCallID)
+		parsedInput := antigravityInput(update.RawInput)
 		// Text after a tool call is a new message.
 		t.mu.Lock()
 		if _, published := t.publishedTools[update.ToolCallID]; published {
@@ -2235,11 +2481,17 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.postToolOutput.Reset()
 		t.lastMessageChunk = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
+		if isDaemonToolInput(parsedInput) {
+			if t.daemonTools == nil {
+				t.daemonTools = make(map[string]bool)
+			}
+			t.daemonTools[update.ToolCallID] = true
+		}
 		t.transcript.appendToolCall(toolName, update.RawInput)
 		t.mu.Unlock()
 		t.emit(Event{
 			Kind: EventToolCall, ObservedAt: observed, ToolName: toolName, InvocationID: callID,
-			Input: antigravityInput(update.RawInput), ActivityKind: antigravityActivity(toolName, update.Kind),
+			Input: parsedInput, ActivityKind: antigravityActivity(toolName, update.Kind),
 		})
 		t.toolResult(update, observed)
 	case "tool_call_update":
@@ -2322,8 +2574,10 @@ func (t *antigravityTurn) toolResult(update acpUpdate, observed time.Time) {
 	bgTool, open := t.tools[update.ToolCallID]
 	if open {
 		delete(t.tools, update.ToolCallID)
+		delete(t.daemonTools, update.ToolCallID)
 		t.publishedTools[update.ToolCallID] = ""
 		t.postToolOutput.Reset()
+		t.backgroundReplyChecked = false
 	}
 	t.mu.Unlock()
 	if !open {

@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-
+import { sha256Hex } from "@linger/service-kit/node";
 import type { AgentUserMemory } from "../../executor/types.js";
 import { encodeExecutionContextRef } from "../../executor/context-ref.js";
 import {
@@ -26,7 +25,7 @@ export interface UserMemoryHeldState {
 }
 
 export function userMemoryContentHash(markdown: string): string {
-  return createHash("sha256").update(markdown, "utf8").digest("hex");
+  return sha256Hex(markdown);
 }
 
 /**
@@ -56,8 +55,12 @@ export function createUserMemoryTracker(): UserMemoryTracker {
   const tiers = new Map<string, InstructionTier>();
   return {
     record(agentId, memory) {
+      if (!memory) {
+        latest.delete(agentId);
+        return;
+      }
       const known = latest.get(agentId);
-      if (memory && (!known || memory.version >= known.version))
+      if (!known || memory.version >= known.version)
         latest.set(agentId, memory);
     },
     latest: (agentId) => latest.get(agentId),
@@ -163,25 +166,30 @@ function resolveInlineBudgetForTier(tier?: InstructionTier): {
   };
 }
 
-function resolveEffectiveBody(
-  markdown: string | undefined,
-  tier?: InstructionTier,
+function normalizedUserMemoryBody(
+  memory: AgentUserMemory | undefined,
+  tier: InstructionTier = "full",
 ): {
+  readonly raw: string;
   readonly body: string;
   readonly totalBytes: number;
   readonly truncated: boolean;
 } {
-  const raw = markdown || "No memory yet.";
+  const raw =
+    memory && memory.markdown.trim().length > 0
+      ? memory.markdown
+      : "No memory yet.";
   const totalBytes = Buffer.byteLength(raw, "utf8");
   const { maxBytes, sliceBytes } = resolveInlineBudgetForTier(tier);
   if (totalBytes > maxBytes) {
     return {
+      raw,
       body: sliceUserMemoryForMinimal(raw, sliceBytes),
       totalBytes,
       truncated: true,
     };
   }
-  return { body: raw, totalBytes, truncated: false };
+  return { raw, body: raw, totalBytes, truncated: false };
 }
 
 /**
@@ -194,15 +202,31 @@ export function userMemoryEffectiveBodyHash(
   markdown: string | undefined,
   tier?: InstructionTier,
 ): string {
-  return userMemoryContentHash(resolveEffectiveBody(markdown, tier).body);
+  return userMemoryContentHash(
+    normalizedUserMemoryBody(
+      markdown === undefined ? undefined : { version: 0, markdown },
+      tier,
+    ).body,
+  );
 }
 
+/**
+ * Canonical SHA-256 watermark for rendered memory content at `tier`. Omits
+ * `version` so a rollback republishing identical text skips redundant delivery.
+ */
+export function computeUserMemorySha256(
+  memory: AgentUserMemory | undefined,
+  tier: InstructionTier = "full",
+): string {
+  const { body } = normalizedUserMemoryBody(memory, tier);
+  return sha256Hex(JSON.stringify([tier, body]));
+}
 export function renderUserMemory(
   memory: AgentUserMemory | undefined,
   tier?: InstructionTier,
 ): string {
-  const { body, totalBytes, truncated } = resolveEffectiveBody(
-    memory?.markdown,
+  const { body, totalBytes, truncated } = normalizedUserMemoryBody(
+    memory,
     tier,
   );
   if (tier === "minimal") {
@@ -229,8 +253,8 @@ export function renderUserMemoryUpdate(
   latest: AgentUserMemory,
   tier?: InstructionTier,
 ): string {
-  const { body, totalBytes, truncated } = resolveEffectiveBody(
-    latest.markdown,
+  const { body, totalBytes, truncated } = normalizedUserMemoryBody(
+    latest,
     tier,
   );
   if (tier === "minimal") {
@@ -248,18 +272,15 @@ ${label} (JSON-encoded text): ${serializePromptData(body)}
     : "";
   const label = truncated ? "memory.md slice" : "memory.md";
   return `<user-memory-update version="${latest.version}">
-The Human's memory.md changed after nightly maintenance or an administrative rollback${truncationHint}. This complete version replaces any earlier version in this conversation; the guidance given there still applies, and an explicit request in the current conversation still wins.
+The Human's memory.md changed after nightly maintenance or an administrative rollback${truncationHint}. This complete version replaces any earlier user memory in this conversation; the guidance given there still applies, and an explicit request in the current conversation still wins.
 ${label} (JSON-encoded text): ${serializePromptData(body)}
 </user-memory-update>`;
 }
 
 /**
- * AnotherMe memory.md resolution at activation: records the latest version and
- * active instruction tier without writing <user-memory> into developer
- * instructions, keeping the system Prompt Cache 100% immune to memory edits.
- * Delivery happens via content-hashed delta injection in prepareInput
- * (user-memory-update): once on session start / post-compaction, 0 bytes when
- * unchanged, and once per content-hash change.
+ * Refreshes AnotherMe memory.md at activation and before each new ordinary Run
+ * without injecting it into developer instructions, keeping the Runtime prefix
+ * stable across activations. Append-only delivery happens in user-memory-update.
  */
 export function createUserMemoryFeature(deps: {
   readonly memories: UserMemoryTracker;
@@ -298,8 +319,8 @@ export function createUserMemoryFeature(deps: {
             }
           }
           return {
-            // The read only refreshes what prepareInput delivers; a new
-            // version never invalidates the system prompt or forces reactivation.
+            // The read only refreshes what user-memory-update delivers; a
+            // new version never needs a new activation.
             checkNextRun: async (signal) => {
               await refresh(signal);
               return true;

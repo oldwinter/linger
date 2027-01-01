@@ -159,6 +159,8 @@ type AgentExecutionContext struct {
 	SessionRevision              int64              `json:"session_revision"`
 	SessionUpdatedAt             pgtype.Timestamptz `json:"session_updated_at"`
 	CompactionState              []byte             `json:"compaction_state"`
+	PromptDeliveryState          []byte             `json:"prompt_delivery_state"`
+	LastClaimedRunID             pgtype.Text        `json:"last_claimed_run_id"`
 }
 
 type AgentExternalAsker struct {
@@ -2613,6 +2615,9 @@ type PairedPhone struct {
 	ActivityID            string             `json:"activity_id"`
 	HandoffEnabled        bool               `json:"handoff_enabled"`
 	LiveActivityUpdatedAt pgtype.Timestamptz `json:"live_activity_updated_at"`
+	PushGroupMode         string             `json:"push_group_mode"`
+	PushPublicKey         []byte             `json:"push_public_key"`
+	PushLanguage          string             `json:"push_language"`
 }
 
 type PersonalGoal struct {
@@ -3174,6 +3179,7 @@ type RoomMemberState struct {
 	LeftRoomSeq          int64              `json:"left_room_seq"`
 	PinnedAt             pgtype.Timestamptz `json:"pinned_at"`
 	ThreadOpenedAt       pgtype.Timestamptz `json:"thread_opened_at"`
+	PushMode             pgtype.Text        `json:"push_mode"`
 }
 
 type RoomMembershipEventFloor struct {
