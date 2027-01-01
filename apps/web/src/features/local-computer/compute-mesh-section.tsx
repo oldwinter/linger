@@ -28,6 +28,25 @@ export type ComputeMeshGameModeStatus =
 export type ComputeMeshPeerStatus =
   components["schemas"]["ComputeMeshPeerStatus"];
 
+function normalizePeers(peers: ComputeMeshPeerStatus[] | undefined) {
+  if (!Array.isArray(peers)) return [];
+  return peers
+    .filter((peer) => typeof peer?.id === "string" && peer.id.trim())
+    .map((peer) => ({
+      ...peer,
+      display_name:
+        typeof peer.display_name === "string" && peer.display_name.trim()
+          ? peer.display_name
+          : peer.id,
+      active_slots:
+        typeof peer.active_slots === "number" ? peer.active_slots : 0,
+      transport: typeof peer.transport === "string" ? peer.transport : "",
+      loaded_models: Array.isArray(peer.loaded_models)
+        ? peer.loaded_models.filter((model) => typeof model === "string")
+        : [],
+    }));
+}
+
 export function computeMeshQueryKey(computerId: string) {
   return ["teamhub", "local-computer", computerId, "compute-mesh"] as const;
 }
@@ -158,31 +177,32 @@ export function ComputeMeshSection({
   });
 
   const snapshot = meshQuery.data;
-  const peers = Array.isArray(snapshot?.peers)
-    ? snapshot.peers.filter(
-        (peer): peer is ComputeMeshPeerStatus =>
-          Boolean(peer) && typeof peer === "object",
-      )
-    : [];
+  const peers = normalizePeers(snapshot?.peers);
   const gameMode = snapshot?.game_mode;
   const meshOnline = snapshot?.online ?? online;
   const gameModeMeta = gameMode ? gameModeStateMeta(gameMode, t) : null;
   const activeAction = gameMode
     ? gameModeActionLabel(gameMode.active_action, t)
     : null;
-  const reroutedPeer = gameMode?.rerouted_peer_id
-    ? peers.find((peer) => peer.id === gameMode.rerouted_peer_id)
-    : undefined;
+  const triggerProcess =
+    typeof gameMode?.trigger_process === "string"
+      ? gameMode.trigger_process
+      : undefined;
+  const reroutedId =
+    typeof gameMode?.rerouted_peer_id === "string"
+      ? gameMode.rerouted_peer_id
+      : undefined;
   const reroutedPeerLabel =
-    reroutedPeer?.display_name || gameMode?.rerouted_peer_id;
+    reroutedId &&
+    (peers.find((peer) => peer.id === reroutedId)?.display_name ?? reroutedId);
   const isGameModeEngaged = Boolean(
     gameMode &&
     (gameMode.state === "yielding" ||
       gameMode.state === "yielded" ||
       gameMode.state === "cooldown" ||
       gameMode.state === "recovering" ||
-      gameMode.trigger_process ||
-      gameMode.rerouted_peer_id ||
+      triggerProcess ||
+      reroutedId ||
       (typeof gameMode.cooldown_remaining_s === "number" &&
         gameMode.cooldown_remaining_s > 0)),
   );
@@ -226,7 +246,7 @@ export function ComputeMeshSection({
         id: `peer-used-${peer.id}`,
         interactive: false,
         label: t(m.meshVramPeerUsed, {
-          name: peer.display_name || peer.id,
+          name: peer.display_name,
         }),
         value: used,
       });
@@ -329,8 +349,8 @@ export function ComputeMeshSection({
                   {t(m.gameModeDescription)}
                 </p>
                 {activeAction ||
-                gameMode.trigger_process ||
-                gameMode.rerouted_peer_id ||
+                triggerProcess ||
+                reroutedId ||
                 (typeof gameMode.cooldown_remaining_s === "number" &&
                   gameMode.cooldown_remaining_s > 0) ||
                 typeof gameMode.gpu_utilization_pct === "number" ? (
@@ -358,7 +378,7 @@ export function ComputeMeshSection({
                         {activeAction}
                       </StatusPill>
                     ) : null}
-                    {gameMode.trigger_process ? (
+                    {triggerProcess ? (
                       <span className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md bg-card/80 px-2 py-0.5 font-medium break-all text-foreground">
                         <Icon
                           className="shrink-0 text-app-warning"
@@ -367,7 +387,7 @@ export function ComputeMeshSection({
                         />
                         <span className="min-w-0 break-all">
                           {t(m.gameModeTrigger, {
-                            process: gameMode.trigger_process,
+                            process: triggerProcess,
                           })}
                         </span>
                       </span>
@@ -484,9 +504,7 @@ export function ComputeMeshSection({
               ) : (
                 <ul className="space-y-2">
                   {peers.map((peer) => {
-                    const models = Array.isArray(peer.loaded_models)
-                      ? peer.loaded_models
-                      : [];
+                    const models = peer.loaded_models;
                     const isFailover =
                       Boolean(snapshot.failover_target_id) &&
                       snapshot.failover_target_id === peer.id;
@@ -503,7 +521,7 @@ export function ComputeMeshSection({
                               size={15}
                             />
                             <span className="truncate text-sm font-medium text-foreground">
-                              {peer.display_name || peer.id}
+                              {peer.display_name}
                             </span>
                             {peer.is_local ? (
                               <StatusPill tone="neutral">
@@ -557,7 +575,7 @@ export function ComputeMeshSection({
                           peer.max_slots > 0 ? (
                             <span>
                               {t(m.peerSlots, {
-                                active: String(peer.active_slots ?? 0),
+                                active: String(peer.active_slots),
                                 max: String(peer.max_slots),
                               })}
                             </span>

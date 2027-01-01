@@ -321,7 +321,7 @@ export function PluginsPage() {
       if (
         "enabled" in action &&
         action.enabled &&
-        result.plugin?.enabled &&
+        result?.plugin?.enabled === true &&
         plugin.fingerprint &&
         result.plugin.fingerprint === plugin.fingerprint
       ) {
@@ -558,7 +558,10 @@ export function PluginsPage() {
           ...(plugin.channels?.map((c) => c.name) ?? []),
           ...(plugin.connectors?.map((c) => c.name) ?? []),
           ...(plugin.skills?.map((skill) => skill.name) ?? []),
-        ].some((text) => text?.toLowerCase().includes(query))),
+        ].some(
+          (text) =>
+            typeof text === "string" && text.toLowerCase().includes(query),
+        )),
   );
 
   return (
@@ -737,7 +740,7 @@ export function PluginsPage() {
         {notices}
         {hasMarket && !market.dialog && market.error ? (
           <p role="alert" className="text-xs text-app-danger">
-            {market.error.message}
+            {market.error}
           </p>
         ) : null}
         {hasMarket
