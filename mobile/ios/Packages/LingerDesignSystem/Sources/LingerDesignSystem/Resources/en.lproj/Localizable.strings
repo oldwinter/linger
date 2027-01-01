@@ -2343,6 +2343,7 @@
 "ondevice_engram_hud_active_expert_fmt" = "IQ4_NL Engram UFS · Active (ABI v3 · v%1$@)";
 "ondevice_engram_hud_upgrade_expert_fmt" = "ABI v2 (v%1$@) · Upgrade to v%2$@ for IQ4_NL UFS offload";
 "ondevice_engram_missing_expert_fmt" = "Install v%1$@ engine pack (ABI v3) to enable native IQ4_NL Engram UFS offload";
+"ondevice_engram_missing_simple" = "Install acceleration component to save more memory";
 "ondevice_engram_preflight_title_expert" = "IQ4_NL Engram UFS offload";
 "ondevice_engram_preflight_title_simple" = "Low-memory flash acceleration";
 "ondevice_engram_upgrade_expert_fmt" = "Engine pack v%1$@ (ABI v2) · Upgrade to v%2$@ for native IQ4_NL Engram UFS offload";
@@ -2442,6 +2443,7 @@
 "ondevice_hud_simple_offline" = "On-device · Works offline";
 "ondevice_hud_simple_thermal" = "Phone warm · Auto-pacing";
 "ondevice_hw_api_below_notice" = "Android 10+ (API 29) is required for the accelerated native engine pack; LiteRT-LM remains available.";
+"ondevice_hw_api_below_simple_notice" = "This model requires Android 10 or newer. Please choose another compatible model on this phone.";
 "ondevice_hw_badge_dimensity" = "Dimensity Flagship";
 "ondevice_hw_badge_high_ram" = "12 GB+ Ready";
 "ondevice_hw_badge_mediatek" = "MediaTek";
@@ -2468,9 +2470,14 @@
 "ondevice_hw_pack_retry_btn" = "Retry";
 "ondevice_hw_pack_verifying" = "Verifying signature…";
 "ondevice_hw_simple_line1_constrained" = "Best suited for ultra-compact offline models to keep your phone cool and responsive.";
+"ondevice_hw_simple_line1_constrained_pending" = "Once the latest engine is installed, choose a lightweight offline model to keep this phone responsive.";
+"ondevice_hw_simple_line1_engine_unavailable" = "This phone can still run compatible offline models without the acceleration engine.";
 "ondevice_hw_simple_line1_flagship" = "Flagship phone performance ready for smooth offline conversations and high-fidelity local reasoning.";
+"ondevice_hw_simple_line1_flagship_pending" = "This flagship phone can accelerate offline chats once the latest engine is installed.";
 "ondevice_hw_simple_line1_high_mem" = "Strong phone memory ready for smooth everyday offline chats and local photo understanding.";
+"ondevice_hw_simple_line1_high_mem_pending" = "With the latest engine installed, this phone has enough memory for fast offline chats and photo analysis.";
 "ondevice_hw_simple_line1_standard" = "Ready for fast, compact offline models that run privately right on this phone.";
+"ondevice_hw_simple_line1_standard_pending" = "This phone can run compact offline models faster once the latest engine is installed.";
 "ondevice_hw_simple_line2_storage" = "Works completely offline · %1$@ free storage available.";
 "ondevice_hw_simple_line2_thermal" = "Phone feels warm right now · Auto-pacing keeps replies steady.";
 "ondevice_hw_simple_pack_busy" = "Preparing acceleration engine…";
@@ -2484,6 +2491,8 @@
 "ondevice_hw_thermal_throttled" = "Hot";
 "ondevice_hw_thermal_warm" = "Warm";
 "ondevice_hw_tier_constrained" = "Compact tier";
+"ondevice_hw_tier_engine_needed" = "Engine needed";
+"ondevice_hw_tier_engine_unavailable" = "Engine unavailable";
 "ondevice_hw_tier_flagship" = "Flagship ready";
 "ondevice_hw_tier_high_mem" = "High-memory ready";
 "ondevice_hw_tier_standard" = "Balanced phone";
@@ -2506,6 +2515,7 @@
 "ondevice_import_folder_btn" = "Import bundle folder";
 "ondevice_importing_btn" = "Importing…";
 "ondevice_kv_quant_label" = "KV Cache quantization";
+"ondevice_launch_preflight_api_title" = "System version";
 "ondevice_launch_preflight_continue_btn" = "Load anyway";
 "ondevice_launch_preflight_free_cache_expert" = "Release cache / unload model";
 "ondevice_launch_preflight_free_cache_simple" = "Free current model memory";
@@ -2543,6 +2553,8 @@
 "ondevice_model_8gb_gate_title" = "Needs a larger-memory phone";
 "ondevice_model_8gb_jump_spark_expert" = "Jump to Spark-X2.6-4B Q4_K_M";
 "ondevice_model_8gb_jump_spark_simple" = "Jump to Spark-X2.6-4B";
+"ondevice_model_api_unsupported_badge_expert" = "Requires Android 10+ (API 29)";
+"ondevice_model_api_unsupported_badge_simple" = "Requires Android 10+";
 "ondevice_model_delete_a11y" = "Delete model";
 "ondevice_model_delete_body" = "Removes the local model file from phone storage. You can download or import it again anytime.";
 "ondevice_model_delete_confirm" = "Delete";
@@ -2553,6 +2565,8 @@
 "ondevice_model_loaded_badge" = "Loaded";
 "ondevice_model_manifest_files_fmt" = "%1$lld files in bundle";
 "ondevice_model_meta_fmt" = "%1$@ · %2$@ · ~%3$lld MB RAM";
+"ondevice_model_needs_pack_badge_expert" = "Requires %1$@";
+"ondevice_model_needs_pack_badge_simple" = "Needs acceleration component";
 "ondevice_model_pause_btn" = "Pause";
 "ondevice_model_phase2_badge" = "Phase 2";
 "ondevice_model_phase2_expert_note" = "Phase 2 Flash-MoE Q4 slot (~%1$@, >=%2$lld GB free storage; strict Q4 quality policy).";
@@ -2578,8 +2592,21 @@
 "ondevice_more_entry_title" = "On-Device Models";
 "ondevice_more_versions_hide" = "Hide extra versions";
 "ondevice_more_versions_show" = "More versions (%1$lld)";
+"ondevice_pack_installing_expert_busy" = "Installing %1$@ v%2$@…";
+"ondevice_pack_load_failed_expert_body" = "Native engine pack (%1$@) failed to initialize. Reinstall the pack and try again.";
+"ondevice_pack_load_failed_simple_body" = "Could not start the offline acceleration component. Please reinstall it and try again.";
+"ondevice_pack_missing_expert_body" = "Loading LingerFast (GGUF) local models requires %1$@ v%2$@ (%3$lld KB ELF aligned · signed).";
+"ondevice_pack_missing_expert_title" = "Acceleration engine pack required";
 "ondevice_pack_missing_moe_expert" = "%1$@ v%2$@ required for Phase 2 MoE acceleration (%3$lld KB ELF · signed).";
 "ondevice_pack_missing_moe_simple" = "Enable offline acceleration component to run large offline models smoothly.";
+"ondevice_pack_missing_simple_body" = "Install the offline acceleration component to load and run local offline models.";
+"ondevice_pack_missing_simple_title" = "Offline acceleration component required";
+"ondevice_pack_removing_expert_body" = "Removing %1$@ from this device…";
+"ondevice_pack_removing_expert_busy" = "Removing %1$@…";
+"ondevice_pack_removing_expert_title" = "Removing engine pack";
+"ondevice_pack_removing_simple_body" = "Offline acceleration will be unavailable after removal.";
+"ondevice_pack_removing_simple_busy" = "Removing offline acceleration component…";
+"ondevice_pack_removing_simple_title" = "Removing acceleration component";
 "ondevice_pack_sig_pending_fmt" = "%1$lld KB ELF check on install";
 "ondevice_pack_sig_verified_fmt" = "%1$lld KB aligned · Signature verified";
 "ondevice_pack_upgrade_bundled_expert_body" = "Bundled %1$@ (v%2$@) cannot be replaced in place. Update the LingerX app package to get v%3$@.";
