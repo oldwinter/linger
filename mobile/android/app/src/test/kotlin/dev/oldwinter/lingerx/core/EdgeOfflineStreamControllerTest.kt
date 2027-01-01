@@ -1,11 +1,14 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -82,6 +85,22 @@ class EdgeOfflineStreamControllerTest {
         fun snapshotStartedQuestions(): List<String> = synchronized(mu) { startedQuestions.toList() }
         fun snapshotSupersededIds(): List<String> = synchronized(mu) { supersededIds.toList() }
         fun snapshotCanceledIds(): List<String> = synchronized(mu) { canceledIds.toList() }
+
+        fun completeStream(streamId: String, seq: Long, latencyMs: Long = 0L): EdgeStreamEventDto {
+            val ws = scopeProvider()
+            synchronized(mu) {
+                if (activeStreamId == streamId) activeStreamId = null
+            }
+            return EdgeStreamEventDto(
+                streamId = streamId,
+                workspaceScope = ws.scope.orEmpty(),
+                workspaceGeneration = ws.generation ?: 0uL,
+                seq = seq,
+                phase = "completed",
+                done = true,
+                latencyMs = latencyMs,
+            )
+        }
 
         override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
             beforeDispatch?.invoke(type, payload)
@@ -205,19 +224,10 @@ class EdgeOfflineStreamControllerTest {
 
             // Stream 1 still receives deltas and completes cleanly.
             controller.handleStreamEvent(deltaEvent("stream_1", 1L, "Answer 2"))
-            controller.handleStreamEvent(
-                EdgeStreamEventDto(
-                    streamId = "stream_1",
-                    workspaceScope = "ws_1",
-                    workspaceGeneration = 2uL,
-                    seq = 2L,
-                    phase = "completed",
-                    done = true,
-                    latencyMs = 18L,
-                ),
-            )
+            controller.handleStreamEvent(gateway.completeStream("stream_1", seq = 2L, latencyMs = 18L))
             assertEquals(EdgeOfflineStreamStatus.COMPLETED, controller.state.value.status)
             assertEquals("Answer 2", controller.state.value.text)
+            assertNull(gateway.activeStreamId)
         } finally {
             scope.cancel()
         }
@@ -266,6 +276,117 @@ class EdgeOfflineStreamControllerTest {
             assertTrue("Expected zero Go starts, got ${gateway.snapshotStartedQuestions()}", gateway.snapshotStartedQuestions().isEmpty())
             assertTrue("Expected zero Go cancels, got ${gateway.snapshotCanceledIds()}", gateway.snapshotCanceledIds().isEmpty())
             assertNull(gateway.activeStreamId)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun stopDuringGatewayAvailabilityCheckSkipsStartDispatch() {
+        val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+        try {
+            val ws = EdgeStreamWorkspaceContext()
+            val go = SingleSlotGoEdgeGateway(scopeProvider = { ws })
+            lateinit var controller: EdgeOfflineStreamController
+            var checks = 0
+            val gateway = object : EdgeOfflineStreamGateway by go {
+                override val isActive: Boolean
+                    get() {
+                        if (++checks == 2) controller.stopStream()
+                        return true
+                    }
+            }
+            controller = EdgeOfflineStreamController(scope, gateway, { ws }, ImmediateDispatcher)
+
+            controller.startStream("Stop before dispatch")
+
+            assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)
+            assertEquals(emptyList<String>(), go.snapshotCallLog())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun gatewayCancellationExceptionFailsStartWhileScopeIsActive() {
+        val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+        try {
+            val ws = EdgeStreamWorkspaceContext()
+            val gateway = SingleSlotGoEdgeGateway(
+                scopeProvider = { ws },
+                beforeDispatch = { _, _ -> throw CancellationException("bridge canceled") },
+            )
+            val controller = EdgeOfflineStreamController(scope, gateway, { ws }, ImmediateDispatcher)
+
+            controller.startStream("Bridge failure")
+
+            assertTrue(scope.isActive)
+            assertTrue(scope.coroutineContext.job.children.none())
+            assertEquals(EdgeOfflineStreamStatus.FAILED, controller.state.value.status)
+            assertEquals("EDGE_STREAM_FAILED", controller.state.value.errorCode)
+            assertEquals("bridge canceled", controller.state.value.errorMessage)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun replacementWaitsForAcceptedStreamCancelEvenWhenIoRunsInReverse() {
+        val ioQueue = ReorderableQueueDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+        try {
+            val ws = EdgeStreamWorkspaceContext()
+            val gateway = SingleSlotGoEdgeGateway(scopeProvider = { ws })
+            val controller = EdgeOfflineStreamController(scope, gateway, { ws }, ioQueue)
+            controller.startStream("Accepted")
+            ioQueue.drainAll()
+
+            controller.startStream("Replacement")
+            while (ioQueue.size() > 0) ioQueue.runAt(ioQueue.size() - 1)
+
+            assertEquals(
+                listOf("start:Accepted->stream_1", "cancel:stream_1", "start:Replacement->stream_2"),
+                gateway.snapshotCallLog(),
+            )
+            assertEquals("stream_2", gateway.activeStreamId)
+            assertEquals("stream_2", controller.state.value.streamId)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun closeDeliversExactCancelAfterScopeCancellationBeforeQueueDrain() {
+        assertCloseCancelsAcceptedStream(queueReplacement = false)
+    }
+
+    @Test
+    fun closePreservesPendingCancelWhenReplacementStartLosesItsScope() {
+        assertCloseCancelsAcceptedStream(queueReplacement = true)
+    }
+
+    private fun assertCloseCancelsAcceptedStream(queueReplacement: Boolean) {
+        val ioQueue = ReorderableQueueDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+        try {
+            val ws = EdgeStreamWorkspaceContext()
+            val gateway = SingleSlotGoEdgeGateway(scopeProvider = { ws })
+            val controller = EdgeOfflineStreamController(scope, gateway, { ws }, ioQueue)
+            controller.startStream("Accepted")
+            ioQueue.drainAll()
+            assertEquals(EdgeOfflineStreamStatus.STREAMING, controller.state.value.status)
+            assertEquals("stream_1", gateway.activeStreamId)
+
+            if (queueReplacement) controller.startStream("Replacement")
+            controller.close()
+            scope.cancel()
+            assertEquals(EdgeOfflineStreamStatus.IDLE, controller.state.value.status)
+            assertEquals("stream_1", gateway.activeStreamId)
+            ioQueue.drainAll()
+
+            assertEquals(listOf("start:Accepted->stream_1", "cancel:stream_1"), gateway.snapshotCallLog())
+            assertNull(gateway.activeStreamId)
+            assertEquals(EdgeOfflineStreamStatus.IDLE, controller.state.value.status)
         } finally {
             scope.cancel()
         }
@@ -502,18 +623,10 @@ class EdgeOfflineStreamControllerTest {
                     gen = currentWs.generation ?: 1uL,
                 ),
             )
-            controller.handleStreamEvent(
-                EdgeStreamEventDto(
-                    streamId = winnerId,
-                    workspaceScope = currentWs.scope.orEmpty(),
-                    workspaceGeneration = currentWs.generation ?: 1uL,
-                    seq = 1001L,
-                    phase = "completed",
-                    done = true,
-                ),
-            )
+            controller.handleStreamEvent(gateway.completeStream(winnerId, seq = 1001L))
             assertEquals(EdgeOfflineStreamStatus.COMPLETED, controller.state.value.status)
             assertEquals("Final answer", controller.state.value.text)
+            assertNull(gateway.activeStreamId)
 
             // Phase 2: 50 rapid interleaved start/stop operations ending with stopStream() -> zero leaks.
             for (i in 1..50) {
@@ -525,7 +638,8 @@ class EdgeOfflineStreamControllerTest {
             controller.stopStream()
 
             awaitCondition(timeoutMs = 10_000L) {
-                controller.state.value.status == EdgeOfflineStreamStatus.CANCELED &&
+                scope.coroutineContext.job.children.none() &&
+                    controller.state.value.status == EdgeOfflineStreamStatus.CANCELED &&
                     gateway.activeStreamId == null
             }
             assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)

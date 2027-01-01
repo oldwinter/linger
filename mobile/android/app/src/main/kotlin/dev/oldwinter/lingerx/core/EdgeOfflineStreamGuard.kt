@@ -65,19 +65,16 @@ enum class EdgeOfflineStreamStatus {
 }
 
 /**
- * Immutable persistent chunk chain enabling O(1) delta append without quadratic
- * string copying during hot streaming, while materializing a cached [String] on demand.
+ * Appends share earlier chunks in O(1). Rendering replaces the chain with its
+ * text so a live snapshot never retains all previously rendered prefixes.
  */
 class EdgeStreamTextBuffer private constructor(
-    private val prev: EdgeStreamTextBuffer?,
-    private val chunk: String,
+    private var prev: EdgeStreamTextBuffer?,
+    private var chunk: String,
     val charLength: Int,
     val utf8Bytes: Int,
     val hasNonBlank: Boolean,
 ) {
-    @Volatile
-    private var cachedText: String? = if (prev == null) chunk else null
-
     internal fun append(delta: String, deltaUtf8Bytes: Int): EdgeStreamTextBuffer {
         if (delta.isEmpty()) return this
         return EdgeStreamTextBuffer(
@@ -89,42 +86,30 @@ class EdgeStreamTextBuffer private constructor(
         )
     }
 
+    @Synchronized
     fun materialize(): String {
-        cachedText?.let { return it }
+        if (prev == null) return chunk
         val parts = ArrayList<String>()
-        var cursor: EdgeStreamTextBuffer? = this
+        parts.add(chunk)
+        var cursor = prev
         while (cursor != null) {
-            val cached = cursor.cachedText
-            if (cached != null) {
-                if (cached.isNotEmpty()) parts.add(cached)
-                break
+            // An older snapshot can flatten concurrently. Read its chunk and link together.
+            val node = cursor
+            cursor = synchronized(node) {
+                parts.add(node.chunk)
+                node.prev
             }
-            if (cursor.chunk.isNotEmpty()) {
-                parts.add(cursor.chunk)
-            }
-            cursor = cursor.prev
         }
         val sb = StringBuilder(charLength)
         for (i in parts.lastIndex downTo 0) {
             sb.append(parts[i])
         }
-        val built = sb.toString()
-        cachedText = built
-        return built
+        chunk = sb.toString()
+        prev = null
+        return chunk
     }
 
-    internal fun compact(): EdgeStreamTextBuffer {
-        if (prev == null) return this
-        val flat = materialize()
-        if (flat.isEmpty()) return EMPTY
-        return EdgeStreamTextBuffer(
-            prev = null,
-            chunk = flat,
-            charLength = charLength,
-            utf8Bytes = utf8Bytes,
-            hasNonBlank = hasNonBlank,
-        )
-    }
+    internal fun compact(): EdgeStreamTextBuffer = apply { materialize() }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true

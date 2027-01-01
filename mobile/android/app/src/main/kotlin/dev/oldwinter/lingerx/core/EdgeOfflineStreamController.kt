@@ -3,7 +3,12 @@ package dev.oldwinter.lingerx.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -86,42 +92,17 @@ class EdgeOfflineStreamController(
         }
 
         if (!gateway.isActive) {
-            synchronized(stateLock) {
-                if (!closed.get() && requestEpoch.get() == epoch) {
-                    _state.value = EdgeOfflineStreamGuard.failStart(
-                        current = _state.value,
-                        code = "EDGE_UNAVAILABLE",
-                        message = null,
-                    )
-                }
-            }
+            failStartIfCurrent(epoch, "EDGE_UNAVAILABLE")
             return
         }
 
+        // The accepted ID still needs cleanup if the replacement never runs.
+        val previousCancel = previousStreamToCancel?.let(::dispatchCancelAsync)
         scope.launch(ioDispatcher) {
+            previousCancel?.join()
             dispatchMutex.withLock {
-                // Cancel any previously active concrete stream ID first so it never leaks even
-                // if this start epoch was already stopped or superseded before entering Go.
-                if (!previousStreamToCancel.isNullOrBlank()) {
-                    dispatchCancelLocked(previousStreamToCancel)
-                }
-
-                // Re-check epoch and closed strictly before invoking Go so stopped or superseded
-                // epochs never spawn wasted inference or supersede a newer winning stream.
-                if (!isActive || closed.get() || requestEpoch.get() != epoch) {
-                    return@withLock
-                }
-
                 if (!gateway.isActive) {
-                    synchronized(stateLock) {
-                        if (!closed.get() && requestEpoch.get() == epoch) {
-                            _state.value = EdgeOfflineStreamGuard.failStart(
-                                current = _state.value,
-                                code = "EDGE_UNAVAILABLE",
-                                message = null,
-                            )
-                        }
-                    }
+                    failStartIfCurrent(epoch, "EDGE_UNAVAILABLE")
                     return@withLock
                 }
 
@@ -132,19 +113,17 @@ class EdgeOfflineStreamController(
                     }
                 }
                 val resp = try {
+                    synchronized(stateLock) {
+                        if (closed.get() || requestEpoch.get() != epoch || !coroutineContext.isActive) return@withLock
+                    }
                     gateway.dispatch("edge.streamOfflineEmergency", payload)
                 } catch (ce: CancellationException) {
+                    if (currentCoroutineContext().isActive) {
+                        failStartIfCurrent(epoch, "EDGE_STREAM_FAILED", ce.message)
+                    }
                     throw ce
                 } catch (err: Throwable) {
-                    synchronized(stateLock) {
-                        if (!closed.get() && requestEpoch.get() == epoch) {
-                            _state.value = EdgeOfflineStreamGuard.failStart(
-                                current = _state.value,
-                                code = "EDGE_STREAM_FAILED",
-                                message = err.message,
-                            )
-                        }
-                    }
+                    failStartIfCurrent(epoch, "EDGE_STREAM_FAILED", err.message)
                     return@withLock
                 }
 
@@ -202,6 +181,14 @@ class EdgeOfflineStreamController(
                 }
 
                 orphanToCancel?.let { dispatchCancelLocked(it) }
+            }
+        }
+    }
+
+    private fun failStartIfCurrent(epoch: Long, code: String, message: String? = null) {
+        synchronized(stateLock) {
+            if (!closed.get() && requestEpoch.get() == epoch) {
+                _state.value = EdgeOfflineStreamGuard.failStart(_state.value, code, message)
             }
         }
     }
@@ -316,13 +303,14 @@ class EdgeOfflineStreamController(
         }
     }
 
-    private fun dispatchCancelAsync(streamId: String) {
-        if (!gateway.isActive) return
-        val cleanId = streamId.trim()
-        if (cleanId.isEmpty()) return
-        scope.launch(ioDispatcher) {
-            dispatchMutex.withLock {
-                dispatchCancelLocked(cleanId)
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun dispatchCancelAsync(streamId: String): Job {
+        // ATOMIC covers the wait in the IO queue. NonCancellable covers the mutex wait and RPC.
+        return scope.launch(ioDispatcher, start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) {
+                dispatchMutex.withLock {
+                    dispatchCancelLocked(streamId)
+                }
             }
         }
     }

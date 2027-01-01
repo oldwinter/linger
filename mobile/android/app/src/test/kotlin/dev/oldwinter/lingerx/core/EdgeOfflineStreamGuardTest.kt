@@ -75,6 +75,31 @@ class EdgeOfflineStreamGuardTest {
     )
 
     @Test
+    fun renderingEveryDeltaReleasesPreviousPrefixesAndRespectsByteCap() {
+        val prev = EdgeStreamTextBuffer::class.java.getDeclaredField("prev").apply { isAccessible = true }
+        var state = EdgeOfflineStreamState(streamId = "s", status = EdgeOfflineStreamStatus.STREAMING)
+        val delta = "0123456789"
+        for (seq in 1L..6_500L) {
+            state = EdgeOfflineStreamGuard.applyEvent(state, deltaEvent("s", seq, delta), "ws_alpha", 7uL, false)
+            val text = state.text
+            assertNull(prev.get(state.textBuffer))
+            assertEquals(seq.toInt() * 10, text.length)
+            assertEquals(text.length, state.textUtf8Bytes)
+            if (seq == 4_096L || seq == 6_500L) assertEquals(delta.repeat(seq.toInt()), text)
+        }
+        assertFalse(state.textTruncated)
+
+        val fill = "x".repeat(16 * 1024)
+        for (seq in 6_501L..6_513L) {
+            state = EdgeOfflineStreamGuard.applyEvent(state, deltaEvent("s", seq, fill), "ws_alpha", 7uL, false)
+        }
+        assertTrue(state.textTruncated)
+        assertEquals(256 * 1024, state.textUtf8Bytes)
+        assertEquals(delta.repeat(6_500) + "x".repeat(256 * 1024 - 65_000), state.text)
+        assertNull(prev.get(state.textBuffer))
+    }
+
+    @Test
     fun accumulatesDeltasEnforcesMonotonicSeqAndCompletesWithMetadata() {
         val startTx = EdgeOfflineStreamGuard.beginStart(
             current = EdgeOfflineStreamState(),
