@@ -48,13 +48,11 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		// oMLX/MLX enforce concurrency server-side; apply the Apple Silicon
 		// unified-memory safety cap immediately without probing the engine.
 		if isOMLXOrMLXEngine(row.Engine) {
-			if totalUnified, ok := unifiedPoolTotalBytes(snapshot, row, unifiedMem.hostTotalBytes); ok {
-				unifiedBudget := ComputeUnifiedMemoryBudget(totalUnified, unifiedMem.effectiveMetalBytes(totalUnified))
-				configured := uint64(1)
-				if row.Concurrency != nil {
-					configured = *row.Concurrency
-				}
-				safeCap := unifiedBudget.MaxSafeConcurrency(row.MemoryBytes, configured)
+			configured := uint64(1)
+			if row.Concurrency != nil {
+				configured = *row.Concurrency
+			}
+			if safeCap, ok := unifiedMem.maxSafeConcurrency(snapshot, row, configured); ok {
 				if safeCap <= 1 && (row.State == "loaded" || (row.Concurrency != nil && *row.Concurrency > 1)) {
 					one := uint64(1)
 					row.Concurrency = &one
@@ -182,19 +180,37 @@ func snapshotHasOMLXOrMLXModel(snapshot *wire.LocalModelsSnapshot) bool {
 type concurrencyProbeUnifiedMemory struct {
 	hostTotalBytes        uint64
 	hostMetalBytes        uint64
+	backendTotalBytes     uint64
+	backendMetalBytes     uint64
 	liveTotalBytes        uint64
 	liveMetalBytes        uint64
 	suppressLiveHostProbe bool
 }
 
-func (m concurrencyProbeUnifiedMemory) effectiveMetalBytes(totalUnified uint64) uint64 {
-	if m.hostMetalBytes > 0 || m.suppressLiveHostProbe || m.liveMetalBytes == 0 {
-		return m.hostMetalBytes
+func (m concurrencyProbeUnifiedMemory) maxSafeConcurrency(snapshot *wire.LocalModelsSnapshot, row *wire.LocalModel, configured uint64) (uint64, bool) {
+	baseTotal, hasBase := unifiedPoolTotalBytes(snapshot, row, m.hostTotalBytes)
+	combinedTotal := tightenPositiveUint64(baseTotal, m.backendTotalBytes)
+	if combinedTotal == 0 {
+		return configured, false
 	}
-	if m.liveTotalBytes == 0 || totalUnified == 0 || m.liveTotalBytes == totalUnified {
-		return m.liveMetalBytes
+	safeCap := configured
+	var baseMetal uint64
+	if hasBase {
+		baseMetal = m.hostMetalBytes
+		if baseMetal == 0 && !m.suppressLiveHostProbe {
+			baseMetal = liveHostMetalForTotal(baseTotal, m.liveTotalBytes, m.liveMetalBytes)
+		}
+		safeCap = min(safeCap, ComputeUnifiedMemoryBudget(baseTotal, baseMetal).MaxSafeConcurrency(row.MemoryBytes, configured))
 	}
-	return 0
+	combinedMetal := tightenPositiveUint64(tightenPositiveUint64(m.hostMetalBytes, baseMetal), m.backendMetalBytes)
+	if combinedMetal == 0 && !m.suppressLiveHostProbe {
+		combinedMetal = liveHostMetalForTotal(combinedTotal, m.liveTotalBytes, m.liveMetalBytes)
+	}
+	safeCap = min(safeCap, ComputeUnifiedMemoryBudget(combinedTotal, combinedMetal).MaxSafeConcurrency(row.MemoryBytes, configured))
+	if m.backendTotalBytes > 0 {
+		safeCap = min(safeCap, ComputeUnifiedMemoryBudget(m.backendTotalBytes, m.backendMetalBytes).MaxSafeConcurrency(row.MemoryBytes, configured))
+	}
+	return safeCap, true
 }
 
 func (l *Library) effectiveConcurrencyProbeUnifiedMemory() concurrencyProbeUnifiedMemory {
@@ -203,20 +219,14 @@ func (l *Library) effectiveConcurrencyProbeUnifiedMemory() concurrencyProbeUnifi
 	}
 	resolved := resolveOMLXBackendsUnifiedMemory(l.registeredOMLXBackends())
 	out := concurrencyProbeUnifiedMemory{
-		hostTotalBytes:        tightenPositiveUint64(resolved.totalBytes, l.hostTotalMemoryBytes),
-		hostMetalBytes:        tightenPositiveUint64(resolved.metalWorkingSetBytes, l.hostMetalWorkingSetBytes),
+		hostTotalBytes:        l.hostTotalMemoryBytes,
+		hostMetalBytes:        l.hostMetalWorkingSetBytes,
+		backendTotalBytes:     resolved.totalBytes,
+		backendMetalBytes:     resolved.metalWorkingSetBytes,
 		suppressLiveHostProbe: resolved.suppressLiveHostProbe,
 	}
 	if out.hostMetalBytes == 0 && !out.suppressLiveHostProbe {
-		detTotal, detMetal := DetectHostUnifiedMemory()
-		if out.hostTotalBytes > 0 {
-			if detMetal > 0 && (detTotal == 0 || detTotal == out.hostTotalBytes) {
-				out.hostMetalBytes = detMetal
-			}
-		} else {
-			out.liveTotalBytes = detTotal
-			out.liveMetalBytes = detMetal
-		}
+		out.liveTotalBytes, out.liveMetalBytes = detectLiveHostUnifiedMemory()
 	}
 	return out
 }

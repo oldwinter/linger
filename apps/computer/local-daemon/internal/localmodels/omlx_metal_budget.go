@@ -4,9 +4,26 @@ import (
 	"cmp"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+var detectHostUnifiedMemoryOverride atomic.Pointer[func() (uint64, uint64)]
+
+func detectLiveHostUnifiedMemory() (uint64, uint64) {
+	if fn := detectHostUnifiedMemoryOverride.Load(); fn != nil {
+		return (*fn)()
+	}
+	return DetectHostUnifiedMemory()
+}
+
+func liveHostMetalForTotal(targetTotal, detTotal, detMetal uint64) uint64 {
+	if targetTotal > 0 && detTotal > 0 && detTotal == targetTotal && detMetal > 0 {
+		return detMetal
+	}
+	return 0
+}
 
 func saturatingAddOMLXBytes(a, b uint64) uint64 {
 	if a > math.MaxUint64-b {
@@ -43,18 +60,18 @@ func resolveOMLXUnifiedMemory(cfg OMLXConfig) (totalBytes, metalWorkingSetBytes 
 		return totalBytes, metalWorkingSetBytes
 	}
 	if totalBytes > 0 && metalWorkingSetBytes == 0 {
-		detTotal, detMetal := DetectHostUnifiedMemory()
-		if detMetal > 0 && (detTotal == 0 || detTotal == totalBytes) {
-			metalWorkingSetBytes = detMetal
+		detTotal, detMetal := detectLiveHostUnifiedMemory()
+		if liveMetal := liveHostMetalForTotal(totalBytes, detTotal, detMetal); liveMetal > 0 {
+			metalWorkingSetBytes = liveMetal
 		}
 	}
 	return totalBytes, metalWorkingSetBytes
 }
 
 type omlxBackendsUnifiedMemory struct {
-	totalBytes, metalWorkingSetBytes uint64
-	guard                            OMLXMemoryGuard
-	hasGuard, suppressLiveHostProbe  bool
+	totalBytes, metalWorkingSetBytes, safeBudgetBytes uint64
+	guard                                             OMLXMemoryGuard
+	hasGuard, suppressLiveHostProbe                   bool
 }
 
 func tightenPositiveUint64(cur, cand uint64) uint64 {
@@ -74,7 +91,7 @@ func omlxGuardPrecedes(aSafe uint64, a OMLXMemoryGuard, bSafe uint64, b OMLXMemo
 }
 
 func resolveOMLXBackendsUnifiedMemory(backends []*OMLXBackend) omlxBackendsUnifiedMemory {
-	res, bestSafe, allInjected := omlxBackendsUnifiedMemory{}, uint64(0), true
+	res, allInjected := omlxBackendsUnifiedMemory{}, true
 	for _, b := range backends {
 		if b == nil {
 			continue
@@ -85,8 +102,8 @@ func resolveOMLXBackendsUnifiedMemory(backends []*OMLXBackend) omlxBackendsUnifi
 		res.totalBytes, res.metalWorkingSetBytes = tightenPositiveUint64(res.totalBytes, bTotal), tightenPositiveUint64(res.metalWorkingSetBytes, bMetal)
 		cfg.TotalMemoryBytes = bTotal
 		candGuard, candSafe := cfg.EffectiveMemoryGuard(), computeOMLXSafeBudgetBytes(bTotal, bMetal)
-		if !res.hasGuard || omlxGuardPrecedes(candSafe, candGuard, bestSafe, res.guard) {
-			res.guard, res.hasGuard, bestSafe = candGuard, true, candSafe
+		if !res.hasGuard || omlxGuardPrecedes(candSafe, candGuard, res.safeBudgetBytes, res.guard) {
+			res.guard, res.hasGuard, res.safeBudgetBytes = candGuard, true, candSafe
 		}
 	}
 	res.suppressLiveHostProbe = res.hasGuard && allInjected
