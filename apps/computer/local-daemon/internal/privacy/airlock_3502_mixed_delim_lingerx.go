@@ -344,6 +344,12 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 
 	for i := 0; i < n && !stopped; {
 		c := raw[i]
+		if count == 0 && c == '/' {
+			if nextI := skipBenignLowerSlashLineMixed3595(raw, i); nextI > i {
+				i, lineStart, lineDirty, noOpUnitStart, noOpResets = nextI, nextI, false, -1, 0
+				continue
+			}
+		}
 		if mixedChunkByteClass3502[c] != mcAlnum3502 {
 			if count > 0 {
 				if count >= 2 && bytesLo+bytesHi >= 12 &&

@@ -361,6 +361,97 @@ func TestByokAndSSEExternalGatewayProxyIssue3595Matrix(t *testing.T) {
 		leak: awsKey,
 	})
 
+	// R2 P0-1: Third-value/fourth-value masking in JSON KV maps, arrays, and
+	// multi-block text arrays across BYOK (configured/empty) and SSE gateway.
+	card4111 := "4111111111111111"
+	for _, s3 := range []struct{ name, raw, p1, p2 string }{
+		{"ssn415", ssn415, "415-55-", "6789"},
+		{"card4111", card4111, "41111111", "11111111"},
+		{"aws", awsKey, awsKey[:len(awsKey)/2], awsKey[len(awsKey)/2:]},
+		{"openai", openAIKey, openAIKey[:len(openAIKey)/2], openAIKey[len(openAIKey)/2:]},
+	} {
+		blockedCases = append(blockedCases,
+			blockedCase{
+				name: "r2_bag_k1_k2_k10_" + s3.name,
+				body: encodeJSON(map[string]any{
+					"model":    "gpt-4o-mini",
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+					"metadata": map[string]any{"bag": map[string]any{"k1": s3.p1, "k2": s3.p2, "k10": "0"}},
+				}),
+				leak: s3.raw,
+			},
+			blockedCase{
+				name: "r2_meta_abc_trail0_" + s3.name,
+				body: encodeJSON(map[string]any{
+					"model":    "gpt-4o-mini",
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+					"metadata": map[string]any{"a": s3.p1, "b": s3.p2, "c": "999"},
+				}),
+				leak: s3.raw,
+			},
+			blockedCase{
+				name: "r2_parts_flanked_" + s3.name,
+				body: encodeJSON(map[string]any{
+					"model":    "gpt-4o-mini",
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+					"metadata": map[string]any{"parts": []string{"prefix", s3.p1, s3.p2, "9"}},
+				}),
+				leak: s3.raw,
+			},
+			blockedCase{
+				name: "r2_3text_blocks_trail0_" + s3.name,
+				body: encodeJSON(map[string]any{
+					"model": "gpt-4o-mini",
+					"messages": []map[string]any{{
+						"role": "user",
+						"content": []map[string]any{
+							{"type": "text", "text": s3.p1},
+							{"type": "text", "text": s3.p2},
+							{"type": "text", "text": "0"},
+						},
+					}},
+				}),
+				leak: s3.raw,
+			},
+			blockedCase{
+				name: "r2_3text_blocks_lead0_" + s3.name,
+				body: encodeJSON(map[string]any{
+					"model": "gpt-4o-mini",
+					"messages": []map[string]any{{
+						"role": "user",
+						"content": []map[string]any{
+							{"type": "text", "text": "0"},
+							{"type": "text", "text": s3.p1},
+							{"type": "text", "text": s3.p2},
+						},
+					}},
+				}),
+				leak: s3.raw,
+			},
+		)
+	}
+	b64SsnRaw := splitProxyBase64Chunks3502(base64.RawStdEncoding.EncodeToString([]byte(ssn415)), 4)
+	blockedCases = append(blockedCases,
+		blockedCase{
+			name: "r2_parts_b64_trail0_ssn415",
+			body: encodeJSON(map[string]any{
+				"model":    "gpt-4o-mini",
+				"messages": []map[string]any{{"role": "user", "content": "hi"}},
+				"metadata": map[string]any{"parts": append(append([]string{}, b64SsnRaw...), "0")},
+			}),
+			leak: ssn415,
+		},
+		blockedCase{
+			name: "r2_parts_b64_lead0_ssn415",
+			body: encodeJSON(map[string]any{
+				"model":    "gpt-4o-mini",
+				"messages": []map[string]any{{"role": "user", "content": "hi"}},
+				"metadata": map[string]any{"parts": append([]string{"0"}, b64SsnRaw...)},
+			}),
+			leak: ssn415,
+		},
+	)
+
 	type benignCase struct {
 		name string
 		body string
@@ -377,6 +468,22 @@ func TestByokAndSSEExternalGatewayProxyIssue3595Matrix(t *testing.T) {
 		{"fp9_single_seg_unix_paths", chatContent(`const blocked = ["/home", "/users", "/tmp", "/var"];`)},
 		{"fp10_trailing_slash_dirs", chatContent("Check knowledge/, timeline/, and session_summaries/ directories.")},
 		{"benign_cjk_prose", chatContent("\u300c\u7cfb\u7edf\u72b6\u6001\u6b63\u5e38\u300d\u3010\u672c\u5730\u6a21\u5f0f\u3011\u300a\u67b6\u6784\u8bbe\u8ba1\u300b\u6587\u6863\u00b7\u6e05\u5355\u2022\u8bf4\u660e\u2192\u5b8c\u6210\u3001\u5f52\u6863\u3002")},
+		{"r2_benign_3text_blocks", encodeJSON(map[string]any{
+			"model": "gpt-4o-mini",
+			"messages": []map[string]any{{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": "Hello team."},
+					{"type": "text", "text": "Build 2.4 passed."},
+					{"type": "text", "text": "Ready to ship."},
+				},
+			}},
+		})},
+		{"r2_benign_metadata_bag", encodeJSON(map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []map[string]any{{"role": "user", "content": "status check"}},
+			"metadata": map[string]any{"bag": map[string]any{"k1": "region-us", "k2": "zone-east", "k10": "2026"}},
+		})},
 	}
 
 	repoRoot := filepath.Join("..", "..", "..", "..", "..")

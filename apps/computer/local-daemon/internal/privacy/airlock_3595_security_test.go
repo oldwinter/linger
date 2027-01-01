@@ -385,6 +385,212 @@ func TestAirlockIssue3595RealRepoBenignFPRegression(t *testing.T) {
 	}
 }
 
+func TestAirlockIssue3595R2ThirdValueJSONMaskingRegression(t *testing.T) {
+	t.Parallel()
+
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	secrets := test3502SyntheticSecrets()
+	ssn := "415-55-6789"
+	card := "4111111111111111"
+	allSecrets := []struct {
+		name string
+		raw  string
+		p1   string
+		p2   string
+	}{
+		{"ssn415", ssn, "415-55-", "6789"},
+		{"card4111", card, "41111111", "11111111"},
+		{"aws", secrets[0].raw, secrets[0].raw[:len(secrets[0].raw)/2], secrets[0].raw[len(secrets[0].raw)/2:]},
+		{"openai", secrets[2].raw, secrets[2].raw[:len(secrets[2].raw)/2], secrets[2].raw[len(secrets[2].raw)/2:]},
+	}
+
+	type rawCase struct {
+		name     string
+		endpoint string
+		raw      []byte
+		leak     string
+	}
+	var blocked []rawCase
+	addBlocked := func(name, endpoint string, doc map[string]any, leak string) {
+		raw, err := encodeCanonicalJSON(doc)
+		if err != nil {
+			t.Fatalf("encode %s: %v", name, err)
+		}
+		blocked = append(blocked, rawCase{name: name, endpoint: endpoint, raw: raw, leak: leak})
+	}
+
+	for _, sec := range allSecrets {
+		// 1. metadata.bag keys k1/k2/k10 (trailing decoy) and k0/k1/k2 (leading decoy).
+		for _, decoy := range []struct{ tag, val string }{{"zero", "0"}, {"digits", "999"}, {"alnum", "extra01"}} {
+			addBlocked("bag_k1_k2_k10_"+decoy.tag+"_"+sec.name, "/v1/chat/completions", map[string]any{
+				"model":    "gpt-4o-mini",
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				"metadata": map[string]any{"bag": map[string]any{"k1": sec.p1, "k2": sec.p2, "k10": decoy.val}},
+			}, sec.raw)
+			addBlocked("bag_k0_k1_k2_"+decoy.tag+"_"+sec.name, "/v1/chat/completions", map[string]any{
+				"model":    "gpt-4o-mini",
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				"metadata": map[string]any{"bag": map[string]any{"k0": decoy.val, "k1": sec.p1, "k2": sec.p2}},
+			}, sec.raw)
+		}
+
+		// 2. metadata keys a/b/c (trailing, leading) and a/b/c/d (both flanking decoys).
+		addBlocked("meta_abc_trail0_"+sec.name, "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"a": sec.p1, "b": sec.p2, "c": "0"},
+		}, sec.raw)
+		addBlocked("meta_abc_lead0_"+sec.name, "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"a": "0", "b": sec.p1, "c": sec.p2},
+		}, sec.raw)
+		addBlocked("meta_abcd_flank_"+sec.name, "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"a": "prefix", "b": sec.p1, "c": sec.p2, "d": "9"},
+		}, sec.raw)
+
+		// 3. metadata.parts 3+/4+ arrays (trailing, leading, flanking, empty-string gap).
+		for _, arr := range []struct {
+			tag   string
+			elems []any
+		}{
+			{"trail0", []any{sec.p1, sec.p2, "0"}},
+			{"lead0", []any{"0", sec.p1, sec.p2}},
+			{"flank", []any{"prefix", sec.p1, sec.p2, "9"}},
+			{"empty_gap", []any{sec.p1, "", sec.p2, "0"}},
+		} {
+			addBlocked("parts_"+arr.tag+"_"+sec.name, "/v1/chat/completions", map[string]any{
+				"model":    "gpt-4o-mini",
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				"metadata": map[string]any{"parts": arr.elems},
+			}, sec.raw)
+		}
+
+		// 4. 3+/4+ adjacent text and input_text content blocks (trailing, leading, flanking, empty-block gap).
+		for _, blk := range []struct {
+			tag   string
+			items []string
+		}{
+			{"trail0", []string{sec.p1, sec.p2, "0"}},
+			{"lead0", []string{"0", sec.p1, sec.p2}},
+			{"flank", []string{"prefix", sec.p1, sec.p2, "9"}},
+			{"empty_gap", []string{sec.p1, "", sec.p2, "0"}},
+		} {
+			chatBlocks := make([]any, 0, len(blk.items))
+			respBlocks := make([]any, 0, len(blk.items))
+			for _, txt := range blk.items {
+				chatBlocks = append(chatBlocks, map[string]any{"type": "text", "text": txt})
+				respBlocks = append(respBlocks, map[string]any{"type": "input_text", "text": txt})
+			}
+			addBlocked("text_blocks_"+blk.tag+"_"+sec.name, "/v1/chat/completions",
+				chatMessagesBody(map[string]any{"role": "user", "content": chatBlocks}), sec.raw)
+			addBlocked("input_text_blocks_"+blk.tag+"_"+sec.name, "/v1/responses", map[string]any{
+				"model": "gpt-4o-mini",
+				"input": []any{map[string]any{"role": "user", "content": respBlocks}},
+			}, sec.raw)
+		}
+
+		// 5. Split raw Base64 in metadata.parts flanked by numeric/alnum decoys ("0", "prefix"/"9").
+		b64Raw := base64.RawStdEncoding.EncodeToString([]byte(sec.raw))
+		w4 := splitBase64Chunks3502(b64Raw, 4)
+		trailB64 := make([]any, 0, len(w4)+1)
+		leadB64 := make([]any, 0, len(w4)+1)
+		flankB64 := make([]any, 0, len(w4)+2)
+		leadB64 = append(leadB64, "0")
+		flankB64 = append(flankB64, "prefix")
+		for _, ch := range w4 {
+			trailB64 = append(trailB64, ch)
+			leadB64 = append(leadB64, ch)
+			flankB64 = append(flankB64, ch)
+		}
+		trailB64 = append(trailB64, "0")
+		flankB64 = append(flankB64, "9")
+		addBlocked("parts_b64_trail0_"+sec.name, "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"parts": trailB64},
+		}, sec.raw)
+		addBlocked("parts_b64_lead0_"+sec.name, "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"parts": leadB64},
+		}, sec.raw)
+		addBlocked("parts_b64_flank_"+sec.name, "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"parts": flankB64},
+		}, sec.raw)
+	}
+
+	// Extra multi-chunk (4-part card and 11-char SSN) flanked by leading/trailing decoys.
+	addBlocked("parts_4chunk_card_flanked", "/v1/chat/completions", map[string]any{
+		"model":    "gpt-4o-mini",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"metadata": map[string]any{"parts": []any{"prefix", "4111", "1111", "1111", "1111", "9"}},
+	}, card)
+	addBlocked("parts_11char_ssn_flanked", "/v1/chat/completions", map[string]any{
+		"model":    "gpt-4o-mini",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"metadata": map[string]any{"parts": []any{"0", "4", "1", "5", "-", "5", "5", "-", "6", "7", "8", "9", "9"}},
+	}, ssn)
+
+	for _, tc := range blocked {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, tc.endpoint, hdr, tc.raw, http.StatusForbidden, 0, tc.leak)
+		})
+	}
+
+	// Benign 3+/4+ controls must remain HTTP 200 / upstream=1 (zero new FPs).
+	benignControls := []struct {
+		name     string
+		endpoint string
+		doc      map[string]any
+	}{
+		{"benign_3text_blocks", "/v1/chat/completions", chatMessagesBody(map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "text", "text": "Hello team."},
+				map[string]any{"type": "text", "text": "Release 2.4 is ready."},
+				map[string]any{"type": "text", "text": "Thanks!"},
+			},
+		})},
+		{"benign_3input_text_blocks", "/v1/responses", map[string]any{
+			"model": "gpt-4o-mini",
+			"input": []any{map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": "Summarize changelog"},
+					map[string]any{"type": "input_text", "text": "for version 2.4"},
+					map[string]any{"type": "input_text", "text": "concisely."},
+				},
+			}},
+		}},
+		{"benign_metadata_bag_k1_k2_k10", "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "status check"}},
+			"metadata": map[string]any{"bag": map[string]any{"k1": "region-us", "k2": "zone-east", "k10": "2026"}},
+		}},
+		{"benign_metadata_parts_5items", "/v1/chat/completions", map[string]any{
+			"model":    "gpt-4o-mini",
+			"messages": []any{map[string]any{"role": "user", "content": "status check"}},
+			"metadata": map[string]any{"parts": []any{"alpha", "beta", "gamma", "0", "999"}},
+		}},
+	}
+	for _, bc := range benignControls {
+		t.Run("benign/"+bc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := encodeCanonicalJSON(bc.doc)
+			if err != nil {
+				t.Fatalf("encode %s: %v", bc.name, err)
+			}
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, bc.endpoint, hdr, raw, http.StatusOK, 1)
+		})
+	}
+}
+
 func TestAirlockIssue3595StressTimingBudget(t *testing.T) {
 	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

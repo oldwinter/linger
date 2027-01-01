@@ -171,6 +171,15 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 			}
 		}
 		c := raw[i]
+		if (c == '/' || c == '<') && spanLen == 0 && (dStream == nil || !dStream.active) {
+			if nextI, isNL := skipBenignSlashOrHTMLDelim3595(raw, i); nextI > i {
+				i, noOpStart, noOpToks = nextI, -1, 0
+				if isNL {
+					lineStart, lineDirty = nextI, false
+				}
+				continue
+			}
+		}
 		if embB64Class3502[c]-1 >= 6 {
 			if spanLen == 0 && (dStream == nil || !dStream.active) {
 				noOpStart = -1
@@ -897,33 +906,12 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 			}
 		}
 		if !stopped && extraSpans != nil && (dStream == nil || !dStream.active) {
-			// Early peek at 128 tokens for large (>32 KiB) heavily non-benign
-			// delimited runs (e.g. random_b64ish_words_64k_semi) so Strict
-			// opaque_binary_base64 fast-aborts at ~1 KiB instead of buffering
-			// and decoding 64 KiB first.
-			if len(extraSpans) == 128 && sameStart == 0 && sameBytes >= 512 && n > 32768 && !sameAllProse &&
+			if (len(extraSpans) == 128 || len(extraSpans) == 1024) && sameStart == 0 && !sameAllProse &&
 				trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
-				outScratch = outScratch[:0]
-				for _, sp := range extraSpans {
-					outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
-				}
-				if shouldEarlyAbortNonBenignBinary3502(outScratch, sameBytes, false) &&
-					recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", n) {
-					*stop = true
-					stopped = true
-					break
-				}
-			}
-			if len(extraSpans) == 1024 && sameStart == 0 && sameBytes >= 4096 && n > 65536 && !sameAllProse && !sameAllSimple &&
-				trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
-				outScratch = outScratch[:0]
-				for _, sp := range extraSpans[:256] {
-					outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
-				}
-				if shouldEarlyAbortLongNonBenignRun3595(outScratch) &&
-					recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", n) {
-					*stop = true
-					stopped = true
+				var aborted bool
+				outScratch, aborted = checkEarlyAbortDelimRun3595(raw, extraSpans, sameBytes, sameAllSimple, trusted, outScratch)
+				if aborted {
+					*stop, stopped = true, true
 					break
 				}
 			}

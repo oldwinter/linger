@@ -81,15 +81,34 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 		}
 		j := 0
 		for j < limit {
-			if outLen > len(outBuf)-8 {
+			if outLen >= len(outBuf)-8 {
 				out = append(out, outBuf[:outLen]...)
 				outLen = 0
 			}
 			c := inBuf[j]
 			if c >= 0x20 && c < utf8.RuneSelf && c != '\\' {
-				outBuf[outLen] = c
-				outLen++
-				j++
+				maxOut := len(outBuf) - 8
+				for j < limit && outLen < maxOut {
+					ch := inBuf[j]
+					if ch >= 0x20 && ch < utf8.RuneSelf && ch != '\\' {
+						outBuf[outLen] = ch
+						outLen++
+						j++
+						continue
+					}
+					if ch == 0xe2 && j+2 < inLen {
+						b1, b2 := inBuf[j+1], inBuf[j+2]
+						if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf {
+							outBuf[outLen] = ch
+							outBuf[outLen+1] = b1
+							outBuf[outLen+2] = b2
+							outLen += 3
+							j += 3
+							continue
+						}
+					}
+					break
+				}
 				continue
 			}
 			if c < 0x20 {
@@ -198,18 +217,31 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 		c := s[i]
 		if c < utf8.RuneSelf {
 			if c >= 0x20 && c != '"' && c != '\\' {
-				maxRun := min(n, i+(len(outBuf)-8-outLen))
+				maxOut := len(outBuf) - 8
 				outBuf[outLen] = c
 				outLen++
 				i++
-				for i < maxRun {
+				for i < n && outLen < maxOut {
 					ch := s[i]
-					if ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\' {
-						break
+					if ch >= 0x20 && ch < utf8.RuneSelf && ch != '"' && ch != '\\' {
+						outBuf[outLen] = ch
+						outLen++
+						i++
+						continue
 					}
-					outBuf[outLen] = ch
-					outLen++
-					i++
+					if ch == 0xe2 && i+2 < n {
+						b1, b2 := s[i+1], s[i+2]
+						if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+							!(b1 == 0x80 && (b2 == 0xa8 || b2 == 0xa9)) {
+							outBuf[outLen] = ch
+							outBuf[outLen+1] = b1
+							outBuf[outLen+2] = b2
+							outLen += 3
+							i += 3
+							continue
+						}
+					}
+					break
 				}
 				continue
 			}
@@ -244,6 +276,18 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 			i++
 			continue
 		}
+		if c == 0xe2 && i+2 < n {
+			b1, b2 := s[i+1], s[i+2]
+			if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+				!(b1 == 0x80 && (b2 == 0xa8 || b2 == 0xa9)) {
+				outBuf[outLen] = c
+				outBuf[outLen+1] = b1
+				outBuf[outLen+2] = b2
+				outLen += 3
+				i += 3
+				continue
+			}
+		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
 			outLen += copy(outBuf[outLen:], `\ufffd`)
@@ -266,4 +310,56 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 		buf.Write(outBuf[:outLen])
 	}
 	return true
+}
+
+// validateUnescapedJSONStringFast3595 validates large (>=4 KiB) unescaped
+// non-ASCII JSON string bytes through a 4 KiB stack buffer with an inline
+// 3-byte U+2000..U+2FFF (0xe2 0x80..0xbf 0x80..0xbf) fast path, avoiding
+// per-byte heap raceread instrumentation under Go -race.
+func validateUnescapedJSONStringFast3595(rawSpan []byte) (string, bool, error) {
+	if len(rawSpan) < fastStrictJSONMinBytes3338 {
+		return "", false, nil
+	}
+	var inBuf [4096]byte
+	off := 0
+	inLen := 0
+	for {
+		if off < len(rawSpan) && inLen < len(inBuf) {
+			cp := copy(inBuf[inLen:], rawSpan[off:])
+			inLen += cp
+			off += cp
+		}
+		if inLen == 0 {
+			return string(rawSpan), true, nil
+		}
+		lim := inLen
+		if off < len(rawSpan) {
+			lim = inLen - 4
+		}
+		j := 0
+		for j < lim {
+			c := inBuf[j]
+			if c >= 0x20 && c < utf8.RuneSelf {
+				j++
+				continue
+			}
+			if c < 0x20 {
+				return "", true, errors.New("invalid control character in JSON string")
+			}
+			if c == 0xe2 && j+2 < inLen && inBuf[j+1] >= 0x80 && inBuf[j+1] <= 0xbf && inBuf[j+2] >= 0x80 && inBuf[j+2] <= 0xbf {
+				j += 3
+				continue
+			}
+			r, size := utf8.DecodeRune(inBuf[j:inLen])
+			if r == utf8.RuneError && size == 1 {
+				return "", false, nil
+			}
+			j += size
+		}
+		rem := inLen - j
+		if rem > 0 {
+			copy(inBuf[:rem], inBuf[j:inLen])
+		}
+		inLen = rem
+	}
 }

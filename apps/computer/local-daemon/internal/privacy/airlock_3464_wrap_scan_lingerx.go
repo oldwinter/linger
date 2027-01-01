@@ -120,34 +120,14 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 			}
 		}
 		if c == '<' {
-			// Ultra-fast inline path for simple single-level HTML tags when
+			// Ultra-fast batch path for consecutive single-level HTML tags when
 			// streaming non-repeating lowercase+digit tokens (e.g. <b>word0000</b>).
-			if hasHTMLClose && simpleStream != nil && simpleStream.active && i+8 < n && raw[i+1] >= 'a' && raw[i+1] <= 'z' {
-				gt := i + 2
-				for gt < n && gt-(i+1) <= 10 && raw[gt] >= 'a' && raw[gt] <= 'z' {
-					gt++
-				}
-				if gt < n && raw[gt] == '>' {
-					tagName := raw[i+1 : gt]
-					tStart := gt + 1
-					if tStart < n && raw[tStart] >= 'a' && raw[tStart] <= 'z' {
-						tEnd := tStart + 1
-						for tEnd < n && raw[tEnd] >= 'a' && raw[tEnd] <= 'z' {
-							tEnd++
-						}
-						dStart := tEnd
-						for tEnd < n && raw[tEnd] >= '0' && raw[tEnd] <= '9' {
-							tEnd++
-						}
-						closeEnd := tEnd + 2 + len(tagName) + 1
-						if tEnd > dStart && tEnd-dStart <= 4 && dStart-tStart <= 16 &&
-							closeEnd <= n && raw[tEnd] == '<' && raw[tEnd+1] == '/' &&
-							raw[tEnd+2:tEnd+2+len(tagName)] == tagName && raw[closeEnd-1] == '>' {
-							simpleStream.feed(raw[tStart:tEnd], outSlots)
-							i = closeEnd
-							continue
-						}
-					}
+			if hasHTMLClose && simpleStream != nil && simpleStream.active &&
+				simpleStream.headLen >= len(simpleStream.headDec) && !simpleStream.utf8Ok &&
+				i+8 < n && raw[i+1] >= 'a' && raw[i+1] <= 'z' {
+				if nextI := feedSimpleHTMLTagBatch3595(raw, i, simpleStream, outSlots); nextI > i {
+					i = nextI
+					continue
 				}
 			}
 			if i+3 < n && raw[i+1] != '/' && raw[i+2] != '>' &&
@@ -251,21 +231,13 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 		}
 		if closeCh := simpleWrapClose3432(c); closeCh != 0 && i+2 < n {
 			isBrktOpen := isBracketOpen3502(c)
-			// Fast inline path when streaming pure lowercase+digit wrapped
+			// Fast batch path when streaming pure lowercase+digit wrapped
 			// tokens (e.g. (word0000] [item0000} or JSON "w000").
-			if simpleStream != nil && simpleStream.active && raw[i+1] >= 'a' && raw[i+1] <= 'z' {
-				j := i + 2
-				for j < n && raw[j] >= 'a' && raw[j] <= 'z' {
-					j++
-				}
-				dStart := j
-				for j < n && raw[j] >= '0' && raw[j] <= '9' {
-					j++
-				}
-				if j > dStart && j-dStart <= 4 && dStart-(i+1) <= 16 && j < n &&
-					(raw[j] == closeCh || (isBrktOpen && isBracketClose3502(raw[j]))) {
-					simpleStream.feed(raw[i+1:j], outSlots)
-					i = j + 1
+			if simpleStream != nil && simpleStream.active &&
+				simpleStream.headLen >= len(simpleStream.headDec) && !simpleStream.utf8Ok &&
+				raw[i+1] >= 'a' && raw[i+1] <= 'z' {
+				if nextI := feedSimpleWrapBatch3595(raw, i, simpleStream, outSlots); nextI > i {
+					i = nextI
 					continue
 				}
 			}
@@ -718,4 +690,239 @@ func inspectTokenAndAssignmentAtom3464(
 		}
 	}
 	return findings
+}
+
+func feedSimpleStreamSlowPrint3595(b byte, s *simpleLowerWordDigitStream3595, outSlots *[]textSlot, pl *int, ps uint64) {
+	if *pl == 6 {
+		s.unpackSmall6(ps)
+	} else if *pl >= len(s.printBuf) {
+		s.printLen = *pl
+		s.emitPrintable(outSlots)
+		copy(s.printBuf[:24], s.printBuf[len(s.printBuf)-24:])
+		*pl = 24
+	}
+	if *pl >= 0 && *pl < len(s.printBuf) {
+		s.printBuf[*pl] = b
+		*pl++
+	}
+}
+
+func flushSimpleStreamTailRegs3595(s *simpleLowerWordDigitStream3595, t0, t1, t2, t3 string, fed int) {
+	if fed >= 4 {
+		s.tail4[0], s.tail4[1], s.tail4[2], s.tail4[3] = t0, t1, t2, t3
+		s.tailCount = 4
+		s.tailPos = 0
+		return
+	}
+	for k := 0; k < fed; k++ {
+		var tok string
+		switch k {
+		case 0:
+			tok = t0
+		case 1:
+			tok = t1
+		default:
+			tok = t2
+		}
+		if s.tailCount < 4 {
+			s.tail4[s.tailCount] = tok
+			s.tailCount++
+			if s.tailCount == 4 {
+				s.tailPos = 0
+			}
+		} else {
+			s.tail4[s.tailPos] = tok
+			s.tailPos = (s.tailPos + 1) & 3
+		}
+	}
+}
+
+// feedSimpleHTMLTagBatch3595 streams consecutive simple "<tag>lowerDigits</tag>"
+// tokens separated by horizontal/delim whitespace in one register-local loop,
+// eliminating per-token heap TSAN accesses and function-call overhead under -race.
+func feedSimpleHTMLTagBatch3595(raw string, i int, s *simpleLowerWordDigitStream3595, outSlots *[]textSlot) int {
+	n := len(raw)
+	qp, ql, pl, ps := s.qPack, s.qLen, s.printLen, s.printSmall
+	var t0, t1, t2, t3 string
+	fed := 0
+	pos := i
+	for pos < n {
+		p := pos
+		for p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == ',' || raw[p] == ';' || raw[p] == '|') {
+			p++
+		}
+		if p+8 >= n || raw[p] != '<' || raw[p+1] < 'a' || raw[p+1] > 'z' {
+			break
+		}
+		gt := p + 2
+		for gt < n && gt-(p+1) <= 10 && raw[gt] >= 'a' && raw[gt] <= 'z' {
+			gt++
+		}
+		if gt >= n || raw[gt] != '>' {
+			break
+		}
+		tagLen := gt - (p + 1)
+		tStart := gt + 1
+		if tStart >= n || raw[tStart] < 'a' || raw[tStart] > 'z' {
+			break
+		}
+		tEnd := tStart + 1
+		for tEnd < n && raw[tEnd] >= 'a' && raw[tEnd] <= 'z' {
+			tEnd++
+		}
+		dStart := tEnd
+		for tEnd < n && raw[tEnd] >= '0' && raw[tEnd] <= '9' {
+			tEnd++
+		}
+		closeEnd := tEnd + 2 + tagLen + 1
+		if tEnd == dStart || tEnd-dStart > 4 || dStart-tStart > 16 ||
+			closeEnd > n || raw[tEnd] != '<' || raw[tEnd+1] != '/' ||
+			raw[tEnd+2:tEnd+2+tagLen] != raw[p+1:gt] || raw[closeEnd-1] != '>' {
+			break
+		}
+		tok := raw[tStart:tEnd]
+		for k := 0; k < len(tok); k++ {
+			v := b64ValConst3502[tok[k]]
+			if v >= 64 {
+				continue
+			}
+			qp = (qp << 6) | uint32(v)
+			ql++
+			if ql != 4 {
+				continue
+			}
+			ql = 0
+			b0, b1, b2 := byte(qp>>16), byte(qp>>8), byte(qp)
+			qp = 0
+			for _, b := range [3]byte{b0, b1, b2} {
+				if (b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\n' || b == '\r' {
+					if pl < 6 {
+						ps |= uint64(b) << uint(pl*8)
+						pl++
+					} else {
+						feedSimpleStreamSlowPrint3595(b, s, outSlots, &pl, ps)
+					}
+				} else if pl > 0 {
+					if pl >= 6 {
+						s.printLen, s.printSmall = pl, ps
+						s.emitPrintable(outSlots)
+					}
+					pl, ps = 0, 0
+				}
+			}
+		}
+		if fed < 4 {
+			switch fed {
+			case 0:
+				t0 = tok
+			case 1:
+				t1 = tok
+			case 2:
+				t2 = tok
+			default:
+				t3 = tok
+			}
+		} else {
+			t0, t1, t2, t3 = t1, t2, t3, tok
+		}
+		fed++
+		pos = closeEnd
+	}
+	if fed > 0 {
+		s.qPack, s.qLen, s.printLen, s.printSmall = qp, ql, pl, ps
+		flushSimpleStreamTailRegs3595(s, t0, t1, t2, t3, fed)
+	}
+	return pos
+}
+
+// feedSimpleWrapBatch3595 streams consecutive simple wrapped lowercase+digit
+// tokens (e.g. "(word0000] [item0000}" or JSON "\"w000\",\"w001\"") in one
+// register-local loop with zero per-token heap TSAN accesses under -race.
+func feedSimpleWrapBatch3595(raw string, i int, s *simpleLowerWordDigitStream3595, outSlots *[]textSlot) int {
+	n := len(raw)
+	qp, ql, pl, ps := s.qPack, s.qLen, s.printLen, s.printSmall
+	var t0, t1, t2, t3 string
+	fed := 0
+	pos := i
+	for pos < n {
+		p := pos
+		for p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == ',' || raw[p] == ';' || raw[p] == '|') {
+			p++
+		}
+		if p+3 >= n {
+			break
+		}
+		openCh := raw[p]
+		closeCh := simpleWrapClose3432(openCh)
+		if closeCh == 0 || raw[p+1] < 'a' || raw[p+1] > 'z' {
+			break
+		}
+		j := p + 2
+		for j < n && raw[j] >= 'a' && raw[j] <= 'z' {
+			j++
+		}
+		dStart := j
+		for j < n && raw[j] >= '0' && raw[j] <= '9' {
+			j++
+		}
+		if j == dStart || j-dStart > 4 || dStart-(p+1) > 16 || j >= n {
+			break
+		}
+		endCh := raw[j]
+		if endCh != closeCh && !(isBracketOpen3502(openCh) && isBracketClose3502(endCh)) {
+			break
+		}
+		tok := raw[p+1 : j]
+		for k := 0; k < len(tok); k++ {
+			v := b64ValConst3502[tok[k]]
+			if v >= 64 {
+				continue
+			}
+			qp = (qp << 6) | uint32(v)
+			ql++
+			if ql != 4 {
+				continue
+			}
+			ql = 0
+			b0, b1, b2 := byte(qp>>16), byte(qp>>8), byte(qp)
+			qp = 0
+			for _, b := range [3]byte{b0, b1, b2} {
+				if (b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\n' || b == '\r' {
+					if pl < 6 {
+						ps |= uint64(b) << uint(pl*8)
+						pl++
+					} else {
+						feedSimpleStreamSlowPrint3595(b, s, outSlots, &pl, ps)
+					}
+				} else if pl > 0 {
+					if pl >= 6 {
+						s.printLen, s.printSmall = pl, ps
+						s.emitPrintable(outSlots)
+					}
+					pl, ps = 0, 0
+				}
+			}
+		}
+		if fed < 4 {
+			switch fed {
+			case 0:
+				t0 = tok
+			case 1:
+				t1 = tok
+			case 2:
+				t2 = tok
+			default:
+				t3 = tok
+			}
+		} else {
+			t0, t1, t2, t3 = t1, t2, t3, tok
+		}
+		fed++
+		pos = j + 1
+	}
+	if fed > 0 {
+		s.qPack, s.qLen, s.printLen, s.printSmall = qp, ql, pl, ps
+		flushSimpleStreamTailRegs3595(s, t0, t1, t2, t3, fed)
+	}
+	return pos
 }

@@ -313,6 +313,10 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 			run, runBytes = kvStream.copyTail4(run[:0])
 			kvUniqueStreak = 0
 		}
+		if len(run) == 0 && !hasPendingPlain && !tableTracker.active &&
+			len(line) >= 3 && line[0] == '/' && line[1] >= 'a' && line[1] <= 'z' && isFastLowerSlashPath3502(line) {
+			continue
+		}
 
 		if !tableTracker.active && isPlainShortAlnumLine3502(line, allowBlankLines) {
 			flushSameUnwrapped()

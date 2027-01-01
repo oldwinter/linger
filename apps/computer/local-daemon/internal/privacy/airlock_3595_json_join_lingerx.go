@@ -136,8 +136,10 @@ func inspectJSONContentSlice3595(items []any, trusted opaqueTokenChecker, slots 
 			}
 		case map[string]any:
 			flushStrRun()
-			if txt, ok := extractContentTextBlockString3595(typed); ok && txt != "" {
-				blockRun = append(blockRun, txt)
+			if txt, ok := extractContentTextBlockString3595(typed); ok {
+				if txt != "" {
+					blockRun = append(blockRun, txt)
+				}
 			} else {
 				flushBlockRun()
 			}
@@ -161,8 +163,10 @@ func inspectJSONStringSlice3595(items []any, trusted opaqueTokenChecker, slots *
 	}
 	var run []string
 	for _, elem := range items {
-		if s, ok := elem.(string); ok && s != "" {
-			run = append(run, s)
+		if s, ok := elem.(string); ok {
+			if s != "" {
+				run = append(run, s)
+			}
 			continue
 		}
 		if len(run) >= 2 {
@@ -303,6 +307,9 @@ func inspectJSONStringGroup3595(parts []string, trusted opaqueTokenChecker, slot
 			appendReadOnlyTextSlot(b.String(), true, slots)
 		}
 	}
+	if len(parts) >= 3 {
+		appendJSONJoinPlaintextWindows3595(parts, totalBytes, slots)
+	}
 
 	// 2. Split Base64 chunk reassembly across JSON blocks/elements/values.
 	if allCompactB64 && totalBytes >= 12 {
@@ -403,30 +410,157 @@ func inspectJSONStringGroupBase643595(parts []string, totalBytes int, trusted op
 		return false
 	}
 
-	if trySlice(parts) {
-		return
+	var tried [8]uint64
+	triedN := 0
+	tryRange := func(s, e int) bool {
+		if s < 0 || e > len(parts) || e-s < 2 {
+			return false
+		}
+		key := (uint64(s) << 32) | uint64(e)
+		for k := 0; k < triedN; k++ {
+			if tried[k] == key {
+				return false
+			}
+		}
+		if triedN < len(tried) {
+			tried[triedN] = key
+			triedN++
+		}
+		return trySlice(parts[s:e])
 	}
-	// Trim leading/trailing ordinary prose elements in case benign items
-	// surround a split Base64 secret inside a JSON array or KV object.
+
+	_ = tryRange(0, len(parts))
+	// Trim leading/trailing ordinary prose, simple word+digit, and pure digit
+	// decoy elements (e.g. "0", "999", "prefix") even when the full join
+	// decoded to valid UTF-8, so a trailing decoy cannot extend a digit run
+	// (e.g. "415-55-6789" + "4") and mask SSN/card boundaries.
+	isJSONB64EdgeDecoy := func(p string) bool {
+		return !hasBase64PadOrStdSym3502(p) &&
+			(isOrdinaryProseWord(p) || isSimpleLowerWordDigitToken3378(p) || allASCIIBase10(p))
+	}
 	ts := 0
-	for ts < len(parts)-2 && !hasBase64PadOrStdSym3502(parts[ts]) &&
-		(isOrdinaryProseWord(parts[ts]) || isSimpleLowerWordDigitToken3378(parts[ts])) {
+	for ts < len(parts)-2 && isJSONB64EdgeDecoy(parts[ts]) {
 		ts++
 	}
 	te := len(parts)
 	if !strings.HasSuffix(parts[te-1], "=") {
-		for te > ts+2 && !hasBase64PadOrStdSym3502(parts[te-1]) &&
-			(isOrdinaryProseWord(parts[te-1]) || isSimpleLowerWordDigitToken3378(parts[te-1])) {
+		for te > ts+2 && isJSONB64EdgeDecoy(parts[te-1]) {
 			te--
 		}
 	}
 	if ts > 0 || te < len(parts) {
-		if trySlice(parts[ts:te]) {
+		_ = tryRange(ts, te)
+		if ts > 0 && te < len(parts) {
+			_ = tryRange(ts, len(parts))
+			_ = tryRange(0, te)
+		}
+	}
+	// For moderate non-benign Base64 groups, also probe single-element edge
+	// trims so even an arbitrary 1-element leading/trailing alnum decoy cannot
+	// shift or extend a split Base64 secret.
+	if !allBenign && len(parts) >= 3 && len(parts) <= 64 {
+		_ = tryRange(1, len(parts))
+		_ = tryRange(0, len(parts)-1)
+		if len(parts) >= 4 {
+			_ = tryRange(1, len(parts)-1)
+		}
+	}
+}
+
+// appendJSONJoinPlaintextWindows3595 emits bounded O(N) newline-packed
+// adjacent sliding windows (widths 2..4, and 5 for <=64-element groups) plus
+// 1-element edge trims for 6..64-element groups so an extra leading or
+// trailing decoy value (e.g. "0", "999", "prefix", or extra key k10/c) cannot
+// break digit/word boundaries on zero-encoding SSNs, credit cards, or secrets.
+func appendJSONJoinPlaintextWindows3595(parts []string, totalBytes int, slots *[]textSlot) {
+	n := len(parts)
+	if n < 3 {
+		return
+	}
+	emitBuf := func(s string) {
+		if len(s) < 6 {
 			return
 		}
-		if ts > 0 && te < len(parts) {
-			_ = trySlice(parts[ts:])
+		appendReadOnlyTextSlot(s, true, slots)
+		if hasZeroWidthFormatRune(s) {
+			if stripped := stripZeroWidthFormatRunes(s); stripped != "" && stripped != s {
+				appendReadOnlyTextSlot(stripped, true, slots)
+			}
 		}
+	}
+	maxW := 4
+	if n <= 64 {
+		maxW = 5
+	}
+	if maxW >= n {
+		maxW = n - 1
+	}
+	startW := 2
+	if totalBytes > maxJSONJoinPlaintextBytes3595 {
+		startW = 3
+	}
+	var b strings.Builder
+	for w := startW; w <= maxW; w++ {
+		b.Reset()
+		for i := 0; i+w <= n; i++ {
+			left := parts[i]
+			if len(left) > maxJSONJoinSeamHalfBytes3595 {
+				left = left[len(left)-maxJSONJoinSeamHalfBytes3595:]
+			}
+			right := parts[i+w-1]
+			if len(right) > maxJSONJoinSeamHalfBytes3595 {
+				right = right[:maxJSONJoinSeamHalfBytes3595]
+			}
+			midLen := 0
+			midOverflow := false
+			for m := 1; m < w-1; m++ {
+				midLen += len(parts[i+m])
+				if midLen > maxJSONJoinSeamHalfBytes3595*2 {
+					midOverflow = true
+					break
+				}
+			}
+			if midOverflow {
+				continue
+			}
+			winLen := len(left) + midLen + len(right)
+			if winLen < 6 {
+				continue
+			}
+			if b.Len() > 0 && b.Len()+1+winLen > maxJSONJoinPlaintextBytes3595 {
+				emitBuf(b.String())
+				b.Reset()
+			}
+			if b.Len() == 0 {
+				b.Grow(min(totalBytes+n, 4096))
+			} else {
+				b.WriteByte('\n')
+			}
+			b.WriteString(left)
+			for m := 1; m < w-1; m++ {
+				b.WriteString(parts[i+m])
+			}
+			b.WriteString(right)
+		}
+		if b.Len() > 0 {
+			emitBuf(b.String())
+		}
+	}
+	if n >= 6 && n <= 64 && totalBytes <= maxJSONJoinPlaintextBytes3595 {
+		b.Reset()
+		b.Grow(min(totalBytes*3+4, maxJSONJoinPlaintextBytes3595))
+		for k := 1; k < n; k++ {
+			b.WriteString(parts[k])
+		}
+		b.WriteByte('\n')
+		for k := 0; k < n-1; k++ {
+			b.WriteString(parts[k])
+		}
+		b.WriteByte('\n')
+		for k := 1; k < n-1; k++ {
+			b.WriteString(parts[k])
+		}
+		emitBuf(b.String())
 	}
 }
 
@@ -468,6 +602,17 @@ func scanFlatJSONStringArray3595(raw string, depth int, trusted opaqueTokenCheck
 	maxShortPlainParts := 512
 
 	for i < n-1 {
+		if allShortSimple && shortSimpleStream.active &&
+			shortSimpleStream.headLen >= len(shortSimpleStream.headDec) && !shortSimpleStream.utf8Ok {
+			nextI, fedBatch := feedSimpleFlatJSONBatch3595(trimmed, i, &shortSimpleStream, slots)
+			if fedBatch > 0 {
+				totalElemCount += fedBatch
+				i = nextI
+				if i >= n-1 {
+					break
+				}
+			}
+		}
 		if trimmed[i] != '"' {
 			return false, false
 		}
@@ -598,6 +743,100 @@ func scanFlatJSONStringArray3595(raw string, depth int, trusted opaqueTokenCheck
 		inspectJSONStringGroup3595(shortPlain, trusted, slots)
 	}
 	return true, allShortSimple && streamedSimple && len(longOrEscaped) == 0
+}
+
+// feedSimpleFlatJSONBatch3595 parses and Base64-streams consecutive flat JSON
+// string array elements of the form `"lowerDigits",` in one register-local
+// loop once shortSimpleStream has cleared its 18-byte magic/UTF-8 header.
+func feedSimpleFlatJSONBatch3595(trimmed string, i int, s *simpleLowerWordDigitStream3595, slots *[]textSlot) (nextI int, fed int) {
+	n := len(trimmed)
+	qp, ql, pl, ps := s.qPack, s.qLen, s.printLen, s.printSmall
+	var t0, t1, t2, t3 string
+	pos := i
+	for pos < n-1 {
+		if trimmed[pos] != '"' || pos+3 >= n-1 || trimmed[pos+1] < 'a' || trimmed[pos+1] > 'z' {
+			break
+		}
+		j := pos + 2
+		for j < n-1 && trimmed[j] >= 'a' && trimmed[j] <= 'z' {
+			j++
+		}
+		dStart := j
+		for j < n-1 && trimmed[j] >= '0' && trimmed[j] <= '9' {
+			j++
+		}
+		if j == dStart || j-dStart > 4 || dStart-(pos+1) > 16 || j >= n-1 || trimmed[j] != '"' {
+			break
+		}
+		tok := trimmed[pos+1 : j]
+		k := j + 1
+		for k < n-1 && (trimmed[k] == ' ' || trimmed[k] == '\t' || trimmed[k] == '\n' || trimmed[k] == '\r') {
+			k++
+		}
+		if k < n-1 {
+			if trimmed[k] != ',' {
+				break
+			}
+			k++
+			for k < n-1 && (trimmed[k] == ' ' || trimmed[k] == '\t' || trimmed[k] == '\n' || trimmed[k] == '\r') {
+				k++
+			}
+			if k >= n-1 {
+				break // trailing comma -> let caller detect malformed JSON
+			}
+		}
+		for m := 0; m < len(tok); m++ {
+			v := b64ValConst3502[tok[m]]
+			if v >= 64 {
+				continue
+			}
+			qp = (qp << 6) | uint32(v)
+			ql++
+			if ql != 4 {
+				continue
+			}
+			ql = 0
+			b0, b1, b2 := byte(qp>>16), byte(qp>>8), byte(qp)
+			qp = 0
+			for _, b := range [3]byte{b0, b1, b2} {
+				if (b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\n' || b == '\r' {
+					if pl < 6 {
+						ps |= uint64(b) << uint(pl*8)
+						pl++
+					} else {
+						feedSimpleStreamSlowPrint3595(b, s, slots, &pl, ps)
+					}
+				} else if pl > 0 {
+					if pl >= 6 {
+						s.printLen, s.printSmall = pl, ps
+						s.emitPrintable(slots)
+					}
+					pl, ps = 0, 0
+				}
+			}
+		}
+		if fed < 4 {
+			switch fed {
+			case 0:
+				t0 = tok
+			case 1:
+				t1 = tok
+			case 2:
+				t2 = tok
+			default:
+				t3 = tok
+			}
+		} else {
+			t0, t1, t2, t3 = t1, t2, t3, tok
+		}
+		fed++
+		pos = k
+	}
+	if fed > 0 {
+		s.qPack, s.qLen, s.printLen, s.printSmall = qp, ql, pl, ps
+		flushSimpleStreamTailRegs3595(s, t0, t1, t2, t3, fed)
+	}
+	return pos, fed
 }
 
 // isBenignFlatJSONStringArrayForOpaqueTree3595 proves in a single O(N) pass

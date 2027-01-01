@@ -774,3 +774,150 @@ func isBenignMixedCaseHyphenIdent3595(compact string) bool {
 	}
 	return hasLower && isBenignHyphenUnderscoreToken3432(compact)
 }
+
+// lowerSepStartMayDecode3595 checks whether a pure lowercase/digit/[/_] token
+// starting at p can decode its first 4 Base64 quanta (ignoring separators in
+// mask: bit 1='/', bit 2='_') to valid UTF-8 or file magic.
+func lowerSepStartMayDecode3595(tok string, p int, mask uint8) bool {
+	n := len(tok)
+	for p < n {
+		ch := tok[p]
+		if !((ch == '/' && mask&1 != 0) || (ch == '_' && mask&2 != 0)) {
+			break
+		}
+		p++
+	}
+	if p >= n || n-p < 14 {
+		return false
+	}
+	c0 := tok[p]
+	if c0 >= 'g' && c0 <= 'v' {
+		return false
+	}
+	if p+1 < n {
+		c1 := tok[p+1]
+		if !((c1 == '/' && mask&1 != 0) || (c1 == '_' && mask&2 != 0)) {
+			if c0 == '/' && c1 != '9' && c1 != '6' && c1 != '3' {
+				return false
+			}
+			if c0 >= '0' && c0 <= '9' && !((c1 >= 'o' && c1 <= 'r') || (c1 >= '4' && c1 <= '7')) {
+				return false
+			}
+		}
+	}
+	var qPack uint32
+	got, quanta, needCont := 0, 0, 0
+	for j := p; j < n && quanta < 4; j++ {
+		ch := tok[j]
+		if (ch == '/' && mask&1 != 0) || (ch == '_' && mask&2 != 0) {
+			continue
+		}
+		v := b64ValConst3502[ch]
+		if v >= 64 {
+			return false
+		}
+		qPack = (qPack << 6) | uint32(v)
+		got++
+		if got != 4 {
+			continue
+		}
+		got = 0
+		b0 := byte(qPack >> 16)
+		b1 := byte(qPack >> 8)
+		b2 := byte(qPack)
+		qPack = 0
+		if quanta == 0 {
+			if (b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
+				(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
+				(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
+				(b0 == 0x7f && b1 == 'E') {
+				return true
+			}
+		}
+		for _, b := range [3]byte{b0, b1, b2} {
+			if needCont > 0 {
+				if b < 0x80 || b > 0xbf {
+					return false
+				}
+				needCont--
+			} else if b >= 0x80 {
+				if b < 0xc2 || b > 0xf4 {
+					return false
+				}
+				if b <= 0xdf {
+					needCont = 1
+				} else if b <= 0xef {
+					needCont = 2
+				} else {
+					needCont = 3
+				}
+			}
+		}
+		quanta++
+	}
+	return quanta > 0
+}
+
+// needsLowerSlashUnderProbe3595 is a single-pass leaf specialization of
+// needsShortSegProbe3502 for pure lowercase/digit slash+underscore paths
+// (!hasUpper, !hasPlus, !hasEq, !hasDash, slashCnt>=2, underCnt>=1), proving
+// all three separator masks ('/', '_', '/'|'_') in one bounded walk.
+func needsLowerSlashUnderProbe3595(tok string, slashCnt, underCnt int) bool {
+	n := len(tok)
+	if n < 14 || n > 4096 {
+		return false
+	}
+	if !(tok[0] == '/' && tok[1] >= 'g' && tok[1] <= 'v') {
+		if lowerSepStartMayDecode3595(tok, 0, 1) || lowerSepStartMayDecode3595(tok, 0, 3) {
+			return true
+		}
+		if underCnt >= 2 && lowerSepStartMayDecode3595(tok, 0, 2) {
+			return true
+		}
+	}
+	uRem := 0
+	if underCnt >= 2 {
+		uRem = min(underCnt-1, maxShortSegPrefixSkip3502)
+	}
+	sRem := min(slashCnt-1, maxShortSegPrefixSkip3502)
+	bRem := min(slashCnt+underCnt-1, maxShortSegPrefixSkip3502)
+	for j := 0; j < n && (sRem > 0 || uRem > 0 || bRem > 0); j++ {
+		ch := tok[j]
+		if ch != '/' && ch != '_' {
+			continue
+		}
+		p := j + 1
+		if ch == '/' && sRem > 0 && (j == 0 || tok[j-1] != '/') {
+			sRem--
+			if p < n && n-p >= 14 {
+				c0 := tok[p]
+				if !(c0 >= 'g' && c0 <= 'v') && lowerSepStartMayDecode3595(tok, p, 1) {
+					return true
+				}
+			}
+		}
+		if ch == '_' && uRem > 0 && (j == 0 || tok[j-1] != '_') {
+			uRem--
+			if p < n && n-p >= 14 {
+				c0 := tok[p]
+				skipFast := (c0 >= 'g' && c0 <= 'v') ||
+					(c0 >= '0' && c0 <= '9' && p+1 < n && tok[p+1] != '_' && !((tok[p+1] >= 'o' && tok[p+1] <= 'r') || (tok[p+1] >= '4' && tok[p+1] <= '7')))
+				if !skipFast && lowerSepStartMayDecode3595(tok, p, 2) {
+					return true
+				}
+			}
+		}
+		if bRem > 0 && (j == 0 || (tok[j-1] != '/' && tok[j-1] != '_')) {
+			bRem--
+			if p < n && n-p >= 14 {
+				c0 := tok[p]
+				skipFast := (c0 >= 'g' && c0 <= 'v') ||
+					(c0 >= '0' && c0 <= '9' && p+1 < n && tok[p+1] != '/' && tok[p+1] != '_' && !((tok[p+1] >= 'o' && tok[p+1] <= 'r') || (tok[p+1] >= '4' && tok[p+1] <= '7')))
+				if !skipFast && lowerSepStartMayDecode3595(tok, p, 3) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

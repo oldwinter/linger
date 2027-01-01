@@ -517,6 +517,8 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			var needProbe bool
 			if !hasSlash && !hasDash && !hasUpper && !hasPlus && !hasEq && underCnt >= 2 {
 				needProbe, shortSegMaxRead = needsSingleSepShortSegProbeTracked3502(tok, '_', underCnt-1)
+			} else if !hasDash && !hasUpper && !hasPlus && !hasEq && slashCnt >= 2 && underCnt >= 1 {
+				needProbe = needsLowerSlashUnderProbe3595(tok, slashCnt, underCnt)
 			} else {
 				needProbe = needsShortSegProbe3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq)
 			}
@@ -551,7 +553,14 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			}
 		}
 		mixedBase64Alphabet := hasSlash && (hasDash || hasUnder) && !hasPlus && !hasEq
-		benignSlash := hasSlash && !hasPlus && !hasEq && (isFastLowerSlashPath3502(tok) || looksLikeBenignSlashToken3502(tok))
+		benignSlash := false
+		if hasSlash && !hasPlus && !hasEq {
+			if !hasUpper && maxSlashSegLen < 20 && slashCnt >= 2 && len(tok) <= 256 && len(tok)-slashCnt >= 2 {
+				benignSlash = true
+			} else {
+				benignSlash = isFastLowerSlashPath3502(tok) || looksLikeBenignSlashToken3502(tok)
+			}
+		}
 		if benignSlash && mixedBase64Alphabet && maxSlashSegLen < 12 && len(tok)-1-lastURLSym < 12 {
 			continue
 		}

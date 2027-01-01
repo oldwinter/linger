@@ -383,20 +383,49 @@ func normalizeInvisibleAndFullwidthTracked3595(s string) (string, bool) {
 	b.Grow(len(s))
 	n := len(s)
 	b.WriteString(s[:firstSpecial])
+	var outBuf [4096]byte
+	outLen := 0
 	allZWAdjacentWS := true
 	for i := firstSpecial; i < n; {
+		if outLen >= len(outBuf)-8 {
+			b.Write(outBuf[:outLen])
+			outLen = 0
+		}
 		if s[i] < 0x80 {
 			if isNonWhitespaceASCIICtrl3338(s[i]) {
 				allZWAdjacentWS = false
 				i++
 				continue
 			}
-			asciiStart := i
-			i++
-			for i < n && s[i] < 0x80 && !isNonWhitespaceASCIICtrl3338(s[i]) {
-				i++
+			maxOut := len(outBuf) - 8
+			for i < n && outLen < maxOut {
+				ch := s[i]
+				if ch >= 0x20 && ch < 0x7f {
+					outBuf[outLen] = ch
+					outLen++
+					i++
+					continue
+				}
+				if ch == '\t' || ch == '\n' || ch == '\r' {
+					outBuf[outLen] = ch
+					outLen++
+					i++
+					continue
+				}
+				if ch == 0xe2 && i+2 < n && s[i+1] == 0x80 &&
+					((s[i+2] >= 0x8b && s[i+2] <= 0x8f) || (s[i+2] >= 0xaa && s[i+2] <= 0xae)) {
+					if allZWAdjacentWS {
+						prevWS := i == 0 || isASCIIWhitespace(s[i-1])
+						nextWS := i+3 >= n || isASCIIWhitespace(s[i+3])
+						if !prevWS && !nextWS {
+							allZWAdjacentWS = false
+						}
+					}
+					i += 3
+					continue
+				}
+				break
 			}
-			b.WriteString(s[asciiStart:i])
 			continue
 		}
 		if s[i] == 0xe2 && i+2 < n && s[i+1] == 0x80 &&
@@ -421,6 +450,10 @@ func normalizeInvisibleAndFullwidthTracked3595(s string) (string, bool) {
 			}
 			i += 3
 			continue
+		}
+		if outLen > 0 {
+			b.Write(outBuf[:outLen])
+			outLen = 0
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if isZeroWidthFormatRune3305(r) {
@@ -462,6 +495,9 @@ func normalizeInvisibleAndFullwidthTracked3595(s string) (string, bool) {
 		}
 		b.WriteString(s[i : i+size])
 		i += size
+	}
+	if outLen > 0 {
+		b.Write(outBuf[:outLen])
 	}
 	return b.String(), allZWAdjacentWS
 }
