@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -175,10 +176,18 @@ func (a *App) forwardHerdrCoreConversationStream(ctx context.Context, c *gin.Con
 		select {
 		case <-ctx.Done():
 			return
-		case <-token:
-			return
-		case <-account:
-			return
+		case ev, ok := <-token:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+					return
+				}
+			}
+		case ev, ok := <-account:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+					return
+				}
+			}
 		case <-expiry:
 			if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
 				return

@@ -38,6 +38,134 @@ func (q *Queries) AcquireAdvisoryTransactionSharedLock(ctx context.Context, lock
 	return err
 }
 
+const clampAuthSessionExpiry = `-- name: ClampAuthSessionExpiry :one
+UPDATE auth_sessions
+SET expires_at = CASE
+      WHEN now() + $1::interval > created_at
+        THEN LEAST(expires_at, created_at + $1::interval, now() + $1::interval)
+      ELSE LEAST(expires_at, created_at + $1::interval)
+    END
+WHERE token_hash = $2
+  AND $1::interval > interval '0'
+  AND revoked_at IS NULL
+  AND expires_at > now()
+  AND expires_at > CASE
+      WHEN now() + $1::interval > created_at
+        THEN LEAST(created_at + $1::interval, now() + $1::interval)
+      ELSE created_at + $1::interval
+    END
+RETURNING expires_at
+`
+
+type ClampAuthSessionExpiryParams struct {
+	MaxLifetime pgtype.Interval `json:"max_lifetime"`
+	TokenHash   []byte          `json:"token_hash"`
+}
+
+// Lowers an active Session's expires_at to its policy maximum lifetime from
+// created_at (bounded by now() + max_lifetime when created_at is mildly ahead
+// of now() due to clock skew, while always preserving expires_at > created_at).
+func (q *Queries) ClampAuthSessionExpiry(ctx context.Context, arg ClampAuthSessionExpiryParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, clampAuthSessionExpiry, arg.MaxLifetime, arg.TokenHash)
+	var expires_at pgtype.Timestamptz
+	err := row.Scan(&expires_at)
+	return expires_at, err
+}
+
+const clampTenantAuthSessions = `-- name: ClampTenantAuthSessions :many
+WITH target_accounts AS (
+    SELECT m.account_id
+    FROM enterprise_memberships m
+    WHERE m.tenant_id = $2::text
+      AND m.status = 'active'
+    UNION
+    SELECT a.account_id
+    FROM actors a
+    WHERE a.tenant_id = $2::text
+      AND a.account_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships m
+          WHERE m.tenant_id = $2::text
+            AND m.account_id = a.account_id
+            AND m.status <> 'active'
+      )
+),
+to_clamp AS (
+    SELECT s.id
+    FROM auth_sessions s
+    JOIN target_accounts ta ON ta.account_id = s.account_id
+    WHERE $1::interval > interval '0'
+      AND s.revoked_at IS NULL
+      AND s.expires_at > now()
+      AND s.expires_at > CASE
+          WHEN now() + $1::interval > s.created_at
+            THEN LEAST(s.created_at + $1::interval, now() + $1::interval)
+          ELSE s.created_at + $1::interval
+      END
+    ORDER BY s.id ASC
+    FOR UPDATE OF s
+)
+UPDATE auth_sessions s
+SET expires_at = CASE
+      WHEN now() + $1::interval > s.created_at
+        THEN LEAST(s.expires_at, s.created_at + $1::interval, now() + $1::interval)
+      ELSE LEAST(s.expires_at, s.created_at + $1::interval)
+    END
+FROM to_clamp
+WHERE s.id = to_clamp.id
+  AND s.revoked_at IS NULL
+  AND s.expires_at > CASE
+      WHEN now() + $1::interval > s.created_at
+        THEN LEAST(s.created_at + $1::interval, now() + $1::interval)
+      ELSE s.created_at + $1::interval
+    END
+RETURNING s.id, s.account_id, s.token_hash, s.expires_at, (s.expires_at <= now())::boolean AS expired_now
+`
+
+type ClampTenantAuthSessionsParams struct {
+	MaxLifetime pgtype.Interval `json:"max_lifetime"`
+	TenantID    string          `json:"tenant_id"`
+}
+
+type ClampTenantAuthSessionsRow struct {
+	ID         string             `json:"id"`
+	AccountID  string             `json:"account_id"`
+	TokenHash  []byte             `json:"token_hash"`
+	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+	ExpiredNow bool               `json:"expired_now"`
+}
+
+// Atomically clamps active auth_sessions (browser and paired-phone) for every
+// active member or non-inactive actor account in tenant_id when
+// max_session_ttl_hours is tightened. Rows are locked in deterministic ID
+// order so concurrent policy updates across overlapping tenants cannot deadlock.
+func (q *Queries) ClampTenantAuthSessions(ctx context.Context, arg ClampTenantAuthSessionsParams) ([]ClampTenantAuthSessionsRow, error) {
+	rows, err := q.db.Query(ctx, clampTenantAuthSessions, arg.MaxLifetime, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClampTenantAuthSessionsRow{}
+	for rows.Next() {
+		var i ClampTenantAuthSessionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AccountID,
+			&i.TokenHash,
+			&i.ExpiresAt,
+			&i.ExpiredNow,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createSession = `-- name: CreateSession :one
 INSERT INTO auth_sessions(id, account_id, token_hash, expires_at)
 VALUES ($1, $2, $3, LEAST($4::timestamptz, now() + $5::interval))
@@ -218,6 +346,32 @@ func (q *Queries) GetActorForTenantAccount(ctx context.Context, arg GetActorForT
 		&i.Handle,
 		&i.CreatedAt,
 	)
+	return i, err
+}
+
+const getAuthSessionBoundsByID = `-- name: GetAuthSessionBoundsByID :one
+SELECT created_at, expires_at, revoked_at
+FROM auth_sessions
+WHERE id = $1 AND account_id = $2
+`
+
+type GetAuthSessionBoundsByIDParams struct {
+	ID        string `json:"id"`
+	AccountID string `json:"account_id"`
+}
+
+type GetAuthSessionBoundsByIDRow struct {
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+	RevokedAt pgtype.Timestamptz `json:"revoked_at"`
+}
+
+// Reads a Session's creation, expiry, and revocation timestamps by primary key
+// and owning account for session-bound capability verification.
+func (q *Queries) GetAuthSessionBoundsByID(ctx context.Context, arg GetAuthSessionBoundsByIDParams) (GetAuthSessionBoundsByIDRow, error) {
+	row := q.db.QueryRow(ctx, getAuthSessionBoundsByID, arg.ID, arg.AccountID)
+	var i GetAuthSessionBoundsByIDRow
+	err := row.Scan(&i.CreatedAt, &i.ExpiresAt, &i.RevokedAt)
 	return i, err
 }
 

@@ -458,14 +458,14 @@ func (a *App) streamEvents(c *gin.Context) {
 			}
 		case ev, ok := <-tokenRevokedCh:
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 				lastSessionCheck = time.Now()
 			}
 		case ev, ok := <-accountRevokedCh:
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 				lastSessionCheck = time.Now()

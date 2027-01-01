@@ -46,6 +46,7 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		}
 	}
 	a.pairedPhones = pairedphone.NewWithReviewInvite(a.pool, reviewInvite)
+	a.pairedPhones.SetSessionLifetimePolicy(a.enterpriseSessionMaxLifetime)
 	a.mobileRelays = mobilerelay.New(a.pool)
 	a.mobileRelayEnvironment = cfg.RelayURL
 	a.mobileRelayLinksOff = cfg.RelayLinksOff

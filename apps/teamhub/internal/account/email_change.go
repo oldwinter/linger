@@ -106,14 +106,15 @@ func (l *Lifecycle) ChangeEmail(ctx context.Context, input EmailChange) (string,
 		return "", err
 	}
 	// Lock before checking time: a Session may expire or be revoked while waiting.
+	var createdAt time.Time
 	var expiresAt time.Time
 	var revokedAt *time.Time
 	err = tx.QueryRow(
 		ctx,
-		`select expires_at,revoked_at from auth_sessions where id=$1 and account_id=$2 for update`,
+		`select created_at,expires_at,revoked_at from auth_sessions where id=$1 and account_id=$2 for update`,
 		input.SessionID,
 		input.AccountID,
-	).Scan(&expiresAt, &revokedAt)
+	).Scan(&createdAt, &expiresAt, &revokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrInactiveSession
 	}
@@ -126,6 +127,26 @@ func (l *Lifecycle) ChangeEmail(ctx context.Context, input EmailChange) (string,
 	}
 	if revokedAt != nil || !expiresAt.After(now) {
 		return "", ErrInactiveSession
+	}
+	if l.sessionMaxLifetime != nil {
+		maxLifetime, capped, policyErr := l.sessionMaxLifetime(ctx, input.AccountID)
+		if policyErr != nil {
+			return "", policyErr
+		}
+		if capped {
+			if maxLifetime <= 0 {
+				return "", ErrInactiveSession
+			}
+			nowUTC := now.UTC()
+			createdUTC := createdAt.UTC()
+			effectiveCap := createdUTC.Add(maxLifetime)
+			if nowCap := nowUTC.Add(maxLifetime); nowCap.Before(effectiveCap) && nowCap.After(createdUTC) {
+				effectiveCap = nowCap
+			}
+			if !effectiveCap.After(nowUTC) {
+				return "", ErrInactiveSession
+			}
+		}
 	}
 	if strings.EqualFold(currentEmail, normalized) {
 		return "", ErrEmailUnchanged

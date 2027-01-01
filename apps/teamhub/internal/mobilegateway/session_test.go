@@ -723,3 +723,36 @@ func TestPendingSessionApprovedBeforeDeadlineStaysOpen(t *testing.T) {
 		t.Fatalf("GET /v0/me status = %d, want 200", resp.Status)
 	}
 }
+
+type expiredSessionPhones struct{}
+
+func (expiredSessionPhones) Resume(context.Context, []byte) (Phone, error) {
+	return Phone{}, ErrSessionExpired
+}
+
+func (expiredSessionPhones) Pair(context.Context, PairRequest) (Phone, error) {
+	return Phone{}, ErrInviteInvalid
+}
+
+func TestResumeSessionExpiredRefusesWithSessionExpiredCode(t *testing.T) {
+	t.Parallel()
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	key, err := NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(Config{Key: key, ComputerName: "test"}, http.NotFoundHandler(), expiredSessionPhones{}, slog.New(slog.DiscardHandler))
+	phone, serverWire := startSession(t, g, helloPayload{Type: "resume"}, phoneKey(t))
+	if phone.hello.Type != "error" || phone.hello.Code != "SESSION_EXPIRED" {
+		t.Fatalf("resume hello = %+v, want error SESSION_EXPIRED", phone.hello)
+	}
+	select {
+	case reason := <-serverWire.reason:
+		if reason != "SESSION_EXPIRED" {
+			t.Fatalf("close reason = %q, want SESSION_EXPIRED", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for server wire close")
+	}
+}

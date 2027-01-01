@@ -61,6 +61,7 @@ type Repository interface {
 	GetSecurityPolicyByOrgID(ctx context.Context, orgID string) (SecurityPolicy, error)
 	GetSecurityPolicyByTenantID(ctx context.Context, tenantID string) (SecurityPolicy, error)
 	UpsertSecurityPolicy(ctx context.Context, pol SecurityPolicy) (SecurityPolicy, error)
+	UpsertSecurityPolicyAndClampSessions(ctx context.Context, pol SecurityPolicy) (UpsertSecurityPolicyResult, error)
 
 	// Audit ledger & three-source compliance rollups
 	AppendAuditEvent(ctx context.Context, in AppendAuditInput) (AuditEventRecord, error)

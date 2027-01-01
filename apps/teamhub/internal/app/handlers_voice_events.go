@@ -229,13 +229,13 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 			}
 		case ev, ok := <-tokenRevokedCh:
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 			}
 		case ev, ok := <-accountRevokedCh:
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 			}

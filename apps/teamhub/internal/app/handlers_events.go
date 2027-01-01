@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -24,10 +25,28 @@ func (a *App) listRoomEvents(c *gin.Context) {
 }
 
 func (a *App) activeStreamSession(ctx context.Context, digest []byte) (store.GetActiveSessionRow, error) {
+	var (
+		session      store.GetActiveSessionRow
+		err          error
+		persistClamp bool
+	)
 	if a.streamSessionChecker != nil {
-		return a.streamSessionChecker(ctx, digest)
+		session, err = a.streamSessionChecker(ctx, digest)
+	} else {
+		persistClamp = true
+		session, err = a.sessions.Active(ctx, digest)
 	}
-	return a.sessions.Active(ctx, digest)
+	if err != nil {
+		return store.GetActiveSessionRow{}, err
+	}
+	session, alive, err := a.enforceEnterpriseSessionLifetime(ctx, digest, session, persistClamp)
+	if err != nil {
+		return store.GetActiveSessionRow{}, err
+	}
+	if !alive {
+		return store.GetActiveSessionRow{}, pgx.ErrNoRows
+	}
+	return session, nil
 }
 
 func (a *App) ensureStreamSession(c *gin.Context, writer *sseWriter, digest []byte) bool {
@@ -47,17 +66,23 @@ func (a *App) ensureStreamSession(c *gin.Context, writer *sseWriter, digest []by
 	return false
 }
 
-// A renewal can outlive the deadline captured when this connection opened.
+// A renewal can outlive the deadline captured when this connection opened, and
+// a tightened enterprise policy can pull the deadline closer.
 func (a *App) resetStreamSessionExpiry(c *gin.Context, writer *sseWriter, digest []byte, timer *time.Timer) bool {
-	session, err := a.activeStreamSession(c.Request.Context(), digest)
+	session, code, err := a.validateStreamSession(c.Request.Context(), digest)
 	if err != nil {
-		// Real lookup failures are logged once by ensureStreamSession's
-		// invalidation lookup; a normal expiry returns ErrNoRows here and
-		// must not surface as an operational error line.
-		a.ensureStreamSession(c, writer, digest)
+		if c.Request.Context().Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
+			a.logger.Error("stream_session.lookup_failed", "error", err)
+		}
 		return false
 	}
-	timer.Reset(max(time.Millisecond, time.Until(session.ExpiresAt.Time)))
+	if code != "" {
+		writeSessionInvalidated(writer, code)
+		return false
+	}
+	if session.ExpiresAt.Valid {
+		timer.Reset(max(time.Millisecond, time.Until(session.ExpiresAt.Time)))
+	}
 	return true
 }
 

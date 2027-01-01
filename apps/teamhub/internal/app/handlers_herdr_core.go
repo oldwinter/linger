@@ -1104,15 +1104,15 @@ func (a *App) herdrCoreWSOptions(p principal, watch *sessionRevocationWatch) wsP
 	if opts.checkSession == nil && a != nil && (a.sessions != nil || a.streamSessionChecker != nil) && len(p.Token) > 0 {
 		token := p.Token
 		opts.checkSession = func(checkCtx context.Context) (time.Time, bool, error) {
-			session, err := a.activeStreamSession(checkCtx, token)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return time.Time{}, false, nil
-			}
+			session, code, err := a.validateStreamSession(checkCtx, token)
 			if err != nil {
 				if checkCtx.Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
 					a.logger.Error("herdr_core_ws_session.lookup_failed", "error", err)
 				}
 				return time.Time{}, false, err
+			}
+			if code != "" {
+				return time.Time{}, false, nil
 			}
 			return session.ExpiresAt.Time, true, nil
 		}

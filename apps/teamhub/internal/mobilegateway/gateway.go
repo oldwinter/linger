@@ -48,6 +48,7 @@ var (
 	ErrInviteInvalid  = errors.New("pairing invite is invalid, used or expired")
 	ErrBadPairRequest = errors.New("pairing request is malformed")
 	ErrPairingExpired = errors.New("pairing was not approved in time")
+	ErrSessionExpired = errors.New("phone session has expired")
 )
 
 // Phones authenticates Paired Phones by the static key their handshake

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -372,23 +373,15 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 	if maxLife <= 0 {
 		maxLife = 30 * 24 * time.Hour
 	}
-	var strictestHours pgtype.Int4
-	if err := tx.QueryRow(ctx, `
-		SELECT MIN(p.max_session_ttl_hours)
-		FROM enterprise_security_policies p
-		WHERE p.max_session_ttl_hours > 0
-		  AND (
-		    p.tenant_id = $1
-		    OR p.tenant_id IN (SELECT a.tenant_id FROM actors a WHERE a.account_id = $2)
-		    OR p.tenant_id IN (SELECT m.tenant_id FROM enterprise_memberships m WHERE m.account_id = $2 AND m.status = 'active')
-		  )`, params.TenantID, accountID).Scan(&strictestHours); err != nil {
+	strictestHours, err := q.GetStrictestEnterpriseMaxSessionTTLHours(ctx, store.GetStrictestEnterpriseMaxSessionTTLHoursParams{
+		TenantIds: []string{params.TenantID},
+		AccountID: accountID,
+	})
+	if err != nil {
 		return AuthSessionResult{}, mapPGError(err)
 	}
-	if strictestHours.Valid && strictestHours.Int32 > 0 {
-		policyMax := time.Duration(strictestHours.Int32) * time.Hour
-		if policyMax < maxLife {
-			maxLife = policyMax
-		}
+	if policyMax := sessionTTLHoursDuration(int(strictestHours)); policyMax > 0 && policyMax < maxLife {
+		maxLife = policyMax
 	}
 	createdSess, err := q.CreateSession(ctx, store.CreateSessionParams{
 		ID:          idgen.New("session"),
@@ -482,9 +475,89 @@ func (r *PostgresRepository) GetSecurityPolicyByTenantID(ctx context.Context, te
 	return securityPolicyFromStore(row), nil
 }
 
+// GetStrictestMaxSessionTTLHours resolves the strictest positive
+// max_session_ttl_hours cap across tenantIDs and accountID's active enterprise
+// memberships or non-inactive actor tenants in one indexed query.
+func (r *PostgresRepository) GetStrictestMaxSessionTTLHours(ctx context.Context, accountID string, tenantIDs []string) (int, bool, error) {
+	if r == nil || r.queries == nil {
+		return 0, false, errors.New("database pool is not configured")
+	}
+	hours, err := r.queries.GetStrictestEnterpriseMaxSessionTTLHours(ctx, store.GetStrictestEnterpriseMaxSessionTTLHoursParams{
+		TenantIds: nonNilStrings(tenantIDs),
+		AccountID: strings.TrimSpace(accountID),
+	})
+	if err != nil {
+		return 0, false, mapPGError(err)
+	}
+	if hours <= 0 {
+		return 0, false, nil
+	}
+	if hours > maxEnterpriseSessionTTLHours {
+		hours = maxEnterpriseSessionTTLHours
+	}
+	return int(hours), true, nil
+}
+
 // UpsertSecurityPolicy inserts or updates the organization security policy and bumps policy_version.
 func (r *PostgresRepository) UpsertSecurityPolicy(ctx context.Context, pol SecurityPolicy) (SecurityPolicy, error) {
-	row, err := r.queries.UpsertEnterpriseSecurityPolicy(ctx, store.UpsertEnterpriseSecurityPolicyParams{
+	row, err := r.queries.UpsertEnterpriseSecurityPolicy(ctx, upsertEnterpriseSecurityPolicyParams(pol))
+	if err != nil {
+		return SecurityPolicy{}, mapPGError(err)
+	}
+	return securityPolicyFromStore(row), nil
+}
+
+// UpsertSecurityPolicyAndClampSessions atomically persists the organization
+// security policy and clamps active auth_sessions (browser and paired-phone)
+// belonging to pol.TenantID to the updated max_session_ttl_hours cap.
+func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Context, pol SecurityPolicy) (UpsertSecurityPolicyResult, error) {
+	if r == nil || r.pool == nil {
+		return UpsertSecurityPolicyResult{}, errors.New("database pool is not configured")
+	}
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return UpsertSecurityPolicyResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+
+	row, err := q.UpsertEnterpriseSecurityPolicy(ctx, upsertEnterpriseSecurityPolicyParams(pol))
+	if err != nil {
+		return UpsertSecurityPolicyResult{}, mapPGError(err)
+	}
+
+	var clamped []ClampedSession
+	if maxLife := sessionTTLHoursDuration(int(row.MaxSessionTtlHours)); maxLife > 0 {
+		clampedRows, clampErr := q.ClampTenantAuthSessions(ctx, store.ClampTenantAuthSessionsParams{
+			TenantID:    row.TenantID,
+			MaxLifetime: pgtype.Interval{Microseconds: maxLife.Microseconds(), Valid: true},
+		})
+		if clampErr != nil {
+			return UpsertSecurityPolicyResult{}, mapPGError(clampErr)
+		}
+		clamped = make([]ClampedSession, 0, len(clampedRows))
+		for _, cr := range clampedRows {
+			clamped = append(clamped, ClampedSession{
+				SessionID:  cr.ID,
+				AccountID:  cr.AccountID,
+				TokenHash:  append([]byte(nil), cr.TokenHash...),
+				ExpiresAt:  cr.ExpiresAt.Time.UTC(),
+				ExpiredNow: cr.ExpiredNow,
+			})
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return UpsertSecurityPolicyResult{}, err
+	}
+	return UpsertSecurityPolicyResult{
+		Policy:          securityPolicyFromStore(row),
+		ClampedSessions: clamped,
+	}, nil
+}
+
+func upsertEnterpriseSecurityPolicyParams(pol SecurityPolicy) store.UpsertEnterpriseSecurityPolicyParams {
+	return store.UpsertEnterpriseSecurityPolicyParams{
 		OrgID:                     pol.OrgID,
 		TenantID:                  pol.TenantID,
 		AirgapZeroEgress:          pol.AirgapZeroEgress,
@@ -503,9 +576,5 @@ func (r *PostgresRepository) UpsertSecurityPolicy(ctx context.Context, pol Secur
 		CustomRulesJson:           MarshalJSONObject(pol.CustomRules),
 		LockedFields:              nonNilStrings(pol.LockedFields),
 		UpdatedByAccountID:        toPGText(pol.UpdatedByAccountID),
-	})
-	if err != nil {
-		return SecurityPolicy{}, mapPGError(err)
 	}
-	return securityPolicyFromStore(row), nil
 }
