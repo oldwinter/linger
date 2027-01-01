@@ -31,6 +31,7 @@ import {
 import type { LibraryRowDocument } from "./library-document-results";
 import {
   DeleteFolderDialog,
+  type LibraryFolder,
   NewFolderDialog,
   RenameFolderDialog,
 } from "./library-folder-browser";
@@ -703,6 +704,153 @@ describe("Documents & Library resilience (timeline, rename, copy lock, trash red
     });
     expect(result.current.conflictError).toBe(
       "The document could not be deleted.",
+    );
+  });
+
+  it("fails closed cleanly when batch-trash returns non-object entries in failed without throwing TypeError", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let batchAttempt = 0;
+    runtime.server.on("POST", "/v0/documents/batch-trash", () => {
+      batchAttempt += 1;
+      if (batchAttempt === 1) {
+        return new Response(
+          JSON.stringify({
+            failed: [null, "bad-entry", 42],
+            succeeded: ["doc-batch-1"],
+          }),
+          {
+            headers: { "Content-Type": "application/json" },
+            status: 200,
+          },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          failed: [{ document_id: 123 }, null],
+          succeeded: [],
+        }),
+        {
+          headers: { "Content-Type": "application/json" },
+          status: 200,
+        },
+      );
+    });
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+      () => ({
+        deleted_folders: 1,
+        kept_documents: 0,
+        trashed_document_ids: [],
+        trashed_documents: 0,
+      }),
+    );
+
+    const makeDoc = (id: string, title: string): TeamHubDocumentTreeSummary => ({
+      can_edit_native_content: true,
+      capabilities: {
+        comment: true,
+        delete: true,
+        duplicate: true,
+        export: true,
+        manage: true,
+        read: true,
+        use_as_context: true,
+        write: true,
+      },
+      format: "blocknote",
+      id,
+      owner: {
+        display_name: "Owner",
+        id: "actor-owner",
+        kind: "human",
+        tenant_id: TENANT_ID,
+      },
+      representation_format: "markdown",
+      status: "active",
+      title,
+      updated_at: "2026-12-10T00:00:00Z",
+    });
+    const doc1 = makeDoc("doc-batch-1", "Batch One.md");
+    const doc2 = makeDoc("doc-batch-2", "Batch Two.md");
+    const folder: LibraryFolder = {
+      created_at: "2026-12-10T00:00:00Z",
+      id: "folder-batch-1",
+      name: "Archive",
+      node_kind: "folder",
+      sort_key: "folder-batch-1",
+      updated_at: "2026-12-10T00:00:00Z",
+    };
+    const items: TeamHubDocumentPlacementNode[] = [
+      folder,
+      {
+        created_at: doc1.updated_at,
+        document: doc1,
+        document_id: doc1.id,
+        id: "placement-batch-1",
+        node_kind: "document",
+        sort_key: doc1.id,
+        updated_at: doc1.updated_at,
+      },
+      {
+        created_at: doc2.updated_at,
+        document: doc2,
+        document_id: doc2.id,
+        id: "placement-batch-2",
+        node_kind: "document",
+        sort_key: doc2.id,
+        updated_at: doc2.updated_at,
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useLibraryBulkActions({
+        client: runtime.client,
+        documents: [doc1, doc2],
+        folders: [folder],
+        items,
+        onChanged: vi.fn(async () => undefined),
+        resetKey: "owned:batch",
+        tenantId: TENANT_ID,
+        useBatchTrash: true,
+      }),
+    );
+
+    // 1. Mixed succeeded + non-object failed entries -> entire chunk fails closed
+    // cleanly with zero TypeError and neither doc falsely cleared from selection.
+    act(() => {
+      result.current.toggleFolder(folder.id);
+      result.current.toggle(doc1.id);
+      result.current.toggle(doc2.id);
+    });
+    act(() => result.current.beginTrash());
+    await act(async () => {
+      await result.current.trash();
+    });
+
+    expect(batchAttempt).toBe(1);
+    expect(result.current.outcome?.failed).toBe(true);
+    expect(result.current.outcome?.message).toContain("Batch One.md");
+    expect(result.current.outcome?.message).toContain("Batch Two.md");
+    expect(result.current.outcome?.message).not.toMatch(
+      /TypeError|document_id|\[object Object\]/i,
+    );
+    expect(result.current.selectedDocumentIds.has(doc1.id)).toBe(true);
+    expect(result.current.selectedDocumentIds.has(doc2.id)).toBe(true);
+
+    // 2. Retry with non-string document_id + null entry -> fails closed cleanly.
+    act(() => result.current.toggleFolder(folder.id));
+    act(() => result.current.beginTrash());
+    await act(async () => {
+      await result.current.trash();
+    });
+
+    expect(batchAttempt).toBe(2);
+    expect(result.current.outcome?.failed).toBe(true);
+    expect(result.current.outcome?.message).toContain("Batch One.md");
+    expect(result.current.outcome?.message).toContain("Batch Two.md");
+    expect(result.current.outcome?.message).not.toMatch(
+      /TypeError|document_id|\[object Object\]/i,
     );
   });
 });

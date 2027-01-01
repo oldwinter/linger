@@ -865,7 +865,12 @@ function CatalogAppCard({
   const safeConnections = Array.isArray(connections)
     ? connections.filter(Boolean)
     : [];
-  const displayName = app.display_name ?? "";
+  const appKey = typeof app.key === "string" ? app.key : undefined;
+  const displayName =
+    typeof app.display_name === "string" && app.display_name.trim()
+      ? app.display_name
+      : (appKey ?? "");
+  const logoUrl = typeof app.logo_url === "string" ? app.logo_url : undefined;
   const active = activeExternalConnections(safeConnections);
   const pending = openPendingExternalConnection(safeConnections, app.key);
   const canConnect = app.availability === "available";
@@ -920,11 +925,7 @@ function CatalogAppCard({
         type="button"
       >
         <span className="flex size-10 shrink-0 items-center justify-center text-foreground">
-          <AppLogo
-            appKey={app.key}
-            name={app.display_name}
-            url={app.logo_url}
-          />
+          <AppLogo appKey={appKey} name={displayName} url={logoUrl} />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">

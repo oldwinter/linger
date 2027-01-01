@@ -426,7 +426,9 @@ function Fact({ children, label }: { children: string; label: string }) {
 }
 
 function BackendLogoTile({ backend }: { backend: TeamHubWebSearchBackend }) {
-  const logo = webSearchBackendLogo(backend.id);
+  const backendId = typeof backend.id === "string" ? backend.id : "";
+  const backendName = typeof backend.name === "string" ? backend.name : "";
+  const logo = backendId ? webSearchBackendLogo(backendId) : undefined;
   return (
     <span
       aria-hidden="true"
@@ -436,7 +438,7 @@ function BackendLogoTile({ backend }: { backend: TeamHubWebSearchBackend }) {
       )}
     >
       {logo ? (
-        <AppLogo appKey={backend.id} name={backend.name ?? ""} url={logo} />
+        <AppLogo appKey={backendId} name={backendName} url={logo} />
       ) : (
         <Icon icon={Globe02Icon} size={20} />
       )}

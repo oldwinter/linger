@@ -196,6 +196,69 @@ describe("Apps and connectors resilience (9-group P1)", () => {
     expect(within(dialog).getByText("Research Assistant")).toBeVisible();
   });
 
+  it("renders ConnectAppSetupDialog cleanly when app.key is a non-string object and provider_configured is false", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let configured = false;
+    const malformedApp: TeamHubExternalApp = {
+      ...makeApp(),
+      display_name: "Custom App",
+      key: { bad: true } as unknown as TeamHubExternalApp["key"],
+      logo_url: { bad: true } as unknown as string,
+    };
+    runtime.server.on("GET", "/v0/external-apps", () => ({
+      apps: [malformedApp],
+      provider_configured: configured,
+      provider_key: { can_save: true, source: configured ? "stored" : "none" },
+    }));
+    runtime.server.on("PUT", "/v0/external-apps/provider-key", () => {
+      configured = true;
+      return { configured: true, source: "stored" };
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AppManageDialog
+            app={malformedApp}
+            connections={[]}
+            onClose={vi.fn()}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const manageDialog = screen.getByRole("dialog", { name: "Custom App" });
+    const connectBtn = await within(manageDialog).findByRole("button", {
+      name: "Connect Custom App",
+    });
+
+    // Opening Connect with provider_configured: false opens ConnectAppSetupDialog
+    // (key setup branch) without throwing TypeError in AppLogoTile.
+    fireEvent.click(connectBtn);
+    const setupDialog = await screen.findByRole("dialog", {
+      name: "Connect Custom App",
+    });
+    expect(setupDialog).toBeVisible();
+    expect(
+      within(setupDialog).getByLabelText("Composio API key"),
+    ).toBeVisible();
+
+    // Saving the key transitions ConnectAppSetupDialog in place to the configured
+    // Connect confirmation branch, which must also render cleanly without throwing.
+    fireEvent.change(within(setupDialog).getByLabelText("Composio API key"), {
+      target: { value: "cmp_live_test_key_123" },
+    });
+    fireEvent.click(within(setupDialog).getByRole("button", { name: "Save key" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Connect Custom App",
+    });
+    expect(
+      await within(confirmDialog).findByRole("button", {
+        name: "Connect Custom App",
+      }),
+    ).toBeVisible();
+  });
+
   it("redacts ENOENT when GET /v0/external-apps fails on ConnectedAppsPage", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/external-apps", () =>

@@ -15,7 +15,7 @@ const INTERNAL_NETWORK_URL_RE =
 const CREDENTIAL_HEADER_OR_TOKEN_RE =
   /\b(?:authorization|proxy-authorization|x-api-key|set-cookie|cookie)\s*:|\bbearer\s+[A-Za-z0-9._~+/=-]{6,}/iu;
 const SYSCALL_OR_NET_ERROR_RE =
-  /\bsyscall(?:\s+\w+|\.[A-Za-z0-9_]+)|\bconnect:\s*(?:connection\s+(?:refused|reset\s+by\s+peer|timed\s+out)|no\s+such\s+file\s+or\s+directory|network\s+is\s+unreachable|host\s+is\s+down|permission\s+denied)\b|\bdial\s+(?:tcp[46]?|udp[46]?|unix(?:packet|gram)?)\b/iu;
+  /\bsyscall(?:\.[A-Za-z0-9_]+|["']?\s*[:=]\s*['"]?[A-Za-z_][A-Za-z0-9_.-]*|\s+['"]?(?:accept4?|access|bind|chdir|chmod|chown|chroot|close|connect|copyfile|dial|dup[23]?|epoll_(?:create|ctl|wait)|exec(?:ve)?|faccessat|fchdir|fchmod|fchown|fcntl|fdatasync|flock|fork|fstat(?:at|fs)?|fsync|ftruncate|getaddrinfo|getnameinfo|getpeername|getsockname|getsockopt|ioctl|kevent|kill|kqueue|lchown|link(?:at)?|listen|lseek|lstat|mkdir(?:at)?|mkdtemp|mkfifo|mknod|mmap|mount|mprotect|munmap|open(?:at2?)?|pipe2?|poll|posix_spawn|ppoll|prctl|pread|pselect|ptrace|pwrite|readdir|readlink(?:at)?|readv?|realpath|recv(?:from|msg)?|rename(?:at)?|rmdir|scandir|seccomp|select|send(?:file|msg|to)?|setsockopt|shutdown|socket(?:pair)?|spawn|stat(?:fs|x)?|symlink(?:at)?|truncate|umount2?|unlink(?:at)?|utimensat|utimes|uv_[a-z0-9_]+|vfork|wait(?:4|pid)|writev?)\b)|\berrno["']?\s*[:=]\s*-?\d+\b|\bconnect:\s*(?:connection\s+(?:refused|reset\s+by\s+peer|timed\s+out)|no\s+such\s+file\s+or\s+directory|network\s+is\s+unreachable|host\s+is\s+down|permission\s+denied)\b|\bdial\s+(?:tcp[46]?|udp[46]?|unix(?:packet|gram)?)\b/iu;
 const UNSAFE_DETAIL_PATTERNS = [
   ELECTRON_OR_IPC_RE,
   ERRNO_RE,

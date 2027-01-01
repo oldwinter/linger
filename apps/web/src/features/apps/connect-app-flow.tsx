@@ -195,12 +195,13 @@ function ConnectAppSetupDialog({
   setupApp: TeamHubExternalApp;
 }) {
   const t = useT();
+  const appKey = typeof setupApp.key === "string" ? setupApp.key : undefined;
   const appDisplayName =
     typeof setupApp.display_name === "string" && setupApp.display_name.trim()
       ? setupApp.display_name
-      : typeof setupApp.key === "string"
-        ? setupApp.key
-        : "";
+      : (appKey ?? "");
+  const appLogoUrl =
+    typeof setupApp.logo_url === "string" ? setupApp.logo_url : undefined;
   const appTitle = t(m.connectApp, { app: appDisplayName });
   const keyForm = useComposioKeyForm({
     onCancel: flow.closeSetup,
@@ -221,10 +222,10 @@ function ConnectAppSetupDialog({
         <div className="flex items-center justify-between gap-4 px-5 py-4">
           <span className="flex min-w-0 items-center gap-2.5">
             <AppLogoTile
-              appKey={setupApp.key}
+              appKey={appKey}
               name={appDisplayName}
               small
-              url={setupApp.logo_url}
+              url={appLogoUrl}
             />
             <h2 className="truncate text-base font-semibold text-foreground">
               {appTitle}
@@ -236,7 +237,9 @@ function ConnectAppSetupDialog({
               autoFocus
               onClick={() => {
                 flow.closeSetup();
-                flow.connection.connect(setupApp.key);
+                if (appKey) {
+                  flow.connection.connect(appKey);
+                }
               }}
               tone="primary"
             >
@@ -263,10 +266,10 @@ function ConnectAppSetupDialog({
       title={
         <span className="flex items-center gap-2.5">
           <AppLogoTile
-            appKey={setupApp.key}
-            name={setupApp.display_name}
+            appKey={appKey}
+            name={appDisplayName}
             small
-            url={setupApp.logo_url}
+            url={appLogoUrl}
           />
           {appTitle}
         </span>
