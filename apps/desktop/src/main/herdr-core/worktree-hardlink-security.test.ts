@@ -75,7 +75,9 @@ interface SecurityFixture {
   readonly ws: ResolvedWorkspaceRoot;
 }
 
-function createFixture(): SecurityFixture {
+function createFixture(options?: {
+  readonly hardlinkGitConfig?: boolean;
+}): SecurityFixture {
   const baseDir = mkdtempSync(path.join(os.tmpdir(), "herdr-hardlink-sec-"));
   const repoDir = path.join(baseDir, "repo");
   const outsideDir = path.join(baseDir, "outside");
@@ -122,13 +124,15 @@ function createFixture(): SecurityFixture {
   ]);
   runGit(repoDir, ["commit", "-m", "feat: initial fixture"]);
 
-  // Untracked hardlinks targeting outside workspace, .env, and .git/config.
+  // Untracked hardlinks targeting outside workspace, .env, and (when requested) .git/config.
   linkSync(outsideSecretFile, path.join(repoDir, "safe-outside.txt"));
   linkSync(path.join(repoDir, ".env"), path.join(repoDir, "safe-env.txt"));
-  linkSync(
-    path.join(repoDir, ".git", "config"),
-    path.join(repoDir, "safe-git-config.txt"),
-  );
+  if (options?.hardlinkGitConfig !== false) {
+    linkSync(
+      path.join(repoDir, ".git", "config"),
+      path.join(repoDir, "safe-git-config.txt"),
+    );
+  }
 
   // Tracked unstaged hardlink: unlink original and replace with hardlink to outside secret.
   unlinkSync(path.join(repoDir, "tracked-hl.txt"));
@@ -318,29 +322,14 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
       }
     }
 
-    // Surface 4 whole-repo diff (without diff_path) must scrub tracked hardlinks (unstaged & staged)
-    // while preserving benign tracked edits.
-    const wholeUnstaged = await inspectWorkspaceGit(fixture.ws, {});
-    expect(wholeUnstaged.ok).toBe(true);
-    if (wholeUnstaged.ok) {
-      expect(wholeUnstaged.data.diff).toContain("export const version = 2;");
-      assertNoSecretLeaked(wholeUnstaged.data.diff);
-    }
-
-    const wholeStaged = await inspectWorkspaceGit(fixture.ws, { staged: true });
-    expect(wholeStaged.ok).toBe(true);
-    if (wholeStaged.ok) {
-      assertNoSecretLeaked(wholeStaged.data.diff);
-    }
-
-    const httpWholeStatus = await fetch(
-      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(fixture.repoDir)}`,
-      { headers },
-    );
-    expect(httpWholeStatus.status).toBe(200);
-    const httpWholeBody = await httpWholeStatus.text();
-    expect(httpWholeBody).toContain("export const version = 2;");
-    assertNoSecretLeaked(httpWholeBody);
+    // While .git/config is hardlinked (nlink > 1), whole-repo git inspection fails closed.
+    const blockedWhole = await inspectWorkspaceGit(fixture.ws, {});
+    expect(blockedWhole).toMatchObject({
+      ok: false,
+      status: 403,
+      code: "UNSAFE_GIT_CONFIG",
+    });
+    assertNoSecretLeaked(JSON.stringify(blockedWhole));
 
     // Surface 3: listWorkspaceTree (flat + recursive search) and HTTP /herdr-core/worktrees/tree
     // must never mark hardlinked files as restricted: false.
@@ -387,6 +376,34 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
         expect(entry.restricted, `HTTP tree ${rel}`).toBe(true);
       }
     }
+
+    // Restore .git/config to nlink === 1 while keeping tracked working-tree hardlinks so
+    // Surface 4 whole-repo diff scrubbing can be verified against benign tracked edits.
+    unlinkSync(path.join(fixture.repoDir, "safe-git-config.txt"));
+
+    // Surface 4 whole-repo diff (without diff_path) must scrub tracked hardlinks (unstaged & staged)
+    // while preserving benign tracked edits.
+    const wholeUnstaged = await inspectWorkspaceGit(fixture.ws, {});
+    expect(wholeUnstaged.ok).toBe(true);
+    if (wholeUnstaged.ok) {
+      expect(wholeUnstaged.data.diff).toContain("export const version = 2;");
+      assertNoSecretLeaked(wholeUnstaged.data.diff);
+    }
+
+    const wholeStaged = await inspectWorkspaceGit(fixture.ws, { staged: true });
+    expect(wholeStaged.ok).toBe(true);
+    if (wholeStaged.ok) {
+      assertNoSecretLeaked(wholeStaged.data.diff);
+    }
+
+    const httpWholeStatus = await fetch(
+      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(fixture.repoDir)}`,
+      { headers },
+    );
+    expect(httpWholeStatus.status).toBe(200);
+    const httpWholeBody = await httpWholeStatus.text();
+    expect(httpWholeBody).toContain("export const version = 2;");
+    assertNoSecretLeaked(httpWholeBody);
 
     // Surface 5: readLocalImageStoreFile & HTTP /herdr-core/image/<name>
     // reject hardlinked image files with 404 and zero leaked bytes.
@@ -578,7 +595,7 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
   });
 
   it("rejects whitespace-only diffPath with 400 INVALID_PATH while preserving undefined and empty defaults", async () => {
-    const fixture = createFixture();
+    const fixture = createFixture({ hardlinkGitConfig: false });
     cleanups.push(() =>
       rmSync(fixture.baseDir, { recursive: true, force: true }),
     );

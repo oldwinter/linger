@@ -28,8 +28,11 @@ import {
   hardenedGitEnv,
   hardenedGitPrefixArgs,
   hasBrokenGitDirFile,
+  isRegisteredLinkedWorktreeSync,
   runHardenedGitWithStderr,
   unsafeGitConfigError,
+  validateRepoDotGitBoundary,
+  verifyConfinedLinkedWorktreeAdmin,
   verifyConfinedWorktreeMainRoot,
   type GitHardeningSession,
   type HardenedGitStderrResult,
@@ -99,7 +102,6 @@ export type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_BRANCH_PREFIX = "linger/";
-const GIT_HEAD_REF_RE = /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 1024 * 1024;
 const PR_TIMEOUT_MS = 3_000;
@@ -1012,7 +1014,12 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     repoPath: string | undefined,
     probeSession?: GitHardeningSession,
   ): Promise<
-    { readonly ok: true; readonly repoReal: string } | WorktreeServiceError
+    | {
+        readonly ok: true;
+        readonly repoReal: string;
+        readonly commonDirReal: string;
+      }
+    | WorktreeServiceError
   > {
     const validated = this.#validateInspectableRoot(repoPath);
     if (!validated.ok) return validated;
@@ -1058,7 +1065,26 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     if (isBlockedWorktreeRoot(repoReal)) {
       return blockedError("Main Git repository root is not permitted.");
     }
-    return { ok: true, repoReal };
+    const mainBoundary = await validateRepoDotGitBoundary(
+      repoReal,
+      this.#platform,
+    );
+    if (
+      !mainBoundary.ok ||
+      (mainBoundary.boundary.kind !== "worktree" &&
+        mainBoundary.boundary.kind !== "standalone")
+    ) {
+      return unsafeGitConfigError(
+        mainBoundary.ok
+          ? "Refusing to access Git repository outside verified workspace boundary."
+          : mainBoundary.reason,
+      );
+    }
+    return {
+      ok: true,
+      repoReal,
+      commonDirReal: mainBoundary.boundary.commonDirReal,
+    };
   }
 
   async #listGitWorktrees(
@@ -1381,6 +1407,12 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
 
+    const preAddCheck = await validateRepoDotGitBoundary(
+      repo.repoReal,
+      this.#platform,
+    );
+    if (!preAddCheck.ok) return unsafeGitConfigError(preAddCheck.reason);
+
     const addRes = await this.#runGit(
       repo.repoReal,
       ["worktree", "add", "-b", branch, "--", destPath, baseRef],
@@ -1459,6 +1491,15 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const items: WorktreeInfo[] = [];
     for (const wt of live.entries) {
       if (wt.bare) continue;
+      if (!wt.isMain) {
+        const wtCheck = await verifyConfinedLinkedWorktreeAdmin({
+          commonDirReal: repo.commonDirReal,
+          targetWorktreeReal: wt.path,
+          platform: this.#platform,
+          requireExistingBackPointer: false,
+        });
+        if (!wtCheck.ok) return unsafeGitConfigError(wtCheck.reason);
+      }
       const saved = this.#lookupLedgerByPath(ledger, wt.path);
       items.push({
         id: worktreeIdForPath(wt.path, this.#platform),
@@ -1483,76 +1524,12 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
   }
 
   #isRegisteredLinkedWorktree(repoHint: string, target: string): boolean {
-    const p = this.#platform === "win32" ? path.win32 : path.posix;
-    const safe = <T>(fn: () => T): T | undefined => {
-      try {
-        return fn();
-      } catch {
-        return undefined;
-      }
-    };
-    const isDir = (fp: string, sym = false) =>
-      safe(() => (sym ? statSync(fp) : lstatSync(fp)).isDirectory()) ?? false;
-    const read = (fp: string) =>
-      safe(() => {
-        const s = lstatSync(fp);
-        return s.isFile() && s.size > 0 && s.size <= 4096
-          ? readFileSync(fp, "utf8").replace(/[\r\n]+$/u, "")
-          : "";
-      }) ?? "";
-    const commonOf = (gd: string) =>
-      p.resolve(gd, read(p.join(gd, "commondir")) || ".");
-    const isGitDir = (gd: string) => {
-      const hp = p.join(gd, "HEAD");
-      const ok = safe(() => {
-        const s = lstatSync(hp);
-        if (s.isSymbolicLink()) return fs.readlinkSync(hp).startsWith("refs/");
-        if (!s.isFile()) return false;
-        const fd = fs.openSync(hp, "r");
-        try {
-          const b = Buffer.alloc(255);
-          const n = readSync(fd, b, 0, 255, 0);
-          return GIT_HEAD_REF_RE.test(b.toString("latin1", 0, n));
-        } finally {
-          closeSync(fd);
-        }
-      });
-      const cd = ok ? commonOf(gd) : "";
-      return cd && ["objects", "refs"].every((n) => isDir(p.join(cd, n), true))
-        ? cd
-        : "";
-    };
-    let common = "";
-    for (
-      let d = repoHint;
-      !isDisallowedAutoWorkspaceRoot(d);
-      d = p.dirname(d)
-    ) {
-      const dg = p.join(d, ".git");
-      const s = safe(() => lstatSync(dg));
-      if (s) {
-        if (s.isDirectory()) common = isGitDir(dg);
-        else if (s.isFile()) {
-          const m = /^gitdir:\s*(.+)$/u.exec(read(dg).trim());
-          if (m?.[1]) common = commonOf(p.resolve(d, m[1]));
-        }
-        if (common || !s.isDirectory()) break;
-      }
-      common = isGitDir(d);
-      if (common || p.dirname(d) === d) break;
-    }
-    const wtDir = common ? p.join(common, "worktrees") : "";
-    if (!wtDir || !isDir(wtDir)) return false;
-    const entries = safe(() => fs.readdirSync(wtDir, { withFileTypes: true }));
-    for (const e of entries ?? []) {
-      if (e.isSymbolicLink() || !e.isDirectory()) continue;
-      const raw = read(p.join(wtDir, e.name, "gitdir"));
-      const f = raw ? p.resolve(wtDir, e.name, raw) : "";
-      if (p.basename(f) !== ".git") continue;
-      const dir = safe(() => tryNativeRealpathSync(p.dirname(f)));
-      if (dir && sameCanonicalPath(dir, target, this.#platform)) return true;
-    }
-    return false;
+    return isRegisteredLinkedWorktreeSync(
+      repoHint,
+      target,
+      this.#platform,
+      isDisallowedAutoWorkspaceRoot,
+    );
   }
 
   async removeWorktree(
@@ -1622,6 +1599,18 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     if (isBlockedWorktreeRoot(matched.path)) {
       return blockedError("Resolved worktree path is not permitted.");
     }
+    const mainCheck = await validateRepoDotGitBoundary(
+      repo.repoReal,
+      this.#platform,
+    );
+    if (!mainCheck.ok) return unsafeGitConfigError(mainCheck.reason);
+    const adminCheck = await verifyConfinedLinkedWorktreeAdmin({
+      commonDirReal: repo.commonDirReal,
+      targetWorktreeReal: matched.path,
+      platform: this.#platform,
+      requireExistingBackPointer: true,
+    });
+    if (!adminCheck.ok) return unsafeGitConfigError(adminCheck.reason);
 
     if (!input.force) {
       const statusRes = await this.#runGit(
