@@ -77,8 +77,28 @@ WHERE reg.tenant_id = sqlc.arg(tenant_id)::text
   )
 ORDER BY reg.actor_id ASC;
 
+-- name: RefreshRoomMemberJoinedAtForParticipation :exec
+UPDATE public.room_members
+SET joined_at = GREATEST(joined_at, clock_timestamp()),
+    updated_at = GREATEST(updated_at, clock_timestamp())
+WHERE actor_id = sqlc.arg(actor_id)::text
+  AND (
+    room_id = sqlc.arg(room_id)::text
+    OR room_id IN (
+      SELECT sc.id
+      FROM public.rooms sc
+      WHERE sc.side_chat_of_room_id = sqlc.arg(room_id)::text
+        AND sc.deleted_at IS NULL
+        AND sc.deletion_started_at IS NULL
+        AND (
+          sc.side_chat_kind = 'standard'
+          OR (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = sqlc.arg(human_actor_id)::text)
+        )
+    )
+  );
+
 -- name: AdvanceRoomParticipationEventFloors :exec
-INSERT INTO public.room_membership_event_floors(membership_epoch_id, room_id, floor_room_seq)
+INSERT INTO public.room_membership_event_floors(membership_epoch_id, room_id, floor_room_seq, updated_at)
 SELECT membership.membership_epoch_id,
        target.id,
        CASE
@@ -89,7 +109,8 @@ SELECT membership.membership_epoch_id,
            )
          ELSE
            coalesce((SELECT max(e.room_seq) FROM public.room_events e WHERE e.room_id = target.id AND e.tenant_id = target.tenant_id), 0)::bigint
-       END
+       END,
+       clock_timestamp()
 FROM public.room_members membership
 JOIN public.rooms target
   ON (
@@ -118,9 +139,13 @@ WHERE membership.actor_id = sqlc.arg(actor_id)::text
   )
 ON CONFLICT (membership_epoch_id, room_id) DO UPDATE
 SET floor_room_seq = GREATEST(
-  public.room_membership_event_floors.floor_room_seq,
-  EXCLUDED.floor_room_seq
-);
+      public.room_membership_event_floors.floor_room_seq,
+      EXCLUDED.floor_room_seq
+    ),
+    updated_at = GREATEST(
+      COALESCE(public.room_membership_event_floors.updated_at, '-infinity'::timestamptz),
+      clock_timestamp()
+    );
 
 -- name: ReactivateSuspendedMetaContextsForParticipation :exec
 UPDATE public.agent_execution_contexts

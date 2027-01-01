@@ -57,14 +57,16 @@ describe.runIf(Boolean(testDatabase))(
       INSERT INTO agent_registrations(actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,agent_type,represented_human_actor_id,computer_id,local_runtime_type,workspace_grant_id) VALUES
         ('agent_actor','tenant_1','agent_1','active','Remember.','test-model','human_1','anotherme','human_1','computer_1','codex','grant_1'),
         ('agent_actor_2','tenant_1','agent_2','active','Remember.','test-model','human_2','anotherme','human_2','computer_1','codex','grant_2');
-      INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES ('room_1','tenant_1','One','human_1'), ('room_2','tenant_1','Two','human_2'), ('room_private','tenant_1','Private','human_2'), ('room_deleted','tenant_1','Deleted','human_1');
+      INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES ('room_1','tenant_1','One','human_1'), ('room_2','tenant_1','Two','human_2'), ('room_lingering_agent','tenant_1','Lingering','human_2'), ('room_private','tenant_1','Private','human_2'), ('room_deleted','tenant_1','Deleted','human_1');
       INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
-        ('room_1','tenant_1','human_1','owner','human_1'), ('room_2','tenant_1','human_2','owner','human_2'), ('room_2','tenant_1','agent_actor','member','human_2'),
+        ('room_1','tenant_1','human_1','owner','human_1'), ('room_2','tenant_1','human_2','owner','human_2'), ('room_2','tenant_1','human_1','member','human_2'), ('room_2','tenant_1','agent_actor','member','human_2'),
+        ('room_lingering_agent','tenant_1','human_2','owner','human_2'), ('room_lingering_agent','tenant_1','agent_actor','member','human_2'),
         ('room_private','tenant_1','human_2','owner','human_2'), ('room_deleted','tenant_1','human_1','owner','human_1');
       INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,created_at,message_kind) VALUES
         ${message("message_a", "room_1", "human_1", "2026-09-15T10:00:00+08:00")}, ${message("message_z", "room_1", "human_1", "2026-09-15T10:00:00+08:00")},
         ${message("runtime", "room_1", "agent_actor", "2026-09-15T10:09:00+08:00", "agent_runtime")}, ${message("terminal", "room_1", "agent_actor", "2026-09-15T10:10:00+08:00", "task_terminal_notice")},
         ${message("next_day", "room_1", "human_1", "2026-09-16T00:01:00+08:00")}, ${message("room_two_message", "room_2", "human_2", "2026-09-15T10:00:00+08:00")},
+        ${message("lingering_message", "room_lingering_agent", "human_2", "2026-09-15T10:00:00+08:00")},
         ${message("private_message", "room_private", "human_2", "2026-09-15T10:00:00+08:00")}, ${message("deleted_message", "room_deleted", "human_1", "2026-09-15T10:00:00+08:00")};
       UPDATE rooms SET deletion_started_at=now(), deletion_started_by_actor_id='human_1',
         deleted_at=now(), deleted_by_actor_id='human_1' WHERE id='room_deleted';
@@ -139,11 +141,83 @@ describe.runIf(Boolean(testDatabase))(
       expect(rooms[0]).toMatchObject({
         memory_subject_key: "agent_1",
         agent_is_member: true,
-        represented_human_is_member: false,
+        represented_human_is_member: true,
       });
+      expect(
+        await loadMemoryRooms(
+          sql,
+          [subject],
+          "2026-09-15",
+          "room_lingering_agent",
+        ),
+      ).toEqual([]);
       expect(
         await loadMemoryRooms(sql, [subject], "2026-09-15", "room_private"),
       ).toEqual([]);
+    });
+
+    it("isolates shared-room rejoin gap messages strictly per subject", async () => {
+      const subject2: AnotherMeSubject = {
+        tenantId: "tenant_1",
+        agentActorId: "agent_actor_2",
+        agentManagementId: "agent_2",
+        agentDisplayName: "Agent 2",
+        representedHumanActorId: "human_2",
+        representedHumanDisplayName: "Bob",
+        representedHumanAccountId: "account_2",
+        memorySubjectKey: "agent_2",
+      };
+      await sql.unsafe(`
+        INSERT INTO rooms(id,tenant_id,name,created_by_actor_id,created_at)
+        VALUES ('room_shared_gap','tenant_1','Shared Gap','human_2','2026-09-15T08:00:00+08:00');
+        INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id,joined_at,membership_epoch_id) VALUES
+          ('room_shared_gap','tenant_1','human_2','owner','human_2','2026-09-15T08:00:00+08:00','ep_sg_h2'),
+          ('room_shared_gap','tenant_1','human_1','member','human_2','2026-09-15T08:00:00+08:00','ep_sg_h1');
+        INSERT INTO room_events(event_id,tenant_id,room_id,room_seq,event_type,actor_id,resource_id,payload,occurred_at) VALUES
+          ('ev_sg_1','tenant_1','room_shared_gap',1,'room.participation.changed','human_1','human_1','{"kind":"room.participation.changed","status":"left"}'::jsonb,'2026-09-15T09:00:00+08:00'),
+          ('ev_sg_2','tenant_1','room_shared_gap',2,'message.created','human_2','msg_sg_gap','{"kind":"message.created"}'::jsonb,'2026-09-15T10:00:00+08:00'),
+          ('ev_sg_3','tenant_1','room_shared_gap',3,'room.participation.changed','human_1','human_1','{"kind":"room.participation.changed","status":"joined"}'::jsonb,'2026-09-15T11:00:00+08:00');
+        INSERT INTO room_membership_event_floors(membership_epoch_id,room_id,floor_room_seq,updated_at)
+        VALUES ('ep_sg_h1','room_shared_gap',3,'2026-09-15T11:00:00+08:00')
+        ON CONFLICT (membership_epoch_id,room_id) DO UPDATE
+          SET floor_room_seq = 3, updated_at = '2026-09-15T11:00:00+08:00';
+        INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,created_at,message_kind,room_seq) VALUES
+          ('msg_sg_gap','tenant_1','room_shared_gap','human_2','gap secret','${segments("gap secret")}','2026-09-15T10:00:00+08:00','conversation',2);
+      `);
+      // Gap-only: human_2 (never left) sees the room & message; human_1 (rejoined) sees 0 rows.
+      expect(
+        await loadMemoryRooms(sql, [subject], "2026-09-15", "room_shared_gap"),
+      ).toEqual([]);
+      expect(
+        (
+          await loadMemoryRooms(
+            sql,
+            [subject2],
+            "2026-09-15",
+            "room_shared_gap",
+          )
+        ).map((r) => r.room_id),
+      ).toEqual(["room_shared_gap"]);
+
+      // Post-rejoin message arrives on the same day: human_1 sees ONLY post-rejoin message, human_2 sees both.
+      await sql.unsafe(`
+        INSERT INTO room_events(event_id,tenant_id,room_id,room_seq,event_type,actor_id,resource_id,payload,occurred_at)
+        VALUES ('ev_sg_4','tenant_1','room_shared_gap',4,'message.created','human_2','msg_sg_post','{"kind":"message.created"}'::jsonb,'2026-09-15T12:00:00+08:00');
+        INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,created_at,message_kind,room_seq) VALUES
+          ('msg_sg_post','tenant_1','room_shared_gap','human_2','post rejoin','${segments("post rejoin")}','2026-09-15T12:00:00+08:00','conversation',4);
+      `);
+      const h1Rows = await sql<{ id: string }[]>`
+        SELECT id FROM memory_source.subject_conversation_messages
+        WHERE agent_management_id = 'agent_1' AND room_id = 'room_shared_gap'
+        ORDER BY created_at, id
+      `;
+      const h2Rows = await sql<{ id: string }[]>`
+        SELECT id FROM memory_source.subject_conversation_messages
+        WHERE agent_management_id = 'agent_2' AND room_id = 'room_shared_gap'
+        ORDER BY created_at, id
+      `;
+      expect(h1Rows.map((r) => r.id)).toEqual(["msg_sg_post"]);
+      expect(h2Rows.map((r) => r.id)).toEqual(["msg_sg_gap", "msg_sg_post"]);
     });
 
     it("discovers each ready Capture independently of Room message activity", async () => {

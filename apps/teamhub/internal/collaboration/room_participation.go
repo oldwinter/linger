@@ -168,6 +168,13 @@ func applyRoomParticipationChangeTx(
 		return err
 	}
 	if !nextLeft {
+		if err := queries.RefreshRoomMemberJoinedAtForParticipation(ctx, store.RefreshRoomMemberJoinedAtForParticipationParams{
+			RoomID:       room.ID,
+			ActorID:      caller.ID,
+			HumanActorID: caller.ID,
+		}); err != nil {
+			return err
+		}
 		if err := queries.AdvanceRoomParticipationEventFloors(ctx, store.AdvanceRoomParticipationEventFloorsParams{
 			RoomID:       room.ID,
 			RoomSeq:      seq,
@@ -200,6 +207,13 @@ func applyRoomParticipationChangeTx(
 		}
 		if len(memberRoomIDs) == 0 {
 			continue
+		}
+		if err := queries.RefreshRoomMemberJoinedAtForParticipation(ctx, store.RefreshRoomMemberJoinedAtForParticipationParams{
+			RoomID:       room.ID,
+			ActorID:      agentID,
+			HumanActorID: caller.ID,
+		}); err != nil {
+			return err
 		}
 		if err := queries.AdvanceRoomParticipationEventFloors(ctx, store.AdvanceRoomParticipationEventFloorsParams{
 			RoomID:       room.ID,

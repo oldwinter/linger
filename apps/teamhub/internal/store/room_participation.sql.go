@@ -12,7 +12,7 @@ import (
 )
 
 const advanceRoomParticipationEventFloors = `-- name: AdvanceRoomParticipationEventFloors :exec
-INSERT INTO public.room_membership_event_floors(membership_epoch_id, room_id, floor_room_seq)
+INSERT INTO public.room_membership_event_floors(membership_epoch_id, room_id, floor_room_seq, updated_at)
 SELECT membership.membership_epoch_id,
        target.id,
        CASE
@@ -23,7 +23,8 @@ SELECT membership.membership_epoch_id,
            )
          ELSE
            coalesce((SELECT max(e.room_seq) FROM public.room_events e WHERE e.room_id = target.id AND e.tenant_id = target.tenant_id), 0)::bigint
-       END
+       END,
+       clock_timestamp()
 FROM public.room_members membership
 JOIN public.rooms target
   ON (
@@ -52,9 +53,13 @@ WHERE membership.actor_id = $3::text
   )
 ON CONFLICT (membership_epoch_id, room_id) DO UPDATE
 SET floor_room_seq = GREATEST(
-  public.room_membership_event_floors.floor_room_seq,
-  EXCLUDED.floor_room_seq
-)
+      public.room_membership_event_floors.floor_room_seq,
+      EXCLUDED.floor_room_seq
+    ),
+    updated_at = GREATEST(
+      COALESCE(public.room_membership_event_floors.updated_at, '-infinity'::timestamptz),
+      clock_timestamp()
+    )
 `
 
 type AdvanceRoomParticipationEventFloorsParams struct {
@@ -226,6 +231,38 @@ type ReactivateSuspendedMetaContextsForParticipationParams struct {
 
 func (q *Queries) ReactivateSuspendedMetaContextsForParticipation(ctx context.Context, arg ReactivateSuspendedMetaContextsForParticipationParams) error {
 	_, err := q.db.Exec(ctx, reactivateSuspendedMetaContextsForParticipation, arg.AgentActorID, arg.RoomIds)
+	return err
+}
+
+const refreshRoomMemberJoinedAtForParticipation = `-- name: RefreshRoomMemberJoinedAtForParticipation :exec
+UPDATE public.room_members
+SET joined_at = GREATEST(joined_at, clock_timestamp()),
+    updated_at = GREATEST(updated_at, clock_timestamp())
+WHERE actor_id = $1::text
+  AND (
+    room_id = $2::text
+    OR room_id IN (
+      SELECT sc.id
+      FROM public.rooms sc
+      WHERE sc.side_chat_of_room_id = $2::text
+        AND sc.deleted_at IS NULL
+        AND sc.deletion_started_at IS NULL
+        AND (
+          sc.side_chat_kind = 'standard'
+          OR (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = $3::text)
+        )
+    )
+  )
+`
+
+type RefreshRoomMemberJoinedAtForParticipationParams struct {
+	ActorID      string `json:"actor_id"`
+	RoomID       string `json:"room_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) RefreshRoomMemberJoinedAtForParticipation(ctx context.Context, arg RefreshRoomMemberJoinedAtForParticipationParams) error {
+	_, err := q.db.Exec(ctx, refreshRoomMemberJoinedAtForParticipation, arg.ActorID, arg.RoomID, arg.HumanActorID)
 	return err
 }
 

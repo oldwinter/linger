@@ -110,6 +110,7 @@ export async function collectDaily(
   for (const room of rooms) {
     const messages = await loadRoomMessages(
       sql,
+      room.agent_management_id,
       room.room_id,
       startIso,
       endIso,
@@ -239,8 +240,9 @@ export async function loadMemoryRooms(
       AND (${roomId ?? null}::text IS NULL OR room.room_id = ${roomId ?? null})
       AND EXISTS (
         SELECT 1
-        FROM memory_source.conversation_messages message
-        WHERE message.room_id = room.room_id
+        FROM memory_source.subject_conversation_messages message
+        WHERE message.agent_management_id = room.agent_management_id
+          AND message.room_id = room.room_id
           AND message.tenant_id = room.tenant_id
           AND message.created_at >= ${startIso}
           AND message.created_at < ${endIso}
@@ -255,6 +257,7 @@ export async function loadMemoryRooms(
 
 async function loadRoomMessages(
   sql: postgres.Sql,
+  agentManagementId: string,
   roomId: string,
   startIso: string,
   endIso: string,
@@ -262,8 +265,9 @@ async function loadRoomMessages(
   const rows = await sql<MessageRow[]>`
     SELECT id, room_id, author_actor_id, author_display_name, author_kind,
       message_kind, body, created_at
-    FROM memory_source.conversation_messages
-    WHERE room_id = ${roomId}
+    FROM memory_source.subject_conversation_messages
+    WHERE agent_management_id = ${agentManagementId}
+      AND room_id = ${roomId}
       AND created_at >= ${startIso}
       AND created_at < ${endIso}
     ORDER BY created_at, id

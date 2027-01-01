@@ -1273,10 +1273,10 @@ export async function queryRoomActivity(
       SELECT DISTINCT ON (message.room_id, local_day)
         message.room_id, message.id, message.created_at,
         (message.created_at AT TIME ZONE ${localTimeZone()}::text)::date AS local_day,
-        (SELECT max(latest.created_at) FROM memory_source.conversation_messages latest WHERE latest.tenant_id = message.tenant_id AND latest.room_id = message.room_id) AS last_activity_at
-      FROM memory_source.conversation_messages message
-      JOIN memory_source.subject_rooms room ON room.room_id = message.room_id AND room.tenant_id = message.tenant_id AND room.agent_management_id = ${subject.agentManagementId}
-      WHERE message.created_at >= ${since}::timestamptz
+        (SELECT max(latest.created_at) FROM memory_source.subject_conversation_messages latest WHERE latest.agent_management_id = message.agent_management_id AND latest.tenant_id = message.tenant_id AND latest.room_id = message.room_id) AS last_activity_at
+      FROM memory_source.subject_conversation_messages message
+      WHERE message.agent_management_id = ${subject.agentManagementId}
+        AND message.created_at >= ${since}::timestamptz
       ORDER BY message.room_id, local_day, message.created_at DESC, message.id DESC
     `;
   return rows.map((row) => ({
