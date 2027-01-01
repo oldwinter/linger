@@ -1,4 +1,4 @@
-export type WorkItemViewMode = "board" | "list";
+export type WorkItemViewMode = "board" | "factory" | "list";
 
 export const DEFAULT_WORK_ITEM_VIEW_MODE: WorkItemViewMode = "list";
 
@@ -13,7 +13,9 @@ export const DEFAULT_WORK_ITEM_DASHBOARD_SCOPE: WorkItemDashboardScope =
 export function parseExplicitWorkItemViewMode(
   value: string | null | undefined,
 ): WorkItemViewMode | undefined {
-  if (value === "board" || value === "list") return value;
+  if (value === "board" || value === "factory" || value === "list") {
+    return value;
+  }
   return undefined;
 }
 
@@ -21,7 +23,7 @@ export function parseExplicitWorkItemViewMode(
 export function parseWorkItemViewMode(
   value: string | null | undefined,
 ): WorkItemViewMode {
-  return value === "board" ? "board" : DEFAULT_WORK_ITEM_VIEW_MODE;
+  return parseExplicitWorkItemViewMode(value) ?? DEFAULT_WORK_ITEM_VIEW_MODE;
 }
 
 /** Safely reads the persisted Dashboard view mode preference from localStorage. */

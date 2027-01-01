@@ -6,8 +6,6 @@ import {
   CheckListIcon,
   FilterHorizontalIcon,
   Flag01Icon,
-  KanbanIcon,
-  ListViewIcon,
   PlusSignIcon,
   Search01Icon,
   SidebarLeftIcon,
@@ -61,6 +59,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import type {
+  TeamHubAnotherMe,
   TeamHubRoomListItem,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
@@ -161,6 +160,7 @@ import {
   type WorkItemDashboardScope,
   type WorkItemViewMode,
 } from "./work-item-view-mode";
+import { WorkItemViewSwitcher } from "./work-item-view-switcher";
 import { useWorkItemSelection } from "./use-work-item-selection";
 import { WorkItemsSidebar } from "./work-items-sidebar";
 import { workItemsMessages as m } from "./work-items.messages";
@@ -168,6 +168,12 @@ import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
 const CommitmentDialog = lazy(
   () => import("@/features/commitments/commitment-dialog"),
+);
+
+const WorkItemsFactoryView = lazy(() =>
+  import("./factory/work-items-factory-view").then((mod) => ({
+    default: mod.WorkItemsFactoryView,
+  })),
 );
 
 interface DashboardColumn {
@@ -486,6 +492,7 @@ export function WorkItemsPage() {
   return (
     <WorkItemsLoadedView
       accountId={identityQuery.data?.account.id}
+      anotherMe={anotherMeQuery.data}
       currentActorId={currentActorId}
       dashboardSearch={dashboardSearch}
       day={day}
@@ -522,6 +529,7 @@ export function WorkItemsPage() {
 
 function WorkItemsLoadedView({
   accountId,
+  anotherMe,
   currentActorId,
   dashboardSearch,
   day,
@@ -550,6 +558,7 @@ function WorkItemsLoadedView({
   viewMode,
 }: {
   accountId?: string;
+  anotherMe?: TeamHubAnotherMe;
   currentActorId?: string;
   dashboardSearch: string;
   day: Date;
@@ -830,10 +839,11 @@ function WorkItemsLoadedView({
       ? completedItems.slice(0, RECENT_COMPLETED_PREVIEW_LIMIT)
       : undefined;
 
-  // Visible items in exact DOM order across List and Board so selection and
-  // keyboard navigation automatically skip collapsed rails and hidden groups.
+  // Visible items in exact DOM order across List, Board, and Factory so selection
+  // and keyboard navigation automatically skip collapsed rails and hidden groups.
   const shownItems = useMemo(() => {
     if (filtersHideBoard) return [];
+    if (viewMode === "factory") return orderedItems;
     if (viewMode === "list") {
       return groupWorkItemsForList(listVisibleItems).flatMap((group) =>
         collapsedListGroups.has(group.id) ? [] : group.items,
@@ -848,10 +858,12 @@ function WorkItemsLoadedView({
     collapsedListGroups,
     filtersHideBoard,
     listVisibleItems,
+    orderedItems,
     viewMode,
   ]);
   const keyboardFocusId = useWorkItemKeyboardNav(shownItems, onPeek, {
-    enabled: !filtersHideBoard && shownItems.length > 0,
+    enabled:
+      viewMode !== "factory" && !filtersHideBoard && shownItems.length > 0,
   });
   const selection = useWorkItemSelection({
     initialSelectedIds,
@@ -1067,7 +1079,7 @@ function WorkItemsLoadedView({
                       })}
                 </span>
               </div>
-              {showFilterBar ? (
+              {showFilterBar && viewMode !== "factory" ? (
                 <div
                   aria-label={t(vm.scopeTabs)}
                   className={cn(
@@ -1112,40 +1124,10 @@ function WorkItemsLoadedView({
             <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
               {!isMobileViewport ? (
                 <div className="hidden sm:contents">
-                  <div
-                    aria-label={t(vm.viewMode)}
-                    className="inline-flex items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-                    role="group"
-                  >
-                    <button
-                      aria-pressed={viewMode === "list"}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "list"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("list")}
-                      type="button"
-                    >
-                      <Icon icon={ListViewIcon} size={14} />
-                      <span>{t(vm.viewList)}</span>
-                    </button>
-                    <button
-                      aria-pressed={viewMode === "board"}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "board"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("board")}
-                      type="button"
-                    >
-                      <Icon icon={KanbanIcon} size={14} />
-                      <span>{t(vm.viewBoard)}</span>
-                    </button>
-                  </div>
+                  <WorkItemViewSwitcher
+                    onUpdateViewMode={onUpdateViewMode}
+                    viewMode={viewMode}
+                  />
                   {!isSimpleMode ? (
                     <WorkItemBoardExportMenu
                       csv={boardCsv}
@@ -1200,7 +1182,8 @@ function WorkItemsLoadedView({
           </div>
 
           {/* Row 2: Compact search + primary filter pills + More popover (Archived, Sort). */}
-          {showFilterBar ? (
+          {showFilterBar &&
+          (viewMode !== "factory" || hasActiveFilters || isMobileViewport) ? (
             <div
               aria-label={t(m.filters)}
               className="mt-2.5 flex flex-wrap items-center gap-2"
@@ -1245,42 +1228,11 @@ function WorkItemsLoadedView({
               </label>
               <div className="inline-flex shrink-0 items-center gap-1.5 sm:hidden">
                 {isMobileViewport ? (
-                  <div
-                    aria-label={t(vm.viewMode)}
-                    className="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-                    role="group"
-                  >
-                    <button
-                      aria-label={t(vm.viewList)}
-                      aria-pressed={viewMode === "list"}
-                      className={cn(
-                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "list"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("list")}
-                      title={t(vm.viewList)}
-                      type="button"
-                    >
-                      <Icon icon={ListViewIcon} size={14} />
-                    </button>
-                    <button
-                      aria-label={t(vm.viewBoard)}
-                      aria-pressed={viewMode === "board"}
-                      className={cn(
-                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "board"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("board")}
-                      title={t(vm.viewBoard)}
-                      type="button"
-                    >
-                      <Icon icon={KanbanIcon} size={14} />
-                    </button>
-                  </div>
+                  <WorkItemViewSwitcher
+                    compact
+                    onUpdateViewMode={onUpdateViewMode}
+                    viewMode={viewMode}
+                  />
                 ) : null}
                 <button
                   aria-expanded={mobileFiltersOpen}
@@ -1511,7 +1463,9 @@ function WorkItemsLoadedView({
 
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            {staleNonRunningTasks.length > 0 && !filtersHideBoard ? (
+            {staleNonRunningTasks.length > 0 &&
+            !filtersHideBoard &&
+            viewMode !== "factory" ? (
               <div
                 className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-muted/40 px-5 py-2 text-xs sm:px-8"
                 data-testid="stale-tasks-cleanup-banner"
@@ -1582,6 +1536,18 @@ function WorkItemsLoadedView({
                   </Button>
                 </div>
               </section>
+            ) : viewMode === "factory" ? (
+              <Suspense fallback={<WorkItemsLoading />}>
+                <WorkItemsFactoryView
+                  anotherMe={anotherMe}
+                  dashboardSearch={dashboardSearch}
+                  items={orderedItems}
+                  onPeek={onPeek}
+                  onQuickCreate={() => setCreateDialogOpen(true)}
+                  originRoomLabel={roomFilter.originLabel}
+                  tenantId={tenantId}
+                />
+              </Suspense>
             ) : items.length > 0 &&
               scopedItems.length === 0 &&
               !holdBoardOpenForDrag &&
