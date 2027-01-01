@@ -73,8 +73,13 @@ export function activeSourceLabel(
 ) {
   const runtime = safeRuntimeLabel(status.runtime);
   if (status.self_hosted?.active) {
+    const endpointModel =
+      typeof status.self_hosted.endpoint?.model_id === "string" &&
+      status.self_hosted.endpoint.model_id.trim()
+        ? status.self_hosted.endpoint.model_id.trim()
+        : runtime;
     return t(m.sourceHosted, {
-      model: status.self_hosted.endpoint.model_id ?? runtime,
+      model: endpointModel,
     });
   }
   if (status.mode === "byok") {
@@ -417,76 +422,123 @@ function isPiScopedSwitch(
   return directPi === true && (mode === "byok" || mode === "local");
 }
 
+function nonNegativeCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function formatAffectedAgentsNotice(
+  message: typeof m.agentsDeferred | typeof m.agentsSkipped,
+  count: number,
+  names: readonly string[],
+  t: Translate,
+): string {
+  if (names.length > 0) {
+    return t(message, { count, names: joinList(names, t) });
+  }
+  return t(message, { count, names: "" })
+    .replace(/\s*\(\)/u, "")
+    .replace(/\uff08\uff09/u, "");
+}
+
 function switchedNotice(
   view: ModelSourceView,
   t: Translate,
   magpie?: MagpieSourceContext,
 ) {
-  if (!view.status) return t(m.switched);
-  const updated = view.updated_agent_count ?? 0;
+  if (!view || typeof view !== "object") return t(m.switched);
+  const updated = nonNegativeCount(view.updated_agent_count) ?? 0;
   const deferredAgents = Array.isArray(view.deferred_agents)
-    ? view.deferred_agents
-    : [];
-  const deferred = view.deferred_agent_count ?? deferredAgents.length;
-  const skippedAgents = Array.isArray(view.skipped_agents)
-    ? view.skipped_agents
-    : [];
-  const skipped = view.skipped_agent_count ?? skippedAgents.length;
-  const ended = view.terminated_run_count ?? 0;
-  if (!updated && !ended && view.status.self_hosted?.active)
-    return t(m.hostedSaved);
-  const piScoped = isPiScopedSwitch(view.status.mode, view.status.direct_pi);
-  const hasExplicitModel =
-    view.status.mode === "subscription" &&
-    Boolean(view.status.runtime_model) &&
-    !view.status.runtime_model?.endsWith("-default");
-  const isMagpieRuntime = Boolean(
-    magpie?.magpieActive &&
-    view.status.runtime &&
-    magpie.magpieTakenOverRuntimes?.has(view.status.runtime),
-  );
-  const sourceLabel = hasExplicitModel
-    ? t(
-        magpie?.magpieActive
-          ? isMagpieRuntime
-            ? m.sourceMagpieDetail
-            : m.sourceDirectDetail
-          : m.sourceSubscriptionDetail,
-        {
-          model: view.status.runtime_model ?? "",
-          runtime: safeRuntimeLabel(view.status.runtime),
-        },
+    ? view.deferred_agents.filter(
+        (agent): agent is NonNullable<typeof agent> =>
+          Boolean(agent) &&
+          typeof agent === "object" &&
+          typeof agent.name === "string" &&
+          agent.name.trim().length > 0,
       )
-    : activeSourceLabel(view.status, t, magpie);
-  const parts = [
-    t(piScoped ? m.agentsNowUse : m.agentsNowUseAll, {
+    : [];
+  const deferred =
+    nonNegativeCount(view.deferred_agent_count) ?? deferredAgents.length;
+  const skippedAgents = Array.isArray(view.skipped_agents)
+    ? view.skipped_agents.filter(
+        (agent): agent is NonNullable<typeof agent> =>
+          Boolean(agent) &&
+          typeof agent === "object" &&
+          typeof agent.name === "string" &&
+          agent.name.trim().length > 0,
+      )
+    : [];
+  const skipped =
+    nonNegativeCount(view.skipped_agent_count) ?? skippedAgents.length;
+  const ended = nonNegativeCount(view.terminated_run_count) ?? 0;
+  const status = view.status;
+  if (
+    !updated &&
+    !deferred &&
+    !skipped &&
+    !ended &&
+    status?.self_hosted?.active
+  ) {
+    return t(m.hostedSaved);
+  }
+  let headline: string;
+  if (!status) {
+    headline = t(m.switched);
+  } else {
+    const piScoped = isPiScopedSwitch(status.mode, status.direct_pi);
+    const runtimeModel =
+      typeof status.runtime_model === "string" ? status.runtime_model : "";
+    const hasExplicitModel =
+      status.mode === "subscription" &&
+      Boolean(runtimeModel) &&
+      !runtimeModel.endsWith("-default");
+    const isMagpieRuntime = Boolean(
+      magpie?.magpieActive &&
+      typeof status.runtime === "string" &&
+      status.runtime &&
+      magpie.magpieTakenOverRuntimes?.has(status.runtime),
+    );
+    const sourceLabel = hasExplicitModel
+      ? t(
+          magpie?.magpieActive
+            ? isMagpieRuntime
+              ? m.sourceMagpieDetail
+              : m.sourceDirectDetail
+            : m.sourceSubscriptionDetail,
+          {
+            model: runtimeModel,
+            runtime: safeRuntimeLabel(status.runtime),
+          },
+        )
+      : activeSourceLabel(status, t, magpie);
+    headline = t(piScoped ? m.agentsNowUse : m.agentsNowUseAll, {
       source: sourceLabel,
-    }),
-  ];
-  if (updated) parts.push(t(m.agentsMoved, { count: updated }));
-  if (deferred) {
+    });
+  }
+  const parts = [headline];
+  if (updated > 0) parts.push(t(m.agentsMoved, { count: updated }));
+  if (deferred > 0) {
     parts.push(
-      t(m.agentsDeferred, {
-        count: deferred,
-        names: joinList(
-          deferredAgents.map((agent) => agent.name),
-          t,
-        ),
-      }),
+      formatAffectedAgentsNotice(
+        m.agentsDeferred,
+        deferred,
+        deferredAgents.map((agent) => agent.name.trim()),
+        t,
+      ),
     );
   }
-  if (skipped) {
+  if (skipped > 0) {
     parts.push(
-      t(m.agentsSkipped, {
-        count: skipped,
-        names: joinList(
-          skippedAgents.map((agent) => agent.name),
-          t,
-        ),
-      }),
+      formatAffectedAgentsNotice(
+        m.agentsSkipped,
+        skipped,
+        skippedAgents.map((agent) => agent.name.trim()),
+        t,
+      ),
     );
   }
-  if (ended) parts.push(t(m.tasksEnded, { count: ended }));
+  if (ended > 0) parts.push(t(m.tasksEnded, { count: ended }));
   return parts.reduce((first, second) => t(m.sentences, { first, second }));
 }
 

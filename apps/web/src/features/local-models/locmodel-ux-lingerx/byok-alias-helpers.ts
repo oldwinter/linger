@@ -35,7 +35,8 @@ export function resolveByokDisplayLabel(
 ): string {
   const alias = sanitizeByokDisplayName(byok?.display_name);
   if (alias) return alias;
-  const modelId = byok?.model_id?.trim();
+  const modelId =
+    typeof byok?.model_id === "string" ? byok.model_id.trim() : "";
   if (modelId) return modelId;
   return fallback;
 }
