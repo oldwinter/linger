@@ -1647,11 +1647,6 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 		b.mu.Unlock()
 		return err
 	}
-	cmd, err := launchCfg.BuildServeCommand(context.Background(), baseEnv)
-	if err != nil {
-		b.mu.Unlock()
-		return err
-	}
 	if ctx.Err() != nil {
 		b.mu.Unlock()
 		return ctx.Err()
@@ -1660,14 +1655,26 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 	if logPath := b.managedLogFilePath(); logPath != "" {
 		if w, openErr := newBoundedRotatingLogWriter(logPath, omlxMaxLogFileBytes); openErr == nil {
 			logWriter = w
-			cmd.Stdout = w
-			cmd.Stderr = w
-			if cmd.WaitDelay == 0 {
-				cmd.WaitDelay = 2 * time.Second
-			}
 		}
 	}
-	if err := process.Start(cmd); err != nil {
+	// Each ETXTBSY attempt needs a new exec.Cmd. Start refuses a second call
+	// on a command whose first Start already failed, and the log writer stays
+	// open across those attempts.
+	cmd, err := process.StartWithETXTBSYRetry(ctx, func() (*exec.Cmd, error) {
+		built, buildErr := launchCfg.BuildServeCommand(context.Background(), baseEnv)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		if logWriter != nil {
+			built.Stdout = logWriter
+			built.Stderr = logWriter
+			if built.WaitDelay == 0 {
+				built.WaitDelay = 2 * time.Second
+			}
+		}
+		return built, nil
+	})
+	if err != nil {
 		if logWriter != nil {
 			_ = logWriter.Close()
 		}

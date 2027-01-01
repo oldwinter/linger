@@ -35,6 +35,9 @@ func (f daemonFakeOMLXRoundTripFunc) RoundTrip(r *http.Request) (*http.Response,
 }
 
 func writeExecutableFromChild(path, body string) error {
+	if runtime.GOOS == "windows" {
+		return os.WriteFile(path, []byte(body), 0o700)
+	}
 	cmd := exec.Command("/bin/sh", "-c", `cat > "$1" && chmod 0700 "$1"`, "--", path)
 	cmd.Stdin = strings.NewReader(body)
 	out, err := cmd.CombinedOutput()

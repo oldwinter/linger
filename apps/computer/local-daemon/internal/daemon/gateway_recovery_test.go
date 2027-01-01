@@ -25,12 +25,17 @@ import (
 // on payload size or the race detector's masking time.
 type deadlineStalledConn struct {
 	net.Conn
-	deadline time.Time
-	frames   atomic.Int32
+	mu        sync.Mutex
+	deadline  time.Time
+	frames    atomic.Int32
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func (c *deadlineStalledConn) SetWriteDeadline(deadline time.Time) error {
+	c.mu.Lock()
 	c.deadline = deadline
+	c.mu.Unlock()
 	return c.Conn.SetWriteDeadline(deadline)
 }
 
@@ -38,17 +43,33 @@ func (c *deadlineStalledConn) Write(payload []byte) (int, error) {
 	// The first WebSocket data frame is runner.hello. The next data frame is
 	// the background recorded event. That write honors the deadline the
 	// transport just set. Later reconnects use an ordinary socket.
-	if c.deadline.IsZero() || !isWebSocketDataFrame(payload) || c.frames.Add(1) == 1 {
+	c.mu.Lock()
+	deadline := c.deadline
+	c.mu.Unlock()
+	if deadline.IsZero() || !isWebSocketDataFrame(payload) || c.frames.Add(1) == 1 {
 		return c.Conn.Write(payload)
 	}
-	wait := time.Until(c.deadline)
+	wait := time.Until(deadline)
 	if wait < 0 {
 		wait = 0
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	<-timer.C
-	return 0, stalledWriteTimeout{}
+	select {
+	case <-timer.C:
+		return 0, stalledWriteTimeout{}
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *deadlineStalledConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.closed != nil {
+			close(c.closed)
+		}
+	})
+	return c.Conn.Close()
 }
 
 func isWebSocketDataFrame(payload []byte) bool {
@@ -156,7 +177,7 @@ func TestDaemonReconnectsAndReplaysRecordedEventAfterBackgroundWriteTimeout(t *t
 				// is an ordinary socket and replays the recorded payload without
 				// racing a multi-megabyte mask against the same deadline.
 				if dialAttempts.Add(1) == 1 {
-					return &deadlineStalledConn{Conn: connection}, nil
+					return &deadlineStalledConn{Conn: connection, closed: make(chan struct{})}, nil
 				}
 				return connection, nil
 			}},

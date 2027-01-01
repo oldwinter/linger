@@ -287,7 +287,11 @@ func start(ctx context.Context, cmd *exec.Cmd, options runOptions) error {
 	err := lease.resource.create(cmd, options)
 	var gate *startGate
 	if err == nil {
-		gate, err = startPreparedProcess(ctx, cmd, preTracked)
+		gate = prepareStartGatePlatform(cmd, preTracked)
+	}
+	if err == nil {
+		err = cmd.Start()
+		gate.afterStart(cmd, err)
 	}
 	var trackedPID int
 	var trackedPGID int
