@@ -264,6 +264,7 @@ type Session struct {
 	urgent      chan []byte
 	pongCh      chan struct{}
 	rttSignalCh chan struct{}
+	rttDone     chan struct{}
 	keepaliveCh chan uint64
 	suspendCh   chan struct{}
 
@@ -393,6 +394,10 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if maxStreamRecv <= 0 {
 		maxStreamRecv = DefaultMaxStreamRecvBuffer
 	}
+	var rttDone chan struct{}
+	if cfg.OnRTTUpdated != nil {
+		rttDone = make(chan struct{})
+	}
 	sessionCtx, sessionCancel := context.WithCancelCause(context.Background())
 	s := &Session{
 		wire:               w,
@@ -414,6 +419,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		urgent:             make(chan []byte, sendQueueDepth),
 		pongCh:             make(chan struct{}, 1),
 		rttSignalCh:        make(chan struct{}, 1),
+		rttDone:            rttDone,
 		keepaliveCh:        make(chan uint64, 1),
 		suspendCh:          make(chan struct{}, 1),
 		nextStreamID:       1,
@@ -755,6 +761,7 @@ func (s *Session) recordPong() {
 	s.lastPongAt = now
 	waiters := s.pongWaiters
 	s.pongWaiters = nil
+	closing := s.closing
 	cb := s.onRTTUpdated
 	s.mu.Unlock()
 
@@ -764,7 +771,7 @@ func (s *Session) recordPong() {
 		default:
 		}
 	}
-	if cb != nil {
+	if cb != nil && !closing {
 		if s.rttSignalCh != nil {
 			select {
 			case s.rttSignalCh <- struct{}{}:
@@ -791,13 +798,15 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 			s.keepaliveLoop(keepalive, keepaliveTimeout)
 		}()
 	}
-	var rttDone chan struct{}
 	if s.onRTTUpdated != nil && s.rttSignalCh != nil {
-		rttDone = make(chan struct{})
 		go func() {
-			defer close(rttDone)
+			if s.rttDone != nil {
+				defer close(s.rttDone)
+			}
 			s.rttNotifyLoop()
 		}()
+	} else if s.rttDone != nil {
+		close(s.rttDone)
 	}
 	err := s.readLoop()
 	s.shutdown(err)
@@ -808,14 +817,14 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 	if keepaliveDone != nil {
 		<-keepaliveDone
 	}
-	if rttDone != nil {
-		<-rttDone
-	}
 	s.wire.Close(CloseNormal, "")
 }
 
 func (s *Session) rttNotifyLoop() {
 	for {
+		if s.ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-s.ctx.Done():
 			return
@@ -829,6 +838,11 @@ func (s *Session) rttNotifyLoop() {
 			s.mu.Unlock()
 			if closing {
 				return
+			}
+			select {
+			case <-s.closed:
+				return
+			default:
 			}
 			s.onRTTUpdated(rtt)
 		}
@@ -1386,6 +1400,7 @@ type clientStream struct {
 	respDelivered bool
 	chunks        [][]byte
 	chunkHead     int
+	leftover      []byte
 	bufferedBytes int
 	maxRecvBytes  int
 	eof           bool
@@ -1461,6 +1476,7 @@ func (st *clientStream) clearChunksLocked() {
 	clear(st.chunks)
 	st.chunks = nil
 	st.chunkHead = 0
+	st.leftover = nil
 	st.bufferedBytes = 0
 }
 
@@ -1485,6 +1501,9 @@ func (st *clientStream) deliverDataOwned(payload []byte) error {
 		limit = DefaultMaxStreamRecvBuffer
 	}
 	queued := len(st.chunks) - st.chunkHead
+	if len(st.leftover) > 0 {
+		queued++
+	}
 	if queued >= maxStreamRecvChunks || len(payload) > limit-st.bufferedBytes {
 		st.err = ErrStreamRecvBufferExceeded
 		st.clearChunksLocked()
@@ -1581,29 +1600,41 @@ func (st *clientStream) takeWindow(reqCtx context.Context, want int) (int, error
 	return take, nil
 }
 
+func (st *clientStream) popChunkLocked() []byte {
+	chunk := st.chunks[st.chunkHead]
+	st.chunks[st.chunkHead] = nil
+	st.chunkHead++
+	if st.chunkHead == len(st.chunks) {
+		if cap(st.chunks) > 64 {
+			st.chunks = nil
+		} else {
+			st.chunks = st.chunks[:0]
+		}
+		st.chunkHead = 0
+	} else if st.chunkHead >= 32 && st.chunkHead*2 >= len(st.chunks) {
+		n := copy(st.chunks, st.chunks[st.chunkHead:])
+		clear(st.chunks[n:])
+		st.chunks = st.chunks[:n]
+		st.chunkHead = 0
+	}
+	return chunk
+}
+
 func (st *clientStream) nextChunk() ([]byte, error) {
 	st.mu.Lock()
-	for st.chunkHead >= len(st.chunks) && !st.eof && st.err == nil {
+	for len(st.leftover) == 0 && st.chunkHead >= len(st.chunks) && !st.eof && st.err == nil {
 		st.cond.Wait()
 	}
-	if st.chunkHead < len(st.chunks) {
-		chunk := st.chunks[st.chunkHead]
-		st.chunks[st.chunkHead] = nil
-		st.chunkHead++
+	if len(st.leftover) > 0 {
+		chunk := st.leftover
+		st.leftover = nil
 		st.bufferedBytes -= len(chunk)
-		if st.chunkHead == len(st.chunks) {
-			if cap(st.chunks) > 64 {
-				st.chunks = nil
-			} else {
-				st.chunks = st.chunks[:0]
-			}
-			st.chunkHead = 0
-		} else if st.chunkHead >= 32 && st.chunkHead*2 >= len(st.chunks) {
-			n := copy(st.chunks, st.chunks[st.chunkHead:])
-			clear(st.chunks[n:])
-			st.chunks = st.chunks[:n]
-			st.chunkHead = 0
-		}
+		st.mu.Unlock()
+		return chunk, nil
+	}
+	if st.chunkHead < len(st.chunks) {
+		chunk := st.popChunkLocked()
+		st.bufferedBytes -= len(chunk)
 		st.mu.Unlock()
 		return chunk, nil
 	}
@@ -1619,17 +1650,47 @@ func (st *clientStream) nextChunk() ([]byte, error) {
 	return nil, io.EOF
 }
 
+func (st *clientStream) readInto(p []byte) (int, error) {
+	st.mu.Lock()
+	for len(st.leftover) == 0 && st.chunkHead >= len(st.chunks) && !st.eof && st.err == nil {
+		st.cond.Wait()
+	}
+	if len(st.leftover) == 0 && st.chunkHead < len(st.chunks) {
+		st.leftover = st.popChunkLocked()
+	}
+	if len(st.leftover) > 0 {
+		n := copy(p, st.leftover)
+		st.leftover = st.leftover[n:]
+		if len(st.leftover) == 0 {
+			st.leftover = nil
+		}
+		st.bufferedBytes -= n
+		st.mu.Unlock()
+		return n, nil
+	}
+	err := st.err
+	eof := st.eof
+	st.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	if eof {
+		return 0, io.EOF
+	}
+	return 0, io.EOF
+}
+
 type streamBodyReader struct {
 	session   *Session
 	stream    *clientStream
-	leftover  []byte
+	reqCtx    context.Context
 	stopMu    sync.Mutex
 	stopCtx   func() bool
 	closeOnce sync.Once
 }
 
 func newStreamBodyReader(reqCtx context.Context, s *Session, st *clientStream) *streamBodyReader {
-	r := &streamBodyReader{session: s, stream: st}
+	r := &streamBodyReader{session: s, stream: st, reqCtx: reqCtx}
 	if reqCtx != nil {
 		// Hold stopMu across context.AfterFunc assignment so an already-canceled
 		// reqCtx callback cannot race reading r.stopCtx inside abortAndReset.
@@ -1653,17 +1714,12 @@ func (r *streamBodyReader) stopContextWatch() {
 }
 
 func (r *streamBodyReader) Read(p []byte) (int, error) {
-	for len(r.leftover) == 0 {
-		chunk, err := r.stream.nextChunk()
-		if err != nil {
-			r.stopContextWatch()
-			r.stream.finish(err)
-			return 0, err
-		}
-		r.leftover = chunk
+	n, err := r.stream.readInto(p)
+	if err != nil {
+		r.stopContextWatch()
+		r.stream.finish(err)
+		return 0, err
 	}
-	n := copy(p, r.leftover)
-	r.leftover = r.leftover[n:]
 	return n, nil
 }
 
@@ -1687,6 +1743,10 @@ func (r *streamBodyReader) abortAndReset(cause error, code string) {
 }
 
 func (r *streamBodyReader) Close() error {
-	r.abortAndReset(io.EOF, "CANCELED")
+	cause := error(io.EOF)
+	if r.reqCtx != nil && r.reqCtx.Err() != nil {
+		cause = context.Cause(r.reqCtx)
+	}
+	r.abortAndReset(cause, "CANCELED")
 	return nil
 }

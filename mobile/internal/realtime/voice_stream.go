@@ -66,7 +66,7 @@ func (s *VoiceSessionStream) RunOnce(ctx context.Context) error {
 	})
 	defer stopClose()
 
-	return ReadSSE(resp.Body, func(frame SSEEvent) bool {
+	err = ReadSSE(resp.Body, func(frame SSEEvent) bool {
 		if frame.Comment != "" {
 			return true
 		}
@@ -112,4 +112,8 @@ func (s *VoiceSessionStream) RunOnce(ctx context.Context) error {
 		}
 		return true
 	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }

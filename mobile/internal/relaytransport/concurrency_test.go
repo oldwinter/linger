@@ -1071,7 +1071,8 @@ func TestSessionStreamRecvChunkCapAndQueueCompaction(t *testing.T) {
 
 // TestSessionControlPingCoalescesPongAndRTTCallbackLifecycle verifies that burst
 // control pings emit coalesced pongs via pongCh without spawning goroutines and
-// that OnRTTUpdated runs on a single joined goroutine that never fires after Close.
+// that OnRTTUpdated runs on a single coalesced goroutine that stops cleanly on
+// Close without firing new callbacks after shutdown.
 func TestSessionControlPingCoalescesPongAndRTTCallbackLifecycle(t *testing.T) {
 	t.Parallel()
 	var (
@@ -1165,15 +1166,367 @@ func TestSessionControlPingCoalescesPongAndRTTCallbackLifecycle(t *testing.T) {
 		t.Fatal("timed out waiting for OnRTTUpdated callback")
 	}
 
-	// Close must join rttNotifyLoop before returning so no callback fires post-Close.
+	// Close must stop rttNotifyLoop cleanly without leaking goroutines or starting
+	// new callbacks after shutdown.
 	if err := sess.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	select {
+	case <-sess.rttDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("rttNotifyLoop did not exit promptly after Session.Close()")
+	}
 	afterCloseFlag.Store(true)
+	sess.recordPong()
 	if rttCalls.Load() == 0 {
 		t.Fatal("expected at least one OnRTTUpdated callback before Close")
 	}
 	if firedAfterStop.Load() {
-		t.Fatal("OnRTTUpdated fired after Session.Close() returned")
+		t.Fatal("OnRTTUpdated fired after rttNotifyLoop stopped on Session.Close()")
+	}
+}
+
+// TestSessionCloseInsideOnRTTUpdatedDoesNotDeadlock verifies that invoking
+// Session.Close() synchronously from inside OnRTTUpdated never deadlocks on
+// rttNotifyLoop teardown and allows rttNotifyLoop to exit cleanly.
+func TestSessionCloseInsideOnRTTUpdatedDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	var (
+		sessMu    sync.Mutex
+		sessRef   *Session
+		rttCalls  atomic.Int32
+		ready     = make(chan struct{})
+		closeDone = make(chan error, 1)
+		closeOnce sync.Once
+	)
+	sess, srvWire, srvRecv, srvSend := handshakeInMemoryPairWithConfig(t, func(cfg *DialConfig) {
+		cfg.OnRTTUpdated = func(time.Duration) {
+			rttCalls.Add(1)
+			closeOnce.Do(func() {
+				<-ready
+				sessMu.Lock()
+				s := sessRef
+				sessMu.Unlock()
+				err := s.Close()
+				// Even if another pong is recorded before this callback returns,
+				// rttNotifyLoop must exit without starting a new callback.
+				s.recordPong()
+				closeDone <- err
+			})
+		}
+	})
+	sessMu.Lock()
+	sessRef = sess
+	sessMu.Unlock()
+	close(ready)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			ct, err := srvWire.Read(context.Background())
+			if err != nil {
+				return
+			}
+			plain, err := srvRecv.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			f, err := DecodeFrame(plain)
+			if err != nil {
+				return
+			}
+			if f.Stream == ControlStream && f.Kind == FrameControl {
+				var msg ControlMessage
+				if json.Unmarshal(f.Payload, &msg) == nil && msg.Type == "ping" {
+					pongPayload, _ := json.Marshal(ControlMessage{Type: "pong"})
+					encoded, encErr := EncodeFrame(FrameControl, ControlStream, pongPayload)
+					if encErr == nil {
+						outCT, err := srvSend.Encrypt(nil, nil, encoded)
+						if err == nil {
+							_ = srvWire.Write(context.Background(), outCT)
+						}
+					}
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		srvWire.Close(CloseNormal, "")
+		<-srvDone
+	})
+
+	if err := sess.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("synchronous Close inside OnRTTUpdated returned error: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("synchronous Session.Close() inside OnRTTUpdated deadlocked")
+	}
+
+	select {
+	case <-sess.Closed():
+	case <-time.After(1 * time.Second):
+		t.Fatal("Session.Closed() not closed after synchronous Close inside OnRTTUpdated")
+	}
+
+	select {
+	case <-sess.rttDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("rttNotifyLoop did not exit cleanly after synchronous Close inside OnRTTUpdated")
+	}
+	if got := rttCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 OnRTTUpdated call before Close, got %d", got)
+	}
+}
+
+// TestSessionStreamRecvBufferAccountsForLeftoverBytes verifies that partially
+// read leftover bytes held in the stream reader count toward MaxStreamRecvBuffer
+// so a peer cannot exceed the cap by sending additional frames while unread
+// leftover bytes remain.
+func TestSessionStreamRecvBufferAccountsForLeftoverBytes(t *testing.T) {
+	t.Parallel()
+	const recvCap = 4
+	sess, srvWire, srvRecv, srvSend := handshakeInMemoryPairWithConfig(t, func(cfg *DialConfig) {
+		cfg.MaxStreamRecvBuffer = recvCap
+	})
+
+	type resetEvent struct {
+		stream uint32
+		code   string
+	}
+	resetCh := make(chan resetEvent, 4)
+	sendOverflowSecond := make(chan struct{})
+	sendExactSecond := make(chan struct{})
+
+	var sendMu sync.Mutex
+	sendFrame := func(kind FrameType, stream uint32, payload []byte) error {
+		encoded, err := EncodeFrame(kind, stream, payload)
+		if err != nil {
+			return err
+		}
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		ct, err := srvSend.Encrypt(nil, nil, encoded)
+		if err != nil {
+			return err
+		}
+		return srvWire.Write(context.Background(), ct)
+	}
+
+	srvStop := make(chan struct{})
+	var sendWG sync.WaitGroup
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			ct, err := srvWire.Read(context.Background())
+			if err != nil {
+				return
+			}
+			plain, err := srvRecv.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			f, err := DecodeFrame(plain)
+			if err != nil {
+				return
+			}
+			switch f.Kind {
+			case FrameRequest:
+				var head RequestHead
+				_ = json.Unmarshal(f.Payload, &head)
+				respRaw, _ := json.Marshal(ResponseHead{Status: http.StatusOK})
+				_ = sendFrame(FrameResponse, f.Stream, respRaw)
+				switch head.Path {
+				case "/leftover-overflow":
+					_ = sendFrame(FrameData, f.Stream, []byte("1234"))
+					streamID := f.Stream
+					sendWG.Add(1)
+					go func() {
+						defer sendWG.Done()
+						select {
+						case <-sendOverflowSecond:
+							_ = sendFrame(FrameData, streamID, []byte("5678"))
+						case <-srvStop:
+						}
+					}()
+				case "/leftover-exact":
+					_ = sendFrame(FrameData, f.Stream, []byte("1234"))
+					streamID := f.Stream
+					sendWG.Add(1)
+					go func() {
+						defer sendWG.Done()
+						select {
+						case <-sendExactSecond:
+							_ = sendFrame(FrameData, streamID, []byte("5"))
+							_ = sendFrame(FrameEnd, streamID, nil)
+						case <-srvStop:
+						}
+					}()
+				}
+			case FrameReset:
+				var rp ResetPayload
+				_ = json.Unmarshal(f.Payload, &rp)
+				resetCh <- resetEvent{stream: f.Stream, code: rp.Code}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(srvStop)
+		srvWire.Close(CloseNormal, "")
+		<-srvDone
+		sendWG.Wait()
+	})
+
+	// Case 1: Enqueue "1234", read 1 byte (leaving 3 bytes in leftover), then
+	// enqueue "5678" (3 + 4 = 7 > 4) -> must reset with RECV_BUFFER_OVERFLOW.
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://mobile.invalid/leftover-overflow", nil)
+	resp1, err := sess.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("RoundTrip(/leftover-overflow): %v", err)
+	}
+	one := make([]byte, 1)
+	n, err := resp1.Body.Read(one)
+	if err != nil || n != 1 || one[0] != '1' {
+		t.Fatalf("first 1-byte Read = (%d, %q, %v), want (1, '1', nil)", n, one, err)
+	}
+	close(sendOverflowSecond)
+
+	select {
+	case ev := <-resetCh:
+		if ev.code != "RECV_BUFFER_OVERFLOW" {
+			t.Fatalf("expected FrameReset RECV_BUFFER_OVERFLOW, got %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected FrameReset RECV_BUFFER_OVERFLOW when leftover + next chunk exceeds cap")
+	}
+
+	_, readErr := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if !errors.Is(readErr, ErrStreamRecvBufferExceeded) {
+		t.Fatalf("resp1.Body read err=%v, want ErrStreamRecvBufferExceeded", readErr)
+	}
+
+	// Case 2: Enqueue "1234", read 1 byte (3 leftover), then enqueue "5" (3 + 1 == 4)
+	// -> exact boundary succeeds cleanly and yields "2345".
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://mobile.invalid/leftover-exact", nil)
+	resp2, err := sess.RoundTrip(req2)
+	if err != nil {
+		t.Fatalf("RoundTrip(/leftover-exact): %v", err)
+	}
+	n, err = resp2.Body.Read(one)
+	if err != nil || n != 1 || one[0] != '1' {
+		t.Fatalf("exact first 1-byte Read = (%d, %q, %v), want (1, '1', nil)", n, one, err)
+	}
+	close(sendExactSecond)
+
+	rest, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil || string(rest) != "2345" {
+		t.Fatalf("exact boundary ReadAll = (%q, %v), want (\"2345\", nil)", rest, err)
+	}
+
+	// Case 3: Direct unit check for zero-length reads, exact accounting without
+	// underflow, and chunk-count cap inclusion of non-empty leftover.
+	unitCtx, unitCancel := context.WithCancelCause(context.Background())
+	defer unitCancel(nil)
+	unitSess := &Session{ctx: unitCtx, cancel: unitCancel, maxStreamRecvBytes: 1 << 20}
+	st := newClientStream(context.Background(), unitSess, 99)
+	defer st.finish(nil)
+
+	if err := st.deliverData([]byte("abcd")); err != nil {
+		t.Fatalf("deliverData: %v", err)
+	}
+	if n, err := st.readInto(nil); n != 0 || err != nil {
+		t.Fatalf("zero-length readInto = (%d, %v), want (0, nil)", n, err)
+	}
+	st.mu.Lock()
+	if st.bufferedBytes != 4 || len(st.leftover) != 4 {
+		st.mu.Unlock()
+		t.Fatalf("after zero-length read: bufferedBytes=%d leftover=%d, want 4/4", st.bufferedBytes, len(st.leftover))
+	}
+	st.mu.Unlock()
+
+	two := make([]byte, 2)
+	if n, err := st.readInto(two); err != nil || n != 2 || string(two) != "ab" {
+		t.Fatalf("first 2-byte readInto = (%d, %q, %v), want (2, \"ab\", nil)", n, two, err)
+	}
+	// Leftover now holds 1 partially consumed chunk ("cd"); maxStreamRecvChunks-1
+	// additional chunks fit, and the next must overflow.
+	for i := range maxStreamRecvChunks - 1 {
+		if err := st.deliverDataOwned([]byte("x")); err != nil {
+			t.Fatalf("deliverDataOwned(%d) unexpectedly failed: %v", i, err)
+		}
+	}
+	if err := st.deliverDataOwned([]byte("x")); !errors.Is(err, ErrStreamRecvBufferExceeded) {
+		t.Fatalf("expected ErrStreamRecvBufferExceeded with leftover + maxStreamRecvChunks-1 queued, got %v", err)
+	}
+	st.mu.Lock()
+	if st.bufferedBytes != 0 || len(st.leftover) != 0 || len(st.chunks) != 0 {
+		st.mu.Unlock()
+		t.Fatalf("expected zeroed buffers on overflow, got bytes=%d leftover=%d chunks=%d", st.bufferedBytes, len(st.leftover), len(st.chunks))
+	}
+	st.mu.Unlock()
+}
+
+// TestStreamBodyReaderCloseAfterContextCancelReturnsContextCause verifies that
+// racing resp.Body.Close() against reqCtx cancellation never downgrades
+// context.Canceled to io.EOF, while closing an uncanceled stream still yields io.EOF.
+func TestStreamBodyReaderCloseAfterContextCancelReturnsContextCause(t *testing.T) {
+	t.Parallel()
+	sess, _, _, _ := handshakeInMemoryPair(t)
+
+	for i := range 50 {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		st, err := sess.openStream(reqCtx)
+		if err != nil {
+			cancel()
+			t.Fatalf("iter %d openStream: %v", i, err)
+		}
+		st.deliverResponse(ResponseHead{Status: http.StatusOK})
+		reader := newStreamBodyReader(reqCtx, sess, st)
+
+		stopClose := context.AfterFunc(reqCtx, func() {
+			_ = reader.Close()
+		})
+
+		readErrCh := make(chan error, 1)
+		go func() {
+			var buf [16]byte
+			_, err := reader.Read(buf[:])
+			readErrCh <- err
+		}()
+		cancel()
+
+		select {
+		case err := <-readErrCh:
+			if !errors.Is(err, context.Canceled) {
+				stopClose()
+				t.Fatalf("iter %d Read after racing cancel+Close = %v, want context.Canceled", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			stopClose()
+			t.Fatalf("iter %d Read did not unblock on cancel+Close", i)
+		}
+		stopClose()
+	}
+
+	// Closing a live stream whose reqCtx is still active must continue yielding io.EOF.
+	st, err := sess.openStream(context.Background())
+	if err != nil {
+		t.Fatalf("openStream live: %v", err)
+	}
+	st.deliverResponse(ResponseHead{Status: http.StatusOK})
+	reader := newStreamBodyReader(context.Background(), sess, st)
+	_ = reader.Close()
+	var buf [8]byte
+	if _, err := reader.Read(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("Read after Close without ctx cancel = %v, want io.EOF", err)
 	}
 }

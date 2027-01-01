@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -218,5 +219,157 @@ func TestWSConnConcurrentWriteAndCloseRace(t *testing.T) {
 		}()
 		wg.Wait()
 		_ = c2.Close()
+	}
+}
+
+func TestWSConnPartialWriteTimeoutPoisonsConnAgainstCorruptNextFrame(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	ws := &wsConn{raw: c1, br: bufio.NewReader(c1), writeTimeout: 40 * time.Millisecond}
+
+	hdrRead := make(chan struct{})
+	drainNow := make(chan struct{})
+	extraCh := make(chan []byte, 1)
+	go func() {
+		// Read ONLY the 6-byte header of the 10-byte payload frame so the first
+		// WriteFrame partially writes onto the pipe and then times out mid-frame.
+		var hdr [6]byte
+		_, _ = io.ReadFull(c2, hdr[:])
+		close(hdrRead)
+		<-drainNow
+		_ = c2.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		rest, _ := io.ReadAll(c2)
+		extraCh <- rest
+	}()
+
+	err := ws.WriteText([]byte("0123456789"))
+	<-hdrRead
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected timeout net.Error on partial write, got %v", err)
+	}
+
+	// Unblock peer drain and attempt a second WriteFrame: connection MUST be
+	// poisoned/closed so "NEXT" is rejected and never corrupts frame 1 payload.
+	close(drainNow)
+	if err2 := ws.WriteText([]byte("NEXT")); !errors.Is(err2, net.ErrClosed) {
+		t.Fatalf("expected second WriteText after partial write timeout to fail with net.ErrClosed, got %v", err2)
+	}
+	extra := <-extraCh
+	if len(extra) != 0 {
+		t.Fatalf("partial-write poisoned wsConn leaked %d corrupt wire bytes: %x", len(extra), extra)
+	}
+}
+
+type shortWriteConn struct {
+	net.Conn
+	writes atomic.Int32
+	closed atomic.Bool
+}
+
+func (c *shortWriteConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	if len(p) > 1 {
+		return len(p) / 2, nil
+	}
+	return 0, nil
+}
+
+func (c *shortWriteConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestWSConnShortWritePoisonsConn(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	sc := &shortWriteConn{Conn: c1}
+	ws := &wsConn{raw: sc, br: bufio.NewReader(sc), writeTimeout: time.Second}
+
+	if err := ws.WriteText([]byte("0123456789")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected io.ErrShortWrite on short write, got %v", err)
+	}
+	if !sc.closed.Load() {
+		t.Fatal("expected underlying conn to be closed after short write")
+	}
+	if err2 := ws.WriteText([]byte("NEXT")); !errors.Is(err2, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed on subsequent WriteText after short write, got %v", err2)
+	}
+	if writes := sc.writes.Load(); writes != 1 {
+		t.Fatalf("expected exactly 1 raw.Write call before poison, got %d", writes)
+	}
+}
+
+type deadlineTrackingConn struct {
+	net.Conn
+	mu             sync.Mutex
+	writeDeadlines []time.Time
+}
+
+func (c *deadlineTrackingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadlines = append(c.writeDeadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *deadlineTrackingConn) lastWriteDeadline() (time.Time, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.writeDeadlines) == 0 {
+		return time.Time{}, 0
+	}
+	return c.writeDeadlines[len(c.writeDeadlines)-1], len(c.writeDeadlines)
+}
+
+func TestWSConnWriteFrameClearsWriteDeadlineAfterSuccess(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	tracked := &deadlineTrackingConn{Conn: c1}
+	ws := &wsConn{raw: tracked, br: bufio.NewReader(tracked), writeTimeout: 30 * time.Millisecond}
+	reader := &wsConn{raw: c2, br: bufio.NewReader(c2)}
+
+	keyUpdateRead := make(chan error, 1)
+	go func() {
+		op, got, err := reader.ReadMessage()
+		if err != nil {
+			keyUpdateRead <- err
+			return
+		}
+		if op != wsOpText || string(got) != "hello" {
+			keyUpdateRead <- errors.New("unexpected first frame")
+			return
+		}
+		buf := make([]byte, len("keyupdate"))
+		_, err = io.ReadFull(c2, buf)
+		keyUpdateRead <- err
+	}()
+
+	if err := ws.WriteText([]byte("hello")); err != nil {
+		t.Fatalf("WriteText: %v", err)
+	}
+
+	last, count := tracked.lastWriteDeadline()
+	if count < 2 || !last.IsZero() {
+		t.Fatalf("expected WriteFrame to clear write deadline to zero time on success, got count=%d last=%v", count, last)
+	}
+
+	// Idle well past the 30ms writeTimeout, then issue a raw write on the conn
+	// (modeling a TLS 1.3 KeyUpdate control write during an idle read).
+	time.Sleep(80 * time.Millisecond)
+	if _, err := tracked.Write([]byte("keyupdate")); err != nil {
+		t.Fatalf("raw write after idle past writeTimeout failed (stale deadline armed): %v", err)
+	}
+	if err := <-keyUpdateRead; err != nil {
+		t.Fatalf("peer read failed: %v", err)
 	}
 }

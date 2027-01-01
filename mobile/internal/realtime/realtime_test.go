@@ -1079,10 +1079,204 @@ func TestVoiceSessionStreamRunOnceUnblocksOnContextCancel(t *testing.T) {
 	cancel()
 	select {
 	case runErr := <-done:
-		if runErr == nil {
-			t.Fatal("expected non-nil error when RunOnce is canceled while idle")
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled when RunOnce is canceled while idle, got %v", runErr)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("VoiceSessionStream.RunOnce did not unblock promptly on context cancellation")
+	}
+
+	// Clean server EOF while ctx is still active must still return nil.
+	eofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: voice.ready\ndata: {}\n\n"))
+	}))
+	defer eofSrv.Close()
+
+	eofClient, err := api.NewClient(api.ClientConfig{
+		BaseURL:        eofSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(eof): %v", err)
+	}
+	var eofReady atomic.Bool
+	eofVS := realtime.NewVoiceSessionStream(eofClient, "vs_eof", realtime.VoiceStreamCallbacks{
+		OnReady: func() { eofReady.Store(true) },
+	})
+	if err := eofVS.RunOnce(context.Background()); err != nil {
+		t.Fatalf("expected nil on clean server EOF with active ctx, got %v", err)
+	}
+	if !eofReady.Load() {
+		t.Fatal("expected voice.ready callback before clean EOF")
+	}
+}
+
+func TestVoiceSessionStreamRunOnceCancelOverRelayAlwaysReturnsContextCanceled(t *testing.T) {
+	t.Parallel()
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		wire := relaytransport.NewWSWire(conn)
+		defer wire.Close(relaytransport.CloseNormal, "")
+
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: relaytransport.CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    relaytransport.Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			return
+		}
+		first, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil || wire.Write(r.Context(), second) != nil {
+			return
+		}
+		third, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_, recvCipher, sendCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			return
+		}
+		welcomeRaw, _ := json.Marshal(relaytransport.WelcomePayload{Type: "welcome", PhoneID: "phone_voice_cancel"})
+		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+		if err != nil || wire.Write(r.Context(), welcomeCT) != nil {
+			return
+		}
+
+		sendFrame := func(kind relaytransport.FrameType, stream uint32, payload []byte) error {
+			encoded, err := relaytransport.EncodeFrame(kind, stream, payload)
+			if err != nil {
+				return err
+			}
+			ct, err := sendCipher.Encrypt(nil, nil, encoded)
+			if err != nil {
+				return err
+			}
+			return wire.Write(r.Context(), ct)
+		}
+
+		for {
+			ct, err := wire.Read(r.Context())
+			if err != nil {
+				return
+			}
+			plain, err := recvCipher.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			f, err := relaytransport.DecodeFrame(plain)
+			if err != nil {
+				return
+			}
+			if f.Kind == relaytransport.FrameRequest {
+				var reqHead relaytransport.RequestHead
+				_ = json.Unmarshal(f.Payload, &reqHead)
+				respHead, _ := json.Marshal(relaytransport.ResponseHead{
+					Status:  http.StatusOK,
+					Headers: map[string][]string{"Content-Type": {"text/event-stream"}},
+				})
+				if err := sendFrame(relaytransport.FrameResponse, f.Stream, respHead); err != nil {
+					return
+				}
+				if err := sendFrame(relaytransport.FrameData, f.Stream, []byte("event: voice.ready\ndata: {}\n\n")); err != nil {
+					return
+				}
+				if strings.Contains(reqHead.Path, "vs_relay_eof") {
+					if err := sendFrame(relaytransport.FrameEnd, f.Stream, nil); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client, err := api.NewClient(api.ClientConfig{
+		Mode:            api.AuthModeRelay,
+		LANNoiseURLs:    []string{wsURL},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	const iterations = 50
+	for i := range iterations {
+		readyCh := make(chan struct{}, 1)
+		vs := realtime.NewVoiceSessionStream(client, "vs_relay_cancel", realtime.VoiceStreamCallbacks{
+			OnReady: func() {
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- vs.RunOnce(ctx)
+		}()
+
+		select {
+		case <-readyCh:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("iter %d: timed out waiting for voice.ready", i)
+		}
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if !errors.Is(runErr, context.Canceled) {
+				t.Fatalf("iter %d: RunOnce returned %v after cancel over relay, want context.Canceled", i, runErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: RunOnce did not unblock promptly on cancel over relay", i)
+		}
+	}
+
+	// Clean server EOF over relay while ctx.Err() == nil must preserve nil return.
+	var relayEOFReady atomic.Bool
+	eofVS := realtime.NewVoiceSessionStream(client, "vs_relay_eof", realtime.VoiceStreamCallbacks{
+		OnReady: func() { relayEOFReady.Store(true) },
+	})
+	if err := eofVS.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce clean relay EOF returned %v, want nil", err)
+	}
+	if !relayEOFReady.Load() {
+		t.Fatal("expected voice.ready callback before clean relay EOF")
 	}
 }

@@ -254,8 +254,29 @@ func (w *wsConn) WriteFrame(opcode byte, payload []byte) error {
 		_ = w.raw.SetWriteDeadline(time.Now())
 		return net.ErrClosed
 	}
-	_, err := w.raw.Write(frame)
-	return err
+	nWritten, err := w.raw.Write(frame)
+	if err == nil && nWritten != len(frame) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		// A failed or partial write can leave the WebSocket byte stream
+		// mid-frame. Poison and close the underlying connection so no later
+		// WriteFrame can emit bytes onto a desynchronized wire stream.
+		w.closed.Store(true)
+		_ = w.raw.SetWriteDeadline(time.Now())
+		_ = w.raw.SetReadDeadline(time.Now())
+		_ = w.raw.Close()
+		return err
+	}
+	// Clear the per-write deadline on success so a stale expired deadline never
+	// breaks idle TLS 1.3 control writes (such as KeyUpdate) on subsequent reads.
+	if !w.closed.Load() {
+		_ = w.raw.SetWriteDeadline(time.Time{})
+		if w.closed.Load() {
+			_ = w.raw.SetWriteDeadline(time.Now())
+		}
+	}
+	return nil
 }
 
 func (w *wsConn) WriteText(payload []byte) error {
