@@ -402,7 +402,7 @@ func (s *AppStore) drainMessageOutboxItems(
 			if ackErr != nil {
 				return sent, ackErr
 			}
-			if exhaustedErr != nil {
+			if exhaustedErr != nil && !errors.Is(exhaustedErr, errOutboxExhaustedFromDisk) {
 				lastErr = exhaustedErr
 			}
 			continue

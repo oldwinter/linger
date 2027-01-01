@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -370,34 +371,91 @@ func (s *AppStore) pendingMetaFilePath(scope string) string {
 	return filepath.Join(s.dataDir, "cache", "workspaces-v1", scope+".pending-meta.json")
 }
 
-func readPendingConfirmedFile(path string) map[string][]string {
-	if path == "" {
-		return nil
+func (s *AppStore) readSidecarBytes(path string) ([]byte, error) {
+	s.mu.RLock()
+	fn := s.testReadSidecarFile
+	s.mu.RUnlock()
+	if fn != nil {
+		return fn(path)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return nil
-	}
-	var loaded map[string][]string
-	if json.Unmarshal(raw, &loaded) != nil {
-		return nil
-	}
-	return loaded
+	return os.ReadFile(path)
 }
 
-func readPendingMetaFile(path string) pendingMetaSidecar {
+func (s *AppStore) readPendingConfirmedFile(path string) (map[string][]string, error) {
 	if path == "" {
-		return pendingMetaSidecar{}
+		return nil, nil
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return pendingMetaSidecar{}
+	raw, err := s.readSidecarBytes(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var loaded map[string][]string
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return nil, err
+	}
+	return loaded, nil
+}
+
+func (s *AppStore) readPendingMetaFile(path string) (pendingMetaSidecar, error) {
+	if path == "" {
+		return pendingMetaSidecar{}, nil
+	}
+	raw, err := s.readSidecarBytes(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return pendingMetaSidecar{}, nil
+		}
+		return pendingMetaSidecar{}, err
+	}
+	if len(raw) == 0 {
+		return pendingMetaSidecar{}, nil
 	}
 	var loaded pendingMetaSidecar
-	if json.Unmarshal(raw, &loaded) != nil {
-		return pendingMetaSidecar{}
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return pendingMetaSidecar{}, err
 	}
-	return loaded
+	return loaded, nil
+}
+
+func (s *AppStore) preservedPendingScopesLocked(extraScope string) []string {
+	seen := map[string]bool{}
+	var scopes []string
+	add := func(sc string) {
+		sc = strings.TrimSpace(sc)
+		if sc == "" || seen[sc] {
+			return
+		}
+		seen[sc] = true
+		scopes = append(scopes, sc)
+	}
+	for sc, m := range s.workspacePendingCacheScrubs {
+		if len(m) > 0 {
+			add(sc)
+		}
+	}
+	for sc, m := range s.workspaceExhaustedOutboxIDs {
+		if len(m) > 0 {
+			add(sc)
+		}
+	}
+	for sc, m := range s.workspaceOutboxMinAttempts {
+		if len(m) > 0 {
+			add(sc)
+		}
+	}
+	if extraScope != "" && !seen[extraScope] && (len(s.workspacePendingCacheScrubs[extraScope]) > 0 ||
+		len(s.workspaceExhaustedOutboxIDs[extraScope]) > 0 ||
+		len(s.workspaceOutboxMinAttempts[extraScope]) > 0) {
+		add(extraScope)
+	}
+	slices.Sort(scopes)
+	return scopes
 }
 
 func serializeScrubMap(m map[string]map[string]bool) map[string][]string {
@@ -458,7 +516,8 @@ func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
 	defer s.pendingScrubFileMu.Unlock()
 
 	s.mu.RLock()
-	loaded := s.pendingScrubsLoadedScopes[scope]
+	scrubLoaded := s.pendingScrubsLoadedScopes[scope]
+	metaLoaded := s.pendingMetaLoadedScopes[scope]
 	var (
 		allSnap       map[string]map[string]bool
 		confSnap      map[string]map[string]bool
@@ -507,98 +566,124 @@ func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
 
 	infSnap := subtractScrubMap(allSnap, confSnap)
 
-	if !loaded {
-		// Never delete or overwrite unread cold sidecar files before mount loads them.
-		if len(confSnap) == 0 && len(infSnap) == 0 && len(exhaustedSnap) == 0 && len(minAttSnap) == 0 {
-			return
+	// Sync confirmed scrubs sidecar without ever deleting or overwriting an
+	// unread/unreadable <scope>.pending-scrubs.json file.
+	writeScrub := true
+	if !scrubLoaded {
+		if len(confSnap) == 0 {
+			writeScrub = false
+		} else if diskConf, err := s.readPendingConfirmedFile(scrubPath); err != nil {
+			writeScrub = false
+		} else {
+			confSnap = mergeStringSliceMapIntoSet(confSnap, diskConf)
 		}
-		confSnap = mergeStringSliceMapIntoSet(confSnap, readPendingConfirmedFile(scrubPath))
-		diskMeta := readPendingMetaFile(metaPath)
-		infSnap = mergeStringSliceMapIntoSet(infSnap, diskMeta.InferredScrubs)
-		infSnap = subtractScrubMap(infSnap, confSnap)
-		for _, id := range diskMeta.ExhaustedOutboxIDs {
-			if exhaustedSnap == nil {
-				exhaustedSnap = map[int64]bool{}
+	}
+	if writeScrub {
+		if serialized := serializeScrubMap(confSnap); len(serialized) > 0 {
+			if raw, err := json.Marshal(serialized); err == nil {
+				_ = os.MkdirAll(filepath.Dir(scrubPath), 0o700)
+				_ = os.WriteFile(scrubPath, raw, 0o600)
 			}
-			exhaustedSnap[id] = true
-		}
-		for id, att := range diskMeta.OutboxMinAttempts {
-			if minAttSnap == nil {
-				minAttSnap = map[int64]int{}
-			}
-			if att > minAttSnap[id] {
-				minAttSnap[id] = att
-			}
+		} else if scrubLoaded {
+			_ = os.Remove(scrubPath)
 		}
 	}
 
-	if serialized := serializeScrubMap(confSnap); len(serialized) > 0 {
-		if raw, err := json.Marshal(serialized); err == nil {
-			_ = os.MkdirAll(filepath.Dir(scrubPath), 0o700)
-			_ = os.WriteFile(scrubPath, raw, 0o600)
+	// Sync metadata sidecar without ever deleting or overwriting an
+	// unread/unreadable <scope>.pending-meta.json file.
+	writeMeta := true
+	if !metaLoaded {
+		if len(infSnap) == 0 && len(exhaustedSnap) == 0 && len(minAttSnap) == 0 {
+			writeMeta = false
+		} else if diskMeta, err := s.readPendingMetaFile(metaPath); err != nil {
+			writeMeta = false
+		} else {
+			infSnap = mergeStringSliceMapIntoSet(infSnap, diskMeta.InferredScrubs)
+			infSnap = subtractScrubMap(infSnap, confSnap)
+			for _, id := range diskMeta.ExhaustedOutboxIDs {
+				if exhaustedSnap == nil {
+					exhaustedSnap = map[int64]bool{}
+				}
+				exhaustedSnap[id] = true
+			}
+			for id, att := range diskMeta.OutboxMinAttempts {
+				if minAttSnap == nil {
+					minAttSnap = map[int64]int{}
+				}
+				if att > minAttSnap[id] {
+					minAttSnap[id] = att
+				}
+			}
 		}
-	} else if loaded {
-		_ = os.Remove(scrubPath)
 	}
-
-	var meta pendingMetaSidecar
-	meta.InferredScrubs = serializeScrubMap(infSnap)
-	if len(exhaustedSnap) > 0 {
-		meta.ExhaustedOutboxIDs = make([]int64, 0, len(exhaustedSnap))
-		for id := range exhaustedSnap {
-			meta.ExhaustedOutboxIDs = append(meta.ExhaustedOutboxIDs, id)
+	if writeMeta {
+		var meta pendingMetaSidecar
+		meta.InferredScrubs = serializeScrubMap(infSnap)
+		if len(exhaustedSnap) > 0 {
+			meta.ExhaustedOutboxIDs = make([]int64, 0, len(exhaustedSnap))
+			for id := range exhaustedSnap {
+				meta.ExhaustedOutboxIDs = append(meta.ExhaustedOutboxIDs, id)
+			}
+			slices.Sort(meta.ExhaustedOutboxIDs)
 		}
-		slices.Sort(meta.ExhaustedOutboxIDs)
-	}
-	if len(minAttSnap) > 0 {
-		meta.OutboxMinAttempts = minAttSnap
-	}
-	if len(meta.InferredScrubs) > 0 || len(meta.ExhaustedOutboxIDs) > 0 || len(meta.OutboxMinAttempts) > 0 {
-		if raw, err := json.Marshal(meta); err == nil {
-			_ = os.MkdirAll(filepath.Dir(metaPath), 0o700)
-			_ = os.WriteFile(metaPath, raw, 0o600)
+		if len(minAttSnap) > 0 {
+			meta.OutboxMinAttempts = minAttSnap
 		}
-	} else if loaded {
-		_ = os.Remove(metaPath)
+		if len(meta.InferredScrubs) > 0 || len(meta.ExhaustedOutboxIDs) > 0 || len(meta.OutboxMinAttempts) > 0 {
+			if raw, err := json.Marshal(meta); err == nil {
+				_ = os.MkdirAll(filepath.Dir(metaPath), 0o700)
+				_ = os.WriteFile(metaPath, raw, 0o600)
+			}
+		} else if metaLoaded {
+			_ = os.Remove(metaPath)
+		}
 	}
 }
 
-func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) {
+func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) (int, error) {
 	if cs == nil || session.Scope == "" {
-		return
+		return 0, nil
 	}
 	s.pendingScrubFileMu.Lock()
-	diskConfirmed := readPendingConfirmedFile(s.pendingCacheScrubsFilePath(session.Scope))
-	diskMeta := readPendingMetaFile(s.pendingMetaFilePath(session.Scope))
+	diskConfirmed, scrubErr := s.readPendingConfirmedFile(s.pendingCacheScrubsFilePath(session.Scope))
+	diskMeta, metaErr := s.readPendingMetaFile(s.pendingMetaFilePath(session.Scope))
 	s.pendingScrubFileMu.Unlock()
 
 	var exhaustedToAck []int64
 	s.mu.Lock()
 	if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
-		if s.pendingScrubsLoadedScopes == nil {
-			s.pendingScrubsLoadedScopes = map[string]bool{}
-		}
-		s.pendingScrubsLoadedScopes[session.Scope] = true
-		for rid, ids := range diskConfirmed {
-			if len(ids) == 0 {
-				continue
+		if scrubErr == nil {
+			if s.pendingScrubsLoadedScopes == nil {
+				s.pendingScrubsLoadedScopes = map[string]bool{}
 			}
-			s.recordPendingCacheScrubWithModeLocked(rid, ids, true)
-			for _, id := range ids {
-				s.recordRetractedIDLocked(rid, id)
+			s.pendingScrubsLoadedScopes[session.Scope] = true
+			for rid, ids := range diskConfirmed {
+				if len(ids) == 0 {
+					continue
+				}
+				s.recordPendingCacheScrubWithModeLocked(rid, ids, true)
+				for _, id := range ids {
+					s.recordRetractedIDLocked(rid, id)
+				}
 			}
 		}
-		for rid, ids := range diskMeta.InferredScrubs {
-			if len(ids) == 0 {
-				continue
+		if metaErr == nil {
+			if s.pendingMetaLoadedScopes == nil {
+				s.pendingMetaLoadedScopes = map[string]bool{}
 			}
-			s.recordPendingCacheScrubWithModeLocked(rid, ids, false)
-		}
-		for _, id := range diskMeta.ExhaustedOutboxIDs {
-			s.recordExhaustedOutboxItemLocked(id, nil)
-		}
-		for id, att := range diskMeta.OutboxMinAttempts {
-			s.recordOutboxMinAttemptsLocked(id, att)
+			s.pendingMetaLoadedScopes[session.Scope] = true
+			for rid, ids := range diskMeta.InferredScrubs {
+				if len(ids) == 0 {
+					continue
+				}
+				s.recordPendingCacheScrubWithModeLocked(rid, ids, false)
+			}
+			for _, id := range diskMeta.ExhaustedOutboxIDs {
+				s.recordExhaustedOutboxItemLocked(id, nil)
+			}
+			for id, att := range diskMeta.OutboxMinAttempts {
+				s.recordOutboxMinAttemptsLocked(id, att)
+			}
 		}
 		for id := range s.exhaustedOutboxItems {
 			exhaustedToAck = append(exhaustedToAck, id)
@@ -642,6 +727,35 @@ func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, sessi
 			s.mu.Unlock()
 		}
 	}
+	if metaErr != nil {
+		return ackedExhausted, metaErr
+	}
+	return ackedExhausted, scrubErr
+}
+
+// ensurePendingSidecarsLoadedForSession gates outbox replay on sidecar
+// readiness when SetOnline(true) or DrainMessageOutbox races ahead of
+// hydrateFromCache. Fails closed on non-ErrNotExist sidecar read errors so
+// replay never sends past MaxOutboxAttempts or leaks withdrawn quotes.
+func (s *AppStore) ensurePendingSidecarsLoadedForSession(ctx context.Context, session OutboxSession) (bool, error) {
+	if session.Cache == nil || strings.TrimSpace(session.Scope) == "" {
+		return false, nil
+	}
+	s.mu.RLock()
+	sameWS := s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation)
+	loaded := sameWS && s.pendingScrubsLoadedScopes[session.Scope] && s.pendingMetaLoadedScopes[session.Scope]
+	s.mu.RUnlock()
+	if !sameWS {
+		return false, cache.ErrStopOutboxDrain
+	}
+	if !loaded {
+		acked, err := s.reconcilePendingCacheScrubsOnMount(s.closeContext(), session, session.Cache)
+		return acked > 0, err
+	}
+	if s.PendingCacheScrubCount() > 0 {
+		s.maybeFlushPendingCacheScrubs(s.closeContext(), session, session.Cache)
+	}
+	return false, nil
 }
 
 // flushPendingCacheScrubsBeforeExpiry performs a bounded synchronous retry of

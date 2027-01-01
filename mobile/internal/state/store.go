@@ -1922,9 +1922,7 @@ func (s *AppStore) disconnectLocked() {
 	s.cacheStore = nil
 	prevScope := s.workspaceScope
 	s.resetWorkspaceLocked()
-	hasSavedPending := prevScope != "" && (len(s.workspacePendingCacheScrubs[prevScope]) > 0 ||
-		len(s.workspaceExhaustedOutboxIDs[prevScope]) > 0 ||
-		len(s.workspaceOutboxMinAttempts[prevScope]) > 0)
+	syncScopes := s.preservedPendingScopesLocked(prevScope)
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
@@ -1936,8 +1934,8 @@ func (s *AppStore) disconnectLocked() {
 	s.relayPendingCode = ""
 	s.mu.Unlock()
 
-	if hasSavedPending {
-		s.snapshotAndSyncPendingCacheScrubsFile(prevScope)
+	for _, sc := range syncScopes {
+		s.snapshotAndSyncPendingCacheScrubsFile(sc)
 	}
 	invokeCancelFuncs(orgCancels)
 	if connectCancel != nil {
@@ -2317,7 +2315,13 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	ctx, release := session.Bind(ctx)
 	defer release()
-	s.reconcilePendingCacheScrubsOnMount(ctx, session, cs)
+	s.mu.RLock()
+	beforeReconcile := s.testBeforeHydrateReconcile
+	s.mu.RUnlock()
+	if beforeReconcile != nil {
+		beforeReconcile()
+	}
+	_, _ = s.reconcilePendingCacheScrubsOnMount(ctx, session, cs)
 	rooms, _ := cs.ListRooms(ctx, tenantID)
 	wis, _ := cs.ListWorkItems(ctx, tenantID)
 	docs, _ := cs.ListDocuments(ctx, tenantID)

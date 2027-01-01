@@ -659,6 +659,14 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	callerCtx := ctx
 	ctx, release := session.Bind(ctx)
 	defer release()
+	sidecarAcked, sidecarErr := s.ensurePendingSidecarsLoadedForSession(ctx, session)
+	if sidecarErr != nil {
+		if sidecarAcked {
+			unlockDrain()
+			s.notify()
+		}
+		return 0, sidecarErr
+	}
 	matchTenant := func(item cache.OutboxItem) bool {
 		var pl messageOutboxPayload
 		if json.Unmarshal([]byte(item.PayloadJSON), &pl) != nil {
@@ -680,7 +688,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	}
 	var (
 		firstTargetErr     error
-		pendingNotify      bool
+		pendingNotify      = sidecarAcked
 		pendingMsgEmbeds   []pendingMsgEmbed
 		pendingScrubEmbeds []pendingScrubEmbed
 	)

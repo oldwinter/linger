@@ -12,6 +12,8 @@ import (
 
 const maxExhaustedOutboxItems = 512
 
+var errOutboxExhaustedFromDisk = errors.New("state: outbox item exhausted")
+
 // outboxRuntimeState groups workspace-scoped outbox exhaustion fences,
 // per-item attempt floors, independent monotonic ticket ordering for aggregate
 // and per-kind cache counts, write-ahead in-flight retraction scrubs, and
@@ -36,7 +38,10 @@ type outboxRuntimeState struct {
 	workspacePendingCacheScrubs    map[string]map[string]map[string]bool
 	workspacePendingScrubConfirmed map[string]map[string]map[string]bool
 	pendingScrubsLoadedScopes      map[string]bool
+	pendingMetaLoadedScopes        map[string]bool
 	pendingScrubFileMu             sync.Mutex
+	testBeforeHydrateReconcile     func()
+	testReadSidecarFile            func(string) ([]byte, error)
 }
 
 // cacheStatsGuard snapshots workspace ownership, generation counters, and a
@@ -178,7 +183,7 @@ func (s *AppStore) recordExhaustedOutboxItemLocked(itemID int64, cause error) {
 		return
 	}
 	if cause == nil {
-		cause = errors.New("state: outbox item exhausted")
+		cause = errOutboxExhaustedFromDisk
 	}
 	if s.exhaustedOutboxItems == nil {
 		s.exhaustedOutboxItems = map[int64]error{}
@@ -473,17 +478,21 @@ func (s *AppStore) recordOutboxItemFailure(
 		s.outboxMu.Lock()
 		liveItem, exists, getErr := cs.GetOutboxItem(opCtx, item.ID)
 		if getErr != nil {
-			knownAttempts := max(item.Attempts, s.outboxMinAttemptsFor(cs, item.ID))
+			priorFloor := s.outboxMinAttemptsFor(cs, item.ID)
+			knownAttempts := max(item.Attempts, priorFloor)
 			nextAttempts := knownAttempts + 1
 			s.recordOutboxMinAttempts(cs, item.ID, nextAttempts)
 			if nextAttempts >= cache.MaxOutboxAttempts {
-				if !s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, knownAttempts, sendErr) {
+				sqliteBase := min(item.Attempts, knownAttempts)
+				if !s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, sqliteBase, sendErr) {
 					s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
 					needSyncSidecar = true
+				} else if item.Attempts < knownAttempts {
+					needSyncSidecar = true
 				}
-			} else if markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg); markErr != nil {
+			} else if markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg); markErr != nil || item.Attempts+1 < nextAttempts {
 				// Earlier attempt (1..MaxOutboxAttempts-1): keep attempt floor
-				// in RAM + sidecar without falsely marking exhausted or deleting.
+				// in RAM + sidecar whenever UPDATE failed or SQLite lags RAM.
 				needSyncSidecar = true
 			}
 			s.outboxMu.Unlock()
@@ -500,7 +509,8 @@ func (s *AppStore) recordOutboxItemFailure(
 			s.outboxMu.Unlock()
 			return false, sendErr
 		}
-		knownAttempts := max(liveItem.Attempts, s.outboxMinAttemptsFor(cs, item.ID))
+		priorFloor := s.outboxMinAttemptsFor(cs, item.ID)
+		knownAttempts := max(liveItem.Attempts, priorFloor)
 		nextAttempts := knownAttempts + 1
 		s.recordOutboxMinAttempts(cs, item.ID, nextAttempts)
 		if nextAttempts >= cache.MaxOutboxAttempts {
@@ -525,8 +535,17 @@ func (s *AppStore) recordOutboxItemFailure(
 			return true, sendErr
 		}
 		markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg)
-		if markErr != nil {
+		if markErr != nil || liveItem.Attempts+1 < nextAttempts {
+			// Persist floor whenever UPDATE failed OR SQLite still lags behind
+			// RAM's monotonic outboxMinAttempts after an earlier failed UPDATE.
 			needSyncSidecar = true
+		} else {
+			// SQLite caught up cleanly (liveItem.Attempts+1 >= nextAttempts):
+			// prune RAM floor and remove any stale sidecar floor entry.
+			s.clearOutboxMinAttempts(item.ID)
+			if priorFloor > 0 {
+				needSyncSidecar = true
+			}
 		}
 		s.outboxMu.Unlock()
 		if markErr != nil {

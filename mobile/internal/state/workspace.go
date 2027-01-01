@@ -775,7 +775,7 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 		s.snapshotAndSyncPendingCacheScrubsFile(lockScope)
 	}
 	if !locked && unlockCache != nil {
-		s.reconcilePendingCacheScrubsOnMount(s.closeContext(), unlockSession, unlockCache)
+		_, _ = s.reconcilePendingCacheScrubsOnMount(s.closeContext(), unlockSession, unlockCache)
 	}
 	if reconcileClient != nil && reconcileCtx.Err() == nil {
 		s.publishUpgradedRoute(
