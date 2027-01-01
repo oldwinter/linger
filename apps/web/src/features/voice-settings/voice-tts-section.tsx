@@ -27,6 +27,7 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import {
   requestedVoiceModelSnapshot,
@@ -66,6 +67,7 @@ import {
 const MODEL_DEFAULT_VOICE = "__model_default__";
 
 interface LocalTtsActionVariables {
+  readonly cancelSeq?: number;
   readonly computerId: string | undefined;
   readonly deleteSeq?: number;
   readonly request: TeamHubLocalTtsActionRequest;
@@ -126,6 +128,7 @@ function useLocalTtsLibrary({
     readonly tenantId: string;
   } | null>(null);
   const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
+  const cancelLock = useScopedActionLock(tenantId, computerId);
 
   useEffect(
     () => () => {
@@ -323,10 +326,17 @@ function useLocalTtsLibrary({
     onSettled: (
       _data,
       _error,
-      { computerId: targetComputerId, deleteSeq, request, requestTenantId },
+      {
+        cancelSeq,
+        computerId: targetComputerId,
+        deleteSeq,
+        request,
+        requestTenantId,
+      },
       context,
     ) => {
       deleteLock.releaseDelete(deleteSeq);
+      cancelLock.release(cancelSeq, request.model_id ?? "");
       const actionTenantId = requestTenantId ?? tenantId;
       if (targetComputerId && request.model_id) {
         actionState.clearPending(
@@ -358,13 +368,23 @@ function useLocalTtsLibrary({
   }
 
   function handleCancel(model: TeamHubLocalTtsModel) {
-    actionMutation.mutate({
-      computerId,
-      request: {
-        action: "cancel",
-        model_id: model.id,
-      },
-    });
+    if (!computerId) return;
+    const token = cancelLock.tryAcquire(tenantId, computerId, model.id);
+    if (!token) return;
+    try {
+      actionMutation.mutate({
+        cancelSeq: token.seq,
+        computerId: token.computerId,
+        request: {
+          action: "cancel",
+          model_id: model.id,
+        },
+        requestTenantId: token.tenantId,
+      });
+    } catch (error) {
+      cancelLock.release(token.seq, model.id);
+      throw error;
+    }
   }
 
   function handleConfirmDelete() {
@@ -663,7 +683,7 @@ export function VoiceTtsSection({
             playback.status !== "idle"
               ? playback.status === "synthesizing"
                 ? t(m.ttsPreviewLoading)
-                : playback.device
+                : typeof playback.device === "string" && playback.device
                   ? t(m.ttsPreviewPlayingDevice, {
                       device: playback.device.toUpperCase(),
                     })

@@ -97,15 +97,23 @@ export interface UnifiedMultimodalBudget {
   readonly videoPreset: MultimodalPresetBudget;
 }
 
+function objectEntries<T>(entries: readonly T[] | null | undefined): T[] {
+  return Array.isArray(entries)
+    ? entries.filter(
+        (entry): entry is T =>
+          entry !== null && typeof entry === "object" && !Array.isArray(entry),
+      )
+    : [];
+}
+
 /** Returns true when a Computer exposes a unified memory pool or MLX/oMLX runtime. */
 export function hasUnifiedMultimodalHost(view: LocalModelsView): boolean {
   if (!view?.available) return false;
-  const pools = Array.isArray(view.pools) ? view.pools : [];
-  const models = Array.isArray(view.models) ? view.models : [];
-  const hasUnifiedPool = pools.some((pool) => pool?.kind === "unified");
+  const pools = objectEntries(view.pools);
+  const models = objectEntries(view.models);
+  const hasUnifiedPool = pools.some((pool) => pool.kind === "unified");
   const hasMlxModel = models.some(
-    (entry) =>
-      entry?.model?.engine === "omlx" || entry?.model?.engine === "mlx",
+    (entry) => entry.model?.engine === "omlx" || entry.model?.engine === "mlx",
   );
   return hasUnifiedPool || hasMlxModel;
 }
@@ -176,9 +184,9 @@ export function computeUnifiedMultimodalBudget(
     return null;
   }
 
-  const pools = Array.isArray(view.pools) ? view.pools : [];
-  const models = Array.isArray(view.models) ? view.models : [];
-  const unifiedPool = pools.find((pool) => pool?.kind === "unified");
+  const pools = objectEntries(view.pools);
+  const models = objectEntries(view.models);
+  const unifiedPool = pools.find((pool) => pool.kind === "unified");
   const liveConnected = Boolean(liveStatus?.online && liveStatus?.available);
   const liveArbiter = liveConnected ? liveStatus?.arbiter : undefined;
   const liveImage = liveConnected ? liveStatus?.image : undefined;
@@ -193,15 +201,18 @@ export function computeUnifiedMultimodalBudget(
   const enginesById: Partial<
     Record<LocalMultimodalEngineView["id"], LocalMultimodalEngineView>
   > = {};
-  if (liveConnected && Array.isArray(liveStatus?.engines)) {
-    for (const eng of liveStatus.engines) {
-      enginesById[eng.id] = eng;
+  if (liveConnected) {
+    for (const eng of objectEntries(liveStatus?.engines)) {
+      if (typeof eng.id === "string" && eng.id.length > 0) {
+        enginesById[eng.id] = eng;
+      }
     }
   }
   const modelsById: Record<string, LocalMultimodalModelView> = {};
   const retrievalModels: LocalMultimodalModelView[] = [];
-  if (liveConnected && Array.isArray(liveStatus?.models)) {
-    for (const mdl of liveStatus.models) {
+  if (liveConnected) {
+    for (const mdl of objectEntries(liveStatus?.models)) {
+      if (typeof mdl.id !== "string" || mdl.id.length === 0) continue;
       modelsById[mdl.id] = mdl;
       if (mdl.modality === "retrieval" && mdl.engine === "omlx") {
         retrievalModels.push(mdl);
@@ -223,9 +234,7 @@ export function computeUnifiedMultimodalBudget(
       : deriveSafeCeilingBytes(totalBytes, poolTotalBytes);
   const hostReserveBytes = Math.max(0, totalBytes - safeCeilingBytes);
 
-  const poolHolders = Array.isArray(unifiedPool?.holders)
-    ? unifiedPool.holders
-    : [];
+  const poolHolders = objectEntries(unifiedPool?.holders);
 
   const retrievalFootprint = resolvePinnedRetrievalFootprint({
     defaultReserveBytes: PINNED_RETRIEVAL_BYTES,
@@ -263,12 +272,22 @@ export function computeUnifiedMultimodalBudget(
   );
   const loadedLlmBytesFromPool = poolHolders
     .filter((holder) => holder.kind === "model")
-    .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
+    .reduce(
+      (sum, holder) =>
+        sum +
+        (typeof holder.bytes === "number" && Number.isFinite(holder.bytes)
+          ? Math.max(0, holder.bytes)
+          : 0),
+      0,
+    );
   const snapshotLlmBytes =
     loadedLlmBytesFromModels > 0
       ? loadedLlmBytesFromModels
       : loadedLlmBytesFromPool;
-  const yieldedToModality = liveArbiter?.yielded_to_modality?.trim() || null;
+  const yieldedToModality =
+    typeof liveArbiter?.yielded_to_modality === "string"
+      ? liveArbiter.yielded_to_modality.trim() || null
+      : null;
   const yieldedModels = Array.isArray(liveArbiter?.yielded_models)
     ? liveArbiter.yielded_models
     : [];
@@ -315,7 +334,10 @@ export function computeUnifiedMultimodalBudget(
   // Prevent MLX Audio double counting when an active audio arbiter lease
   // overlaps with the dedicated audio resident memory bucket.
   const activeLeaseIsAudio =
-    (liveArbiter?.active_modality ?? "").toLowerCase() === "audio";
+    (typeof liveArbiter?.active_modality === "string"
+      ? liveArbiter.active_modality
+      : ""
+    ).toLowerCase() === "audio";
   const audioResidentBytes = activeLeaseIsAudio
     ? Math.max(rawAudioResidentBytes, rawActiveMultimodalBytes)
     : rawAudioResidentBytes;

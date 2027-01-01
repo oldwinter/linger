@@ -35,6 +35,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import {
   clearScopedErrorEntry,
@@ -103,6 +104,7 @@ export interface VoiceLocalModelsSectionProps {
 }
 
 interface LocalSpeechActionVariables {
+  cancelSeq?: number;
   computerId: string;
   deleteSeq?: number;
   request: TeamHubLocalSpeechActionRequest;
@@ -117,6 +119,8 @@ interface LocalSpeechActionContext {
 interface UseLocalSpeechModelVariables {
   computerId: string;
   model: TeamHubLocalSpeechModel;
+  requestTenantId?: string;
+  useSeq?: number;
 }
 
 interface UseLocalSpeechModelContext {
@@ -157,6 +161,8 @@ export function VoiceLocalModelsSection({
     if (deleteTarget !== null) setDeleteTarget(null);
   }
   const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
+  const cancelLock = useScopedActionLock(tenantId, computerId);
+  const useLock = useScopedActionLock(tenantId, computerId);
   const [refreshingByComputer, setRefreshingByComputer] = useState<
     Record<string, number>
   >({});
@@ -386,10 +392,17 @@ export function VoiceLocalModelsSection({
     onSettled: (
       _accepted,
       _error,
-      { computerId: targetComputerId, deleteSeq, request, requestTenantId },
+      {
+        cancelSeq,
+        computerId: targetComputerId,
+        deleteSeq,
+        request,
+        requestTenantId,
+      },
       context,
     ) => {
       deleteLock.releaseDelete(deleteSeq);
+      cancelLock.release(cancelSeq, request.model_id ?? "");
       const actionTenantId = requestTenantId ?? tenantId;
       if (request.model_id) {
         actionState.clearPending(
@@ -414,11 +427,15 @@ export function VoiceLocalModelsSection({
     UseLocalSpeechModelVariables,
     UseLocalSpeechModelContext
   >({
-    mutationFn: async ({ computerId: targetComputerId, model }) => {
+    mutationFn: async ({
+      computerId: targetComputerId,
+      model,
+      requestTenantId,
+    }) => {
       if (!targetComputerId) throw new Error("No computer selected");
       return activateLocalSpeechModel(
         client,
-        tenantId,
+        requestTenantId ?? tenantId,
         targetComputerId,
         model.id,
         queryClient,
@@ -443,16 +460,18 @@ export function VoiceLocalModelsSection({
     onSettled: (
       _accepted,
       _error,
-      { computerId: targetComputerId, model },
+      { computerId: targetComputerId, model, requestTenantId, useSeq },
       context,
     ) => {
+      useLock.release(useSeq);
+      const actionTenantId = requestTenantId ?? tenantId;
       actionState.clearPending(targetComputerId, model.id, context?.seq);
       void queryClient.invalidateQueries({
-        queryKey: voiceSettingsQueryKey(tenantId),
+        queryKey: voiceSettingsQueryKey(actionTenantId),
       });
       if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, targetComputerId),
+          queryKey: localSpeechQueryKey(actionTenantId, targetComputerId),
         });
       }
     },
@@ -513,15 +532,36 @@ export function VoiceLocalModelsSection({
 
   function handleCancel(model: TeamHubLocalSpeechModel) {
     if (!computerId) return;
-    actionMutation.mutate({
-      computerId,
-      request: { action: "cancel", model_id: model.id },
-    });
+    const token = cancelLock.tryAcquire(tenantId, computerId, model.id);
+    if (!token) return;
+    try {
+      actionMutation.mutate({
+        cancelSeq: token.seq,
+        computerId: token.computerId,
+        request: { action: "cancel", model_id: model.id },
+        requestTenantId: token.tenantId,
+      });
+    } catch (error) {
+      cancelLock.release(token.seq, model.id);
+      throw error;
+    }
   }
 
   function handleUse(model: TeamHubLocalSpeechModel) {
     if (!computerId) return;
-    useModelMutation.mutate({ computerId, model });
+    const token = useLock.tryAcquire(tenantId, computerId);
+    if (!token) return;
+    try {
+      useModelMutation.mutate({
+        computerId: token.computerId,
+        model,
+        requestTenantId: token.tenantId,
+        useSeq: token.seq,
+      });
+    } catch (error) {
+      useLock.release(token.seq);
+      throw error;
+    }
   }
 
   function handleRetryLoad(model: TeamHubLocalSpeechModel) {
