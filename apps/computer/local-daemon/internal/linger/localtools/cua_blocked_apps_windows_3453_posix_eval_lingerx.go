@@ -238,33 +238,8 @@ func extractPosixHereDocMarkerWithFlags(argv []string, quoted []bool, flags []ui
 }
 
 func skipLeadingPosixRedirs(argv []string) []string {
-	idx := 0
-	for idx < len(argv) {
-		tok := argv[idx]
-		if attached, matched := cutPosixHereStringToken(tok); matched {
-			idx++
-			if attached == "" && idx < len(argv) {
-				idx++
-			}
-			continue
-		}
-		if isPosixHereDocToken(tok) {
-			idx++
-			if idx < len(argv) {
-				idx++
-			}
-			continue
-		}
-		if isPosixInputRedirToken(tok) {
-			idx++
-			if (tok == "<" || strings.HasSuffix(tok, "<")) && idx < len(argv) {
-				idx++
-			}
-			continue
-		}
-		break
-	}
-	return argv[idx:]
+	out, _ := skipLeadingPosixRedirsAll(argv, nil)
+	return out
 }
 
 func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
@@ -287,11 +262,24 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		rawText string
 		flags   uint8
 	}
+	type posixSubshellSnapshot struct {
+		vars        map[string]string
+		homeMutated bool
+		ifsTainted  bool
+	}
 	vars := make(map[string]string)
 	var namerefs map[string]string
+	var activeEnvVars map[string]string
+	var aliases map[string]string
+	var shadowedCmds map[string]bool
+	var subshellStack []posixSubshellSnapshot
 	homeMutated := false
+	ifsTainted := false
 	prevPipedOut := false
 	condDepth := 0
+	caseDepth := 0
+	funcBraceDepth := 0
+	subshellDepth := 0
 	var (
 		seenStaticSeg map[posixSegDedupKey]struct{}
 		seenVarSeg    map[posixSegDedupKey]struct{}
@@ -303,12 +291,26 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		seenVarSeg = make(map[posixSegDedupKey]struct{}, capHint)
 		seenPlainExe = make(map[string]struct{}, 16)
 	}
+	recordTrackedEnvVar := func(name, val string) {
+		if isHighRiskPosixRuntimeEnvVar(name) || strings.HasPrefix(name, "GIT_") || isPosixFDOrStdinDevicePath(val) {
+			if activeEnvVars == nil {
+				activeEnvVars = make(map[string]string, 4)
+			}
+			activeEnvVars[name] = val
+		}
+	}
 	taintVar := func(name string) {
 		cur := name
 		for hops := 0; hops < 8 && cur != ""; hops++ {
 			delete(vars, cur)
 			if cur == "HOME" {
 				homeMutated = true
+			}
+			if cur == "IFS" {
+				ifsTainted = true
+			}
+			if isHighRiskPosixRuntimeEnvVar(cur) || strings.HasPrefix(cur, "GIT_") {
+				recordTrackedEnvVar(cur, "$"+cur)
 			}
 			if namerefs == nil {
 				break
@@ -325,17 +327,56 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			clear(namerefs)
 		}
 		homeMutated = true
+		ifsTainted = true
 		if seenVarSeg != nil {
 			clear(seenVarSeg)
 		}
 	}
+	cloneVarsMap := func(src map[string]string) map[string]string {
+		dst := make(map[string]string, len(src))
+		for k, v := range src {
+			dst[k] = v
+		}
+		return dst
+	}
 
-	for _, seg := range segs {
+	processSeg := func(seg posixShellSegment) {
 		curPrevPipedOut := prevPipedOut
 		prevPipedOut = seg.pipedOut
 		segHasDollar := strings.ContainsRune(seg.rawText, '$')
+
+		var subOpens, subCloses int
+		if strings.ContainsAny(seg.rawText, "()") {
+			subOpens, subCloses = countPosixSubshellParenDelta(seg.rawText, caseDepth > 0)
+			for range subOpens {
+				subshellStack = append(subshellStack, posixSubshellSnapshot{
+					vars:        cloneVarsMap(vars),
+					homeMutated: homeMutated,
+					ifsTainted:  ifsTainted,
+				})
+				subshellDepth++
+			}
+		}
+		defer func() {
+			for range subCloses {
+				if subshellDepth > 0 {
+					subshellDepth--
+				}
+				if len(subshellStack) > 0 {
+					snap := subshellStack[len(subshellStack)-1]
+					subshellStack = subshellStack[:len(subshellStack)-1]
+					vars = snap.vars
+					homeMutated = snap.homeMutated
+					ifsTainted = snap.ifsTainted
+					if seenVarSeg != nil {
+						clear(seenVarSeg)
+					}
+				}
+			}
+		}()
+
 		var dedupKey posixSegDedupKey
-		if seenStaticSeg != nil && seg.rawText != "" && condDepth == 0 {
+		if seenStaticSeg != nil && seg.rawText != "" && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
 			var flags uint8
 			if curPrevPipedOut {
 				flags |= 1
@@ -349,13 +390,16 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			if seg.conditional {
 				flags |= 8
 			}
+			if seg.backgrounded {
+				flags |= 16
+			}
 			dedupKey = posixSegDedupKey{rawText: seg.rawText, flags: flags}
 			if !segHasDollar {
 				if _, dup := seenStaticSeg[dedupKey]; dup {
-					continue
+					return
 				}
 			} else if _, dup := seenVarSeg[dedupKey]; dup {
-				continue
+				return
 			}
 		}
 		if segHasDollar {
@@ -363,141 +407,211 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				taintVar(assignVar)
 			}
 		}
+		if funcBraceDepth > 0 && len(seg.argv) > 0 && strings.TrimSpace(seg.argv[len(seg.argv)-1]) == "}" {
+			funcBraceDepth--
+		}
 		hadSubshellGroup := len(seg.argv) > 0 && (seg.argv[0] == "(" || strings.HasPrefix(seg.argv[0], "("))
 		groupArgv, groupQuoted, groupFlags := stripPosixGroupingTokensWithFlags(seg.argv, seg.quoted, seg.tokFlags)
 		if len(groupArgv) == 0 {
-			continue
+			return
 		}
 		// Track multi-statement control-flow block nesting (`if`/`case`/`while`/
 		// `until`/`for` ... `fi`/`esac`/`done`) so later statements inside a
 		// conditional branch cannot overwrite outer static bindings.
 		switch groupArgv[0] {
-		case "if", "case", "while", "until", "for":
+		case "if", "while", "until", "for":
 			condDepth++
-		case "fi", "esac", "done":
+		case "case":
+			condDepth++
+			caseDepth++
+		case "fi", "done":
 			if condDepth > 0 {
 				condDepth--
 			}
+		case "esac":
+			if condDepth > 0 {
+				condDepth--
+			}
+			if caseDepth > 0 {
+				caseDepth--
+			}
 		}
+		if caseDepth > 0 {
+			var stillInCase bool
+			groupArgv, groupQuoted, groupFlags, stillInCase = stripPosixCaseBranchPrefix(groupArgv, groupQuoted, groupFlags, true)
+			if !stillInCase && caseDepth > 0 {
+				caseDepth--
+				if condDepth > 0 {
+					condDepth--
+				}
+			}
+			if len(groupArgv) == 0 {
+				return
+			}
+		}
+		inIsolatedSubshell := seg.pipedOut || seg.backgrounded
 		// Zero-allocation fast path for simple single-token `VAR=VAL` assignments
 		// (e.g. `a=42; echo hi | ...`) without clearing static segment dedup.
-		if len(groupArgv) == 1 && !seg.unsafe && !seg.conditional && condDepth == 0 && !hadSubshellGroup && isPosixEnvAssignment(groupArgv[0]) {
+		if len(groupArgv) == 1 && !seg.unsafe && !seg.conditional && !inIsolatedSubshell && !curPrevPipedOut && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && !hadSubshellGroup && isPosixEnvAssignment(groupArgv[0]) {
 			if name, val, ok := extractPosixAssignmentBinding(groupArgv[0]); ok {
 				if name == "HOME" {
 					homeMutated = true
 				}
+				recordTrackedEnvVar(name, val)
 				if strings.ContainsAny(val, "$`") || (namerefs != nil && namerefs[name] != "") {
 					taintVar(name)
 				} else {
 					vars[name] = val
+					if name == "IFS" {
+						ifsTainted = false
+					}
 					if seenVarSeg != nil {
 						clear(seenVarSeg)
 					}
 				}
-				continue
+				return
 			}
 		}
 		ctrlArgv, ctrlFlags, ctrlInfo := stripPosixVarControlPrefixes(groupArgv, groupFlags)
-		isConditional := seg.conditional || ctrlInfo.wasConditional || condDepth > 0 || hadSubshellGroup
+		if ctrlInfo.definedFunc != "" {
+			if shadowedCmds == nil {
+				shadowedCmds = make(map[string]bool, 4)
+			}
+			shadowedCmds[ctrlInfo.definedFunc] = true
+			if ctrlInfo.openedFuncBody && !strings.ContainsRune(seg.rawText, '}') {
+				funcBraceDepth++
+			}
+		}
+		isConditional := seg.conditional || ctrlInfo.wasConditional || condDepth > 0 || caseDepth > 0 || funcBraceDepth > 0 || curPrevPipedOut
 		for _, loopVar := range ctrlInfo.forLoopVars {
 			taintVar(loopVar)
 		}
 		if len(ctrlArgv) == 0 {
-			continue
+			return
 		}
 		var ctrlQuoted []bool
 		if len(groupQuoted) == len(groupArgv) {
 			ctrlQuoted = groupQuoted[len(groupArgv)-len(ctrlArgv):]
 		}
+		// Extract here-strings & here-docs first, then strip non-here redirections
+		// while preserving input-redir and FD-device awareness.
+		var (
+			hereStrings   []string
+			hasHereDoc    bool
+			hadInputRedir = ctrlInfo.hadInputRedir
+			hadFDTarget   = ctrlInfo.hadFDTarget
+		)
+		if strings.Contains(seg.rawText, "<<") {
+			ctrlArgv, ctrlQuoted, ctrlFlags, hereStrings = extractPosixHereStringsWithFlags(ctrlArgv, ctrlQuoted, ctrlFlags)
+			ctrlArgv, ctrlQuoted, ctrlFlags, hasHereDoc = extractPosixHereDocMarkerWithFlags(ctrlArgv, ctrlQuoted, ctrlFlags)
+		}
+		if strings.ContainsAny(seg.rawText, "<>") {
+			rRes := stripPosixNonHereRedirections(ctrlArgv, ctrlQuoted, ctrlFlags)
+			ctrlArgv, ctrlQuoted, ctrlFlags = rRes.argv, rRes.quoted, rRes.flags
+			hadInputRedir = hadInputRedir || rRes.hadInputRedir
+			hadFDTarget = hadFDTarget || rRes.hadFDTarget
+		}
+		if len(ctrlArgv) == 0 {
+			return
+		}
 		if declTainted, newRefs, taintAll, mutHome, handled := extractPosixDeclareSpecialMutations(ctrlArgv); handled {
 			if mutHome {
 				homeMutated = true
 			}
-			if taintAll {
-				taintAllVars()
-			} else {
-				if len(newRefs) > 0 {
-					if namerefs == nil {
-						namerefs = make(map[string]string, len(newRefs))
+			if !inIsolatedSubshell {
+				if taintAll {
+					taintAllVars()
+				} else {
+					if len(newRefs) > 0 {
+						if namerefs == nil {
+							namerefs = make(map[string]string, len(newRefs))
+						}
+						for r, target := range newRefs {
+							namerefs[r] = target
+						}
 					}
-					for r, target := range newRefs {
-						namerefs[r] = target
+					for _, k := range declTainted {
+						taintVar(k)
 					}
-				}
-				for _, k := range declTainted {
-					taintVar(k)
 				}
 			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
-			continue
+			return
 		}
-		if tainted, appends, mutHome, isMutOnly := extractPosixVarMutations(skipLeadingPosixRedirs(ctrlArgv)); isMutOnly {
+		if tainted, appends, mutHome, isMutOnly := extractPosixVarMutations(ctrlArgv); isMutOnly {
 			if mutHome {
 				homeMutated = true
 			}
-			for _, k := range tainted {
-				taintVar(k)
-			}
-			for k, v := range appends {
-				if isConditional || (namerefs != nil && namerefs[k] != "") {
-					taintVar(k)
-					continue
-				}
-				subV, _ := substitutePosixVarsInToken(v, vars)
-				if prev, exists := vars[k]; exists && !strings.ContainsAny(subV, "$`") {
-					vars[k] = prev + subV
-				} else {
+			if !inIsolatedSubshell {
+				for _, k := range tainted {
 					taintVar(k)
 				}
-			}
-			if seenVarSeg != nil {
-				clear(seenVarSeg)
+				for k, v := range appends {
+					if isConditional || (namerefs != nil && namerefs[k] != "") {
+						taintVar(k)
+						continue
+					}
+					subV, _ := substitutePosixVarsInToken(v, vars)
+					if prev, exists := vars[k]; exists && !strings.ContainsAny(subV, "$`") {
+						vars[k] = prev + subV
+						recordTrackedEnvVar(k, vars[k])
+					} else {
+						taintVar(k)
+					}
+				}
+				if seenVarSeg != nil {
+					clear(seenVarSeg)
+				}
 			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
-			continue
+			return
 		}
-		segArgv, segFlags, _ := substitutePosixSegmentVarsWithFlags(ctrlArgv, ctrlQuoted, ctrlFlags, vars)
-		var (
-			hereStrings []string
-			hasHereDoc  bool
-		)
-		if strings.Contains(seg.rawText, "<<") {
-			segArgv, ctrlQuoted, segFlags, hereStrings = extractPosixHereStringsWithFlags(segArgv, ctrlQuoted, segFlags)
-			segArgv, _, segFlags, hasHereDoc = extractPosixHereDocMarkerWithFlags(segArgv, ctrlQuoted, segFlags)
-		}
+		ifsVal, hasCustomIFS := vars["IFS"]
+		segArgv, segFlags, varExpanded := substitutePosixSegmentVarsWithIFS(ctrlArgv, ctrlQuoted, ctrlFlags, vars, ifsVal, hasCustomIFS)
 		if len(segArgv) == 0 {
-			continue
+			return
 		}
 		if bindings, mutHome, isBindingOnly := extractPosixSegmentVarBindings(segArgv); isBindingOnly {
 			if mutHome {
 				homeMutated = true
 			}
-			for k, v := range bindings {
-				if isConditional || strings.HasPrefix(v, "(") || strings.ContainsAny(v, "$`") || (namerefs != nil && namerefs[k] != "") {
-					taintVar(k)
-				} else {
-					vars[k] = v
-					if k == "HOME" {
-						homeMutated = true
+			if !inIsolatedSubshell {
+				for k, v := range bindings {
+					recordTrackedEnvVar(k, v)
+					if isConditional || strings.HasPrefix(v, "(") || strings.ContainsAny(v, "$`") || (namerefs != nil && namerefs[k] != "") {
+						taintVar(k)
+					} else {
+						vars[k] = v
+						if k == "HOME" {
+							homeMutated = true
+						}
+						if k == "IFS" {
+							ifsTainted = false
+						}
 					}
 				}
-			}
-			if seenVarSeg != nil {
-				clear(seenVarSeg)
+				if seenVarSeg != nil {
+					clear(seenVarSeg)
+				}
 			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
-			continue
+			return
 		}
 		// Record inline leading `VAR=VAL` bindings for this segment as well.
 		segVars := vars
 		segHomeMutated := homeMutated
+		segIFSTainted := ifsTainted
 		hasInlineBind := false
+		var segEnvBindings []posixEnvBinding
+		for k, v := range activeEnvVars {
+			segEnvBindings = append(segEnvBindings, posixEnvBinding{name: k, val: v})
+		}
 		for _, tok := range segArgv {
 			if name, val, ok := extractPosixAssignmentBinding(tok); ok {
 				if !hasInlineBind {
@@ -508,22 +622,99 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 					hasInlineBind = true
 				}
 				segVars[name] = val
+				segEnvBindings = append(segEnvBindings, posixEnvBinding{name: name, val: val})
 				if name == "HOME" {
 					segHomeMutated = true
+				}
+				if name == "IFS" {
+					segIFSTainted = strings.ContainsAny(val, "$`")
 				}
 			} else {
 				break
 			}
 		}
+		// Collect any env-passed `VAR=VAL` bindings before stripPosixEnvAndPrefixesWithFlags
+		// discards them during `env` unwrapping.
+		for idxScan := 0; idxScan < len(segArgv); idxScan++ {
+			if isPosixEnvAssignment(segArgv[idxScan]) {
+				continue
+			}
+			if normalizeWindowsLauncherBase(segArgv[idxScan]) == "env" {
+				_, envPairs, _ := expandPosixEnvArgsWithBindings(segArgv[idxScan+1:])
+				segEnvBindings = append(segEnvBindings, envPairs...)
+			}
+			break
+		}
 		argv, argvFlags := stripPosixEnvAndPrefixesWithFlags(segArgv, segFlags)
 		if hasInlineBind && len(argv) > 0 {
-			argv, argvFlags, _ = substitutePosixSegmentVarsWithFlags(argv, nil, argvFlags, segVars)
+			inlineIFS, hasInlineIFS := segVars["IFS"]
+			var inlineExpanded bool
+			argv, argvFlags, inlineExpanded = substitutePosixSegmentVarsWithIFS(argv, nil, argvFlags, segVars, inlineIFS, hasInlineIFS)
+			varExpanded = varExpanded || inlineExpanded
 		}
 		if len(argv) == 0 {
+			if len(segEnvBindings) > 0 {
+				envCands, _ := inspectPosixRuntimeEnvBindings(segEnvBindings, "", depth, allowTailFallback)
+				out = append(out, envCands...)
+			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
-			continue
+			return
+		}
+		// Handle `alias` / `unalias` / `trap` shell builtins.
+		if argv[0] == "alias" {
+			if aliases == nil {
+				aliases = make(map[string]string, 4)
+			}
+			out = append(out, analyzePosixAliasCommand(argv, aliases, depth, allowTailFallback)...)
+			return
+		}
+		if argv[0] == "unalias" && aliases != nil {
+			for _, a := range argv[1:] {
+				if a == "-a" {
+					clear(aliases)
+				} else {
+					delete(aliases, a)
+				}
+			}
+			return
+		}
+		if argv[0] == "trap" {
+			trapCands, trapTainted, trapTaintAll := analyzePosixTrapCommand(argv, depth, allowTailFallback)
+			out = append(out, trapCands...)
+			if trapTaintAll {
+				taintAllVars()
+			} else {
+				for _, tv := range trapTainted {
+					taintVar(tv)
+				}
+			}
+			return
+		}
+		// Expand defined alias on command head if present.
+		if aliases != nil {
+			if aliasVal, hasAlias := aliases[argv[0]]; hasAlias {
+				if trimmedAlias := strings.TrimSpace(aliasVal); trimmedAlias != "" {
+					expandedLine := trimmedAlias
+					if len(argv) > 1 {
+						expandedLine += " " + strings.Join(argv[1:], " ")
+					}
+					if aliasCands, ok := analyzePosixShellCommandStringWithFallback(expandedLine, depth+1, allowTailFallback); ok {
+						out = append(out, aliasCands...)
+					} else {
+						out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(expandedLine, true, 0, allowTailFallback)...)
+					}
+					return
+				}
+			}
+		}
+		// Inspect inline, `env`-passed, and active high-risk/GIT_* env bindings.
+		envHasFD := false
+		if len(segEnvBindings) > 0 {
+			var envCands []*permission.Desktop
+			envCands, envHasFD = inspectPosixRuntimeEnvBindings(segEnvBindings, argv[0], depth, allowTailFallback)
+			out = append(out, envCands...)
 		}
 		if strings.EqualFold(argv[0], "eval") && len(argv) > 1 {
 			taintAllVars()
@@ -536,7 +727,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			} else {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(evalStr, true, 0, allowTailFallback)...)
 			}
-			continue
+			return
 		}
 		if argv[0] == "source" || argv[0] == "." {
 			taintAllVars()
@@ -547,20 +738,22 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				seenVarSeg[dedupKey] = struct{}{}
 			}
 		}
+		isShadowedPrint := (shadowedCmds != nil && shadowedCmds[argv[0]]) || (aliases != nil && aliases[argv[0]] != "")
 		// Fast path for benign `echo`/`printf` print segments (including piped
 		// output; downstream shells/interpreters/xargs enforce stdin gates).
-		if !seg.unsafe && !segHomeMutated && !segHasDollar && len(hereStrings) == 0 && !hasHereDoc && isPosixFastBenignPrintCmd(argv[0]) {
-			continue
+		if !isShadowedPrint && !seg.unsafe && !segHomeMutated && !segHasDollar && len(hereStrings) == 0 && !hasHereDoc && !envHasFD && isPosixFastBenignPrintCmd(argv[0]) {
+			return
 		}
 		if isPosixXargsCommand(argv[0]) {
 			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0 || hasHereDoc, depth, allowTailFallback)...)
-			continue
+			return
 		}
-		if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0); len(srcCands) > 0 {
+		if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir); len(srcCands) > 0 {
 			out = append(out, srcCands...)
 		}
 		if len(hereStrings) > 0 {
-			out = append(out, analyzePosixHereStringsForCommand(argv, hereStrings, segHomeMutated, depth, allowTailFallback)...)
+			forceFD := envHasFD || hadFDTarget || (isPosixExecConsumerCommand(argv[0]) && anyArgHasNonZeroFDDevicePath(argv[1:]))
+			out = append(out, analyzePosixHereStringsForCommandWithForce(argv, hereStrings, segHomeMutated, forceFD, depth, allowTailFallback)...)
 		}
 		if curPrevPipedOut && isPosixStdinReadingShell(argv) {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX piped shell stdin execution"))
@@ -572,9 +765,10 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		exeHasDollar := strings.ContainsRune(argv[0], '$') && (len(argvFlags) == 0 || headFlags&posixTokSingleQuotedOnly == 0)
 		exeHasBrace := tokenHasBraceExpansionSyntax(argv[0]) && (len(argvFlags) == 0 || headFlags&posixTokUnquotedBrace != 0)
 		exeHasGlob := tokenHasPosixCommandGlob(argv[0]) && (len(argvFlags) == 0 || headFlags&(posixTokUnquotedGlob|posixTokFromUnquotedVar) != 0)
-		exeUnsafe := seg.unsafe || exeHasDollar || exeHasBrace || exeHasGlob || (segHomeMutated && segHasDollar)
-		if !exeUnsafe && isPosixFastBenignPrintCmd(argv[0]) {
-			continue
+		exeFromTaintedIFS := segIFSTainted && varExpanded && (len(argvFlags) == 0 || headFlags&posixTokFromUnquotedVar != 0)
+		exeUnsafe := seg.unsafe || exeHasDollar || exeHasBrace || exeHasGlob || exeFromTaintedIFS || (segHomeMutated && segHasDollar)
+		if !isShadowedPrint && !exeUnsafe && isPosixFastBenignPrintCmd(argv[0]) {
+			return
 		}
 		if exeHasDollar {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX shell variable target"))
@@ -584,6 +778,9 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		if exeHasGlob {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX glob command target"))
+		}
+		if exeFromTaintedIFS {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX IFS word-split command target"))
 		}
 		if windowsStructuredLauncherKindForExe(argv[0]) != winStructuredLauncherNone ||
 			windowsWrapperKindForExe(argv[0]) != winWrapperNone ||
@@ -611,7 +808,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			if exeUnsafe {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
-			continue
+			return
 		}
 		if seenPlainExe != nil && !exeUnsafe {
 			if _, dup := seenPlainExe[argv[0]]; !dup {
@@ -633,6 +830,10 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(arg, false, depth+1, allowTailFallback)...)
 			}
 		}
+	}
+
+	for _, seg := range segs {
+		processSeg(seg)
 	}
 	return out, true
 }

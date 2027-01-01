@@ -537,7 +537,10 @@ func analyzePosixXargsSegment(argv []string, prevPipedOut bool, depth int, allow
 		isPosixScriptInterpreter(targetExe) ||
 		isPosixExternalWrapper(targetExe)
 	if hasInput && isIndirect {
-		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs indirect launcher target"))
+		interpKind := posixScriptInterpreterKindForExe(targetExe)
+		if !xargsHasSafeDataOnlySedOrAwk(interpKind, stripped[1:], replaceStr) {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs indirect launcher target"))
+		}
 	}
 	if subCands, handled := analyzeWindowsCommandInvocationWithFallback(targetExe, stripped[1:], nil, depth+1, allowTailFallback); handled {
 		out = append(out, subCands...)

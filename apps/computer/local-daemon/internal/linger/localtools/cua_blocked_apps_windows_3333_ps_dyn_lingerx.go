@@ -196,6 +196,9 @@ func isPipedPowerShellExecSink(seg windowsShellSegment) (string, bool) {
 			return "piped PowerShell Invoke-Item target", true
 		}
 	}
+	if reason, ok := isPowerShellPipedAliasOrProviderSink(raw, candidates); ok {
+		return reason, true
+	}
 	head, rest := stripPowerShellRawCmdHead(raw)
 	if isPowerShellForEachCmdlet(head) {
 		toks := tokenizePowerShellRawArgs(rest)
@@ -328,11 +331,23 @@ func isPowerShellDangerousCOMProgID(progIDLow string) bool {
 // whether raw PowerShell text references dynamic script, process, type-var
 // static, reflection, or COM execution primitives.
 func hasPowerShellDynamicExecPrimitive(raw string) bool {
-	if !hasNonASCIIByte(raw) && !strings.ContainsAny(raw, ":.-`&") {
+	if hasPowerShellProviderVarAssign(raw) {
+		return true
+	}
+	if !hasNonASCIIByte(raw) && !strings.ContainsAny(raw, ":.-`&[") {
 		return false
 	}
 	s := unescapePowerShellBackticks(normalizePowerShellCommandText(raw))
 	low := asciiLowerString(s)
+	if strings.ContainsRune(s, '[') && strings.Contains(low, "process") {
+		if strings.Contains(low, "processstartinfo") || strings.Contains(low, "[diagnostics.process]") ||
+			strings.Contains(low, "[system.diagnostics.process]") || strings.Contains(low, "[process]") {
+			return true
+		}
+	}
+	if strings.Contains(low, "get-wmiobject") || containsIdentWord(low, "gwmi") {
+		return true
+	}
 	if strings.ContainsRune(s, '(') && strings.ContainsAny(s, "&.") {
 		if hasPowerShellParenCallOp(s) {
 			return true
@@ -780,6 +795,7 @@ func analyzePowerShellDynamicExecPrimitives(raw string, depth int, allowTailFall
 	s := unescapePowerShellBackticks(normalizePowerShellCommandText(raw))
 	low := asciiLowerString(s)
 	dotIdx := indexPowerShellDotMethodCalls(s)
+	parenMatches := computePowerShellParenMatches(s)
 	var out []*permission.Desktop
 	handled := false
 
@@ -787,11 +803,15 @@ func analyzePowerShellDynamicExecPrimitives(raw string, depth int, allowTailFall
 		out = append(out, cands...)
 		handled = true
 	}
+	if cands, ok := analyzePowerShell3562Primitives(s, low, &dotIdx, parenMatches, depth, allowTailFallback); ok {
+		out = append(out, cands...)
+		handled = true
+	}
 	if cands, ok := analyzePowerShellStaticCalls(s, low, &dotIdx, depth, allowTailFallback); ok {
 		out = append(out, cands...)
 		handled = true
 	}
-	if cands, ok := analyzePowerShellDotExecMethodsIndexed(s, low, &dotIdx, depth, allowTailFallback); ok {
+	if cands, ok := analyzePowerShellDotExecMethodsIndexed(s, low, &dotIdx, parenMatches, depth, allowTailFallback); ok {
 		out = append(out, cands...)
 		handled = true
 	}

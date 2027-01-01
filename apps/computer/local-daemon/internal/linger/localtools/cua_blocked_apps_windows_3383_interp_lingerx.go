@@ -287,24 +287,40 @@ func splitTopLevelCommasSimple(s string) []string {
 	return parts
 }
 
-// analyzePosixPerlOpenCall inspects Perl `open(...)` / `open FH, EXPR` calls,
-// decoding escapes (`\x7c` -> `|`) and failing closed on pipe modes, dynamic
-// modes, or single-arg global-var opens while preserving benign static file opens.
-func analyzePosixPerlOpenCall(tail string, depth int, allowTailFallback bool) []*permission.Desktop {
-	trimmed := strings.TrimSpace(tail)
-	if trimmed == "" {
+// analyzePosixPerlOpenCallAt inspects Perl `open(...)` / `open FH, EXPR` at
+// full[argStart:] using precomputed O(N) parenMatches to prevent O(N^2) rescans
+// on thousands of unmatched `open(` tokens.
+func analyzePosixPerlOpenCallAt(full string, argStart int, parenMatches []int, depth int, allowTailFallback bool) []*permission.Desktop {
+	for argStart < len(full) && (full[argStart] == ' ' || full[argStart] == '\t' || full[argStart] == '\r' || full[argStart] == '\n') {
+		argStart++
+	}
+	if argStart >= len(full) {
 		return nil
 	}
-	argsRaw := trimmed
-	if trimmed[0] == '(' {
-		closeIdx := findBalancedParensSimple(trimmed, 0)
-		if closeIdx <= 0 {
+	var argsRaw string
+	if full[argStart] == '(' {
+		var closeIdx int
+		if argStart < len(parenMatches) {
+			closeIdx = parenMatches[argStart]
+		} else {
+			closeIdx = findBalancedParensSimple(full, argStart)
+		}
+		if closeIdx <= argStart {
 			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("unbalanced POSIX perl open() call")}
 		}
-		argsRaw = trimmed[1:closeIdx]
-	} else if semi := strings.IndexAny(trimmed, ";\n}"); semi >= 0 {
-		argsRaw = trimmed[:semi]
+		argsRaw = full[argStart+1 : closeIdx]
+	} else {
+		tail := full[argStart:]
+		if semi := strings.IndexAny(tail, ";\n}"); semi >= 0 {
+			argsRaw = tail[:semi]
+		} else {
+			argsRaw = tail
+		}
 	}
+	return analyzePosixPerlOpenArgsRaw(argsRaw, depth, allowTailFallback)
+}
+
+func analyzePosixPerlOpenArgsRaw(argsRaw string, depth int, allowTailFallback bool) []*permission.Desktop {
 	if strings.ContainsRune(argsRaw, '|') {
 		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX perl piped open() execution")}
 	}

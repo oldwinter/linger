@@ -54,10 +54,14 @@ func stripWindowsLauncherSuffixes(base string) string {
 }
 
 func windowsStructuredLauncherKindForExe(raw string) windowsStructuredLauncherKind {
-	trimmed := foldWindowsInlineDoubleQuotes(unwrapMatchingQuotes(strings.TrimSpace(raw)))
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
 	if trimmed == "" {
 		return winStructuredLauncherNone
 	}
+	if len(trimmed) > 64 && !strings.ContainsAny(trimmed, `\/"'^`+"`"+` \t~`) {
+		return winStructuredLauncherNone
+	}
+	trimmed = foldWindowsInlineDoubleQuotes(trimmed)
 	unescaped := stripWindowsShellEscapes(trimmed)
 	directBase := strings.ToLower(permission.NormalizeWindowsAppPathBase(unescaped))
 	if directBase != "" && !strings.ContainsAny(directBase, " \t") {

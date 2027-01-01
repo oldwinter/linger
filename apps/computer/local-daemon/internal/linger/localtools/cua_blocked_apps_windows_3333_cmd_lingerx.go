@@ -273,7 +273,9 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 			isPosixScriptInterpreter(headExe) ||
 			isPosixExternalWrapper(headExe) ||
 			isPosixGitCommand(headExe) ||
-			isWindowsMshtaLauncher(headExe) {
+			isWindowsMshtaLauncher(headExe) ||
+			isWindowsRundll32Launcher(headExe) ||
+			(dialect == winShellDialectCmd && isWindowsIndirectLauncher(headExe)) {
 			return true
 		}
 	}

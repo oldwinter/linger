@@ -378,7 +378,8 @@ func isTailFallbackLauncherOrWrapperToken(cleaned string) bool {
 		isPosixScriptInterpreter(cleaned) ||
 		isPosixExternalWrapper(cleaned) ||
 		isPosixGitCommand(cleaned) ||
-		isWindowsMshtaLauncher(cleaned)
+		isWindowsMshtaLauncher(cleaned) ||
+		isWindowsRundll32Launcher(cleaned)
 }
 
 func hasRemainingWindowsLauncherOrWrapper(tokens []string) bool {
@@ -403,8 +404,12 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 	var out []*permission.Desktop
 	nonLauncher := make(map[string]struct{}, 16)
 	for i := 0; i < len(tokens); i++ {
-		cleaned := normalizeTailFallbackToken(tokens[i])
-		if cleaned == "" {
+		rawTok := tokens[i]
+		if len(rawTok) > 512 && strings.IndexByte(rawTok, '/') < 0 && strings.IndexByte(rawTok, '\\') < 0 && strings.IndexByte(rawTok, '^') < 0 && strings.IndexByte(rawTok, '`') < 0 {
+			continue
+		}
+		cleaned := normalizeTailFallbackToken(rawTok)
+		if cleaned == "" || (len(cleaned) > 512 && strings.IndexByte(cleaned, '/') < 0 && strings.IndexByte(cleaned, '\\') < 0) {
 			continue
 		}
 		if _, skip := nonLauncher[cleaned]; skip {
@@ -418,13 +423,20 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 		}
 		tail := tokens[i+1:]
 		tailQuoted := quotedAfter(quoted, i+1)
-		nextCleaned := ""
-		if len(tail) >= 1 {
-			nextCleaned = normalizeTailFallbackToken(tail[0])
+		nextCleanedReady := false
+		nextCleanedVal := ""
+		getNextCleaned := func() string {
+			if !nextCleanedReady {
+				nextCleanedReady = true
+				if len(tail) >= 1 {
+					nextCleanedVal = normalizeTailFallbackToken(tail[0])
+				}
+			}
+			return nextCleanedVal
 		}
 
 		if normalizeWindowsLauncherBase(cleaned) == "forfiles" {
-			if nextCleaned != "" && normalizeWindowsLauncherBase(nextCleaned) == "forfiles" {
+			if nc := getNextCleaned(); nc != "" && normalizeWindowsLauncherBase(nc) == "forfiles" {
 				continue
 			}
 			*budget--
@@ -432,7 +444,7 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 			continue
 		}
 		if isPosixScriptInterpreter(cleaned) {
-			if nextCleaned != "" && posixScriptInterpreterKindForExe(nextCleaned) == posixScriptInterpreterKindForExe(cleaned) {
+			if nc := getNextCleaned(); nc != "" && posixScriptInterpreterKindForExe(nc) == posixScriptInterpreterKindForExe(cleaned) {
 				continue
 			}
 			*budget--
@@ -442,7 +454,7 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 			continue
 		}
 		if isPosixExternalWrapper(cleaned) {
-			if nextCleaned != "" && posixExternalWrapperKindForExe(nextCleaned) == posixExternalWrapperKindForExe(cleaned) {
+			if nc := getNextCleaned(); nc != "" && posixExternalWrapperKindForExe(nc) == posixExternalWrapperKindForExe(cleaned) {
 				continue
 			}
 			*budget--
@@ -465,10 +477,17 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 			}
 			continue
 		}
+		if isWindowsRundll32Launcher(cleaned) {
+			*budget--
+			if cands, ok := analyzeWindowsRundll32ArgsWithFallback(tail, 0, false); ok {
+				out = append(out, cands...)
+			}
+			continue
+		}
 		if kind := windowsStructuredLauncherKindForExe(cleaned); kind != winStructuredLauncherNone {
 			// Skip adjacent identical structured launcher tokens (e.g. 65x `tar`)
 			// in O(1) without burning inspection budget.
-			if nextCleaned != "" && windowsStructuredLauncherKindForExe(nextCleaned) == kind {
+			if nc := getNextCleaned(); nc != "" && windowsStructuredLauncherKindForExe(nc) == kind {
 				continue
 			}
 			*budget--
@@ -492,11 +511,11 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 		// Skip adjacent redundant flat `start start ...` wrappers BEFORE checking
 		// Start-Process (since `start` is also a PowerShell Start-Process alias),
 		// so repeated `start` tokens scan in strictly O(N) linear time.
-		if isWindowsStartWrapper(cleaned) && nextCleaned != "" && isWindowsStartWrapper(nextCleaned) {
+		if isWindowsStartWrapper(cleaned) && getNextCleaned() != "" && isWindowsStartWrapper(getNextCleaned()) {
 			continue
 		}
 		if isWindowsPowerShellStartProcessCmdlet(cleaned) {
-			if nextCleaned != "" && isWindowsPowerShellStartProcessCmdlet(nextCleaned) {
+			if nc := getNextCleaned(); nc != "" && isWindowsPowerShellStartProcessCmdlet(nc) {
 				continue
 			}
 			usePSStartProc := !strings.EqualFold(cleaned, "start")
@@ -542,7 +561,7 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 				windowsWrapperKindForExe(normalizeTailFallbackToken(tail[1])) == winWrapperCmd {
 				continue
 			}
-		} else if wk != winWrapperCmd && nextCleaned != "" && windowsWrapperKindForExe(nextCleaned) == wk {
+		} else if wk != winWrapperCmd && getNextCleaned() != "" && windowsWrapperKindForExe(getNextCleaned()) == wk {
 			continue
 		}
 		*budget--
@@ -603,6 +622,12 @@ func extractWindowsTailSliceFallbackFromStringWithBudget(raw string, budget *int
 	}
 	for _, sub := range extractPosixCommandSubstitutions(peeled) {
 		out = append(out, extractWindowsTailSliceFallbackFromStringWithBudget(sub, budget, visits, seen, depth+1)...)
+	}
+	if strings.IndexByte(peeled, ' ') < 0 && strings.IndexByte(peeled, '\t') < 0 &&
+		strings.IndexByte(peeled, ';') < 0 && strings.IndexByte(peeled, '|') < 0 &&
+		strings.IndexByte(peeled, '&') < 0 && strings.IndexByte(peeled, '\n') < 0 &&
+		strings.IndexByte(peeled, '\r') < 0 {
+		return out
 	}
 	segs := splitWindowsShellCommandSegments(peeled, winShellDialectPowerShell)
 	for _, seg := range segs {

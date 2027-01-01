@@ -285,6 +285,12 @@ const (
 	posixExtWrapTime
 	posixExtWrapUnbuffer
 	posixExtWrapChrt
+	posixExtWrapStrace
+	posixExtWrapLtrace
+	posixExtWrapFakeroot
+	posixExtWrapUnshare
+	posixExtWrapNsenter
+	posixExtWrapRlwrap
 )
 
 func posixExternalWrapperKindForExe(exe string) posixExternalWrapperKind {
@@ -325,6 +331,18 @@ func posixExternalWrapperKindForExe(exe string) posixExternalWrapperKind {
 		return posixExtWrapUnbuffer
 	case "chrt":
 		return posixExtWrapChrt
+	case "strace":
+		return posixExtWrapStrace
+	case "ltrace":
+		return posixExtWrapLtrace
+	case "fakeroot":
+		return posixExtWrapFakeroot
+	case "unshare":
+		return posixExtWrapUnshare
+	case "nsenter":
+		return posixExtWrapNsenter
+	case "rlwrap":
+		return posixExtWrapRlwrap
 	default:
 		return posixExtWrapNone
 	}
@@ -381,7 +399,12 @@ func analyzePosixFindArgs(args []string, depth int, allowTailFallback bool) []*p
 			if len(subCmd) == 0 {
 				continue
 			}
-			head := strings.TrimSpace(subCmd[0])
+			effCmd, prefixUnsafe := unwrapFindExecTransparentPrefix(subCmd)
+			if prefixUnsafe || len(effCmd) == 0 {
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec target"))
+				continue
+			}
+			head := strings.TrimSpace(effCmd[0])
 			if strings.Contains(head, "{}") || strings.ContainsRune(head, '$') {
 				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec target"))
 				continue
@@ -392,12 +415,31 @@ func analyzePosixFindArgs(args []string, depth int, allowTailFallback bool) []*p
 				isPosixScriptInterpreter(head) ||
 				isPosixExternalWrapper(head) {
 				interpKind := posixScriptInterpreterKindForExe(head)
-				if interpKind == posixScriptInterpSed || interpKind == posixScriptInterpAwk {
-					if findExecHasUnsafePlaceholderForSedOrAwk(interpKind, subCmd[1:]) {
+				switch interpKind {
+				case posixScriptInterpSed, posixScriptInterpAwk:
+					if findExecHasUnsafePlaceholderForSedOrAwk(interpKind, effCmd[1:]) {
 						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec placeholder in interpreter argument"))
 					}
-				} else {
-					for _, a := range subCmd[1:] {
+				case posixScriptInterpPython:
+					if !isFindExecSafeCheckOnlyPython(effCmd[1:]) {
+						for _, a := range effCmd[1:] {
+							if strings.Contains(a, "{}") {
+								out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec placeholder in python argument"))
+								break
+							}
+						}
+					}
+				case posixScriptInterpNode:
+					if !isFindExecSafeCheckOnlyNode(effCmd[1:]) {
+						for _, a := range effCmd[1:] {
+							if strings.Contains(a, "{}") {
+								out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec placeholder in node argument"))
+								break
+							}
+						}
+					}
+				default:
+					for _, a := range effCmd[1:] {
 						if strings.Contains(a, "{}") {
 							out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec placeholder in launcher argument"))
 							break
@@ -406,9 +448,9 @@ func analyzePosixFindArgs(args []string, depth int, allowTailFallback bool) []*p
 				}
 			}
 			if isPosixGitCommand(head) {
-				for idxG, ga := range subCmd[1:] {
+				for idxG, ga := range effCmd[1:] {
 					t := strings.TrimSpace(ga)
-					if (t == "-c" || t == "--config-env") && idxG+2 < len(subCmd) && strings.Contains(subCmd[idxG+2], "{}") {
+					if (t == "-c" || t == "--config-env") && idxG+2 < len(effCmd) && strings.Contains(effCmd[idxG+2], "{}") {
 						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec git config placeholder"))
 						break
 					}
@@ -636,21 +678,40 @@ func analyzePosixExternalWrapperWithFallback(exe string, args []string, depth in
 	}
 	switch kind {
 	case posixExtWrapEnv:
-		subCmd, dyn := expandPosixEnvArgs(args)
+		subCmd, envBindings, dyn := expandPosixEnvArgsWithBindings(args)
 		var out []*permission.Desktop
 		if dyn {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX env -S command expansion"))
 		}
+		targetExe := ""
+		if len(subCmd) > 0 {
+			targetExe = subCmd[0]
+		}
+		if len(envBindings) > 0 {
+			envCands, _ := inspectPosixRuntimeEnvBindings(envBindings, targetExe, depth, allowTailFallback)
+			out = append(out, envCands...)
+		}
 		out = append(out, analyzePosixSubcommandArgv(subCmd, depth+1, allowTailFallback)...)
 		return out, true
 	case posixExtWrapNohup, posixExtWrapTimeout, posixExtWrapNice, posixExtWrapStdbuf, posixExtWrapSetsid,
-		posixExtWrapIonice, posixExtWrapTaskset, posixExtWrapPrlimit, posixExtWrapSetarch, posixExtWrapTime, posixExtWrapUnbuffer, posixExtWrapChrt:
+		posixExtWrapIonice, posixExtWrapTaskset, posixExtWrapPrlimit, posixExtWrapSetarch, posixExtWrapTime, posixExtWrapUnbuffer, posixExtWrapChrt,
+		posixExtWrapStrace, posixExtWrapLtrace, posixExtWrapFakeroot, posixExtWrapUnshare, posixExtWrapNsenter, posixExtWrapRlwrap:
 		full := append([]string{exe}, args...)
 		nextIdx, matched := skipPosixExternalWrapperPrefix(full, 0)
-		if !matched || nextIdx >= len(full) {
-			return nil, true
+		var out []*permission.Desktop
+		targetExe := ""
+		if matched && nextIdx < len(full) {
+			targetExe = full[nextIdx]
 		}
-		return analyzePosixSubcommandArgv(full[nextIdx:], depth+1, allowTailFallback), true
+		if kind == posixExtWrapStrace {
+			out = append(out, analyzePosixStraceExtra(args, targetExe, depth, allowTailFallback)...)
+		} else if kind == posixExtWrapRlwrap {
+			out = append(out, analyzePosixRlwrapExtra(args, depth, allowTailFallback)...)
+		}
+		if !matched || nextIdx >= len(full) {
+			return out, true
+		}
+		return append(out, analyzePosixSubcommandArgv(full[nextIdx:], depth+1, allowTailFallback)...), true
 	case posixExtWrapFind:
 		return analyzePosixFindArgs(args, depth, allowTailFallback), true
 	case posixExtWrapScript:
