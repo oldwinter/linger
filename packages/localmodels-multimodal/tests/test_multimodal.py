@@ -185,6 +185,8 @@ class MultimodalManagerTests(unittest.TestCase):
                 "qwen3-reranker-0.6b",
                 "flux2-klein-4b",
                 "z-image-turbo",
+                "qwen-image-2.1",
+                "iris-3b",
                 "wan2.1-t2v-1.3b",
                 "qwen3-embedding-0.6b-onnx",
                 "qwen3-reranker-0.6b-onnx",
@@ -195,6 +197,13 @@ class MultimodalManagerTests(unittest.TestCase):
                 "lx-qwen3-tts-0.6b-customvoice",
             ],
         )
+        mflux_eng = [e for e in ENGINES if e.id == "mflux"][0]
+        self.assertEqual(mflux_eng.package_spec, "mflux>=0.25.0")
+        self.assertIn("mflux>=0.25.0", mflux_eng.packages)
+        self.assertIn("pillow>=13.0.0", mflux_eng.packages)
+        self.assertEqual(mflux_eng.python_version_spec, ">=3.11")
+        self.assertIn("mflux-generate-qwen", mflux_eng.executables)
+        self.assertIn("mflux-generate-iris", mflux_eng.executables)
 
     def test_cli_status_json_shape_and_isolation(self) -> None:
         proc = subprocess.run(
@@ -231,7 +240,7 @@ class MultimodalManagerTests(unittest.TestCase):
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["schema"], SCHEMA_STATUS)
         self.assertEqual(len(doc["engines"]), 6)
-        self.assertEqual(len(doc["models"]), 12)
+        self.assertEqual(len(doc["models"]), 14)
         omlx_app = Path("/Applications/oMLX.app/Contents/MacOS/omlx-cli")
         for eng in doc["engines"]:
             if eng["id"] == "omlx" and omlx_app.is_file():

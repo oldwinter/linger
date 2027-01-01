@@ -1,0 +1,562 @@
+package multimodal
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const (
+	// MinMFluxV025Version is the minimum mflux version enabling pre-quantized
+	// -q N repo fast-paths (#978, #1039), Qwen-Image-2.1 --small-text-encoder
+	// (#906), and Iris-3B (#899).
+	MinMFluxV025Version = "0.25.0"
+	// MinMFluxPythonVersion is the minimum supported Python runtime floor
+	// enforced by mflux v0.25.0 (#933).
+	MinMFluxPythonVersion = "3.11.0"
+	// MinMFluxPillowVersion is the minimum safe Pillow version closing
+	// GHSA-5x8w-8jj5-q52h (heap buffer overflow in older Pillow, mflux #935).
+	MinMFluxPillowVersion = "13.0.0"
+
+	// MFluxPillowAdvisoryID is the GitHub Security Advisory closed by Pillow >= 13.0.0.
+	MFluxPillowAdvisoryID = "GHSA-5x8w-8jj5-q52h"
+	// MFluxPythonFloorAdvisoryID identifies the Python >= 3.11 runtime floor check.
+	MFluxPythonFloorAdvisoryID = "MFLUX-PYTHON-311-FLOOR"
+	// MFluxRuntimeUnverifiedAdvisoryID identifies an unverified runtime when
+	// RequireVerifiedSecurityFloor is enforced.
+	MFluxRuntimeUnverifiedAdvisoryID = "MFLUX-SECURITY-FLOOR-UNVERIFIED"
+
+	// MFluxRecommendedPackageSpec is the pinned mflux package specification.
+	MFluxRecommendedPackageSpec = "mflux>=0.25.0"
+	// MFluxRecommendedPillowSpec is the pinned Pillow security-floor specification.
+	MFluxRecommendedPillowSpec = "pillow>=13.0.0"
+	// MFluxRecommendedPythonSpec is the pinned Python runtime floor specification.
+	MFluxRecommendedPythonSpec = ">=3.11"
+
+	// CodeMFluxPillowVulnerable is the structured error code for Pillow < 13.0.0.
+	CodeMFluxPillowVulnerable = "MFLUX_PILLOW_VULNERABLE"
+	// CodeMFluxPythonTooOld is the structured error code for Python < 3.11.
+	CodeMFluxPythonTooOld = "MFLUX_PYTHON_TOO_OLD"
+	// CodeMFluxSecurityFloorBlocked is the structured error code for fail-closed
+	// security-floor refusal.
+	CodeMFluxSecurityFloorBlocked = "MFLUX_SECURITY_FLOOR_BLOCKED"
+	// CodeMFluxVersionUnsupported is the structured error code when a probed
+	// mflux version lacks a requested v0.25.0 feature or model.
+	CodeMFluxVersionUnsupported = "MFLUX_VERSION_UNSUPPORTED"
+
+	defaultMFluxProbeTimeout      = 2 * time.Second
+	defaultMFluxProbeCacheTTL     = 30 * time.Second
+	maxMFluxShebangReadBytes      = 256
+	maxMFluxManifestBytes         = 64 << 10
+	maxMFluxProbeStdoutBytes      = 4096
+	maxSemverComponentValue       = 1_000_000
+	mfluxPillowUpgradeRemediation = "Upgrade the mflux runtime with `uv tool install --force 'mflux>=0.25.0' --with 'pillow>=13.0.0'` (Python >= 3.11 required) to remediate GHSA-5x8w-8jj5-q52h."
+	mfluxPythonUpgradeRemediation = "Install Python >= 3.11 and reinstall mflux with `uv tool install --python '>=3.11' 'mflux>=0.25.0' --with 'pillow>=13.0.0'`."
+)
+
+var (
+	// ErrMFluxSecurityFloorBlocked reports that the detected mflux Python or
+	// Pillow runtime failed the mandatory security or runtime floor.
+	ErrMFluxSecurityFloorBlocked = errors.New("mflux runtime failed security floor check")
+	// ErrMFluxPythonTooOld reports that the detected mflux Python runtime is < 3.11.
+	ErrMFluxPythonTooOld = errors.New("mflux requires Python >= 3.11")
+	// ErrMFluxPillowVulnerable reports that the detected Pillow version is < 13.0.0
+	// and vulnerable to GHSA-5x8w-8jj5-q52h.
+	ErrMFluxPillowVulnerable = errors.New("mflux Pillow runtime is vulnerable to GHSA-5x8w-8jj5-q52h (requires >= 13.0.0)")
+	// ErrMFluxVersionUnsupported reports that the detected mflux version does not
+	// support a requested v0.25.0 feature or model.
+	ErrMFluxVersionUnsupported = errors.New("mflux runtime version does not support requested v0.25.0 feature")
+)
+
+// MFluxSecurityFloorError carries structured advisory and remediation metadata
+// when image generation is blocked by the Python or Pillow security floor.
+type MFluxSecurityFloorError struct {
+	Code            string
+	Sentinel        error
+	AdvisoryID      string
+	Component       string
+	DetectedVersion string
+	MinimumVersion  string
+	Remediation     string
+}
+
+// Error returns a clear, actionable diagnostic message.
+func (e *MFluxSecurityFloorError) Error() string {
+	if e == nil {
+		return ErrMFluxSecurityFloorBlocked.Error()
+	}
+	base := ErrMFluxSecurityFloorBlocked.Error()
+	if e.Sentinel != nil {
+		base = e.Sentinel.Error()
+	}
+	if e.DetectedVersion != "" {
+		return fmt.Sprintf("%s: detected %s=%s (minimum %s); %s",
+			base, e.Component, e.DetectedVersion, e.MinimumVersion, e.Remediation)
+	}
+	if e.Remediation != "" {
+		return fmt.Sprintf("%s: %s", base, e.Remediation)
+	}
+	return base
+}
+
+// Unwrap exposes ErrMFluxSecurityFloorBlocked and the specific component sentinel.
+func (e *MFluxSecurityFloorError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	if e.Sentinel != nil && !errors.Is(e.Sentinel, ErrMFluxSecurityFloorBlocked) {
+		return []error{ErrMFluxSecurityFloorBlocked, e.Sentinel}
+	}
+	return []error{ErrMFluxSecurityFloorBlocked}
+}
+
+// MFluxSemver represents a parsed Semver or PEP 440 version triple with
+// optional prerelease/dev and post-release qualifiers.
+type MFluxSemver struct {
+	Major      int
+	Minor      int
+	Patch      int
+	Prerelease string
+	PreStage   int // 0=final, -2=dev, -1=alpha/beta/rc/pre, +1=post
+	PreNumber  int
+	Post       int
+	Raw        string
+}
+
+// ParseMFluxVersion parses a Semver or PEP 440 version string such as "0.25.0",
+// "v0.25.0", "v.0.25.0", "0.25.0.dev1", "13.0.0rc1", "13.0.0.post1", or "3.11".
+func ParseMFluxVersion(raw string) (MFluxSemver, bool) {
+	if strings.ContainsAny(raw, "\x00\r\n\t") {
+		return MFluxSemver{}, false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 128 {
+		return MFluxSemver{}, false
+	}
+	for _, r := range trimmed {
+		if r > 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return MFluxSemver{}, false
+		}
+	}
+
+	s := trimmed
+	if s[0] == 'v' || s[0] == 'V' {
+		s = s[1:]
+		if len(s) >= 2 && s[0] == '.' && s[1] >= '0' && s[1] <= '9' {
+			s = s[1:]
+		}
+	}
+	if s == "" || s[0] < '0' || s[0] > '9' {
+		return MFluxSemver{}, false
+	}
+
+	if core, build, hasBuild := strings.Cut(s, "+"); hasBuild {
+		if build == "" || !isSafeVersionSuffix(build) {
+			return MFluxSemver{}, false
+		}
+		s = core
+	}
+
+	parts := make([]int, 0, 3)
+	idx := 0
+	for len(parts) < 3 && idx < len(s) {
+		start := idx
+		for idx < len(s) && s[idx] >= '0' && s[idx] <= '9' {
+			idx++
+		}
+		if idx == start {
+			return MFluxSemver{}, false
+		}
+		val, err := strconv.Atoi(s[start:idx])
+		if err != nil || val < 0 || val > maxSemverComponentValue {
+			return MFluxSemver{}, false
+		}
+		parts = append(parts, val)
+		if idx < len(s) && s[idx] == '.' {
+			if idx+1 < len(s) && s[idx+1] >= '0' && s[idx+1] <= '9' {
+				if len(parts) == 3 {
+					break
+				}
+				idx++
+				continue
+			}
+			break
+		}
+		break
+	}
+	if len(parts) == 0 {
+		return MFluxSemver{}, false
+	}
+	for len(parts) < 3 {
+		parts = append(parts, 0)
+	}
+
+	v := MFluxSemver{Major: parts[0], Minor: parts[1], Patch: parts[2], Raw: trimmed}
+	rem := s[idx:]
+	if rem == "" {
+		return v, true
+	}
+	if strings.HasPrefix(rem, "..") || strings.HasPrefix(rem, "--") {
+		return MFluxSemver{}, false
+	}
+	norm := strings.ToLower(strings.TrimLeft(rem, ".-_"))
+	if norm == "" || !isSafeVersionSuffix(norm) {
+		return MFluxSemver{}, false
+	}
+	return parseVersionQualifier(v, norm)
+}
+
+func parseVersionQualifier(v MFluxSemver, norm string) (MFluxSemver, bool) {
+	prefixes := []struct {
+		prefix string
+		stage  int
+	}{
+		{"post", 1},
+		{"dev", -2},
+		{"alpha", -1},
+		{"beta", -1},
+		{"rc", -1},
+		{"pre", -1},
+	}
+	for _, spec := range prefixes {
+		if strings.HasPrefix(norm, spec.prefix) {
+			num, ok := parseOptionalSuffixInt(norm[len(spec.prefix):])
+			if !ok {
+				return MFluxSemver{}, false
+			}
+			v.PreStage = spec.stage
+			if spec.stage == 1 {
+				v.Post = max(1, num)
+			} else {
+				v.PreNumber = num
+				v.Prerelease = norm
+			}
+			return v, true
+		}
+	}
+	if len(norm) >= 2 && (norm[0] == 'a' || norm[0] == 'b') && norm[1] >= '0' && norm[1] <= '9' {
+		num, ok := parseOptionalSuffixInt(norm[1:])
+		if !ok {
+			return MFluxSemver{}, false
+		}
+		v.PreStage = -1
+		v.PreNumber = num
+		v.Prerelease = norm
+		return v, true
+	}
+	return MFluxSemver{}, false
+}
+
+func isSafeVersionSuffix(s string) bool {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		ok := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '-' || ch == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOptionalSuffixInt(rest string) (int, bool) {
+	cleaned := strings.TrimLeft(rest, ".-_")
+	if cleaned == "" {
+		return 0, true
+	}
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] < '0' || cleaned[i] > '9' {
+			return 0, false
+		}
+	}
+	val, err := strconv.Atoi(cleaned)
+	if err != nil || val < 0 || val > maxSemverComponentValue {
+		return 0, false
+	}
+	return val, true
+}
+
+// Compare returns -1 if v < other, 0 if equal, and +1 if v > other.
+// Dev and prerelease versions sort strictly before their corresponding final
+// release (for example 0.25.0.dev1 < 0.25.0 and 13.0.0rc1 < 13.0.0), while
+// post releases sort after final releases (13.0.0.post1 > 13.0.0).
+func (v MFluxSemver) Compare(other MFluxSemver) int {
+	if v.Major != other.Major {
+		return compareInts(v.Major, other.Major)
+	}
+	if v.Minor != other.Minor {
+		return compareInts(v.Minor, other.Minor)
+	}
+	if v.Patch != other.Patch {
+		return compareInts(v.Patch, other.Patch)
+	}
+	if v.PreStage != other.PreStage {
+		return compareInts(v.PreStage, other.PreStage)
+	}
+	if v.PreStage == 1 {
+		return compareInts(v.Post, other.Post)
+	}
+	if v.PreStage < 0 {
+		if rankA, rankB := preTagRank(v.Prerelease), preTagRank(other.Prerelease); rankA != rankB {
+			return compareInts(rankA, rankB)
+		}
+		if v.PreNumber != other.PreNumber {
+			return compareInts(v.PreNumber, other.PreNumber)
+		}
+		return strings.Compare(v.Prerelease, other.Prerelease)
+	}
+	return 0
+}
+
+func preTagRank(pre string) int {
+	switch {
+	case strings.HasPrefix(pre, "dev"):
+		return 0
+	case strings.HasPrefix(pre, "a"):
+		return 1
+	case strings.HasPrefix(pre, "b"):
+		return 2
+	case strings.HasPrefix(pre, "pre"):
+		return 3
+	case strings.HasPrefix(pre, "rc"):
+		return 4
+	default:
+		return 5
+	}
+}
+
+func compareInts(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// VersionAtLeast reports whether detected parses as a valid version >= minimum.
+func VersionAtLeast(detected, minimum string) (bool, bool) {
+	det, okDet := ParseMFluxVersion(detected)
+	minVer, okMin := ParseMFluxVersion(minimum)
+	if !okDet || !okMin {
+		return false, false
+	}
+	return det.Compare(minVer) >= 0, true
+}
+
+// MFluxRuntimeProbe holds probed versions for an mflux executable's runtime.
+type MFluxRuntimeProbe struct {
+	MFluxVersion  string `json:"mflux_version,omitempty"`
+	PythonVersion string `json:"python_version,omitempty"`
+	PillowVersion string `json:"pillow_version,omitempty"`
+	Source        string `json:"source,omitempty"`
+}
+
+// MFluxSecurityAdvisory describes one actionable runtime or vulnerability finding.
+type MFluxSecurityAdvisory struct {
+	ID              string `json:"id"`
+	Component       string `json:"component"`
+	Severity        string `json:"severity"`
+	DetectedVersion string `json:"detected_version,omitempty"`
+	MinimumVersion  string `json:"minimum_version"`
+	Summary         string `json:"summary"`
+	Remediation     string `json:"remediation"`
+}
+
+// MFluxSecurityFloorStatus reports the evaluated Python >= 3.11, Pillow >= 13.0.0,
+// and mflux >= 0.25.0 capability checks for one runtime probe.
+type MFluxSecurityFloorStatus struct {
+	OK                 bool                    `json:"ok"`
+	Verified           bool                    `json:"verified"`
+	PythonVersion      string                  `json:"python_version,omitempty"`
+	PythonFloorOK      bool                    `json:"python_floor_ok"`
+	PythonMinimum      string                  `json:"python_minimum"`
+	PillowVersion      string                  `json:"pillow_version,omitempty"`
+	PillowFloorOK      bool                    `json:"pillow_floor_ok"`
+	PillowVulnerable   bool                    `json:"pillow_vulnerable"`
+	PillowMinimum      string                  `json:"pillow_minimum"`
+	MFluxVersion       string                  `json:"mflux_version,omitempty"`
+	MFluxV025Supported bool                    `json:"mflux_v025_supported"`
+	Advisories         []MFluxSecurityAdvisory `json:"advisories,omitempty"`
+	Remediation        string                  `json:"remediation,omitempty"`
+}
+
+// MFluxRuntimeCapabilities is the additive Track B -> Track A status payload
+// describing mflux v0.25.0 feature readiness, memory-tier defaults, and
+// security-floor compliance.
+type MFluxRuntimeCapabilities struct {
+	MFluxVersion            string                  `json:"mflux_version,omitempty"`
+	MinMFluxV025Version     string                  `json:"min_mflux_v025_version"`
+	PythonVersion           string                  `json:"python_version,omitempty"`
+	MinPythonVersion        string                  `json:"min_python_version"`
+	PillowVersion           string                  `json:"pillow_version,omitempty"`
+	MinPillowVersion        string                  `json:"min_pillow_version"`
+	PillowVulnerable        bool                    `json:"pillow_vulnerable"`
+	SecurityFloorOK         bool                    `json:"security_floor_ok"`
+	SecurityAdvisories      []MFluxSecurityAdvisory `json:"security_advisories,omitempty"`
+	SecurityRemediation     string                  `json:"security_remediation,omitempty"`
+	PrequantizedSupported   bool                    `json:"prequantized_supported"`
+	RecommendedQuantTier    string                  `json:"recommended_quant_tier"`
+	SmallTextEncoderDefault bool                    `json:"small_text_encoder_default"`
+	SupportedFrontierModels []string                `json:"supported_frontier_models,omitempty"`
+	RecommendedPackageSpecs []string                `json:"recommended_package_specs,omitempty"`
+}
+
+// EvaluateMFluxSecurityFloor evaluates probe against the mandatory Python >= 3.11
+// and Pillow >= 13.0.0 (GHSA-5x8w-8jj5-q52h) security floors plus mflux >= 0.25.0
+// capability detection. When requireVerified is true, an unknown/empty probe
+// fails closed.
+func EvaluateMFluxSecurityFloor(probe MFluxRuntimeProbe, requireVerified bool) MFluxSecurityFloorStatus {
+	st := MFluxSecurityFloorStatus{
+		OK:            true,
+		PythonVersion: strings.TrimSpace(probe.PythonVersion),
+		PythonMinimum: MinMFluxPythonVersion,
+		PillowVersion: strings.TrimSpace(probe.PillowVersion),
+		PillowMinimum: MinMFluxPillowVersion,
+		MFluxVersion:  strings.TrimSpace(probe.MFluxVersion),
+	}
+
+	if st.MFluxVersion != "" {
+		if ok, parsed := VersionAtLeast(st.MFluxVersion, MinMFluxV025Version); parsed && ok {
+			st.MFluxV025Supported = true
+		}
+	}
+
+	hasPython := st.PythonVersion != ""
+	hasPillow := st.PillowVersion != ""
+	st.Verified = hasPython || hasPillow || st.MFluxVersion != ""
+
+	if hasPython {
+		atLeast, parsed := VersionAtLeast(st.PythonVersion, MinMFluxPythonVersion)
+		if !parsed || !atLeast {
+			st.PythonFloorOK = false
+			st.OK = false
+			st.Advisories = append(st.Advisories, MFluxSecurityAdvisory{
+				ID:              MFluxPythonFloorAdvisoryID,
+				Component:       "python",
+				Severity:        "medium",
+				DetectedVersion: st.PythonVersion,
+				MinimumVersion:  MinMFluxPythonVersion,
+				Summary:         fmt.Sprintf("Detected Python %s is below the mflux v0.25.0 minimum floor (%s).", st.PythonVersion, MinMFluxPythonVersion),
+				Remediation:     mfluxPythonUpgradeRemediation,
+			})
+		} else {
+			st.PythonFloorOK = true
+		}
+	} else {
+		st.PythonFloorOK = !requireVerified
+	}
+
+	if hasPillow {
+		atLeast, parsed := VersionAtLeast(st.PillowVersion, MinMFluxPillowVersion)
+		if !parsed || !atLeast {
+			st.PillowFloorOK = false
+			st.PillowVulnerable = true
+			st.OK = false
+			st.Advisories = append(st.Advisories, MFluxSecurityAdvisory{
+				ID:              MFluxPillowAdvisoryID,
+				Component:       "pillow",
+				Severity:        "high",
+				DetectedVersion: st.PillowVersion,
+				MinimumVersion:  MinMFluxPillowVersion,
+				Summary:         fmt.Sprintf("Detected Pillow %s is below %s and vulnerable to %s (heap buffer overflow).", st.PillowVersion, MinMFluxPillowVersion, MFluxPillowAdvisoryID),
+				Remediation:     mfluxPillowUpgradeRemediation,
+			})
+		} else {
+			st.PillowFloorOK = true
+		}
+	} else {
+		st.PillowFloorOK = !requireVerified
+	}
+
+	if requireVerified && (!hasPython || !hasPillow) {
+		st.OK = false
+		st.Advisories = append(st.Advisories, MFluxSecurityAdvisory{
+			ID:             MFluxRuntimeUnverifiedAdvisoryID,
+			Component:      "runtime",
+			Severity:       "high",
+			MinimumVersion: MinMFluxPillowVersion,
+			Summary:        "Unable to verify mflux Python >= 3.11 and Pillow >= 13.0.0 runtime versions in strict security-floor mode.",
+			Remediation:    mfluxPillowUpgradeRemediation,
+		})
+	}
+
+	if len(st.Advisories) > 0 {
+		rems := make([]string, 0, len(st.Advisories))
+		seen := make(map[string]struct{}, len(st.Advisories))
+		for _, adv := range st.Advisories {
+			if _, dup := seen[adv.Remediation]; !dup && adv.Remediation != "" {
+				seen[adv.Remediation] = struct{}{}
+				rems = append(rems, adv.Remediation)
+			}
+		}
+		st.Remediation = strings.Join(rems, " ")
+	}
+	return st
+}
+
+// SecurityFloorError returns a structured fail-closed error when st failed the
+// security or Python runtime floor, or nil when allowed.
+func (st MFluxSecurityFloorStatus) SecurityFloorError() error {
+	if st.OK {
+		return nil
+	}
+	if st.PillowVulnerable {
+		return &MFluxSecurityFloorError{
+			Code:            CodeMFluxPillowVulnerable,
+			Sentinel:        ErrMFluxPillowVulnerable,
+			AdvisoryID:      MFluxPillowAdvisoryID,
+			Component:       "pillow",
+			DetectedVersion: st.PillowVersion,
+			MinimumVersion:  MinMFluxPillowVersion,
+			Remediation:     mfluxPillowUpgradeRemediation,
+		}
+	}
+	if !st.PythonFloorOK && st.PythonVersion != "" {
+		return &MFluxSecurityFloorError{
+			Code:            CodeMFluxPythonTooOld,
+			Sentinel:        ErrMFluxPythonTooOld,
+			AdvisoryID:      MFluxPythonFloorAdvisoryID,
+			Component:       "python",
+			DetectedVersion: st.PythonVersion,
+			MinimumVersion:  MinMFluxPythonVersion,
+			Remediation:     mfluxPythonUpgradeRemediation,
+		}
+	}
+	return &MFluxSecurityFloorError{
+		Code:           CodeMFluxSecurityFloorBlocked,
+		Sentinel:       ErrMFluxSecurityFloorBlocked,
+		AdvisoryID:     MFluxRuntimeUnverifiedAdvisoryID,
+		Component:      "runtime",
+		MinimumVersion: MinMFluxPillowVersion,
+		Remediation:    st.Remediation,
+	}
+}
+
+// BuildMFluxRuntimeCapabilities builds the additive Track B capability summary
+// from a security-floor evaluation and host unified memory size.
+func BuildMFluxRuntimeCapabilities(floor MFluxSecurityFloorStatus, hostTotalBytes uint64) MFluxRuntimeCapabilities {
+	return MFluxRuntimeCapabilities{
+		MFluxVersion:            floor.MFluxVersion,
+		MinMFluxV025Version:     MinMFluxV025Version,
+		PythonVersion:           floor.PythonVersion,
+		MinPythonVersion:        MinMFluxPythonVersion,
+		PillowVersion:           floor.PillowVersion,
+		MinPillowVersion:        MinMFluxPillowVersion,
+		PillowVulnerable:        floor.PillowVulnerable,
+		SecurityFloorOK:         floor.OK,
+		SecurityAdvisories:      floor.Advisories,
+		SecurityRemediation:     floor.Remediation,
+		PrequantizedSupported:   floor.MFluxV025Supported,
+		RecommendedQuantTier:    RecommendedMFluxQuantTier(hostTotalBytes),
+		SmallTextEncoderDefault: DefaultSmallTextEncoderForHost(hostTotalBytes),
+		SupportedFrontierModels: SupportedFrontierImageModels(),
+		RecommendedPackageSpecs: []string{MFluxRecommendedPackageSpec, MFluxRecommendedPillowSpec},
+	}
+}

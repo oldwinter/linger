@@ -707,6 +707,8 @@ func ValidateActionRequest(req ManagerActionRequest) (ManagerActionRequest, erro
 			norm.TargetID == "qwen3-reranker-0.6b" ||
 			norm.TargetID == "flux2-klein-4b" ||
 			norm.TargetID == "z-image-turbo" ||
+			norm.TargetID == PresetQwenImage21ID ||
+			norm.TargetID == PresetIris3BID ||
 			norm.TargetID == "wan2.1-t2v-1.3b" ||
 			norm.TargetID == ONNXModelEmbeddingID ||
 			norm.TargetID == ONNXModelRerankerID ||
@@ -923,6 +925,14 @@ func (m *Manager) cleanupStagingForJob(req ManagerActionRequest, jobID string) {
 			parentDir = filepath.Join(m.baseDir, "multimodal", "mflux")
 			trustedRoot = m.baseDir
 			prefix = ".z-image-turbo.tmp-"
+		case PresetQwenImage21ID:
+			parentDir = filepath.Join(m.baseDir, "multimodal", "mflux")
+			trustedRoot = m.baseDir
+			prefix = "." + PresetQwenImage21ID + ".tmp-"
+		case PresetIris3BID:
+			parentDir = filepath.Join(m.baseDir, "multimodal", "mflux")
+			trustedRoot = m.baseDir
+			prefix = "." + PresetIris3BID + ".tmp-"
 		case "wan2.1-t2v-1.3b":
 			parentDir = filepath.Join(m.baseDir, "multimodal", "mlx-video")
 			trustedRoot = m.baseDir

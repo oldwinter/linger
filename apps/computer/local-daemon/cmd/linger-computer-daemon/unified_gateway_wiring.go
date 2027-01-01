@@ -1424,6 +1424,18 @@ func mapImageGatewayErr(err error) error {
 			Message: err.Error(),
 			Status:  http.StatusServiceUnavailable,
 		}
+	case errors.Is(err, multimodal.ErrMFluxSecurityFloorBlocked):
+		return &unifiedgateway.GatewayError{
+			Code:    "image_security_floor_blocked",
+			Message: err.Error(),
+			Status:  http.StatusServiceUnavailable,
+		}
+	case errors.Is(err, multimodal.ErrMFluxVersionUnsupported):
+		return &unifiedgateway.GatewayError{
+			Code:    "image_runtime_version_unsupported",
+			Message: err.Error(),
+			Status:  http.StatusServiceUnavailable,
+		}
 	case errors.Is(err, multimodal.ErrUnknownImagePreset):
 		return &unifiedgateway.GatewayError{
 			Code:    "model_not_found",

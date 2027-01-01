@@ -81,6 +81,8 @@ func TestManagerStatusAndModelDownloadRemoveRoundtrip(t *testing.T) {
 		"qwen3-reranker-0.6b",
 		"flux2-klein-4b",
 		"z-image-turbo",
+		PresetQwenImage21ID,
+		PresetIris3BID,
 		"wan2.1-t2v-1.3b",
 		ONNXModelEmbeddingID,
 		ONNXModelRerankerID,

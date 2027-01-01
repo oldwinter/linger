@@ -1057,6 +1057,24 @@ func (a *MemoryArbiter) SafeBudgetBytes() uint64 {
 	return a.safeBudgetBytes
 }
 
+// HostTotalMemoryBytes returns the calibrated physical unified memory size in
+// bytes, or 0 when the arbiter was constructed without host memory detection.
+func (a *MemoryArbiter) HostTotalMemoryBytes() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.hostTotalMemoryBytes
+}
+
+// PinnedBaselineBytes returns the configured baseline unified memory reserved
+// for pinned retrieval models.
+func (a *MemoryArbiter) PinnedBaselineBytes() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.pinnedBaselineBytes
+}
+
 // Acquire evaluates Coexist, SoftYield, or ExclusiveLease for req and blocks in
 // FIFO order when another multimodal workload currently holds the burst slot.
 // Callers must invoke lease.Release() when finished. Panic-safe: any panic in
