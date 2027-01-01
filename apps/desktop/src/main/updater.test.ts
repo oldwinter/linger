@@ -42,6 +42,7 @@ import {
   testHost,
 } from "./test-support.js";
 import { updateFetch } from "./update-fetch.js";
+import { createDeferred } from "./release-orchestrator-intent.js";
 import {
   type SpawnSetup,
   STAGED_METADATA_FILE,
@@ -9392,6 +9393,210 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       expect(wedgedCancels).toBe(4);
     } finally {
       await run.host.stop("quit");
+    }
+  });
+
+  it("promotes an in-flight background poll to download when download() is called with autoDownloadUpdates disabled", async () => {
+    const feed = release("0.18.0", { channel: "stable" });
+    let manifestCalls = 0;
+    const enteredPoll = createDeferred<void>();
+    const releasePoll = createDeferred<void>();
+
+    const { updater, host } = await setup(
+      feed,
+      {
+        fetch: async (url) => {
+          if (url.pathname.endsWith("/manifest.json")) {
+            manifestCalls += 1;
+            if (manifestCalls === 2) {
+              enteredPoll.resolve();
+              await releasePoll.promise;
+            }
+          }
+          return feed.fetch(url);
+        },
+      },
+      { autoDownloadUpdates: false },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({
+        kind: "available",
+        version: "0.18.0",
+        url: `${RELEASES}/tag/v0.18.0`,
+        downloadPending: true,
+        packageSize: PACKAGE.length,
+      });
+
+      const pollPromise = updater.check({ background: true });
+      await enteredPoll.promise;
+      expect(updater.state()).toMatchObject({
+        kind: "available",
+        version: "0.18.0",
+        downloadPending: true,
+      });
+
+      // Explicit user download joins the in-flight background poll, switches
+      // to checking immediately, and downloads in the same pass without
+      // requiring a redundant manifest fetch.
+      const downloadPromise = updater.download();
+      expect(updater.state()).toEqual({ kind: "checking" });
+      releasePoll.resolve();
+
+      await Promise.all([pollPromise, downloadPromise]);
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      expect(manifestCalls).toBe(2);
+      expect(feed.requested).toContain(
+        `${RELEASES}/download/v0.18.0/LingerX-0.18.0-macos-arm64.app.tar.gz`,
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("honors download() invoked synchronously from announce() while autoDownloadUpdates is false", async () => {
+    const feed = release("0.18.0", { channel: "stable" });
+    let triggeredDownload: Promise<void> | undefined;
+
+    const { updater, host } = await setup(
+      feed,
+      {
+        announce: (state) => {
+          if (
+            state.kind === "available" &&
+            state.downloadPending &&
+            !triggeredDownload
+          ) {
+            triggeredDownload = updater.download();
+          }
+        },
+      },
+      { autoDownloadUpdates: false },
+    );
+    try {
+      await updater.check({ background: true });
+      expect(triggeredDownload).toBeDefined();
+      await triggeredDownload;
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      expect(feed.requested).toContain(
+        `${RELEASES}/download/v0.18.0/LingerX-0.18.0-macos-arm64.app.tar.gz`,
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("surfaces failure and respects cancelDownload/resetPending when download() joins a background poll", async () => {
+    const feed = release("0.18.0", { channel: "stable" });
+    let manifestCalls = 0;
+    const enteredPoll2 = createDeferred<void>();
+    const releasePoll2 = createDeferred<void>();
+    const enteredPoll3 = createDeferred<void>();
+    const releasePoll3 = createDeferred<void>();
+
+    const { updater, host } = await setup(
+      feed,
+      {
+        fetch: async (url) => {
+          if (url.pathname.endsWith("/manifest.json")) {
+            manifestCalls += 1;
+            if (manifestCalls === 2) {
+              enteredPoll2.resolve();
+              await releasePoll2.promise;
+              throw new Error("manifest offline");
+            }
+            if (manifestCalls === 3) {
+              enteredPoll3.resolve();
+              await releasePoll3.promise;
+            }
+          }
+          return feed.fetch(url);
+        },
+      },
+      { autoDownloadUpdates: false },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "available",
+        version: "0.18.0",
+        downloadPending: true,
+      });
+
+      // Subcase 1: Network failure during promoted background poll must surface
+      // visibly as a failed state rather than staying silently swallowed.
+      const failPoll = updater.check({ background: true });
+      await enteredPoll2.promise;
+      const failDownload = updater.download();
+      releasePoll2.resolve();
+      await Promise.all([failPoll, failDownload]);
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "check",
+      });
+
+      // Subcase 2: cancelDownload() after download() joined a background poll
+      // cancels cleanly and does not trigger any package download.
+      const cancelPoll = updater.check({ background: true });
+      await enteredPoll3.promise;
+      const cancelDownloadPromise = updater.download();
+      expect(updater.state()).toEqual({ kind: "checking" });
+      const cancelOp = updater.cancelDownload();
+      releasePoll3.resolve();
+      await Promise.all([cancelPoll, cancelDownloadPromise, cancelOp]);
+      expect(updater.state()).toEqual({ kind: "idle" });
+      expect(feed.requested.some((u) => u.endsWith(".app.tar.gz"))).toBe(false);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("promotes an in-flight delegated background applyVerifiedShell() when download() is called with autoDownloadUpdates disabled", async () => {
+    const feed = release("0.18.0", { channel: "stable" });
+    const enteredAccess = createDeferred<void>();
+    const releaseAccess = createDeferred<void>();
+    const origAccess = fsPromises.access;
+
+    const { updater, host } = await setup(
+      feed,
+      {},
+      { autoDownloadUpdates: false },
+    );
+    const accessSpy = vi
+      .spyOn(fsPromises, "access")
+      .mockImplementationOnce(async (...args) => {
+        enteredAccess.resolve();
+        await releaseAccess.promise;
+        return origAccess(...args);
+      });
+    try {
+      const delegatedPromise = updater.applyVerifiedShell(
+        {
+          version: "0.18.0",
+          packages: {
+            "darwin-arm64": {
+              file: "LingerX-0.18.0-macos-arm64.app.tar.gz",
+              url: `${RELEASES}/download/v0.18.0/LingerX-0.18.0-macos-arm64.app.tar.gz`,
+              sha256: createHash("sha256").update(PACKAGE).digest("hex"),
+              size: PACKAGE.length,
+            },
+          },
+        },
+        { background: true },
+      );
+      await enteredAccess.promise;
+
+      const downloadPromise = updater.download();
+      releaseAccess.resolve();
+      await Promise.all([delegatedPromise, downloadPromise]);
+
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      expect(feed.requested).toEqual([
+        `${RELEASES}/download/v0.18.0/LingerX-0.18.0-macos-arm64.app.tar.gz`,
+      ]);
+    } finally {
+      accessSpy.mockRestore();
+      await host.stop("quit");
     }
   });
 });

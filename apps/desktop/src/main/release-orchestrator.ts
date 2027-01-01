@@ -6,340 +6,60 @@ import type {
   LocalReleaseDescriptor,
 } from "@linger/local-installation/release-descriptor";
 
-import type { UpdateActionKind, UpdateScope } from "../shared/api.js";
 import {
   evaluateReleaseCandidateEligibility,
   type BundleStoreModule,
 } from "./bundle-store.js";
 import { isAutoInstallUpdatesWhenIdle } from "./config.js";
-import type { HealthProbe, HealthWatchdogModule } from "./health-watchdog.js";
+import type { HealthWatchdogModule } from "./health-watchdog.js";
 import type { Module, ModuleContext } from "./modules.js";
+import { confirmNaturalIdleDrain } from "./release-orchestrator-drain.js";
 import {
-  confirmNaturalIdleDrain,
-  type NaturalIdleDrainAck,
-} from "./release-orchestrator-drain.js";
+  canPendingUpgradeOvercome,
+  candidateDescriptorFingerprint,
+  createDeferred,
+  diffReleaseModules,
+  isNonPenalizedLocalmodelsError,
+  isPermanentLocalmodelsError,
+  isStrongerApplyRequest,
+  type ActiveApplyAttempt,
+  type ApplyRequestOptions,
+  type CompletedUpdateNotice,
+  type LocalmodelsApplyOptions,
+  type LocalmodelsApplyOutcome,
+  type OrchestratorState,
+  type PendingApplyUpgrade,
+  type PrecheckRejectionReason,
+  type ReleaseDiff,
+  type ReleaseOrchestratorHooks,
+  type ReleaseProgressStage,
+  type ReleaseProgressUpdate,
+  type RollbackNotice,
+} from "./release-orchestrator-intent.js";
 import { appendRollbackHistory } from "./v2-rollback-history.js";
 import {
   probeNameToServiceLog,
   redactServiceLogText,
 } from "./v2-service-logs.js";
 
-export interface ReleaseDiff {
-  readonly changedModules: readonly BundleModuleId[];
-  readonly nodeDepsChanged: boolean;
-  readonly localmodelsChanged?: boolean;
-  readonly scope: UpdateScope;
-  readonly action: UpdateActionKind;
-  readonly requiresDrain: boolean;
-}
+export {
+  diffReleaseModules,
+  type CompletedUpdateNotice,
+  type LocalmodelsApplyOptions,
+  type LocalmodelsApplyOutcome,
+  type OrchestratorState,
+  type ReleaseDiff,
+  type ReleaseOrchestratorHooks,
+  type ReleaseProgressStage,
+  type ReleaseProgressUpdate,
+  type RollbackNotice,
+};
 
-export interface LocalmodelsApplyOutcome {
-  readonly ok: boolean;
-  readonly version?: string;
-  readonly previousVersion?: string;
-  readonly noOp?: boolean;
-  readonly canceled?: boolean;
-  readonly rolledBack?: boolean;
-  readonly errorCode?: string;
-  readonly error?: string;
-}
-
-export interface LocalmodelsApplyOptions {
-  /** Returns true when this apply is superseded or shutting down before RPC dispatch. */
-  readonly shouldCancel?: () => boolean;
-  /** Aborted when this apply is superseded or shutting down before RPC dispatch. */
-  readonly signal?: AbortSignal;
-}
-
-export interface RollbackNotice {
-  readonly fromVersion: string;
-  readonly toVersion: string;
-  readonly reason: string;
-  readonly manualRecoveryRequired?: boolean;
-  readonly dbBackupFile?: string;
-}
-
-export interface CompletedUpdateNotice {
-  readonly version: string;
-  readonly fromVersion?: string;
-}
-
-export type ReleaseProgressStage =
-  | "preparing"
-  | "stopping"
-  | "switching"
-  | "verifying"
-  | "complete"
-  | "rolling_back"
-  | "rolled_back";
-
-export interface ReleaseProgressUpdate {
-  readonly stage: ReleaseProgressStage;
-  readonly percent: number;
-  readonly tone: "normal" | "rollback";
-  readonly version: string;
-  readonly targetVersion?: string;
-}
-
-export interface ReleaseOrchestratorHooks {
-  readonly activeOperations: () => number;
-  readonly isVoiceIdle?: () => boolean | Promise<boolean>;
-  readonly isRollbackInProgress?: () => boolean;
-  // Quiet window after running tasks drop to 0 before an automatic or
-  // deferred V2 release transition begins.
-  readonly idleDebounceMs?: number;
-  // Engages / releases a reversible admission drain fence while waiting for
-  // active backend work to finish before applying a V2 backend update.
-  readonly enterUpdateDrain?: (reason: string) => void;
-  readonly enterUpdateDrainConfirmed?: (
-    reason: string,
-  ) => Promise<NaturalIdleDrainAck>;
-  readonly exitUpdateDrain?: () => void;
-  // Maximum time an automatic waiting backend update stays busy before arming
-  // the admission drain fence so continuous background tasks cannot livelock it.
-  readonly drainFenceAfterMs?: number;
-  // Skip proactive drain fence in natural-idle mode until tasks finish.
-  readonly naturalIdleMode?: boolean;
-  // Gracefully stops active operations when the user chooses to apply a
-  // waiting backend service update immediately instead of waiting for drain.
-  readonly stopActiveOperations?: () => Promise<void>;
-  /**
-   * Optional predicate indicating whether local server mode is active. When
-   * false (remote server), pending/waiting local bundle updates are cleared on
-   * `server.changed` and cannot be staged or applied.
-   */
-  readonly isLocalMode?: () => Promise<boolean> | boolean;
-  /**
-   * Suspends automatic unreachable-server recovery (e.g. `LocalServer` watch /
-   * load_failed / retry) for the full duration of a release transition or
-   * rollback so background recovery cannot revive the previous release during
-   * pre-backup stop, write-fence, health probe, or rollback. Returns a release
-   * callback invoked in `finally`.
-   */
-  readonly suspendAutoRecovery?: (
-    reason: string,
-  ) => Promise<(() => void) | void> | (() => void) | void;
-  readonly stopServicesBeforeBackup?: (
-    services: readonly ("teamhub" | "node-services" | "web")[],
-  ) => Promise<void>;
-  /**
-   * Ensures PostgreSQL is running (without starting TeamHub, node-services,
-   * web, or LiveKit) right before `restoreDatabase` during pre-commit rollback
-   * or post-reboot startup recovery.
-   */
-  readonly ensureDatabaseRunning?: () => Promise<void>;
-  readonly backupDatabase?: (
-    appVersion: string,
-    signal?: AbortSignal,
-  ) => Promise<string | undefined>;
-  readonly restoreDatabase?: (backupFile: string) => Promise<void>;
-  readonly restartServices: (
-    release: LocalReleaseDescriptor,
-    changed: readonly BundleModuleId[],
-  ) => Promise<void>;
-  readonly restoreBaselineServices?: (
-    changed: readonly BundleModuleId[],
-  ) => Promise<void>;
-  /** Delegates localmodels kit hot-swapping to the Go computer daemon. */
-  readonly applyLocalmodels?: (
-    release: LocalReleaseDescriptor,
-    options?: LocalmodelsApplyOptions,
-  ) => Promise<LocalmodelsApplyOutcome>;
-  readonly buildHealthProbes: (
-    release: LocalReleaseDescriptor | undefined,
-    changed: readonly BundleModuleId[],
-  ) => readonly HealthProbe[];
-  readonly readFailedServiceLogs?: (
-    failedProbes: readonly string[],
-  ) => Promise<Record<string, string>>;
-  readonly onProgress?: (progress: ReleaseProgressUpdate) => void;
-  readonly onComplete?: (
-    release: LocalReleaseDescriptor,
-  ) => Promise<void> | void;
-  readonly onRollbackComplete?: (
-    notice: RollbackNotice,
-  ) => Promise<void> | void;
-  /**
-   * Invoked while `suspendAutoRecovery` is still held whenever a pre-commit
-   * `rollbackSafe: false` database restore fails so the host fails local
-   * auto-recovery closed and shows a manual-recovery error screen instead of
-   * letting watch recovery resume V1 against the un-restored V2 database.
-   */
-  readonly onManualRecoveryBlocked?: (
-    reason: string,
-    dbBackupFile?: string,
-  ) => Promise<void> | void;
-  readonly onAbort?: (version: string, reason: string) => Promise<void> | void;
-  /**
-   * Synchronously notified whenever the orchestrator discards a staged or
-   * deferred candidate (denylisted, `<= current`, missing descriptor, or
-   * suppressed) so `BundleUpdater` leaves `staged` cleanly instead of stranding
-   * unified update state on `checking`.
-   */
-  readonly onStagedCandidateDiscarded?: (
-    appVersion: string,
-    reason: string,
-  ) => void;
-  readonly completePauseMs?: number;
-  readonly rollbackPauseMs?: number;
-  readonly healthGateTimeoutMs?: number;
-  readonly healthGateIntervalMs?: number;
-  readonly observationWindowMs?: number;
-  readonly observationMaxCrashes?: number;
-  readonly observationPollIntervalMs?: number;
-  /**
-   * Maximum time `prepareShutdown()` waits for an active V2 apply, recovery,
-   * or rollback transition to settle before allowing `LocalServer` shutdown.
-   */
-  readonly shutdownWaitMs?: number;
-  /**
-   * When true, `start()` skips automatic startup pending recovery because the
-   * caller (e.g. `LocalServer.beforeResume`) runs `recoverInterruptedPending()`
-   * right before resuming local services.
-   */
-  readonly deferStartupRecovery?: boolean;
-  /**
-   * Minimum cooldown window between consecutive automatic/forced backend
-   * update restarts; defaults to 10 minutes.
-   */
-  readonly updateCooldownMs?: number;
-  readonly now?: () => number;
-}
-
-export type OrchestratorState =
-  | { readonly kind: "idle" }
-  | {
-      readonly kind: "ready";
-      readonly version: string;
-      readonly diff: ReleaseDiff;
-    }
-  | {
-      readonly kind: "waiting";
-      readonly version: string;
-      readonly diff: ReleaseDiff;
-    }
-  | {
-      readonly kind: "applying";
-      readonly version: string;
-      readonly diff: ReleaseDiff;
-    }
-  | {
-      readonly kind: "rolled_back";
-      readonly notice: RollbackNotice;
-    };
-
-const ALL_MODULES: readonly BundleModuleId[] = ["web", "backend"];
 const DEFAULT_SHUTDOWN_WAIT_MS = 8_000;
 export const DEFAULT_IDLE_APPLY_DEBOUNCE_MS = 10_000;
 export const DEFAULT_DRAIN_FENCE_AFTER_MS = 5 * 60_000;
 const VOICE_RECHECK_MIN_MS = 10;
 const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
-const PERMANENT_LOCALMODELS_ERROR_CODES = new Set<string>([
-  "smoke_test_failed",
-  "unpack_verify_failed",
-  "size_mismatch",
-  "kit_rejected",
-  "live_verify_failed",
-  "kit_migrate_failed",
-  "checksum_mismatch",
-  "invalid_signature",
-  "invalid_manifest",
-  "invalid_kit",
-  "unsupported_schema",
-  "unsupported_target",
-  "incompatible_cli_contract",
-  "incompatible_linger_version",
-  "incompatible_runtime_baseline",
-]);
-const NON_PENALIZED_LOCALMODELS_ERROR_CODES = new Set<string>([
-  "canceled",
-  "library_stopping",
-  "updater_disabled",
-  "update_in_progress",
-  "daemon_restarting",
-  "daemon_stopping",
-]);
-
-function isPermanentLocalmodelsError(errorCode: string | undefined): boolean {
-  return Boolean(errorCode && PERMANENT_LOCALMODELS_ERROR_CODES.has(errorCode));
-}
-
-function isNonPenalizedLocalmodelsError(
-  errorCode: string | undefined,
-): boolean {
-  return Boolean(
-    errorCode && NON_PENALIZED_LOCALMODELS_ERROR_CODES.has(errorCode),
-  );
-}
-
-/**
- * Computes the minimal set of changed modules between two release descriptors
- * and derives localmodels-only, web-only, or backend update paths.
- *   - web-only (with unchanged nodeDeps): 0-downtime static-host hot reload (`scope: "web"`)
- *   - backend or nodeDeps changed: atomic backend drain + rolling restart/rollback (`scope: "backend"`)
- */
-export function diffReleaseModules(
-  current: LocalReleaseDescriptor | undefined,
-  next: LocalReleaseDescriptor,
-): ReleaseDiff {
-  const changed: BundleModuleId[] = [];
-  for (const mod of ALL_MODULES) {
-    if (!current || current.modules[mod].sha256 !== next.modules[mod].sha256) {
-      changed.push(mod);
-    }
-  }
-  const nodeDepsChanged =
-    !current || current.infra.nodeDeps !== next.infra.nodeDeps;
-  if (nodeDepsChanged && !changed.includes("backend")) {
-    changed.push("backend");
-  }
-
-  const localmodelsChanged = Boolean(
-    next.modules.localmodels &&
-    (current?.modules.localmodels?.sha256 !== next.modules.localmodels.sha256 ||
-      (next.modules["localmodels-python"] &&
-        current?.modules["localmodels-python"]?.sha256 !==
-          next.modules["localmodels-python"].sha256)),
-  );
-
-  if (
-    current !== undefined &&
-    !nodeDepsChanged &&
-    changed.length === 0 &&
-    localmodelsChanged
-  ) {
-    return {
-      changedModules: [],
-      nodeDepsChanged: false,
-      localmodelsChanged: true,
-      scope: "localmodels",
-      action: "hot-swap-localmodels",
-      requiresDrain: false,
-    };
-  }
-
-  const onlyWeb =
-    !nodeDepsChanged && changed.length === 1 && changed[0] === "web";
-
-  if (onlyWeb) {
-    return {
-      changedModules: changed,
-      nodeDepsChanged,
-      localmodelsChanged,
-      scope: "web",
-      action: "reload-page",
-      requiresDrain: false,
-    };
-  }
-  return {
-    changedModules: changed,
-    nodeDepsChanged,
-    localmodelsChanged,
-    scope: "backend",
-    action: "restart-services",
-    requiresDrain: true,
-  };
-}
 
 /**
  * Coordinates safe V2 bundle transitions:
@@ -355,6 +75,8 @@ export class ReleaseOrchestratorModule implements Module {
   #ctx: ModuleContext | undefined;
   #state: OrchestratorState = { kind: "idle" };
   #stagedVersion: string | undefined;
+  #stagedCandidateSeq = 0;
+  #stagedCandidateFingerprint: string | undefined;
   #stagingSeq = 0;
   #deferredStagedVersion:
     | { readonly version: string; readonly sourceEpoch: number }
@@ -362,6 +84,8 @@ export class ReleaseOrchestratorModule implements Module {
   #deferredPromotePromise: Promise<void> | undefined;
   #stagingPromise: Promise<void> | undefined;
   #applyingPromise: Promise<boolean> | undefined;
+  #activeApply: ActiveApplyAttempt | undefined;
+  #pendingApplyUpgrade: PendingApplyUpgrade | undefined;
   #pureLocalmodelsApplyingPromise: Promise<void> | undefined;
   #localmodelsPreRpcAbort: AbortController | undefined;
   #localmodelsPostCommitPromise: Promise<void> | undefined;
@@ -465,7 +189,10 @@ export class ReleaseOrchestratorModule implements Module {
     this.#sourceEpoch += 1;
     this.#waitApplyEpoch += 1;
     this.#stagingSeq += 1;
+    this.#stagedCandidateSeq += 1;
+    this.#stagedCandidateFingerprint = undefined;
     this.#deferredStagedVersion = undefined;
+    this.#cancelPendingApplyUpgrade();
     this.#localmodelsPreRpcAbort?.abort();
     if (this.#isIrrevocableTransition()) return;
     this.#clearCooldownTimer();
@@ -478,6 +205,13 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
       this.#setState({ kind: "idle" });
     }
+  }
+
+  #cancelPendingApplyUpgrade(): void {
+    const pending = this.#pendingApplyUpgrade;
+    if (!pending) return;
+    this.#pendingApplyUpgrade = undefined;
+    pending.resolve(false);
   }
 
   async waitForStaging(): Promise<void> {
@@ -508,10 +242,16 @@ export class ReleaseOrchestratorModule implements Module {
     this.#ctx?.bus.emit("release.staged_discarded", appVersion, reason);
   }
 
+  #clearStagedVersion(version?: string): void {
+    if (version !== undefined && this.#stagedVersion !== version) return;
+    if (this.#stagedVersion === undefined) return;
+    this.#stagedVersion = undefined;
+    this.#stagedCandidateSeq += 1;
+    this.#stagedCandidateFingerprint = undefined;
+  }
+
   #clearCandidateState(version: string): void {
-    if (this.#stagedVersion === version) {
-      this.#stagedVersion = undefined;
-    }
+    this.#clearStagedVersion(version);
     if (
       (this.#state.kind === "ready" || this.#state.kind === "waiting") &&
       this.#state.version === version
@@ -576,7 +316,10 @@ export class ReleaseOrchestratorModule implements Module {
               return;
             }
             this.#stagedVersion = undefined;
+            this.#stagedCandidateSeq += 1;
+            this.#stagedCandidateFingerprint = undefined;
             this.#deferredStagedVersion = undefined;
+            this.#cancelPendingApplyUpgrade();
             this.#rollbackNotice = undefined;
             this.#completedUpdate = undefined;
             if (this.#state.kind !== "idle") {
@@ -678,6 +421,7 @@ export class ReleaseOrchestratorModule implements Module {
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
     this.#deferredStagedVersion = undefined;
+    this.#cancelPendingApplyUpgrade();
     for (const off of this.#unsubscribe.splice(0)) off();
     if (this.#ctx) {
       this.#ctx.get<HealthWatchdogModule>("HealthWatchdog").stopObservation();
@@ -896,10 +640,19 @@ export class ReleaseOrchestratorModule implements Module {
         this.#discardStagedCandidate(appVersion, "manual_recovery_required");
         return;
       }
+      const nextFingerprint = candidateDescriptorFingerprint(next);
       if (this.#state.kind === "waiting") {
-        if (this.#state.version === appVersion) return;
+        if (
+          this.#state.version === appVersion &&
+          this.#stagedCandidateFingerprint === nextFingerprint
+        ) {
+          return;
+        }
         this.#clearCooldownTimer();
+        this.#waitingUserInitiated = false;
         this.#stagedVersion = appVersion;
+        this.#stagedCandidateSeq += 1;
+        this.#stagedCandidateFingerprint = nextFingerprint;
         this.#setState({ kind: "waiting", version: appVersion, diff });
         if (!diff.requiresDrain) {
           this.#releaseDrainFence();
@@ -913,6 +666,8 @@ export class ReleaseOrchestratorModule implements Module {
         return;
       }
       this.#stagedVersion = appVersion;
+      this.#stagedCandidateSeq += 1;
+      this.#stagedCandidateFingerprint = nextFingerprint;
       if (diff.scope === "localmodels" && this.#hooks.applyLocalmodels) {
         this.#setState({ kind: "ready", version: appVersion, diff });
         markSilentAutoApply();
@@ -1169,6 +924,13 @@ export class ReleaseOrchestratorModule implements Module {
     this.#clearCooldownTimer();
     if (this.#shuttingDown || this.#state.kind !== "waiting") return;
     this.#waitApplyEpoch += 1;
+    if (
+      this.#pendingApplyUpgrade &&
+      !this.#pendingApplyUpgrade.force &&
+      this.#pendingApplyUpgrade.startedInWait
+    ) {
+      this.#cancelPendingApplyUpgrade();
+    }
     this.#autoApplyDismissedVersions.add(this.#state.version);
     this.#revertAutoWaitToReady(this.#state);
   }
@@ -1199,16 +961,107 @@ export class ReleaseOrchestratorModule implements Module {
     }
   }
 
-  applyStaged(options?: {
-    readonly force?: boolean;
-    readonly userInitiated?: boolean;
-  }): Promise<boolean> {
+  #canRunPendingUpgrade(
+    rejection: PrecheckRejectionReason | undefined,
+    attempt: ActiveApplyAttempt,
+    pending: PendingApplyUpgrade | undefined = this.#pendingApplyUpgrade,
+  ): pending is PendingApplyUpgrade {
+    if (!pending) return false;
+    return canPendingUpgradeOvercome(rejection, attempt, pending, {
+      shuttingDown: this.#shuttingDown,
+      sourceEpoch: this.#sourceEpoch,
+      waitApplyEpoch: this.#waitApplyEpoch,
+      stagedVersion: this.#stagedVersion,
+      stagedCandidateSeq: this.#stagedCandidateSeq,
+      hasManualRecovery: this.#hasInMemoryManualRecovery(),
+      rollbackInProgress: Boolean(this.#hooks.isRollbackInProgress?.()),
+    });
+  }
+
+  #createApplyAttempt(
+    force: boolean,
+    userInitiated: boolean,
+    expectedFingerprint?: string,
+  ): ActiveApplyAttempt {
+    const startedInWait = !force && this.#state.kind === "waiting";
+    const { promise, resolve } = createDeferred<boolean>();
+    return {
+      force,
+      userInitiated,
+      sourceEpoch: this.#sourceEpoch,
+      waitApplyEpoch: this.#waitApplyEpoch,
+      autoWaitApplyEpoch: this.#autoWaitApplyEpoch,
+      startedInWait,
+      startedInAutoWait:
+        startedInWait && !userInitiated && this.#waitingSource === "auto",
+      requestedVersion: this.#stagedVersion,
+      requestedCandidateSeq: this.#stagedCandidateSeq,
+      expectedFingerprint,
+      enteredApplying: false,
+      precheckRejection: undefined,
+      resolvedVersion: undefined,
+      promise,
+      resolve,
+    };
+  }
+
+  #joinInFlightApply(force: boolean, userInitiated: boolean): Promise<boolean> {
+    const active = this.#activeApply;
+    if (!active || active.enteredApplying) {
+      return this.#applyingPromise!;
+    }
+    if (
+      !isStrongerApplyRequest(
+        active,
+        { force, userInitiated },
+        this.#waitApplyEpoch,
+        this.#autoWaitApplyEpoch,
+      )
+    ) {
+      return active.promise;
+    }
+    const existing = this.#pendingApplyUpgrade;
+    if (
+      existing &&
+      existing.sourceEpoch === this.#sourceEpoch &&
+      existing.requestedVersion === this.#stagedVersion &&
+      existing.requestedCandidateSeq === this.#stagedCandidateSeq
+    ) {
+      if (force) {
+        existing.force = true;
+        existing.startedInWait = false;
+      }
+      if (userInitiated) {
+        existing.userInitiated = true;
+      }
+      return existing.promise;
+    }
+    if (existing) {
+      this.#cancelPendingApplyUpgrade();
+    }
+    const { promise, resolve } = createDeferred<boolean>();
+    this.#pendingApplyUpgrade = {
+      force,
+      userInitiated,
+      startedInWait: !force && this.#state.kind === "waiting",
+      sourceEpoch: this.#sourceEpoch,
+      waitApplyEpoch: this.#waitApplyEpoch,
+      requestedVersion: this.#stagedVersion,
+      requestedCandidateSeq: this.#stagedCandidateSeq,
+      requestedFingerprint: this.#stagedCandidateFingerprint,
+      promise,
+      resolve,
+    };
+    return promise;
+  }
+
+  applyStaged(options?: ApplyRequestOptions): Promise<boolean> {
     if (this.#shuttingDown || !this.#ctx) {
-      this.#releaseDrainFence();
+      if (!this.#applyingPromise) this.#releaseDrainFence();
       return Promise.resolve(false);
     }
     if (this.#hasInMemoryManualRecovery()) {
-      this.#releaseDrainFence();
+      if (!this.#applyingPromise) this.#releaseDrainFence();
       this.#ctx.log.warn(
         "release_orchestrator.apply_blocked_by_manual_recovery",
         {
@@ -1223,76 +1076,124 @@ export class ReleaseOrchestratorModule implements Module {
       return Promise.resolve(false);
     }
     if (this.#hooks.isRollbackInProgress?.()) {
-      this.#releaseDrainFence();
+      if (!this.#applyingPromise) this.#releaseDrainFence();
       this.#ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
         state: this.#state.kind,
       });
       return Promise.resolve(false);
     }
-    if (this.#applyingPromise) return this.#applyingPromise;
     const force = options?.force === true;
     const userInitiated = options?.userInitiated === true;
-    const waitApplyEpoch = this.#waitApplyEpoch;
-    const autoWaitApplyEpoch = this.#autoWaitApplyEpoch;
-    const startedInWait = !force && this.#state.kind === "waiting";
-    const startedInAutoWait =
-      startedInWait && !userInitiated && this.#waitingSource === "auto";
+    if (this.#applyingPromise) {
+      return this.#joinInFlightApply(force, userInitiated);
+    }
+    const initialAttempt = this.#createApplyAttempt(force, userInitiated);
     let appliedVersion: string | undefined;
     let applySucceeded = false;
-    const run = this.#applyStagedInternal(
-      {
-        force,
-        userInitiated,
-        waitApplyEpoch,
-        autoWaitApplyEpoch,
-        startedInWait,
-        startedInAutoWait,
-      },
-      (version) => {
-        appliedVersion = version;
-      },
-    )
-      .then((succeeded) => {
-        applySucceeded = succeeded;
-        return succeeded;
-      })
-      .finally(() => {
-        if (this.#applyingPromise === run) this.#applyingPromise = undefined;
-        const deferred = this.#deferredStagedVersion;
-        this.#deferredStagedVersion = undefined;
-        const suppressedSameApply =
-          applySucceeded &&
-          deferred !== undefined &&
-          deferred.version === appliedVersion;
-        if (!deferred || this.#shuttingDown) return;
-        if (suppressedSameApply) {
-          this.#discardStagedCandidate(deferred.version, "already_applied");
-          return;
+    let pendingFinalResolve:
+      | { readonly resolve: (value: boolean) => void; readonly value: boolean }
+      | undefined;
+    const run = (async (): Promise<boolean> => {
+      let currentAttempt: ActiveApplyAttempt | undefined = initialAttempt;
+      while (currentAttempt) {
+        this.#activeApply = currentAttempt;
+        let succeeded: boolean;
+        try {
+          succeeded = await this.#applyStagedInternal(currentAttempt);
+        } finally {
+          if (this.#activeApply === currentAttempt) {
+            this.#activeApply = undefined;
+          }
         }
-        if (this.#hasInMemoryManualRecovery()) {
-          this.#discardStagedCandidate(
-            deferred.version,
-            "manual_recovery_required",
+        if (succeeded) {
+          appliedVersion = currentAttempt.resolvedVersion;
+          applySucceeded = true;
+        }
+        const pending = this.#pendingApplyUpgrade;
+        const shouldRetry =
+          !succeeded &&
+          !currentAttempt.enteredApplying &&
+          this.#canRunPendingUpgrade(
+            currentAttempt.precheckRejection,
+            currentAttempt,
+            pending,
           );
-          return;
+        if (shouldRetry && pending) {
+          this.#pendingApplyUpgrade = undefined;
+          currentAttempt.resolve(succeeded);
+          if (this.#state.kind === "waiting" && pending.userInitiated) {
+            this.#waitingSource = "manual";
+            this.#waitingUserInitiated = true;
+          }
+          const nextAttempt = this.#createApplyAttempt(
+            pending.force,
+            pending.userInitiated,
+            pending.requestedFingerprint,
+          );
+          currentAttempt = {
+            ...nextAttempt,
+            promise: pending.promise,
+            resolve: pending.resolve,
+          };
+          continue;
         }
-        if (deferred.sourceEpoch !== this.#sourceEpoch) return;
-        const promote = this.#promoteDeferredStagedVersion(deferred)
-          .catch((err) => {
-            this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
-              appVersion: deferred.version,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(() => {
-            if (this.#deferredPromotePromise === promote) {
-              this.#deferredPromotePromise = undefined;
-            }
+        if (pending) {
+          this.#pendingApplyUpgrade = undefined;
+          pending.resolve(
+            pending.sourceEpoch === this.#sourceEpoch ? succeeded : false,
+          );
+        }
+        pendingFinalResolve = {
+          resolve: currentAttempt.resolve,
+          value: succeeded,
+        };
+        return succeeded;
+      }
+      return false;
+    })().finally(() => {
+      this.#activeApply = undefined;
+      if (this.#applyingPromise === run) this.#applyingPromise = undefined;
+      if (this.#pendingApplyUpgrade) {
+        const leftover = this.#pendingApplyUpgrade;
+        this.#pendingApplyUpgrade = undefined;
+        leftover.resolve(false);
+      }
+      pendingFinalResolve?.resolve(pendingFinalResolve.value);
+      const deferred = this.#deferredStagedVersion;
+      this.#deferredStagedVersion = undefined;
+      const suppressedSameApply =
+        applySucceeded &&
+        deferred !== undefined &&
+        deferred.version === appliedVersion;
+      if (!deferred || this.#shuttingDown) return;
+      if (suppressedSameApply) {
+        this.#discardStagedCandidate(deferred.version, "already_applied");
+        return;
+      }
+      if (this.#hasInMemoryManualRecovery()) {
+        this.#discardStagedCandidate(
+          deferred.version,
+          "manual_recovery_required",
+        );
+        return;
+      }
+      if (deferred.sourceEpoch !== this.#sourceEpoch) return;
+      const promote = this.#promoteDeferredStagedVersion(deferred)
+        .catch((err) => {
+          this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
+            appVersion: deferred.version,
+            error: err instanceof Error ? err.message : String(err),
           });
-        this.#deferredPromotePromise = promote;
-      });
+        })
+        .finally(() => {
+          if (this.#deferredPromotePromise === promote) {
+            this.#deferredPromotePromise = undefined;
+          }
+        });
+      this.#deferredPromotePromise = promote;
+    });
     this.#applyingPromise = run;
-    return run;
+    return initialAttempt.promise;
   }
 
   async #promoteDeferredStagedVersion(deferred: {
@@ -1356,18 +1257,8 @@ export class ReleaseOrchestratorModule implements Module {
     }
   }
 
-  async #applyStagedInternal(
-    context: {
-      readonly force: boolean;
-      readonly userInitiated: boolean;
-      readonly waitApplyEpoch: number;
-      readonly autoWaitApplyEpoch: number;
-      readonly startedInWait: boolean;
-      readonly startedInAutoWait: boolean;
-    },
-    onVersionResolved?: (version: string) => void,
-  ): Promise<boolean> {
-    const sourceEpoch = this.#sourceEpoch;
+  async #applyStagedInternal(attempt: ActiveApplyAttempt): Promise<boolean> {
+    const sourceEpoch = attempt.sourceEpoch;
     let delegatedToApplyVersion = false;
     try {
       if (this.#recoveryPromise) await this.#recoveryPromise;
@@ -1398,6 +1289,8 @@ export class ReleaseOrchestratorModule implements Module {
         if (!localMode) {
           const discardedVersion = this.#stagedVersion;
           this.#stagedVersion = undefined;
+          this.#stagedCandidateSeq += 1;
+          this.#stagedCandidateFingerprint = undefined;
           this.#deferredStagedVersion = undefined;
           if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
             this.#setState({ kind: "idle" });
@@ -1423,12 +1316,9 @@ export class ReleaseOrchestratorModule implements Module {
       }
       const version = this.#stagedVersion;
       if (!version) return false;
-      onVersionResolved?.(version);
+      attempt.resolvedVersion = version;
       delegatedToApplyVersion = true;
-      return await this.#applyVersion(version, {
-        ...context,
-        sourceEpoch,
-      });
+      return await this.#applyVersion(version, attempt);
     } catch (error) {
       if (!delegatedToApplyVersion) {
         if (sourceEpoch === this.#sourceEpoch) {
@@ -1534,15 +1424,7 @@ export class ReleaseOrchestratorModule implements Module {
 
   async #applyVersion(
     version: string,
-    context: {
-      readonly force: boolean;
-      readonly userInitiated: boolean;
-      readonly sourceEpoch: number;
-      readonly waitApplyEpoch: number;
-      readonly autoWaitApplyEpoch: number;
-      readonly startedInWait: boolean;
-      readonly startedInAutoWait: boolean;
-    },
+    attempt: ActiveApplyAttempt,
   ): Promise<boolean> {
     const {
       force,
@@ -1552,30 +1434,59 @@ export class ReleaseOrchestratorModule implements Module {
       autoWaitApplyEpoch,
       startedInWait,
       startedInAutoWait,
-    } = context;
+      expectedFingerprint,
+    } = attempt;
     const ctx = this.#ctx!;
     const store = ctx.get<BundleStoreModule>("BundleStore");
     const watchdog = ctx.get<HealthWatchdogModule>("HealthWatchdog");
     this.#clearIdleDebounceTimer();
 
     const isWaitingCancelledOrDisabled = (): boolean => {
+      let cancelled = false;
       if (startedInWait && waitApplyEpoch !== this.#waitApplyEpoch) {
-        return true;
-      }
-      if (startedInAutoWait) {
-        if (autoWaitApplyEpoch !== this.#autoWaitApplyEpoch) return true;
-        if (this.#autoApplyDismissedVersions.has(version)) return true;
-        if (!this.#isAutoApplyEnabled()) {
+        cancelled = true;
+      } else if (startedInAutoWait) {
+        if (
+          autoWaitApplyEpoch !== this.#autoWaitApplyEpoch ||
+          this.#autoApplyDismissedVersions.has(version)
+        ) {
+          cancelled = true;
+        } else if (!this.#isAutoApplyEnabled()) {
           if (
             this.#state.kind === "waiting" &&
             this.#state.version === version
           ) {
             this.#revertAutoWaitToReady(this.#state);
           }
-          return true;
+          cancelled = true;
+        } else if (
+          this.#state.kind !== "waiting" ||
+          this.#state.version !== version
+        ) {
+          cancelled = true;
         }
-        if (this.#state.kind !== "waiting" || this.#state.version !== version) {
-          return true;
+      }
+      if (cancelled) {
+        attempt.precheckRejection = "wait_cancelled";
+      }
+      return cancelled;
+    };
+
+    const abortForChangedCandidate = (
+      release: LocalReleaseDescriptor,
+      freshDiff: ReleaseDiff,
+    ): false => {
+      const latestFingerprint = candidateDescriptorFingerprint(release);
+      if (this.#stagedVersion === version) {
+        this.#stagedCandidateSeq += 1;
+        this.#stagedCandidateFingerprint = latestFingerprint;
+      }
+      if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+        if (
+          (this.#state.kind === "waiting" || this.#state.kind === "ready") &&
+          this.#state.version === version
+        ) {
+          this.#revertAutoWaitToReady({ version, diff: freshDiff });
         }
       }
       return false;
@@ -1646,6 +1557,12 @@ export class ReleaseOrchestratorModule implements Module {
         return false;
       }
       const diff = diffReleaseModules(current, next);
+      if (
+        expectedFingerprint !== undefined &&
+        candidateDescriptorFingerprint(next) !== expectedFingerprint
+      ) {
+        return abortForChangedCandidate(next, diff);
+      }
 
       if (diff.scope === "localmodels") {
         this.#releaseDrainFence();
@@ -1655,6 +1572,7 @@ export class ReleaseOrchestratorModule implements Module {
           sourceEpoch,
           () => {
             delegatedLocalmodels = true;
+            attempt.enteredApplying = true;
           },
         );
       }
@@ -1675,6 +1593,11 @@ export class ReleaseOrchestratorModule implements Module {
               sourceEpoch !== this.#sourceEpoch ||
               isWaitingCancelledOrDisabled()
             ) {
+              return false;
+            }
+            attempt.precheckRejection = "cooldown";
+            if (this.#canRunPendingUpgrade("cooldown", attempt)) {
+              keepWaitingState = true;
               return false;
             }
             ctx.log.info("release_orchestrator.apply_deferred_cooldown", {
@@ -1706,6 +1629,12 @@ export class ReleaseOrchestratorModule implements Module {
         }
         if (busy) {
           if (!force) {
+            attempt.precheckRejection = "busy";
+            if (this.#canRunPendingUpgrade("busy", attempt)) {
+              keepWaitingState = true;
+              return false;
+            }
+            this.#clearCooldownTimer();
             this.#releaseDrainFence();
             if (userInitiated) {
               this.#waitingSource = "manual";
@@ -1802,6 +1731,12 @@ export class ReleaseOrchestratorModule implements Module {
 
       activeRelease = acquired.release;
       activeDiff = diffReleaseModules(current, activeRelease);
+      if (
+        expectedFingerprint !== undefined &&
+        candidateDescriptorFingerprint(activeRelease) !== expectedFingerprint
+      ) {
+        return abortForChangedCandidate(activeRelease, activeDiff);
+      }
       if (activeDiff.scope === "localmodels") {
         const handoff = {
           release: activeRelease,
@@ -1815,6 +1750,7 @@ export class ReleaseOrchestratorModule implements Module {
           sourceEpoch,
           () => {
             delegatedLocalmodels = true;
+            attempt.enteredApplying = true;
           },
           handoff,
         );
@@ -1840,6 +1776,12 @@ export class ReleaseOrchestratorModule implements Module {
         }
         const finalActiveOps = this.#hooks.activeOperations();
         if (finalActiveOps > 0 || !finalVoiceIdle) {
+          attempt.precheckRejection = "busy";
+          if (this.#canRunPendingUpgrade("busy", attempt)) {
+            keepWaitingState = true;
+            return false;
+          }
+          this.#clearCooldownTimer();
           this.#releaseDrainFence();
           if (userInitiated) {
             this.#waitingSource = "manual";
@@ -1864,6 +1806,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#waitingUserInitiated = false;
       this.#autoApplyDismissedVersions.delete(version);
       enteredApplying = true;
+      attempt.enteredApplying = true;
       this.#setState({ kind: "applying", version, diff: activeDiff });
     } catch (error) {
       if (!enteredApplying && !delegatedLocalmodels) {
@@ -1901,8 +1844,12 @@ export class ReleaseOrchestratorModule implements Module {
     } finally {
       if (!enteredApplying) {
         releaseApplying?.();
+        const handedOffToPendingUpgrade =
+          attempt.precheckRejection === "wait_cancelled" &&
+          this.#canRunPendingUpgrade("wait_cancelled", attempt);
         if (
           !keepWaitingState &&
+          !handedOffToPendingUpgrade &&
           !delegatedLocalmodels &&
           sourceEpoch === this.#sourceEpoch
         ) {
@@ -2113,6 +2060,8 @@ export class ReleaseOrchestratorModule implements Module {
         writeFenceEnabled = false;
       }
       this.#stagedVersion = undefined;
+      this.#stagedCandidateSeq += 1;
+      this.#stagedCandidateFingerprint = undefined;
       this.#rollbackNotice = undefined;
       this.#completedUpdate = {
         version,
@@ -2269,9 +2218,7 @@ export class ReleaseOrchestratorModule implements Module {
           this.#autoApplyDismissedVersions.add(version);
           this.#setState({ kind: "ready", version, diff: activeDiff });
         } else {
-          if (this.#stagedVersion === version) {
-            this.#stagedVersion = undefined;
-          }
+          this.#clearStagedVersion(version);
           if (this.#state.kind !== "idle") {
             this.#setState({ kind: "idle" });
           }
@@ -2379,7 +2326,7 @@ export class ReleaseOrchestratorModule implements Module {
         ctx.log.warn("release_orchestrator.localmodels_hook_missing", {
           appVersion: version,
         });
-        this.#stagedVersion = undefined;
+        this.#clearStagedVersion();
         this.#setState({ kind: "idle" });
         ctx.bus.emit(
           "release.localmodels_failed",
@@ -2441,6 +2388,9 @@ export class ReleaseOrchestratorModule implements Module {
           this.#clearCandidateState(version);
           this.#discardStagedCandidate(version, "no_changes");
         } else if (this.#stagedVersion === version) {
+          this.#stagedCandidateSeq += 1;
+          this.#stagedCandidateFingerprint =
+            candidateDescriptorFingerprint(activeRelease);
           if (this.#state.kind === "waiting") {
             this.#revertAutoWaitToReady({ version, diff: freshDiff });
           } else {
@@ -2508,7 +2458,7 @@ export class ReleaseOrchestratorModule implements Module {
             .catch(() => undefined);
         }
         if (isStale()) return false;
-        this.#stagedVersion = undefined;
+        this.#clearStagedVersion();
         this.#setState({ kind: "idle" });
         ctx.bus.emit("release.localmodels_failed", version, reason);
         return false;
@@ -2573,7 +2523,7 @@ export class ReleaseOrchestratorModule implements Module {
           await this.#clearLocalmodelsPendingIfSafe(store, version);
         }
         if (!isStale()) {
-          this.#stagedVersion = undefined;
+          this.#clearStagedVersion();
           this.#setState({ kind: "idle" });
           ctx.bus.emit("release.localmodels_failed", version, reason);
         }
@@ -2581,9 +2531,7 @@ export class ReleaseOrchestratorModule implements Module {
       }
 
       const sourceSwitched = sourceEpoch !== this.#sourceEpoch;
-      if (this.#stagedVersion === version) {
-        this.#stagedVersion = undefined;
-      }
+      this.#clearStagedVersion(version);
       if (!sourceSwitched) {
         this.#rollbackNotice = undefined;
       }
@@ -2612,9 +2560,7 @@ export class ReleaseOrchestratorModule implements Module {
         this.#state.kind === "applying" &&
         this.#state.version === version
       ) {
-        if (this.#stagedVersion === version) {
-          this.#stagedVersion = undefined;
-        }
+        this.#clearStagedVersion(version);
         if (sourceEpoch === this.#sourceEpoch) {
           this.#setState({ kind: "idle" });
         } else {
@@ -2921,7 +2867,7 @@ export class ReleaseOrchestratorModule implements Module {
           error: err instanceof Error ? err.message : String(err),
         });
       });
-      this.#stagedVersion = undefined;
+      this.#clearStagedVersion();
       const notice: RollbackNotice = {
         fromVersion: failedVersion,
         toVersion: failedVersion,
@@ -3093,7 +3039,7 @@ export class ReleaseOrchestratorModule implements Module {
           }
         }
       }
-      this.#stagedVersion = undefined;
+      this.#clearStagedVersion();
       const restoredVersion =
         restoredPtr?.appVersion ??
         previousRelease?.appVersion ??
