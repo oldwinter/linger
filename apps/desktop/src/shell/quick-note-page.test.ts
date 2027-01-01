@@ -968,7 +968,7 @@ describe("#3600 quick-note error surface sanitization", () => {
     "sanitizes submit, context, ask snapshot, and dispatch failures (%s)",
     async (language) => {
       const leak =
-        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at quick/ipc.js:142";
+        "127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at quick/ipc.js:142";
       let snapshotListener: ((snapshot: unknown) => void) | undefined;
       const getContext = vi.fn(async () => {
         throw new Error(leak);

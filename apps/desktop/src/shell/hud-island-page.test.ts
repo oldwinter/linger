@@ -372,7 +372,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     const closeBtn = document.getElementById(
       "drop-close-btn",
     ) as HTMLButtonElement;
-    expect(status?.textContent).toBe("Files must be 20 MB or smaller.");
+    expect(status?.textContent).toBe("Couldn't hand off files. Try again.");
     expect(status?.dataset.tone).toBe("error");
     expect(closeBtn.hidden).toBe(false);
     expect(closeBtn.disabled).toBe(false);
@@ -1323,7 +1323,7 @@ describe("#3600 HUD error surface sanitization", () => {
   it.each(["en", "zh-CN"] as const)(
     "falls back for prototype recall reasons and IPC error payloads (%s)",
     async (language) => {
-      const leak = String.raw`SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock file:///etc/passwd at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
       const hud = mountHudIsland({
         language,
         initialSnapshot: defaultSnapshot({
@@ -1385,7 +1385,7 @@ describe("#3600 HUD error surface sanitization", () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(document.getElementById("ny-status")?.textContent).not.toMatch(
-        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
 
       const drop = mountHudIsland({
@@ -1408,7 +1408,7 @@ describe("#3600 HUD error surface sanitization", () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(document.getElementById("drop-status")?.textContent).not.toMatch(
-        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
       expect(drop.handoffFiles).toHaveBeenCalled();
     },

@@ -2337,14 +2337,18 @@
         }
 
         function extractErrorCode(val, seen) {
+          if (typeof val === "string") {
+            const code = val.trim();
+            return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+          }
           if (val == null || typeof val !== "object" || Array.isArray(val))
             return "";
           if (seen.has(val)) return "";
           seen.add(val);
           try {
             for (const key of ["code", "errorCode"]) {
-              if (typeof val[key] === "string" && val[key].trim())
-                return val[key].trim();
+              const code = extractErrorCode(val[key], seen);
+              if (code) return code;
             }
             for (const key of ["error", "detail", "reason", "message"]) {
               const nested = extractErrorCode(val[key], seen);
@@ -2366,16 +2370,14 @@
           MODEL_CODE_ONLY: "catalogUnavailable",
         };
 
-        function formatErrorMessage(err, fallback) {
+        function formatErrorMessage(err, fallbackKey = "errUnknownAction") {
           const code = extractErrorCode(err, new Set());
           if (
             code &&
             Object.prototype.hasOwnProperty.call(GATEWAY_ERROR_CODE_KEYS, code)
           )
             return t(GATEWAY_ERROR_CODE_KEYS[code]);
-          return typeof fallback === "string" && fallback.trim()
-            ? fallback
-            : t("errUnknownAction");
+          return t(fallbackKey);
         }
 
         function normalizeCatalogItemError(rawError) {
@@ -5307,7 +5309,7 @@
               const res = await api.gatewayMode.upgradeStandaloneToFull();
               if (!res || !res.ok) {
                 showToast(
-                  formatErrorMessage(res, t("upgradeErrorFallback")),
+                  formatErrorMessage(res, "upgradeErrorFallback"),
                   true,
                 );
               }
@@ -5386,10 +5388,10 @@
               state.gatewayMode = res.state;
             } else {
               if (res && res.state) state.gatewayMode = res.state;
-              showToast(formatErrorMessage(res, t("exitFailedFallback")), true);
+              showToast(formatErrorMessage(res, "exitFailedFallback"), true);
             }
           } catch (err) {
-            showToast(formatErrorMessage(err, t("exitFailedFallback")), true);
+            showToast(formatErrorMessage(err, "exitFailedFallback"), true);
           } finally {
             if (!exitedOk) {
               state.exiting = false;
@@ -5431,7 +5433,7 @@
               if (res?.ok) showToast(t("settingsDiagnosticsSaved"));
               else if (res?.code !== "CANCELLED")
                 showToast(
-                  formatErrorMessage(res, t("resourcesExportFailed")),
+                  formatErrorMessage(res, "resourcesExportFailed"),
                   true,
                 );
             },

@@ -5861,7 +5861,7 @@ describe("#3600 gateway error surface sanitization", () => {
   it.each(["en", "zh-CN"] as const)(
     "keeps IPC paths, sockets, URLs, credentials, and stacks out of every surface (%s)",
     async (language) => {
-      const leak = String.raw`SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock file:///etc/passwd at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
       const mounted = await mountGatewayConsoleScript({
         language,
         waitForBootstrap: true,
@@ -5904,7 +5904,7 @@ describe("#3600 gateway error surface sanitization", () => {
         .map((el) => (el ? collectText(el) : ""))
         .join(" ");
       expect(text).not.toMatch(
-        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
       expect(text).toContain(
         language === "zh-CN"
@@ -5929,7 +5929,7 @@ describe("#3600 gateway error surface sanitization", () => {
           : "Port must be an integer between 1024 and 65535.",
       );
       expect(known.byId.get("gw-error-banner")?.textContent).not.toMatch(
-        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
     },
   );

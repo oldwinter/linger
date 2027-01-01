@@ -2847,33 +2847,31 @@
         DROP_UNSAFE_PATH: "dropUnsafePath",
       };
 
+      const extractHudErrorCode = (value, seen = new Set()) => {
+        if (typeof value === "string") {
+          const code = value.trim();
+          return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+        }
+        if (value == null || typeof value !== "object" || Array.isArray(value))
+          return "";
+        if (seen.has(value)) return "";
+        seen.add(value);
+        for (const key of ["code", "errorCode"]) {
+          const code = extractHudErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        for (const key of ["error", "detail", "reason", "message"]) {
+          const code = extractHudErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        return "";
+      };
+
       const safeHudError = (result, fallbackKey) => {
-        const code =
-          result &&
-          typeof result === "object" &&
-          typeof result.code === "string"
-            ? result.code.trim()
-            : result &&
-                typeof result === "object" &&
-                typeof result.errorCode === "string"
-              ? result.errorCode.trim()
-              : "";
-        if (
-          code &&
+        const code = extractHudErrorCode(result);
+        return code &&
           Object.prototype.hasOwnProperty.call(HUD_ERROR_CODE_KEYS, code)
-        )
-          return t(HUD_ERROR_CODE_KEYS[code]);
-        const message =
-          result &&
-          typeof result === "object" &&
-          typeof result.message === "string"
-            ? result.message.trim()
-            : "";
-        return message &&
-          !/(?:bearer\b|\bsk_|https?:\/\/|file:\/\/|[a-zA-Z]:\\|(?:^|[\s(])\/(?:var|etc|private|Users|home|tmp|run)\/|\bat\s+\S+:\d+|\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|SQLITE_)|\.sock\b)/i.test(
-            message,
-          )
-          ? message
+          ? t(HUD_ERROR_CODE_KEYS[code])
           : t(fallbackKey);
       };
 

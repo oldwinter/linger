@@ -1194,7 +1194,7 @@ describe("setup page two-step welcome", () => {
     expect($("location-row").dataset.warn).toBe("true");
     expect($("location-change").hidden).toBe(false);
     expect($("location-sub").textContent).toBe(
-      "Not enough free space on this drive.",
+      "LingerX can't write to this folder. Choose another one.",
     );
     expect($("location-reset").hidden).toBe(false);
     $("location-reset").click();
@@ -1316,7 +1316,7 @@ describe("setup page subscription runtimes", () => {
       }),
     );
     expect(inRow("codex", "[data-runtime-sub]").textContent).toBe(
-      "npm exited 1",
+      "Couldn't connect",
     );
     expect(inRow("codex", "[data-runtime-sub]").dataset.warn).toBe("true");
     expect(inRow("codex", "[data-runtime-install]").textContent).toBe(
@@ -1512,7 +1512,7 @@ describe("setup page subscription runtimes", () => {
     );
     expect(inRow("claude", "[data-runtime-sub]").dataset.warn).toBe("true");
     expect(inRow("codex", "[data-runtime-sub]").textContent).toBe(
-      "Custom failure detail",
+      "Authorization didn't finish.",
     );
     push(
       welcome(small, {
@@ -1610,6 +1610,33 @@ describe("setup page BYOK", () => {
     );
   const ops = (run: ReturnType<typeof vi.fn>) =>
     run.mock.calls.map(([command]) => (command as SetupCommand).op);
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps BYOK answer.message details out of the rendered error (%s)",
+    async (language) => {
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val`;
+      const { run } = await openPage(welcome(small), "welcome", language);
+      open("byok");
+      type("byok-url", "https://api.example.com");
+      type("byok-key", "sk-test");
+      type("byok-model", "model");
+      answering(run, welcome(small), async () => ({
+        state: "failed",
+        message: leak,
+      }));
+      $("local-install").click();
+      await vi.waitFor(() =>
+        expect($("byok-status").textContent).toBe(
+          language === "zh-CN"
+            ? zhCN.setup.noAnswer
+            : "LingerX did not answer.",
+        ),
+      );
+      expect(document.body.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val/,
+      );
+    },
+  );
 
   it("asks only for an address, a key and a model, and tests them quietly on Install", async () => {
     const { run } = await openPage(welcome(capable), "welcome");
@@ -1711,9 +1738,7 @@ describe("setup page BYOK", () => {
       },
     });
     await vi.waitFor(() => expect($("byok-status").hidden).toBe(false));
-    expect($("byok-status").textContent).toBe(
-      "Nothing answered at https://llm.example.com/v1 (HTTP 404).",
-    );
+    expect($("byok-status").textContent).toBe("LingerX did not answer.");
     expect($("byok-status").getAttribute("role")).toBe("alert");
     expect(installed(run)).toEqual([]);
     expect($("local-install-label").textContent).toBe("Set up workspace");
@@ -1756,8 +1781,8 @@ describe("setup page BYOK", () => {
       ["BYOK_AUTH_FAILED", "This API key was refused."],
       ["BYOK_NOT_FOUND", "This model wasn't found at this URL."],
       ["BYOK_UPSTREAM_REJECTED", "The endpoint refused the test request."],
-      // Anything else keeps the check's own words.
-      ["BYOK_INVALID_CONFIG", "An HTTPS endpoint needs an API key."],
+      // Anything else uses the generic localized fallback.
+      ["BYOK_INVALID_CONFIG", "LingerX did not answer."],
     ]) {
       answering(run, welcome(small), async () => ({
         state: "failed",
@@ -1977,7 +2002,7 @@ describe("setup page leaving the local model's wait", () => {
     document.querySelector<HTMLButtonElement>('[data-leave="choose"]')!.click();
     await vi.waitFor(() =>
       expect($("leave-error").textContent).toBe(
-        "The installer stopped answering.",
+        "Couldn't reconnect to the installation.",
       ),
     );
     expect(
@@ -2297,7 +2322,9 @@ describe("setup page installing", () => {
     );
     expect($("installing-title").textContent).toBe("Setup stopped");
     expect($("installing-lead").hidden).toBe(true);
-    expect($("installing-error").textContent).toBe("Services did not start");
+    expect($("installing-error").textContent).toBe(
+      "Couldn't reconnect to the installation.",
+    );
     expect($("installing-actions").hidden).toBe(false);
     const section = document.querySelector('[data-step="installing"]')!;
     const shown = [...section.querySelectorAll<HTMLButtonElement>("button")]
@@ -2602,7 +2629,7 @@ describe("#3600 setup error boundary contract", () => {
   it.each(["en", "zh-CN"] as const)(
     "sanitizes local, install, diagnostics, and sign-in errors and ignores malformed state (%s)",
     async (language) => {
-      const leak = String.raw`SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock file:///etc/passwd at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
       const mounted = await openPage(
         state("installing"),
         "installing",
@@ -2625,7 +2652,17 @@ describe("#3600 setup error boundary contract", () => {
         },
       });
       expect($("installing-error").textContent).not.toMatch(
-        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+      mounted.push({
+        ...failedInstall,
+        diagnostics: {
+          file: "report.zip",
+          error: leak,
+        },
+      });
+      expect($("diagnostics-note").textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val/,
       );
       const sendState = state("installing");
       mounted.push({
@@ -2643,7 +2680,7 @@ describe("#3600 setup error boundary contract", () => {
       await Promise.resolve();
       expect($("send-error").textContent).toBe("");
       expect($("send-error").textContent).not.toMatch(
-        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
       const signInState = state("installing");
       mounted.push({

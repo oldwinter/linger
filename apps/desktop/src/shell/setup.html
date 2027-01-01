@@ -6618,48 +6618,32 @@
         LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
       };
 
-      const safeSetupText = (value) => {
-        if (typeof value !== "string") return "";
-        const text = value.trim();
-        return /(?:bearer\b|\bsk_|https?:\/\/|file:\/\/|[a-zA-Z]:\\|(?:^|[\s(])\/(?:var|etc|private|Users|home|tmp|run)\/|\bat\s+\S+:\d+|\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|SQLITE_)|\.sock\b)/i.test(
-          text,
-        )
-          ? ""
-          : text;
+      const extractSetupErrorCode = (value, seen = new Set()) => {
+        if (typeof value === "string") {
+          const code = value.trim();
+          return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+        }
+        if (value == null || typeof value !== "object" || Array.isArray(value))
+          return "";
+        if (seen.has(value)) return "";
+        seen.add(value);
+        for (const key of ["code", "errorCode", "failure"]) {
+          const code = extractSetupErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        for (const key of ["error", "detail", "reason", "message"]) {
+          const code = extractSetupErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        return "";
       };
 
       const safeSetupError = (value, fallbackKey = "installerUnreachable") => {
-        const code =
-          value && typeof value === "object" && typeof value.code === "string"
-            ? value.code.trim()
-            : value &&
-                typeof value === "object" &&
-                typeof value.errorCode === "string"
-              ? value.errorCode.trim()
-              : value &&
-                  typeof value === "object" &&
-                  typeof value.failure === "string" &&
-                  /^[A-Z][A-Z0-9_]+$/.test(value.failure)
-                ? value.failure
-                : typeof value === "string" && /^[A-Z][A-Z0-9_]+$/.test(value)
-                  ? value
-                  : "";
-        if (
-          code &&
+        const code = extractSetupErrorCode(value);
+        return code &&
           Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, code)
-        )
-          return t(SETUP_ERROR_CODE_KEYS[code]);
-        const message =
-          value &&
-          typeof value === "object" &&
-          typeof value.message === "string"
-            ? safeSetupText(value.message)
-            : value &&
-                typeof value === "object" &&
-                typeof value.error === "string"
-              ? safeSetupText(value.error)
-              : safeSetupText(value);
-        return message || t(fallbackKey);
+          ? t(SETUP_ERROR_CODE_KEYS[code])
+          : t(fallbackKey);
       };
 
       // IPC error details stay inside the main process; only safe localized text reaches the page.
@@ -6675,13 +6659,11 @@
         BYOK_UPSTREAM_REJECTED: "byokRejected",
         LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
       };
-      // In detailed BYOK views (Test toast and List models status), keep
-      // upstream HTTP details verbatim while localizing local state-owner
-      // failures by their structured code.
+      // BYOK details use the same strict code allowlist as every other error.
       const byokDetailMessage = (answer) =>
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
-          : (answer?.message ?? "");
+          : safeSetupError(answer, "noAnswer");
       // Asks the main process to test or list an endpoint. The answer comes
       // back in the state the command returns; nothing else waits for it.
       const byokAsk = async (command, field) => {
@@ -7521,10 +7503,12 @@
           return false;
         }
       };
-      const byokFailureMessage = (answer) =>
-        BYOK_FAILURES[answer?.code]
-          ? t(BYOK_FAILURES[answer.code])
-          : answer?.message || t("noAnswer");
+      const byokFailureMessage = (answer) => {
+        const code = answer?.code;
+        return code && Object.prototype.hasOwnProperty.call(BYOK_FAILURES, code)
+          ? t(BYOK_FAILURES[code])
+          : safeSetupError(answer, "noAnswer");
+      };
       const byokFailureField = (answer) =>
         answer?.code === "BYOK_AUTH_FAILED"
           ? "key"
@@ -9597,8 +9581,8 @@
           location.freeBytes != null &&
           neededBytes > 0 &&
           location.freeBytes < neededBytes;
-        const locationErrorText = (detail, fallback) => {
-          if (!detail) return fallback ?? "";
+        const locationErrorText = (detail) => {
+          if (!detail) return "";
           if (detail.code === "not_local") return t("locationNotLocal");
           if (detail.code === "not_found") return t("locationNotFound");
           if (detail.code === "not_writable") return t("locationNotWritable");
@@ -9608,10 +9592,11 @@
               free: String(detail.freeGb),
             });
           }
-          return fallback ?? "";
+          return "";
         };
         const locationWarning =
-          locationErrorText(location.errorDetail, location.error) ||
+          locationErrorText(location.errorDetail) ||
+          (location.error ? t("locationNotWritable") : "") ||
           (spaceLow
             ? t("locationSpaceLow", {
                 needed: String(Math.ceil(neededBytes / GB)),
@@ -10095,7 +10080,7 @@
         const savedKey = saved && JSON.stringify(saved);
         if (saved && savedKey !== shownDiagnostics)
           $("diagnostics-note").textContent = saved.error
-            ? saved.error
+            ? safeSetupError(saved.error, "installerUnreachable")
             : t("savedDiagnostics", { file: saved.file });
         shownDiagnostics = savedKey;
         $("installing-actions").hidden = !failed;
@@ -10287,13 +10272,15 @@
             Math.min(100, (send.sent / Math.max(1, send.total)) * 100) + "%";
         $("send-report").hidden = phase !== "sent";
         $("send-report-id").textContent = phase === "sent" ? send.reportId : "";
+        const sendCode = extractSetupErrorCode(send);
         const sendError =
-          phase === "failed" ? safeSetupError(send, "sendFailed") : "";
+          phase === "failed" &&
+          sendCode &&
+          Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, sendCode)
+            ? safeSetupError(send, "sendFailed")
+            : "";
         $("send-error").textContent =
-          sendError === t("sendFailed") ||
-          (phase === "failed" &&
-            send?.code === "INTERNAL_ERROR" &&
-            !safeSetupText(send?.message))
+          sendError === t("sendFailed") || sendCode === "INTERNAL_ERROR"
             ? ""
             : sendError;
         const primary = {
@@ -10693,10 +10680,7 @@
         try {
           profileAvatarImage = await prepareProfileAvatar(file);
         } catch (error) {
-          profileAvatarError =
-            error instanceof Error && error.message
-              ? error.message
-              : t("profileAvatarUnreadable");
+          profileAvatarError = safeSetupError(error, "profileAvatarUnreadable");
         } finally {
           profileAvatarProcessing = false;
           render();

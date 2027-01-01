@@ -383,7 +383,9 @@ describe("offline.html", () => {
     expect(disclosure.dataset.open).toBe("false");
     expect(disclosureBtn.getAttribute("aria-expanded")).toBe("false");
     expect(drawer.hasAttribute("inert")).toBe(true);
-    expect(document.getElementById("err-pre")!.textContent).toBe(rawReason);
+    expect(document.getElementById("err-pre")!.textContent).toBe(
+      zhCN.offline.failedDescription,
+    );
 
     // Toggling the drawer expands error details and secondary troubleshooting actions.
     disclosureBtn.click();
@@ -536,7 +538,7 @@ describe("offline.html", () => {
     copyButton.focus();
     copyButton.click();
     await vi.waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith("Config parse error at line 24");
+      expect(writeText).toHaveBeenCalledWith(zhCN.offline.failedDescription);
       expect(document.getElementById("toast")!.textContent).toBe(
         zhCN.offline.detailsCopied,
       );
@@ -591,7 +593,7 @@ describe("offline.html", () => {
     expect(document.body.dataset.tone).toBe("rollback");
     expect(document.getElementById("progress-fill")!.style.width).toBe("55%");
     expect(document.getElementById("progress-status")!.textContent).toBe(
-      "Rolling back…",
+      "LingerX is restarting on this computer with the new version. This takes about a minute.",
     );
 
     openOfflinePage("?starting=1", "en");
@@ -850,3 +852,31 @@ it.each(["en", "zh-CN"] as const)(
     expect(document.body.classList.contains("editing")).toBe(false);
   },
 );
+
+describe("#3600 strict query error redaction", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "does not expose failed, title, or detail query text (%s)",
+    (language) => {
+      const failed = "file:///home/x";
+      const title = "sk_live_123";
+      const detail = "127.0.0.1:18789";
+      openOfflinePage(
+        `?failed=${encodeURIComponent(failed)}&title=${encodeURIComponent(title)}&detail=${encodeURIComponent(detail)}`,
+        language,
+      );
+      const text = document.body.textContent ?? "";
+      expect(text).not.toContain(failed);
+      expect(text).not.toContain(title);
+      expect(text).not.toContain(detail);
+      expect(document.getElementById("err-pre")?.textContent).not.toContain(
+        failed,
+      );
+      expect(document.getElementById("title")?.textContent).not.toContain(
+        title,
+      );
+      expect(
+        document.getElementById("progress-status")?.textContent,
+      ).not.toContain(detail);
+    },
+  );
+});

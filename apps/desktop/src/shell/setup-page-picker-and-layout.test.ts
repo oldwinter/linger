@@ -156,7 +156,7 @@ describe("setup page Report issue", () => {
   it("retries a send that can be retried, else saves it to Downloads", async () => {
     const { run, push } = await openPage(failed({ phase: "idle" }));
     push(failed({ phase: "failed", error: "Couldn't reach it", retry: true }));
-    expect($("send-error").textContent).toBe("Couldn't reach it");
+    expect($("send-error").textContent).toBe("");
     expect($("send-primary").textContent).toBe("Try Again");
     $("send-primary").click();
     await vi.waitFor(() =>
@@ -1750,7 +1750,9 @@ describe("setup page install location and free space", () => {
     // Beside Reset the path is shortened in the middle; the tooltip has it all.
     expect($("location-path").textContent).toBe("/Volumes/…dOnly/Linger");
     expect($("location-path").title).toBe("/Volumes/ReadOnly/Linger");
-    expect($("location-sub").textContent).toBe(errorMessage);
+    expect($("location-sub").textContent).toBe(
+      "LingerX can't write to this folder. Choose another one.",
+    );
     expect($("location-reset").hidden).toBe(false);
     expect($("location-reset").textContent).toBe("Reset");
     expect(button("local-install").disabled).toBe(true);
@@ -2414,9 +2416,7 @@ describe("setup page intent-triggered Pi prewarm", () => {
     );
     button("byok-list").click();
     await vi.waitFor(() => expect($("byok-model-note").hidden).toBe(false));
-    expect($("byok-model-note").textContent).toBe(
-      "Endpoint does not expose /models.",
-    );
+    expect($("byok-model-note").textContent).toBe("LingerX did not answer.");
     fill("byok-model", "custom-model-id");
     expect(button("byok-test").disabled).toBe(false);
     expect(button("local-install").disabled).toBe(false);
@@ -2542,7 +2542,9 @@ describe("setup page intent-triggered Pi prewarm", () => {
     // Manual refresh click without key -> error IS shown.
     button("byok-list").click();
     await vi.waitFor(() => expect($("byok-model-note").hidden).toBe(false));
-    expect($("byok-model-note").textContent).toContain("HTTP 401");
+    expect($("byok-model-note").textContent).toContain(
+      "LingerX did not answer.",
+    );
 
     // Typing into API key immediately clears the previous model list error.
     fill("byok-key", "sk-partial");
@@ -2552,7 +2554,9 @@ describe("setup page intent-triggered Pi prewarm", () => {
     // Auto fetch with a key that still fails -> error IS shown.
     $("byok-key").dispatchEvent(new FocusEvent("blur"));
     await vi.waitFor(() => expect($("byok-model-note").hidden).toBe(false));
-    expect($("byok-model-note").textContent).toContain("HTTP 401");
+    expect($("byok-model-note").textContent).toContain(
+      "LingerX did not answer.",
+    );
 
     // Local endpoint with empty key that succeeds -> models populate normally.
     nextModels = {
@@ -2708,7 +2712,7 @@ describe("setup page intent-triggered Pi prewarm", () => {
     // Unsupported MIME type shows error and keeps letter preview usable.
     selectFile(new File(["gif"], "avatar.gif", { type: "image/gif" }));
     await vi.waitFor(() => expect(avatarError.hidden).toBe(false));
-    expect(avatarError.textContent).toBe("Choose a JPEG, PNG, or WebP image.");
+    expect(avatarError.textContent).toBe("Could not read that image.");
     expect(avatarImg.hidden).toBe(true);
     expect(avatarPreview.hidden).toBe(false);
 
@@ -2718,7 +2722,7 @@ describe("setup page intent-triggered Pi prewarm", () => {
     });
     selectFile(huge);
     await vi.waitFor(() =>
-      expect(avatarError.textContent).toBe("Choose an image under 5 MB."),
+      expect(avatarError.textContent).toBe("Could not read that image."),
     );
     expect(avatarImg.hidden).toBe(true);
 
