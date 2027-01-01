@@ -1,6 +1,7 @@
 package mobilegateway
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -78,11 +79,37 @@ func TestDispatchVoiceSettingsPatchStrictFieldAllowlistAndSmugglingGuard(t *test
 			t.Fatal(err)
 		}
 		phone.write(frameRequest, id, rawHead)
-		if len(body) > 0 {
-			for offset := 0; offset < len(body); offset += 16 * 1024 {
-				end := min(offset+16*1024, len(body))
-				phone.write(frameData, id, body[offset:end])
+		window := streamWindow
+		for offset := 0; offset < len(body); offset += 16 * 1024 {
+			end := min(offset+16*1024, len(body))
+			for window < end-offset {
+				f := phone.next()
+				if f.stream != id {
+					continue
+				}
+				switch f.kind {
+				case frameWindow:
+					if len(f.payload) != 4 || binary.BigEndian.Uint32(f.payload) == 0 {
+						t.Fatalf("invalid window update for stream %d", id)
+					}
+					window += int(binary.BigEndian.Uint32(f.payload))
+				case frameResponse:
+					// The gateway can reply without reading the rest of the upload.
+					var head responseHead
+					if err := json.Unmarshal(f.payload, &head); err != nil {
+						t.Fatal(err)
+					}
+					phone.write(frameEnd, id, nil)
+					_, responseBody := phone.response(id)
+					return head, responseBody
+				case frameReset:
+					t.Fatalf("stream %d reset: %s", id, f.payload)
+				default:
+					t.Fatalf("unexpected frame %d waiting for stream %d credit", f.kind, id)
+				}
 			}
+			phone.write(frameData, id, body[offset:end])
+			window -= end - offset
 		}
 		phone.write(frameEnd, id, nil)
 		return phone.response(id)
