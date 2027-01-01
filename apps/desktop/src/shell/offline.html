@@ -1887,9 +1887,11 @@
           $("slow-escape").hidden = false;
         }, SLOW_LOGS_DELAY_MS);
       }
-      // An address that is not one comes as a code, worded here; any other
-      // text that is not a network error code shows as it is.
-      if (error && !error.startsWith("ERR_")) {
+      // Only the explicit invalid-server code changes the page into editing mode.
+      if (
+        error &&
+        Object.prototype.hasOwnProperty.call(SAFE_ERROR_CODES, error)
+      ) {
         $("hint").textContent = t(SAFE_ERROR_CODES[error]);
         $("hint").classList.add("invalid");
         if (server) document.body.classList.add("editing");

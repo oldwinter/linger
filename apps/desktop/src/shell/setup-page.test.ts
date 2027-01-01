@@ -2602,8 +2602,7 @@ describe("#3600 setup error boundary contract", () => {
   it.each(["en", "zh-CN"] as const)(
     "sanitizes local, install, diagnostics, and sign-in errors and ignores malformed state (%s)",
     async (language) => {
-      const leak =
-        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at setup/ipc.js:142";
+      const leak = String.raw`SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock file:///etc/passwd at ipc.js:142 Bearer sk_synthetic_placeholder`;
       const mounted = await openPage(
         state("installing"),
         "installing",
@@ -2626,19 +2625,25 @@ describe("#3600 setup error boundary contract", () => {
         },
       });
       expect($("installing-error").textContent).not.toMatch(
-        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
       const sendState = state("installing");
       mounted.push({
         ...sendState,
-        diagnosticsSend: { phase: "failed", retry: false, message: leak },
+        diagnosticsSend: {
+          phase: "failed",
+          retry: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        },
       } as unknown as SetupState);
       mounted.run.mockRejectedValueOnce(new Error(leak));
       $("send-primary").click();
       await Promise.resolve();
       await Promise.resolve();
+      expect($("send-error").textContent).toBe("");
       expect($("send-error").textContent).not.toMatch(
-        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
       const signInState = state("installing");
       mounted.push({

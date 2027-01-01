@@ -1071,7 +1071,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "Agent ready — Return to desk",
     );
     expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
-      "Builder finished tests",
+      "An Agent needs your input",
     );
 
     document.getElementById("radio-recall-return-btn")!.click();
@@ -1323,8 +1323,7 @@ describe("#3600 HUD error surface sanitization", () => {
   it.each(["en", "zh-CN"] as const)(
     "falls back for prototype recall reasons and IPC error payloads (%s)",
     async (language) => {
-      const leak =
-        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at hud/ipc.js:142";
+      const leak = String.raw`SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock file:///etc/passwd at ipc.js:142 Bearer sk_synthetic_placeholder`;
       const hud = mountHudIsland({
         language,
         initialSnapshot: defaultSnapshot({
@@ -1350,11 +1349,14 @@ describe("#3600 HUD error surface sanitization", () => {
         } as unknown as HudDropHandoffResult,
       });
       await Promise.resolve();
+      expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+        language === "zh-CN"
+          ? zhCN.hudIsland.radioRecallReasonNeedsYou
+          : "An Agent needs your input",
+      );
       expect(
         document.getElementById("radio-recall-reason")?.textContent,
-      ).not.toMatch(
-        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
-      );
+      ).not.toContain("toString");
 
       hud.pushState(
         defaultSnapshot({
@@ -1383,7 +1385,7 @@ describe("#3600 HUD error surface sanitization", () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(document.getElementById("ny-status")?.textContent).not.toMatch(
-        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
 
       const drop = mountHudIsland({
@@ -1406,7 +1408,7 @@ describe("#3600 HUD error surface sanitization", () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(document.getElementById("drop-status")?.textContent).not.toMatch(
-        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+        /SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
       );
       expect(drop.handoffFiles).toHaveBeenCalled();
     },

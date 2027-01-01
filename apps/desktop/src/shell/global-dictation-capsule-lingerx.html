@@ -566,7 +566,10 @@
           ) {
             return t(BLOCKED_REASON_TO_KEY[reason]);
           }
-          return code || payload.noticeMessage ? t("noticeAsrUnavailable") : "";
+          const hasNotice =
+            typeof payload.noticeMessage === "string" &&
+            payload.noticeMessage.trim().length > 0;
+          return code || hasNotice ? t("noticeAsrUnavailable") : "";
         }
 
         function applyStaticTranslations() {

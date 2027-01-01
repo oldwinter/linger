@@ -2336,39 +2336,20 @@
           }
         }
 
-        function sanitizeErrorText(val) {
-          if (typeof val !== "string") return "";
-          const trimmed = val.trim();
-          if (!trimmed || trimmed.includes("[object Object]")) return "";
-          if (
-            /(?:bearer\s+|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])|(?:^|[\s(])\/(?:run|tmp|Users|home)\/|\.sock\b|\bat\s+.+:\d+:\d+)/i.test(
-              trimmed,
-            )
-          )
+        function extractErrorCode(val, seen) {
+          if (val == null || typeof val !== "object" || Array.isArray(val))
             return "";
-          return trimmed;
-        }
-
-        function extractErrorText(val, seen) {
-          if (val == null) return "";
-          if (typeof val === "string") return sanitizeErrorText(val);
-          if (typeof val !== "object" || Array.isArray(val)) return "";
           if (seen.has(val)) return "";
           seen.add(val);
           try {
-            const msg =
-              typeof val.message === "string"
-                ? sanitizeErrorText(val.message)
-                : extractErrorText(val.message, seen);
-            if (msg) return msg;
-            const nestedErr = extractErrorText(val.error, seen);
-            if (nestedErr) return nestedErr;
-            const detail = extractErrorText(val.detail, seen);
-            if (detail) return detail;
-            const reason = extractErrorText(val.reason, seen);
-            if (reason) return reason;
-            const code = sanitizeErrorText(val.code);
-            if (code) return code;
+            for (const key of ["code", "errorCode"]) {
+              if (typeof val[key] === "string" && val[key].trim())
+                return val[key].trim();
+            }
+            for (const key of ["error", "detail", "reason", "message"]) {
+              const nested = extractErrorCode(val[key], seen);
+              if (nested) return nested;
+            }
           } catch {
             return "";
           }
@@ -2379,32 +2360,22 @@
           COPY_FAILED: "toastCopyFailed",
           MODEL_BUSY: "catalogUnavailable",
           INTERNAL_ERROR: "errUnknownAction",
+          DAEMON_UNREACHABLE: "statusOffline",
+          PORT_IN_USE: "portValidationError",
+          INVALID_PORT: "portValidationError",
+          MODEL_CODE_ONLY: "catalogUnavailable",
         };
-        const SAFE_GATEWAY_ERROR_CODES = new Set([
-          "DAEMON_UNREACHABLE",
-          "PORT_IN_USE",
-          "INVALID_PORT",
-          "MODEL_CODE_ONLY",
-        ]);
 
         function formatErrorMessage(err, fallback) {
-          const code =
-            err && typeof err === "object" && typeof err.code === "string"
-              ? err.code.trim()
-              : err &&
-                  typeof err === "object" &&
-                  typeof err.errorCode === "string"
-                ? err.errorCode.trim()
-                : "";
+          const code = extractErrorCode(err, new Set());
           if (
             code &&
             Object.prototype.hasOwnProperty.call(GATEWAY_ERROR_CODE_KEYS, code)
           )
             return t(GATEWAY_ERROR_CODE_KEYS[code]);
-          const extracted = extractErrorText(err, new Set());
-          if (extracted) return extracted;
-          if (code && SAFE_GATEWAY_ERROR_CODES.has(code)) return code;
-          return sanitizeErrorText(fallback) || t("errUnknownAction");
+          return typeof fallback === "string" && fallback.trim()
+            ? fallback
+            : t("errUnknownAction");
         }
 
         function normalizeCatalogItemError(rawError) {

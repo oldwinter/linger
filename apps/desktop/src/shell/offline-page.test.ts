@@ -847,5 +847,6 @@ it.each(["en", "zh-CN"] as const)(
     expect(document.getElementById("code")?.textContent).toBe(
       "-ERR_CONNECTION_REFUSED",
     );
+    expect(document.body.classList.contains("editing")).toBe(false);
   },
 );

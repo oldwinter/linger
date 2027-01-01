@@ -489,6 +489,21 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
 
 describe("#3600 dictation notice sanitization", () => {
   it.each(["en", "zh-CN"] as const)(
+    "ignores whitespace-only notice messages (%s)",
+    (language) => {
+      const page = mountCapsulePage({ language });
+      page.pushState(
+        samplePayload({
+          noticeCode: "" as never,
+          noticeMessage: "   ",
+          blockedReason: null,
+        }),
+      );
+      expect(document.getElementById("notice")?.textContent).toBe("");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
     "keeps unknown notice details out of the capsule while preserving known copy (%s)",
     (language) => {
       const leak =

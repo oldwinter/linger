@@ -2870,7 +2870,7 @@
             ? result.message.trim()
             : "";
         return message &&
-          !/(?:bearer\s+|https?:\/\/(?:127\.0\.0\.1|localhost)|(?:^|\s)\/(?:run|tmp|Users|home)\/|\.sock\b|\bat\s+.+:\d+:\d+)/i.test(
+          !/(?:bearer\b|\bsk_|https?:\/\/|file:\/\/|[a-zA-Z]:\\|(?:^|[\s(])\/(?:var|etc|private|Users|home|tmp|run)\/|\bat\s+\S+:\d+|\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|SQLITE_)|\.sock\b)/i.test(
             message,
           )
           ? message
@@ -2896,13 +2896,7 @@
         )
           ? RADIO_RECALL_REASON_KEYS[trimmed]
           : "";
-        return key
-          ? t(key)
-          : /(?:bearer\s+|https?:\/\/(?:127\.0\.0\.1|localhost)|(?:^|\s)\/(?:run|tmp|Users|home)\/|\.sock\b|\bat\s+.+:\d+:\d+)/i.test(
-                trimmed,
-              )
-            ? t("radioRecallReasonNeedsYou")
-            : trimmed;
+        return key ? t(key) : t("radioRecallReasonNeedsYou");
       };
 
       const formatRadioWeatherLabel = (raw) => {

@@ -6621,7 +6621,7 @@
       const safeSetupText = (value) => {
         if (typeof value !== "string") return "";
         const text = value.trim();
-        return /(?:bearer\s+|https?:\/\/(?:127\.0\.0\.1|localhost)|(?:^|\s)\/(?:run|tmp|Users|home)\/|\.sock\b|\bat\s+.+:\d+:\d+)/i.test(
+        return /(?:bearer\b|\bsk_|https?:\/\/|file:\/\/|[a-zA-Z]:\\|(?:^|[\s(])\/(?:var|etc|private|Users|home|tmp|run)\/|\bat\s+\S+:\d+|\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|SQLITE_)|\.sock\b)/i.test(
           text,
         )
           ? ""
@@ -10287,8 +10287,15 @@
             Math.min(100, (send.sent / Math.max(1, send.total)) * 100) + "%";
         $("send-report").hidden = phase !== "sent";
         $("send-report-id").textContent = phase === "sent" ? send.reportId : "";
-        $("send-error").textContent =
+        const sendError =
           phase === "failed" ? safeSetupError(send, "sendFailed") : "";
+        $("send-error").textContent =
+          sendError === t("sendFailed") ||
+          (phase === "failed" &&
+            send?.code === "INTERNAL_ERROR" &&
+            !safeSetupText(send?.message))
+            ? ""
+            : sendError;
         const primary = {
           confirm: "send",
           sent: copiedReport === send.reportId ? "copied" : "copyReportId",

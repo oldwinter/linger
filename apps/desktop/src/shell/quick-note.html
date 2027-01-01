@@ -3173,7 +3173,7 @@
               return;
             }
           }
-          show(result?.message || t("askFailed"), "error");
+          show(safeQuickNoteError(result, "askFailed"), "error");
         } catch {
           show(t("askFailed"), "error");
         } finally {
