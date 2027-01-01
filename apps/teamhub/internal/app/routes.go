@@ -82,6 +82,7 @@ func (a *App) routeGroups() []routeGroup {
 func (a *App) registerContractRoutes(engine *gin.Engine) {
 	engine.Use(a.rejectURLNULMiddleware())
 	a.registerIntranetTunnelControl(engine)
+	a.registerRelayChainControl(engine)
 	for _, group := range a.routeGroups() {
 		mountRouteGroup(engine, group)
 	}
