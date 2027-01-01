@@ -630,7 +630,7 @@ func isPowerShellAddCommandComplexTarget(folded string) bool {
 			base == "forfiles" || base == "git" || base == "mshta" || base == "rundll32" {
 			return true
 		}
-		return isPosixScriptInterpreter(base) || isPosixExternalWrapper(base)
+		return isPosixScriptInterpreter(base) || isPosixExternalWrapper(base) || isPosixExecTool3603(base)
 	}
 	if isDynamicWindowsCmdExecutableHead(folded) {
 		return true
@@ -642,7 +642,7 @@ func isPowerShellAddCommandComplexTarget(folded string) bool {
 			base == "forfiles" || base == "git" || base == "mshta" || base == "rundll32" {
 			return true
 		}
-		if isPosixScriptInterpreter(base) || isPosixExternalWrapper(base) {
+		if isPosixScriptInterpreter(base) || isPosixExternalWrapper(base) || isPosixExecTool3603(base) {
 			return true
 		}
 	}

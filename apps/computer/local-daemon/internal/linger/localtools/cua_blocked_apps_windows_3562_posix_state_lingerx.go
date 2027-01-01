@@ -267,8 +267,12 @@ func analyzePosixTrapCommand(argv []string, depth int, allowTailFallback bool) (
 		cands = append(cands, extractWindowsCommandArgCandidatesPlainWithFallback(action, true, 0, allowTailFallback)...)
 	}
 	for _, seg := range splitPosixShellSegments(action) {
-		if seg.rawText != "" && strings.ContainsRune(seg.rawText, '$') {
-			taintedVars = append(taintedVars, extractPosixDefaultAssignVarNames(seg.rawText)...)
+		if seg.rawText != "" && (strings.ContainsRune(seg.rawText, '$') || strings.Contains(seg.rawText, "((")) {
+			mutVars, mutAll := extractPosixEmbeddedMutations(seg.rawText)
+			if mutAll {
+				taintAll = true
+			}
+			taintedVars = append(taintedVars, mutVars...)
 		}
 		cleaned, _, _ := stripPosixGroupingTokensWithFlags(seg.argv, seg.quoted, seg.tokFlags)
 		cleaned, _, ctrlInfo := stripPosixVarControlPrefixes(cleaned, nil)

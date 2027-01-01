@@ -420,9 +420,17 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				return
 			}
 		}
-		if segHasDollar {
-			for _, assignVar := range extractPosixDefaultAssignVarNames(seg.rawText) {
-				taintVar(assignVar)
+		segMutatedVars := false
+		if segHasDollar || strings.Contains(seg.rawText, "((") {
+			mutVars, mutAll := extractPosixEmbeddedMutations(seg.rawText)
+			if mutAll {
+				segMutatedVars = true
+				taintAllVars()
+			} else if len(mutVars) > 0 {
+				segMutatedVars = true
+				for _, assignVar := range mutVars {
+					taintVar(assignVar)
+				}
 			}
 		}
 		if funcBraceDepth > 0 && len(seg.argv) > 0 && strings.TrimSpace(seg.argv[len(seg.argv)-1]) == "}" {
@@ -590,6 +598,25 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		ifsVal, hasCustomIFS := vars["IFS"]
 		segArgv, segFlags, varExpanded := substitutePosixSegmentVarsWithIFS(ctrlArgv, ctrlQuoted, ctrlFlags, vars, ifsVal, hasCustomIFS)
+		if varExpanded {
+			for idxTok, tok := range segArgv {
+				if idxTok < len(segFlags) && segFlags[idxTok]&posixTokSingleQuotedOnly != 0 {
+					continue
+				}
+				if strings.Contains(tok, "$((") || strings.Contains(tok, "${") {
+					mutVars, mutAll := extractPosixEmbeddedMutations(tok)
+					if mutAll {
+						segMutatedVars = true
+						taintAllVars()
+					} else if len(mutVars) > 0 {
+						segMutatedVars = true
+						for _, mv := range mutVars {
+							taintVar(mv)
+						}
+					}
+				}
+			}
+		}
 		if len(segArgv) == 0 {
 			return
 		}
@@ -744,7 +771,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		if argv[0] == "source" || argv[0] == "." {
 			taintAllVars()
-		} else if dedupKey.rawText != "" {
+		} else if dedupKey.rawText != "" && !segMutatedVars {
 			if !segHasDollar && seenStaticSeg != nil {
 				seenStaticSeg[dedupKey] = struct{}{}
 			} else if segHasDollar && seenVarSeg != nil {
