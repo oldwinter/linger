@@ -190,8 +190,8 @@ describe("local-gateway-queries helpers", () => {
       { id: "openai/gpt-5", owned_by: "magpie" }, // contains slash -> upstream model, not route group
       { id: "plain-model", owned_by: undefined },
     ];
-    expect(isMagpieRouteGroupModel(catalog[0]!)).toBe(true);
-    expect(isMagpieRouteGroupModel(catalog[3]!)).toBe(false);
+    expect(isMagpieRouteGroupModel(catalog[0])).toBe(true);
+    expect(isMagpieRouteGroupModel(catalog[3])).toBe(false);
     expect(countMagpieRouteGroups(catalog)).toBe(2);
     expect(countMagpieRouteGroups(undefined)).toBe(0);
   });
