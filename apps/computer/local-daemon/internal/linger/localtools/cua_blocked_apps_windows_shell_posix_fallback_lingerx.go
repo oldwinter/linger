@@ -337,6 +337,7 @@ type posixShellSegment struct {
 	quoted       []bool
 	tokFlags     []uint8
 	rawText      string
+	hereDocs     []posixHereDoc
 	pipedOut     bool
 	conditional  bool
 	backgrounded bool
@@ -345,21 +346,26 @@ type posixShellSegment struct {
 
 func splitPosixShellSegments(raw string) []posixShellSegment {
 	var (
-		segments       []posixShellSegment
-		allArgv        []string
-		allQuoted      []bool
-		allFlags       []uint8
-		segArgvStart   int
-		cur            strings.Builder
-		tokStart       = -1
-		useBuilder     bool
-		hasTok         bool
-		tokQuoted      bool
-		tokNonSingle   bool
-		tokFlagBits    uint8
-		segUnsaf       bool
-		segConditional bool
-		inQuote        byte
+		segments             []posixShellSegment
+		allArgv              []string
+		allQuoted            []bool
+		allFlags             []uint8
+		segArgvStart         int
+		cur                  strings.Builder
+		tokStart             = -1
+		useBuilder           bool
+		hasTok               bool
+		tokQuoted            bool
+		tokEscaped           bool
+		tokNonSingle         bool
+		tokFlagBits          uint8
+		segUnsaf             bool
+		segConditional       bool
+		inQuote              byte
+		awaitingHereDocDelim bool
+		awaitingStripTabs    bool
+		awaitingSegIdx       int
+		pendingHereDocs      []posixPendingHereDoc
 	)
 	segStart := 0
 	toBuilder := func(upTo int) {
@@ -372,12 +378,14 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 	}
 	flushTok := func(endIdx int) {
 		if hasTok {
+			var tokVal string
 			if !useBuilder && tokStart >= 0 {
-				allArgv = append(allArgv, raw[tokStart:endIdx])
+				tokVal = raw[tokStart:endIdx]
 			} else {
-				allArgv = append(allArgv, cur.String())
+				tokVal = cur.String()
 				cur.Reset()
 			}
+			allArgv = append(allArgv, tokVal)
 			flags := tokFlagBits
 			if tokQuoted {
 				flags |= posixTokQuoted
@@ -387,8 +395,19 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			allQuoted = append(allQuoted, tokQuoted)
 			allFlags = append(allFlags, flags)
+			if awaitingHereDocDelim {
+				pendingHereDocs = append(pendingHereDocs, posixPendingHereDoc{
+					delim:     tokVal,
+					quoted:    tokQuoted || tokEscaped,
+					stripTabs: awaitingStripTabs,
+					segIdx:    awaitingSegIdx,
+				})
+				awaitingHereDocDelim = false
+				awaitingStripTabs = false
+			}
 			hasTok = false
 			tokQuoted = false
+			tokEscaped = false
 			tokNonSingle = false
 			tokFlagBits = 0
 			tokStart = -1
@@ -466,17 +485,23 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			toBuilder(i)
 			cur.WriteByte(raw[i+1])
 			hasTok = true
+			tokEscaped = true
 			tokNonSingle = true
 			i++
 			continue
 		}
 		// Decode POSIX ANSI-C `$'...'` literals (e.g. `$'-D1Password'`).
+		// Like `'...'`, ANSI-C quoting suppresses outer `$` and brace expansion.
 		if ch == '$' && i+1 < n && raw[i+1] == '\'' {
 			if decoded, endQ, ok := decodePosixAnsiCQuoted(raw, i); ok {
+				if !hasTok {
+					tokFlagBits |= posixTokLeadingQuoted
+				}
 				toBuilder(i)
 				cur.WriteString(decoded)
 				hasTok = true
-				tokNonSingle = true
+				tokQuoted = true
+				tokEscaped = true
 				i = endQ
 				continue
 			}
@@ -528,8 +553,24 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			tokNonSingle = true
 		case ' ', '\t':
 			flushTok(i)
-		case '\r', '\n', ';':
+		case ';':
 			flushSeg(i, false, false, false)
+			awaitingHereDocDelim = false
+			segStart = i + 1
+		case '\r', '\n':
+			flushSeg(i, false, false, false)
+			awaitingHereDocDelim = false
+			if ch == '\r' && i+1 < n && raw[i+1] == '\n' {
+				i++
+				ch = '\n'
+			}
+			if ch == '\n' && len(pendingHereDocs) > 0 {
+				nextPos := consumePosixHereDocs(raw, i+1, pendingHereDocs, segments)
+				pendingHereDocs = pendingHereDocs[:0]
+				segStart = nextPos
+				i = nextPos - 1
+				continue
+			}
 			segStart = i + 1
 		case '&':
 			curEndsWithRedir := (useBuilder && cur.Len() > 0 && (cur.String()[cur.Len()-1] == '>' || cur.String()[cur.Len()-1] == '<')) ||
@@ -554,6 +595,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			isAndAnd := i+1 < n && raw[i+1] == '&'
 			flushSeg(i, false, isAndAnd, !isAndAnd)
+			awaitingHereDocDelim = false
 			if isAndAnd {
 				i++
 			}
@@ -572,9 +614,11 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			if i+1 < n && raw[i+1] == '|' {
 				flushSeg(i, false, true, false)
+				awaitingHereDocDelim = false
 				i++
 			} else {
 				flushSeg(i, true, false, false)
+				awaitingHereDocDelim = false
 			}
 			segStart = i + 1
 		case '<', '>':
@@ -602,12 +646,18 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 					hasTok = true
 					tokNonSingle = true
 					flushTok(i + 3)
+					awaitingHereDocDelim = true
+					awaitingStripTabs = true
+					awaitingSegIdx = len(segments)
 					i += 2
 				} else {
 					cur.WriteString("<<")
 					hasTok = true
 					tokNonSingle = true
 					flushTok(i + 2)
+					awaitingHereDocDelim = true
+					awaitingStripTabs = false
+					awaitingSegIdx = len(segments)
 					i++
 				}
 				continue

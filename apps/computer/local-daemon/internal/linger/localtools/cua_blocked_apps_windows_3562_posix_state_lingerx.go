@@ -274,6 +274,16 @@ func analyzePosixTrapCommand(argv []string, depth int, allowTailFallback bool) (
 			}
 			taintedVars = append(taintedVars, mutVars...)
 		}
+		for _, hd := range seg.hereDocs {
+			if hd.quoted {
+				continue
+			}
+			hdVars, hdAll, _ := extractPosixUnquotedHereDocEffects(hd.body)
+			if hdAll {
+				taintAll = true
+			}
+			taintedVars = append(taintedVars, hdVars...)
+		}
 		cleaned, _, _ := stripPosixGroupingTokensWithFlags(seg.argv, seg.quoted, seg.tokFlags)
 		cleaned, _, ctrlInfo := stripPosixVarControlPrefixes(cleaned, nil)
 		taintedVars = append(taintedVars, ctrlInfo.forLoopVars...)

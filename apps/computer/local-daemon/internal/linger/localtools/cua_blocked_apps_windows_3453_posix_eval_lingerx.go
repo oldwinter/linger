@@ -252,14 +252,15 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		return nil, false
 	}
 	var out []*permission.Desktop
-	for _, sub := range extractPosixCommandSubstitutions(raw) {
+	segs := splitPosixShellSegments(raw)
+	cmdSubSource := stripPosixHereDocBodiesFromRaw(raw, segs)
+	for _, sub := range extractPosixCommandSubstitutions(cmdSubSource) {
 		if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
 			out = append(out, subCands...)
 		} else {
 			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(sub, true, 0, allowTailFallback)...)
 		}
 	}
-	segs := splitPosixShellSegments(raw)
 	if len(segs) == 0 {
 		return out, len(out) > 0
 	}
@@ -394,7 +395,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}()
 
 		var dedupKey posixSegDedupKey
-		if seenStaticSeg != nil && seg.rawText != "" && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
+		if seenStaticSeg != nil && seg.rawText != "" && len(seg.hereDocs) == 0 && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
 			var flags uint8
 			if curPrevPipedOut {
 				flags |= 1
@@ -430,6 +431,28 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				segMutatedVars = true
 				for _, assignVar := range mutVars {
 					taintVar(assignVar)
+				}
+			}
+		}
+		for _, hd := range seg.hereDocs {
+			if hd.quoted {
+				continue
+			}
+			hdVars, hdAll, hdCmdSubs := extractPosixUnquotedHereDocEffects(hd.body)
+			if hdAll {
+				segMutatedVars = true
+				taintAllVars()
+			} else if len(hdVars) > 0 {
+				segMutatedVars = true
+				for _, v := range hdVars {
+					taintVar(v)
+				}
+			}
+			for _, sub := range hdCmdSubs {
+				if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
+					out = append(out, subCands...)
+				} else {
+					out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(sub, true, 0, allowTailFallback)...)
 				}
 			}
 		}

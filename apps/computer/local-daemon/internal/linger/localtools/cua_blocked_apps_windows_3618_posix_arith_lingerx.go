@@ -413,3 +413,355 @@ func decodePosixAnsiCFragments(s string) string {
 	}
 	return b.String()
 }
+
+type posixHereDoc struct {
+	body     string
+	quoted   bool
+	rawStart int
+	rawEnd   int
+}
+
+type posixPendingHereDoc struct {
+	delim     string
+	quoted    bool
+	stripTabs bool
+	segIdx    int
+}
+
+// consumePosixHereDocs reads queued heredoc bodies in FIFO order starting right
+// after a command-line newline at startPos, attaching each consumed body to
+// its opening segment in segments and returning the byte index immediately
+// after the last closing delimiter line (or len(raw) if unclosed).
+func consumePosixHereDocs(raw string, startPos int, pending []posixPendingHereDoc, segments []posixShellSegment) int {
+	n := len(raw)
+	pos := startPos
+	for _, hd := range pending {
+		bodyStart := pos
+		bodyEnd := n
+		nextPos := n
+		for pos < n {
+			lineStart := pos
+			nl := strings.IndexByte(raw[pos:], '\n')
+			var lineEnd int
+			if nl < 0 {
+				lineEnd = n
+				pos = n
+			} else {
+				lineEnd = lineStart + nl
+				pos = lineEnd + 1
+			}
+			line := strings.TrimSuffix(raw[lineStart:lineEnd], "\r")
+			if hd.stripTabs {
+				line = strings.TrimLeft(line, "\t")
+			}
+			if line == hd.delim {
+				bodyEnd = lineStart
+				nextPos = pos
+				break
+			}
+		}
+		if hd.segIdx >= 0 && hd.segIdx < len(segments) {
+			segments[hd.segIdx].hereDocs = append(segments[hd.segIdx].hereDocs, posixHereDoc{
+				body:     raw[bodyStart:bodyEnd],
+				quoted:   hd.quoted,
+				rawStart: bodyStart,
+				rawEnd:   nextPos,
+			})
+		}
+		pos = nextPos
+	}
+	return pos
+}
+
+// stripPosixHereDocBodiesFromRaw removes heredoc body+delimiter byte ranges
+// from raw in O(N) so top-level command-substitution scanning never inspects
+// quoted heredoc bodies (while unquoted heredoc bodies are scanned per-segment
+// under POSIX unquoted-heredoc expansion rules). Zero allocations when no
+// heredocs are present.
+func stripPosixHereDocBodiesFromRaw(raw string, segs []posixShellSegment) string {
+	hasAny := false
+	for i := range segs {
+		if len(segs[i].hereDocs) > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	cursor := 0
+	for i := range segs {
+		for _, hd := range segs[i].hereDocs {
+			if hd.rawStart < cursor || hd.rawEnd < hd.rawStart || hd.rawEnd > len(raw) {
+				continue
+			}
+			b.WriteString(raw[cursor:hd.rawStart])
+			cursor = hd.rawEnd
+		}
+	}
+	if cursor < len(raw) {
+		b.WriteString(raw[cursor:])
+	}
+	return b.String()
+}
+
+type posixHDFrameKind uint8
+
+const (
+	posixHDFrameParamExp posixHDFrameKind = iota + 1
+	posixHDFrameArith
+	posixHDFrameCmdSub
+	posixHDFrameParen
+	posixHDFrameDoubleQuote
+)
+
+// extractPosixUnquotedHereDocEffects scans an unquoted POSIX/Bash heredoc body
+// (`<<EOF`, `<<-EOF`) in a strict single-pass O(N) explicit-stack walk.
+// Outside `$(...)`, single and double quotes are literal (matching Bash 3.6.6)
+// and only `\\`, `\$`, “ \` “, and `\<newline>` escape. Returns:
+//   - tainted / taintAll from `$((...))`, `$[...]`, `${var:=...}`, `${var=...}`
+//   - cmdSubs from balanced `$(...)` and backtick command substitutions
+func extractPosixUnquotedHereDocEffects(body string) (tainted []string, taintAll bool, cmdSubs []string) {
+	if !strings.ContainsAny(body, "$`") {
+		return nil, false, nil
+	}
+	n := len(body)
+	var (
+		stack            = make([]posixHDFrameKind, 0, 8)
+		arithDepth       int
+		outerArithStart  = -1
+		cmdSubDepth      int
+		outerCmdSubStart = -1
+		seen             map[string]struct{}
+		bracketMatches   []int
+		bracketsBuilt    bool
+	)
+	topKind := func() posixHDFrameKind {
+		if len(stack) == 0 {
+			return 0
+		}
+		return stack[len(stack)-1]
+	}
+	recordArithSpan := func(start, end int) {
+		if end <= start {
+			return
+		}
+		mv, dyn := extractPosixArithMutatedVarsDetailed(body[start:end])
+		if dyn {
+			taintAll = true
+		}
+		for _, v := range mv {
+			tainted, seen = appendUniquePosixVarName(tainted, seen, v)
+		}
+	}
+
+	for i := 0; i < n; {
+		ch := body[i]
+		// Inside `$(...)` command substitution, normal Bash quoting applies.
+		if cmdSubDepth > 0 {
+			if ch == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if topKind() == posixHDFrameDoubleQuote {
+				if ch == '"' {
+					stack = stack[:len(stack)-1]
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < n && body[i+1] == '(' {
+					cmdSubDepth++
+					stack = append(stack, posixHDFrameCmdSub)
+					i += 2
+					continue
+				}
+				i++
+				continue
+			}
+			if ch == '\'' {
+				i++
+				for i < n && body[i] != '\'' {
+					i++
+				}
+				if i < n {
+					i++
+				}
+				continue
+			}
+			if ch == '"' {
+				stack = append(stack, posixHDFrameDoubleQuote)
+				i++
+				continue
+			}
+			if ch == '$' && i+1 < n && body[i+1] == '(' {
+				cmdSubDepth++
+				stack = append(stack, posixHDFrameCmdSub)
+				i += 2
+				continue
+			}
+			if ch == '(' {
+				stack = append(stack, posixHDFrameParen)
+				i++
+				continue
+			}
+			if ch == ')' {
+				switch topKind() {
+				case posixHDFrameParen:
+					stack = stack[:len(stack)-1]
+					i++
+					continue
+				case posixHDFrameCmdSub:
+					stack = stack[:len(stack)-1]
+					cmdSubDepth--
+					if cmdSubDepth == 0 && outerCmdSubStart >= 0 {
+						if inner := strings.TrimSpace(body[outerCmdSubStart:i]); inner != "" {
+							cmdSubs = append(cmdSubs, inner)
+						}
+						outerCmdSubStart = -1
+					}
+					i++
+					continue
+				}
+			}
+			i++
+			continue
+		}
+
+		// Outside `$(...)` in an unquoted heredoc body: quotes are literal,
+		// and `\` only escapes `\`, `$`, `` ` ``, or newline.
+		if ch == '\\' && i+1 < n {
+			next := body[i+1]
+			if next == '\\' || next == '$' || next == '`' || next == '\n' {
+				i += 2
+				continue
+			}
+			if next == '\r' && i+2 < n && body[i+2] == '\n' {
+				i += 3
+				continue
+			}
+			i++
+			continue
+		}
+		if ch == '`' {
+			start := i + 1
+			j := start
+			closed := false
+			for j < n {
+				if body[j] == '\\' && j+1 < n {
+					j += 2
+					continue
+				}
+				if body[j] == '`' {
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				break
+			}
+			if inner := strings.TrimSpace(body[start:j]); inner != "" {
+				cmdSubs = append(cmdSubs, inner)
+			}
+			i = j + 1
+			continue
+		}
+		if ch == '$' && i+1 < n {
+			next := body[i+1]
+			if next == '{' {
+				j := i + 2
+				for j < n && isASCIIIdentChar(body[j]) {
+					j++
+				}
+				if j > i+2 {
+					name := body[i+2 : j]
+					opPos := j
+					if opPos < n && body[opPos] == '[' {
+						if !bracketsBuilt {
+							bracketMatches = computeSimpleBracketMatches(body)
+							bracketsBuilt = true
+						}
+						if opPos < len(bracketMatches) && bracketMatches[opPos] > opPos {
+							opPos = bracketMatches[opPos] + 1
+						}
+					}
+					if opPos < n && (body[opPos] == '=' || (body[opPos] == ':' && opPos+1 < n && body[opPos+1] == '=')) {
+						tainted, seen = appendUniquePosixVarName(tainted, seen, name)
+					}
+				}
+				stack = append(stack, posixHDFrameParamExp)
+				i += 2
+				continue
+			}
+			if next == '[' {
+				if !bracketsBuilt {
+					bracketMatches = computeSimpleBracketMatches(body)
+					bracketsBuilt = true
+				}
+				openIdx := i + 1
+				if openIdx < len(bracketMatches) && bracketMatches[openIdx] > openIdx {
+					recordArithSpan(openIdx+1, bracketMatches[openIdx])
+					i = bracketMatches[openIdx] + 1
+					continue
+				}
+				recordArithSpan(openIdx+1, n)
+				break
+			}
+			if next == '(' && i+2 < n && body[i+2] == '(' {
+				if arithDepth == 0 {
+					outerArithStart = i + 3
+				}
+				arithDepth++
+				stack = append(stack, posixHDFrameArith)
+				i += 3
+				continue
+			}
+			if next == '(' {
+				cmdSubDepth = 1
+				outerCmdSubStart = i + 2
+				stack = append(stack, posixHDFrameCmdSub)
+				i += 2
+				continue
+			}
+		}
+		if ch == '}' && topKind() == posixHDFrameParamExp {
+			stack = stack[:len(stack)-1]
+			i++
+			continue
+		}
+		if ch == '(' && arithDepth > 0 {
+			stack = append(stack, posixHDFrameParen)
+			i++
+			continue
+		}
+		if ch == ')' {
+			switch topKind() {
+			case posixHDFrameParen:
+				stack = stack[:len(stack)-1]
+				i++
+				continue
+			case posixHDFrameArith:
+				stack = stack[:len(stack)-1]
+				arithDepth--
+				exprEnd := i
+				if i+1 < n && body[i+1] == ')' {
+					i += 2
+				} else {
+					i++
+				}
+				if arithDepth == 0 && outerArithStart >= 0 {
+					recordArithSpan(outerArithStart, exprEnd)
+					outerArithStart = -1
+				}
+				continue
+			}
+		}
+		i++
+	}
+	if arithDepth > 0 && outerArithStart >= 0 && outerArithStart < n {
+		recordArithSpan(outerArithStart, n)
+	}
+	return tainted, taintAll, cmdSubs
+}

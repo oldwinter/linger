@@ -992,6 +992,22 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 			}),
 			expectBlocked: true,
 		},
+		{
+			name: "P1-R2 bash quoted heredoc 8000x $(( (24KB)",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<'EOF'\n" + strings.Repeat("$((", 8000) + "\nEOF\necho hi"},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-R2 bash unquoted heredoc 8000x $(( (24KB)",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\n" + strings.Repeat("$((", 8000) + "\nEOF\necho hi"},
+			}),
+			expectBlocked: false,
+		},
 	}
 
 	for _, wl := range workloads {
@@ -1001,6 +1017,220 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 			if g1 > 150*time.Millisecond || g2 > 150*time.Millisecond || g3 > 150*time.Millisecond {
 				t.Fatalf("%s exceeded 150ms single-gate budget: g1=%v g2=%v g3=%v", wl.name, g1, g2, g3)
 			}
+		})
+	}
+}
+
+func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+
+	mustMarshal := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %#v: %v", v, err)
+		}
+		return string(raw)
+	}
+
+	reviewer := &permission.Reviewer{
+		BlockedComputerApps: store,
+		LocalAllowed:        func(string, string) bool { return true },
+		ResolveComputerTarget: func(ctx context.Context, fullTool, input string) *permission.Desktop {
+			short := strings.TrimPrefix(fullTool, "mcp__computer__")
+			return op.resolveCrossOSAppTarget(ctx, short, json.RawMessage(input))
+		},
+	}
+
+	assertAllowedAll3Gates := func(t *testing.T, rawArgs string) {
+		t.Helper()
+		assertWindowsCallAllowed(t, op, "launch_app", rawArgs)
+		verdict := reviewer.Review(context.Background(), permission.Request{
+			Action: permission.Action{
+				Tool:  "mcp__computer__launch_app",
+				Input: rawArgs,
+			},
+		})
+		if verdict.Decision == permission.Deny {
+			t.Fatalf("Gate 2 Reviewer unexpectedly denied benign call %s: %+v", rawArgs, verdict)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(rawArgs), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		attempts := buildWindowsLaunchAttempts(payload, resolveCanonicalWindowsAppSpec(windowsLaunchSelector(payload)))
+		if err := op.checkBlockedWindowsLaunchAttempts(context.Background(), payload, attempts); err != nil {
+			t.Fatalf("Gate 3 checkBlockedWindowsLaunchAttempts unexpectedly denied benign call %s: %v", rawArgs, err)
+		}
+	}
+
+	benignCases := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "R2 quoted single-quote heredoc cat <<'EOF' with $((a=1))",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<'EOF'\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "R2 quoted single-quote heredoc via nested sh -c $'...' ANSI-C",
+			args: mustMarshal(map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", `bash -c $'cat <<\'EOF\'\n$((a=1))\nEOF\necho hi'`},
+			}),
+		},
+		{
+			name: "R2 quoted double-quote heredoc cat <<\"EOF\" with $((a=1))",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "R2 quoted backslash-escaped heredoc cat <<\\EOF with $((a=1))",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<\\EOF\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "R2 quoted tab-stripped heredoc cat <<-'EOF' with leading tabs",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi"},
+			}),
+		},
+		{
+			name: "R2 quoted heredoc does not taint outer static var",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; cat <<'EOF'\n$((a=1))\nEOF\n${a} hi"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc with plain body",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\nhello world\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc with unused $((a=1)) mutation followed by echo hi",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+	}
+
+	for _, tc := range benignCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAllowedAll3Gates(t, tc.args)
+		})
+	}
+
+	blockedCases := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "R2 unquoted heredoc live taint a=echo; cat <<EOF $((a=1)) EOF ${a}Password",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; cat <<EOF\n$((a=1))\nEOF\n${a}Password"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc live taint via nested sh -c ANSI-C",
+			args: mustMarshal(map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", `bash -c $'a=echo; cat <<EOF\n$((a=1))\nEOF\n${a}Password'`},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc single-quoted-looking '$((a=1))' still mutates a in Bash",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; cat <<EOF\n'$((a=1))'\nEOF\n${a}Password"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc same-line semicolon a=echo; cat <<EOF; ${a}Password",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; cat <<EOF; ${a}Password\n$((a=1))\nEOF"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc param-expansion side effect ${a:=1}",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; cat <<EOF\n${a:=1}\nEOF\n${a}Password"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc command substitution $(1Password)",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\n$(1Password)\nEOF"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc single-quoted-looking '$(1Password)' still executes in Bash",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\n'$(1Password)'\nEOF"},
+			}),
+		},
+		{
+			name: "R2 unquoted heredoc backtick `1Password`",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\n`1Password`\nEOF"},
+			}),
+		},
+		{
+			name: "R2 quoted heredoc fed to bash stdin must stay blocked",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "bash <<'EOF'\n1Password\nEOF"},
+			}),
+		},
+		{
+			name: "R2 quoted heredoc fed to ex -s stdin must stay blocked",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "ex -s <<'EOF'\n!1Password\nEOF"},
+			}),
+		},
+		{
+			name: "R2 quoted heredoc fed to vim -e -s stdin must stay blocked",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "vim -e -s <<'EOF'\n!1Password\nEOF"},
+			}),
+		},
+		{
+			name: "R2 quoted heredoc fed to python3 stdin must stay blocked",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "python3 <<'EOF'\nimport os; os.system('1Password')\nEOF"},
+			}),
+		},
+		{
+			name: "R2 quoted heredoc piped into bash must stay blocked",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<'EOF' | bash\n1Password\nEOF"},
+			}),
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", tc.args)
 		})
 	}
 }
