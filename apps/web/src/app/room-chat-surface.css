@@ -77,7 +77,6 @@
 
 .app-dialog.porcelain-confirm-dialog .app-dialog-title {
   font-weight: 600;
-  letter-spacing: -0.02em;
 }
 
 .app-dialog.porcelain-confirm-dialog .app-dialog-description {
@@ -141,7 +140,7 @@
   font-size: 1rem;
   line-height: 1.5rem;
   font-weight: 580;
-  letter-spacing: 0.0175em;
+  letter-spacing: -0.015em;
   color: hsl(var(--town-foreground));
 }
 
@@ -1247,7 +1246,7 @@
   background: transparent;
   font-size: 14px;
   font-weight: 400;
-  letter-spacing: 0.02em;
+  letter-spacing: var(--app-tracking-body);
   line-height: 20px;
   transition:
     width var(--app-emphasized-duration) var(--app-out-quint),
@@ -1821,16 +1820,20 @@
   flex: none;
 }
 
-/* Keep the primary action satin ink-black in both themes. */
+/* Primary card action follows Town high-contrast action ink in every theme. */
 .card-surface .card-primary {
   padding-inline: 18px;
   background: var(--chat-card-primary-bg);
-  color: var(--color-white);
+  color: var(--chat-card-primary-fg);
   box-shadow: var(--chat-card-primary-shadow);
 }
 
 .card-surface .card-primary:hover:not(:disabled) {
-  background: linear-gradient(180deg, #353531 0%, #1f1f1d 100%);
+  background: var(--chat-card-primary-hover-bg);
+}
+
+.card-surface .card-primary:active:not(:disabled) {
+  background: var(--chat-card-primary-active-bg);
 }
 
 .card-surface .card-primary:disabled:not([aria-busy]) {
@@ -3483,13 +3486,20 @@ button.question-choice:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown
+  blockquote {
+  border-left-color: color-mix(in srgb, currentColor 28%, transparent);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
   :not(pre)
   > code,
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown
   > pre {
-  background: hsl(0 0% 100% / 0.14);
+  background: var(--chat-own-bubble-code-bg);
   color: inherit;
 }
 
@@ -3502,7 +3512,7 @@ button.question-choice:focus-visible {
   .room-message-bubble[data-bot-bubble="true"]
   .message-markdown
   > pre {
-  background: var(--bot-bubble-code-bg, hsl(0 0% 100% / 0.14));
+  background: var(--bot-bubble-code-bg, var(--chat-own-bubble-code-bg));
   color: inherit;
 }
 
@@ -3692,7 +3702,7 @@ button.question-choice:focus-visible {
   font-size: 15px;
   font-weight: 400;
   line-height: 1.375;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   word-spacing: 0;
 }
 
@@ -3950,7 +3960,7 @@ button.question-choice:focus-visible {
   color: var(--app-ink);
   font-size: 0.75rem;
   font-weight: 470;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   transition:
     border-color var(--app-micro-duration) ease,
     background-color var(--app-micro-duration) ease;
@@ -4222,7 +4232,7 @@ button.question-choice:focus-visible {
   font-size: 0.75rem;
   font-weight: 400;
   line-height: 18px;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   text-align: center;
   opacity: 0;
   pointer-events: none;

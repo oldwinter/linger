@@ -3,8 +3,8 @@
   color: var(--app-ink);
   font-size: 15px;
   font-weight: 400;
-  letter-spacing: 0.02em;
-  line-height: 22px;
+  letter-spacing: var(--app-tracking-body);
+  line-height: var(--app-prose-line-height, 1.5);
   word-break: break-word;
   --chat-code-tok-comment: #6b7280;
   --chat-code-tok-string: #0f766e;
@@ -33,7 +33,7 @@
 
 .message-markdown p {
   margin: 0 0 8px;
-  line-height: 1.5;
+  line-height: inherit;
   overflow-wrap: anywhere;
 }
 
@@ -50,7 +50,7 @@
   margin: 16px 0 10px;
   color: var(--app-ink);
   font-weight: 580;
-  letter-spacing: 0.0075em;
+  letter-spacing: -0.015em;
 }
 
 .message-markdown h1:first-child,
@@ -65,6 +65,7 @@
 .message-markdown h1 {
   font-size: 20px;
   line-height: 28px;
+  letter-spacing: -0.02em;
 }
 
 .message-markdown h2 {
@@ -108,7 +109,7 @@
 .message-markdown li {
   min-width: 0;
   margin: 0;
-  line-height: 1.5;
+  line-height: inherit;
 }
 
 .message-markdown li::marker {
@@ -467,7 +468,7 @@
   background: hsl(var(--town-foreground) / 0.02);
 }
 
-/* On the sender's own dark message bubble, keep copy controls high-contrast. */
+/* Inside own-bubble dark code plates, keep copy controls high-contrast. */
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-code-action-btn,
@@ -678,11 +679,8 @@ button.agent-mention:focus-visible {
   outline: 2px solid var(--app-focus);
   outline-offset: 1px;
 }
-/* Lift the avatar colour on dark surfaces, including the reader's own bubble. */
-:root[data-theme="dark"] .agent-mention,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .agent-mention {
+/* Lift the avatar colour on dark surfaces (dark theme and dark-toned bot bubbles). */
+:root[data-theme="dark"] .agent-mention {
   color: color-mix(in srgb, var(--agent-mention-color) 45%, white);
 }
 
@@ -722,6 +720,17 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .everyone-mention {
+  background: hsl(var(--town-foreground) / 0.08);
+  color: inherit;
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .everyone-mention,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"][data-bubble-tone="dark"]
+  .everyone-mention {
   background: rgba(255, 255, 255, 0.18);
   color: inherit;
 }
@@ -733,9 +742,8 @@ button.agent-mention:focus-visible {
   color: inherit;
 }
 
-/* The writer's own bubble uses a dark surface in both light and dark themes,
-   so embedded fenced code blocks always use dark-calibrated surfaces, chrome,
-   fade masks, and high-contrast syntax tokens. */
+/* Embedded fenced code blocks inside own bubbles use a dark terminal plate
+   across themes, keeping syntax tokens, fade masks, and controls high-contrast. */
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown {
@@ -750,7 +758,7 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-code-block {
-  border-color: rgba(255, 255, 255, 0.14);
+  border-color: light-dark(rgba(26, 26, 22, 0.16), rgba(255, 255, 255, 0.14));
   background: light-dark(#1c1c19, var(--app-sidebar));
   color: light-dark(#e8e7e2, var(--app-ink));
 }

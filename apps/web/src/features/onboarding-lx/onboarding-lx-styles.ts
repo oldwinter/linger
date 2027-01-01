@@ -17,19 +17,19 @@ const ONBOARDING_LX_CSS = `
 }
 
 .app-dialog.olx-modal-dialog::backdrop {
-  background: rgba(10, 12, 18, 0.42);
+  background: hsl(var(--town-foreground) / 0.34);
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
   animation: olxFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root[data-theme="dark"] .app-dialog.olx-modal-dialog::backdrop {
-  background: rgba(5, 6, 10, 0.74);
+  background: hsl(var(--town-background) / 0.74);
 }
 
 :root[data-theme="dark"][data-theme-variant="black"]
   .app-dialog.olx-modal-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.82);
+  background: hsl(0 0% 0% / 0.82);
 }
 
 .olx-backdrop {
@@ -40,93 +40,116 @@ const ONBOARDING_LX_CSS = `
   align-items: center;
   justify-content: center;
   padding: 1rem;
-  background: rgba(10, 12, 18, 0.42);
+  background: hsl(var(--town-foreground) / 0.34);
   animation: olxFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root[data-theme="dark"] .olx-backdrop {
-  background: rgba(5, 6, 10, 0.74);
+  background: hsl(var(--town-background) / 0.74);
 }
 
 :root[data-theme="dark"][data-theme-variant="black"] .olx-backdrop {
-  background: rgba(0, 0, 0, 0.82);
+  background: hsl(0 0% 0% / 0.82);
 }
 
 .olx-modal,
 .olx-drawer-root,
 .olx-starters-scope {
-  --olx-surface: #ffffff;
-  --olx-surface-soft: #f6f7f9;
-  --olx-card-bg: #ffffff;
-  --olx-card-hover: #f3f5f8;
-  --olx-border: rgba(15, 23, 42, 0.11);
-  --olx-inner-stroke: rgba(255, 255, 255, 0.92);
-  --olx-text: #111827;
-  --olx-muted: #525866;
-  --olx-accent: #059669;
-  --olx-accent-text: #047857;
-  --olx-accent-soft: rgba(16, 185, 129, 0.11);
-  --olx-accent-border: rgba(16, 185, 129, 0.36);
-  --olx-warn-soft: rgba(245, 158, 11, 0.12);
-  --olx-warn-border: rgba(245, 158, 11, 0.38);
-  --olx-warn-text: #b45309;
-  --olx-keycap-bg: linear-gradient(180deg, #ffffff 0%, #f1f3f6 100%);
-  --olx-keycap-border: rgba(15, 23, 42, 0.16);
-  --olx-keycap-text: #111827;
+  --olx-surface: var(--app-surface);
+  --olx-surface-soft: var(--app-surface-soft);
+  --olx-card-bg: var(--app-surface);
+  --olx-card-hover: var(--app-hover);
+  --olx-border: var(--app-border);
+  --olx-border-strong: var(--app-border-strong);
+  --olx-inner-stroke: hsl(0 0% 100% / 0.88);
+  --olx-text: var(--app-ink);
+  --olx-muted: var(--app-muted);
+  --olx-accent: var(--app-action);
+  --olx-accent-fg: var(--app-action-foreground);
+  --olx-accent-text: var(--app-ink);
+  --olx-accent-soft: hsl(var(--town-foreground) / 0.06);
+  --olx-accent-border: var(--app-border-strong);
+  --olx-status-success: hsl(var(--town-success));
+  --olx-status-success-text: var(--app-status-success-text);
+  --olx-status-success-soft: var(--app-status-success-surface);
+  --olx-status-success-border: var(--app-status-success-border);
+  --olx-warn-soft: var(--app-status-warning-surface);
+  --olx-warn-border: var(--app-status-warning-border);
+  --olx-warn-text: var(--app-status-warning-text);
+  --olx-warn-dot: hsl(var(--town-warning));
+  --olx-keycap-bg: linear-gradient(
+    180deg,
+    hsl(var(--town-card)) 0%,
+    hsl(var(--town-muted)) 100%
+  );
+  --olx-keycap-border: var(--app-border-strong);
+  --olx-keycap-text: var(--app-ink);
   --olx-keycap-shadow:
-    0 2px 0 rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --olx-mini-bg: #f0fdf8;
-  --olx-switch-off: rgba(15, 23, 42, 0.18);
-  --olx-seg-off: rgba(15, 23, 42, 0.14);
+    0 2px 0 hsl(var(--town-foreground) / 0.1),
+    inset 0 1px 0 var(--olx-inner-stroke);
+  --olx-mini-bg: var(--app-surface);
+  --olx-switch-off: hsl(var(--town-foreground) / 0.18);
+  --olx-switch-thumb-off: hsl(var(--town-card));
+  --olx-seg-off: hsl(var(--town-foreground) / 0.14);
 }
 
 :root[data-theme="dark"] .olx-modal,
 :root[data-theme="dark"] .olx-drawer-root,
 :root[data-theme="dark"] .olx-starters-scope {
-  --olx-surface: #14161b;
-  --olx-surface-soft: #1b1e26;
-  --olx-card-bg: #191c23;
-  --olx-card-hover: #21252f;
-  --olx-border: rgba(255, 255, 255, 0.1);
-  --olx-inner-stroke: rgba(255, 255, 255, 0.08);
-  --olx-text: #f3f5f8;
-  --olx-muted: #98a0b2;
-  --olx-accent: #10b981;
-  --olx-accent-text: #34d399;
-  --olx-accent-soft: rgba(16, 185, 129, 0.14);
-  --olx-accent-border: rgba(16, 185, 129, 0.4);
-  --olx-warn-soft: rgba(245, 158, 11, 0.14);
-  --olx-warn-border: rgba(245, 158, 11, 0.4);
-  --olx-warn-text: #fbbf24;
-  --olx-keycap-bg: linear-gradient(180deg, #272b36 0%, #1d2028 100%);
-  --olx-keycap-border: rgba(255, 255, 255, 0.16);
-  --olx-keycap-text: #f5f7fa;
+  --olx-surface: var(--app-surface);
+  --olx-surface-soft: hsl(var(--town-popover));
+  --olx-card-bg: hsl(var(--town-popover));
+  --olx-card-hover: var(--app-selected);
+  --olx-border: var(--app-border);
+  --olx-border-strong: var(--app-border-strong);
+  --olx-inner-stroke: hsl(0 0% 100% / 0.04);
+  --olx-text: var(--app-ink);
+  --olx-muted: var(--app-muted);
+  --olx-accent: var(--app-action);
+  --olx-accent-fg: var(--app-action-foreground);
+  --olx-accent-text: var(--app-ink);
+  --olx-accent-soft: hsl(var(--town-foreground) / 0.09);
+  --olx-accent-border: var(--app-border-strong);
+  --olx-keycap-bg: linear-gradient(
+    180deg,
+    hsl(var(--town-secondary)) 0%,
+    hsl(var(--town-popover)) 100%
+  );
+  --olx-keycap-border: var(--app-border-strong);
+  --olx-keycap-text: var(--app-ink);
   --olx-keycap-shadow:
-    0 2px 0 rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --olx-mini-bg: #13211e;
-  --olx-switch-off: rgba(255, 255, 255, 0.18);
-  --olx-seg-off: rgba(255, 255, 255, 0.16);
+    0 2px 0 hsl(0 0% 0% / 0.55), inset 0 1px 0 var(--olx-inner-stroke);
+  --olx-mini-bg: var(--app-selected);
+  --olx-switch-off: hsl(var(--town-foreground) / 0.2);
+  --olx-switch-thumb-off: hsl(var(--town-foreground));
+  --olx-seg-off: hsl(var(--town-foreground) / 0.16);
 }
 
 :root[data-theme="dark"][data-theme-variant="black"] .olx-modal,
 :root[data-theme="dark"][data-theme-variant="black"] .olx-drawer-root,
 :root[data-theme="dark"][data-theme-variant="black"] .olx-starters-scope {
-  --olx-surface: var(--app-surface, #111111);
-  --olx-surface-soft: var(--app-surface-soft, #212121);
-  --olx-card-bg: #0c0c0c;
-  --olx-card-hover: #1a1a1a;
-  --olx-border: rgba(255, 255, 255, 0.12);
-  --olx-inner-stroke: rgba(255, 255, 255, 0.08);
-  --olx-text: var(--app-ink, #f0f0f0);
-  --olx-muted: var(--app-muted, #adadad);
-  --olx-keycap-bg: linear-gradient(180deg, #1f1f1f 0%, #141414 100%);
-  --olx-keycap-border: rgba(255, 255, 255, 0.16);
-  --olx-keycap-text: #f0f0f0;
+  --olx-surface: var(--app-surface);
+  --olx-surface-soft: var(--app-surface-soft);
+  --olx-card-bg: hsl(var(--town-sidebar));
+  --olx-card-hover: hsl(var(--town-accent));
+  --olx-border: var(--app-border);
+  --olx-border-strong: var(--app-border-strong);
+  --olx-inner-stroke: hsl(0 0% 100% / 0.06);
+  --olx-text: var(--app-ink);
+  --olx-muted: var(--app-muted);
+  --olx-keycap-bg: linear-gradient(
+    180deg,
+    hsl(var(--town-secondary)) 0%,
+    hsl(var(--town-card)) 100%
+  );
+  --olx-keycap-border: var(--app-border-strong);
+  --olx-keycap-text: var(--app-ink);
   --olx-keycap-shadow:
-    0 2px 0 rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  --olx-mini-bg: #0b1613;
-  --olx-switch-off: rgba(255, 255, 255, 0.2);
-  --olx-seg-off: rgba(255, 255, 255, 0.16);
+    0 2px 0 hsl(0 0% 0% / 0.7), inset 0 1px 0 var(--olx-inner-stroke);
+  --olx-mini-bg: hsl(var(--town-card));
+  --olx-switch-off: hsl(var(--town-foreground) / 0.22);
+  --olx-switch-thumb-off: hsl(var(--town-foreground));
+  --olx-seg-off: hsl(var(--town-foreground) / 0.18);
 }
 
 .olx-modal {
@@ -141,17 +164,9 @@ const ONBOARDING_LX_CSS = `
   background: var(--olx-surface);
   color: var(--olx-text);
   box-shadow:
-    0 28px 72px -18px rgba(15, 23, 42, 0.22),
-    0 0 0 1px rgba(15, 23, 42, 0.04),
+    var(--town-shadow-xl),
     inset 0 1px 0 var(--olx-inner-stroke);
   animation: olxModalPop 240ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-:root[data-theme="dark"] .olx-modal {
-  box-shadow:
-    0 32px 84px -18px rgba(0, 0, 0, 0.72),
-    0 0 0 1px rgba(255, 255, 255, 0.05),
-    inset 0 1px 0 var(--olx-inner-stroke);
 }
 
 .olx-section-panel {
@@ -167,9 +182,9 @@ const ONBOARDING_LX_CSS = `
 }
 
 .olx-emerald-pill {
-  border: 1px solid var(--olx-accent-border);
-  background: var(--olx-accent-soft);
-  color: var(--olx-accent-text);
+  border: 1px solid var(--olx-status-success-border);
+  background: var(--olx-status-success-soft);
+  color: var(--olx-status-success-text);
 }
 
 .olx-accent-text {
@@ -184,7 +199,7 @@ const ONBOARDING_LX_CSS = `
   width: 0.375rem;
   height: 0.375rem;
   border-radius: 9999px;
-  background: var(--olx-accent);
+  background: var(--olx-status-success);
   flex-shrink: 0;
 }
 
@@ -192,7 +207,7 @@ const ONBOARDING_LX_CSS = `
   width: 0.375rem;
   height: 0.375rem;
   border-radius: 9999px;
-  background: #f59e0b;
+  background: var(--olx-warn-dot);
   flex-shrink: 0;
 }
 
@@ -265,13 +280,16 @@ const ONBOARDING_LX_CSS = `
   width: 0.875rem;
   height: 0.875rem;
   border-radius: 9999px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  background: var(--olx-switch-thumb-off);
+  box-shadow: 0 1px 2px hsl(0 0% 0% / 0.28);
   transform: translateX(2px);
-  transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  transition:
+    transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    background-color 160ms ease;
 }
 
 .olx-switch--on .olx-switch-thumb {
+  background: var(--olx-accent-fg);
   transform: translateX(18px);
 }
 
@@ -323,15 +341,15 @@ const ONBOARDING_LX_CSS = `
   border-color: var(--olx-accent-border);
   box-shadow:
     0 0 0 3px var(--olx-accent-soft),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    inset 0 1px 0 var(--olx-inner-stroke);
 }
 
 .olx-mini-panel {
   border-radius: 0.875rem;
-  border: 1px solid var(--olx-accent-border);
+  border: 1px solid var(--olx-border-strong);
   background: var(--olx-mini-bg);
   box-shadow:
-    0 14px 36px -12px rgba(0, 0, 0, 0.35),
+    var(--town-shadow-md),
     inset 0 1px 0 var(--olx-inner-stroke);
   animation: olxSpringPop 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
@@ -342,13 +360,18 @@ const ONBOARDING_LX_CSS = `
   gap: 0.5rem;
   padding: 0.375rem 0.875rem;
   border-radius: 9999px;
-  background: #0b0d12;
-  color: #f4f6fa;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: hsl(var(--town-primary));
+  color: hsl(var(--town-primary-foreground));
+  border: 1px solid var(--olx-border-strong);
   box-shadow:
-    0 10px 26px -8px rgba(0, 0, 0, 0.55),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    var(--town-shadow-lg),
+    inset 0 1px 0 var(--olx-inner-stroke);
   animation: olxSpringPop 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:root[data-theme="dark"] .olx-island-pill {
+  background: hsl(var(--town-background));
+  color: hsl(var(--town-foreground));
 }
 
 .olx-drawer-backdrop {
@@ -374,7 +397,7 @@ const ONBOARDING_LX_CSS = `
   background: var(--olx-surface);
   color: var(--olx-text);
   box-shadow:
-    0 24px 64px -16px rgba(0, 0, 0, 0.55),
+    var(--town-shadow-xl),
     inset 0 1px 0 var(--olx-inner-stroke);
   animation: olxDrawerSlide 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -393,9 +416,9 @@ const ONBOARDING_LX_CSS = `
 }
 
 .olx-milestone-badge--done {
-  border-color: var(--olx-accent-border);
-  background: var(--olx-accent-soft);
-  color: var(--olx-accent-text);
+  border-color: var(--olx-status-success-border);
+  background: var(--olx-status-success-soft);
+  color: var(--olx-status-success-text);
 }
 
 .olx-pair-modal {
@@ -408,9 +431,9 @@ const ONBOARDING_LX_CSS = `
   justify-content: center;
   padding: 0.75rem;
   border-radius: 1rem;
-  background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  box-shadow: 0 10px 28px -12px rgba(15, 23, 42, 0.28);
+  background: hsl(0 0% 100%);
+  border: 1px solid var(--olx-border);
+  box-shadow: var(--town-shadow-lg);
 }
 
 .olx-protocol-bar {
@@ -450,7 +473,7 @@ const ONBOARDING_LX_CSS = `
   color: var(--olx-text);
   border-color: var(--olx-border);
   background: var(--olx-card-bg);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--town-shadow-sm);
 }
 
 .olx-protocol-pill:disabled {

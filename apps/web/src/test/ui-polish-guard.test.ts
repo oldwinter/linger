@@ -46,6 +46,73 @@ describe("UI polish regression guardrails", () => {
       "Use semantic design tokens and Tailwind classes instead of inline `style={{ color: '#...' }}` hex literals in `*-page.tsx` files.",
     ).toEqual([]);
   });
+
+  it("keeps Town surface tokens, dark card CTA contrast, warm-stone own bubbles, typography tracking, and onboarding styles unified", async () => {
+    const [visualTheme, globals, roomChat, markdownCss, onboardingStyles] =
+      await Promise.all([
+        readFile(join(srcRoot, "app/visual-theme.css"), "utf8"),
+        readFile(join(srcRoot, "app/globals.css"), "utf8"),
+        readFile(join(srcRoot, "app/room-chat-surface.css"), "utf8"),
+        readFile(
+          join(srcRoot, "features/rooms/chat/message-markdown.css"),
+          "utf8",
+        ),
+        readFile(
+          join(srcRoot, "features/onboarding-lx/onboarding-lx-styles.ts"),
+          "utf8",
+        ),
+      ]);
+
+    // 1. No stale royal-blue --town-send token; Matte Graphite dark ladder + crisp hairlines.
+    expect(visualTheme).not.toContain("--town-send: 221 97% 53%");
+    expect(visualTheme).toContain("--town-send: var(--town-primary)");
+    expect(visualTheme).toContain("--town-muted: 222 13.9% 14.12%");
+    expect(visualTheme).toContain("--app-border: rgba(255, 255, 255, 0.075)");
+    expect(visualTheme).toContain(
+      "--app-border-strong: rgba(255, 255, 255, 0.14)",
+    );
+
+    // 2. Dark card primary CTA uses high-contrast --app-action / --app-action-foreground.
+    expect(globals).not.toContain(
+      "--chat-card-primary-bg: linear-gradient(180deg, #242422",
+    );
+    expect(globals).toContain("--chat-card-primary-bg: var(--app-action)");
+    expect(globals).toContain(
+      "--chat-card-primary-fg: var(--app-action-foreground)",
+    );
+    expect(roomChat).toContain("color: var(--chat-card-primary-fg)");
+    expect(roomChat).toContain("background: var(--chat-card-primary-hover-bg)");
+
+    // 3. Warm-stone light own bubble (#efeee8 + dark ink) and matte graphite dark own bubble (#272a32).
+    expect(globals).toContain("--chat-own-bubble-bg: #efeee8");
+    expect(globals).toContain("--chat-own-bubble-text: var(--app-ink)");
+    expect(globals).toContain("--chat-own-bubble-bg: #272a32");
+
+    // 4. Global positive +0.02em tracking removed; CJK reading rhythm enforced under data-han-font="sc".
+    expect(globals).not.toMatch(/--text-(?:xs|sm)--letter-spacing:\s*0\.02em/u);
+    expect(globals).not.toContain("--text-base--letter-spacing: 0.0175em");
+    expect(globals).toContain("--app-tracking-body: -0.006em");
+    expect(globals).toMatch(
+      /:root\[data-han-font="sc"\][\s\S]*?--app-tracking-body:\s*0;[\s\S]*?--app-body-line-height:\s*1\.62;/u,
+    );
+    expect(roomChat).toMatch(
+      /\.message-composer-editor\s*\{[^}]*letter-spacing:\s*0;/u,
+    );
+    expect(roomChat).toMatch(
+      /\.app-dialog-title\s*\{[^}]*letter-spacing:\s*-0\.015em;/u,
+    );
+    expect(roomChat).not.toContain("letter-spacing: 0.0175em");
+    expect(markdownCss).toContain("letter-spacing: var(--app-tracking-body)");
+
+    // 5. Onboarding styles bridged strictly to --app-* / --town-* with zero Slate/Emerald hex literals.
+    expect(onboardingStyles).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
+    expect(onboardingStyles).not.toMatch(/rgba?\(\s*15,\s*23,\s*42/u);
+    expect(onboardingStyles).not.toMatch(/rgba?\(\s*16,\s*185,\s*129/u);
+    expect(onboardingStyles).toContain("--olx-accent: var(--app-action)");
+    expect(onboardingStyles).toContain(
+      "--olx-status-success: hsl(var(--town-success))",
+    );
+  });
 });
 
 describe("UI polish guardrail detectors", () => {

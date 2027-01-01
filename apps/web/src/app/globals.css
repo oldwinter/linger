@@ -43,6 +43,13 @@
   --chat-card-button-gap: 8px;
   --chat-card-button-radius: var(--app-pill-radius);
   --chat-card-primary-bg: linear-gradient(180deg, #292926 0%, #161614 100%);
+  --chat-card-primary-hover-bg: linear-gradient(
+    180deg,
+    #353531 0%,
+    #1f1f1d 100%
+  );
+  --chat-card-primary-active-bg: #111110;
+  --chat-card-primary-fg: var(--app-action-foreground);
   --chat-card-primary-shadow:
     0 1px 2px rgba(23, 23, 21, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   --chat-card-button: light-dark(#ffffff, #ffffff14);
@@ -71,9 +78,13 @@
 
 :root[data-theme="dark"] {
   --chat-card-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.1), 0 4px 16px rgba(0, 0, 0, 0.36);
-  --chat-card-primary-bg: linear-gradient(180deg, #242422 0%, #111110 100%);
-  --chat-card-primary-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+    0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 16px rgba(0, 0, 0, 0.36);
+  --chat-card-primary-bg: var(--app-action);
+  --chat-card-primary-hover-bg: var(--app-action-hover);
+  --chat-card-primary-active-bg: var(--app-action-active);
+  --chat-card-primary-fg: var(--app-action-foreground);
+  --chat-card-primary-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.35);
   --chat-card-button-shadow:
     0 0 0 1px rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.25);
   --chat-card-tile-brand-shadow:
@@ -215,29 +226,29 @@
   --font-weight-bold: 640;
   --text-2xs: 0.625rem;
   --text-2xs--line-height: 1.5em;
-  --text-2xs--letter-spacing: 0.03em;
+  --text-2xs--letter-spacing: 0.01em;
   --text-2xs--font-weight: 400;
   --text-xs--line-height: 1.5em;
-  --text-xs--letter-spacing: 0.02em;
+  --text-xs--letter-spacing: 0;
   --text-xs--font-weight: 400;
   --text-sm--line-height: 1.5em;
-  --text-sm--letter-spacing: 0.02em;
+  --text-sm--letter-spacing: var(--app-tracking-body);
   --text-sm--font-weight: 400;
   --text-base: 1rem;
   --text-base--line-height: 1.5em;
-  --text-base--letter-spacing: 0.0175em;
+  --text-base--letter-spacing: var(--app-tracking-body);
   --text-base--font-weight: 400;
   --text-lg: 1.125rem;
   --text-lg--line-height: 1.5em;
-  --text-lg--letter-spacing: -0.45px;
+  --text-lg--letter-spacing: -0.015em;
   --text-lg--font-weight: 580;
   --text-xl: 1.25rem;
   --text-xl--line-height: 1.45em;
-  --text-xl--letter-spacing: -0.5px;
+  --text-xl--letter-spacing: -0.02em;
   --text-xl--font-weight: 580;
   --text-2xl: 1.5rem;
   --text-2xl--line-height: 1.4em;
-  --text-2xl--letter-spacing: -0.6px;
+  --text-2xl--letter-spacing: -0.025em;
   --text-2xl--font-weight: 580;
   --radius-sm: 4px;
   --radius-md: 6px;
@@ -256,15 +267,6 @@
   --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-:root[data-han-font="sc"] {
-  --app-font-han: "PingFang SC", "Noto Sans SC Variable";
-  /* No Chinese slab face pairs with Roboto Slab, and Songti reads as a
-     different voice next to the sans interface, so Han text in slab headings
-     uses the same sans Han font as the rest of the interface. */
-  --app-font-slab:
-    "Roboto Slab Variable", Georgia, var(--app-font-han), sans-serif;
-}
-
 :root {
   /* Town uses licensed ABC Diatype and Material Upright; the open Geist and
      Roboto Slab variable fonts stand in with the same weight axis. */
@@ -278,6 +280,9 @@
   --app-font-mono:
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --app-header-font: var(--app-font-sans);
+  --app-tracking-body: -0.006em;
+  --app-body-line-height: 1.5;
+  --app-prose-line-height: 1.5;
   --app-control-radius: 6px;
   --app-control-radius-large: 8px;
   --app-button-radius-large: 8px;
@@ -299,8 +304,9 @@
   --chat-bubble-padding-y: 8px;
   --chat-bubble-padding-x: 12px;
   --chat-bubble-bg: hsl(var(--town-muted) / 0.7);
-  --chat-own-bubble-bg: var(--app-ink);
-  --chat-own-bubble-text: var(--app-surface);
+  --chat-own-bubble-bg: #efeee8;
+  --chat-own-bubble-text: var(--app-ink);
+  --chat-own-bubble-code-bg: hsl(var(--town-foreground) / 0.08);
   /* An Agent reply's bubble: a lighter tint than the person's own. */
   --chat-agent-bubble-bg: hsl(var(--town-muted) / 0.7);
   --chat-quote-bg: hsl(var(--town-muted) / 0.4);
@@ -372,6 +378,18 @@
   color: var(--app-ink);
 }
 
+:root[data-han-font="sc"] {
+  --app-font-han: "PingFang SC", "Noto Sans SC Variable";
+  /* No Chinese slab face pairs with Roboto Slab, and Songti reads as a
+     different voice next to the sans interface, so Han text in slab headings
+     uses the same sans Han font as the rest of the interface. */
+  --app-font-slab:
+    "Roboto Slab Variable", Georgia, var(--app-font-han), sans-serif;
+  --app-tracking-body: 0;
+  --app-body-line-height: 1.62;
+  --app-prose-line-height: 1.62;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -387,8 +405,8 @@ body {
   font-family: var(--app-font-sans);
   font-size: 0.875rem;
   font-weight: 400;
-  line-height: 1.5;
-  letter-spacing: 0.02em;
+  line-height: var(--app-body-line-height);
+  letter-spacing: var(--app-tracking-body);
   font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   background: var(--app-canvas);
@@ -2162,8 +2180,9 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
 :root[data-theme="dark"] {
   --chat-bubble-bg: hsl(var(--town-popover));
   --chat-agent-bubble-bg: hsl(var(--town-muted));
-  --chat-own-bubble-bg: #30343f;
+  --chat-own-bubble-bg: #272a32;
   --chat-own-bubble-text: hsl(var(--town-foreground));
+  --chat-own-bubble-code-bg: hsl(0 0% 100% / 0.12);
   --chat-quote-bg: hsl(var(--town-muted) / 0.7);
   --chat-card-bg: hsl(var(--town-popover));
   --chat-card-shadow:

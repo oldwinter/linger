@@ -1,4 +1,5 @@
 import LingerDesignSystem
+import SwiftUI
 import UIKit
 import XCTest
 
@@ -58,5 +59,16 @@ final class DesignSystemAndAssetsTests: XCTestCase {
         XCTAssertFalse(AppThemePreference.system.isDark(systemColorScheme: .light))
         XCTAssertEqual(TownColors.resolved(isDark: true), TownColors.dark)
         XCTAssertEqual(TownColors.resolved(isDark: false), TownColors.light)
+
+        // Verify unified 5-level Matte Graphite dark surface ladder & own bubble parity.
+        XCTAssertEqual(TownColors.dark.canvasFlush, Color(sRGBHex: 0x07080A))
+        XCTAssertEqual(TownColors.dark.sidebar, Color(sRGBHex: 0x0D0E11))
+        XCTAssertEqual(TownColors.dark.surface, Color(sRGBHex: 0x121316))
+        XCTAssertEqual(TownColors.dark.surfaceElevated, Color(sRGBHex: 0x191B20))
+        XCTAssertEqual(TownColors.dark.selectedRow, Color(sRGBHex: 0x1F2229))
+        XCTAssertEqual(TownColors.dark.bubbleOwn, Color(sRGBHex: 0x272A32))
+        XCTAssertEqual(TownColors.dark.bubbleOwnInk, Color(sRGBHex: 0xF5F5F7))
+        XCTAssertEqual(TownColors.light.bubbleOwn, Color(sRGBHex: 0xEFEEE8))
+        XCTAssertEqual(TownColors.light.bubbleOwnInk, Color(sRGBHex: 0x1A1A16))
     }
 }
