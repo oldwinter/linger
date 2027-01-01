@@ -194,16 +194,27 @@ func gitGrepPrePathspecOperands(subArgs []string) (operands []string, hasPathspe
 	afterOptions := false
 	expectPathVal := false
 	expectNonPathVal := false
+	expectPatternVal := false
 	hasPattern := false
 
 	for _, arg := range subArgs {
 		if expectPathVal {
 			expectPathVal = false
-			continue
+			if !strings.HasPrefix(arg, "-") {
+				continue
+			}
+		}
+		if expectPatternVal {
+			expectPatternVal = false
+			if !strings.HasPrefix(arg, "--") {
+				continue
+			}
 		}
 		if expectNonPathVal {
 			expectNonPathVal = false
-			continue
+			if !strings.HasPrefix(arg, "-") {
+				continue
+			}
 		}
 		if !afterOptions {
 			if arg == "--" {
@@ -242,7 +253,11 @@ func gitGrepPrePathspecOperands(subArgs []string) (operands []string, hasPathspe
 					hasPattern = true
 				}
 				if needsNext {
-					expectNonPathVal = true
+					if setsPattern && !strings.HasPrefix(arg, "--") {
+						expectPatternVal = true
+					} else {
+						expectNonPathVal = true
+					}
 				}
 				continue
 			}
@@ -706,15 +721,24 @@ func gitSubArgsAllowConfirmedBlobOperandsOnly(subcommand string, subArgs []strin
 	if subcommand != "show" && subcommand != "diff" {
 		return false
 	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(subcommand, subArgs) {
+		return false
+	}
 	expectPathVal := false
 	expectNonPathVal := false
 	for _, arg := range subArgs {
 		if expectPathVal {
 			expectPathVal = false
+			if strings.HasPrefix(arg, "-") || !validateGitPathOperandLexical(arg) {
+				return false
+			}
 			continue
 		}
 		if expectNonPathVal {
 			expectNonPathVal = false
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
+				return false
+			}
 			continue
 		}
 		if arg == "--" {
@@ -723,9 +747,18 @@ func gitSubArgsAllowConfirmedBlobOperandsOnly(subcommand string, subArgs []strin
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
+		if isBannedReadOnlyGitFlag(subcommand, arg) {
+			return false
+		}
 		if strings.HasPrefix(arg, "--") {
-			if name, _, hasEq := strings.Cut(arg, "="); hasEq {
+			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
 				if !isVerifiedConfirmedBlobEqFlag(subcommand, name) {
+					return false
+				}
+				if isGitPathValueFlag(name) && eqVal != "" && !validateGitPathOperandLexical(eqVal) {
+					return false
+				}
+				if (name == "--min-parents" || name == "--max-parents") && !isValidGitSignedASCIIInt(eqVal) {
 					return false
 				}
 				continue

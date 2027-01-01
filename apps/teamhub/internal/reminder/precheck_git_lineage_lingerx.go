@@ -56,6 +56,9 @@ func hasDisallowedGitFollowRefFlag(subcommand string, subArgs []string) bool {
 	for _, arg := range subArgs {
 		if skipNext {
 			skipNext = false
+			if strings.HasPrefix(arg, "-") {
+				return true
+			}
 			continue
 		}
 		if arg == "--" {
@@ -116,7 +119,9 @@ func collectGitLineageRefFlags(subcommand string, subArgs []string) []string {
 	for _, arg := range subArgs {
 		if skipNext {
 			skipNext = false
-			continue
+			if !strings.HasPrefix(arg, "-") {
+				continue
+			}
 		}
 		if arg == "--" {
 			break
@@ -151,7 +156,9 @@ func collectGitLineageRenameFlags(inv parsedReadOnlyGitInvocation) (flags []stri
 	for _, arg := range inv.subArgs {
 		if skipNext {
 			skipNext = false
-			continue
+			if !strings.HasPrefix(arg, "-") {
+				continue
+			}
 		}
 		if arg == "--" {
 			break

@@ -317,16 +317,24 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 			hasBundledShortFlag(arg, 'g', "efABCm") {
 			return true
 		}
-	case "diff", "log", "show", "rev-list", "shortlog":
+	case "diff", "log", "show", "rev-list":
 		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
-			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") {
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") ||
+			hasBundledShortFlag(arg, '-', "SGILCMBUlnO") {
+			return true
+		}
+	case "shortlog":
+		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") ||
+			hasBundledShortFlag(arg, '-', "SGILCMBUlnOw") {
 			return true
 		}
 	case "blame":
 		if hasBundledShortFlag(arg, 'S', "LCM") ||
 			hasBundledShortFlag(arg, 'C', "LS") ||
 			hasBundledShortFlag(arg, 'M', "LS") ||
-			hasBundledShortFlag(arg, 'g', "LSCM") {
+			hasBundledShortFlag(arg, 'g', "LSCM") ||
+			hasBundledShortFlag(arg, '-', "LSCMGI") {
 			return true
 		}
 	case "ls-files":
