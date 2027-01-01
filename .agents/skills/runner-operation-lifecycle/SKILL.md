@@ -1,6 +1,6 @@
 ---
 name: runner-operation-lifecycle
-description: "Formal TLA+ model check for cross-process Runner Gateway Operation lifecycle, reconnect/restart reconciliation, and ModelQueue lease/probe isolation across apps/node-services/src/agent/runner-gateway/ and apps/computer/local-daemon/internal/daemon/. Use when editing runner-operation.ts, runner-operations.ts, runner-connections.ts, runner-model-invocation.ts, model-queue.ts, adaptive-limit.ts, connection.go, operation_start.go, operation_ledger.go, or operations.go, or when changing how operation starts, cancels, reconnects, Daemon restarts, or waiting_background leases interact."
+description: "TLA+ gate for Runner Gateway Operation lifecycle, reconnect/restart recovery, and ModelQueue leases. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Runner Operation Lifecycle Verification

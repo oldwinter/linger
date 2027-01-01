@@ -1,6 +1,6 @@
 ---
 name: quiet-wake-delivery
-description: "Formal TLA+ model check for TeamHub quiet-wake delivery, lock-order deadlock freedom, errDeliveryLocksChanged retry convergence, quiet-window / urgent-priority gating, routine suspension no-auto-replay, and TrackingService.Apply/Done/CloseIfIdle/Prune concurrency (apps/teamhub/internal/reminder/{quiet_wake.go,tracking_items.go,wake_guard.go,execution_guard.go,computer_authority.go,grant_reference.go,service.go} + apps/teamhub/internal/store/queries/{quiet_wake.sql,reminder.sql,thread_room.sql}). Use when editing quiet_wake.go, tracking_items.go, wake_guard.go, execution_guard.go, computer_authority.go, grant_reference.go, quiet_wake.sql, or DeleteTrackingItemRoutinesTx, or when changing lock acquisition ordering, errDeliveryLocksChanged retries, deliverWait, planWakeDelivery, refreshPlan, suspendWakesTx, suspendUnavailableWake, or tracking-item closure and pruning."
+description: "TLA+ gate for TeamHub quiet-wake delivery, lock-order deadlock freedom, and TrackingService concurrency. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Quiet-Wake Delivery & Tracking Lock-Order Verification

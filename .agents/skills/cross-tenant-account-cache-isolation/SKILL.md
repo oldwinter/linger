@@ -1,6 +1,6 @@
 ---
 name: cross-tenant-account-cache-isolation
-description: "Formal TLA+ model check for Local Daemon cross-account / cross-executable cache, cooldown, observed-identity, and async quota-refresh isolation (apps/computer/local-daemon/internal/provider/{quota_cooldown.go,antigravity_identity.go,antigravity_quota.go,antigravity_lkg_cache.go}). Use when editing quota_cooldown.go, antigravity_identity.go, antigravity_quota.go, or antigravity_lkg_cache.go, or when changing how account switches, credential switches, OAuth refreshes, logout clears, generation/lineage fences, login-key observed adoption, wrapper home/lineage/alias resolution, multi-entry async quota refreshes, or memory+disk LKG catalog fallbacks isolate accounts and executables."
+description: "TLA+ gate for Local Daemon cross-account/executable cooldown, identity, and Antigravity LKG cache isolation. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Cross-Tenant / Cross-Account Cache Isolation Verification

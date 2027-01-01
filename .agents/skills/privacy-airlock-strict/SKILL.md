@@ -1,6 +1,6 @@
 ---
 name: privacy-airlock-strict
-description: "Formal TLA+ model check for Local Daemon Strict Privacy Airlock fail-closed egress, session Vault / opaque-token isolation, streaming SSE chunk-boundary rehydration, and org-locked mode monotonicity (apps/computer/local-daemon/internal/privacy/ + byok_proxy.go + external_gateway_proxy.go). Use when editing airlock_proxy.go, airlock_http_boundary.go, airlock_query_guard.go, airlock_json_strict.go, airlock_content_slots.go, airlock_multimodal_strict.go, airlock_strict_opaque_tree.go, airlock_strict_encoded_scan.go, airlock_data_uri_sanitize.go, airlock_opaque_tokens.go, airlock_3187_helpers.go, airlock_3187_binary_zw_helpers.go, policy.go, org_regex.go, vault.go, stream_rehydrator.go, byok_proxy.go, or external_gateway_proxy.go."
+description: "TLA+ gate for Strict Privacy Airlock fail-closed egress, Vault isolation, SSE rehydration, and org-lock. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Strict Privacy Airlock Safety Verification
