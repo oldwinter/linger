@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -912,9 +913,214 @@ func TestSecurity3525WorkspacePreviewConfined(t *testing.T) {
 	})
 }
 
+type ownedFDEntry3525 struct {
+	fd     string
+	target string
+}
+
+func canonicalTestRoots3525(roots ...string) []string {
+	seen := make(map[string]struct{}, len(roots)*2)
+	out := make([]string, 0, len(roots)*2)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, r := range roots {
+		add(r)
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			add(resolved)
+		}
+	}
+	return out
+}
+
+func targetWithinAnyRoot3525(target string, roots []string) bool {
+	if target == "" {
+		return false
+	}
+	trimmed := strings.TrimSuffix(target, " (deleted)")
+	clean := filepath.Clean(trimmed)
+	sep := string(filepath.Separator)
+	for _, root := range roots {
+		if clean == root {
+			return true
+		}
+		if root == sep {
+			if strings.HasPrefix(clean, sep) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(clean, root+sep) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanOwnedFDsInDir3525(t *testing.T, fdDir string, roots []string) []ownedFDEntry3525 {
+	t.Helper()
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q): %v", fdDir, err)
+	}
+	var owned []ownedFDEntry3525
+	for _, entry := range entries {
+		linkPath := filepath.Join(fdDir, entry.Name())
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			// Ignore descriptors closed concurrently, including os.ReadDir's own FD
+			// and unrelated background sockets torn down by earlier tests.
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			t.Fatalf("os.Readlink(%q): %v", linkPath, err)
+		}
+		if targetWithinAnyRoot3525(target, roots) {
+			owned = append(owned, ownedFDEntry3525{
+				fd:     entry.Name(),
+				target: target,
+			})
+		}
+	}
+	return owned
+}
+
+func openOwnedFDs3525(t *testing.T, roots []string) ([]ownedFDEntry3525, bool) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return nil, false
+	}
+	return scanOwnedFDsInDir3525(t, "/proc/self/fd", roots), true
+}
+
+func leakedOwnedFDs3525(before, after []ownedFDEntry3525) []ownedFDEntry3525 {
+	remaining := make(map[string]int, len(before))
+	for _, entry := range before {
+		remaining[entry.target]++
+	}
+	var leaked []ownedFDEntry3525
+	for _, entry := range after {
+		if remaining[entry.target] > 0 {
+			remaining[entry.target]--
+			continue
+		}
+		leaked = append(leaked, entry)
+	}
+	return leaked
+}
+
+func formatOwnedFDs3525(entries []ownedFDEntry3525) string {
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		parts = append(parts, fmt.Sprintf("fd=%s->%q", entry.fd, entry.target))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func TestSecurity3525ScopedFDLeakHelpers(t *testing.T) {
+	ws := t.TempDir()
+	wsSym := t.TempDir()
+	victim := t.TempDir()
+	unrelated := t.TempDir()
+
+	roots := canonicalTestRoots3525(ws, wsSym, victim)
+
+	// Verify path matching handles exact roots, nested files, unlinked targets,
+	// non-path sockets, and sibling prefix lookalikes.
+	if !targetWithinAnyRoot3525(ws, roots) {
+		t.Fatalf("expected root %q to match %v", ws, roots)
+	}
+	if !targetWithinAnyRoot3525(filepath.Join(ws, ".linger", "browser-output", "s", "snap-0.yml"), roots) {
+		t.Fatalf("expected nested ws path to match %v", roots)
+	}
+	if !targetWithinAnyRoot3525(filepath.Join(ws, "shot-0.jpeg")+" (deleted)", roots) {
+		t.Fatalf("expected deleted ws target to match %v", roots)
+	}
+	if !targetWithinAnyRoot3525(filepath.Join(wsSym, ".linger"), roots) {
+		t.Fatalf("expected wsSym target to match %v", roots)
+	}
+	if !targetWithinAnyRoot3525(filepath.Join(victim, "secret.txt"), roots) {
+		t.Fatalf("expected victim target to match %v", roots)
+	}
+	if targetWithinAnyRoot3525(ws+"0"+string(filepath.Separator)+"escape.txt", roots) {
+		t.Fatalf("sibling prefix %q must not match root %q", ws+"0", ws)
+	}
+	if targetWithinAnyRoot3525("socket:[12345]", roots) {
+		t.Fatalf("socket pseudo-target must not match test roots")
+	}
+
+	// Verify symlink directory scanning scopes only to test-owned roots and
+	// ignores unrelated FDs opening or closing in the same process.
+	fdDir := t.TempDir()
+	indexFile := filepath.Join(ws, "index.html")
+	otherFile := filepath.Join(unrelated, "other.txt")
+	if err := os.WriteFile(indexFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherFile, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ws, filepath.Join(fdDir, "8")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherFile, filepath.Join(fdDir, "9")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherFile, filepath.Join(fdDir, "10")); err != nil {
+		t.Fatal(err)
+	}
+
+	before := scanOwnedFDsInDir3525(t, fdDir, roots)
+	if len(before) != 1 {
+		t.Fatalf("before owned FDs = %d (%s), want 1", len(before), formatOwnedFDs3525(before))
+	}
+
+	// Simulate unrelated background FDs closing (negative process-wide delta).
+	if err := os.Remove(filepath.Join(fdDir, "9")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(fdDir, "10")); err != nil {
+		t.Fatal(err)
+	}
+	afterClose := scanOwnedFDsInDir3525(t, fdDir, roots)
+	if leaked := leakedOwnedFDs3525(before, afterClose); len(leaked) != 0 {
+		t.Fatalf("unexpected leak after unrelated FD closes: %s", formatOwnedFDs3525(leaked))
+	}
+
+	// Simulate a single leaked confined file FD while total process-wide FD count
+	// is still lower than before (2 total FDs vs 3 initially).
+	if err := os.Symlink(indexFile, filepath.Join(fdDir, "11")); err != nil {
+		t.Fatal(err)
+	}
+	afterSingleLeak := scanOwnedFDsInDir3525(t, fdDir, roots)
+	if leaked := leakedOwnedFDs3525(before, afterSingleLeak); len(leaked) != 1 {
+		t.Fatalf("leaked owned FDs after file leak = %d (%s), want 1", len(leaked), formatOwnedFDs3525(leaked))
+	}
+
+	// Simulate a duplicate leaked FD to the same root directory held by previewRoot.
+	if err := os.Symlink(ws, filepath.Join(fdDir, "12")); err != nil {
+		t.Fatal(err)
+	}
+	afterDupRootLeak := scanOwnedFDsInDir3525(t, fdDir, roots)
+	if leaked := leakedOwnedFDs3525(before, afterDupRootLeak); len(leaked) != 2 {
+		t.Fatalf("leaked owned FDs after duplicate root leak = %d (%s), want 2", len(leaked), formatOwnedFDs3525(leaked))
+	}
+}
+
 func TestSecurity3525ZeroFDLeak(t *testing.T) {
-	// Measure /proc/self/fd delta across repeated benign and rejected calls on
-	// all 4 confined paths without t.Parallel so no sibling tests open FDs.
+	// Verify repeated benign and rejected calls across all 4 confined paths do
+	// not leak file descriptors referencing this test's temp roots. On Linux,
+	// inspect /proc/self/fd symlink targets so unrelated background FDs opening
+	// or closing in the test binary cannot flake the check; elsewhere fall back
+	// to positive-only process FD count growth.
 	ws := t.TempDir()
 	victim := t.TempDir()
 	const sessionID = "fdcheck3525"
@@ -969,9 +1175,19 @@ func TestSecurity3525ZeroFDLeak(t *testing.T) {
 		prefix:   "/preview/tok3525/",
 	}
 
-	beforeFDs, supported := openFDCount3525(t)
-	if !supported {
-		return
+	roots := canonicalTestRoots3525(ws, wsSym, victim)
+	beforeOwnedFDs, scopedSupported := openOwnedFDs3525(t, roots)
+	var beforeFDs int
+	if scopedSupported {
+		if len(beforeOwnedFDs) == 0 {
+			t.Fatalf("expected open previewRoot FD under %v in /proc/self/fd, found none", roots)
+		}
+	} else {
+		var countSupported bool
+		beforeFDs, countSupported = openFDCount3525(t)
+		if !countSupported {
+			return
+		}
 	}
 
 	for i := range 25 {
@@ -1011,8 +1227,17 @@ func TestSecurity3525ZeroFDLeak(t *testing.T) {
 		}
 	}
 
+	if scopedSupported {
+		afterOwnedFDs, _ := openOwnedFDs3525(t, roots)
+		if leaked := leakedOwnedFDs3525(beforeOwnedFDs, afterOwnedFDs); len(leaked) > 0 {
+			t.Fatalf("FD leak detected across confined paths: before=%d after=%d leaked=%s",
+				len(beforeOwnedFDs), len(afterOwnedFDs), formatOwnedFDs3525(leaked))
+		}
+		return
+	}
+
 	afterFDs, _ := openFDCount3525(t)
-	if delta := afterFDs - beforeFDs; delta != 0 {
+	if delta := afterFDs - beforeFDs; delta > 0 {
 		t.Fatalf("FD leak detected across confined paths: before=%d after=%d delta=%d", beforeFDs, afterFDs, delta)
 	}
 }
