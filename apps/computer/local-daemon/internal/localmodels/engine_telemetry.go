@@ -958,18 +958,12 @@ func (l *Library) registeredOMLXBackends() []*OMLXBackend {
 }
 
 func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models []EngineModelTelemetry) *EngineHostMemoryTelemetry {
-	var totalBytes, metalBytes uint64
+	resolved := resolveOMLXBackendsUnifiedMemory(omlxBackends)
+	totalBytes := resolved.totalBytes
+	metalBytes := resolved.metalWorkingSetBytes
 	if l != nil {
-		totalBytes = l.hostTotalMemoryBytes
-		metalBytes = l.hostMetalWorkingSetBytes
-	}
-	if totalBytes == 0 {
-		for _, backend := range omlxBackends {
-			if cfgTotal := backend.Config().TotalMemoryBytes; cfgTotal > 0 {
-				totalBytes = cfgTotal
-				break
-			}
-		}
+		totalBytes = tightenPositiveUint64(totalBytes, l.hostTotalMemoryBytes)
+		metalBytes = tightenPositiveUint64(metalBytes, l.hostMetalWorkingSetBytes)
 	}
 	var currentLoadedBytes uint64
 	if l != nil {
@@ -995,8 +989,17 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 		}
 		l.mu.Unlock()
 	}
-	if totalBytes == 0 && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-		totalBytes, metalBytes = DetectHostUnifiedMemory()
+	if !resolved.suppressLiveHostProbe {
+		if totalBytes == 0 && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+			detTotal, detMetal := DetectHostUnifiedMemory()
+			totalBytes = detTotal
+			metalBytes = tightenPositiveUint64(metalBytes, detMetal)
+		} else if totalBytes > 0 && metalBytes == 0 {
+			detTotal, detMetal := DetectHostUnifiedMemory()
+			if detMetal > 0 && (detTotal == 0 || detTotal == totalBytes) {
+				metalBytes = detMetal
+			}
+		}
 	}
 	if totalBytes == 0 {
 		return nil
@@ -1010,13 +1013,13 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 	}
 	loadedBytes := max(scrapedLoadedBytes, currentLoadedBytes)
 	budget := ComputeUnifiedMemoryBudget(totalBytes, metalBytes)
-	redline := computeUnifiedMemorySafeRedlineBytes(totalBytes, metalBytes)
+	redline := computeOMLXSafeBudgetBytes(totalBytes, metalBytes)
 	guard := AdaptiveOMLXMemoryGuard(totalBytes)
-	if len(omlxBackends) > 0 {
-		guard = omlxBackends[0].Config().EffectiveMemoryGuard()
+	if resolved.hasGuard {
+		guard = resolved.guard
 	}
 	var availableEstimate uint64
-	if redline > loadedBytes {
+	if loadedBytes < redline {
 		availableEstimate = redline - loadedBytes
 	}
 	return &EngineHostMemoryTelemetry{

@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"cmp"
 	"math"
 	"strings"
 
@@ -48,6 +49,48 @@ func resolveOMLXUnifiedMemory(cfg OMLXConfig) (totalBytes, metalWorkingSetBytes 
 		}
 	}
 	return totalBytes, metalWorkingSetBytes
+}
+
+type omlxBackendsUnifiedMemory struct {
+	totalBytes, metalWorkingSetBytes uint64
+	guard                            OMLXMemoryGuard
+	hasGuard, suppressLiveHostProbe  bool
+}
+
+func tightenPositiveUint64(cur, cand uint64) uint64 {
+	if cand > 0 && (cur == 0 || cand < cur) {
+		return cand
+	}
+	return cur
+}
+
+func omlxGuardPrecedes(aSafe uint64, a OMLXMemoryGuard, bSafe uint64, b OMLXMemoryGuard) bool {
+	// x-1 maps positive uint64 values ascending ahead of 0 (MaxUint64).
+	cmpPos := func(x, y uint64) int { return cmp.Compare(x-1, y-1) }
+	return cmp.Or(
+		cmpPos(aSafe, bSafe), cmpPos(uint64(max(0, a.LimitGB)), uint64(max(0, b.LimitGB))), cmpPos(uint64(max(0, a.MaxConcurrentRequests)), uint64(max(0, b.MaxConcurrentRequests))),
+		cmp.Compare(a.Mode, b.Mode), cmp.Compare(a.HotCacheMaxSize, b.HotCacheMaxSize), cmp.Compare(a.PagedSSDCacheMaxSize, b.PagedSSDCacheMaxSize),
+	) < 0
+}
+
+func resolveOMLXBackendsUnifiedMemory(backends []*OMLXBackend) omlxBackendsUnifiedMemory {
+	res, bestSafe, allInjected := omlxBackendsUnifiedMemory{}, uint64(0), true
+	for _, b := range backends {
+		if b == nil {
+			continue
+		}
+		cfg := b.Config()
+		allInjected = allInjected && cfg.DetectUnifiedMemory != nil
+		bTotal, bMetal := resolveOMLXUnifiedMemory(cfg)
+		res.totalBytes, res.metalWorkingSetBytes = tightenPositiveUint64(res.totalBytes, bTotal), tightenPositiveUint64(res.metalWorkingSetBytes, bMetal)
+		cfg.TotalMemoryBytes = bTotal
+		candGuard, candSafe := cfg.EffectiveMemoryGuard(), computeOMLXSafeBudgetBytes(bTotal, bMetal)
+		if !res.hasGuard || omlxGuardPrecedes(candSafe, candGuard, bestSafe, res.guard) {
+			res.guard, res.hasGuard, bestSafe = candGuard, true, candSafe
+		}
+	}
+	res.suppressLiveHostProbe = res.hasGuard && allInjected
+	return res
 }
 
 // computeOMLXSafeBudgetBytes computes the overflow-safe Apple Silicon unified

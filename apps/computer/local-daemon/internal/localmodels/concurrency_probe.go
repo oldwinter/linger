@@ -25,6 +25,10 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			observed[spec.libraryID] = spec.runtime
 		}
 	}
+	var unifiedMem concurrencyProbeUnifiedMemory
+	if ctx.Err() == nil && snapshotHasOMLXOrMLXModel(snapshot) {
+		unifiedMem = l.effectiveConcurrencyProbeUnifiedMemory()
+	}
 	replaced := false
 	var warmupCancels []context.CancelFunc
 	l.mu.Lock()
@@ -44,8 +48,8 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		// oMLX/MLX enforce concurrency server-side; apply the Apple Silicon
 		// unified-memory safety cap immediately without probing the engine.
 		if isOMLXOrMLXEngine(row.Engine) {
-			if totalUnified, ok := unifiedPoolTotalBytes(snapshot, row, l.hostTotalMemoryBytes); ok {
-				unifiedBudget := ComputeUnifiedMemoryBudget(totalUnified, l.hostMetalWorkingSetBytes)
+			if totalUnified, ok := unifiedPoolTotalBytes(snapshot, row, unifiedMem.hostTotalBytes); ok {
+				unifiedBudget := ComputeUnifiedMemoryBudget(totalUnified, unifiedMem.effectiveMetalBytes(totalUnified))
 				configured := uint64(1)
 				if row.Concurrency != nil {
 					configured = *row.Concurrency
@@ -161,6 +165,60 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	l.mu.Unlock()
 	l.Refresh(l.ctx)
 	slog.Info("local_models.capacity_check_finished", "duration_ms", time.Since(started).Milliseconds())
+}
+
+func snapshotHasOMLXOrMLXModel(snapshot *wire.LocalModelsSnapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	for i := range snapshot.Models {
+		if isOMLXOrMLXEngine(snapshot.Models[i].Engine) {
+			return true
+		}
+	}
+	return false
+}
+
+type concurrencyProbeUnifiedMemory struct {
+	hostTotalBytes        uint64
+	hostMetalBytes        uint64
+	liveTotalBytes        uint64
+	liveMetalBytes        uint64
+	suppressLiveHostProbe bool
+}
+
+func (m concurrencyProbeUnifiedMemory) effectiveMetalBytes(totalUnified uint64) uint64 {
+	if m.hostMetalBytes > 0 || m.suppressLiveHostProbe || m.liveMetalBytes == 0 {
+		return m.hostMetalBytes
+	}
+	if m.liveTotalBytes == 0 || totalUnified == 0 || m.liveTotalBytes == totalUnified {
+		return m.liveMetalBytes
+	}
+	return 0
+}
+
+func (l *Library) effectiveConcurrencyProbeUnifiedMemory() concurrencyProbeUnifiedMemory {
+	if l == nil {
+		return concurrencyProbeUnifiedMemory{}
+	}
+	resolved := resolveOMLXBackendsUnifiedMemory(l.registeredOMLXBackends())
+	out := concurrencyProbeUnifiedMemory{
+		hostTotalBytes:        tightenPositiveUint64(resolved.totalBytes, l.hostTotalMemoryBytes),
+		hostMetalBytes:        tightenPositiveUint64(resolved.metalWorkingSetBytes, l.hostMetalWorkingSetBytes),
+		suppressLiveHostProbe: resolved.suppressLiveHostProbe,
+	}
+	if out.hostMetalBytes == 0 && !out.suppressLiveHostProbe {
+		detTotal, detMetal := DetectHostUnifiedMemory()
+		if out.hostTotalBytes > 0 {
+			if detMetal > 0 && (detTotal == 0 || detTotal == out.hostTotalBytes) {
+				out.hostMetalBytes = detMetal
+			}
+		} else {
+			out.liveTotalBytes = detTotal
+			out.liveMetalBytes = detMetal
+		}
+	}
+	return out
 }
 
 func unifiedPoolTotalBytes(snapshot *wire.LocalModelsSnapshot, model *wire.LocalModel, hostTotalBytes uint64) (uint64, bool) {
