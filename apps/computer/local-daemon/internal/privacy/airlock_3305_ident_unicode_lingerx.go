@@ -562,6 +562,45 @@ func isSafeLowerSnakeCaseFast3502(cand string) bool {
 	if c0 < 'a' || c0 > 'z' || c0 == 'g' || c0 == 's' || c0 == 'r' || cand[n-1] == '_' {
 		return false
 	}
+	// Check the first-quantum UTF-8/no-magic proof upfront via const table (0 raceread)
+	// before scanning all bytes of cand.
+	if n >= 12 && n%4 != 1 {
+		q0 := b64ValConst3502[c0]
+		q1 := b64ValConst3502[cand[1]]
+		q2 := b64ValConst3502[cand[2]]
+		q3 := b64ValConst3502[cand[3]]
+		if (q0 | q1 | q2 | q3) >= 64 {
+			return false
+		}
+		b0 := (q0 << 2) | (q1 >> 4)
+		b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
+		b2 := ((q2 & 0x03) << 6) | q3
+		if (b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
+			(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
+			(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
+			(b0 == 0x7f && b1 == 'E') {
+			return false
+		}
+		var badUTF8 bool
+		if (b0 >= 0x80 && b0 <= 0xc1) || b0 >= 0xf5 {
+			badUTF8 = true
+		} else if b0 < 0x80 {
+			if (b1 >= 0x80 && b1 <= 0xc1) || b1 >= 0xf5 {
+				badUTF8 = true
+			} else if b1 < 0x80 && ((b2 >= 0x80 && b2 <= 0xc1) || b2 >= 0xf5) {
+				badUTF8 = true
+			} else if b1 >= 0xc2 && b1 <= 0xdf && (b2 < 0x80 || b2 > 0xbf) {
+				badUTF8 = true
+			}
+		} else if b0 <= 0xdf {
+			badUTF8 = b1 < 0x80 || b1 > 0xbf
+		} else {
+			badUTF8 = b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf
+		}
+		if !badUTF8 {
+			return false
+		}
+	}
 	var (
 		segCount      int
 		alphaSegsGE3  int
@@ -575,115 +614,62 @@ func isSafeLowerSnakeCaseFast3502(cand string) bool {
 		segHasDigit   bool
 		segHasVowel   bool
 	)
-	for i := 0; i <= n; i++ {
-		if i < n {
-			c := cand[i]
-			if c != '_' {
-				if c >= 'a' && c <= 'z' {
-					alphaNumCount++
-					curDigitRun = 0
-					segHasAlpha = true
-					if !segHasVowel && (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y') {
-						segHasVowel = true
-					}
-					continue
-				}
-				if c >= '0' && c <= '9' {
-					alphaNumCount++
-					digitCount++
-					curDigitRun++
-					segHasDigit = true
-					if curDigitRun > maxDigitRun {
-						maxDigitRun = curDigitRun
-					}
-					continue
-				}
+	for i := 0; i < n; i++ {
+		cls := lowerSnakeClass3502[cand[i]]
+		switch cls {
+		case lsCons3502:
+			alphaNumCount++
+			curDigitRun = 0
+			segHasAlpha = true
+		case lsVowel3502:
+			alphaNumCount++
+			curDigitRun = 0
+			segHasAlpha = true
+			segHasVowel = true
+		case lsDigit3502:
+			alphaNumCount++
+			digitCount++
+			curDigitRun++
+			segHasDigit = true
+			if curDigitRun > maxDigitRun {
+				maxDigitRun = curDigitRun
+			}
+		case lsUnder3502:
+			segLen := i - segStart
+			if segLen == 0 || (segLen >= 16 && segHasAlpha && segHasDigit) {
 				return false
 			}
-			if i == segStart {
-				return false
+			segCount++
+			if segHasAlpha && segLen >= 3 {
+				alphaSegsGE3++
+				if segHasVowel {
+					vowelSegsGE3++
+				}
 			}
-		}
-		segLen := i - segStart
-		segCount++
-		if segLen >= 16 && segHasAlpha && segHasDigit {
+			segStart = i + 1
+			curDigitRun = 0
+			segHasAlpha = false
+			segHasDigit = false
+			segHasVowel = false
+		default:
 			return false
 		}
-		if segHasAlpha && segLen >= 3 {
-			alphaSegsGE3++
-			if segHasVowel {
-				vowelSegsGE3++
-			}
+	}
+	segLen := n - segStart
+	if segLen >= 16 && segHasAlpha && segHasDigit {
+		return false
+	}
+	segCount++
+	if segHasAlpha && segLen >= 3 {
+		alphaSegsGE3++
+		if segHasVowel {
+			vowelSegsGE3++
 		}
-		segStart = i + 1
-		curDigitRun = 0
-		segHasAlpha = false
-		segHasDigit = false
-		segHasVowel = false
 	}
 	if segCount < 3 || alphaSegsGE3 == 0 || vowelSegsGE3*2 < alphaSegsGE3 {
 		return false
 	}
-	if maxDigitRun > 6 || digitCount*20 > alphaNumCount*7 {
-		return false
-	}
-	if n < 12 || n%4 == 1 {
-		return true
-	}
-	// Inline first-quantum UTF-8/no-magic proof (zero function calls, zero array indexing).
-	var q0, q1, q2, q3 byte
-	for k := 0; k < 4; k++ {
-		ch := cand[k]
-		var v byte
-		switch {
-		case ch >= 'a' && ch <= 'z':
-			v = ch - 'a' + 26
-		case ch >= '0' && ch <= '9':
-			v = ch - '0' + 52
-		case ch == '_':
-			v = 63
-		default:
-			return false
-		}
-		switch k {
-		case 0:
-			q0 = v
-		case 1:
-			q1 = v
-		case 2:
-			q2 = v
-		default:
-			q3 = v
-		}
-	}
-	b0 := (q0 << 2) | (q1 >> 4)
-	b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
-	b2 := ((q2 & 0x03) << 6) | q3
-	if (b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
-		(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
-		(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
-		(b0 == 0x7f && b1 == 'E') {
-		return false
-	}
-	if (b0 >= 0x80 && b0 <= 0xc1) || b0 >= 0xf5 {
-		return true
-	}
-	if b0 < 0x80 {
-		if (b1 >= 0x80 && b1 <= 0xc1) || b1 >= 0xf5 {
-			return true
-		}
-		if b1 < 0x80 && ((b2 >= 0x80 && b2 <= 0xc1) || b2 >= 0xf5) {
-			return true
-		}
-		if b1 >= 0xc2 && b1 <= 0xdf && (b2 < 0x80 || b2 > 0xbf) {
-			return true
-		}
-		return false
-	}
-	if b0 <= 0xdf {
-		return b1 < 0x80 || b1 > 0xbf
-	}
-	return b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf
+	return maxDigitRun <= 6 && digitCount*20 <= alphaNumCount*7
 }
 
 func isSafeSnakeCaseCodeIdentifier3305(cand string) bool {

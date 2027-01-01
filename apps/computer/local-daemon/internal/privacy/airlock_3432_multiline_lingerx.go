@@ -315,3 +315,73 @@ func stripMultilineLineWrapperFast3432(trimmed string) string {
 	}
 	return stripMultilineLineWrapper3386(trimmed)
 }
+
+func isPlainShortAlnumLine3502(line string, allowBlankLines bool) bool {
+	n := len(line)
+	maxLen := 15
+	if allowBlankLines {
+		maxLen = 7
+	}
+	if n == 0 || n > maxLen {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if mixedChunkByteClass3502[line[i]] != mcAlnum3502 {
+			return false
+		}
+	}
+	return true
+}
+
+// isFastRepeatedYAMLKVLine3502 matches lines of the form "<unquoted_key> = <rhs>"
+// or "<unquoted_key>: <rhs>" where <rhs> equals wantRHS and <unquoted_key> is a
+// valid 1..128-byte YAML/INI key, accelerating long homogeneous config streams
+// (such as multiline_kv_500k) without invoking stripMultilinePrefix3432.
+func isFastRepeatedYAMLKVLine3502(line, wantRHS string, lastKeyPfx *string, lastKeyLen *int) bool {
+	n := len(line)
+	rn := len(wantRHS)
+	if rn == 0 || n < rn+3 || line[n-rn:] != wantRHS {
+		return false
+	}
+	sep := n - rn - 1
+	for sep > 0 && (line[sep] == ' ' || line[sep] == '\t') {
+		sep--
+	}
+	sc := line[sep]
+	if sc != '=' && sc != ':' {
+		return false
+	}
+	if sc == '=' && sep > 0 && line[sep-1] == '=' {
+		return false
+	}
+	keyEnd := sep
+	for keyEnd > 0 && (line[keyEnd-1] == ' ' || line[keyEnd-1] == '\t') {
+		keyEnd--
+	}
+	if keyEnd == 0 || keyEnd > maxMultilineKeyLen3464 {
+		return false
+	}
+	key := line[:keyEnd]
+	if *lastKeyLen > 0 && matchesSafeSnakeDigitSuffix3502(key, *lastKeyPfx, *lastKeyLen) {
+		return true
+	}
+	c0 := key[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9') || c0 == '_') {
+		return false
+	}
+	for i := 0; i < keyEnd; i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	// Reject numeric/alpha list prefixes like "1. foo = bar" or "a) foo = bar"
+	// where stripMultilinePrefix3432 would strip a different prefix layer.
+	if keyEnd >= 2 && (key[1] == '.' || (keyEnd >= 3 && key[2] == '.')) {
+		return false
+	}
+	if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(key); ok {
+		*lastKeyPfx, *lastKeyLen = pfx, tl
+	}
+	return true
+}

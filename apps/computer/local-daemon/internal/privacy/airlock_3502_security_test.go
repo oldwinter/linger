@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -864,12 +865,204 @@ func TestAirlockIssue3502StressTimingBudget(t *testing.T) {
 	}
 }
 
+func TestAirlockIssue3502MixedCapacityBoundary(t *testing.T) {
+	t.Parallel()
+
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	secrets := test3502SyntheticSecrets()
+	prefixes := []int{110, 118, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 250, 255}
+	widths := []int{2, 3, 4}
+	seps := []struct {
+		name string
+		sep  string
+	}{
+		{"nl_dot_nl", "\n.\n"},
+		{"crlf_colon_crlf", "\r\n:\r\n"},
+		{"sp_dash_sp", " - "},
+		{"dash_slash", "-/"},
+	}
+
+	// Shared Strict H1 handler, H2 server, and RoundTripper so the full
+	// 504+ combination matrix executes across H1/H2/RT in seconds with zero
+	// upstream leakage tolerance.
+	var h1Calls, h2Calls, rtCalls atomic.Int32
+	cfg := makePolicyForMode(PolicyModeStrict)
+	h1Handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		h1Calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}), AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:   NewPolicyEngine(cfg),
+		Vault:    NewVault(VaultConfig{}),
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	h2Srv, h2Client := newTest3187StrictServerH2(t, &h2Calls)
+	rt := NewAirlockRoundTripper(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		rtCalls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	}), AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:   NewPolicyEngine(cfg),
+		Vault:    NewVault(VaultConfig{}),
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+
+	assertBlockedAllTransports := func(t *testing.T, label, content, leak string) {
+		t.Helper()
+		raw, err := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": content}))
+		if err != nil {
+			t.Fatalf("%s: encode JSON: %v", label, err)
+		}
+
+		// H1 handler
+		h1Before := h1Calls.Load()
+		h1Req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+		h1Req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h1Handler.ServeHTTP(rec, h1Req)
+		if rec.Code != http.StatusForbidden || h1Calls.Load() != h1Before {
+			t.Fatalf("%s [H1]: status=%d calls_delta=%d body=%s, want 403/0",
+				label, rec.Code, h1Calls.Load()-h1Before, rec.Body.String())
+		}
+		if leak != "" && strings.Contains(rec.Body.String(), leak) {
+			t.Fatalf("%s [H1]: response leaked secret %q", label, leak)
+		}
+
+		// H2 TLS server
+		h2Before := h2Calls.Load()
+		h2Req, err := http.NewRequest(http.MethodPost, h2Srv.URL+"/v1/chat/completions", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s [H2]: new req: %v", label, err)
+		}
+		h2Req.Header.Set("Content-Type", "application/json")
+		h2Resp, err := h2Client.Do(h2Req)
+		if err != nil {
+			t.Fatalf("%s [H2]: Do: %v", label, err)
+		}
+		h2Body, _ := io.ReadAll(h2Resp.Body)
+		_ = h2Resp.Body.Close()
+		if h2Resp.ProtoMajor != 2 || h2Resp.StatusCode != http.StatusForbidden || h2Calls.Load() != h2Before {
+			t.Fatalf("%s [H2]: proto=%d status=%d calls_delta=%d body=%q, want H2/403/0",
+				label, h2Resp.ProtoMajor, h2Resp.StatusCode, h2Calls.Load()-h2Before, string(h2Body))
+		}
+		if leak != "" && strings.Contains(string(h2Body), leak) {
+			t.Fatalf("%s [H2]: response leaked secret %q", label, leak)
+		}
+
+		// RoundTripper
+		rtBefore := rtCalls.Load()
+		rtReq, err := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s [RT]: new req: %v", label, err)
+		}
+		rtReq.Header.Set("Content-Type", "application/json")
+		rtResp, err := rt.RoundTrip(rtReq)
+		if err != nil {
+			t.Fatalf("%s [RT]: RoundTrip: %v", label, err)
+		}
+		rtBody, _ := io.ReadAll(rtResp.Body)
+		_ = rtResp.Body.Close()
+		if rtResp.StatusCode != http.StatusForbidden || rtCalls.Load() != rtBefore {
+			t.Fatalf("%s [RT]: status=%d calls_delta=%d body=%q, want 403/0",
+				label, rtResp.StatusCode, rtCalls.Load()-rtBefore, string(rtBody))
+		}
+		if leak != "" && strings.Contains(string(rtBody), leak) {
+			t.Fatalf("%s [RT]: response leaked secret %q", label, leak)
+		}
+	}
+
+	buildPrefix := func(n int, sep string) string {
+		var b strings.Builder
+		b.Grow(n * (7 + len(sep)))
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "Item%03d%s", i%1000, sep)
+		}
+		return b.String()
+	}
+
+	// 1. Full sweeping boundary matrix across every prefix offset, secret type,
+	// chunk width (2, 3, 4), and separator ("\n.\n", "\r\n:\r\n", " - ", "-/").
+	for _, s := range seps {
+		t.Run("sweep/"+s.name, func(t *testing.T) {
+			for _, pfxN := range prefixes {
+				prefix := buildPrefix(pfxN, s.sep)
+				for _, sec := range secrets {
+					b64Std := base64.StdEncoding.EncodeToString([]byte(sec.raw))
+					for _, w := range widths {
+						chunks := splitBase64Chunks3502(b64Std, w)
+						content := prefix + strings.Join(chunks, s.sep)
+						label := fmt.Sprintf("std_p%d_%s_w%d_%s", pfxN, sec.name, w, s.name)
+						assertBlockedAllTransports(t, label, content, sec.raw)
+					}
+				}
+			}
+		})
+	}
+
+	// 2. Unpadded (RawStdEncoding) boundary sweeps + trailing benign tokens +
+	// deep benign prefix exhaustion (5000 benign tokens before secret, proving
+	// benign prefix tokens never exhaust non-benign probe budgets) + literal
+	// '+'/'/' Base64 secrets straddling the 128-token capacity flush.
+	t.Run("raw_and_exhaustion", func(t *testing.T) {
+		rawPrefixes := []int{122, 125, 127, 128, 255, 5000}
+		for _, pfxN := range rawPrefixes {
+			prefix := buildPrefix(pfxN, "\n.\n")
+			for _, sec := range secrets {
+				b64Raw := base64.RawStdEncoding.EncodeToString([]byte(sec.raw))
+				for _, w := range widths {
+					chunks := splitBase64Chunks3502(b64Raw, w)
+					content := prefix + strings.Join(chunks, "\n.\n") + "\n.\nDone\n.\nTail001"
+					label := fmt.Sprintf("raw_p%d_%s_w%d_nl_dot_nl", pfxN, sec.name, w)
+					assertBlockedAllTransports(t, label, content, sec.raw)
+				}
+			}
+		}
+
+		credWithStdSyms := "a>b?c~ " + test3236SyntheticAWSKey()
+		credB64 := base64.StdEncoding.EncodeToString([]byte(credWithStdSyms))
+		for _, pfxN := range []int{122, 125, 127, 5000} {
+			content := buildPrefix(pfxN, "\n.\n") + strings.Join(splitBase64Chunks3502(credB64, 4), "\n.\n") + "\n.\nDone"
+			label := fmt.Sprintf("stdsyms_p%d_aws_w4", pfxN)
+			assertBlockedAllTransports(t, label, content, test3236SyntheticAWSKey())
+		}
+
+		// Same-width benign prefix tokens ("ok", "to") immediately preceding
+		// an unpadded width-2 SSN straddling token 128 + trailing benign words.
+		ssnRawW2 := strings.Join(splitBase64Chunks3502(base64.RawStdEncoding.EncodeToString([]byte("415-55-6789")), 2), "\n.\n")
+		sameWidthContent := buildPrefix(120, "\n.\n") + "ok\n.\nto\n.\n" + ssnRawW2 + "\n.\nDone\n.\nTail001"
+		assertBlockedAllTransports(t, "same_width_prefix_raw_p122_ssn415_w2", sameWidthContent, "415-55-6789")
+	})
+
+	// 3. Direct assert3236RawStatusH1H2RT verification on Grok 4.7 R4 exact
+	// reproducers (prefix=122, prefix=127) and deep exhaustion (prefix=5000).
+	awsB64 := base64.StdEncoding.EncodeToString([]byte(test3236SyntheticAWSKey()))
+	awsChunks4 := splitBase64Chunks3502(awsB64, 4)
+	for _, pfxN := range []int{122, 127, 5000} {
+		t.Run(fmt.Sprintf("exact_repro_p%d", pfxN), func(t *testing.T) {
+			t.Parallel()
+			content := buildPrefix(pfxN, "\n.\n") + strings.Join(awsChunks4, "\n.\n")
+			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": content}))
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, test3236SyntheticAWSKey())
+		})
+	}
+}
+
 func TestAirlockIssue3502LookupTablesParity(t *testing.T) {
 	t.Parallel()
-	if len(mixedChunkByteClass3502) != 256 || len(tokenWordClass3502) != 256 || len(embB64Class3502) != 256 {
-		t.Fatalf("const lookup tables must be 256 bytes: mixed=%d tok=%d emb=%d",
-			len(mixedChunkByteClass3502), len(tokenWordClass3502), len(embB64Class3502))
+	if len(mixedChunkByteClass3502) != 256 || len(tokenWordClass3502) != 256 || len(embB64Class3502) != 256 ||
+		len(cleanASCIIClass3502) != 256 || len(lowerSnakeClass3502) != 256 || len(b64ValConst3502) != 256 ||
+		len(digitPIIClass3502) != 256 || len(mixedSepBitIdx3502) != 256 {
+		t.Fatalf("const lookup tables must all be 256 bytes: mixed=%d tok=%d emb=%d clean=%d snake=%d b64=%d digit=%d sepIdx=%d",
+			len(mixedChunkByteClass3502), len(tokenWordClass3502), len(embB64Class3502),
+			len(cleanASCIIClass3502), len(lowerSnakeClass3502), len(b64ValConst3502),
+			len(digitPIIClass3502), len(mixedSepBitIdx3502))
 	}
+	cleanPad := strings.Repeat("a", simdNormalizeCheckMinBytes3338)
 	for b := 0; b < 256; b++ {
 		c := byte(b)
 		if (tokenWordClass3502[c] != 0) != isTokenWordByte(c) {
@@ -877,6 +1070,78 @@ func TestAirlockIssue3502LookupTablesParity(t *testing.T) {
 		}
 		if (embB64Class3502[c] != ebOther3502) != isEmbeddedBase64Byte(c) {
 			t.Fatalf("embB64Class3502[0x%02x]=%d != isEmbeddedBase64Byte=%v", c, embB64Class3502[c], isEmbeddedBase64Byte(c))
+		}
+		wantClean := (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r'
+		if (cleanASCIIClass3502[c] != 0) != wantClean {
+			t.Fatalf("cleanASCIIClass3502[0x%02x]=%d, want clean=%v", c, cleanASCIIClass3502[c], wantClean)
+		}
+		probeClean := cleanPad + string([]byte{c}) + "z"
+		if gotFast, gotRef := isAllCleanASCIIAndWSFast3502(probeClean), isAllCleanASCIIAndWS3338(probeClean); gotFast != gotRef || gotFast != wantClean {
+			t.Fatalf("isAllCleanASCIIAndWSFast3502(0x%02x)=%v ref=%v want=%v", c, gotFast, gotRef, wantClean)
+		}
+		wantSnake := lsBad3502
+		switch {
+		case c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y':
+			wantSnake = lsVowel3502
+		case c >= 'a' && c <= 'z':
+			wantSnake = lsCons3502
+		case c >= '0' && c <= '9':
+			wantSnake = lsDigit3502
+		case c == '_':
+			wantSnake = lsUnder3502
+		}
+		if lowerSnakeClass3502[c] != wantSnake {
+			t.Fatalf("lowerSnakeClass3502[0x%02x]=%d, want %d", c, lowerSnakeClass3502[c], wantSnake)
+		}
+		var wantB64 byte = 0xff
+		switch {
+		case c >= 'A' && c <= 'Z':
+			wantB64 = c - 'A'
+		case c >= 'a' && c <= 'z':
+			wantB64 = 26 + (c - 'a')
+		case c >= '0' && c <= '9':
+			wantB64 = 52 + (c - '0')
+		case c == '+' || c == '-':
+			wantB64 = 62
+		case c == '/' || c == '_':
+			wantB64 = 63
+		}
+		if b64ValConst3502[c] != wantB64 {
+			t.Fatalf("b64ValConst3502[0x%02x]=0x%02x, want 0x%02x", c, b64ValConst3502[c], wantB64)
+		}
+		var wantDigitPII byte
+		switch {
+		case c >= '0' && c <= '9':
+			wantDigitPII = 1
+		case c == ' ' || c == '-':
+			wantDigitPII = 2
+		case c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '(' || c == ')' || c == '+' || c == '.':
+			wantDigitPII = 3
+		}
+		if digitPIIClass3502[c] != wantDigitPII {
+			t.Fatalf("digitPIIClass3502[0x%02x]=%d, want %d", c, digitPIIClass3502[c], wantDigitPII)
+		}
+		// Verify mixedSepBitIdx3502 bitmask partition matches mixedChunkByteClass3502
+		// for every separator class so b64/punct/nonSpace bitmask derivation is exact.
+		mCls := mixedChunkByteClass3502[c]
+		bit := uint32(1) << mixedSepBitIdx3502[c]
+		switch mCls {
+		case mcHSpace3502:
+			if (bit & ((1 << 0) | (1 << 1))) == 0 {
+				t.Fatalf("mixedSepBitIdx3502[0x%02x] bit 0x%x not in hspace mask", c, bit)
+			}
+		case mcNewline3502:
+			if bit != (1 << 2) {
+				t.Fatalf("mixedSepBitIdx3502[0x%02x] bit 0x%x != newline bit", c, bit)
+			}
+		case mcB64Sep3502:
+			if (bit & mixedB64SepKindMask3502) == 0 {
+				t.Fatalf("mixedSepBitIdx3502[0x%02x] bit 0x%x not in b64Sep mask", c, bit)
+			}
+		case mcPunctSep3502, mcEq3502:
+			if (bit & mixedPunctSepKindMask3502) == 0 {
+				t.Fatalf("mixedSepBitIdx3502[0x%02x] bit 0x%x not in punctSep mask", c, bit)
+			}
 		}
 	}
 }

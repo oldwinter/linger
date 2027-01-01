@@ -1,9 +1,9 @@
 package privacy
 
-import "strings"
+import "math/bits"
 
 // Byte classes for the unified single-pass mixed-delimiter short-chunk Base64
-// scanner. Stored in a compile-time 256-byte const string so O(1) lookup incurs
+// scanner. Stored in compile-time 256-byte const strings so O(1) lookup incurs
 // zero allocations and zero runtime.raceread instrumentation under Go -race.
 const (
 	mcOther3502    byte = 0
@@ -33,74 +33,20 @@ const mixedChunkByteClass3502 = "" +
 	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
 	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
 
-// Compile-time 256-byte bitflag lookup table for detectTokenAndAssignmentSecretsLarge3464:
-// 0=non-word, 1=lower/digit, 2=upper, 4='.', 8='-', 16='_'.
-const (
-	twLowerDigit3502 byte = 1
-	twUpper3502      byte = 2
-	twDot3502        byte = 4
-	twDash3502       byte = 8
-	twUnder3502      byte = 16
-)
-
-const tokenWordClass3502 = "" +
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x00..0x0f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x04\x00" + // 0x20..0x2f ('-':8, '.':4)
-	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00" + // 0x30..0x3f ('0'..'9':1)
-	"\x00\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02" + // 0x40..0x4f ('A'..'O':2)
-	"\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x00\x00\x00\x00\x10" + // 0x50..0x5f ('P'..'Z':2, '_':16)
-	"\x00\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x60..0x6f ('a'..'o':1)
-	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00" + // 0x70..0x7f ('p'..'z':1)
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
-
-// Compile-time 256-byte class table for appendEmbeddedBase64InspectionSlots:
-// 0=non-b64, 1=lower/digit, 2=upper, 3='/', 4='-', 5='_', 6='+', 7='='.
-const (
-	ebOther3502      byte = 0
-	ebLowerDigit3502 byte = 1
-	ebUpper3502      byte = 2
-	ebSlash3502      byte = 3
-	ebDash3502       byte = 4
-	ebUnder3502      byte = 5
-	ebPlus3502       byte = 6
-	ebEq3502         byte = 7
-)
-
-const embB64Class3502 = "" +
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x00..0x0f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x04\x00\x03" + // 0x20..0x2f ('+':6, '-':4, '/':3)
-	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x07\x00\x00" + // 0x30..0x3f ('0'..'9':1, '=':7)
-	"\x00\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02" + // 0x40..0x4f ('A'..'O':2)
-	"\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x00\x00\x00\x00\x05" + // 0x50..0x5f ('P'..'Z':2, '_':5)
-	"\x00\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x60..0x6f ('a'..'o':1)
-	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00" + // 0x70..0x7f ('p'..'z':1)
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
-	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
-
 const (
 	mixedDelimPrefilter3502       = "-/_+.:;|,!#$%&*?@\\^~<>="
 	maxMixedDelimRunSpans3502     = 128
+	mixedDelimCarryoverSpans3502  = 64
 	maxMixedDelimRunBytes3502     = 4096
 	maxMixedDelimProbes3502       = 64
 	maxMixedDelimBenignProbes3502 = 32
 	maxMixedDelimDecodedBytes3502 = maxMultimodalBase64InspectBytes
 	maxMixedDelimSepRunBytes3502  = 24
 	maxMixedDelimLineBreaks3502   = 4
+
+	mixedB64SepKindMask3502   uint32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)
+	mixedPunctSepKindMask3502 uint32 = ^uint32(0x7f)
+	mixedNonSpaceKindMask3502 uint32 = mixedB64SepKindMask3502 | mixedPunctSepKindMask3502
 )
 
 type mixedDelimRunState3502 struct {
@@ -109,429 +55,54 @@ type mixedDelimRunState3502 struct {
 	totalDecoded    int
 	stopped         bool
 	benignCache     benignRunCache3464
+	linSpans        [maxMixedDelimRunSpans3502]uint64
+	decBuf          [maxMixedDelimRunBytes3502]byte
 }
 
-func mixedSepKindBit3502(c byte) uint32 {
-	switch c {
-	case ' ':
-		return 1 << 0
-	case '\t':
-		return 1 << 1
-	case '\n', '\r', '\v', '\f':
-		return 1 << 2
-	case '-':
-		return 1 << 3
-	case '/':
-		return 1 << 4
-	case '_':
-		return 1 << 5
-	case '+':
-		return 1 << 6
-	case '.':
-		return 1 << 7
-	case ':':
-		return 1 << 8
-	case ';':
-		return 1 << 9
-	case '|':
-		return 1 << 10
-	case ',':
-		return 1 << 11
-	case '<':
-		return 1 << 12
-	case '>':
-		return 1 << 13
-	case '=':
-		return 1 << 14
-	default:
-		return 1 << 15
-	}
-}
-
-// mixedLowerRunCanDecodeFast3502 is a zero-raceread leaf prefilter operating
-// directly on raw[runStart:runEnd] (pure lowercase+digit chunks with mixed
-// separators, zero uppercase, zero '='). It checks start=0 plus up to 3 chunk
-// boundary skips, validating up to 4 Base64 quanta for binary file magic or
-// strict UTF-8 validity in stack registers (0 raceread, 0 allocations).
-func mixedLowerRunCanDecodeFast3502(raw string, runStart, runEnd int) bool {
-	pos := runStart
-	for attempt := 0; attempt <= 3 && pos < runEnd; attempt++ {
-		if attempt > 0 {
-			for pos < runEnd && mixedChunkByteClass3502[raw[pos]] == mcAlnum3502 {
-				pos++
-			}
-			for pos < runEnd && mixedChunkByteClass3502[raw[pos]] != mcAlnum3502 {
-				pos++
-			}
-			if runEnd-pos < 12 {
-				break
-			}
-		}
-		c0 := raw[pos]
-		if c0 >= 'g' && c0 <= 'v' {
-			continue
-		}
-		var q0, q1, q2, q3 byte
-		got := 0
-		quanta := 0
-		needCont := 0
-		validUTF8 := true
-		for j := pos; j < runEnd && quanta < 4; j++ {
-			ch := raw[j]
-			if mixedChunkByteClass3502[ch] != mcAlnum3502 {
-				continue
-			}
-			var v byte
-			if ch >= 'a' && ch <= 'z' {
-				v = ch - 'a' + 26
-			} else if ch >= '0' && ch <= '9' {
-				v = ch - '0' + 52
-			} else {
-				validUTF8 = false
-				break
-			}
-			switch got {
-			case 0:
-				q0 = v
-				got = 1
-				continue
-			case 1:
-				q1 = v
-				got = 2
-				continue
-			case 2:
-				q2 = v
-				got = 3
-				continue
-			default:
-				q3 = v
-				got = 0
-			}
-			b0 := (q0 << 2) | (q1 >> 4)
-			b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
-			b2 := ((q2 & 0x03) << 6) | q3
-			if quanta == 0 {
-				if (b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
-					(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
-					(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
-					(b0 == 0x7f && b1 == 'E') {
-					return true
-				}
-			}
-			for k := 0; k < 3; k++ {
-				var b byte
-				switch k {
-				case 0:
-					b = b0
-				case 1:
-					b = b1
-				default:
-					b = b2
-				}
-				if needCont > 0 {
-					if b < 0x80 || b > 0xbf {
-						validUTF8 = false
-						break
-					}
-					needCont--
-				} else if b >= 0x80 {
-					if b < 0xc2 || b > 0xf4 {
-						validUTF8 = false
-						break
-					}
-					if b <= 0xdf {
-						needCont = 1
-					} else if b <= 0xef {
-						needCont = 2
-					} else {
-						needCont = 3
-					}
-				}
-			}
-			if !validUTF8 {
-				break
-			}
-			quanta++
-		}
-		if validUTF8 && quanta > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func inspectMixedAlnumRange3502(
+func flushMixedAlnumWindow3502(
 	raw string,
 	spans []uint64,
-	startIdx, endIdx int,
-	allLowerNoEq bool,
-	isBenignStructured bool,
-	depth int,
-	trusted opaqueTokenChecker,
-	slots *[]textSlot,
-	st *mixedDelimRunState3502,
-	chargedBenign *bool,
-	chargedNonBenign *bool,
-) bool {
-	if st.stopped || endIdx-startIdx < 2 {
-		return false
-	}
-	candBytes := 0
-	for k := startIdx; k < endIdx; k++ {
-		sp := spans[k]
-		candBytes += int(uint32(sp)) - int(sp>>32)
-	}
-	if candBytes < 12 || candBytes > maxMixedDelimRunBytes3502 || candBytes%4 == 1 {
-		return false
-	}
-	var stripStack [maxShortSegStripStack3502]byte
-	var decStack [maxShortSegStripStack3502]byte
-	var dst []byte
-	if candBytes <= len(stripStack) {
-		dst = stripStack[:0]
-	} else {
-		dst = make([]byte, 0, candBytes)
-	}
-	for k := startIdx; k < endIdx; k++ {
-		sp := spans[k]
-		dst = append(dst, raw[int(sp>>32):int(uint32(sp))]...)
-	}
-	// If a '==' padded Base64 payload was chunked between the two '=' bytes,
-	// drop the lone split trailing '=' so RawStdEncoding decodes the full body.
-	if len(dst) > 12 && len(dst)%4 == 3 && dst[len(dst)-1] == '=' && dst[len(dst)-2] != '=' {
-		dst = dst[:len(dst)-1]
-	}
-	if !isSyntacticallyDecodableBase64Bytes3502(dst) {
-		return false
-	}
-	if allLowerNoEq && isLowerBytesBase64DecodeSkip3502(dst) {
-		return false
-	}
-	if isBenignStructured {
-		if !*chargedBenign {
-			if st.benignProbes >= maxMixedDelimBenignProbes3502 {
-				return false
-			}
-			st.benignProbes++
-			*chargedBenign = true
-		}
-	} else if !*chargedNonBenign {
-		st.nonBenignProbes++
-		*chargedNonBenign = true
-		if st.nonBenignProbes > maxMixedDelimProbes3502 {
-			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
-			st.stopped = true
-			return false
-		}
-	}
-	dec, ok := decodeStackBase64Bytes3502(dst, decStack[:])
-	if !ok || len(dec) == 0 {
-		return false
-	}
-	if !isBenignStructured {
-		st.totalDecoded += len(dec)
-		if st.totalDecoded > maxMixedDelimDecodedBytes3502 {
-			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
-			st.stopped = true
-			return false
-		}
-	}
-	if isValidAuditableTextBytes(dec) {
-		inspectDecodedBase64Bytes(string(dst), dec, depth, trusted, slots)
-		return true
-	}
-	if !allLowerNoEq {
-		if _, ok16 := decodeUTF16TextIfLikely(dec); ok16 {
-			inspectDecodedBase64Bytes(string(dst), dec, depth, trusted, slots)
-			return true
-		}
-		if _, ok32 := decodeUTF32TextIfLikely(dec); ok32 {
-			inspectDecodedBase64Bytes(string(dst), dec, depth, trusted, slots)
-			return true
-		}
-	}
-	if hasBinaryFileMagic(dec) {
-		if trusted != nil {
-			recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", len(raw))
-		}
-		inspectDecodedBase64Bytes(string(dst), dec, depth, trusted, slots)
-		return true
-	}
-	if !allLowerNoEq {
-		appendStrippedPrintableDirectOnly3502(dec, slots)
-	}
-	return false
-}
-
-// mixedRunAllBenignFast3502 checks in zero-array stack registers whether every
-// alphanumeric token in raw[runStart:runEnd] is benign so runs arriving after
-// benignProbes exhaustion skip flushMixedAlnumSubstr3502's 1 KiB span buffer.
-func mixedRunAllBenignFast3502(raw string, runStart, runEnd int) bool {
-	for i := runStart; i < runEnd; {
-		if mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
-			i++
-			continue
-		}
-		s := i
-		for i < runEnd && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
-			i++
-		}
-		if !isMixedChunkBenignToken3502(raw[s:i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// probeMixedKeepB64Sep3502 is kept out of flushMixedAlnumSubstr3502 so its
-// 1 KiB span array is only allocated on stack when a non-lowercase run has
-// both literal Base64 separators ('+'/'/'/'-'/'_') and delimiter punctuation.
-func probeMixedKeepB64Sep3502(
-	raw string,
-	runStart, runEnd int,
-	hasEq, isBenignStructured bool,
-	depth int,
-	trusted opaqueTokenChecker,
-	slots *[]textSlot,
-	st *mixedDelimRunState3502,
-	chargedBenign, chargedNonBenign *bool,
-) bool {
-	var b64Spans [maxMixedDelimRunSpans3502]uint64
-	nb := 0
-	for i := runStart; i < runEnd && nb < len(b64Spans); {
-		cls := mixedChunkByteClass3502[raw[i]]
-		if cls != mcAlnum3502 && cls != mcB64Sep3502 {
-			i++
-			continue
-		}
-		s := i
-		for i < runEnd {
-			c2 := mixedChunkByteClass3502[raw[i]]
-			if c2 != mcAlnum3502 && c2 != mcB64Sep3502 {
-				break
-			}
-			i++
-		}
-		if i < runEnd && raw[i] == '=' {
-			eqEnd := i
-			for eqEnd < runEnd && raw[eqEnd] == '=' {
-				eqEnd++
-			}
-			if eqEnd-i <= 2 && eqEnd == runEnd {
-				i = eqEnd
-			}
-		}
-		b64Spans[nb] = (uint64(s) << 32) | uint64(i)
-		nb++
-	}
-	if nb < 2 {
-		return false
-	}
-	bTrimEnd := nb
-	if !hasEq {
-		for bTrimEnd > 2 {
-			sp := b64Spans[bTrimEnd-1]
-			tok := raw[int(sp>>32):int(uint32(sp))]
-			if len(tok) >= 2 && tok[0] >= 'a' && tok[0] <= 'z' && isOrdinaryProseWord(tok) {
-				bTrimEnd--
-				continue
-			}
-			break
-		}
-	}
-	bTrimStart := 0
-	for bTrimStart < bTrimEnd-1 {
-		sp := b64Spans[bTrimStart]
-		tok := raw[int(sp>>32):int(uint32(sp))]
-		if len(tok) >= 2 && tok[0] >= 'a' && tok[0] <= 'z' && isOrdinaryProseWord(tok) {
-			bTrimStart++
-			continue
-		}
-		break
-	}
-	return inspectMixedAlnumRange3502(
-		raw, b64Spans[:nb], 0, nb, false, isBenignStructured, depth, trusted, slots, st, chargedBenign, chargedNonBenign,
-	) || ((bTrimStart > 0 || bTrimEnd < nb) && inspectMixedAlnumRange3502(
-		raw, b64Spans[:nb], bTrimStart, bTrimEnd, false, false, depth, trusted, slots, st, chargedBenign, chargedNonBenign,
-	))
-}
-
-func flushMixedAlnumSubstr3502(
-	raw string,
-	runStart, runEnd int,
+	nonBenignLo, nonBenignHi uint64,
 	hasUpper, hasEq bool,
+	hasB64Sep, hasPunctSep bool,
 	firstNS int,
 	depth int,
 	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 	st *mixedDelimRunState3502,
-) (bool, int) {
-	if st.stopped || runEnd-runStart < 12 {
-		return false, -1
+) bool {
+	nSpans := len(spans)
+	if st.stopped || nSpans < 2 {
+		return false
+	}
+	runStart := int(spans[0] >> 32)
+	runEnd := int(uint32(spans[nSpans-1]))
+	if runEnd-runStart < 12 {
+		return false
 	}
 	rawSpan := raw[runStart:runEnd]
 	if st.benignCache.contains(rawSpan, 0) {
-		return false, -1
+		return false
 	}
-	// Re-extract alphanumeric (+ optional trailing '=') token spans strictly
-	// within the already-bounded [runStart:runEnd] slice.
-	var spanBuf [maxMixedDelimRunSpans3502]uint64
-	nSpans := 0
-	benignCount := 0
-	firstNonBenign := -1
-	lastNonBenign := -1
-	hasB64SepInRun := false
-	hasPunctSepInRun := false
-	for i := runStart; i < runEnd && nSpans < len(spanBuf); {
-		cls := mixedChunkByteClass3502[raw[i]]
-		if cls != mcAlnum3502 {
-			if cls == mcB64Sep3502 {
-				hasB64SepInRun = true
-			} else if cls == mcPunctSep3502 || cls == mcEq3502 {
-				hasPunctSepInRun = true
-			}
-			i++
-			continue
-		}
-		s := i
-		for i < runEnd && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
-			i++
-		}
-		if i < runEnd && raw[i] == '=' {
-			eqEnd := i
-			for eqEnd < runEnd && raw[eqEnd] == '=' {
-				eqEnd++
-			}
-			if eqEnd-i <= 2 && eqEnd == runEnd {
-				i = eqEnd
-			}
-		}
-		spanBuf[nSpans] = (uint64(s) << 32) | uint64(i)
-		if isMixedChunkBenignToken3502(raw[s:i]) {
-			benignCount++
-		} else {
-			if firstNonBenign < 0 {
-				firstNonBenign = nSpans
-			}
-			lastNonBenign = nSpans
-		}
-		nSpans++
+	nonBenignCount := bits.OnesCount64(nonBenignLo) + bits.OnesCount64(nonBenignHi)
+	firstNonBenign, lastNonBenign := -1, -1
+	if nonBenignLo != 0 {
+		firstNonBenign = bits.TrailingZeros64(nonBenignLo)
+	} else if nonBenignHi != 0 {
+		firstNonBenign = 64 + bits.TrailingZeros64(nonBenignHi)
 	}
-	if nSpans < 2 {
-		return false, -1
+	if nonBenignHi != 0 {
+		lastNonBenign = 64 + (63 - bits.LeadingZeros64(nonBenignHi))
+	} else if nonBenignLo != 0 {
+		lastNonBenign = 63 - bits.LeadingZeros64(nonBenignLo)
 	}
-	// Fast skip for 100% benign unpadded runs once the benign decode probe
-	// budget is exhausted (any run containing non-benign secret tokens still
-	// proceeds via firstNonBenign..lastNonBenign below).
 	if firstNonBenign < 0 && !hasEq && st.benignProbes >= maxMixedDelimBenignProbes3502 {
-		return false, -1
+		return false
 	}
-	spans := spanBuf[:nSpans]
+	benignCount := nSpans - nonBenignCount
 	allLowerNoEq := !hasUpper && !hasEq
 	isBenignStructured := !hasEq && benignCount*4 >= nSpans*3
 
-	// Trim trailing/leading multi-char lowercase English prose words (never
-	// trim a 1-char final Base64 chunk such as "...OD.k ok").
 	trimEnd := nSpans
 	if !hasEq {
 		for trimEnd > 2 {
@@ -557,9 +128,8 @@ func flushMixedAlnumSubstr3502(
 
 	slotsBefore := len(*slots)
 	nonBenignBefore := st.nonBenignProbes
-	chargedBenign := false
-	chargedNonBenign := false
-	var tried [20]uint64
+	chargedBenign, chargedNonBenign := false, false
+	var tried [28]uint64
 	triedN := 0
 	tryRangeBenign := func(sIdx, eIdx int, benign bool) bool {
 		if sIdx < 0 || eIdx > nSpans || eIdx-sIdx < 2 || st.stopped {
@@ -583,10 +153,7 @@ func flushMixedAlnumSubstr3502(
 		return tryRangeBenign(sIdx, eIdx, isBenignStructured)
 	}
 
-	hit := false
-	if tryRange(0, nSpans) {
-		hit = true
-	}
+	hit := tryRange(0, nSpans)
 	if !hit && trimEnd < nSpans && tryRange(0, trimEnd) {
 		hit = true
 	}
@@ -597,19 +164,69 @@ func flushMixedAlnumSubstr3502(
 			hit = true
 		}
 	}
-	nonBenignCount := nSpans - benignCount
-	if !hit && nonBenignCount >= 2 && (firstNonBenign > 0 || lastNonBenign < nSpans-1) {
+	// Tight non-benign subranges ALWAYS probe with benign=false so benign
+	// prefix tokens (Item000..ItemNNN) never throttle or exhaust budgets for
+	// trailing or boundary-straddling non-benign secrets. Probe the widest
+	// matching-width short-chunk bounds (sStart..sEnd) FIRST so trailing benign
+	// Base64 tail chunks (e.g. "OD"+"k" on raw width-2 SSN) are never truncated
+	// by an earlier shorter valid-UTF-8 subrange match.
+	if !hit && firstNonBenign >= 0 && !st.stopped {
 		nbEnd := lastNonBenign + 1
-		tryNB := func(sIdx, eIdx int) bool {
-			subBenign := isBenignStructured && nonBenignCount*2 < (eIdx-sIdx)
-			return tryRangeBenign(sIdx, eIdx, subBenign)
+		w := int(uint32(spans[firstNonBenign])) - int(spans[firstNonBenign]>>32)
+		if firstNonBenign == lastNonBenign && firstNonBenign > 0 {
+			if prevW := int(uint32(spans[firstNonBenign-1])) - int(spans[firstNonBenign-1]>>32); prevW > w && prevW <= 6 {
+				w = prevW
+			}
 		}
-		if tryNB(firstNonBenign, nbEnd) ||
-			(firstNonBenign > 0 && tryNB(firstNonBenign-1, nbEnd)) ||
-			(nbEnd < nSpans && tryNB(firstNonBenign, nbEnd+1)) ||
-			(firstNonBenign > 1 && tryNB(firstNonBenign-2, nbEnd)) ||
-			(firstNonBenign > 0 && nbEnd < nSpans && tryNB(firstNonBenign-1, nbEnd+1)) {
-			hit = true
+		if w >= 2 && w <= 6 {
+			sStart := firstNonBenign
+			for sStart > 0 && firstNonBenign-sStart < 16 {
+				prevLen := int(uint32(spans[sStart-1])) - int(spans[sStart-1]>>32)
+				if prevLen != w {
+					break
+				}
+				sStart--
+			}
+			sEnd := nbEnd
+			lastLen := int(uint32(spans[nbEnd-1])) - int(spans[nbEnd-1]>>32)
+			if lastLen == w {
+				for sEnd < nSpans && sEnd-nbEnd < 32 {
+					nextLen := int(uint32(spans[sEnd])) - int(spans[sEnd]>>32)
+					if nextLen != w {
+						if nextLen >= 1 && nextLen < w {
+							sEnd++
+						}
+						break
+					}
+					sEnd++
+				}
+			}
+			if sEnd-sStart >= 2 && (sStart < firstNonBenign || sEnd > nbEnd) {
+				if tryRangeBenign(sStart, sEnd, false) ||
+					(sStart > 0 && tryRangeBenign(sStart-1, sEnd, false)) ||
+					(sEnd > nbEnd && tryRangeBenign(firstNonBenign, sEnd, false)) ||
+					(sEnd > nbEnd && firstNonBenign > 0 && tryRangeBenign(firstNonBenign-1, sEnd, false)) ||
+					(sEnd > nbEnd && firstNonBenign > 1 && tryRangeBenign(firstNonBenign-2, sEnd, false)) ||
+					(sEnd < trimEnd && tryRangeBenign(sStart, trimEnd, false)) {
+					hit = true
+				}
+			}
+		}
+		if !hit && !st.stopped && nonBenignCount >= 2 && (firstNonBenign > 0 || lastNonBenign < nSpans-1) {
+			if tryRangeBenign(firstNonBenign, nbEnd, false) ||
+				(firstNonBenign > 0 && tryRangeBenign(firstNonBenign-1, nbEnd, false)) ||
+				(nbEnd < nSpans && tryRangeBenign(firstNonBenign, nbEnd+1, false)) ||
+				(firstNonBenign > 1 && tryRangeBenign(firstNonBenign-2, nbEnd, false)) ||
+				(firstNonBenign > 0 && nbEnd < nSpans && tryRangeBenign(firstNonBenign-1, nbEnd+1, false)) {
+				hit = true
+			}
+		}
+		if !hit && !st.stopped && firstNonBenign > 0 && trimEnd-firstNonBenign >= 2 {
+			if tryRangeBenign(firstNonBenign, trimEnd, false) ||
+				tryRangeBenign(firstNonBenign-1, trimEnd, false) ||
+				(firstNonBenign > 1 && tryRangeBenign(firstNonBenign-2, trimEnd, false)) {
+				hit = true
+			}
 		}
 	}
 	if !hit && !isBenignStructured && firstNS >= 0 {
@@ -628,10 +245,7 @@ func flushMixedAlnumSubstr3502(
 			}
 		}
 	}
-	// Fallback for Base64 chunks that legitimately contain literal '+'/'/' or
-	// '-'/'_' inside the payload while being separated by non-Base64
-	// punctuation/newline runs (e.g. "YWI+\n.\nY2Q/\n.\n...").
-	if !hit && !st.stopped && hasB64SepInRun && hasPunctSepInRun && !allLowerNoEq {
+	if !hit && !st.stopped && hasB64Sep && hasPunctSep && !allLowerNoEq {
 		if probeMixedKeepB64Sep3502(
 			raw, runStart, runEnd, hasEq, isBenignStructured, depth, trusted, slots, st, &chargedBenign, &chargedNonBenign,
 		) {
@@ -641,75 +255,80 @@ func flushMixedAlnumSubstr3502(
 	if !hit && !st.stopped && len(*slots) == slotsBefore && st.nonBenignProbes == nonBenignBefore {
 		st.benignCache.record(rawSpan, 0)
 	}
-	tailReanchor := -1
-	if !st.stopped && nSpans >= 64 && nonBenignCount >= 2 && lastNonBenign >= nSpans-16 {
-		// Walk backward across the trailing non-benign suffix (capped at 32
-		// tokens so capacity flushes always advance by >= 96 tokens in O(N)).
-		// Re-anchor even if a partial prefix decoded before the 128-token
-		// boundary so secrets crossing token 128 are rescanned intact.
-		tailIdx := lastNonBenign
-		minTail := nSpans - 32
-		for tailIdx > minTail && tailIdx > firstNonBenign {
-			sp := spans[tailIdx-1]
-			if isMixedChunkBenignToken3502(raw[int(sp>>32):int(uint32(sp))]) {
-				break
-			}
-			tailIdx--
+	return hit || len(*slots) != slotsBefore || st.stopped
+}
+
+func maybeFlushMixedWindow3502(
+	raw string,
+	spanBuf *[maxMixedDelimRunSpans3502]uint64,
+	s0, s1, s2, s3 uint64,
+	halfBase, count, totalBytes int,
+	nonBenignLo, nonBenignHi uint64,
+	upperLo, upperHi uint64,
+	nonSpaceSepLo, nonSpaceSepHi uint64,
+	multiMixedLo, multiMixedHi uint64,
+	sepMaskLo, sepMaskHi uint32,
+	hasEq bool,
+	depth int,
+	trusted opaqueTokenChecker,
+	slots *[]textSlot,
+	state **mixedDelimRunState3502,
+) (hit bool, stopped bool) {
+	if count < 2 || totalBytes < 12 {
+		return false, false
+	}
+	sepMask := sepMaskLo | sepMaskHi
+	if (multiMixedLo|multiMixedHi) == 0 && (sepMask&(sepMask-1)) == 0 {
+		return false, false
+	}
+	hasNonBenign := (nonBenignLo | nonBenignHi) != 0
+	if !hasNonBenign && !hasEq && *state != nil && (*state).benignProbes >= maxMixedDelimBenignProbes3502 {
+		return false, false
+	}
+	if halfBase == 0 && count <= 4 {
+		spanBuf[0], spanBuf[1], spanBuf[2], spanBuf[3] = s0, s1, s2, s3
+	}
+	runStart := int(spanBuf[halfBase] >> 32)
+	runEnd := int(uint32(spanBuf[(halfBase+count-1)&(maxMixedDelimRunSpans3502-1)]))
+	hasUpper := (upperLo | upperHi) != 0
+	if !hasUpper && !hasEq && !mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd) {
+		return false, false
+	}
+	if *state == nil {
+		*state = &mixedDelimRunState3502{}
+	}
+	st := *state
+	var spans []uint64
+	if halfBase == 0 {
+		spans = spanBuf[:count]
+	} else {
+		n0 := min(count, mixedDelimCarryoverSpans3502)
+		copy(st.linSpans[:n0], spanBuf[halfBase:halfBase+n0])
+		if count > mixedDelimCarryoverSpans3502 {
+			copy(st.linSpans[mixedDelimCarryoverSpans3502:count], spanBuf[:count-mixedDelimCarryoverSpans3502])
 		}
-		tailIdx = max(tailIdx-2, minTail)
-		tailReanchor = int(spans[tailIdx] >> 32)
+		spans = st.linSpans[:count]
 	}
-	return hit || len(*slots) != slotsBefore || st.stopped, tailReanchor
+	firstNS := -1
+	if nonSpaceSepLo != 0 {
+		firstNS = bits.TrailingZeros64(nonSpaceSepLo)
+	} else if nonSpaceSepHi != 0 {
+		firstNS = 64 + bits.TrailingZeros64(nonSpaceSepHi)
+	}
+	hit = flushMixedAlnumWindow3502(
+		raw, spans, nonBenignLo, nonBenignHi, hasUpper, hasEq,
+		(sepMask&mixedB64SepKindMask3502) != 0, (sepMask&mixedPunctSepKindMask3502) != 0,
+		firstNS, depth, trusted, slots, st,
+	)
+	return hit, st.stopped
 }
 
-// skipRepeatedMixedRun3502 accelerates large single-line repeating benign
-// mixed-delimiter streams (such as 500 KiB of repeating "a+b+c " chains) after
-// a clean capacity flush by locating the exact repeating unit via LastIndex on
-// a 16-byte anchor and skipping consecutive copies via uninstrumented SIMD
-// string equality while preserving the final copy for any trailing secret.
-func skipRepeatedMixedRun3502(raw string, runStart, pos int) int {
-	n := len(raw)
-	if pos-runStart < 32 || pos+16 > n {
-		return pos
-	}
-	anchor := raw[pos : pos+16]
-	idx := strings.LastIndex(raw[runStart:pos], anchor)
-	if idx < 0 {
-		return pos
-	}
-	patStart := runStart + idx
-	patLen := pos - patStart
-	if patLen < 2 || pos+patLen > n {
-		return pos
-	}
-	pat := raw[patStart:pos]
-	if raw[pos:pos+patLen] != pat {
-		return pos
-	}
-	next := pos + patLen
-	reps := 1
-	for next+patLen <= n && raw[next:next+patLen] == pat {
-		next += patLen
-		reps++
-	}
-	if reps < 4 {
-		return pos
-	}
-	// Preserve one full copy before the tail so any secret attached after the
-	// repeating prefix still aligns and triggers inspection.
-	return next - patLen
-}
-
-// scanMixedAlnumShortChunkRuns3502 is a zero-closure, zero-array hot-loop O(N)
-// linear structural scanner using a 256-byte const lookup table (0 raceread
-// and 0 allocations on benign streams) that catches Base64 secrets split into
-// short alphanumeric chunks across arbitrary mixed/alternating bounded
-// separator runs from ASCII whitespace (including CRLF/LF before and after
-// punctuation) + delimiter punctuation + Base64 separators (e.g. " -.", ".- ",
-// "./ ", " /.", "- .", " ._-", ":/.", "|.", "; .", " -/ ", "\n.\n", "\n:\n",
-// "\n|\n", "\r\n.\r\n", "\n. \n", "\n .\n", "\n-\n", "\n/\n", "\n_\n",
-// "\n-.\n", "\n/:\n", "\n\t.\t\n", and alternating single-line/multiline
-// combinations).
+// scanMixedAlnumShortChunkRuns3502 is a zero-closure, two-half 64+64-token
+// sliding-window O(N) structural scanner using compile-time 256-byte lookup
+// tables (0 allocations on benign no-flush streams). Every capacity flush
+// carries over the last 64 tokens via zero-copy ring half toggle with exact
+// byte spans, benign flags, and separator metadata so no secret straddling
+// token 128, 192, 256, ... can be split or dropped.
 func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if len(raw) < 14 || !containsAnyASCIIByteSIMD3432(raw, mixedDelimPrefilter3502) {
 		return
@@ -719,47 +338,60 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 	}
 
 	var state *mixedDelimRunState3502
-	runStart := -1
-	runEnd := 0
-	runTokens := 0
-	runBytes := 0
-	runHasUpper := false
-	runHasEq := false
-	var sepKindMask uint32
-	hasMultiByteMixedSep := false
-	firstNonSpaceSepTok := -1
+	var spanBuf [maxMixedDelimRunSpans3502]uint64
+	var s0, s1, s2, s3 uint64
+	halfBase := 0
+	count, bytesLo, bytesHi := 0, 0, 0
+	var nonBenignLo, nonBenignHi uint64
+	var upperLo, upperHi uint64
+	var nonSpaceSepLo, nonSpaceSepHi uint64
+	var multiMixedLo, multiMixedHi uint64
+	var sepMaskLo, sepMaskHi uint32
+	hasPendingSep := false
+	var pendingKindMask uint32
+	pendingMultiMixed := false
 	stopped := false
+	benignBudgetDone := false
+	capFlushes := 0
 	lineStart := 0
 	lineDirty := false
-	lastReanchorPos := -1
 	n := len(raw)
 
 	for i := 0; i < n && !stopped; {
 		c := raw[i]
 		if mixedChunkByteClass3502[c] != mcAlnum3502 {
-			if runTokens >= 2 && runBytes >= 12 && (hasMultiByteMixedSep || (sepKindMask&(sepKindMask-1)) != 0) {
-				if runHasUpper || runHasEq || mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd) {
-					if state == nil {
-						state = &mixedDelimRunState3502{}
+			if count >= 2 && bytesLo+bytesHi >= 12 {
+				sepMask := sepMaskLo | sepMaskHi
+				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
+						var hit bool
+						hit, stopped = maybeFlushMixedWindow3502(
+							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+							nonBenignLo, nonBenignHi, upperLo, upperHi,
+							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+						)
+						if hit {
+							lineDirty = true
+						}
+						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+							benignBudgetDone = true
+						}
 					}
-					if hit, _ := flushMixedAlnumSubstr3502(raw, runStart, runEnd, runHasUpper, runHasEq, firstNonSpaceSepTok, depth, trusted, slots, state); hit {
-						lineDirty = true
-					}
-					stopped = state.stopped
 				}
 			}
-			runStart = -1
-			runEnd = 0
-			runTokens = 0
-			runBytes = 0
-			runHasUpper = false
-			runHasEq = false
-			sepKindMask = 0
-			hasMultiByteMixedSep = false
-			firstNonSpaceSepTok = -1
+			if count > 0 {
+				halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+				nonBenignLo, nonBenignHi = 0, 0
+				upperLo, upperHi = 0, 0
+				nonSpaceSepLo, nonSpaceSepHi = 0, 0
+				multiMixedLo, multiMixedHi = 0, 0
+				sepMaskLo, sepMaskHi = 0, 0
+				hasPendingSep = false
+			}
 			i++
 			if c == '\n' {
-				if !stopped && !lineDirty {
+				if !stopped && !lineDirty && i < n && raw[lineStart] == raw[i] {
 					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
 						i = nextI
 					}
@@ -770,19 +402,108 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 			continue
 		}
 
+		// Scan alphanumeric token via tight sequential byte loops (zero
+		// table lookups and zero switch dispatch inside ordinary words and
+		// Word+Digits identifiers) while computing benign status inline.
 		start := i
-		tokHasUpper := c >= 'A' && c <= 'Z'
-		i++
-		for i < n {
-			ch := raw[i]
-			if mixedChunkByteClass3502[ch] != mcAlnum3502 {
-				break
-			}
-			if ch >= 'A' && ch <= 'Z' {
-				tokHasUpper = true
-			}
+		tokHasUpper := false
+		tokBenign := false
+		if c >= 'a' && c <= 'z' {
 			i++
+			for i < n && raw[i] >= 'a' && raw[i] <= 'z' {
+				i++
+			}
+			if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+				tokBenign = i-start <= 64
+			} else if raw[i] >= '0' && raw[i] <= '9' {
+				alphaLen := i - start
+				dStart := i
+				for i < n && raw[i] >= '0' && raw[i] <= '9' {
+					i++
+				}
+				if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+					digLen := i - dStart
+					tokBenign = alphaLen <= 16 && digLen <= 4 && (alphaLen > 1 || digLen <= 3)
+				} else {
+					for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+						if raw[i] >= 'A' && raw[i] <= 'Z' {
+							tokHasUpper = true
+						}
+						i++
+					}
+				}
+			} else {
+				for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+					if raw[i] >= 'A' && raw[i] <= 'Z' {
+						tokHasUpper = true
+					}
+					i++
+				}
+			}
+		} else if c >= 'A' && c <= 'Z' {
+			tokHasUpper = true
+			i++
+			if i < n && raw[i] >= 'a' && raw[i] <= 'z' {
+				i++
+				for i < n && raw[i] >= 'a' && raw[i] <= 'z' {
+					i++
+				}
+				if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+					tokBenign = i-start <= 64
+				} else if raw[i] >= '0' && raw[i] <= '9' {
+					alphaLen := i - start
+					dStart := i
+					for i < n && raw[i] >= '0' && raw[i] <= '9' {
+						i++
+					}
+					if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+						tokBenign = alphaLen <= 16 && i-dStart <= 4
+					} else {
+						for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+							i++
+						}
+					}
+				} else {
+					for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+						i++
+					}
+				}
+			} else if i < n && raw[i] >= 'A' && raw[i] <= 'Z' {
+				i++
+				for i < n && raw[i] >= 'A' && raw[i] <= 'Z' {
+					i++
+				}
+				if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+					tokBenign = i-start <= 16
+				} else {
+					for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+						i++
+					}
+				}
+			} else if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+				tokBenign = true
+			} else {
+				for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+					i++
+				}
+			}
+		} else {
+			i++
+			for i < n && raw[i] >= '0' && raw[i] <= '9' {
+				i++
+			}
+			if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
+				tokBenign = i-start <= 64
+			} else {
+				for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
+					if raw[i] >= 'A' && raw[i] <= 'Z' {
+						tokHasUpper = true
+					}
+					i++
+				}
+			}
 		}
+
 		tokEnd := i
 		tokHasPad := false
 		if i < n && raw[i] == '=' {
@@ -791,119 +512,364 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				eqEnd++
 			}
 			eqSepNext := eqEnd < n && (raw[eqEnd] == '\n' || raw[eqEnd] == '\r')
+			curSepMask := sepMaskLo | sepMaskHi
+			if hasPendingSep {
+				curSepMask |= pendingKindMask
+			}
 			if eqEnd-i <= 2 && (eqEnd >= n || mixedChunkByteClass3502[raw[eqEnd]] != mcAlnum3502) &&
-				!(eqSepNext && (runTokens == 0 || (sepKindMask&(1<<14)) != 0)) {
-				tokEnd = eqEnd
-				i = eqEnd
-				tokHasPad = true
+				!(eqSepNext && (count == 0 || (curSepMask&(1<<14)) != 0)) {
+				tokEnd, i, tokHasPad = eqEnd, eqEnd, true
+				tokBenign = false
 			}
 		}
 
 		tokLen := tokEnd - start
 		if tokLen > 64 {
-			if runTokens >= 2 && runBytes >= 12 && (hasMultiByteMixedSep || (sepKindMask&(sepKindMask-1)) != 0) {
-				if runHasUpper || runHasEq || mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd) {
-					if state == nil {
-						state = &mixedDelimRunState3502{}
+			if count >= 2 && bytesLo+bytesHi >= 12 {
+				sepMask := sepMaskLo | sepMaskHi
+				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
+						var hit bool
+						hit, stopped = maybeFlushMixedWindow3502(
+							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+							nonBenignLo, nonBenignHi, upperLo, upperHi,
+							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+						)
+						if hit {
+							lineDirty = true
+						}
+						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+							benignBudgetDone = true
+						}
 					}
-					if hit, _ := flushMixedAlnumSubstr3502(raw, runStart, runEnd, runHasUpper, runHasEq, firstNonSpaceSepTok, depth, trusted, slots, state); hit {
-						lineDirty = true
-					}
-					stopped = state.stopped
 				}
 			}
-			runStart = -1
-			runEnd = 0
-			runTokens = 0
-			runBytes = 0
-			runHasUpper = false
-			runHasEq = false
-			sepKindMask = 0
-			hasMultiByteMixedSep = false
-			firstNonSpaceSepTok = -1
+			halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+			nonBenignLo, nonBenignHi = 0, 0
+			upperLo, upperHi = 0, 0
+			nonSpaceSepLo, nonSpaceSepHi = 0, 0
+			multiMixedLo, multiMixedHi = 0, 0
+			sepMaskLo, sepMaskHi = 0, 0
+			hasPendingSep = false
 			continue
 		}
-		if runTokens >= maxMixedDelimRunSpans3502 || runBytes+tokLen > maxMixedDelimRunBytes3502 {
+
+		// Capacity flush: flush the full window (skipping 100%-benign flushes
+		// in O(1) after benignProbes exhaustion) and carry over the trailing
+		// 64 tokens via zero-copy half toggle.
+		if count >= maxMixedDelimRunSpans3502 || bytesLo+bytesHi+tokLen > maxMixedDelimRunBytes3502 {
+			hasNonBenign := (nonBenignLo | nonBenignHi) != 0
 			flushedHit := false
-			tailReanchor := -1
-			if runTokens >= 2 && runBytes >= 12 && (hasMultiByteMixedSep || (sepKindMask&(sepKindMask-1)) != 0) {
-				if (runHasUpper || runHasEq || mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd)) &&
-					!(state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 && !runHasEq && mixedRunAllBenignFast3502(raw, runStart, runEnd)) {
-					if state == nil {
-						state = &mixedDelimRunState3502{}
-					}
-					if hit, reanchor := flushMixedAlnumSubstr3502(raw, runStart, runEnd, runHasUpper, runHasEq, firstNonSpaceSepTok, depth, trusted, slots, state); hit {
+			if hasNonBenign || !benignBudgetDone {
+				sepMask := sepMaskLo | sepMaskHi
+				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+					flushedHit, stopped = maybeFlushMixedWindow3502(
+						raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+						nonBenignLo, nonBenignHi, upperLo, upperHi,
+						nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+						sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+					)
+					if flushedHit {
 						lineDirty = true
-						flushedHit = true
-						tailReanchor = reanchor
-					} else {
-						tailReanchor = reanchor
 					}
-					stopped = state.stopped
+					if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+						benignBudgetDone = true
+					}
+					if stopped {
+						break
+					}
 				}
 			}
-			savedStart := runStart
-			runStart = -1
-			runEnd = 0
-			runTokens = 0
-			runBytes = 0
-			runHasUpper = false
-			runHasEq = false
-			sepKindMask = 0
-			hasMultiByteMixedSep = false
-			firstNonSpaceSepTok = -1
-			if stopped {
-				break
+			if !flushedHit && !hasNonBenign {
+				capFlushes++
+				if capFlushes <= 64 && (capFlushes&(capFlushes-1)) == 0 {
+					savedStart := int(s0 >> 32)
+					if halfBase != 0 || count > 4 {
+						savedStart = int(spanBuf[halfBase] >> 32)
+					}
+					if nextSkip := skipRepeatedMixedRun3502(raw, savedStart, start); nextSkip > start {
+						halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+						nonBenignLo, nonBenignHi = 0, 0
+						upperLo, upperHi = 0, 0
+						nonSpaceSepLo, nonSpaceSepHi = 0, 0
+						multiMixedLo, multiMixedHi = 0, 0
+						sepMaskLo, sepMaskHi = 0, 0
+						hasPendingSep = false
+						i = nextSkip
+						continue
+					}
+				}
 			}
-			if tailReanchor > savedStart && tailReanchor < start && tailReanchor > lastReanchorPos {
-				lastReanchorPos = tailReanchor
-				i = tailReanchor
+			if count == maxMixedDelimRunSpans3502 && bytesHi+tokLen <= maxMixedDelimRunBytes3502 {
+				halfBase ^= mixedDelimCarryoverSpans3502
+				count = mixedDelimCarryoverSpans3502
+				bytesLo, bytesHi = bytesHi, 0
+				nonBenignLo, nonBenignHi = nonBenignHi, 0
+				upperLo, upperHi = upperHi, 0
+				nonSpaceSepLo, nonSpaceSepHi = nonSpaceSepHi, 0
+				multiMixedLo, multiMixedHi = multiMixedHi, 0
+				sepMaskLo, sepMaskHi = sepMaskHi, 0
+			} else {
+				if halfBase == 0 && count <= 4 {
+					spanBuf[0], spanBuf[1], spanBuf[2], spanBuf[3] = s0, s1, s2, s3
+				}
+				if halfBase != 0 {
+					var tmp [maxMixedDelimRunSpans3502]uint64
+					n0 := min(count, mixedDelimCarryoverSpans3502)
+					copy(tmp[:n0], spanBuf[halfBase:halfBase+n0])
+					if count > mixedDelimCarryoverSpans3502 {
+						copy(tmp[mixedDelimCarryoverSpans3502:count], spanBuf[:count-mixedDelimCarryoverSpans3502])
+					}
+					copy(spanBuf[:count], tmp[:count])
+					halfBase = 0
+				}
+				active := spanBuf[:min(count, len(spanBuf))]
+				drop := min(max(1, len(active)-mixedDelimCarryoverSpans3502), len(active))
+				remBytes := 0
+				for _, sp := range active[drop:] {
+					remBytes += int(uint32(sp)) - int(sp>>32)
+				}
+				for _, sp := range active[drop:] {
+					if remBytes <= maxMixedDelimRunBytes3502/2 && remBytes+tokLen <= maxMixedDelimRunBytes3502 {
+						break
+					}
+					remBytes -= int(uint32(sp)) - int(sp>>32)
+					drop++
+				}
+				keep := len(active) - drop
+				if keep <= 0 {
+					halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+					nonBenignLo, nonBenignHi = 0, 0
+					upperLo, upperHi = 0, 0
+					nonSpaceSepLo, nonSpaceSepHi = 0, 0
+					multiMixedLo, multiMixedHi = 0, 0
+					sepMaskLo, sepMaskHi = 0, 0
+					hasPendingSep = false
+				} else {
+					copy(spanBuf[:keep], spanBuf[drop:count])
+					if keep <= 4 {
+						s0, s1, s2, s3 = spanBuf[0], spanBuf[1], spanBuf[2], spanBuf[3]
+					}
+					d := uint(drop)
+					nonBenignLo, nonBenignHi = shiftRight128(nonBenignLo, nonBenignHi, d)
+					upperLo, upperHi = shiftRight128(upperLo, upperHi, d)
+					nonSpaceSepLo, nonSpaceSepHi = shiftRight128(nonSpaceSepLo, nonSpaceSepHi, d)
+					multiMixedLo, multiMixedHi = shiftRight128(multiMixedLo, multiMixedHi, d)
+					count = keep
+					bytesLo, bytesHi = remBytes, 0
+					sepMaskLo, sepMaskHi = recomputeMixedSepKindMask3502(raw, spanBuf[:keep]), 0
+				}
+			}
+		}
+
+		// Commit the pending separator connecting token count-1 to this token.
+		if count > 0 && hasPendingSep {
+			prevIdx := count - 1
+			hasNS := (pendingKindMask & mixedNonSpaceKindMask3502) != 0
+			if prevIdx < 64 {
+				bit := uint64(1) << uint(prevIdx)
+				sepMaskLo |= pendingKindMask
+				if hasNS {
+					nonSpaceSepLo |= bit
+				}
+				if pendingMultiMixed {
+					multiMixedLo |= bit
+				}
+			} else {
+				bit := uint64(1) << uint(prevIdx-64)
+				sepMaskHi |= pendingKindMask
+				if hasNS {
+					nonSpaceSepHi |= bit
+				}
+				if pendingMultiMixed {
+					multiMixedHi |= bit
+				}
+			}
+		}
+
+		if !tokBenign && !tokHasPad {
+			tokBenign = isMixedChunkBenignToken3502(raw[start:tokEnd])
+		}
+
+		packed := (uint64(start) << 32) | uint64(tokEnd)
+		if halfBase == 0 && count <= 4 {
+			switch count {
+			case 0:
+				s0 = packed
+			case 1:
+				s1 = packed
+			case 2:
+				s2 = packed
+			case 3:
+				s3 = packed
+			default:
+				spanBuf[0], spanBuf[1], spanBuf[2], spanBuf[3] = s0, s1, s2, s3
+				spanBuf[4] = packed
+			}
+		} else {
+			spanBuf[(halfBase+count)&(maxMixedDelimRunSpans3502-1)] = packed
+		}
+		if count < 64 {
+			bit := uint64(1) << uint(count)
+			bytesLo += tokLen
+			if !tokBenign {
+				nonBenignLo |= bit
+			}
+			if tokHasUpper {
+				upperLo |= bit
+			}
+		} else {
+			bit := uint64(1) << uint(count-64)
+			bytesHi += tokLen
+			if !tokBenign {
+				nonBenignHi |= bit
+			}
+			if tokHasUpper {
+				upperHi |= bit
+			}
+		}
+		count++
+
+		if tokHasPad {
+			if count >= 2 && bytesLo+bytesHi >= 12 {
+				sepMask := sepMaskLo | sepMaskHi
+				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+					var hit bool
+					hit, stopped = maybeFlushMixedWindow3502(
+						raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+						nonBenignLo, nonBenignHi, upperLo, upperHi,
+						nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+						sepMaskLo, sepMaskHi, true, depth, trusted, slots, &state,
+					)
+					if hit {
+						lineDirty = true
+					}
+				}
+			}
+			halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+			nonBenignLo, nonBenignHi = 0, 0
+			upperLo, upperHi = 0, 0
+			nonSpaceSepLo, nonSpaceSepHi = 0, 0
+			multiMixedLo, multiMixedHi = 0, 0
+			sepMaskLo, sepMaskHi = 0, 0
+			hasPendingSep = false
+			continue
+		}
+
+		// Fast paths for common 1-byte ('_', '/', '-', '.', ' '), newline-
+		// wrapped punctuation separators ("\n.\n", "\n:\n", "\n|\n", "\r\n.\r\n"),
+		// and guaranteed run-terminating bare "\n" / " = " boundaries.
+		if i+1 < n {
+			sc0 := raw[i]
+			if sc0 == '\n' {
+				if i+3 < n && raw[i+2] == '\n' && mixedChunkByteClass3502[raw[i+3]] == mcAlnum3502 {
+					pCls := mixedChunkByteClass3502[raw[i+1]]
+					if pCls == mcPunctSep3502 || pCls == mcB64Sep3502 {
+						hasPendingSep = true
+						pendingKindMask = (1 << 2) | (uint32(1) << mixedSepBitIdx3502[raw[i+1]])
+						pendingMultiMixed = true
+						i += 3
+						continue
+					}
+				} else if mixedChunkByteClass3502[raw[i+1]] == mcAlnum3502 {
+					if count >= 2 && bytesLo+bytesHi >= 12 {
+						sepMask := sepMaskLo | sepMaskHi
+						if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+							if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
+								var hit bool
+								hit, stopped = maybeFlushMixedWindow3502(
+									raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+									nonBenignLo, nonBenignHi, upperLo, upperHi,
+									nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+									sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+								)
+								if hit {
+									lineDirty = true
+								}
+								if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+									benignBudgetDone = true
+								}
+							}
+						}
+					}
+					halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+					nonBenignLo, nonBenignHi = 0, 0
+					upperLo, upperHi = 0, 0
+					nonSpaceSepLo, nonSpaceSepHi = 0, 0
+					multiMixedLo, multiMixedHi = 0, 0
+					sepMaskLo, sepMaskHi = 0, 0
+					hasPendingSep = false
+					i++
+					if !stopped && !lineDirty && raw[lineStart] == raw[i] {
+						if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+							i = nextI
+						}
+					}
+					lineStart = i
+					lineDirty = false
+					continue
+				}
+			} else if sc0 == '\r' {
+				if i+5 < n && raw[i+1] == '\n' && raw[i+3] == '\r' && raw[i+4] == '\n' &&
+					mixedChunkByteClass3502[raw[i+5]] == mcAlnum3502 {
+					pCls := mixedChunkByteClass3502[raw[i+2]]
+					if pCls == mcPunctSep3502 || pCls == mcB64Sep3502 {
+						hasPendingSep = true
+						pendingKindMask = (1 << 2) | (uint32(1) << mixedSepBitIdx3502[raw[i+2]])
+						pendingMultiMixed = true
+						i += 5
+						continue
+					}
+				}
+			} else if sc0 == ' ' && i+3 < n && raw[i+1] == '=' && raw[i+2] == ' ' &&
+				mixedChunkByteClass3502[raw[i+3]] == mcAlnum3502 {
+				if count >= 2 && bytesLo+bytesHi >= 12 {
+					sepMask := sepMaskLo | sepMaskHi
+					if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+						if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
+							var hit bool
+							hit, stopped = maybeFlushMixedWindow3502(
+								raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+								nonBenignLo, nonBenignHi, upperLo, upperHi,
+								nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+								sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+							)
+							if hit {
+								lineDirty = true
+							}
+							if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+								benignBudgetDone = true
+							}
+						}
+					}
+				}
+				halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+				nonBenignLo, nonBenignHi = 0, 0
+				upperLo, upperHi = 0, 0
+				nonSpaceSepLo, nonSpaceSepHi = 0, 0
+				multiMixedLo, multiMixedHi = 0, 0
+				sepMaskLo, sepMaskHi = 0, 0
+				hasPendingSep = false
+				i += 3
 				continue
-			}
-			if !flushedHit && savedStart >= 0 {
-				if nextSkip := skipRepeatedMixedRun3502(raw, savedStart, start); nextSkip > start {
-					i = nextSkip
+			} else {
+				cls0 := mixedChunkByteClass3502[sc0]
+				if (cls0 == mcB64Sep3502 || cls0 == mcPunctSep3502 || cls0 == mcHSpace3502) &&
+					mixedChunkByteClass3502[raw[i+1]] == mcAlnum3502 {
+					hasPendingSep = true
+					pendingKindMask = uint32(1) << mixedSepBitIdx3502[sc0]
+					pendingMultiMixed = false
+					i++
 					continue
 				}
 			}
-		}
-		if runTokens == 0 {
-			runStart = start
-		}
-		runEnd = tokEnd
-		runTokens++
-		runBytes += tokLen
-		if tokHasUpper {
-			runHasUpper = true
-		}
-		if tokHasPad {
-			runHasEq = true
-			if runTokens >= 2 && runBytes >= 12 && (hasMultiByteMixedSep || (sepKindMask&(sepKindMask-1)) != 0) {
-				if state == nil {
-					state = &mixedDelimRunState3502{}
-				}
-				if hit, _ := flushMixedAlnumSubstr3502(raw, runStart, runEnd, runHasUpper, runHasEq, firstNonSpaceSepTok, depth, trusted, slots, state); hit {
-					lineDirty = true
-				}
-				stopped = state.stopped
-			}
-			runStart = -1
-			runEnd = 0
-			runTokens = 0
-			runBytes = 0
-			runHasUpper = false
-			runHasEq = false
-			sepKindMask = 0
-			hasMultiByteMixedSep = false
-			firstNonSpaceSepTok = -1
-			continue
 		}
 
 		// Scan a short bounded separator run drawn from ASCII whitespace
 		// (including CRLF/LF before and after punctuation), delimiter
 		// punctuation, and Base64 separator symbols.
-		sepStart := i
-		sepEnd := i
+		sepStart, sepEnd := i, i
 		var localClassMask uint8
 		var localKindMask uint32
 		lineBreaks := 0
@@ -935,7 +901,7 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					break
 				}
 				localClassMask |= 1 << mcPunctSep3502
-				localKindMask |= mixedSepKindBit3502(sc)
+				localKindMask |= uint32(1) << mixedSepBitIdx3502[sc]
 				sepEnd++
 				continue
 			}
@@ -949,50 +915,53 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 			}
 			localClassMask |= 1 << sCls
-			localKindMask |= mixedSepKindBit3502(sc)
+			localKindMask |= uint32(1) << mixedSepBitIdx3502[sc]
 			sepEnd++
 		}
 		sepLen := sepEnd - sepStart
 		if !sepValid || sepLen == 0 || sepEnd >= n || mixedChunkByteClass3502[raw[sepEnd]] != mcAlnum3502 ||
 			(lineBreaks > 0 && (localClassMask&((1<<mcB64Sep3502)|(1<<mcPunctSep3502))) == 0) {
-			if runTokens >= 2 && runBytes >= 12 && (hasMultiByteMixedSep || (sepKindMask&(sepKindMask-1)) != 0) {
-				if runHasUpper || runHasEq || mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd) {
-					if state == nil {
-						state = &mixedDelimRunState3502{}
+			if count >= 2 && bytesLo+bytesHi >= 12 {
+				sepMask := sepMaskLo | sepMaskHi
+				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
+						var hit bool
+						hit, stopped = maybeFlushMixedWindow3502(
+							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+							nonBenignLo, nonBenignHi, upperLo, upperHi,
+							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+						)
+						if hit {
+							lineDirty = true
+						}
+						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+							benignBudgetDone = true
+						}
 					}
-					if hit, _ := flushMixedAlnumSubstr3502(raw, runStart, runEnd, runHasUpper, runHasEq, firstNonSpaceSepTok, depth, trusted, slots, state); hit {
-						lineDirty = true
-					}
-					stopped = state.stopped
 				}
 			}
-			runStart = -1
-			runEnd = 0
-			runTokens = 0
-			runBytes = 0
-			runHasUpper = false
-			runHasEq = false
-			sepKindMask = 0
-			hasMultiByteMixedSep = false
-			firstNonSpaceSepTok = -1
+			halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+			nonBenignLo, nonBenignHi = 0, 0
+			upperLo, upperHi = 0, 0
+			nonSpaceSepLo, nonSpaceSepHi = 0, 0
+			multiMixedLo, multiMixedHi = 0, 0
+			sepMaskLo, sepMaskHi = 0, 0
+			hasPendingSep = false
 			continue
 		}
 
-		sepKindMask |= localKindMask
-		if sepLen >= 2 && (localClassMask&(localClassMask-1)) != 0 {
-			hasMultiByteMixedSep = true
-		}
-		if firstNonSpaceSepTok < 0 && (localClassMask&((1<<mcB64Sep3502)|(1<<mcPunctSep3502))) != 0 {
-			firstNonSpaceSepTok = runTokens - 1
-		}
+		hasPendingSep = true
+		pendingKindMask = localKindMask
+		pendingMultiMixed = sepLen >= 2 && (localClassMask&(localClassMask-1)) != 0
 		i = sepEnd
 	}
-	if !stopped && runTokens >= 2 && runBytes >= 12 && (hasMultiByteMixedSep || (sepKindMask&(sepKindMask-1)) != 0) {
-		if runHasUpper || runHasEq || mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd) {
-			if state == nil {
-				state = &mixedDelimRunState3502{}
-			}
-			_, _ = flushMixedAlnumSubstr3502(raw, runStart, runEnd, runHasUpper, runHasEq, firstNonSpaceSepTok, depth, trusted, slots, state)
-		}
+	if !stopped && count >= 2 {
+		_, _ = maybeFlushMixedWindow3502(
+			raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+			nonBenignLo, nonBenignHi, upperLo, upperHi,
+			nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+			sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+		)
 	}
 }

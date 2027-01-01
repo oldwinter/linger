@@ -154,6 +154,8 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 	lineDirty := false
 	noOpStart := -1
 	noOpToks := 0
+	lastSafeSnakePfx := ""
+	lastSafeSnakeLen := 0
 
 	n := len(raw)
 	for i := 0; i < n && !stopped; {
@@ -164,7 +166,22 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			}
 		}
 		c := raw[i]
-		if !isDelimTokByte3432(c) {
+		if embB64Class3502[c]-1 >= 6 {
+			if spanLen == 0 && (dStream == nil || !dStream.active) {
+				noOpStart = -1
+				noOpToks = 0
+				i++
+				if c == '\n' {
+					if !lineDirty && i < n && raw[lineStart] == raw[i] {
+						if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+							i = nextI
+						}
+					}
+					lineStart = i
+					lineDirty = false
+				}
+				continue
+			}
 			if dStream != nil && dStream.active {
 				if dStream.hasViolation() {
 					var wLen int
@@ -233,10 +250,11 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		i++
 		for i < n {
 			ch := raw[i]
-			if !isDelimTokByte3432(ch) {
+			cls := embB64Class3502[ch]
+			if cls-1 >= 6 {
 				break
 			}
-			if ch == '/' {
+			if cls == ebSlash3502 {
 				hasSlash = true
 			}
 			if tokAllProse && (ch < 'a' || ch > 'z') {
@@ -273,6 +291,28 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		tokLen := tokEnd - start
 		if tokLen > 64 {
 			tokAllProse = false
+		}
+		// Ultra-fast skip for single-token lines (e.g. multiline_punct_500k:
+		// "Item0000\n.\nReady\n...") when no delimited run or stream is active.
+		if spanLen == 0 && !hasTrailPad && (dStream == nil || !dStream.active) && i < n && (raw[i] == '\n' || raw[i] == '\r') {
+			cEnd := raw[i]
+			i++
+			if cEnd == '\r' && i < n && raw[i] == '\n' {
+				i++
+				cEnd = '\n'
+			}
+			if cEnd == '\n' {
+				if !lineDirty && i < n && raw[lineStart] == raw[i] {
+					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+						i = nextI
+					}
+				}
+				lineStart = i
+				lineDirty = false
+			}
+			noOpStart = -1
+			noOpToks = 0
+			continue
 		}
 		tokProse4 := tokAllProse && tokLen == 4
 		if (tokLen > 1 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) &&
@@ -432,6 +472,47 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				nextPos = i + 1
 				skipSlowDelim = true
 			} else if cDelim == ' ' && cNext == '=' && i+3 < n && raw[i+2] == ' ' && isASCIIAlnum3502(raw[i+3]) {
+				if spanLen == 0 && (dStream == nil || !dStream.active) && tokLen >= 3 && c >= 'a' && c <= 'z' && !hasSlash &&
+					raw[i+3] >= 'a' && raw[i+3] <= 'z' {
+					rhsStart := i + 3
+					rhsEnd := rhsStart + 1
+					for rhsEnd < n && raw[rhsEnd] >= 'a' && raw[rhsEnd] <= 'z' {
+						rhsEnd++
+					}
+					if rhsLen := rhsEnd - rhsStart; rhsLen >= 3 && rhsLen <= 64 && rhsEnd < n && (raw[rhsEnd] == '\n' || raw[rhsEnd] == '\r') {
+						lhs := raw[start:tokEnd]
+						fastKV := matchesSafeSnakeDigitSuffix3502(lhs, lastSafeSnakePfx, lastSafeSnakeLen)
+						if !fastKV && isSafeLowerSnakeCaseFast3502(lhs) {
+							fastKV = true
+							if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(lhs); ok {
+								lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+							}
+						}
+						if !fastKV && isOrdinaryProseWord(lhs) {
+							fastKV = true
+						}
+						if fastKV {
+							cEnd := raw[rhsEnd]
+							i = rhsEnd + 1
+							if cEnd == '\r' && i < n && raw[i] == '\n' {
+								i++
+								cEnd = '\n'
+							}
+							if cEnd == '\n' {
+								if !lineDirty && i < n && raw[lineStart] == raw[i] {
+									if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+										i = nextI
+									}
+								}
+								lineStart = i
+								lineDirty = false
+							}
+							noOpStart = -1
+							noOpToks = 0
+							continue
+						}
+					}
+				}
 				delimKind = delimEq3432
 				nextPos = i + 3
 				hasDelim = true
@@ -541,11 +622,20 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				}
 				emitted := false
 				fastLowerPair := false
-				if spanLen == 1 && sameStart == 0 && extraSpans == nil && tokLen >= 3 && raw[start] >= 'a' && raw[start] <= 'z' && isOrdinaryProseWord(raw[start:tokEnd]) {
+				if spanLen == 1 && sameStart == 0 && extraSpans == nil && tokAllProse && tokLen >= 3 && raw[start] >= 'a' && raw[start] <= 'z' {
 					s0, e0 := int(firstSpan>>32), int(uint32(firstSpan))
-					if e0-s0 >= 3 && raw[s0] >= 'a' && raw[s0] <= 'z' &&
-						(isSafeLowerSnakeCaseFast3502(raw[s0:e0]) || isOrdinaryProseWord(raw[s0:e0])) {
-						fastLowerPair = true
+					if e0-s0 >= 3 && raw[s0] >= 'a' && raw[s0] <= 'z' {
+						lhs := raw[s0:e0]
+						if matchesSafeSnakeDigitSuffix3502(lhs, lastSafeSnakePfx, lastSafeSnakeLen) {
+							fastLowerPair = true
+						} else if isSafeLowerSnakeCaseFast3502(lhs) {
+							fastLowerPair = true
+							if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(lhs); ok {
+								lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+							}
+						} else if isOrdinaryProseWord(lhs) {
+							fastLowerPair = true
+						}
 					}
 				}
 				if (mixedBytes >= 12 || sameBytes >= 12) && !fastLowerPair {
@@ -604,7 +694,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			hadSpan := groupStart > 0 || !skipSlowDelim
 			i = nextPos
 			if endedNL {
-				if !stopped && !lineDirty {
+				if !stopped && !lineDirty && i < n && raw[lineStart] == raw[i] {
 					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
 						i = nextI
 					}

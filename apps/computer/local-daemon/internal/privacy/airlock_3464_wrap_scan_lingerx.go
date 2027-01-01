@@ -363,6 +363,8 @@ func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bo
 	var findings []Finding
 	lineStart := 0
 	lineFindingsBefore := 0
+	lastSafeSnakePfx := ""
+	lastSafeSnakeLen := 0
 	n := len(input)
 	for i := 0; i < n; {
 		c := input[i]
@@ -370,7 +372,7 @@ func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bo
 		if flags == 0 {
 			i++
 			if c == '\n' {
-				if len(findings) == lineFindingsBefore {
+				if len(findings) == lineFindingsBefore && i < n && input[lineStart] == input[i] {
 					if nextI := skipRepeatedNoOpUnit3464(input, lineStart, i); nextI > i {
 						i = nextI
 					}
@@ -421,9 +423,25 @@ func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bo
 					if tokLen < 15 {
 						continue
 					}
-					if flags&twDot3502 == 0 && (!enableHighEntropy || tokLen < minEntropyLen ||
-						(flags&twUnder3502 != 0 && (isSafeLowerSnakeCaseFast3502(input[start:i]) || isSafeSnakeCaseCodeIdentifier3305(input[start:i])))) {
-						continue
+					if flags&twDot3502 == 0 {
+						if !enableHighEntropy || tokLen < minEntropyLen {
+							continue
+						}
+						if flags&twUnder3502 != 0 {
+							tok := input[start:i]
+							if matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
+								continue
+							}
+							if isSafeLowerSnakeCaseFast3502(tok) {
+								if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(tok); ok {
+									lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+								}
+								continue
+							}
+							if isSafeSnakeCaseCodeIdentifier3305(tok) {
+								continue
+							}
+						}
 					}
 				}
 			}

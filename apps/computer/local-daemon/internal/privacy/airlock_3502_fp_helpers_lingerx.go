@@ -429,7 +429,7 @@ func appendStrippedPrintableDirectOnly3502(decoded []byte, slots *[]textSlot) {
 	if len(decoded) < 6 || len(decoded) > maxPrintableRunTotalBytes {
 		return
 	}
-	var stackBuf [512]byte
+	var stackBuf [1024]byte
 	var buf []byte
 	if len(decoded) <= len(stackBuf) {
 		buf = stackBuf[:0]
@@ -870,15 +870,34 @@ func isMixedChunkBenignToken3502(tok string) bool {
 				}
 			} else if n <= 16 && tok[1] >= 'A' && tok[1] <= 'Z' {
 				allUp := true
+				hasDigit := false
+				hasLower := false
 				for i := 2; i < n; i++ {
-					if tok[i] < 'A' || tok[i] > 'Z' {
-						allUp = false
-						break
+					ch := tok[i]
+					if ch >= 'A' && ch <= 'Z' {
+						continue
+					}
+					allUp = false
+					if ch >= '0' && ch <= '9' {
+						hasDigit = true
+					} else {
+						hasLower = true
 					}
 				}
 				if allUp {
 					return true
 				}
+				// Short ALL-UPPER+digits tokens (e.g. "NDE1", "LTU1", "LTY3",
+				// "QTA0") are ubiquitous Base64 chunks of digit/uppercase secrets;
+				// never classify them as benign prefix tokens.
+				if n <= 6 && hasDigit && !hasLower {
+					return false
+				}
+			} else if n <= 3 && tok[1] >= '0' && tok[1] <= '9' {
+				// Short 2-3 char "[A-Z][0-9]+" tokens (e.g. "E1", "U1", "Y3", "Q0")
+				// are frequent width-2/3 Base64 chunks of digit-heavy secrets (SSNs,
+				// cards, keys); never classify them as benign prefix tokens.
+				return false
 			}
 		} else if c0 >= '0' && c0 <= '9' {
 			// Match pure base-10 integers and ISO-8601 day-hour chunks ("30T10")

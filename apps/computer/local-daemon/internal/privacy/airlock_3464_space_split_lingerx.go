@@ -515,6 +515,11 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	lineStart := 0
 	lineDirty := false
 	localExhausted := false
+	hasPendingTok := false
+	pendingTok := ""
+	pendingStart := -1
+	pendingEnd := 0
+	pendingHasPlus := false
 	n := len(raw)
 	for i := 0; i < n && !localExhausted; {
 		c := raw[i]
@@ -522,7 +527,10 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			i++
 			continue
 		}
-		if c == '\n' || c == '\r' || !isEmbeddedBase64Byte(c) {
+		cCls := embB64Class3502[c]
+		if c == '\n' || c == '\r' || cCls == ebOther3502 || cCls == ebEq3502 {
+			hasPendingTok = false
+			pendingTok = ""
 			if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
@@ -548,14 +556,22 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			continue
 		}
 		start := i
-		hasSlash := false
+		hasSlash := cCls == ebSlash3502
+		eqCount := 0
+		badEq := false
+		i++
 		for i < n {
-			ch := raw[i]
-			if !isEmbeddedBase64Byte(ch) {
+			cls := embB64Class3502[raw[i]]
+			if cls == ebOther3502 {
 				break
 			}
-			if ch == '/' {
+			if cls == ebSlash3502 {
 				hasSlash = true
+			}
+			if cls == ebEq3502 {
+				eqCount++
+			} else if eqCount > 0 {
+				badEq = true
 			}
 			i++
 		}
@@ -565,8 +581,13 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			afterCh = raw[i]
 		}
 		if i < n && afterCh != ' ' && afterCh != '\t' && afterCh != '\n' && afterCh != '\r' {
-			if tok[len(tok)-1] == '=' && isCompactBase64Token(tok) && len(tok) > strings.Count(tok, "=") {
-				if len(run) == 0 {
+			if eqCount > 0 && eqCount <= 2 && !badEq && len(tok) > eqCount {
+				if hasPendingTok {
+					runStartPos = pendingStart
+					run = append(run, pendingTok)
+					runBytes = len(pendingTok)
+					runHasPlus = pendingHasPlus
+				} else if len(run) == 0 {
 					runStartPos = start
 				}
 				runEndPos = i
@@ -574,6 +595,8 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				runBytes += len(tok)
 				runNextByte = afterCh
 			}
+			hasPendingTok = false
+			pendingTok = ""
 			if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
@@ -588,9 +611,12 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			}
 			continue
 		}
-		isPureSep := len(run) > 0 && isPureB64SepToken3502(tok)
-		if !isPureSep && (!isCompactBase64Token(tok) || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
+		inRun := hasPendingTok || len(run) > 0
+		isPureSep := inRun && isPureB64SepToken3502(tok)
+		if !isPureSep && (badEq || eqCount > 2 || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
 			(hasSlash && (isFastLowerSlashPath3502(tok) || isBenignSlashMediaType3502(tok) || looksLikeBenignSlashToken(tok)))) {
+			hasPendingTok = false
+			pendingTok = ""
 			if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
@@ -604,19 +630,36 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
 			}
 			continue
+		}
+		if !hasPendingTok && len(run) == 0 {
+			if eqCount > 0 {
+				continue
+			}
+			hasPendingTok = true
+			pendingTok = tok
+			pendingStart = start
+			pendingEnd = i
+			pendingHasPlus = tok == "+"
+			continue
+		}
+		if hasPendingTok {
+			runStartPos = pendingStart
+			runEndPos = pendingEnd
+			run = append(run, pendingTok)
+			runBytes = len(pendingTok)
+			runHasPlus = pendingHasPlus
+			hasPendingTok = false
+			pendingTok = ""
 		}
 		if tok == "+" {
 			runHasPlus = true
 		} else if isPureSep {
 			runHasSepTok = true
 		}
-		if len(run) == 0 {
-			runStartPos = start
-		}
 		runEndPos = i
 		run = append(run, tok)
 		runBytes += len(tok)
-		if tok[len(tok)-1] == '=' {
+		if eqCount > 0 {
 			if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked

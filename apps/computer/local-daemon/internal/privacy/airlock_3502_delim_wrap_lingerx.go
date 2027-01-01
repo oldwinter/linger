@@ -673,3 +673,284 @@ func filterPascalInterleaved3502(full []string, leadEnd int) ([]string, int, boo
 	}
 	return filtered, filtLen, true
 }
+
+// Compile-time 256-byte bitflag lookup table for detectTokenAndAssignmentSecretsLarge3464:
+// 0=non-word, 1=lower/digit, 2=upper, 4='.', 8='-', 16='_'.
+const (
+	twLowerDigit3502 byte = 1
+	twUpper3502      byte = 2
+	twDot3502        byte = 4
+	twDash3502       byte = 8
+	twUnder3502      byte = 16
+)
+
+const tokenWordClass3502 = "" +
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x00..0x0f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x04\x00" + // 0x20..0x2f ('-':8, '.':4)
+	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00" + // 0x30..0x3f ('0'..'9':1)
+	"\x00\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02" + // 0x40..0x4f ('A'..'O':2)
+	"\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x00\x00\x00\x00\x10" + // 0x50..0x5f ('P'..'Z':2, '_':16)
+	"\x00\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x60..0x6f ('a'..'o':1)
+	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00" + // 0x70..0x7f ('p'..'z':1)
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
+
+// Compile-time 256-byte class table for appendEmbeddedBase64InspectionSlots:
+// 0=non-b64, 1=lower/digit, 2=upper, 3='/', 4='-', 5='_', 6='+', 7='='.
+const (
+	ebOther3502      byte = 0
+	ebLowerDigit3502 byte = 1
+	ebUpper3502      byte = 2
+	ebSlash3502      byte = 3
+	ebDash3502       byte = 4
+	ebUnder3502      byte = 5
+	ebPlus3502       byte = 6
+	ebEq3502         byte = 7
+)
+
+const embB64Class3502 = "" +
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x00..0x0f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x04\x00\x03" + // 0x20..0x2f ('+':6, '-':4, '/':3)
+	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x07\x00\x00" + // 0x30..0x3f ('0'..'9':1, '=':7)
+	"\x00\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02" + // 0x40..0x4f ('A'..'O':2)
+	"\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x00\x00\x00\x00\x05" + // 0x50..0x5f ('P'..'Z':2, '_':5)
+	"\x00\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x60..0x6f ('a'..'o':1)
+	"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00" + // 0x70..0x7f ('p'..'z':1)
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
+	"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
+
+// mixedLowerRunCanDecodeFast3502 is a zero-raceread leaf prefilter operating
+// directly on raw[runStart:runEnd] (pure lowercase+digit chunks with mixed
+// separators, zero uppercase, zero '='). It checks start=0 plus up to 3 chunk
+// boundary skips, validating up to 4 Base64 quanta for binary file magic or
+// strict UTF-8 validity in stack registers (0 raceread, 0 allocations).
+func mixedLowerRunCanDecodeFast3502(raw string, runStart, runEnd int) bool {
+	pos := runStart
+	for attempt := 0; attempt <= 3 && pos < runEnd; attempt++ {
+		if attempt > 0 {
+			for pos < runEnd && mixedChunkByteClass3502[raw[pos]] == mcAlnum3502 {
+				pos++
+			}
+			for pos < runEnd && mixedChunkByteClass3502[raw[pos]] != mcAlnum3502 {
+				pos++
+			}
+			if runEnd-pos < 12 {
+				break
+			}
+		}
+		c0 := raw[pos]
+		if c0 >= 'g' && c0 <= 'v' {
+			continue
+		}
+		var q0, q1, q2, q3 byte
+		got, quanta, needCont := 0, 0, 0
+		validUTF8 := true
+		for j := pos; j < runEnd && quanta < 4; j++ {
+			ch := raw[j]
+			if mixedChunkByteClass3502[ch] != mcAlnum3502 {
+				continue
+			}
+			v := b64ValConst3502[ch]
+			if v >= 64 {
+				validUTF8 = false
+				break
+			}
+			switch got {
+			case 0:
+				q0, got = v, 1
+				continue
+			case 1:
+				q1, got = v, 2
+				continue
+			case 2:
+				q2, got = v, 3
+				continue
+			default:
+				q3, got = v, 0
+			}
+			b0 := (q0 << 2) | (q1 >> 4)
+			b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
+			b2 := ((q2 & 0x03) << 6) | q3
+			if quanta == 0 && ((b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
+				(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
+				(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
+				(b0 == 0x7f && b1 == 'E')) {
+				return true
+			}
+			for k := 0; k < 3; k++ {
+				b := b2
+				if k == 0 {
+					b = b0
+				} else if k == 1 {
+					b = b1
+				}
+				if needCont > 0 {
+					if b < 0x80 || b > 0xbf {
+						validUTF8 = false
+						break
+					}
+					needCont--
+				} else if b >= 0x80 {
+					if b < 0xc2 || b > 0xf4 {
+						validUTF8 = false
+						break
+					}
+					if b <= 0xdf {
+						needCont = 1
+					} else if b <= 0xef {
+						needCont = 2
+					} else {
+						needCont = 3
+					}
+				}
+			}
+			if !validUTF8 {
+				break
+			}
+			quanta++
+		}
+		if validUTF8 && quanta > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// skipRepeatedMixedRun3502 accelerates large single-line repeating benign
+// mixed-delimiter streams (such as 500 KiB of repeating "a+b+c " chains) after
+// a clean capacity flush by locating the exact repeating unit via LastIndex on
+// a 16-byte anchor and skipping consecutive copies via uninstrumented SIMD
+// string equality while preserving the final copy for any trailing secret.
+func skipRepeatedMixedRun3502(raw string, runStart, pos int) int {
+	n := len(raw)
+	if pos-runStart < 32 || pos+16 > n {
+		return pos
+	}
+	anchor := raw[pos : pos+16]
+	idx := strings.LastIndex(raw[runStart:pos], anchor)
+	if idx < 0 {
+		return pos
+	}
+	patStart := runStart + idx
+	patLen := pos - patStart
+	if patLen < 2 || pos+patLen > n {
+		return pos
+	}
+	pat := raw[patStart:pos]
+	if raw[pos:pos+patLen] != pat {
+		return pos
+	}
+	next := pos + patLen
+	reps := 1
+	for next+patLen <= n && raw[next:next+patLen] == pat {
+		next += patLen
+		reps++
+	}
+	if reps < 4 {
+		return pos
+	}
+	return next - patLen
+}
+
+// probeMixedKeepB64Sep3502 is kept out of flushMixedAlnumWindow3502 so its
+// 1 KiB span array is only allocated on stack when a non-lowercase run has
+// both literal Base64 separators ('+'/'/'/'-'/'_') and delimiter punctuation.
+func probeMixedKeepB64Sep3502(
+	raw string,
+	runStart, runEnd int,
+	hasEq, isBenignStructured bool,
+	depth int,
+	trusted opaqueTokenChecker,
+	slots *[]textSlot,
+	st *mixedDelimRunState3502,
+	chargedBenign, chargedNonBenign *bool,
+) bool {
+	var b64Spans [maxMixedDelimRunSpans3502]uint64
+	nb := 0
+	firstNB, lastNB := -1, -1
+	for i := runStart; i < runEnd && nb < len(b64Spans); {
+		cls := mixedChunkByteClass3502[raw[i]]
+		if cls != mcAlnum3502 && cls != mcB64Sep3502 {
+			i++
+			continue
+		}
+		s := i
+		for i < runEnd {
+			c2 := mixedChunkByteClass3502[raw[i]]
+			if c2 != mcAlnum3502 && c2 != mcB64Sep3502 {
+				break
+			}
+			i++
+		}
+		if i < runEnd && raw[i] == '=' {
+			eqEnd := i
+			for eqEnd < runEnd && raw[eqEnd] == '=' {
+				eqEnd++
+			}
+			if eqEnd-i <= 2 && eqEnd == runEnd {
+				i = eqEnd
+			}
+		}
+		b64Spans[nb] = (uint64(s) << 32) | uint64(i)
+		if !isMixedChunkBenignToken3502(raw[s:i]) {
+			if firstNB < 0 {
+				firstNB = nb
+			}
+			lastNB = nb
+		}
+		nb++
+	}
+	if nb < 2 {
+		return false
+	}
+	bTrimEnd := nb
+	if !hasEq {
+		for bTrimEnd > 2 {
+			sp := b64Spans[bTrimEnd-1]
+			tok := raw[int(sp>>32):int(uint32(sp))]
+			if len(tok) >= 2 && tok[0] >= 'a' && tok[0] <= 'z' && isOrdinaryProseWord(tok) {
+				bTrimEnd--
+				continue
+			}
+			break
+		}
+	}
+	bTrimStart := 0
+	for bTrimStart < bTrimEnd-1 {
+		sp := b64Spans[bTrimStart]
+		tok := raw[int(sp>>32):int(uint32(sp))]
+		if len(tok) >= 2 && tok[0] >= 'a' && tok[0] <= 'z' && isOrdinaryProseWord(tok) {
+			bTrimStart++
+			continue
+		}
+		break
+	}
+	if inspectMixedAlnumRange3502(raw, b64Spans[:nb], 0, nb, false, isBenignStructured, depth, trusted, slots, st, chargedBenign, chargedNonBenign) {
+		return true
+	}
+	if (bTrimStart > 0 || bTrimEnd < nb) &&
+		inspectMixedAlnumRange3502(raw, b64Spans[:nb], bTrimStart, bTrimEnd, false, false, depth, trusted, slots, st, chargedBenign, chargedNonBenign) {
+		return true
+	}
+	if firstNB >= 0 && (firstNB > 0 || lastNB < nb-1) {
+		nbEnd := lastNB + 1
+		return inspectMixedAlnumRange3502(raw, b64Spans[:nb], firstNB, nbEnd, false, false, depth, trusted, slots, st, chargedBenign, chargedNonBenign) ||
+			(firstNB > 0 && inspectMixedAlnumRange3502(raw, b64Spans[:nb], firstNB-1, nbEnd, false, false, depth, trusted, slots, st, chargedBenign, chargedNonBenign)) ||
+			(nbEnd < nb && inspectMixedAlnumRange3502(raw, b64Spans[:nb], firstNB, nbEnd+1, false, false, depth, trusted, slots, st, chargedBenign, chargedNonBenign))
+	}
+	return false
+}

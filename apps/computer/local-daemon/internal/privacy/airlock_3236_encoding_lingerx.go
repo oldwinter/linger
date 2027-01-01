@@ -225,7 +225,7 @@ func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *
 // all clean ASCII strings and for non-ASCII strings without invisible format/C1
 // runes, confusables, or ASCII-adjacent spacing combining marks.
 func needsInvisibleOrFullwidthNormalize(s string) bool {
-	if len(s) >= simdNormalizeCheckMinBytes3338 && isAllCleanASCIIAndWS3338(s) {
+	if len(s) >= 64 && isAllCleanASCIIAndWSFast3502(s) {
 		return false
 	}
 	if len(s) >= fastStrictJSONMinBytes3338 {

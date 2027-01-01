@@ -387,6 +387,9 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 	lineDirty := false
 	localExhausted := false
 	nextAbortCheck := 4096
+	lastSafeSnakePfx := ""
+	lastSafeSnakeLen := 0
+	lastSafeSnakeNoProbe := false
 	n := len(raw)
 	for i := 0; i < n; {
 		if i >= nextAbortCheck {
@@ -471,28 +474,54 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if benignTokCacheCount > 0 && benignTokCache.contains(tok, nextByte) {
 			continue
 		}
+		// Fast path for consecutive identical-prefix numeric-suffix lowercase
+		// snake_case identifiers where both short-seg prefilter and snake_case
+		// verification were proven strictly inside tok[:len(prefix)].
+		if lastSafeSnakeNoProbe && !hasSlash && !hasPlus && !hasEq && !hasDash && !hasUpper && hasUnder &&
+			matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
+			continue
+		}
 		// P0-6: BEFORE path/identifier whitelists exempt short '-', '_', or
 		// '/'-delimited tokens (including mixed/multi-char separators such as
 		// "-/", "/-", "_-", "_/", and alternating -/_//), strip delimiters and
 		// decode for known secrets and binary magic.
-		if (slashCnt+dashCnt+underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder))) &&
-			needsShortSegProbe3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq) {
-			slotsPre := len(*slots)
-			if probeDelimitedShortSegSecretsFast3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {
-				lineDirty = true
-				if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
-					return
-				}
+		shortSegMaxRead := len(tok)
+		if slashCnt+dashCnt+underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder)) {
+			var needProbe bool
+			if !hasSlash && !hasDash && !hasUpper && !hasPlus && !hasEq && underCnt >= 2 {
+				needProbe, shortSegMaxRead = needsSingleSepShortSegProbeTracked3502(tok, '_', underCnt-1)
+			} else {
+				needProbe = needsShortSegProbe3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq)
 			}
-			if len(*slots) != slotsPre {
-				lineDirty = true
+			if needProbe {
+				slotsPre := len(*slots)
+				if probeDelimitedShortSegSecretsFast3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {
+					lineDirty = true
+					if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+						return
+					}
+				}
+				if len(*slots) != slotsPre {
+					lineDirty = true
+				}
 			}
 		}
 		// Fast path for pure lowercase snake_case identifiers with no '=', '+',
 		// '/', or '-' (e.g. 16,000 unique config_section_key_NNNNN keys).
-		if !hasSlash && !hasPlus && !hasEq && !hasDash && !hasUpper && hasUnder &&
-			(isSafeLowerSnakeCaseFast3502(tok) || isSafeSnakeCaseCodeIdentifier3305(tok)) {
-			continue
+		if !hasSlash && !hasPlus && !hasEq && !hasDash && !hasUpper && hasUnder {
+			if matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
+				continue
+			}
+			if isSafeLowerSnakeCaseFast3502(tok) {
+				if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(tok); ok {
+					lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+					lastSafeSnakeNoProbe = shortSegMaxRead < len(pfx)
+				}
+				continue
+			}
+			if isSafeSnakeCaseCodeIdentifier3305(tok) {
+				continue
+			}
 		}
 		mixedBase64Alphabet := hasSlash && (hasDash || hasUnder) && !hasPlus && !hasEq
 		benignSlash := hasSlash && !hasPlus && !hasEq && (isFastLowerSlashPath3502(tok) || looksLikeBenignSlashToken3502(tok))

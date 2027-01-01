@@ -541,16 +541,132 @@ func isBenignLowerPairSpansFast3502(raw string, sp0, sp1 uint64) bool {
 
 // scanDigitPIICandidates3502 fuses the credit-card, CN resident ID, and phone
 // digit-run prefilters into one zero-raceread leaf pass over text (0 raceread /
-// racefuncenter calls under -race), eliminating 5 redundant full-string scans
-// on large digit-bearing benign inputs such as multiline_kv_500k and
-// slash_path_500k.
+// racefuncenter calls under -race), using a 4-byte-unrolled idle-state skip and
+// compile-time byte-class table to minimize work on large benign inputs.
+const (
+	cleanASCIIClass3502 = "" +
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x01\x00\x00" + // 0x00..0x0f (\t,\n,\r)
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x20..0x2f
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x30..0x3f
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x40..0x4f
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x50..0x5f
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01" + // 0x60..0x6f
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00" + // 0x70..0x7f (0x7f DEL=0)
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
+
+	lsBad3502   byte = 0
+	lsCons3502  byte = 1
+	lsVowel3502 byte = 2
+	lsDigit3502 byte = 3
+	lsUnder3502 byte = 4
+
+	lowerSnakeClass3502 = "" +
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x00..0x0f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x20..0x2f
+		"\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x00\x00\x00\x00\x00\x00" + // 0x30..0x3f ('0'..'9':3)
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x40..0x4f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" + // 0x50..0x5f ('_':4)
+		"\x00\x02\x01\x01\x01\x02\x01\x01\x01\x02\x01\x01\x01\x01\x01\x02" + // 0x60..0x6f (a,e,i,o:2; cons:1)
+		"\x01\x01\x01\x01\x01\x02\x01\x01\x01\x02\x01\x00\x00\x00\x00\x00" + // 0x70..0x7f (u,y:2; cons:1)
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
+
+	b64ValConst3502 = "" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0x00..0x0f
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0x10..0x1f
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x3e\xff\x3e\xff\x3f" + // 0x20..0x2f (+,-:62; /:63)
+		"\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\xff\xff\xff\xff\xff\xff" + // 0x30..0x3f ('0'..'9':52..61)
+		"\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e" + // 0x40..0x4f ('A'..'O':0..14)
+		"\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\xff\xff\xff\xff\x3f" + // 0x50..0x5f ('P'..'Z':15..25; _:63)
+		"\xff\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28" + // 0x60..0x6f ('a'..'o':26..40)
+		"\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\xff\xff\xff\xff\xff" + // 0x70..0x7f ('p'..'z':41..51)
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0x80..0x8f
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0x90..0x9f
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0xa0..0xaf
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0xb0..0xbf
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0xc0..0xcf
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0xd0..0xdf
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" + // 0xe0..0xef
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" // 0xf0..0xff
+
+	digitPIIClass3502 = "" +
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x03\x00\x03\x03\x00\x00" + // 0x00..0x0f (\t,\n,\f,\r:3)
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x10..0x1f
+		"\x02\x00\x00\x00\x00\x00\x00\x00\x03\x03\x00\x03\x00\x02\x03\x00" + // 0x20..0x2f (' ','-':2; (,),+,.:3)
+		"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00" + // 0x30..0x3f ('0'..'9':1)
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x40..0x4f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x50..0x5f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x60..0x6f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x70..0x7f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x80..0x8f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0x90..0x9f
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xa0..0xaf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xb0..0xbf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xc0..0xcf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xd0..0xdf
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + // 0xe0..0xef
+		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" // 0xf0..0xff
+)
+
+// isAllCleanASCIIAndWSFast3502 proves in a single 8-byte-unrolled zero-raceread
+// leaf pass that every byte in s is printable ASCII (0x20..0x7E) or standard
+// ASCII whitespace (\t, \n, \r), replacing 25..35 redundant strings.Count scans.
+func isAllCleanASCIIAndWSFast3502(s string) bool {
+	n := len(s)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		if (cleanASCIIClass3502[s[i]] & cleanASCIIClass3502[s[i+1]] &
+			cleanASCIIClass3502[s[i+2]] & cleanASCIIClass3502[s[i+3]] &
+			cleanASCIIClass3502[s[i+4]] & cleanASCIIClass3502[s[i+5]] &
+			cleanASCIIClass3502[s[i+6]] & cleanASCIIClass3502[s[i+7]]) == 0 {
+			return false
+		}
+	}
+	for ; i < n; i++ {
+		if cleanASCIIClass3502[s[i]] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func scanDigitPIICandidates3502(s string) (hasCC, hasCN, hasPhone bool) {
 	n := len(s)
 	ccDigits := 0
 	phoneDigits := 0
 	for i := 0; i < n; {
-		c := s[i]
-		if c >= '0' && c <= '9' {
+		if ccDigits == 0 && phoneDigits == 0 {
+			for i+4 <= n &&
+				(s[i] < '0' || s[i] > '9') &&
+				(s[i+1] < '0' || s[i+1] > '9') &&
+				(s[i+2] < '0' || s[i+2] > '9') &&
+				(s[i+3] < '0' || s[i+3] > '9') {
+				i += 4
+			}
+			for i < n && (s[i] < '0' || s[i] > '9') {
+				i++
+			}
+			if i >= n {
+				break
+			}
+		}
+		cls := digitPIIClass3502[s[i]]
+		if cls == 1 {
 			start := i
 			i++
 			for i < n && s[i] >= '0' && s[i] <= '9' {
@@ -601,13 +717,11 @@ func scanDigitPIICandidates3502(s string) (hasCC, hasCN, hasPhone bool) {
 			}
 			continue
 		}
-		if c != ' ' && c != '-' {
+		if cls == 0 {
 			ccDigits = 0
-		}
-		switch c {
-		case '+', '(', ')', '.', '-', ' ', '\t', '\n', '\r', '\f':
-		default:
 			phoneDigits = 0
+		} else if cls == 3 {
+			ccDigits = 0
 		}
 		i++
 	}
@@ -658,4 +772,172 @@ func isSpaceSplitBenignWordOrIdentFast3502(tok string) bool {
 		return true
 	}
 	return n >= 5 && isBenignModelPathSegment(tok)
+}
+
+func needsSingleSepShortSegProbe3502(tok string, sep byte, limit int) bool {
+	needed, _ := needsSingleSepShortSegProbeTracked3502(tok, sep, limit)
+	return needed
+}
+
+func needsSingleSepShortSegProbeTracked3502(tok string, sep byte, limit int) (bool, int) {
+	n := len(tok)
+	if limit > maxShortSegPrefixSkip3502 {
+		limit = maxShortSegPrefixSkip3502
+	}
+	pos := 0
+	maxRead := -1
+	for attempt := 0; attempt <= limit; attempt++ {
+		if attempt > 0 {
+			for pos < n && tok[pos] != sep {
+				pos++
+			}
+			for pos < n && tok[pos] == sep {
+				pos++
+			}
+			if pos > maxRead {
+				maxRead = pos
+			}
+			if n-pos < 14 {
+				break
+			}
+		}
+		p := pos
+		for p < n && tok[p] == sep {
+			p++
+		}
+		if p >= n {
+			break
+		}
+		if p > maxRead {
+			maxRead = p
+		}
+		c0 := tok[p]
+		if c0 >= 'g' && c0 <= 'v' {
+			continue
+		}
+		if p+1 < n {
+			c1 := tok[p+1]
+			if p+1 > maxRead {
+				maxRead = p + 1
+			}
+			if c1 != sep {
+				if c0 == '/' && c1 != '9' && c1 != '6' && c1 != '3' {
+					continue
+				}
+				if c0 >= '0' && c0 <= '9' && !((c1 >= 'o' && c1 <= 'r') || (c1 >= '4' && c1 <= '7')) {
+					continue
+				}
+			}
+		}
+		var q0, q1, q2, q3 byte
+		got, quanta, needCont := 0, 0, 0
+		validUTF8 := true
+		for j := p; j < n && quanta < 4; j++ {
+			if j > maxRead {
+				maxRead = j
+			}
+			ch := tok[j]
+			if ch == sep {
+				continue
+			}
+			v := b64ValConst3502[ch]
+			if v >= 64 {
+				validUTF8 = false
+				break
+			}
+			switch got {
+			case 0:
+				q0, got = v, 1
+				continue
+			case 1:
+				q1, got = v, 2
+				continue
+			case 2:
+				q2, got = v, 3
+				continue
+			default:
+				q3, got = v, 0
+			}
+			b0 := (q0 << 2) | (q1 >> 4)
+			b1 := ((q1 & 0x0f) << 4) | (q2 >> 2)
+			b2 := ((q2 & 0x03) << 6) | q3
+			if quanta == 0 && ((b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
+				(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
+				(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
+				(b0 == 0x7f && b1 == 'E')) {
+				return true, maxRead
+			}
+			for k := 0; k < 3; k++ {
+				b := b2
+				if k == 0 {
+					b = b0
+				} else if k == 1 {
+					b = b1
+				}
+				if needCont > 0 {
+					if b < 0x80 || b > 0xbf {
+						validUTF8 = false
+						break
+					}
+					needCont--
+				} else if b >= 0x80 {
+					if b < 0xc2 || b > 0xf4 {
+						validUTF8 = false
+						break
+					}
+					if b <= 0xdf {
+						needCont = 1
+					} else if b <= 0xef {
+						needCont = 2
+					} else {
+						needCont = 3
+					}
+				}
+			}
+			if !validUTF8 {
+				break
+			}
+			quanta++
+		}
+		if validUTF8 && quanta > 0 {
+			return true, maxRead
+		}
+	}
+	return false, maxRead
+}
+
+// splitSafeSnakeDigitSuffix3502 splits a proven-safe pure-lowercase snake_case
+// token ending in "_<1..6 ASCII digits>" (with prefix length >= 12 so
+// tok[0..3] lies strictly inside the prefix) into its invariant prefix and
+// total length.
+func splitSafeSnakeDigitSuffix3502(tok string) (prefix string, totalLen int, ok bool) {
+	n := len(tok)
+	if n < 14 {
+		return "", 0, false
+	}
+	i := n - 1
+	for i >= 0 && tok[i] >= '0' && tok[i] <= '9' {
+		i--
+	}
+	digLen := n - 1 - i
+	if digLen < 1 || digLen > 6 || i < 11 || tok[i] != '_' {
+		return "", 0, false
+	}
+	return tok[:i+1], n, true
+}
+
+func matchesSafeSnakeDigitSuffix3502(tok, prefix string, totalLen int) bool {
+	if len(tok) != totalLen || prefix == "" {
+		return false
+	}
+	pLen := len(prefix)
+	if tok[:pLen] != prefix {
+		return false
+	}
+	for i := pLen; i < totalLen; i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

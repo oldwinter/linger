@@ -263,13 +263,17 @@ func (t *multilineTableTracker3464) collapseRepeatingTableRow3464(
 // string equality while leaving the final copy for boundary evaluation.
 func skipRepeatedNoOpUnit3464(raw string, groupStart, afterGroup int) int {
 	unitLen := afterGroup - groupStart
-	if unitLen < 2 || unitLen > 256 || afterGroup+unitLen >= len(raw) {
+	n := len(raw)
+	if unitLen < 2 || unitLen > 256 || afterGroup+unitLen >= n {
+		return afterGroup
+	}
+	first := raw[groupStart]
+	if raw[afterGroup] != first || raw[afterGroup+unitLen] != first ||
+		raw[afterGroup+(unitLen*2)/3] != raw[groupStart+(unitLen*2)/3] {
 		return afterGroup
 	}
 	unit := raw[groupStart:afterGroup]
-	first := unit[0]
 	pos := afterGroup
-	n := len(raw)
 	for pos+unitLen < n && raw[pos+unitLen] == first && raw[pos:pos+unitLen] == unit {
 		pos += unitLen
 	}

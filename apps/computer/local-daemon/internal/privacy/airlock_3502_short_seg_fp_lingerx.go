@@ -303,6 +303,15 @@ func needsShortSegProbe3502(tok string, slashCnt, dashCnt, underCnt int, hasUppe
 	if totalSeps < 2 {
 		return false
 	}
+	if slashCnt == totalSeps {
+		return needsSingleSepShortSegProbe3502(tok, '/', slashCnt-1)
+	}
+	if dashCnt == totalSeps {
+		return needsSingleSepShortSegProbe3502(tok, '-', dashCnt-1)
+	}
+	if underCnt == totalSeps {
+		return needsSingleSepShortSegProbe3502(tok, '_', underCnt-1)
+	}
 	// Build up to 4 separator bitmasks (each single present sep with cnt>=2,
 	// plus the combined mask when >=2 distinct separator kinds appear) without
 	// dynamic array indexing or non-inlined calls.
