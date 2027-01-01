@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 
+import { hasControlCharacters } from "@/lib/garden-payload-guards";
+
 import "../chat/message-markdown.css";
 
 /**
@@ -118,21 +120,55 @@ function angleNode(content: string, whole: string, key: number): ReactNode {
     return `@${target.slice(1).split("^")[0]}`;
   }
   const url = decodeEntities(target);
-  if (/^(?:https?:|mailto:)/i.test(url)) {
+  const safeUrl = sanitizeSlackUrl(url);
+  if (safeUrl !== null) {
     return (
       <a
         className="underline underline-offset-2"
-        href={url}
+        href={safeUrl}
         key={key}
-        rel="noreferrer"
+        rel="noopener noreferrer"
         target="_blank"
       >
-        {label || url}
+        {label || safeUrl}
       </a>
     );
   }
   // Not a Slack control sequence: show the angle brackets as written.
   return decodeEntities(whole);
+}
+
+const HTTP_URL_PREFIX = /^https?:\/\/[^/?#\\]/iu;
+const MAILTO_ADDRESS =
+  /^mailto:([^\s@/?#]+@[^\s@/?#]+\.[^\s@/?#]+)(?:\?[^\s#\\]*)?$/iu;
+
+function sanitizeSlackUrl(raw: string): string | null {
+  if (hasControlCharacters(raw) || /\s|\\/u.test(raw)) return null;
+
+  if (/^https?:/iu.test(raw)) {
+    if (!HTTP_URL_PREFIX.test(raw)) return null;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return null;
+      }
+      if (parsed.username || parsed.password || !parsed.hostname) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+
+  if (/^mailto:/iu.test(raw) && MAILTO_ADDRESS.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === "mailto:" ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }
 
 function decodeEntities(text: string) {
