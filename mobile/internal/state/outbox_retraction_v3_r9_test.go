@@ -65,7 +65,7 @@ func TestV3R9_1AutoBiometricSuspendAndSameStoreRemountInvalidateSidecarReadiness
 
 		// Verify sidecar readiness is already cleared while suspended/locked.
 		st.mu.RLock()
-		loadedWhileLocked := st.pendingMetaLoadedCache[scope] != nil || st.pendingScrubsLoadedCache[scope] != nil
+		loadedWhileLocked := st.pendingMetaLoadedCache[scope].cache != nil || st.pendingScrubsLoadedCache[scope].cache != nil
 		st.mu.RUnlock()
 		if loadedWhileLocked {
 			t.Fatal("V3-R9-F1 regression: automatic biometric suspend left sidecar loaded readiness set")

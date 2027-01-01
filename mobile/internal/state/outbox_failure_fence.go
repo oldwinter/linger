@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,15 @@ import (
 
 const maxExhaustedOutboxItems = 512
 
-var errOutboxExhaustedFromDisk = errors.New("state: outbox item exhausted")
+var (
+	errOutboxExhaustedFromDisk = errors.New("state: outbox item exhausted")
+	errSidecarReadStale        = errors.New("state: sidecar read superseded by workspace or biometric transition")
+)
+
+type sidecarMountStamp struct {
+	cache *cache.Store
+	epoch uint64
+}
 
 // outboxRuntimeState groups workspace-scoped outbox exhaustion fences,
 // per-item attempt floors, independent monotonic ticket ordering for aggregate
@@ -39,8 +48,9 @@ type outboxRuntimeState struct {
 	inFlightCacheScrubConfirmed    map[string]map[string]int
 	workspacePendingCacheScrubs    map[string]map[string]map[string]bool
 	workspacePendingScrubConfirmed map[string]map[string]map[string]bool
-	pendingScrubsLoadedCache       map[string]*cache.Store
-	pendingMetaLoadedCache         map[string]*cache.Store
+	sidecarReadEpoch               uint64
+	pendingScrubsLoadedCache       map[string]sidecarMountStamp
+	pendingMetaLoadedCache         map[string]sidecarMountStamp
 	pendingScrubFileMu             sync.Mutex
 	testBeforeHydrateReconcile     func()
 	testReadSidecarFile            func(string) ([]byte, error)
@@ -675,13 +685,74 @@ func (s *AppStore) scrubPendingJobLiveRoomStateLocked(
 	return changed
 }
 
-// invalidateSidecarLoadedCacheLocked clears cached sidecar readiness for scope
-// on biometric lock/unlock, workspace reset, and cache remount so subsequent
-// unlock/replay must re-validate both disk sidecars and fail closed on errors.
+// invalidateSidecarLoadedCacheLocked advances the monotonic sidecarReadEpoch
+// and clears cached sidecar readiness for scope on biometric lock/unlock,
+// workspace reset, and cache remount so overlapping reads from earlier epochs
+// cannot republish readiness or delete sidecars after the transition.
 func (s *AppStore) invalidateSidecarLoadedCacheLocked(scope string) {
+	s.sidecarReadEpoch++
 	if strings.TrimSpace(scope) == "" {
 		return
 	}
 	delete(s.pendingScrubsLoadedCache, scope)
 	delete(s.pendingMetaLoadedCache, scope)
+}
+
+func (s *AppStore) isSidecarLoadedLocked(m map[string]sidecarMountStamp, scope string, cs *cache.Store) bool {
+	if cs == nil || s.biometricLocked || s.workspaceScope != scope || s.cacheStore != cs {
+		return false
+	}
+	stamp, ok := m[scope]
+	return ok && stamp.cache == cs && stamp.epoch == s.sidecarReadEpoch
+}
+
+func (s *AppStore) isSidecarEpochCurrentLocked(scope, tenantID string, cs *cache.Store, gen, readEpoch uint64) bool {
+	return s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) && s.sidecarReadEpoch == readEpoch
+}
+
+func (s *AppStore) canDeleteSidecarAtEpoch(scope string, cs *cache.Store, syncEpoch uint64, isMeta bool) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.sidecarReadEpoch != syncEpoch {
+		return false
+	}
+	if isMeta {
+		return s.isSidecarLoadedLocked(s.pendingMetaLoadedCache, scope, cs)
+	}
+	return s.isSidecarLoadedLocked(s.pendingScrubsLoadedCache, scope, cs)
+}
+
+func (s *AppStore) preservedPendingScopesLocked(extraScope string) []string {
+	seen := map[string]bool{}
+	var scopes []string
+	add := func(sc string) {
+		sc = strings.TrimSpace(sc)
+		if sc == "" || seen[sc] {
+			return
+		}
+		seen[sc] = true
+		scopes = append(scopes, sc)
+	}
+	for sc, m := range s.workspacePendingCacheScrubs {
+		if len(m) > 0 {
+			add(sc)
+		}
+	}
+	for sc, m := range s.workspaceExhaustedOutboxIDs {
+		if len(m) > 0 {
+			add(sc)
+		}
+	}
+	for sc, m := range s.workspaceOutboxMinAttempts {
+		if len(m) > 0 {
+			add(sc)
+		}
+	}
+	if extraScope != "" && !seen[extraScope] && (len(s.workspacePendingCacheScrubs[extraScope]) > 0 ||
+		len(s.workspaceExhaustedOutboxIDs[extraScope]) > 0 ||
+		len(s.workspaceOutboxMinAttempts[extraScope]) > 0) {
+		add(extraScope)
+	}
+	slices.Sort(scopes)
+	return scopes
 }

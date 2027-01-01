@@ -712,12 +712,13 @@ func (s *AppStore) IsBiometricLocked() bool {
 	return locked
 }
 
-func (s *AppStore) setBiometricLockedLocked(locked bool) {
+func (s *AppStore) setBiometricLockedLocked(locked bool) bool {
 	if s.biometricLocked == locked {
-		return
+		return false
 	}
+	hasPending := false
 	if locked && s.workspaceScope != "" {
-		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
+		hasPending = s.preservePendingScrubsForScopeLocked(s.workspaceScope)
 		s.invalidateSidecarLoadedCacheLocked(s.workspaceScope)
 	}
 	s.biometricLocked = locked
@@ -734,6 +735,7 @@ func (s *AppStore) setBiometricLockedLocked(locked bool) {
 	}
 	s.invalidateRefreshLocked()
 	s.advanceWorkspaceLocked()
+	return hasPending
 }
 
 // SetBiometricLocked locks or unlocks the app overlay.
@@ -743,7 +745,7 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	if locked {
 		lockScope = s.workspaceScope
 	}
-	s.setBiometricLockedLocked(locked)
+	hasPending := s.setBiometricLockedLocked(locked)
 	var (
 		unlockSession OutboxSession
 		unlockCache   *cache.Store
@@ -776,7 +778,7 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 		}
 	}
 	s.mu.Unlock()
-	if locked && lockScope != "" {
+	if locked && lockScope != "" && hasPending {
 		s.snapshotAndSyncPendingCacheScrubsFile(lockScope)
 	}
 	if !locked && unlockCache != nil {

@@ -1317,14 +1317,15 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		}
 	}
 	var autoLockScope string
+	autoLockHasPending := false
 	if suspended && s.cfg.Preferences().BiometricLock {
 		if !s.biometricLocked && s.workspaceScope != "" {
 			autoLockScope = s.workspaceScope
 		}
-		s.setBiometricLockedLocked(true)
+		autoLockHasPending = s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
-	if autoLockScope != "" {
+	if autoLockScope != "" && autoLockHasPending {
 		s.snapshotAndSyncPendingCacheScrubsFile(autoLockScope)
 	}
 	if cancelBrowser != nil {
