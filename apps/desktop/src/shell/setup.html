@@ -6147,7 +6147,7 @@
                       needed: gib(local.gpuMemory.requiredBytes),
                     })
                   : t("localModelGpuMemory")
-                : local.message;
+                : safeSetupError(local, "installerUnreachable");
       // What step 1 offers first: the local model when the localmodels tool
       // picked it for this computer and no subscription runtime is signed
       // in already; else the subscription, also while the check runs. BYOK
@@ -6602,12 +6602,53 @@
         const trimmed = value.trim().replace(/\/+$/, "");
         return trimmed && !trimmed.startsWith("/") ? "/" + trimmed : trimmed;
       };
-      // An IPC error's own message, without Electron's prefix.
-      const ipcMessage = (error) =>
-        String(error?.message ?? error).replace(
-          /^Error invoking remote method '[^']+': (Error: )?/,
-          "",
-        );
+      const SETUP_ERROR_CODE_KEYS = {
+        INTERNAL_ERROR: "installerUnreachable",
+        UNKNOWN_REASON: "signInFailed",
+        RUNTIME_LOOKUP_TIMED_OUT: "runtimeLookupTimedOut",
+        RUNTIME_LOOKUP_UNREACHABLE: "runtimeLookupUnreachable",
+        INSTALLER_UNREACHABLE: "installerUnreachable",
+        NOT_SIGNED_IN: "notSignedIn",
+        SIGN_IN_FAILED: "signInFailed",
+        SIGN_IN_TIMED_OUT: "signInTimedOut",
+        BYOK_UNREACHABLE: "byokUnreachable",
+        BYOK_AUTH_FAILED: "byokKeyRefused",
+        BYOK_NOT_FOUND: "byokModelMissing",
+        BYOK_UPSTREAM_REJECTED: "byokRejected",
+        LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
+      };
+
+      const extractSetupErrorCode = (value, seen = new Set()) => {
+        if (typeof value === "string") {
+          const code = value.trim();
+          return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+        }
+        if (value == null || typeof value !== "object" || Array.isArray(value))
+          return "";
+        if (seen.has(value)) return "";
+        seen.add(value);
+        for (const key of ["code", "errorCode", "failure"]) {
+          const code = extractSetupErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        for (const key of ["error", "detail", "reason", "message"]) {
+          const code = extractSetupErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        return "";
+      };
+
+      const safeSetupError = (value, fallbackKey = "installerUnreachable") => {
+        const code = extractSetupErrorCode(value);
+        return code &&
+          Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, code)
+          ? t(SETUP_ERROR_CODE_KEYS[code])
+          : t(fallbackKey);
+      };
+
+      // IPC error details stay inside the main process; only safe localized text reaches the page.
+      const ipcMessage = (error, fallbackKey = "installerUnreachable") =>
+        safeSetupError(error, fallbackKey);
       // The test's usual failures in a few words; any other keeps the
       // check's own message, which says what to change.
       const BYOK_FAILURES = {
@@ -6618,13 +6659,11 @@
         BYOK_UPSTREAM_REJECTED: "byokRejected",
         LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
       };
-      // In detailed BYOK views (Test toast and List models status), keep
-      // upstream HTTP details verbatim while localizing local state-owner
-      // failures by their structured code.
+      // BYOK details use the same strict code allowlist as every other error.
       const byokDetailMessage = (answer) =>
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
-          : (answer?.message ?? "");
+          : safeSetupError(answer, "noAnswer");
       // Asks the main process to test or list an endpoint. The answer comes
       // back in the state the command returns; nothing else waits for it.
       const byokAsk = async (command, field) => {
@@ -7464,10 +7503,12 @@
           return false;
         }
       };
-      const byokFailureMessage = (answer) =>
-        BYOK_FAILURES[answer?.code]
-          ? t(BYOK_FAILURES[answer.code])
-          : answer?.message || t("noAnswer");
+      const byokFailureMessage = (answer) => {
+        const code = answer?.code;
+        return code && Object.prototype.hasOwnProperty.call(BYOK_FAILURES, code)
+          ? t(BYOK_FAILURES[code])
+          : safeSetupError(answer, "noAnswer");
+      };
       const byokFailureField = (answer) =>
         answer?.code === "BYOK_AUTH_FAILED"
           ? "key"
@@ -8366,9 +8407,9 @@
           signInCopied === "url" ? "copied" : "copyLink",
         );
         $("runtime-signin-error").textContent = failed
-          ? SIGN_IN_REASONS[sign.reason]
+          ? Object.prototype.hasOwnProperty.call(SIGN_IN_REASONS, sign.reason)
             ? t(SIGN_IN_REASONS[sign.reason])
-            : sign.message || t("signInFailed")
+            : safeSetupError(sign, "signInFailed")
           : signInError;
         $("runtime-signin-idle").hidden = running;
         $("runtime-signin-start").hidden = pi;
@@ -9210,14 +9251,37 @@
       let profileAvatarImage = "";
       let profileAvatarError = "";
       let profileAvatarProcessing = false;
+      const PROFILE_AVATAR_ERROR_KEY = Symbol("profileAvatarErrorKey");
+      const PROFILE_AVATAR_ERROR_KEYS = new Set([
+        "profileAvatarTypeUnsupported",
+        "profileAvatarTooLarge",
+        "profileAvatarTooDetailed",
+      ]);
+      const createProfileAvatarValidationError = (key) => {
+        const error = new Error(key);
+        error[PROFILE_AVATAR_ERROR_KEY] = key;
+        return error;
+      };
+      const profileAvatarErrorMessage = (error) => {
+        const key =
+          error instanceof Error &&
+          Object.prototype.hasOwnProperty.call(error, PROFILE_AVATAR_ERROR_KEY)
+            ? error[PROFILE_AVATAR_ERROR_KEY]
+            : "";
+        return typeof key === "string" && PROFILE_AVATAR_ERROR_KEYS.has(key)
+          ? t(key)
+          : t("profileAvatarUnreadable");
+      };
 
       // Matches apps/web/src/features/settings/profile-image.ts prepareProfileImage(file, true).
       const prepareProfileAvatar = async (file) => {
         if (!ALLOWED_AVATAR_TYPES.has(file.type)) {
-          throw new Error(t("profileAvatarTypeUnsupported"));
+          throw createProfileAvatarValidationError(
+            "profileAvatarTypeUnsupported",
+          );
         }
         if (file.size > MAX_AVATAR_FILE_BYTES) {
-          throw new Error(t("profileAvatarTooLarge"));
+          throw createProfileAvatarValidationError("profileAvatarTooLarge");
         }
         let bitmap;
         try {
@@ -9253,7 +9317,7 @@
             const image = canvas.toDataURL("image/jpeg", quality);
             if (image.length <= MAX_AVATAR_DATA_URL_LENGTH) return image;
           }
-          throw new Error(t("profileAvatarTooDetailed"));
+          throw createProfileAvatarValidationError("profileAvatarTooDetailed");
         } finally {
           bitmap.close?.();
         }
@@ -9540,8 +9604,8 @@
           location.freeBytes != null &&
           neededBytes > 0 &&
           location.freeBytes < neededBytes;
-        const locationErrorText = (detail, fallback) => {
-          if (!detail) return fallback ?? "";
+        const locationErrorText = (detail) => {
+          if (!detail) return "";
           if (detail.code === "not_local") return t("locationNotLocal");
           if (detail.code === "not_found") return t("locationNotFound");
           if (detail.code === "not_writable") return t("locationNotWritable");
@@ -9551,10 +9615,11 @@
               free: String(detail.freeGb),
             });
           }
-          return fallback ?? "";
+          return "";
         };
         const locationWarning =
-          locationErrorText(location.errorDetail, location.error) ||
+          locationErrorText(location.errorDetail) ||
+          (location.error ? t("locationNotWritable") : "") ||
           (spaceLow
             ? t("locationSpaceLow", {
                 needed: String(Math.ceil(neededBytes / GB)),
@@ -9803,11 +9868,14 @@
                 : signing
                   ? t("rtSigningIn")
                   : row.failed === "install"
-                    ? row.message || t("rtConnectFailed")
+                    ? safeSetupError(row, "rtConnectFailed")
                     : row.failed === "signin"
-                      ? SIGN_IN_REASONS[row.reason]
+                      ? Object.prototype.hasOwnProperty.call(
+                          SIGN_IN_REASONS,
+                          row.reason,
+                        )
                         ? t(SIGN_IN_REASONS[row.reason])
-                        : row.message || t("signInFailed")
+                        : safeSetupError(row, "signInFailed")
                       : done
                         ? t("rtConnected")
                         : t("rtInstalledNotSignedIn");
@@ -10035,7 +10103,7 @@
         const savedKey = saved && JSON.stringify(saved);
         if (saved && savedKey !== shownDiagnostics)
           $("diagnostics-note").textContent = saved.error
-            ? saved.error
+            ? safeSetupError(saved.error, "installerUnreachable")
             : t("savedDiagnostics", { file: saved.file });
         shownDiagnostics = savedKey;
         $("installing-actions").hidden = !failed;
@@ -10227,7 +10295,17 @@
             Math.min(100, (send.sent / Math.max(1, send.total)) * 100) + "%";
         $("send-report").hidden = phase !== "sent";
         $("send-report-id").textContent = phase === "sent" ? send.reportId : "";
-        $("send-error").textContent = phase === "failed" ? send.error : "";
+        const sendCode = extractSetupErrorCode(send);
+        const sendError =
+          phase === "failed" &&
+          sendCode &&
+          Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, sendCode)
+            ? safeSetupError(send, "sendFailed")
+            : "";
+        $("send-error").textContent =
+          sendError === t("sendFailed") || sendCode === "INTERNAL_ERROR"
+            ? ""
+            : sendError;
         const primary = {
           confirm: "send",
           sent: copiedReport === send.reportId ? "copied" : "copyReportId",
@@ -10625,10 +10703,7 @@
         try {
           profileAvatarImage = await prepareProfileAvatar(file);
         } catch (error) {
-          profileAvatarError =
-            error instanceof Error && error.message
-              ? error.message
-              : t("profileAvatarUnreadable");
+          profileAvatarError = profileAvatarErrorMessage(error);
         } finally {
           profileAvatarProcessing = false;
           render();
@@ -10934,6 +11009,15 @@
           render();
       });
       setup.onState((next) => {
+        if (
+          !next ||
+          typeof next !== "object" ||
+          Array.isArray(next) ||
+          !next.localServer ||
+          typeof next.localServer !== "object" ||
+          Array.isArray(next.localServer)
+        )
+          return;
         const signedInNow = next.signedIn && !state?.signedIn;
         const localReady =
           next.localServer.phase === "ready" &&
@@ -10945,6 +11029,15 @@
         else render();
       });
       setup.getState().then((initial) => {
+        if (
+          !initial ||
+          typeof initial !== "object" ||
+          Array.isArray(initial) ||
+          !initial.localServer ||
+          typeof initial.localServer !== "object" ||
+          Array.isArray(initial.localServer)
+        )
+          return;
         state = initial;
         const phase = initial.localServer.phase;
         show(

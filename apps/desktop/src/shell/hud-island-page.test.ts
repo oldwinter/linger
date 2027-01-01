@@ -372,7 +372,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     const closeBtn = document.getElementById(
       "drop-close-btn",
     ) as HTMLButtonElement;
-    expect(status?.textContent).toBe("Files must be 20 MB or smaller.");
+    expect(status?.textContent).toBe("Couldn't hand off files. Try again.");
     expect(status?.dataset.tone).toBe("error");
     expect(closeBtn.hidden).toBe(false);
     expect(closeBtn.disabled).toBe(false);
@@ -1071,7 +1071,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "Agent ready — Return to desk",
     );
     expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
-      "Builder finished tests",
+      "An Agent needs your input",
     );
 
     document.getElementById("radio-recall-return-btn")!.click();
@@ -1317,4 +1317,100 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     // Null snapshot push is safely ignored without throwing.
     expect(() => hud.pushState(null as unknown as HudSnapshot)).not.toThrow();
   });
+});
+
+describe("#3600 HUD error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "falls back for prototype recall reasons and IPC error payloads (%s)",
+    async (language) => {
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          worldRadio: {
+            enabled: true,
+            playing: false,
+            breakMode: {
+              active: true,
+              recalled: true,
+              recallReason: "toString",
+            },
+          },
+        } as unknown as Partial<HudSnapshot>),
+        decideResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDecisionResult,
+        handoffResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDropHandoffResult,
+      });
+      await Promise.resolve();
+      expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+        language === "zh-CN"
+          ? zhCN.hudIsland.radioRecallReasonNeedsYou
+          : "An Agent needs your input",
+      );
+      expect(
+        document.getElementById("radio-recall-reason")?.textContent,
+      ).not.toContain("toString");
+
+      hud.pushState(
+        defaultSnapshot({
+          state: "needs_you",
+          needsYouItems: [
+            {
+              decisionId: "d1",
+              expectedVersion: 1,
+              roomId: "room-am",
+              roomName: "Another Me",
+              requesterName: "Another Me",
+              title: "Review this",
+              riskTier: "low",
+              canInlineApprove: true,
+              kind: "approval",
+              requiresSecondStepConfirm: false,
+            },
+          ],
+        }),
+      );
+      expect(() =>
+        (
+          document.getElementById("ny-approve-btn") as HTMLButtonElement
+        ).click(),
+      ).not.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("ny-status")?.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+
+      const drop = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({ state: "drop_hungry" }),
+        handoffResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDropHandoffResult,
+      });
+      const event = new Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { dataTransfer: { files: File[] } };
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [new File(["x"], "demo.txt")] },
+      });
+      document.dispatchEvent(event);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("drop-status")?.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+      expect(drop.handoffFiles).toHaveBeenCalled();
+    },
+  );
 });

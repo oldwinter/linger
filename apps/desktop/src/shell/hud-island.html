@@ -2837,6 +2837,44 @@
         break_timer_complete: "radioRecallReasonBreakTimerComplete",
       };
 
+      const HUD_ERROR_CODE_KEYS = {
+        DECISION_CONFLICT: "decisionConflict",
+        NOT_CONNECTED: "notConnected",
+        NOT_SIGNED_IN: "notSignedIn",
+        SESSION_ENDED: "sessionEnded",
+        DROP_TOO_LARGE: "dropTooLarge",
+        DROP_TOO_MANY: "dropTooMany",
+        DROP_UNSAFE_PATH: "dropUnsafePath",
+      };
+
+      const extractHudErrorCode = (value, seen = new Set()) => {
+        if (typeof value === "string") {
+          const code = value.trim();
+          return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+        }
+        if (value == null || typeof value !== "object" || Array.isArray(value))
+          return "";
+        if (seen.has(value)) return "";
+        seen.add(value);
+        for (const key of ["code", "errorCode"]) {
+          const code = extractHudErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        for (const key of ["error", "detail", "reason", "message"]) {
+          const code = extractHudErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        return "";
+      };
+
+      const safeHudError = (result, fallbackKey) => {
+        const code = extractHudErrorCode(result);
+        return code &&
+          Object.prototype.hasOwnProperty.call(HUD_ERROR_CODE_KEYS, code)
+          ? t(HUD_ERROR_CODE_KEYS[code])
+          : t(fallbackKey);
+      };
+
       const RADIO_WEATHER_WORD_KEYS = {
         clear: "radioWeatherClear",
         cloudy: "radioWeatherCloudy",
@@ -2850,8 +2888,13 @@
       const formatRadioRecallReason = (raw) => {
         const trimmed = typeof raw === "string" ? raw.trim() : "";
         if (!trimmed) return "";
-        const key = RADIO_RECALL_REASON_KEYS[trimmed];
-        return key ? t(key) : trimmed;
+        const key = Object.prototype.hasOwnProperty.call(
+          RADIO_RECALL_REASON_KEYS,
+          trimmed,
+        )
+          ? RADIO_RECALL_REASON_KEYS[trimmed]
+          : "";
+        return key ? t(key) : t("radioRecallReasonNeedsYou");
       };
 
       const formatRadioWeatherLabel = (raw) => {
@@ -3787,7 +3830,7 @@
             }, DECISION_CONFIRM_MS);
             return;
           }
-          setDecisionFeedback(result?.message || t("decisionFailed"), "error");
+          setDecisionFeedback(safeHudError(result, "decisionFailed"), "error");
         } catch {
           setDecisionFeedback(t("decisionFailed"), "error");
         } finally {
@@ -3832,7 +3875,7 @@
             }, DROP_CONFIRM_MS);
             return;
           }
-          setDropFeedback(result?.message || t("dropFailed"), "error");
+          setDropFeedback(safeHudError(result, "dropFailed"), "error");
           armDropErrorCollapse();
         } catch {
           setDropFeedback(t("dropFailed"), "error");

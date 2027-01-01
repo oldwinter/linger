@@ -7,23 +7,43 @@ script in front of the page's own, with the messages in a JSON block. -->
   // A message's text in the language it resolved to, its plural form picked
   // by `count`.
   const pickMessage = (name, values) => {
-    const [language, source] = MESSAGES.messages[name] ?? ["en", name];
+    const hasMessage = Object.prototype.hasOwnProperty.call(
+      MESSAGES.messages,
+      name,
+    );
+    const entry = hasMessage ? MESSAGES.messages[name] : ["en", name];
+    const language =
+      Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : "en";
+    const source = Array.isArray(entry) ? entry[1] : "";
     const text =
       typeof source === "string"
         ? source
-        : (source[new Intl.PluralRules(language).select(values.count)] ??
-          source.other);
-    return { language, text };
+        : source && typeof source === "object"
+          ? (() => {
+              const plural = new Intl.PluralRules(language).select(
+                values.count,
+              );
+              return Object.prototype.hasOwnProperty.call(source, plural)
+                ? source[plural]
+                : Object.prototype.hasOwnProperty.call(source, "other")
+                  ? source.other
+                  : "";
+            })()
+          : "";
+    return { language, text: typeof text === "string" ? text : "" };
   };
   // Fills each {name}; numbers are grouped the way the language writes them.
   const fillMessage = ({ language, text }, values) =>
-    text.replace(/\{(\w+)\}/gu, (placeholder, key) => {
-      const value = values[key];
-      if (value === undefined) return placeholder;
-      return typeof value === "number"
-        ? new Intl.NumberFormat(language).format(value)
-        : value;
-    });
+    (typeof text === "string" ? text : "").replace(
+      /\{(\w+)\}/gu,
+      (placeholder, key) => {
+        const value = values[key];
+        if (value === undefined) return placeholder;
+        return typeof value === "number"
+          ? new Intl.NumberFormat(language).format(value)
+          : value;
+      },
+    );
   const t = (name, values = {}) =>
     fillMessage(pickMessage(name, values), values);
   // The message as nodes, each <name>…</name> span as <span class="name"> so

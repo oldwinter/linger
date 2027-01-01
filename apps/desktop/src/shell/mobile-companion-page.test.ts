@@ -1092,3 +1092,87 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     },
   );
 });
+
+describe("#3600 malformed mobile companion state contract", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "keeps rendering and controls usable for malformed state pushes (%s)",
+    async (language) => {
+      const consoleErrors: unknown[] = [];
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation((...args: unknown[]) => consoleErrors.push(args));
+      const mounted = await mountPage({ language });
+      const malformed = [
+        null,
+        [null],
+        { bad: true },
+        { config: null, devices: [] },
+        { ...makeState(), devices: [null] },
+      ];
+      for (const next of malformed) {
+        expect(() =>
+          mounted.pushState(next as unknown as MobileCompanionState),
+        ).not.toThrow();
+      }
+      const refresh = document.getElementById(
+        "refresh-btn",
+      ) as HTMLButtonElement;
+      expect(() => refresh.click()).not.toThrow();
+      await flushMicrotasks();
+      expect(
+        document.getElementById("toggle-enabled")?.hasAttribute("disabled"),
+      ).toBe(false);
+      expect(consoleErrors).toHaveLength(0);
+      consoleError.mockRestore();
+    },
+  );
+});
+
+describe("#3600 mobile EADDRINUSE port validation", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects path-bearing ports and preserves numeric port-in-use copy (%s)",
+    async (language) => {
+      const malicious = {
+        code: "EADDRINUSE",
+        port: "ENOENT: open '/run/mock-host/daemon.sock' at ipc.js:142",
+      };
+      const mounted = await mountPage({
+        language,
+        initialState: makeState({
+          running: false,
+          error: malicious as unknown as MobileCompanionState["error"],
+        }),
+      });
+      const banner = document.getElementById("error-banner")!;
+      const live = document.getElementById("live-status")!;
+      expect(`${banner.textContent} ${live.textContent}`).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|ipc\.js/,
+      );
+      expect(banner.textContent).toBe(
+        language === "zh-CN"
+          ? "\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002"
+          : "Action failed. Please try again.",
+      );
+      mounted.pushState(
+        makeState({
+          running: false,
+          error: {
+            code: "EADDRINUSE",
+            port: 48210,
+          } as unknown as MobileCompanionState["error"],
+        }),
+      );
+      expect(banner.textContent).toContain("48210");
+      mounted.pushState(
+        makeState({
+          running: false,
+          error: {
+            code: "EADDRINUSE",
+            port: "48210",
+          } as unknown as MobileCompanionState["error"],
+        }),
+      );
+      expect(banner.textContent).toContain("48210");
+    },
+  );
+});
