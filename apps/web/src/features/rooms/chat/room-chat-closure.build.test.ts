@@ -100,6 +100,8 @@ describe("room-chat static import closure", () => {
       "/src/features/apps/connectors.messages.ts",
       "/src/features/developer-mode/developer-mode.messages.ts",
       "/src/features/rooms/side-chat/side-chat.messages.ts",
+      "/src/features/rooms/chat/long-reply-lingerx/",
+      "/src/features/rooms/chat/draft-recovery-lingerx/",
     ];
     const forbidden = staticModuleIds.filter((id) => {
       const normalized = id.split("\\").join("/");

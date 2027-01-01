@@ -44,16 +44,9 @@ import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
-import {
-  findEveryoneMentionMatches,
-  hasEveryoneMentionToken,
-} from "@/features/teamhub/everyone-mention";
+import { hasEveryoneMentionToken } from "@/features/teamhub/everyone-mention";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
-import {
-  documentReferenceKey,
-  findTeamHubMessageTokenMatches,
-  teamHubActorMentionTokens,
-} from "@/features/teamhub/teamhub-message-content";
+import { documentReferenceKey } from "@/features/teamhub/teamhub-message-content";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
@@ -61,8 +54,9 @@ import type {
   RoomComposerDocumentContext,
   RoomComposerDocumentReference,
   RoomDraftScope,
-  VoiceDocumentSelection,
 } from "../room-drafts";
+import type { MessageComposerDraft } from "./message-composer-types";
+export type { MessageComposerDraft } from "./message-composer-types";
 import type { ComposerAttachment } from "./composer-attachment-drafts";
 import { ComposerAttachButton } from "./composer-attach-button";
 import { ComposerDeliveryControls } from "./composer-delivery-controls";
@@ -85,10 +79,13 @@ import {
   LazyAtRearviewList as AtRearviewList,
   LazyComposerResizeHandle as ComposerResizeHandle,
   LazyComposerSlashMenu as ComposerSlashMenu,
+  LazyDraftRecoveryStrip,
   LazyImageAttachmentDialog,
   LazyRearviewComposerChips as RearviewComposerChips,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
+import { findComposerReferenceMatches } from "./composer-reference-matches";
+import { useComposerDraftRecovery } from "./draft-recovery-lingerx/use-composer-draft-recovery";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
@@ -102,7 +99,6 @@ import {
 } from "./composer-agent-peek";
 import { buildMentionTokenMap } from "./message-mentions";
 import {
-  composerSkillHighlights,
   findMessageSkillQuery,
   type ComposerSlashCommand,
   type MessageDocumentOption,
@@ -113,7 +109,6 @@ import { useComposerAttachments } from "./use-composer-attachments";
 import type { DraftDocumentIssue } from "./use-composer-document-options";
 import { useComposerDocumentPaste } from "./use-composer-document-paste";
 import {
-  findDocumentOption,
   TEAMHUB_MESSAGE_MAX_LENGTH,
   useComposerDraft,
 } from "./use-composer-draft";
@@ -182,16 +177,6 @@ export function showsNoAgentMentionHint(input: {
     !input.mentions.some((mention) => mention.kind === "agent") &&
     !(input.everyoneMentionEnabled && hasEveryoneMentionToken(input.body))
   );
-}
-
-export interface MessageComposerDraft {
-  voiceMaterials?: VoiceDocumentSelection[];
-  documentContexts: RoomComposerDocumentContext[];
-  body: string;
-  documentReferences: RoomComposerDocumentReference[];
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  skillReferences: TeamHubMessageSkillReference[];
 }
 
 export interface MessageComposerHandle {
@@ -444,6 +429,11 @@ function useMessageComposer(
   ref: ForwardedRef<MessageComposerHandle>,
 ) {
   const t = useT();
+  const recovery = useComposerDraftRecovery(
+    historyScope,
+    initialValue,
+    onDraftStateChange,
+  );
   const mentionQualifiers = useMemo(() => {
     if (!mentionComputerIdentities?.size && !mentionComputerLabels?.size) {
       return undefined;
@@ -496,7 +486,9 @@ function useMessageComposer(
     initialSkillReferences,
     initialValue,
     mentionOptions,
-    onDraftStateChange,
+    onCaptureDiscardedDraft: recovery.onCaptureDiscardedDraft,
+    onDraftStateChange: recovery.onDraftStateChange,
+    onUserTypedNonEmpty: recovery.onUserTypedNonEmpty,
     roomMemberIds,
     skillOptions,
     voice,
@@ -680,6 +672,7 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      recovery.onDidSend();
       promptOptimize.resetAfterSend();
       setFocusSheetState(null);
       restoreFocusAfterSendRef.current = true;
@@ -872,18 +865,23 @@ function useMessageComposer(
     [draft.highlightContentRef, draft.textareaRef],
   );
   const resize = useComposerResizeViewport(resizeEnabled, draft.textareaRef);
-  useComposerTextarea({
+  const clearRestoredDraft = useComposerTextarea({
     blockQuote,
     submitDraft: sending.send,
     attachments,
     customHeight: resize.customHeight,
     draft,
     insertion,
+    onCaptureDiscardedDraft: recovery.onCaptureDiscardedDraft,
     picker,
     quoteReply,
     ref,
     voiceModeEntered: voice.voiceMode.entered,
   });
+  const recoveryNotice =
+    voice.voiceMode.entered || submitLabel
+      ? null
+      : recovery.noticeFor(draft.body);
   const voiceTurn = useComposerVoiceTurn({
     agentWorking,
     disabled,
@@ -921,6 +919,10 @@ function useMessageComposer(
     handleFocusSheetTextareaElement,
     openFocusSheet,
     promptOptimize,
+    clearRestoredDraft,
+    dismissRecoveryNotice: () => recovery.dismiss(recoveryNotice),
+    recoveryNotice,
+    restoreDiscardedDraft: () => recovery.restoreDiscardedDraft(draft),
     resize,
     resizeEnabled,
     syncHighlightScroll,
@@ -1107,6 +1109,17 @@ function MessageComposerView({
         slashSectionLabel={slashSectionLabel}
       />
       {!voiceMode.entered ? composerHeaderAddon : null}
+      {controller.recoveryNotice !== null ? (
+        <Suspense fallback={null}>
+          <LazyDraftRecoveryStrip
+            body={body}
+            notice={controller.recoveryNotice}
+            onClearRestored={controller.clearRestoredDraft}
+            onDismiss={controller.dismissRecoveryNotice}
+            onUndoDiscard={controller.restoreDiscardedDraft}
+          />
+        </Suspense>
+      ) : null}
 
       <div
         className="message-composer-box relative"
@@ -1939,13 +1952,6 @@ function DocumentContextChips({
   );
 }
 
-type ComposerReferenceMatch = { start: number; end: number; token: string } & (
-  | { kind: "everyone" }
-  | { kind: "actor"; actor: TeamHubActorRef }
-  | { kind: "document"; document: MessageDocumentOption }
-  | { kind: "skill"; skill: MessageSkillOption }
-);
-
 interface ComposerComposition {
   start: number;
   end: number;
@@ -2107,98 +2113,6 @@ function ComposerHighlight({
       </div>
     </div>
   );
-}
-
-function findComposerReferenceMatches(
-  body: string,
-  mentions: TeamHubActorRef[],
-  mentionTokens: Readonly<Record<string, string>> | undefined,
-  documentReferences: RoomComposerDocumentReference[],
-  documentOptions: MessageDocumentOption[],
-  skillReferences: TeamHubMessageSkillReference[],
-  skillOptions: MessageSkillOption[],
-  directAgent?: TeamHubActorRef,
-  everyoneMentionEnabled = false,
-) {
-  const hasLocalSkillOptions = skillOptions.some(
-    (option) => option.structured === false,
-  );
-  const everyoneMatches = everyoneMentionEnabled
-    ? findEveryoneMentionMatches(body)
-    : [];
-  if (
-    mentions.length === 0 &&
-    documentReferences.length === 0 &&
-    skillReferences.length === 0 &&
-    !(directAgent?.kind === "agent" && hasLocalSkillOptions) &&
-    everyoneMatches.length === 0
-  ) {
-    return [];
-  }
-  const actorsByToken = new Map(
-    mentions.flatMap((actor) =>
-      teamHubActorMentionTokens(actor, mentionTokens).map(
-        (token) => [token, actor] as const,
-      ),
-    ),
-  );
-  const documentsByOccurrence = new Map<string, MessageDocumentOption>();
-  for (const reference of documentReferences) {
-    const document = findDocumentOption(reference, documentOptions);
-    if (document)
-      documentsByOccurrence.set(documentReferenceKey(reference), document);
-  }
-  const { skillsByTargetAndToken, localSkillTokens } = composerSkillHighlights(
-    skillReferences,
-    skillOptions,
-  );
-  const matches: ComposerReferenceMatch[] = [];
-  let activeAgentId: string | null =
-    directAgent?.kind === "agent" ? directAgent.id : null;
-  const tokens = new Set([
-    ...actorsByToken.keys(),
-    ...documentReferences.map((ref) => ref.token),
-    ...skillReferences.map((reference) => reference.token),
-    ...localSkillTokens,
-  ]);
-  for (const match of findTeamHubMessageTokenMatches(body, tokens)) {
-    const position = {
-      start: match.index,
-      end: match.index + match.token.length,
-      token: match.token,
-    };
-    const actor = actorsByToken.get(match.token);
-    if (actor) {
-      activeAgentId = actor.kind === "agent" ? actor.id : null;
-      matches.push({ ...position, kind: "actor", actor });
-      continue;
-    }
-    const skill = activeAgentId
-      ? skillsByTargetAndToken.get(`${activeAgentId}\u0000${match.token}`)
-      : undefined;
-    if (skill) {
-      matches.push({ ...position, kind: "skill", skill });
-      continue;
-    }
-    const document = documentsByOccurrence.get(documentReferenceKey(match));
-    if (document) {
-      matches.push({ ...position, kind: "document", document });
-    }
-  }
-  if (everyoneMatches.length > 0) {
-    for (const everyoneMatch of everyoneMatches) {
-      const overlaps = matches.some(
-        (existing) =>
-          everyoneMatch.start < existing.end &&
-          everyoneMatch.end > existing.start,
-      );
-      if (!overlaps) {
-        matches.push({ ...everyoneMatch, kind: "everyone" });
-      }
-    }
-    matches.sort((first, second) => first.start - second.start);
-  }
-  return matches;
 }
 
 function SkillReferenceToken({

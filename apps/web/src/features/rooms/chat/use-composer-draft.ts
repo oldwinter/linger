@@ -10,8 +10,12 @@ import type {
   RoomComposerDocumentContext,
   RoomComposerDocumentReference,
 } from "../room-drafts";
+import {
+  DISCARDED_DRAFT_MIN_CHARS,
+  type DiscardedDraftPayload,
+} from "./draft-recovery-lingerx/draft-recovery-store";
 import { composerMessages } from "./composer.messages";
-import type { MessageComposerDraft } from "./message-composer";
+import type { MessageComposerDraft } from "./message-composer-types";
 import {
   activeDocumentReferences,
   editDocumentReferences,
@@ -44,7 +48,9 @@ export interface ComposerDraftInput {
   initialSkillReferences: TeamHubMessageSkillReference[];
   initialValue: string;
   mentionOptions: TeamHubActorRef[];
+  onCaptureDiscardedDraft?: (payload: DiscardedDraftPayload) => void;
   onDraftStateChange?: (draft: MessageComposerDraft) => void;
+  onUserTypedNonEmpty?: () => void;
   /** Members of the room. When one of them leaves, their mention leaves the draft. */
   roomMemberIds?: ReadonlySet<string>;
   skillOptions: MessageSkillOption[];
@@ -69,7 +75,9 @@ export function useComposerDraft({
   initialSkillReferences,
   initialValue,
   mentionOptions,
+  onCaptureDiscardedDraft,
   onDraftStateChange,
+  onUserTypedNonEmpty,
   roomMemberIds,
   skillOptions,
   voice: { voiceMaterials, voiceMode, voicePrefixRef },
@@ -165,12 +173,28 @@ export function useComposerDraft({
     references: RoomComposerDocumentReference[];
   } | null>(null);
   function editBody(value: string, caret: number, inputType?: string) {
+    const previousBody = bodyRef.current;
     const previous = selectedDocumentsRef.current;
     const undo = undoDocuments.current;
     const next =
       inputType === "historyUndo" && undo?.body === value
         ? undo.references
         : editDocumentReferences(body, value, caret, previous);
+    if (
+      value.trim().length === 0 &&
+      previousBody.trim().length >= DISCARDED_DRAFT_MIN_CHARS
+    ) {
+      onCaptureDiscardedDraft?.({
+        body: previousBody,
+        documentContexts: [...documentContexts],
+        documentReferences: [...previous],
+        mentions: [...selectedMentionsRef.current],
+        mentionTokens: { ...selectedMentionTokensRef.current },
+        skillReferences: [...selectedSkillsRef.current],
+      });
+    } else if (value.trim().length > 0) {
+      onUserTypedNonEmpty?.();
+    }
     selectedDocumentsRef.current = next;
     updateBody(value);
     if (next.length < previous.length)
