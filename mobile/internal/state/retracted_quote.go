@@ -690,7 +690,7 @@ func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string)
 			TargetComputerID: strings.TrimSpace(rec.TargetComputerID),
 		}
 		text := rec.Text
-		if tombstones := s.retractedSetForRoomLocked(rid); len(tombstones) > 0 {
+		if tombstones := s.draftScrubSetForRoomLocked(rid); len(tombstones) > 0 {
 			text, meta, _, _ = CleanDraftForRetracted(text, meta, tombstones)
 		}
 		if text != "" {

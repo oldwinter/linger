@@ -774,6 +774,7 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.mu.Unlock()
 	if locked && lockScope != "" {
 		s.snapshotAndSyncPendingCacheScrubsFile(lockScope)
+		s.invalidateSidecarLoadedScopesIfLocked(lockScope)
 	}
 	if !locked && unlockCache != nil {
 		_, _ = s.reconcilePendingCacheScrubsOnMount(s.closeContext(), unlockSession, unlockCache)

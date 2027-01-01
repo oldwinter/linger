@@ -337,6 +337,11 @@ func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, sess
 		reconciled bool
 	)
 	for _, job := range jobs {
+		s.mu.Lock()
+		if s.scrubPendingJobLiveRoomStateLocked(scope, tenantID, cs, gen, job.roomID, job.ids) {
+			reconciled = true
+		}
+		s.mu.Unlock()
 		roomSurviving, err := cs.ScrubRetractedRoomDataWithoutEmbedding(scrubCtx, job.roomID, job.liveIDs, job.room)
 		if err != nil {
 			if firstErr == nil {
@@ -373,6 +378,9 @@ func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, sess
 		}
 		s.mu.Lock()
 		if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+			if s.scrubPendingJobLiveRoomStateLocked(scope, tenantID, cs, gen, job.roomID, job.ids) {
+				reconciled = true
+			}
 			if cur := s.pendingCacheScrubs[job.roomID]; cur != nil {
 				for _, id := range job.ids {
 					delete(cur, id)

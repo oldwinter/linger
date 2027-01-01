@@ -665,7 +665,7 @@ func (s *AppStore) scrubLiveRoomStateForPendingIDsLocked(roomID string, ids []st
 	curMeta := s.roomDraftMeta[roomID]
 	if curDraft != "" || curMeta.ReplyToID != "" || len(curMeta.InlineQuotes) > 0 || curMeta.TargetComputerID != "" {
 		nextDraft, nextMeta, bodyCh, replyCh := CleanDraftForRetracted(curDraft, curMeta, allWithdrawn)
-		if bodyCh || replyCh {
+		if bodyCh || replyCh || nextDraft != curDraft || nextMeta.ReplyToID != curMeta.ReplyToID || len(nextMeta.InlineQuotes) != len(curMeta.InlineQuotes) {
 			if nextDraft == "" {
 				delete(s.roomDrafts, roomID)
 			} else {
@@ -694,7 +694,7 @@ func (s *AppStore) scrubLiveRoomStateForPendingIDsLocked(roomID string, ids []st
 				continue
 			}
 			scrubbed := scrubMessageQuoteRefs(m, allWithdrawn)
-			if len(scrubbed.ContextMessages) != len(m.ContextMessages) || scrubbed.RawMessage != m.RawMessage {
+			if messageQuoteRefChanged(m, scrubbed) {
 				changed = true
 			}
 			kept = append(kept, scrubbed)
@@ -708,7 +708,11 @@ func (s *AppStore) scrubLiveRoomStateForPendingIDsLocked(roomID string, ids []st
 				changed = true
 				continue
 			}
-			keptPins = append(keptPins, scrubMessageQuoteRefs(p, allWithdrawn))
+			scrubbed := scrubMessageQuoteRefs(p, allWithdrawn)
+			if messageQuoteRefChanged(p, scrubbed) {
+				changed = true
+			}
+			keptPins = append(keptPins, scrubbed)
 		}
 		s.roomPins[roomID] = keptPins
 	}
@@ -768,6 +772,8 @@ func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session 
 					ramChanged = true
 				}
 			}
+		} else {
+			delete(s.pendingScrubsLoadedScopes, session.Scope)
 		}
 		if metaErr == nil {
 			if s.pendingMetaLoadedScopes == nil {
@@ -789,6 +795,8 @@ func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session 
 			for id, att := range diskMeta.OutboxMinAttempts {
 				s.recordOutboxLaggingMinAttemptsLocked(id, att)
 			}
+		} else {
+			delete(s.pendingMetaLoadedScopes, session.Scope)
 		}
 		for id := range s.exhaustedOutboxItems {
 			exhaustedToAck = append(exhaustedToAck, id)

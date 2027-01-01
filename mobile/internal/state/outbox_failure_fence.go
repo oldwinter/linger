@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 )
 
@@ -604,4 +605,87 @@ func (s *AppStore) recordOutboxItemFailure(
 		s.snapshotAndSyncPendingCacheScrubsFile(scope)
 	}
 	return continueNext, retErr
+}
+
+func messageQuoteRefChanged(before, after api.Message) bool {
+	beforeReply := before.ReplyToMessageID != nil && strings.TrimSpace(*before.ReplyToMessageID) != ""
+	afterReply := after.ReplyToMessageID != nil && strings.TrimSpace(*after.ReplyToMessageID) != ""
+	if beforeReply != afterReply {
+		return true
+	}
+	if beforeReply && strings.TrimSpace(*before.ReplyToMessageID) != strings.TrimSpace(*after.ReplyToMessageID) {
+		return true
+	}
+	return len(before.ContextMessages) != len(after.ContextMessages) || before.RawMessage != after.RawMessage
+}
+
+// draftScrubSetForRoomLocked unions confirmed/inferred tombstones with pending
+// and in-flight scrub IDs (including inferred-only IDs) for draft scrubbing
+// without ever promoting inferred IDs into confirmed s.retractedMessages.
+func (s *AppStore) draftScrubSetForRoomLocked(roomID string) map[string]bool {
+	out := s.retractedSetForRoomLocked(roomID)
+	if pend := s.pendingCacheScrubs[roomID]; len(pend) > 0 {
+		out = mergeRetractedSets(out, pend)
+	}
+	if inflight := s.inFlightCacheScrubs[roomID]; len(inflight) > 0 {
+		if out == nil {
+			out = make(map[string]bool, len(inflight))
+		}
+		for id, n := range inflight {
+			if n > 0 && id != "" {
+				out[id] = true
+			}
+		}
+	}
+	return out
+}
+
+// scrubPendingJobLiveRoomStateLocked scrubs live RAM drafts (and confirmed
+// messages/pins) for a pending scrub job while preserving the confirmed vs
+// inferred distinction. Caller holds s.mu.Lock().
+func (s *AppStore) scrubPendingJobLiveRoomStateLocked(
+	scope, tenantID string,
+	cs *cache.Store,
+	gen uint64,
+	roomID string,
+	ids []string,
+) bool {
+	if !s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) || roomID == "" || len(ids) == 0 {
+		return false
+	}
+	confSet := s.pendingCacheScrubConfirmed[roomID]
+	var confIDs, infIDs []string
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if confSet != nil && confSet[id] {
+			confIDs = append(confIDs, id)
+		} else {
+			infIDs = append(infIDs, id)
+		}
+	}
+	changed := false
+	if len(confIDs) > 0 && s.scrubLiveRoomStateForPendingIDsLocked(roomID, confIDs, true) {
+		changed = true
+	}
+	if len(infIDs) > 0 && s.scrubLiveRoomStateForPendingIDsLocked(roomID, infIDs, false) {
+		changed = true
+	}
+	return changed
+}
+
+// invalidateSidecarLoadedScopesIfLocked clears cached sidecar readiness for
+// scope after locking so biometric unlock must re-validate both disk sidecars
+// and fail closed if either became unreadable, 0-byte, or malformed while locked.
+func (s *AppStore) invalidateSidecarLoadedScopesIfLocked(scope string) {
+	if strings.TrimSpace(scope) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.biometricLocked {
+		delete(s.pendingScrubsLoadedScopes, scope)
+		delete(s.pendingMetaLoadedScopes, scope)
+	}
+	s.mu.Unlock()
 }

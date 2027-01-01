@@ -2347,11 +2347,17 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	stats, statsErr := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
+
+	// Hold cacheWriteMu.RLock across SQLite draft read + RAM publish so a
+	// concurrent sidecar recovery scrub under cacheWriteMu.Lock can never be
+	// overwritten by a stale pre-scrub SQLite draft snapshot.
+	s.cacheWriteMu.RLock()
 	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
 
 	s.mu.Lock()
 	if s.cacheStore != cs || s.workspaceGen != session.Generation || s.biometricLocked || ctx.Err() != nil {
 		s.mu.Unlock()
+		s.cacheWriteMu.RUnlock()
 		return
 	}
 	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
@@ -2380,5 +2386,6 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	s.applyEdgeHandoffCountIfCurrentLocked(statsGuard, countEdgeHandoffs(handoffs, tenantID))
 	s.applyQuickAskCountIfCurrentLocked(statsGuard, countQuickAsks(quickAsks, tenantID))
 	s.mu.Unlock()
+	s.cacheWriteMu.RUnlock()
 	s.notify()
 }
