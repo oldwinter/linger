@@ -245,7 +245,7 @@ SELECT
             )
         ),
         'epoch'::timestamptz
-    ) AS effective_transcript_updated_at
+    )::timestamp with time zone AS effective_transcript_updated_at
 FROM memory_source.subject_recordings recording
 JOIN public.capture_sessions capture
   ON capture.id = recording.capture_id

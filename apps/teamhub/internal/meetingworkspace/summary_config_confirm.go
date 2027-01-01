@@ -51,16 +51,20 @@ func (s *Service) PrepareWebSummaryRegenerateOptions(
 	explicitLengthMode := strings.TrimSpace(lengthMode)
 	resolvedTemplateID := explicitTemplateID
 	resolvedLengthMode := explicitLengthMode
-	seriesID := strings.TrimSpace(calendarSeriesID)
-	if utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes {
+	explicitSeriesID := strings.TrimSpace(calendarSeriesID)
+	if utf8.RuneCountInString(explicitSeriesID) > MaxCalendarSeriesIDRunes {
 		return PreparedWebSummaryRegenerate{}, fmt.Errorf("%w: calendar_series_id exceeds max length", ErrInvalidInput)
 	}
+	effectiveSeriesID := explicitSeriesID
+	if effectiveSeriesID == "" && capture.CalendarSeriesID.Valid {
+		effectiveSeriesID = strings.TrimSpace(capture.CalendarSeriesID.String)
+	}
 
-	if seriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
+	if effectiveSeriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
 		seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,
-			CalendarSeriesID: seriesID,
+			CalendarSeriesID: effectiveSeriesID,
 		})
 		if sErr == nil {
 			if resolvedTemplateID == "" {
@@ -110,7 +114,7 @@ func (s *Service) PrepareWebSummaryRegenerateOptions(
 		LengthMode:              LengthMode(resolvedLengthMode),
 		ExplicitTemplateID:      canonicalExplicitTemplate,
 		ExplicitLengthMode:      explicitLengthMode,
-		CalendarSeriesID:        seriesID,
+		CalendarSeriesID:        explicitSeriesID,
 		CaptureSeriesVersion:    capture.CalendarSeriesVersion,
 		HasCaptureSeriesVersion: true,
 		MemoFused:               memoFused,
@@ -215,18 +219,17 @@ func (s *Service) ConfirmWebSummaryConfig(
 		}
 
 		seriesStale := false
-		if preparedSeriesID != "" {
-			if prepared.HasCaptureSeriesVersion && capState.CalendarSeriesVersion != prepared.CaptureSeriesVersion {
-				seriesStale = true
-			}
-			if acceptedAt != nil && !acceptedAt.IsZero() && capState.CalendarSeriesUpdatedAt.Valid && !acceptedAt.UTC().After(capState.CalendarSeriesUpdatedAt.Time.UTC()) {
-				seriesStale = true
-			}
+		if prepared.HasCaptureSeriesVersion && capState.CalendarSeriesVersion != prepared.CaptureSeriesVersion {
+			seriesStale = true
+		}
+		if preparedSeriesID != "" && acceptedAt != nil && !acceptedAt.IsZero() && capState.CalendarSeriesUpdatedAt.Valid && !acceptedAt.UTC().After(capState.CalendarSeriesUpdatedAt.Time.UTC()) {
+			seriesStale = true
 		}
 		confirmSeriesID := optionalText(preparedSeriesID)
 		if seriesStale {
 			// Preserve the capture's newer series assignment (including NULL if
-			// cleared) even on first confirm when no summary config row existed yet.
+			// cleared) even on first confirm when no summary config row existed yet
+			// or when the request omitted calendar_series_id.
 			confirmSeriesID = capState.CalendarSeriesID
 		}
 

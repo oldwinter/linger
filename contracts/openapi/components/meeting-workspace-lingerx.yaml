@@ -845,15 +845,15 @@ components:
           type: integer
           minimum: 3
           maximum: 5
-          default: 5
+          description: Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted).
         trigger_kind:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefTriggerKind"
         force_regenerate:
           type: boolean
-          default: false
+          description: Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted).
         local_only:
           type: boolean
-          default: false
+          description: Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted).
         output_language:
           type: string
           maxLength: 32

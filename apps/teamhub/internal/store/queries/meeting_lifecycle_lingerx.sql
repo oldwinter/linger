@@ -86,8 +86,8 @@ SELECT
     capture.base_timeline_duration_ms,
     capture.transcript_start_offset_ms,
     capture.transcript_end_offset_ms,
-    capture.quick_notes_state,
-    capture.quick_notes,
+    COALESCE(CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes_state END, '')::text AS quick_notes_state,
+    (CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes END)::jsonb AS quick_notes,
     capture.quick_notes_memo_fused,
     capture.audio_deleted_at,
     capture.audio_deletion_last_error,
@@ -629,8 +629,8 @@ SELECT
     room.name AS room_name,
     capture.created_by_actor_id,
     capture.calendar_series_id,
-    capture.quick_notes_state,
-    capture.quick_notes,
+    COALESCE(CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes_state END, '')::text AS quick_notes_state,
+    (CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes END)::jsonb AS quick_notes,
     capture.quick_notes_memo_fused,
     capture.created_at,
     capture.updated_at,
@@ -655,6 +655,11 @@ WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
   AND capture.calendar_series_id = sqlc.arg(calendar_series_id)::text
   AND capture.status = 'finalized'
   AND capture.hidden_at IS NULL
+  AND NOT capture.quick_notes_memo_fused
+  AND (
+      (NOT sqlc.arg(require_quick_notes_ready)::boolean AND NOT COALESCE(cfg.last_summary_memo_fused, false))
+      OR (capture.quick_notes_state = 'ready' AND capture.quick_notes IS NOT NULL)
+  )
   AND (sqlc.narg(exclude_meeting_id)::text IS NULL OR capture.id <> sqlc.narg(exclude_meeting_id)::text)
   AND NOT EXISTS (
       SELECT 1
@@ -795,19 +800,41 @@ WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
             )
       )
   )
+  AND (
+      sqlc.narg(cursor_created_at)::timestamptz IS NULL
+      OR (capture.created_at, capture.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::text)
+  )
 ORDER BY capture.created_at DESC, capture.id DESC
 LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: ListOwnerOpenTrackingItemsForMeetings :many
 -- Reads open personal action items (todos/questions) strictly scoped to the
--- requesting Human owner inside tenant_id.
-SELECT id, kind, content, due_at, due_text, source_ref, created_at
-FROM memory_index.tracking_items
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND status = 'open'
-  AND kind IN ('todo', 'question')
-ORDER BY created_at DESC, id DESC
+-- requesting Human owner inside tenant_id, matching ONLY the exact canonical
+-- recording path (`evidence/YYYY-MM-DD/sessions/recordings/<capture_id>.md`)
+-- BEFORE applying LIMIT so partial-ID lookalikes never match and unrelated
+-- recent open tasks cannot truncate older series action items.
+SELECT
+    ti.id,
+    ti.kind,
+    ti.content,
+    ti.due_at,
+    ti.due_text,
+    ti.source_ref,
+    (regexp_match(
+        btrim(ti.source_ref),
+        '^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$'
+    ))[1]::text AS matched_capture_id,
+    ti.created_at
+FROM memory_index.tracking_items ti
+WHERE ti.tenant_id = sqlc.arg(tenant_id)::text
+  AND ti.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND ti.status = 'open'
+  AND ti.kind IN ('todo', 'question')
+  AND (regexp_match(
+      btrim(ti.source_ref),
+      '^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$'
+  ))[1] = ANY(sqlc.arg(capture_session_ids)::text[])
+ORDER BY ti.created_at DESC, ti.id DESC
 LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: ListSeriesSpeakerBindingsForOwner :many
@@ -900,3 +927,57 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND request_hash = sqlc.arg(request_hash)::text
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
+
+-- name: GetPreBriefCommandReplay :one
+-- Reads a pre-brief idempotency record together with its reservation ownership
+-- token (stored in resource_id while state='reserved') and server-side staleness
+-- check so abandoned reservations can be recovered safely without racing active owners.
+SELECT
+    request_hash,
+    resource_id,
+    response_status,
+    response_body,
+    state,
+    created_at,
+    (created_at <= clock_timestamp() - make_interval(secs => sqlc.arg(stale_ttl_secs)::double precision))::boolean AS is_stale
+FROM public.command_replays
+WHERE scope = sqlc.arg(scope)::text
+  AND operation = sqlc.arg(operation)::text
+  AND key = sqlc.arg(key)::text;
+
+-- name: TakeOverStalePreBriefCommandReplay :execrows
+-- Atomically replaces an abandoned pre-brief reservation only when it is still
+-- reserved and matches the exact observed owner token and reservation timestamp.
+UPDATE public.command_replays
+SET resource_id = sqlc.arg(new_owner_token)::text,
+    created_at = clock_timestamp()
+WHERE scope = sqlc.arg(scope)::text
+  AND operation = sqlc.arg(operation)::text
+  AND key = sqlc.arg(key)::text
+  AND state = 'reserved'
+  AND resource_id IS NOT DISTINCT FROM sqlc.narg(expected_owner_token)::text
+  AND created_at = sqlc.arg(expected_created_at)::timestamptz;
+
+-- name: CompleteOwnedPreBriefCommandReplay :execrows
+-- Transitions a pre-brief reservation to completed ONLY if the caller still
+-- holds the exact reservation ownership token in resource_id.
+UPDATE public.command_replays
+SET resource_id = sqlc.arg(brief_id)::text,
+    response_status = sqlc.arg(response_status)::int,
+    response_body = sqlc.arg(response_body)::bytea,
+    state = 'completed'
+WHERE scope = sqlc.arg(scope)::text
+  AND operation = sqlc.arg(operation)::text
+  AND key = sqlc.arg(key)::text
+  AND state = 'reserved'
+  AND resource_id = sqlc.arg(owner_token)::text;
+
+-- name: DeleteOwnedReservedPreBriefCommandReplay :execrows
+-- Releases a pre-brief reservation ONLY if it is still reserved by owner_token,
+-- ensuring a late/aborted previous attempt can never delete a newer owner's lock.
+DELETE FROM public.command_replays
+WHERE scope = sqlc.arg(scope)::text
+  AND operation = sqlc.arg(operation)::text
+  AND key = sqlc.arg(key)::text
+  AND state = 'reserved'
+  AND resource_id = sqlc.arg(owner_token)::text;

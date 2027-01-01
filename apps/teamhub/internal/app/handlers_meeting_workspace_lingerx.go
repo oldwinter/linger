@@ -501,6 +501,11 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "MEETING_ARCHIVED", "Meeting is archived or hidden and cannot be modified")
 	case errors.Is(err, meetingworkspace.ErrIdempotencyConflict):
 		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency key was reused with different input")
+	case errors.Is(err, meetingworkspace.ErrIdempotencyInProgress):
+		c.Header("Retry-After", "2")
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "An identical pre-meeting brief request is currently in progress; retry shortly")
+	case errors.Is(err, meetingworkspace.ErrInvalidIdempotencyKey):
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key is invalid")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):

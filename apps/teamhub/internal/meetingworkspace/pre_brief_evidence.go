@@ -1,18 +1,23 @@
 package meetingworkspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -21,6 +26,10 @@ const (
 	MinPreBriefPriorMeetings = 3
 	// MaxPreBriefPriorMeetings is the maximum bounded lookback window for prior published summaries.
 	MaxPreBriefPriorMeetings = 5
+	// MaxPreBriefSeriesScanCaptures bounds total finalized captures scanned across
+	// pages when skipping empty/ineligible captures to fill maxPrior summaries.
+	MaxPreBriefSeriesScanCaptures = 50
+	preBriefSeriesScanPageSize    = 20
 	// MaxPreBriefAttendees bounds caller-supplied attendee names per pre-brief request.
 	MaxPreBriefAttendees = 50
 	// MaxPreBriefAttendeeContext bounds Personal Wiki attendee context cards returned.
@@ -32,10 +41,14 @@ const (
 	// MaxPreBriefSummaryExcerptRunes caps each prior published summary excerpt.
 	MaxPreBriefSummaryExcerptRunes = 2_400
 
-	idempotencyDetachedTimeout = 5 * time.Second
-	idempotencyInitialPollWait = 20 * time.Millisecond
-	idempotencyMaxPollWait     = 100 * time.Millisecond
+	idempotencyDetachedTimeout     = 5 * time.Second
+	idempotencyInitialPollWait     = 20 * time.Millisecond
+	idempotencyMaxPollWait         = 100 * time.Millisecond
+	defaultPreBriefIdemWaitTimeout = 5 * time.Second
+	defaultPreBriefIdemStaleTTL    = 60 * time.Second
 )
+
+var canonicalRecordingSourceRefPattern = regexp.MustCompile(`^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$`)
 
 // PreBriefPriorSummary is one sanitized published prior meeting summary used as
 // pre-brief source evidence.
@@ -83,60 +96,90 @@ func (s *Service) collectPublishedSeriesSummaries(
 	tenantID, ownerActorID, seriesID, excludeMeetingID string,
 	maxPrior int,
 ) ([]PreBriefPriorSummary, []string, []PreBriefActionItem, error) {
-	rows, err := s.queries.ListRecentPublishedSeriesCaptures(ctx, store.ListRecentPublishedSeriesCapturesParams{
-		OwnerActorID:     ownerActorID,
-		TenantID:         tenantID,
-		CalendarSeriesID: seriesID,
-		ExcludeMeetingID: optionalText(excludeMeetingID),
-		LimitRows:        int32(maxPrior),
-	})
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("list recent series captures: %w", err)
-	}
-
-	summaries := make([]PreBriefPriorSummary, 0, len(rows))
-	sourceIDs := make([]string, 0, len(rows))
+	summaries := make([]PreBriefPriorSummary, 0, maxPrior)
+	sourceIDs := make([]string, 0, maxPrior)
 	var parsedActions []PreBriefActionItem
 
-	for _, row := range rows {
-		sourceIDs = append(sourceIDs, row.ID)
-		title := ""
-		summaryMD := ""
+	var cursorCreatedAt pgtype.Timestamptz
+	cursorID := ""
+	scanned := 0
+	requireQuickNotesReady := s.loadMemorySummary == nil
 
-		// Strictly NEVER read meeting_memos or memo-fused summaries from any user
-		// so private memos can never leak into a pre-meeting brief.
-		if !row.LastSummaryMemoFused && !row.QuickNotesMemoFused && s.loadMemorySummary != nil {
-			if loadedTitle, loadedSummary, loadErr := s.loadMemorySummary(ctx, tenantID, ownerActorID, row.ID); loadErr == nil {
-				title = strings.TrimSpace(loadedTitle)
-				summaryMD = strings.TrimSpace(loadedSummary)
-			}
-		}
-		if summaryMD == "" && !row.QuickNotesMemoFused && row.QuickNotesState.Valid && row.QuickNotesState.String == "ready" {
-			qnTitle, qnSummary := quickNotesFallbackSummary(row.QuickNotes)
-			if title == "" {
-				title = qnTitle
-			}
-			summaryMD = qnSummary
-		}
-		if !row.QuickNotesMemoFused && row.QuickNotesState.Valid && row.QuickNotesState.String == "ready" {
-			parsedActions = append(parsedActions, extractStructuredActionItemsFromQuickNotes(row.ID, row.QuickNotes)...)
-		}
-		if summaryMD == "" {
-			continue
-		}
-		if title == "" {
-			if rn := strings.TrimSpace(row.RoomName); rn != "" {
-				title = rn
-			} else {
-				title = "Meeting " + row.CreatedAt.Time.UTC().Format(time.DateOnly)
-			}
-		}
-		summaries = append(summaries, PreBriefPriorSummary{
-			MeetingID:       row.ID,
-			Title:           clipMeetingRunes(title, MaxShareTitleRunes),
-			MeetingDate:     row.CreatedAt.Time.UTC().Format(time.DateOnly),
-			SummaryMarkdown: clipMeetingRunes(summaryMD, MaxPreBriefSummaryExcerptRunes),
+	for len(summaries) < maxPrior && scanned < MaxPreBriefSeriesScanCaptures {
+		remaining := MaxPreBriefSeriesScanCaptures - scanned
+		pageLimit := min(preBriefSeriesScanPageSize, remaining)
+		rows, err := s.queries.ListRecentPublishedSeriesCaptures(ctx, store.ListRecentPublishedSeriesCapturesParams{
+			OwnerActorID:           ownerActorID,
+			TenantID:               tenantID,
+			CalendarSeriesID:       seriesID,
+			RequireQuickNotesReady: requireQuickNotesReady,
+			ExcludeMeetingID:       optionalText(excludeMeetingID),
+			CursorCreatedAt:        cursorCreatedAt,
+			CursorID:               cursorID,
+			LimitRows:              int32(pageLimit),
 		})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("list recent series captures: %w", err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		scanned += len(rows)
+		lastRow := rows[len(rows)-1]
+		cursorCreatedAt = lastRow.CreatedAt
+		cursorID = lastRow.ID
+
+		for _, row := range rows {
+			if len(summaries) >= maxPrior {
+				break
+			}
+			title := ""
+			summaryMD := ""
+
+			// Strictly NEVER read meeting_memos or memo-fused summaries from any user
+			// so private memos can never leak into a pre-meeting brief.
+			if !row.LastSummaryMemoFused && !row.QuickNotesMemoFused && s.loadMemorySummary != nil {
+				if loadedTitle, loadedSummary, loadErr := s.loadMemorySummary(ctx, tenantID, ownerActorID, row.ID); loadErr == nil {
+					title = strings.TrimSpace(loadedTitle)
+					summaryMD = strings.TrimSpace(loadedSummary)
+				}
+			}
+			if summaryMD == "" && !row.QuickNotesMemoFused && row.QuickNotesState == "ready" {
+				qnTitle, qnSummary := quickNotesFallbackSummary(row.QuickNotes)
+				if title == "" {
+					title = qnTitle
+				}
+				summaryMD = qnSummary
+			}
+			var rowActions []PreBriefActionItem
+			if !row.QuickNotesMemoFused && row.QuickNotesState == "ready" {
+				rowActions = extractStructuredActionItemsFromQuickNotes(row.ID, row.QuickNotes)
+			}
+			if summaryMD == "" && len(rowActions) == 0 {
+				continue
+			}
+			sourceIDs = append(sourceIDs, row.ID)
+			parsedActions = append(parsedActions, rowActions...)
+			if summaryMD == "" {
+				continue
+			}
+			if title == "" {
+				if rn := strings.TrimSpace(row.RoomName); rn != "" {
+					title = rn
+				} else {
+					title = "Meeting " + row.CreatedAt.Time.UTC().Format(time.DateOnly)
+				}
+			}
+			summaries = append(summaries, PreBriefPriorSummary{
+				MeetingID:       row.ID,
+				Title:           clipMeetingRunes(title, MaxShareTitleRunes),
+				MeetingDate:     row.CreatedAt.Time.UTC().Format(time.DateOnly),
+				SummaryMarkdown: clipMeetingRunes(summaryMD, MaxPreBriefSummaryExcerptRunes),
+			})
+		}
+		if len(rows) < pageLimit {
+			break
+		}
 	}
 	return summaries, sourceIDs, parsedActions, nil
 }
@@ -165,16 +208,23 @@ func (s *Service) collectSeriesOpenActionItems(
 	}
 
 	if len(sourceCaptureIDs) > 0 {
+		captureSet := make(map[string]struct{}, len(sourceCaptureIDs))
+		for _, cid := range sourceCaptureIDs {
+			if cid != "" {
+				captureSet[cid] = struct{}{}
+			}
+		}
 		trackingRows, err := s.queries.ListOwnerOpenTrackingItemsForMeetings(ctx, store.ListOwnerOpenTrackingItemsForMeetingsParams{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			LimitRows:    100,
+			TenantID:          tenantID,
+			OwnerActorID:      ownerActorID,
+			CaptureSessionIds: sourceCaptureIDs,
+			LimitRows:         100,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("list open tracking items: %w", err)
 		}
 		for _, row := range trackingRows {
-			matchedCaptureID := matchTrackingSourceCapture(row.SourceRef, sourceCaptureIDs)
+			matchedCaptureID := matchCanonicalTrackingSourceCapture(row.SourceRef, captureSet)
 			if matchedCaptureID == "" {
 				continue
 			}
@@ -233,8 +283,10 @@ func (s *Service) collectPersonalWikiAttendeeContext(
 				continue
 			}
 			addName(b.DisplayName)
-			if b.WikiContactID.Valid && strings.TrimSpace(b.WikiContactID.String) != "" {
-				targetPageKeys[strings.ToLower(strings.TrimSpace(b.WikiContactID.String))] = struct{}{}
+			if b.WikiContactID.Valid {
+				if canonical := canonicalWikiPageKey(b.WikiContactID.String); canonical != "" {
+					targetPageKeys[canonical] = struct{}{}
+				}
 			}
 			if b.ContactDocumentID.Valid && strings.TrimSpace(b.ContactDocumentID.String) != "" {
 				targetDocIDs[strings.TrimSpace(b.ContactDocumentID.String)] = struct{}{}
@@ -255,38 +307,16 @@ func (s *Service) collectPersonalWikiAttendeeContext(
 		return nil, fmt.Errorf("list owner Personal Wiki attendee pages: %w", err)
 	}
 
-	out := make([]PreBriefAttendeeContext, 0, min(len(wikiRows), MaxPreBriefAttendeeContext))
-	for _, page := range wikiRows {
-		if len(out) >= MaxPreBriefAttendeeContext {
-			break
-		}
-		matchedName := matchAttendeeWikiPage(page, targetNames, targetPageKeys, targetDocIDs)
-		if matchedName == "" {
-			continue
-		}
-		excerpt := summarizeWikiPageForBrief(page.Title, page.Markdown)
-		if excerpt == "" {
-			excerpt = strings.TrimSpace(page.Title)
-		}
-		out = append(out, PreBriefAttendeeContext{
-			DisplayName: matchedName,
-			PageKey:     page.PageKey,
-			DocumentID:  page.DocumentID,
-			Excerpt:     clipMeetingRunes(excerpt, MaxPreBriefWikiExcerptRunes),
-		})
-	}
-	return out, nil
+	return selectAttendeeWikiContext(wikiRows, targetNames, targetPageKeys, targetDocIDs), nil
 }
 
-func matchTrackingSourceCapture(sourceRef string, captureIDs []string) string {
-	ref := strings.TrimSpace(sourceRef)
-	if ref == "" {
+func matchCanonicalTrackingSourceCapture(sourceRef string, captureSet map[string]struct{}) string {
+	matches := canonicalRecordingSourceRefPattern.FindStringSubmatch(strings.TrimSpace(sourceRef))
+	if len(matches) != 2 {
 		return ""
 	}
-	for _, cid := range captureIDs {
-		if cid != "" && strings.Contains(ref, cid) {
-			return cid
-		}
+	if _, ok := captureSet[matches[1]]; ok {
+		return matches[1]
 	}
 	return ""
 }
@@ -414,39 +444,119 @@ func extractStructuredActionItemsFromQuickNotes(meetingID string, raw []byte) []
 	return out
 }
 
-func matchAttendeeWikiPage(
-	page store.ListOwnerPersonalWikiAttendeePagesRow,
+func canonicalWikiPageKey(raw string) string {
+	k := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), "/")
+	k = strings.TrimSuffix(k, ".md")
+	return strings.Trim(k, "/")
+}
+
+func normalizeAttendeeToken(raw string) string {
+	var b strings.Builder
+	prevSpace := true
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if unicode.IsSpace(r) || r == '-' || r == '_' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func extractFinalWikiSlugToken(pageKey string) string {
+	canonical := canonicalWikiPageKey(pageKey)
+	if canonical == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(canonical, '/'); idx >= 0 {
+		canonical = canonical[idx+1:]
+	}
+	return normalizeAttendeeToken(canonical)
+}
+
+// selectAttendeeWikiContext matches explicit speaker bindings (document ID or
+// canonical page key) FIRST, then falls back ONLY to unambiguous normalized
+// exact page titles or exact final slug segments (excluding directory prefixes
+// like "clients/" and skipping ambiguous duplicate display names).
+func selectAttendeeWikiContext(
+	wikiRows []store.ListOwnerPersonalWikiAttendeePagesRow,
 	targetNames []string,
 	targetPageKeys map[string]struct{},
 	targetDocIDs map[string]struct{},
-) string {
-	lowerKey := strings.ToLower(strings.TrimSpace(page.PageKey))
-	if _, ok := targetPageKeys[lowerKey]; ok {
-		if strings.TrimSpace(page.Title) != "" {
-			return strings.TrimSpace(page.Title)
+) []PreBriefAttendeeContext {
+	out := make([]PreBriefAttendeeContext, 0, min(len(wikiRows), MaxPreBriefAttendeeContext))
+	addedDocs := make(map[string]struct{}, MaxPreBriefAttendeeContext)
+	appendPage := func(page store.ListOwnerPersonalWikiAttendeePagesRow, displayName string) {
+		if len(out) >= MaxPreBriefAttendeeContext {
+			return
 		}
-		return page.PageKey
-	}
-	if _, ok := targetDocIDs[page.DocumentID]; ok {
-		if strings.TrimSpace(page.Title) != "" {
-			return strings.TrimSpace(page.Title)
+		if _, dup := addedDocs[page.DocumentID]; dup {
+			return
 		}
-		return page.PageKey
+		addedDocs[page.DocumentID] = struct{}{}
+		excerpt := summarizeWikiPageForBrief(page.Title, page.Markdown)
+		if excerpt == "" {
+			excerpt = strings.TrimSpace(page.Title)
+		}
+		out = append(out, PreBriefAttendeeContext{
+			DisplayName: displayName,
+			PageKey:     page.PageKey,
+			DocumentID:  page.DocumentID,
+			Excerpt:     clipMeetingRunes(excerpt, MaxPreBriefWikiExcerptRunes),
+		})
 	}
-	lowerTitle := strings.ToLower(strings.TrimSpace(page.Title))
-	for _, name := range targetNames {
-		lowerName := strings.ToLower(strings.TrimSpace(name))
-		if lowerName == "" {
+
+	// Phase 1: explicit bindings always win and are never crowded out.
+	for _, page := range wikiRows {
+		_, byKey := targetPageKeys[canonicalWikiPageKey(page.PageKey)]
+		_, byDoc := targetDocIDs[page.DocumentID]
+		if !byKey && !byDoc {
 			continue
 		}
-		slugName := strings.ReplaceAll(lowerName, " ", "-")
-		if (lowerTitle != "" && (lowerTitle == lowerName || strings.Contains(lowerTitle, lowerName))) ||
-			strings.Contains(lowerKey, slugName) ||
-			strings.Contains(lowerKey, lowerName) {
-			return name
+		label := strings.TrimSpace(page.Title)
+		if label == "" {
+			label = page.PageKey
+		}
+		appendPage(page, label)
+	}
+
+	// Phase 2: unambiguous exact normalized title or final slug segment only.
+	if len(out) >= MaxPreBriefAttendeeContext || len(targetNames) == 0 {
+		return out
+	}
+	normTitles := make([]string, len(wikiRows))
+	finalSlugs := make([]string, len(wikiRows))
+	for i, page := range wikiRows {
+		normTitles[i] = normalizeAttendeeToken(page.Title)
+		finalSlugs[i] = extractFinalWikiSlugToken(page.PageKey)
+	}
+	for _, name := range targetNames {
+		if len(out) >= MaxPreBriefAttendeeContext {
+			break
+		}
+		normName := normalizeAttendeeToken(name)
+		if normName == "" {
+			continue
+		}
+		matchIdx := -1
+		matchCount := 0
+		for i := range wikiRows {
+			if (normTitles[i] != "" && normTitles[i] == normName) ||
+				(finalSlugs[i] != "" && finalSlugs[i] == normName) {
+				matchIdx = i
+				matchCount++
+			}
+		}
+		// Require a single unambiguous page when not explicitly bound.
+		if matchCount == 1 {
+			appendPage(wikiRows[matchIdx], name)
 		}
 	}
-	return ""
+	return out
 }
 
 func summarizeWikiPageForBrief(title, markdown string) string {
@@ -474,15 +584,31 @@ func summarizeWikiPageForBrief(title, markdown string) string {
 }
 
 type idempotencyAcquisition struct {
-	Replayed bool
-	Body     []byte
-	Reserved bool
+	Replayed   bool
+	Body       []byte
+	Reserved   bool
+	OwnerToken string
 }
 
-// acquireOrWaitIdempotency atomically reserves key in PostgreSQL before any
-// external model call runs. Concurrent retries with the same key and matching
-// request hash wait for the active owner to finish and return the finalized
-// cached body without double-invoking the synthesizer.
+func (s *Service) preBriefIdemWaitTimeout() time.Duration {
+	if s.idemWaitTimeout > 0 {
+		return s.idemWaitTimeout
+	}
+	return defaultPreBriefIdemWaitTimeout
+}
+
+func (s *Service) preBriefIdemStaleTTL() time.Duration {
+	if s.idemStaleTTL > 0 {
+		return s.idemStaleTTL
+	}
+	return defaultPreBriefIdemStaleTTL
+}
+
+// acquireOrWaitIdempotency atomically reserves key with a unique ownership token
+// before any external model call runs. Concurrent retries wait up to a bounded
+// deadline (returning ErrIdempotencyInProgress rather than polling infinitely),
+// while abandoned reservations older than preBriefIdemStaleTTL are atomically
+// taken over via CAS without ever interrupting live owners.
 func (s *Service) acquireOrWaitIdempotency(
 	ctx context.Context,
 	key idempotency.Key,
@@ -491,6 +617,8 @@ func (s *Service) acquireOrWaitIdempotency(
 	if key.Key == "" || s.pool == nil {
 		return idempotencyAcquisition{}, nil
 	}
+	deadline := time.Now().Add(s.preBriefIdemWaitTimeout())
+	staleTTLSecs := s.preBriefIdemStaleTTL().Seconds()
 	pollDelay := idempotencyInitialPollWait
 	for {
 		var acq idempotencyAcquisition
@@ -499,29 +627,55 @@ func (s *Service) acquireOrWaitIdempotency(
 			if lockErr := idempotency.Lock(ctx, tx, key); lockErr != nil {
 				return lockErr
 			}
-			rec, found, lookErr := idempotency.Lookup(ctx, tx, key, reqHash)
-			if lookErr != nil {
-				if errors.Is(lookErr, idempotency.ErrConflict) {
-					return ErrIdempotencyConflict
-				}
+			q := s.queries.WithTx(tx)
+			row, lookErr := q.GetPreBriefCommandReplay(ctx, store.GetPreBriefCommandReplayParams{
+				StaleTtlSecs: staleTTLSecs,
+				Scope:        key.Scope,
+				Operation:    key.Operation,
+				Key:          key.Key,
+			})
+			if lookErr != nil && !errors.Is(lookErr, pgx.ErrNoRows) {
 				return lookErr
 			}
-			if found {
-				if !rec.Reserved && len(rec.Body) > 0 {
-					acq = idempotencyAcquisition{Replayed: true, Body: rec.Body}
+			if lookErr == nil {
+				if !bytes.Equal(row.RequestHash, reqHash) {
+					return ErrIdempotencyConflict
+				}
+				if row.State == "completed" && len(row.ResponseBody) > 0 {
+					acq = idempotencyAcquisition{Replayed: true, Body: row.ResponseBody}
 					return nil
 				}
-				if rec.Reserved {
+				if row.State == "reserved" {
+					if row.IsStale {
+						ownerToken := idgen.New("mpb_res")
+						changed, takeErr := q.TakeOverStalePreBriefCommandReplay(ctx, store.TakeOverStalePreBriefCommandReplayParams{
+							NewOwnerToken:      ownerToken,
+							Scope:              key.Scope,
+							Operation:          key.Operation,
+							Key:                key.Key,
+							ExpectedOwnerToken: row.ResourceID,
+							ExpectedCreatedAt:  row.CreatedAt,
+						})
+						if takeErr != nil {
+							return fmt.Errorf("take over stale pre-brief reservation: %w", takeErr)
+						}
+						if changed == 1 {
+							acq = idempotencyAcquisition{Reserved: true, OwnerToken: ownerToken}
+							return nil
+						}
+					}
 					inProgress = true
 					return nil
 				}
 			}
+			ownerToken := idgen.New("mpb_res")
 			if resErr := idempotency.Reserve(ctx, tx, key, reqHash, idempotency.Record{
-				Status: http.StatusAccepted,
+				ResourceID: ownerToken,
+				Status:     http.StatusAccepted,
 			}); resErr != nil {
 				return fmt.Errorf("reserve idempotency key: %w", resErr)
 			}
-			acq = idempotencyAcquisition{Reserved: true}
+			acq = idempotencyAcquisition{Reserved: true, OwnerToken: ownerToken}
 			return nil
 		})
 		if err != nil {
@@ -530,7 +684,15 @@ func (s *Service) acquireOrWaitIdempotency(
 		if !inProgress {
 			return acq, nil
 		}
-		timer := time.NewTimer(pollDelay)
+		if s.idemWaitHook != nil {
+			s.idemWaitHook()
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return idempotencyAcquisition{}, ErrIdempotencyInProgress
+		}
+		waitFor := min(pollDelay, remaining)
+		timer := time.NewTimer(waitFor)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -546,6 +708,7 @@ func (s *Service) acquireOrWaitIdempotency(
 func (s *Service) completeIdempotencyDetached(
 	parent context.Context,
 	key idempotency.Key,
+	ownerToken string,
 	rec idempotency.Record,
 ) error {
 	if key.Key == "" || s.pool == nil {
@@ -560,12 +723,27 @@ func (s *Service) completeIdempotencyDetached(
 		if err := idempotency.Lock(ctx, tx, key); err != nil {
 			return err
 		}
-		return idempotency.Complete(ctx, tx, key, rec)
+		changed, err := s.queries.WithTx(tx).CompleteOwnedPreBriefCommandReplay(ctx, store.CompleteOwnedPreBriefCommandReplayParams{
+			BriefID:        rec.ResourceID,
+			ResponseStatus: int32(rec.Status),
+			ResponseBody:   rec.Body,
+			Scope:          key.Scope,
+			Operation:      key.Operation,
+			Key:            key.Key,
+			OwnerToken:     ownerToken,
+		})
+		if err != nil {
+			return err
+		}
+		if changed != 1 {
+			return ErrIdempotencyInProgress
+		}
+		return nil
 	})
 }
 
-func (s *Service) releaseIdempotencyReservationDetached(parent context.Context, key idempotency.Key) {
-	if key.Key == "" || s.pool == nil {
+func (s *Service) releaseIdempotencyReservationDetached(parent context.Context, key idempotency.Key, ownerToken string) {
+	if key.Key == "" || s.pool == nil || ownerToken == "" {
 		return
 	}
 	if parent == nil {
@@ -577,7 +755,13 @@ func (s *Service) releaseIdempotencyReservationDetached(parent context.Context, 
 		if err := idempotency.Lock(ctx, tx, key); err != nil {
 			return err
 		}
-		return idempotency.DeleteReserved(ctx, tx, key)
+		_, err := s.queries.WithTx(tx).DeleteOwnedReservedPreBriefCommandReplay(ctx, store.DeleteOwnedReservedPreBriefCommandReplayParams{
+			Scope:      key.Scope,
+			Operation:  key.Operation,
+			Key:        key.Key,
+			OwnerToken: ownerToken,
+		})
+		return err
 	})
 }
 

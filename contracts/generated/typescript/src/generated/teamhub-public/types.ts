@@ -27043,13 +27043,13 @@ export interface components {
       target_meeting_id?: components["schemas"]["Id"];
       attendees?: string[];
       scheduled_for?: components["schemas"]["Timestamp"];
-      /** @default 5 */
-      max_prior_meetings: number;
+      /** @description Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted). */
+      max_prior_meetings?: number;
       trigger_kind?: components["schemas"]["MeetingPreBriefTriggerKind"];
-      /** @default false */
-      force_regenerate: boolean;
-      /** @default false */
-      local_only: boolean;
+      /** @description Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted). */
+      force_regenerate?: boolean;
+      /** @description Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted). */
+      local_only?: boolean;
       output_language?: string;
       idempotency_key?: string;
     };

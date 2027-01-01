@@ -259,7 +259,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 
 	idemKeyStr := strings.TrimSpace(input.IdempotencyKey)
 	if idemKeyStr != "" && !idempotencyKeyRegexp.MatchString(idemKeyStr) {
-		return PreMeetingBriefResult{}, fmt.Errorf("%w: invalid idempotency_key", ErrInvalidInput)
+		return PreMeetingBriefResult{}, fmt.Errorf("%w: invalid idempotency_key", ErrInvalidIdempotencyKey)
 	}
 
 	scheduledForNorm := ""
@@ -301,6 +301,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 	var idemKey idempotency.Key
 	var reqHash []byte
 	var reservedKey bool
+	var ownerToken string
 	if idemKeyStr != "" && s.pool != nil {
 		idemKey = idempotency.ActorKey(input.OwnerActorID, "generatePreMeetingBrief:"+seriesID, idemKeyStr)
 		reqHash = idempotency.HashRequest(struct {
@@ -344,11 +345,12 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 			return cached, nil
 		}
 		reservedKey = acq.Reserved
+		ownerToken = acq.OwnerToken
 	}
 	committedIdem := false
 	defer func() {
 		if reservedKey && !committedIdem {
-			s.releaseIdempotencyReservationDetached(ctx, idemKey)
+			s.releaseIdempotencyReservationDetached(ctx, idemKey, ownerToken)
 		}
 	}()
 
@@ -377,7 +379,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 					if encErr != nil {
 						return PreMeetingBriefResult{}, encErr
 					}
-					if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
+					if compErr := s.completeIdempotencyDetached(ctx, idemKey, ownerToken, idempotency.Record{
 						ResourceID: cachedRes.ID,
 						Status:     http.StatusOK,
 						Body:       encoded,
@@ -411,7 +413,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 			SkipReason:       "auto_prepare_disabled",
 			CreatedAt:        time.Now().UTC(),
 		})
-		persisted, persistErr := s.persistPreBriefResult(ctx, input.TenantID, input.OwnerActorID, cacheHashHex, skippedResult, reservedKey, idemKey)
+		persisted, persistErr := s.persistPreBriefResult(ctx, input.TenantID, input.OwnerActorID, targetMeetingID, cacheHashHex, skippedResult, reservedKey, idemKey, ownerToken, reqHash)
 		if persistErr != nil {
 			return PreMeetingBriefResult{}, persistErr
 		}
@@ -460,7 +462,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 					if encErr != nil {
 						return PreMeetingBriefResult{}, encErr
 					}
-					if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
+					if compErr := s.completeIdempotencyDetached(ctx, idemKey, ownerToken, idempotency.Record{
 						ResourceID: cachedRes.ID,
 						Status:     http.StatusOK,
 						Body:       encoded,
@@ -553,7 +555,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 		CreatedAt:        time.Now().UTC(),
 	})
 
-	persisted, persistErr := s.persistPreBriefResult(ctx, input.TenantID, input.OwnerActorID, cacheHashHex, result, reservedKey, idemKey)
+	persisted, persistErr := s.persistPreBriefResult(ctx, input.TenantID, input.OwnerActorID, targetMeetingID, cacheHashHex, result, reservedKey, idemKey, ownerToken, reqHash)
 	if persistErr != nil {
 		return PreMeetingBriefResult{}, persistErr
 	}
@@ -628,12 +630,16 @@ func (s *Service) verifyPreBriefReplayAuthorized(
 	return nil
 }
 
+var errIdempotencyOwnershipLost = errors.New("pre-brief idempotency reservation ownership lost")
+
 func (s *Service) persistPreBriefResult(
 	ctx context.Context,
-	tenantID, ownerActorID, requestHashHex string,
+	tenantID, ownerActorID, requestTargetMeetingID, requestHashHex string,
 	result PreMeetingBriefResult,
 	completeReserved bool,
 	idemKey idempotency.Key,
+	ownerToken string,
+	reqHash []byte,
 ) (PreMeetingBriefResult, error) {
 	result = ensureNonNilPreBriefSlices(result)
 	sectionsJSON, err := json.Marshal(result.Sections)
@@ -667,7 +673,8 @@ func (s *Service) persistPreBriefResult(
 				return lockErr
 			}
 		}
-		row, insErr := s.queries.WithTx(tx).InsertMeetingPreBrief(ctx, store.InsertMeetingPreBriefParams{
+		q := s.queries.WithTx(tx)
+		row, insErr := q.InsertMeetingPreBrief(ctx, store.InsertMeetingPreBriefParams{
 			ID:               result.ID,
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,
@@ -699,16 +706,38 @@ func (s *Service) persistPreBriefResult(
 			if encErr != nil {
 				return encErr
 			}
-			if compErr := idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
-				ResourceID: result.ID,
-				Status:     http.StatusOK,
-				Body:       encodedResp,
-			}); compErr != nil {
+			changed, compErr := q.CompleteOwnedPreBriefCommandReplay(ctx, store.CompleteOwnedPreBriefCommandReplayParams{
+				BriefID:        result.ID,
+				ResponseStatus: http.StatusOK,
+				ResponseBody:   encodedResp,
+				Scope:          idemKey.Scope,
+				Operation:      idemKey.Operation,
+				Key:            idemKey.Key,
+				OwnerToken:     ownerToken,
+			})
+			if compErr != nil {
 				return compErr
+			}
+			if changed != 1 {
+				return errIdempotencyOwnershipLost
 			}
 		}
 		return nil
 	})
+	if errors.Is(err, errIdempotencyOwnershipLost) {
+		rec, found, lookErr := idempotency.Lookup(ctx, s.pool, idemKey, reqHash)
+		if lookErr == nil && found && !rec.Reserved && len(rec.Body) > 0 {
+			var winner PreMeetingBriefResult
+			if unmarshalErr := json.Unmarshal(rec.Body, &winner); unmarshalErr == nil {
+				winner = ensureNonNilPreBriefSlices(winner)
+				if authErr := s.verifyPreBriefReplayAuthorized(ctx, tenantID, ownerActorID, requestTargetMeetingID, winner); authErr != nil {
+					return PreMeetingBriefResult{}, authErr
+				}
+				return winner, nil
+			}
+		}
+		return PreMeetingBriefResult{}, ErrIdempotencyInProgress
+	}
 	if err != nil {
 		return PreMeetingBriefResult{}, err
 	}

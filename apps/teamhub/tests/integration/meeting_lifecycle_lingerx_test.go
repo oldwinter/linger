@@ -31,14 +31,21 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 	allowParallelIntegrationTest(t)
 
 	const (
-		uniqueAction = "HTTP-F1-SECRET-ACTION-4201"
-		uniqueProse  = "HTTP-F1-CONFIDENTIAL-SYNTH-8831"
-		privateMemo  = "HTTP-PRIVATE-MEMO-NEVER-LEAK-7744"
+		uniqueAction     = "HTTP-F1-SECRET-ACTION-4201"
+		uniqueProse      = "HTTP-F1-CONFIDENTIAL-SYNTH-8831"
+		privateMemo      = "HTTP-PRIVATE-MEMO-NEVER-LEAK-7744"
+		fusedTitleMarker = "HTTP-FUSED-TITLE-NEVER-EXPOSE-5511"
+		fusedBodyMarker  = "HTTP-FUSED-BULLET-NEVER-EXPOSE-5512"
 	)
 
 	var llmCalls atomic.Int32
+	var forceLocalFail atomic.Bool
 	loopbackLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		llmCalls.Add(1)
+		if forceLocalFail.Load() {
+			http.Error(w, "local model offline", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		resp := map[string]any{
 			"choices": []map[string]any{
@@ -99,6 +106,7 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 		capDeleted = "cap_s1_http_deleted"
 		capMissing = "cap_s1_http_missing"
 		capReal    = "cap_s1_http_real"
+		capFused   = "cap_s1_http_fused"
 		capTarget  = "cap_s1_http_target"
 
 		mdObjKey      = "object_aaaa1111aaaa1111aaaa1111aaaa1111"
@@ -160,6 +168,10 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 	seedCap(sharedRoomID, aliceActorID, capReal, "vs_s1_real",
 		fmt.Sprintf(`{"title":"Weekly Sync Source","action_items":[{"id":"a1","status":"open","content":%q}],"sections":[{"heading":"Decisions","bullets":[%q]}]}`, uniqueAction, uniqueProse),
 		baseAt.Add(3*time.Minute))
+	seedCap(sharedRoomID, aliceActorID, capFused, "vs_s1_fused",
+		fmt.Sprintf(`{"title":%q,"sections":[{"heading":"Private","bullets":[%q]}]}`, fusedTitleMarker, fusedBodyMarker),
+		baseAt.Add(4*time.Minute))
+	mustExec(`UPDATE capture_sessions SET quick_notes_memo_fused = true WHERE id = $1`, capFused)
 	seedCap(bobRoomID, bobActorID, capTarget, "vs_s1_tgt", "", time.Now().UTC().Add(-15*time.Minute))
 
 	// (a) Markdown-only doc + duration_ms > 0.
@@ -210,7 +222,7 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("PUT series-defaults status=%d body=%s", status, body)
 	}
-	for _, cid := range []string{capMDOnly, capDeleted, capMissing, capReal} {
+	for _, cid := range []string{capMDOnly, capDeleted, capMissing, capReal, capFused} {
 		status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/meetings/"+cid+"/series", map[string]any{
 			"calendar_series_id": seriesID,
 		}, "")
@@ -223,24 +235,52 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 		}
 	}
 
-	// 4. F6 HTTP verification: GET /v0/tenants/{tenantId}/meetings/series/{seriesId}
-	status, _, body = env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/meetings/series/"+seriesID+"?limit=10", nil, "")
-	if status != http.StatusOK {
-		t.Fatalf("GET series history status=%d body=%s", status, body)
+	// 4. F6 + P2-01 HTTP verification: GET /v0/tenants/{tenantId}/meetings/series/{seriesId}
+	// Neither creator (Alice) nor member (Bob) may see memo-fused quick notes title/excerpt.
+	for _, viewer := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{"creator_alice", alice},
+		{"member_bob", bob},
+	} {
+		status, _, body = env.request(viewer.client, http.MethodGet, "/v0/tenants/"+acmeTenant+"/meetings/series/"+seriesID+"?limit=10", nil, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET series history (%s) status=%d body=%s", viewer.name, status, body)
+		}
+		if strings.Contains(string(body), privateMemo) || strings.Contains(string(body), fusedTitleMarker) || strings.Contains(string(body), fusedBodyMarker) {
+			t.Fatalf("P2-01 PRIVACY VIOLATION (%s): series history exposed private memo or memo-fused quick notes: %s", viewer.name, body)
+		}
+		var hist httpapi.MeetingSeriesHistoryResponse
+		if err := json.Unmarshal(body, &hist); err != nil || len(hist.Items) != 5 {
+			t.Fatalf("unexpected series history (%s): len=%d err=%v body=%s", viewer.name, len(hist.Items), err, body)
+		}
+		retainedByID := make(map[string]bool, len(hist.Items))
+		for _, it := range hist.Items {
+			retainedByID[it.MeetingId] = it.HasAudioRetained
+			if it.MeetingId == capFused && (it.SummaryAvailable || it.SummaryExcerpt != nil) {
+				t.Fatalf("P2-01 VIOLATION (%s): fused item exposed summary flags: %+v", viewer.name, it)
+			}
+		}
+		if retainedByID[capMDOnly] || retainedByID[capDeleted] || retainedByID[capMissing] || retainedByID[capFused] || !retainedByID[capReal] {
+			t.Fatalf("F6 HTTP HasAudioRetained parity mismatch (%s): got %+v", viewer.name, retainedByID)
+		}
 	}
-	if strings.Contains(string(body), privateMemo) {
-		t.Fatalf("PRIVACY VIOLATION: series history leaked private memo: %s", body)
+
+	// P3-02 HTTP verification: BOTH malformed and mismatched Idempotency-Key return 400 INVALID_IDEMPOTENCY_KEY.
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+		"calendar_series_id": seriesID,
+		"idempotency_key":    "bad",
+	}, "")
+	if status != http.StatusBadRequest || !strings.Contains(string(body), `"INVALID_IDEMPOTENCY_KEY"`) {
+		t.Fatalf("P3-02 malformed idempotency_key expected 400 INVALID_IDEMPOTENCY_KEY, got status=%d body=%s", status, body)
 	}
-	var hist httpapi.MeetingSeriesHistoryResponse
-	if err := json.Unmarshal(body, &hist); err != nil || len(hist.Items) != 4 {
-		t.Fatalf("unexpected series history: len=%d err=%v body=%s", len(hist.Items), err, body)
-	}
-	retainedByID := make(map[string]bool, len(hist.Items))
-	for _, it := range hist.Items {
-		retainedByID[it.MeetingId] = it.HasAudioRetained
-	}
-	if retainedByID[capMDOnly] || retainedByID[capDeleted] || retainedByID[capMissing] || !retainedByID[capReal] {
-		t.Fatalf("F6 HTTP HasAudioRetained parity mismatch: got %+v (want md=false, deleted=false, missing=false, real=true)", retainedByID)
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+		"calendar_series_id": seriesID,
+		"idempotency_key":    "http-mismatch-body-001",
+	}, "http-mismatch-hdr-001")
+	if status != http.StatusBadRequest || !strings.Contains(string(body), `"INVALID_IDEMPOTENCY_KEY"`) {
+		t.Fatalf("P3-02 mismatched idempotency_key expected 400 INVALID_IDEMPOTENCY_KEY, got status=%d body=%s", status, body)
 	}
 
 	// 5. F1 HTTP verification: Bob generates pre-brief WITH and WITHOUT target_meeting_id.
@@ -341,7 +381,8 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 	mustExec(`UPDATE rooms SET deletion_started_at = now(), deletion_started_by_actor_id = $2 WHERE id = $1`, sharedRoomID, aliceActorID)
 	assertReplayRejected("alice_room_deleting", alice, reqNoTargetBody, keyAliceNoTarget)
 
-	// 6. Toggle auto_prepare_meeting_briefs=false -> scheduled pre-brief skips cleanly with 0 LLM calls.
+	// 6. Toggle auto_prepare_meeting_briefs=false -> scheduled pre-brief skips cleanly with 0 LLM calls
+	// and P2-04 raw JSON never serializes required arrays as null.
 	status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/preferences", map[string]any{
 		"auto_prepare_meeting_briefs": false,
 	}, "")
@@ -360,5 +401,42 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 	}
 	if llmCalls.Load() != beforeSkipCalls {
 		t.Fatalf("scheduled skip should not call LLM: %d -> %d", beforeSkipCalls, llmCalls.Load())
+	}
+	for _, snippet := range []string{`"source_meeting_ids":[]`, `"suggested_agenda":[]`, `"sections":[]`, `"open_action_items":[]`, `"attendee_context":[]`} {
+		if !strings.Contains(string(body), snippet) {
+			t.Fatalf("P2-04 HTTP skipped response missing %s: %s", snippet, body)
+		}
+	}
+	if strings.Contains(string(body), ":null") {
+		t.Fatalf("P2-04 HTTP skipped response contains null array: %s", body)
+	}
+
+	// P2-04 no-history + replayed HTTP responses also serialize required empty arrays as [] (never null).
+	for attempt := range 2 {
+		status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+			"calendar_series_id": "cal_s1_http_empty_series",
+			"local_only":         true,
+		}, "http-nohist-replay-001")
+		if status != http.StatusOK {
+			t.Fatalf("no-history attempt %d status=%d body=%s", attempt, status, body)
+		}
+		if !strings.Contains(string(body), `"source_meeting_ids":[]`) || strings.Contains(string(body), ":null") {
+			t.Fatalf("P2-04 HTTP no-history attempt %d serialized null or missing empty array: %s", attempt, body)
+		}
+	}
+
+	// P3-03 HTTP forced local loopback failure under local_only=true falls back deterministically
+	// with offline_enforced=true (never invoking cloud runtime).
+	mustExec(`UPDATE rooms SET deletion_started_at = NULL, deletion_started_by_actor_id = NULL WHERE id = $1`, sharedRoomID)
+	forceLocalFail.Store(true)
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+		"calendar_series_id": seriesID,
+		"meeting_title":      "Forced Local Failure Fallback",
+		"local_only":         true,
+		"force_regenerate":   true,
+	}, "http-local-fail-fallback-001")
+	var fallbackResp httpapi.MeetingPreBriefResult
+	if status != http.StatusOK || json.Unmarshal(body, &fallbackResp) != nil || !fallbackResp.OfflineEnforced || fallbackResp.GenerationMode != httpapi.MeetingPreBriefGenerationModeDeterministic {
+		t.Fatalf("P3-03 forced local failure expected deterministic offline fallback, got status=%d resp=%+v body=%s", status, fallbackResp, body)
 	}
 }

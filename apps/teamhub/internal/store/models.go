@@ -2424,7 +2424,7 @@ type MemorySourceMeetingSummaryInput struct {
 	TranscriptRevisionVersion         int32              `json:"transcript_revision_version"`
 	CaptureRetranscribeCount          int32              `json:"capture_retranscribe_count"`
 	ContinuationSegmentCount          int32              `json:"continuation_segment_count"`
-	EffectiveTranscriptUpdatedAt      bool               `json:"effective_transcript_updated_at"`
+	EffectiveTranscriptUpdatedAt      pgtype.Timestamptz `json:"effective_transcript_updated_at"`
 }
 
 type MemorySourceMessageAttachment struct {

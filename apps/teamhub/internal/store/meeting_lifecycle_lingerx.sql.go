@@ -45,6 +45,78 @@ func (q *Queries) CheckActiveHumanActorInTenant(ctx context.Context, arg CheckAc
 	return active, err
 }
 
+const completeOwnedPreBriefCommandReplay = `-- name: CompleteOwnedPreBriefCommandReplay :execrows
+UPDATE public.command_replays
+SET resource_id = $1::text,
+    response_status = $2::int,
+    response_body = $3::bytea,
+    state = 'completed'
+WHERE scope = $4::text
+  AND operation = $5::text
+  AND key = $6::text
+  AND state = 'reserved'
+  AND resource_id = $7::text
+`
+
+type CompleteOwnedPreBriefCommandReplayParams struct {
+	BriefID        string `json:"brief_id"`
+	ResponseStatus int32  `json:"response_status"`
+	ResponseBody   []byte `json:"response_body"`
+	Scope          string `json:"scope"`
+	Operation      string `json:"operation"`
+	Key            string `json:"key"`
+	OwnerToken     string `json:"owner_token"`
+}
+
+// Transitions a pre-brief reservation to completed ONLY if the caller still
+// holds the exact reservation ownership token in resource_id.
+func (q *Queries) CompleteOwnedPreBriefCommandReplay(ctx context.Context, arg CompleteOwnedPreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeOwnedPreBriefCommandReplay,
+		arg.BriefID,
+		arg.ResponseStatus,
+		arg.ResponseBody,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.OwnerToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteOwnedReservedPreBriefCommandReplay = `-- name: DeleteOwnedReservedPreBriefCommandReplay :execrows
+DELETE FROM public.command_replays
+WHERE scope = $1::text
+  AND operation = $2::text
+  AND key = $3::text
+  AND state = 'reserved'
+  AND resource_id = $4::text
+`
+
+type DeleteOwnedReservedPreBriefCommandReplayParams struct {
+	Scope      string `json:"scope"`
+	Operation  string `json:"operation"`
+	Key        string `json:"key"`
+	OwnerToken string `json:"owner_token"`
+}
+
+// Releases a pre-brief reservation ONLY if it is still reserved by owner_token,
+// ensuring a late/aborted previous attempt can never delete a newer owner's lock.
+func (q *Queries) DeleteOwnedReservedPreBriefCommandReplay(ctx context.Context, arg DeleteOwnedReservedPreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOwnedReservedPreBriefCommandReplay,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.OwnerToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getCachedMeetingPreBriefByHash = `-- name: GetCachedMeetingPreBriefByHash :one
 SELECT id, tenant_id, owner_actor_id, calendar_series_id, target_meeting_id, scheduled_for, headline, brief_markdown, sections, suggested_agenda, open_action_items, attendee_context, source_capture_ids, generation_mode, model_name, trigger_kind, skipped, skip_reason, request_hash, created_at, updated_at
 FROM public.meeting_pre_briefs
@@ -95,6 +167,61 @@ func (q *Queries) GetCachedMeetingPreBriefByHash(ctx context.Context, arg GetCac
 		&i.RequestHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getPreBriefCommandReplay = `-- name: GetPreBriefCommandReplay :one
+SELECT
+    request_hash,
+    resource_id,
+    response_status,
+    response_body,
+    state,
+    created_at,
+    (created_at <= clock_timestamp() - make_interval(secs => $1::double precision))::boolean AS is_stale
+FROM public.command_replays
+WHERE scope = $2::text
+  AND operation = $3::text
+  AND key = $4::text
+`
+
+type GetPreBriefCommandReplayParams struct {
+	StaleTtlSecs float64 `json:"stale_ttl_secs"`
+	Scope        string  `json:"scope"`
+	Operation    string  `json:"operation"`
+	Key          string  `json:"key"`
+}
+
+type GetPreBriefCommandReplayRow struct {
+	RequestHash    []byte             `json:"request_hash"`
+	ResourceID     pgtype.Text        `json:"resource_id"`
+	ResponseStatus pgtype.Int4        `json:"response_status"`
+	ResponseBody   []byte             `json:"response_body"`
+	State          string             `json:"state"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	IsStale        bool               `json:"is_stale"`
+}
+
+// Reads a pre-brief idempotency record together with its reservation ownership
+// token (stored in resource_id while state='reserved') and server-side staleness
+// check so abandoned reservations can be recovered safely without racing active owners.
+func (q *Queries) GetPreBriefCommandReplay(ctx context.Context, arg GetPreBriefCommandReplayParams) (GetPreBriefCommandReplayRow, error) {
+	row := q.db.QueryRow(ctx, getPreBriefCommandReplay,
+		arg.StaleTtlSecs,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+	)
+	var i GetPreBriefCommandReplayRow
+	err := row.Scan(
+		&i.RequestHash,
+		&i.ResourceID,
+		&i.ResponseStatus,
+		&i.ResponseBody,
+		&i.State,
+		&i.CreatedAt,
+		&i.IsStale,
 	)
 	return i, err
 }
@@ -415,8 +542,8 @@ SELECT
     capture.base_timeline_duration_ms,
     capture.transcript_start_offset_ms,
     capture.transcript_end_offset_ms,
-    capture.quick_notes_state,
-    capture.quick_notes,
+    COALESCE(CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes_state END, '')::text AS quick_notes_state,
+    (CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes END)::jsonb AS quick_notes,
     capture.quick_notes_memo_fused,
     capture.audio_deleted_at,
     capture.audio_deletion_last_error,
@@ -636,7 +763,7 @@ type ListMeetingSeriesHistoryRow struct {
 	BaseTimelineDurationMs   pgtype.Int8        `json:"base_timeline_duration_ms"`
 	TranscriptStartOffsetMs  pgtype.Int8        `json:"transcript_start_offset_ms"`
 	TranscriptEndOffsetMs    pgtype.Int8        `json:"transcript_end_offset_ms"`
-	QuickNotesState          pgtype.Text        `json:"quick_notes_state"`
+	QuickNotesState          string             `json:"quick_notes_state"`
 	QuickNotes               []byte             `json:"quick_notes"`
 	QuickNotesMemoFused      bool               `json:"quick_notes_memo_fused"`
 	AudioDeletedAt           pgtype.Timestamptz `json:"audio_deleted_at"`
@@ -709,36 +836,61 @@ func (q *Queries) ListMeetingSeriesHistory(ctx context.Context, arg ListMeetingS
 }
 
 const listOwnerOpenTrackingItemsForMeetings = `-- name: ListOwnerOpenTrackingItemsForMeetings :many
-SELECT id, kind, content, due_at, due_text, source_ref, created_at
-FROM memory_index.tracking_items
-WHERE tenant_id = $1::text
-  AND owner_actor_id = $2::text
-  AND status = 'open'
-  AND kind IN ('todo', 'question')
-ORDER BY created_at DESC, id DESC
-LIMIT $3::integer
+SELECT
+    ti.id,
+    ti.kind,
+    ti.content,
+    ti.due_at,
+    ti.due_text,
+    ti.source_ref,
+    (regexp_match(
+        btrim(ti.source_ref),
+        '^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$'
+    ))[1]::text AS matched_capture_id,
+    ti.created_at
+FROM memory_index.tracking_items ti
+WHERE ti.tenant_id = $1::text
+  AND ti.owner_actor_id = $2::text
+  AND ti.status = 'open'
+  AND ti.kind IN ('todo', 'question')
+  AND (regexp_match(
+      btrim(ti.source_ref),
+      '^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$'
+  ))[1] = ANY($3::text[])
+ORDER BY ti.created_at DESC, ti.id DESC
+LIMIT $4::integer
 `
 
 type ListOwnerOpenTrackingItemsForMeetingsParams struct {
-	TenantID     string `json:"tenant_id"`
-	OwnerActorID string `json:"owner_actor_id"`
-	LimitRows    int32  `json:"limit_rows"`
+	TenantID          string   `json:"tenant_id"`
+	OwnerActorID      string   `json:"owner_actor_id"`
+	CaptureSessionIds []string `json:"capture_session_ids"`
+	LimitRows         int32    `json:"limit_rows"`
 }
 
 type ListOwnerOpenTrackingItemsForMeetingsRow struct {
-	ID        string             `json:"id"`
-	Kind      string             `json:"kind"`
-	Content   string             `json:"content"`
-	DueAt     pgtype.Timestamptz `json:"due_at"`
-	DueText   pgtype.Text        `json:"due_text"`
-	SourceRef string             `json:"source_ref"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ID               string             `json:"id"`
+	Kind             string             `json:"kind"`
+	Content          string             `json:"content"`
+	DueAt            pgtype.Timestamptz `json:"due_at"`
+	DueText          pgtype.Text        `json:"due_text"`
+	SourceRef        string             `json:"source_ref"`
+	MatchedCaptureID string             `json:"matched_capture_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 }
 
 // Reads open personal action items (todos/questions) strictly scoped to the
-// requesting Human owner inside tenant_id.
+// requesting Human owner inside tenant_id, matching ONLY the exact canonical
+// recording path (`evidence/YYYY-MM-DD/sessions/recordings/<capture_id>.md`)
+// BEFORE applying LIMIT so partial-ID lookalikes never match and unrelated
+// recent open tasks cannot truncate older series action items.
 func (q *Queries) ListOwnerOpenTrackingItemsForMeetings(ctx context.Context, arg ListOwnerOpenTrackingItemsForMeetingsParams) ([]ListOwnerOpenTrackingItemsForMeetingsRow, error) {
-	rows, err := q.db.Query(ctx, listOwnerOpenTrackingItemsForMeetings, arg.TenantID, arg.OwnerActorID, arg.LimitRows)
+	rows, err := q.db.Query(ctx, listOwnerOpenTrackingItemsForMeetings,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CaptureSessionIds,
+		arg.LimitRows,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -753,6 +905,7 @@ func (q *Queries) ListOwnerOpenTrackingItemsForMeetings(ctx context.Context, arg
 			&i.DueAt,
 			&i.DueText,
 			&i.SourceRef,
+			&i.MatchedCaptureID,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -838,8 +991,8 @@ SELECT
     room.name AS room_name,
     capture.created_by_actor_id,
     capture.calendar_series_id,
-    capture.quick_notes_state,
-    capture.quick_notes,
+    COALESCE(CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes_state END, '')::text AS quick_notes_state,
+    (CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes END)::jsonb AS quick_notes,
     capture.quick_notes_memo_fused,
     capture.created_at,
     capture.updated_at,
@@ -864,7 +1017,12 @@ WHERE capture.tenant_id = $2::text
   AND capture.calendar_series_id = $3::text
   AND capture.status = 'finalized'
   AND capture.hidden_at IS NULL
-  AND ($4::text IS NULL OR capture.id <> $4::text)
+  AND NOT capture.quick_notes_memo_fused
+  AND (
+      (NOT $4::boolean AND NOT COALESCE(cfg.last_summary_memo_fused, false))
+      OR (capture.quick_notes_state = 'ready' AND capture.quick_notes IS NOT NULL)
+  )
+  AND ($5::text IS NULL OR capture.id <> $5::text)
   AND NOT EXISTS (
       SELECT 1
       FROM public.hidden_meetings hidden
@@ -1004,16 +1162,23 @@ WHERE capture.tenant_id = $2::text
             )
       )
   )
+  AND (
+      $6::timestamptz IS NULL
+      OR (capture.created_at, capture.id) < ($6::timestamptz, $7::text)
+  )
 ORDER BY capture.created_at DESC, capture.id DESC
-LIMIT $5::integer
+LIMIT $8::integer
 `
 
 type ListRecentPublishedSeriesCapturesParams struct {
-	OwnerActorID     string      `json:"owner_actor_id"`
-	TenantID         string      `json:"tenant_id"`
-	CalendarSeriesID string      `json:"calendar_series_id"`
-	ExcludeMeetingID pgtype.Text `json:"exclude_meeting_id"`
-	LimitRows        int32       `json:"limit_rows"`
+	OwnerActorID           string             `json:"owner_actor_id"`
+	TenantID               string             `json:"tenant_id"`
+	CalendarSeriesID       string             `json:"calendar_series_id"`
+	RequireQuickNotesReady bool               `json:"require_quick_notes_ready"`
+	ExcludeMeetingID       pgtype.Text        `json:"exclude_meeting_id"`
+	CursorCreatedAt        pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID               string             `json:"cursor_id"`
+	LimitRows              int32              `json:"limit_rows"`
 }
 
 type ListRecentPublishedSeriesCapturesRow struct {
@@ -1023,7 +1188,7 @@ type ListRecentPublishedSeriesCapturesRow struct {
 	RoomName             string             `json:"room_name"`
 	CreatedByActorID     string             `json:"created_by_actor_id"`
 	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
-	QuickNotesState      pgtype.Text        `json:"quick_notes_state"`
+	QuickNotesState      string             `json:"quick_notes_state"`
 	QuickNotes           []byte             `json:"quick_notes"`
 	QuickNotesMemoFused  bool               `json:"quick_notes_memo_fused"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
@@ -1039,7 +1204,10 @@ func (q *Queries) ListRecentPublishedSeriesCaptures(ctx context.Context, arg Lis
 		arg.OwnerActorID,
 		arg.TenantID,
 		arg.CalendarSeriesID,
+		arg.RequireQuickNotesReady,
 		arg.ExcludeMeetingID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
 		arg.LimitRows,
 	)
 	if err != nil {
@@ -1427,6 +1595,44 @@ func (q *Queries) SyncCaptureCalendarSeriesFromConfirm(ctx context.Context, arg 
 		arg.ExpectedSeriesVersion,
 	)
 	return err
+}
+
+const takeOverStalePreBriefCommandReplay = `-- name: TakeOverStalePreBriefCommandReplay :execrows
+UPDATE public.command_replays
+SET resource_id = $1::text,
+    created_at = clock_timestamp()
+WHERE scope = $2::text
+  AND operation = $3::text
+  AND key = $4::text
+  AND state = 'reserved'
+  AND resource_id IS NOT DISTINCT FROM $5::text
+  AND created_at = $6::timestamptz
+`
+
+type TakeOverStalePreBriefCommandReplayParams struct {
+	NewOwnerToken      string             `json:"new_owner_token"`
+	Scope              string             `json:"scope"`
+	Operation          string             `json:"operation"`
+	Key                string             `json:"key"`
+	ExpectedOwnerToken pgtype.Text        `json:"expected_owner_token"`
+	ExpectedCreatedAt  pgtype.Timestamptz `json:"expected_created_at"`
+}
+
+// Atomically replaces an abandoned pre-brief reservation only when it is still
+// reserved and matches the exact observed owner token and reservation timestamp.
+func (q *Queries) TakeOverStalePreBriefCommandReplay(ctx context.Context, arg TakeOverStalePreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, takeOverStalePreBriefCommandReplay,
+		arg.NewOwnerToken,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.ExpectedOwnerToken,
+		arg.ExpectedCreatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateMeetingSummaryConfigCalendarSeriesID = `-- name: UpdateMeetingSummaryConfigCalendarSeriesID :exec

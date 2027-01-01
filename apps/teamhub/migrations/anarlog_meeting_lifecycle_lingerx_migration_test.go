@@ -10,9 +10,15 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
+
+// Compile-time guard (P2-05): sqlc MUST infer EffectiveTranscriptUpdatedAt on
+// memory_source.meeting_summary_inputs as pgtype.Timestamptz, never bool.
+var _ pgtype.Timestamptz = store.MemorySourceMeetingSummaryInput{}.EffectiveTranscriptUpdatedAt
 
 func TestAnarlogMeetingLifecycleMigrationUpAndDown(t *testing.T) {
 	t.Parallel()
@@ -219,5 +225,105 @@ func TestAnarlogMeetingLifecycleMigration01064RoundtripPostgres(t *testing.T) {
 	assertCatalog01064("at_01064_second", true)
 	if got := viewDef(tempDB); got != view01064First {
 		t.Fatalf("Re-UpTo(1064) view drift:\n--- want ---\n%s\n--- got ---\n%s", view01064First, got)
+	}
+
+	// P2-05 live PG17 verification: assert memory_source.meeting_summary_inputs
+	// exposes effective_transcript_updated_at as timestamp with time zone and
+	// scans cleanly into pgtype.Timestamptz for BOTH NULL and populated rows.
+	var colType string
+	if err := tempDB.QueryRowContext(ctx, `
+		SELECT format_type(a.atttypid, a.atttypmod)
+		FROM pg_attribute a
+		WHERE a.attrelid = 'memory_source.meeting_summary_inputs'::regclass
+		  AND a.attname = 'effective_transcript_updated_at'
+		  AND NOT a.attisdropped
+	`).Scan(&colType); err != nil {
+		t.Fatalf("check effective_transcript_updated_at column type: %v", err)
+	}
+	if colType != "timestamp with time zone" {
+		t.Fatalf("effective_transcript_updated_at column type = %q, want %q", colType, "timestamp with time zone")
+	}
+
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := tempDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	mustExec(`INSERT INTO accounts(id, email, password_hash) VALUES ('acc_mig_01064', 'mig01064@example.test', 'hash')`)
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, account_id) VALUES ('act_mig_human', 'ten_mig_01064', 'human', 'Mig Human', 'acc_mig_01064')`)
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, handle) VALUES ('act_mig_agent', 'ten_mig_01064', 'agent', 'Mig AnotherMe', 'mig_anotherme')`)
+	mustExec(`
+		INSERT INTO agent_registrations(
+			actor_id, tenant_id, agent_management_id, status, instructions, runtime_model,
+			created_by_actor_id, agent_type, represented_human_actor_id,
+			computer_id, local_runtime_type, workspace_grant_id
+		) VALUES (
+			'act_mig_agent', 'ten_mig_01064', 'am_mig_01064', 'active', 'test', 'model',
+			'act_mig_human', 'anotherme', 'act_mig_human',
+			'comp_mig_1', 'codex', 'grant_mig_1'
+		)
+	`)
+	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('rm_mig_01064', 'ten_mig_01064', 'Mig Room', 'act_mig_human')`)
+	mustExec(`
+		INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id)
+		VALUES ('rm_mig_01064', 'ten_mig_01064', 'act_mig_human', 'owner', 'act_mig_human'),
+		       ('rm_mig_01064', 'ten_mig_01064', 'act_mig_agent', 'member', 'act_mig_human')
+	`)
+	mustExec(`
+		INSERT INTO documents(id, tenant_id, title, format, owner_actor_id, owner_actor_kind, creator_actor_id, creator_actor_kind, status)
+		VALUES ('doc_mig_tr', 'ten_mig_01064', 'transcript.md', 'markdown', 'act_mig_human', 'human', 'act_mig_human', 'human', 'active')
+	`)
+	mustExec(`
+		INSERT INTO document_versions(id, tenant_id, document_id, version_number, filename, representation_format, media_type, size_bytes, sha256, content_object_id, source, created_by_actor_id)
+		VALUES ('dver_mig_tr', 'ten_mig_01064', 'doc_mig_tr', 1, 'transcript.md', 'markdown', 'text/markdown', 128, repeat('a', 64), 'object_11111111111111111111111111111111', 'ordinary_upload', 'act_mig_human')
+	`)
+	mustExec(`
+		INSERT INTO voice_sessions(id, tenant_id, room_id, created_by_actor_id, status, purpose, provider_room_name, participant_identity, closed_at)
+		VALUES ('vs_mig_null', 'ten_mig_01064', 'rm_mig_01064', 'act_mig_human', 'closed', 'hardware_control', 'pr-null', 'pi-null', now()),
+		       ('vs_mig_pop',  'ten_mig_01064', 'rm_mig_01064', 'act_mig_human', 'closed', 'hardware_control', 'pr-pop',  'pi-pop',  now())
+	`)
+	populatedAt := time.Date(2026, 12, 30, 15, 30, 0, 0, time.UTC)
+	mustExec(`
+		INSERT INTO capture_sessions(
+			id, tenant_id, room_id, created_by_actor_id, status, voice_session_id,
+			transcript_document_id, transcript_document_version_id,
+			requested_transcript_start_offset_ms, transcript_start_offset_ms, transcript_end_offset_ms,
+			quick_notes_state, quick_notes, last_retranscribed_at
+		) VALUES
+			('cap_mig_null', 'ten_mig_01064', 'rm_mig_01064', 'act_mig_human', 'finalized', 'vs_mig_null', 'doc_mig_tr', 'dver_mig_tr', 0, 0, 60000, 'ready', '{"title":"Mig Null","sections":[]}'::jsonb, NULL),
+			('cap_mig_pop',  'ten_mig_01064', 'rm_mig_01064', 'act_mig_human', 'finalized', 'vs_mig_pop',  'doc_mig_tr', 'dver_mig_tr', 0, 0, 60000, 'ready', '{"title":"Mig Pop","sections":[]}'::jsonb, $1)
+	`, populatedAt)
+
+	pgxConn, err := pgx.ConnectConfig(ctx, tempCfg)
+	if err != nil {
+		t.Fatalf("pgx connect tempDB: %v", err)
+	}
+	t.Cleanup(func() { _ = pgxConn.Close(context.Background()) })
+
+	var nullType string
+	var nullTS pgtype.Timestamptz
+	if err := pgxConn.QueryRow(ctx, `
+		SELECT pg_typeof(effective_transcript_updated_at)::text, effective_transcript_updated_at
+		FROM memory_source.meeting_summary_inputs
+		WHERE capture_id = 'cap_mig_null'
+	`).Scan(&nullType, &nullTS); err != nil {
+		t.Fatalf("scan NULL effective_transcript_updated_at into pgtype.Timestamptz: %v", err)
+	}
+	if nullType != "timestamp with time zone" || nullTS.Valid {
+		t.Fatalf("NULL row mismatch: pg_typeof=%q valid=%v (want timestamp with time zone, valid=false)", nullType, nullTS.Valid)
+	}
+
+	var popType string
+	var popTS pgtype.Timestamptz
+	if err := pgxConn.QueryRow(ctx, `
+		SELECT pg_typeof(effective_transcript_updated_at)::text, effective_transcript_updated_at
+		FROM memory_source.meeting_summary_inputs
+		WHERE capture_id = 'cap_mig_pop'
+	`).Scan(&popType, &popTS); err != nil {
+		t.Fatalf("scan populated effective_transcript_updated_at into pgtype.Timestamptz: %v", err)
+	}
+	if popType != "timestamp with time zone" || !popTS.Valid || !popTS.Time.UTC().Equal(populatedAt) {
+		t.Fatalf("populated row mismatch: pg_typeof=%q valid=%v time=%v want %v", popType, popTS.Valid, popTS.Time, populatedAt)
 	}
 }

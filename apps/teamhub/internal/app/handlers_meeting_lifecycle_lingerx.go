@@ -279,8 +279,7 @@ func meetingPreBriefResultModel(b meetingworkspace.PreMeetingBriefResult) httpap
 }
 
 func nonNilStringSlice(in []string) []string {
-	if in == nil {
-		return []string{}
-	}
-	return append([]string(nil), in...)
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }

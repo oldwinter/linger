@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
@@ -44,15 +45,19 @@ func (a *App) registerMeetingWorkspace() {
 
 	var audioExists meetingworkspace.AudioObjectChecker
 	if a.artifacts != nil {
-		audioExists = func(ctx context.Context, objectKey string) (bool, error) {
-			_, err := a.artifacts.Head(ctx, objectKey)
-			if errors.Is(err, os.ErrNotExist) {
-				return false, nil
+		if checker, ok := a.artifacts.(artifact.ExistenceObjectStore); ok {
+			audioExists = checker.Exists
+		} else {
+			audioExists = func(ctx context.Context, objectKey string) (bool, error) {
+				_, err := a.artifacts.Head(ctx, objectKey)
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, artifact.ErrNotFound) {
+					return false, nil
+				}
+				if err != nil {
+					return false, err
+				}
+				return true, nil
 			}
-			if err != nil {
-				return false, err
-			}
-			return true, nil
 		}
 	}
 

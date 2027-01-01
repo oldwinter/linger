@@ -72,6 +72,10 @@ var (
 	ErrForbidden = errors.New("meeting workspace resource access is forbidden")
 	// ErrMeetingArchived reports an operation rejected because the meeting is hidden or archived.
 	ErrMeetingArchived = errors.New("meeting is archived or hidden")
+	// ErrInvalidIdempotencyKey reports a malformed or mismatched Idempotency-Key.
+	ErrInvalidIdempotencyKey = errors.New("idempotency key is invalid")
+	// ErrIdempotencyInProgress reports an active in-flight idempotent request whose bounded wait expired.
+	ErrIdempotencyInProgress = errors.New("idempotent request is currently in progress")
 )
 
 // RoomMessagePublisher publishes a formatted meeting summary into an authorized Room.
@@ -93,6 +97,9 @@ type Service struct {
 	preBriefRuntimeSynthesizer PreBriefSynthesizer
 	audioObjectExists          AudioObjectChecker
 	confirmLockHook            func(stage string)
+	idemWaitHook               func()
+	idemWaitTimeout            time.Duration
+	idemStaleTTL               time.Duration
 	beginTx                    func(ctx context.Context, fn func(pgx.Tx) error) error
 }
 
@@ -847,7 +854,7 @@ func (s *Service) GetPreferences(ctx context.Context, tenantID, ownerActorID str
 // UpdatePreferencesInput carries partial updates for WorkspacePreferences.
 type UpdatePreferencesInput struct {
 	AutoSummarizeMeetings    *bool
-	AutoPrepareMeetingBriefs *bool
+	AutoPrepareMeetingBriefs *bool `json:",omitempty"`
 	DefaultTemplateID        *string
 	DefaultLengthMode        *string
 	AutoFormatSet            bool

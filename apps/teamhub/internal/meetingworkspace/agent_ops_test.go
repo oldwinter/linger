@@ -1,6 +1,7 @@
 package meetingworkspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 )
 
 func TestMeetingWorkspaceStateVersionTokens(t *testing.T) {
@@ -566,5 +568,100 @@ func TestUpsertSpeakerAgentLockOrderPreferencesAndSegmentCount(t *testing.T) {
 	}
 	if !updatedPrefs.AutoSummarizeMeetings || updatedPrefs.SelfSpeakerProfile == nil || updatedPrefs.SelfSpeakerProfile.DisplayName != "Owner Name" {
 		t.Fatalf("UpdatePreferences lost self speaker profile: %+v", updatedPrefs)
+	}
+}
+
+// TestPreferencesSetIdempotencyHashPreservesPreUpgradePayloadWhenAutoPrepareOmitted
+// proves P2-07: when AutoPrepareMeetingBriefs is nil (pre-upgrade Agent
+// preferences_set retry), the serialized UpdatePreferencesInput JSON and
+// SHA-256 idempotency hash remain byte-identical to the pre-upgrade struct.
+func TestPreferencesSetIdempotencyHashPreservesPreUpgradePayloadWhenAutoPrepareOmitted(t *testing.T) {
+	t.Parallel()
+
+	type preUpgradeUpdatePreferencesInput struct {
+		AutoSummarizeMeetings *bool
+		DefaultTemplateID     *string
+		DefaultLengthMode     *string
+		AutoFormatSet         bool
+		AutoFormatInstruction string
+		AutoFormatVariables   []string
+		SelfSpeakerProfileSet bool
+		SelfSpeakerProfile    *SelfSpeakerProfile
+	}
+
+	autoSum := true
+	tplID := "decisions_actions"
+	mode := "detailed"
+
+	preUpgradePayload := struct {
+		Action               string                           `json:"action"`
+		TenantID             string                           `json:"tenant_id"`
+		OwnerActorID         string                           `json:"owner_actor_id"`
+		Update               preUpgradeUpdatePreferencesInput `json:"update"`
+		ExpectedStateVersion string                           `json:"expected_state_version,omitempty"`
+	}{
+		Action:       "preferences_set",
+		TenantID:     "ten_1",
+		OwnerActorID: "act_1",
+		Update: preUpgradeUpdatePreferencesInput{
+			AutoSummarizeMeetings: &autoSum,
+			DefaultTemplateID:     &tplID,
+			DefaultLengthMode:     &mode,
+			AutoFormatSet:         true,
+			AutoFormatInstruction: "Use {{meeting_title}}",
+			AutoFormatVariables:   []string{"meeting_title"},
+		},
+		ExpectedStateVersion: "mpref1:1",
+	}
+
+	postUpgradeNilPayload := struct {
+		Action               string                 `json:"action"`
+		TenantID             string                 `json:"tenant_id"`
+		OwnerActorID         string                 `json:"owner_actor_id"`
+		Update               UpdatePreferencesInput `json:"update"`
+		ExpectedStateVersion string                 `json:"expected_state_version,omitempty"`
+	}{
+		Action:       "preferences_set",
+		TenantID:     "ten_1",
+		OwnerActorID: "act_1",
+		Update: UpdatePreferencesInput{
+			AutoSummarizeMeetings: &autoSum,
+			DefaultTemplateID:     &tplID,
+			DefaultLengthMode:     &mode,
+			AutoFormatSet:         true,
+			AutoFormatInstruction: "Use {{meeting_title}}",
+			AutoFormatVariables:   []string{"meeting_title"},
+		},
+		ExpectedStateVersion: "mpref1:1",
+	}
+
+	preJSON, err := json.Marshal(preUpgradePayload)
+	if err != nil {
+		t.Fatalf("marshal pre-upgrade payload: %v", err)
+	}
+	postNilJSON, err := json.Marshal(postUpgradeNilPayload)
+	if err != nil {
+		t.Fatalf("marshal post-upgrade nil payload: %v", err)
+	}
+	if !bytes.Equal(preJSON, postNilJSON) {
+		t.Fatalf("P2-07 JSON drift when AutoPrepareMeetingBriefs is nil:\npre:  %s\npost: %s", preJSON, postNilJSON)
+	}
+	preHash := idempotency.HashRequest(preUpgradePayload)
+	postNilHash := idempotency.HashRequest(postUpgradeNilPayload)
+	if !bytes.Equal(preHash, postNilHash) {
+		t.Fatalf("P2-07 idempotency hash mismatch: pre=%x postNil=%x", preHash, postNilHash)
+	}
+
+	autoPrepTrue := true
+	autoPrepFalse := false
+	postTruePayload := postUpgradeNilPayload
+	postTruePayload.Update.AutoPrepareMeetingBriefs = &autoPrepTrue
+	postFalsePayload := postUpgradeNilPayload
+	postFalsePayload.Update.AutoPrepareMeetingBriefs = &autoPrepFalse
+
+	postTrueHash := idempotency.HashRequest(postTruePayload)
+	postFalseHash := idempotency.HashRequest(postFalsePayload)
+	if bytes.Equal(preHash, postTrueHash) || bytes.Equal(preHash, postFalseHash) || bytes.Equal(postTrueHash, postFalseHash) {
+		t.Fatalf("explicit AutoPrepareMeetingBriefs true/false must produce distinct hashes")
 	}
 }

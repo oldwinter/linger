@@ -58,6 +58,23 @@ func TestMeetingPreBriefSkippedAndNoHistoryMarshalEmptyArraysNeverNull(t *testin
 				CreatedAt:        now,
 			},
 		},
+		{
+			name: "non_nil_empty_slices_serialize_as_empty_arrays_never_null",
+			brief: meetingworkspace.PreMeetingBriefResult{
+				ID:               "mpb_empty_nonnil_1",
+				CalendarSeriesID: "series_empty_nonnil",
+				Headline:         "Empty Non-Nil Brief",
+				BriefMarkdown:    "# Empty Non-Nil Brief",
+				Sections:         []meetingworkspace.PreBriefSection{{Heading: "Empty", Bullets: []string{}}},
+				SuggestedAgenda:  []string{},
+				OpenActionItems:  []meetingworkspace.PreBriefActionItem{},
+				AttendeeContext:  []meetingworkspace.PreBriefAttendeeContext{},
+				SourceMeetingIDs: []string{},
+				GenerationMode:   "deterministic",
+				TriggerKind:      "on_demand",
+				CreatedAt:        now,
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -71,6 +88,11 @@ func TestMeetingPreBriefSkippedAndNoHistoryMarshalEmptyArraysNeverNull(t *testin
 			jsonText := string(raw)
 			if strings.Contains(jsonText, ":null") {
 				t.Fatalf("pre-brief JSON must never serialize array fields as null:\n%s", jsonText)
+			}
+			for _, snippet := range []string{`"suggested_agenda":[]`, `"source_meeting_ids":[]`, `"open_action_items":[]`, `"attendee_context":[]`} {
+				if !strings.Contains(jsonText, snippet) {
+					t.Fatalf("expected raw JSON snippet %s in:\n%s", snippet, jsonText)
+				}
 			}
 
 			var decoded map[string]any

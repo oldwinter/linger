@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -223,29 +224,36 @@ func (s *Service) GetSeriesHistory(
 	}
 
 	objectExistsCache := make(map[string]bool)
-	hasVerifiedRetainedAudio := func(captureID string, audioDeleted bool) bool {
+	hasVerifiedRetainedAudio := func(captureID string, audioDeleted bool) (bool, error) {
 		if audioDeleted {
-			return false
+			return false, nil
 		}
 		keys := verifiedAudioKeysByCapture[captureID]
 		if len(keys) == 0 {
-			return false
+			return false, nil
 		}
 		if s.audioObjectExists == nil {
-			return true
+			return true, nil
 		}
 		for _, key := range keys {
 			exists, cached := objectExistsCache[key]
 			if !cached {
 				ok, checkErr := s.audioObjectExists(ctx, key)
-				exists = checkErr == nil && ok
+				if checkErr != nil {
+					if errors.Is(checkErr, os.ErrNotExist) {
+						ok = false
+					} else {
+						return false, fmt.Errorf("check retained audio object %s: %w", key, checkErr)
+					}
+				}
+				exists = ok
 				objectExistsCache[key] = exists
 			}
 			if exists {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 
 	items := make([]SeriesMeetingItem, 0, len(rows))
@@ -253,9 +261,9 @@ func (s *Service) GetSeriesHistory(
 		title := ""
 		summaryExcerpt := ""
 		summaryAvailable := false
-		// Never expose another user's memo-fused quick notes in series listings.
-		canReadQuickNotes := !row.QuickNotesMemoFused || row.CreatedByActorID == ownerActorID
-		if row.QuickNotesState.Valid && row.QuickNotesState.String == "ready" && canReadQuickNotes {
+		// Per B1.4, NEVER expose memo-fused quick notes title or excerpt in
+		// series listings to ANY viewer (including the creator).
+		if !row.QuickNotesMemoFused && row.QuickNotesState == "ready" {
 			qnTitle, qnSummary := quickNotesFallbackSummary(row.QuickNotes)
 			title = qnTitle
 			if qnSummary != "" {
@@ -274,7 +282,10 @@ func (s *Service) GetSeriesHistory(
 		if durationMS <= 0 && row.TranscriptStartOffsetMs.Valid && row.TranscriptEndOffsetMs.Valid && row.TranscriptEndOffsetMs.Int64 > row.TranscriptStartOffsetMs.Int64 {
 			durationMS = row.TranscriptEndOffsetMs.Int64 - row.TranscriptStartOffsetMs.Int64
 		}
-		hasAudio := hasVerifiedRetainedAudio(row.ID, row.AudioDeletedAt.Valid)
+		hasAudio, audioErr := hasVerifiedRetainedAudio(row.ID, row.AudioDeletedAt.Valid)
+		if audioErr != nil {
+			return SeriesHistoryPage{}, audioErr
+		}
 		item := SeriesMeetingItem{
 			MeetingID:              row.ID,
 			RoomID:                 row.RoomID,

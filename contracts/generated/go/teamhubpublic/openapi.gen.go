@@ -26600,12 +26600,18 @@ type GenerateLivePanelRequestTemplateKind string
 type GenerateMeetingPreBriefRequest struct {
 	Attendees        *[]string `json:"attendees,omitempty"`
 	CalendarSeriesId string    `json:"calendar_series_id"`
-	ForceRegenerate  *bool     `json:"force_regenerate,omitempty"`
-	IdempotencyKey   *string   `json:"idempotency_key,omitempty"`
-	LocalOnly        *bool     `json:"local_only,omitempty"`
-	MaxPriorMeetings *int      `json:"max_prior_meetings,omitempty"`
-	MeetingTitle     *string   `json:"meeting_title,omitempty"`
-	OutputLanguage   *string   `json:"output_language,omitempty"`
+
+	// ForceRegenerate Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted).
+	ForceRegenerate *bool   `json:"force_regenerate,omitempty"`
+	IdempotencyKey  *string `json:"idempotency_key,omitempty"`
+
+	// LocalOnly Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted).
+	LocalOnly *bool `json:"local_only,omitempty"`
+
+	// MaxPriorMeetings Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted).
+	MaxPriorMeetings *int    `json:"max_prior_meetings,omitempty"`
+	MeetingTitle     *string `json:"meeting_title,omitempty"`
+	OutputLanguage   *string `json:"output_language,omitempty"`
 
 	// ScheduledFor UTC timestamp in RFC 3339 format with an explicit offset.
 	ScheduledFor *Timestamp `json:"scheduled_for,omitempty"`
