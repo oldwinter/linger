@@ -304,33 +304,7 @@ stripSeparators:
 }
 
 func resolveCanonicalWindowsAppSpec(raw string) *canonicalWindowsAppSpec {
-	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
-	if trimmed == "" {
-		return nil
-	}
-	if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
-		trimmed = aumid
-	}
-	lowerRaw := strings.ToLower(trimmed)
-	// Strip URI path/query suffixes for scheme invocations such as ms-settings:about.
-	if scheme, _, hasColon := strings.Cut(lowerRaw, ":"); hasColon && !strings.ContainsAny(scheme, `/\ `) && len(scheme) > 1 {
-		if scheme == "ms-settings" || scheme == "calculator" || scheme == "ms-calculator" || scheme == "ms-photos" {
-			lowerRaw = scheme
-		}
-	}
-	norm := normalizeWindowsAppToken(lowerRaw)
-	for i := range canonicalWindowsApps {
-		spec := &canonicalWindowsApps[i]
-		for _, prefix := range spec.aumidPrefixes {
-			if lowerRaw == prefix || strings.HasPrefix(lowerRaw, prefix+"_") || strings.HasPrefix(lowerRaw, prefix+"!") {
-				return spec
-			}
-		}
-		if slices.Contains(spec.aliases, norm) {
-			return spec
-		}
-	}
-	return nil
+	return resolveCanonicalWindowsAppSpecFast(raw)
 }
 
 // windowsCanonicalSpecDesktopCandidates returns the canonical AUMIDs and

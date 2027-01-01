@@ -54,10 +54,14 @@ func stripWindowsLauncherSuffixes(base string) string {
 }
 
 func windowsStructuredLauncherKindForExe(raw string) windowsStructuredLauncherKind {
-	trimmed := foldWindowsInlineDoubleQuotes(unwrapMatchingQuotes(strings.TrimSpace(raw)))
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
 	if trimmed == "" {
 		return winStructuredLauncherNone
 	}
+	if len(trimmed) > 64 && !strings.ContainsAny(trimmed, `\/"'^`+"`"+` \t~`) {
+		return winStructuredLauncherNone
+	}
+	trimmed = foldWindowsInlineDoubleQuotes(trimmed)
 	unescaped := stripWindowsShellEscapes(trimmed)
 	directBase := strings.ToLower(permission.NormalizeWindowsAppPathBase(unescaped))
 	if directBase != "" && !strings.ContainsAny(directBase, " \t") {
@@ -935,6 +939,23 @@ func analyzeWindowsStructuredLauncherArgvWithFallback(kind windowsStructuredLaun
 			return nil, true
 		}
 		var out []*permission.Desktop
+		if isPosixEnvAssignment(targetExe) {
+			stripRes := stripPosixEnvAndPrefixesDetailed(append([]string{targetExe}, targetArgs...), nil, depth, allowTailFallback, true)
+			out = append(out, stripRes.extraCands...)
+			nextTarget := ""
+			if len(stripRes.argv) > 0 {
+				nextTarget = stripRes.argv[0]
+			}
+			if len(stripRes.envBindings) > 0 {
+				envCands, _ := inspectPosixRuntimeEnvBindings(stripRes.envBindings, nextTarget, depth, allowTailFallback)
+				out = append(out, envCands...)
+			}
+			if len(stripRes.argv) == 0 {
+				return out, true
+			}
+			targetExe = stripRes.argv[0]
+			targetArgs = stripRes.argv[1:]
+		}
 		if isDynamicWindowsCmdExecutableHead(targetExe) {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic variable in sudo target"))
 		}

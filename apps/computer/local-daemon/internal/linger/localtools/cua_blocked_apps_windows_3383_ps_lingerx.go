@@ -192,7 +192,7 @@ func hasPowerShellDynamicDotMemberCall(s string) bool {
 // compound expressions such as `(a) + (b)` or `(New-Object ...).Run(...)`.
 func peelOuterPowerShellGroupWrappers(raw string) string {
 	s := strings.TrimSpace(raw)
-	if len(s) < 3 {
+	if len(s) < 3 || s[len(s)-1] != ')' {
 		return s
 	}
 	type openSpec struct {
@@ -503,63 +503,11 @@ func powerShellNonPeelableBraceDepth(raw string) int {
 // so wrapped invocations such as `echo (Start-Process ...)` or `@(iex ...)`
 // are inspected structurally without plain-scanning string literals.
 func extractPowerShellCommandParens(raw string) []string {
-	if !strings.ContainsRune(raw, '(') {
-		return nil
-	}
-	n := len(raw)
-	inQuote := byte(0)
-	var out []string
-	for i := 0; i < n; i++ {
-		ch := raw[i]
-		if inQuote != 0 {
-			if ch == '`' && inQuote == '"' && i+1 < n {
-				i++
-				continue
-			}
-			if ch == inQuote {
-				if i+1 < n && raw[i+1] == inQuote {
-					i++
-					continue
-				}
-				inQuote = 0
-			}
-			continue
-		}
-		if ch == '`' && i+1 < n {
-			i++
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			inQuote = ch
-			continue
-		}
-		if ch != '(' {
-			continue
-		}
-		if i > 0 && raw[i-1] == '$' {
-			continue
-		}
-		if i > 0 {
-			prev := raw[i-1]
-			if isASCIIIdentChar(prev) || prev == '\'' || prev == '"' || prev == ']' || prev == ')' {
-				continue
-			}
-		}
-		closeIdx := findBalancedPowerShellClose(raw, i, '(', ')')
-		if closeIdx <= i+1 {
-			continue
-		}
-		inner := strings.TrimSpace(raw[i+1 : closeIdx])
-		if inner != "" {
-			out = append(out, inner)
-		}
-		i = closeIdx
-	}
-	return out
+	return extractPowerShellCommandParensLinear(raw)
 }
 
 func hasPowerShellInlineCommandParens(raw string) bool {
-	if !strings.ContainsRune(raw, '(') {
+	if !strings.ContainsRune(raw, '(') || !strings.ContainsRune(raw, ')') {
 		return false
 	}
 	for _, inner := range extractPowerShellCommandParens(raw) {
@@ -690,9 +638,10 @@ func hasPowerShellParenCallOp(s string) bool {
 }
 
 func analyzePowerShellParenCallOps(s string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
-	if !hasPowerShellParenCallOp(s) {
+	if !strings.ContainsRune(s, ')') || !hasPowerShellParenCallOp(s) {
 		return nil, false
 	}
+	parenMatches := computePowerShellParenMatches(s)
 	var out []*permission.Desktop
 	handled := false
 	inQuote := byte(0)
@@ -721,7 +670,10 @@ func analyzePowerShellParenCallOps(s string, depth int, allowTailFallback bool) 
 			if next < len(s) && (s[next] == '&' || s[next] == '.') {
 				afterOp := skipASCIIHorizSpace(s, next+1)
 				if afterOp < len(s) && (s[afterOp] == '(' || s[afterOp] == '$' || s[afterOp] == '\'' || s[afterOp] == '"' || s[afterOp] == '{') {
-					closeIdx := findBalancedPowerShellClose(s, i, '(', ')')
+					closeIdx := -1
+					if i < len(parenMatches) {
+						closeIdx = parenMatches[i]
+					}
 					if closeIdx > i+1 {
 						inner := strings.TrimSpace(s[i+1 : closeIdx])
 						handled = true

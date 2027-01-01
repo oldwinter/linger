@@ -247,6 +247,10 @@ func matchCmdWrappedReadOnlyServiceQueryArgs(args []string) (string, bool) {
 }
 
 func parseReadOnlyWindowsServiceQueryCommand(raw string) ([]string, bool) {
+	firstTok := scanFirstWindowsShellToken(strings.TrimSpace(raw))
+	if !isWindowsSCLauncher(firstTok) && !isWindowsNetLauncher(firstTok) && !isWindowsCmdLauncher(firstTok) {
+		return nil, false
+	}
 	candidates := []string{strings.TrimSpace(raw)}
 	if s := candidates[0]; len(s) >= 2 && s[0] == s[len(s)-1] && (s[0] == '"' || s[0] == '\'') {
 		candidates = append(candidates, strings.TrimSpace(s[1:len(s)-1]))

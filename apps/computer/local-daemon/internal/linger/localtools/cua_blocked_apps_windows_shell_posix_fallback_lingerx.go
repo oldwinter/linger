@@ -70,14 +70,19 @@ func isWindowsTerminalAUMIDOrAlias(raw string) bool {
 	if spec := resolveCanonicalWindowsLauncherSpec(trimmed); spec != nil && spec.canonicalName == "Windows Terminal" {
 		return true
 	}
-	aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed)
+	aumid := ""
+	if strings.ContainsRune(trimmed[:min(len(trimmed), 20)], ':') {
+		aumid = permission.ExtractWindowsShellAppsFolderAUMID(trimmed)
+	}
 	if aumid == "" && !strings.ContainsAny(trimmed, " \t") {
 		aumid = trimmed
 	}
-	if aumid != "" && strings.HasPrefix(asciiLowerString(strings.TrimSpace(aumid)), "microsoft.windowsterminal") {
+	aumid = strings.TrimSpace(aumid)
+	const wtPrefix = "microsoft.windowsterminal"
+	if len(aumid) >= len(wtPrefix) && strings.EqualFold(aumid[:len(wtPrefix)], wtPrefix) {
 		return true
 	}
-	if !strings.ContainsAny(trimmed, `/\:`) {
+	if len(trimmed) <= 64 && !strings.ContainsAny(trimmed, `/\:`) {
 		fields := strings.Fields(asciiLowerString(trimmed))
 		switch strings.Join(fields, " ") {
 		case "windows terminal", "windows terminal preview", "terminal":
@@ -102,7 +107,7 @@ func isWindowsPosixShellWrapper(raw string) bool {
 		return false
 	}
 	switch normalizeWindowsLauncherBase(trimmed) {
-	case "bash", "sh", "dash", "zsh", "ksh", "mksh", "ash", "git-bash", "gitbash":
+	case "bash", "rbash", "sh", "dash", "zsh", "ksh", "mksh", "ash", "git-bash", "gitbash":
 		return true
 	default:
 		return false
@@ -328,13 +333,14 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 }
 
 type posixShellSegment struct {
-	argv        []string
-	quoted      []bool
-	tokFlags    []uint8
-	rawText     string
-	pipedOut    bool
-	conditional bool
-	unsafe      bool
+	argv         []string
+	quoted       []bool
+	tokFlags     []uint8
+	rawText      string
+	pipedOut     bool
+	conditional  bool
+	backgrounded bool
+	unsafe       bool
 }
 
 func splitPosixShellSegments(raw string) []posixShellSegment {
@@ -389,7 +395,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			useBuilder = false
 		}
 	}
-	flushSeg := func(endIdx int, pipedOut bool, nextCond bool) {
+	flushSeg := func(endIdx int, pipedOut bool, nextCond bool, backgrounded bool) {
 		flushTok(endIdx)
 		rawSeg := strings.TrimSpace(raw[segStart:endIdx])
 		var segArgv []string
@@ -403,13 +409,14 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 		}
 		if len(segArgv) > 0 || rawSeg != "" {
 			segments = append(segments, posixShellSegment{
-				argv:        segArgv,
-				quoted:      segQuoted,
-				tokFlags:    segFlags,
-				rawText:     rawSeg,
-				pipedOut:    pipedOut,
-				conditional: segConditional,
-				unsafe:      segUnsaf,
+				argv:         segArgv,
+				quoted:       segQuoted,
+				tokFlags:     segFlags,
+				rawText:      rawSeg,
+				pipedOut:     pipedOut,
+				conditional:  segConditional,
+				backgrounded: backgrounded,
+				unsafe:       segUnsaf,
 			})
 		}
 		segUnsaf = false
@@ -503,11 +510,17 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 		}
 		switch ch {
 		case '\'':
+			if !hasTok {
+				tokFlagBits |= posixTokLeadingQuoted
+			}
 			toBuilder(i)
 			inQuote = ch
 			hasTok = true
 			tokQuoted = true
 		case '"':
+			if !hasTok {
+				tokFlagBits |= posixTokLeadingQuoted
+			}
 			toBuilder(i)
 			inQuote = ch
 			hasTok = true
@@ -516,12 +529,12 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 		case ' ', '\t':
 			flushTok(i)
 		case '\r', '\n', ';':
-			flushSeg(i, false, false)
+			flushSeg(i, false, false, false)
 			segStart = i + 1
 		case '&':
-			curEndsWithGT := (useBuilder && cur.Len() > 0 && cur.String()[cur.Len()-1] == '>') ||
-				(!useBuilder && hasTok && tokStart >= 0 && i > tokStart && raw[i-1] == '>')
-			if curEndsWithGT && i+1 < n && (raw[i+1] == '1' || raw[i+1] == '2') {
+			curEndsWithRedir := (useBuilder && cur.Len() > 0 && (cur.String()[cur.Len()-1] == '>' || cur.String()[cur.Len()-1] == '<')) ||
+				(!useBuilder && hasTok && tokStart >= 0 && i > tokStart && (raw[i-1] == '>' || raw[i-1] == '<'))
+			if curEndsWithRedir {
 				if useBuilder {
 					cur.WriteByte(ch)
 				}
@@ -529,18 +542,39 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 				tokNonSingle = true
 				continue
 			}
+			// Bash `&>` / `&>>` combined stdout+stderr redirection.
+			if i+1 < n && raw[i+1] == '>' {
+				if hasTok {
+					flushTok(i)
+				}
+				tokStart = i
+				hasTok = true
+				tokNonSingle = true
+				continue
+			}
 			isAndAnd := i+1 < n && raw[i+1] == '&'
-			flushSeg(i, false, isAndAnd)
+			flushSeg(i, false, isAndAnd, !isAndAnd)
 			if isAndAnd {
 				i++
 			}
 			segStart = i + 1
 		case '|':
+			// POSIX `>|` noclobber redirection (not a pipe).
+			curEndsWithGT := (useBuilder && cur.Len() > 0 && cur.String()[cur.Len()-1] == '>') ||
+				(!useBuilder && hasTok && tokStart >= 0 && i > tokStart && raw[i-1] == '>')
+			if curEndsWithGT {
+				if useBuilder {
+					cur.WriteByte(ch)
+				}
+				hasTok = true
+				tokNonSingle = true
+				continue
+			}
 			if i+1 < n && raw[i+1] == '|' {
-				flushSeg(i, false, true)
+				flushSeg(i, false, true, false)
 				i++
 			} else {
-				flushSeg(i, true, false)
+				flushSeg(i, true, false, false)
 			}
 			segStart = i + 1
 		case '<', '>':
@@ -580,6 +614,25 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			if i+1 < n && raw[i+1] == '(' {
 				segUnsaf = true
+			}
+			if hasTok {
+				var curTok string
+				if useBuilder {
+					curTok = cur.String()
+				} else if tokStart >= 0 {
+					curTok = raw[tokStart:i]
+				}
+				keepAttached := isPosixNumericFD(curTok) ||
+					curTok == "&" || curTok == ">" || curTok == "<" ||
+					strings.HasSuffix(curTok, ">") || strings.HasSuffix(curTok, "<")
+				if !keepAttached {
+					if endB, ok := isPosixBashVarFDPrefix(curTok); ok && endB == len(curTok) {
+						keepAttached = true
+					}
+				}
+				if !keepAttached {
+					flushTok(i)
+				}
 			}
 			if useBuilder {
 				cur.WriteByte(ch)
@@ -622,98 +675,14 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 	if inQuote != 0 {
 		segUnsaf = true
 	}
-	flushSeg(n, false, false)
+	flushSeg(n, false, false, false)
 	return segments
 }
 
 // extractPosixCommandSubstitutions extracts balanced `$(...)` and backtick
 // command substitutions outside single quotes (including inside double quotes).
 func extractPosixCommandSubstitutions(raw string) []string {
-	if !strings.ContainsAny(raw, "$`<>") {
-		return nil
-	}
-	var out []string
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if inSingle {
-			if ch == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if ch == '\\' && i+1 < len(raw) {
-			i++
-			continue
-		}
-		if ch == '"' {
-			inDouble = !inDouble
-			continue
-		}
-		if !inDouble && ch == '\'' {
-			inSingle = true
-			continue
-		}
-		isProcSub := !inDouble && (ch == '<' || ch == '>')
-		if (ch == '$' || isProcSub) && i+1 < len(raw) && raw[i+1] == '(' {
-			depth := 1
-			start := i + 2
-			j := start
-			subQuote := byte(0)
-			for j < len(raw) && depth > 0 {
-				c := raw[j]
-				if subQuote != 0 {
-					if c == '\\' && subQuote == '"' && j+1 < len(raw) {
-						j += 2
-						continue
-					}
-					if c == subQuote {
-						subQuote = 0
-					}
-					j++
-					continue
-				}
-				switch c {
-				case '\'', '"':
-					subQuote = c
-				case '(':
-					depth++
-				case ')':
-					depth--
-				}
-				j++
-			}
-			if depth == 0 {
-				if inner := strings.TrimSpace(raw[start : j-1]); inner != "" {
-					out = append(out, inner)
-				}
-				i = j - 1
-			}
-			continue
-		}
-		if ch == '`' {
-			start := i + 1
-			j := start
-			for j < len(raw) {
-				if raw[j] == '\\' && j+1 < len(raw) {
-					j += 2
-					continue
-				}
-				if raw[j] == '`' {
-					break
-				}
-				j++
-			}
-			if j < len(raw) {
-				if inner := strings.TrimSpace(raw[start:j]); inner != "" {
-					out = append(out, inner)
-				}
-				i = j
-			}
-		}
-	}
-	return out
+	return extractPosixCommandSubstitutionsLinear(raw)
 }
 
 func isPosixEnvAssignment(tok string) bool {
@@ -731,12 +700,26 @@ func isPosixEnvAssignment(tok string) bool {
 	return true
 }
 
-func stripPosixEnvAndPrefixes(argv []string) []string {
-	out, _ := stripPosixEnvAndPrefixesWithFlags(argv, nil)
-	return out
+type posixPrefixStripResult struct {
+	argv        []string
+	flags       []uint8
+	envBindings []posixEnvBinding
+	extraCands  []*permission.Desktop
 }
 
-func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, []uint8) {
+func stripPosixEnvAndPrefixes(argv []string) []string {
+	res := stripPosixEnvAndPrefixesDetailed(argv, nil, 0, false, false)
+	return res.argv
+}
+
+// stripPosixEnvAndPrefixesDetailed unwraps leading redirections, inline
+// `VAR=VAL` assignments, `env` (including `-S`), shell control prefixes, and
+// transparent POSIX wrappers (`timeout`, `nice`, `nohup`, `strace`, `ltrace`,
+// `rlwrap`, `fakeroot`, `unshare`, `nsenter`, `doas`, `pkexec`, `chroot`, etc.)
+// while collecting every stripped `VAR=VAL` binding and wrapper extra-execution
+// candidate so chained wrappers can never silently drop env injections.
+func stripPosixEnvAndPrefixesDetailed(argv []string, flags []uint8, depth int, allowTailFallback, inspectExtras bool) posixPrefixStripResult {
+	var res posixPrefixStripResult
 	idx := 0
 	for idx < len(argv) {
 		tok := strings.TrimSpace(argv[idx])
@@ -744,16 +727,37 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 			idx++
 			continue
 		}
+		if !isPosixRedirTokenQuoted(flags, idx) {
+			if consumesNext, _, isRedir, _ := matchPosixRedirToken(tok); isRedir {
+				idx++
+				if consumesNext && idx < len(argv) {
+					idx++
+				}
+				continue
+			}
+		}
 		if isPosixEnvAssignment(tok) {
+			if inspectExtras {
+				if name, val, ok := extractPosixAssignmentBinding(argv[idx]); ok {
+					res.envBindings = append(res.envBindings, posixEnvBinding{name: name, val: val})
+				}
+			}
 			idx++
 			continue
 		}
 		low := asciiLowerString(tok)
 		base := normalizeWindowsLauncherBase(tok)
 		if base == "env" {
-			expanded, dyn := expandPosixEnvArgs(argv[idx+1:])
+			expanded, envPairs, dyn := expandPosixEnvArgsWithBindings(argv[idx+1:])
+			if inspectExtras && len(envPairs) > 0 {
+				res.envBindings = append(res.envBindings, envPairs...)
+			}
 			if dyn {
-				return append([]string{"$env_split_dynamic"}, expanded...), nil
+				res.argv = append([]string{"$env_split_dynamic"}, expanded...)
+				if inspectExtras {
+					res.extraCands = append(res.extraCands, windowsFailClosedBlockedAppDesktop("dynamic POSIX env -S command expansion"))
+				}
+				return res
 			}
 			if len(flags) == len(argv) && len(expanded) <= len(argv[idx+1:]) && !hasEnvSplitStringFlag(argv[idx+1:]) {
 				flags = flags[len(flags)-len(expanded):]
@@ -799,7 +803,7 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 				idx = doIdx + 1
 				continue
 			}
-			return nil, nil
+			return res
 		case "command":
 			idx++
 			for idx < len(argv) {
@@ -825,6 +829,18 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 			}
 			continue
 		}
+		if nextIdx, wrapEnv, wrapCands, matched := parsePosix3562WrapperPrefix(argv, idx, depth, allowTailFallback, inspectExtras); matched {
+			if inspectExtras {
+				if len(wrapEnv) > 0 {
+					res.envBindings = append(res.envBindings, wrapEnv...)
+				}
+				if len(wrapCands) > 0 {
+					res.extraCands = append(res.extraCands, wrapCands...)
+				}
+			}
+			idx = nextIdx
+			continue
+		}
 		if nextIdx, matched := skipPosixExternalWrapperPrefix(argv, idx); matched {
 			idx = nextIdx
 			continue
@@ -832,13 +848,13 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 		break
 	}
 	if idx >= len(argv) {
-		return nil, nil
+		return res
 	}
-	var outFlags []uint8
+	res.argv = argv[idx:]
 	if idx < len(flags) {
-		outFlags = flags[idx:]
+		res.flags = flags[idx:]
 	}
-	return argv[idx:], outFlags
+	return res
 }
 
 func hasEnvSplitStringFlag(args []string) bool {

@@ -98,20 +98,30 @@ func (idx *psDotMethodIndex) hasMethodAfter(nameLow string, minPos int) bool {
 // analyzePowerShellDotExecMethodsIndexed inspects PowerShell dynamic dot
 // methods (`InvokeScript`, `NewScriptBlock`, `ExpandString`, `CreatePipeline`,
 // `AddScript`, `AddCommand` + `.AddArgument` chains, and `StartInfo`) in O(N)
-// total time using a single pre-built psDotMethodIndex.
-func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
+// total time using a pre-built psDotMethodIndex and O(N) paren match table.
+func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex, parenMatches []int, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	var out []*permission.Desktop
 	handled := false
+	hasCloseParen := strings.IndexByte(s, ')') >= 0
+	lookupClose := func(openParen int) int {
+		if !hasCloseParen {
+			return -1
+		}
+		if openParen >= 0 && openParen < len(parenMatches) {
+			return parenMatches[openParen]
+		}
+		return findBalancedPowerShellClose(s, openParen, '(', ')')
+	}
 
 	// 1. $ExecutionContext.InvokeCommand.{InvokeScript,NewScriptBlock,ExpandString}
 	for _, meth := range []string{"invokescript", "newscriptblock", "expandstring"} {
 		for _, ci := range idx.byName[meth] {
 			call := idx.calls[ci]
 			handled = true
-			closeIdx := findBalancedPowerShellClose(s, call.openParen, '(', ')')
+			closeIdx := lookupClose(call.openParen)
 			if closeIdx <= call.openParen {
 				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell InvokeCommand."+meth+" call"))
-				continue
+				break
 			}
 			args := splitPowerShellTopLevelCommas(s[call.openParen+1 : closeIdx])
 			if len(args) != 1 {
@@ -131,10 +141,10 @@ func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex
 		for _, ci := range idx.byName[meth] {
 			call := idx.calls[ci]
 			handled = true
-			closeIdx := findBalancedPowerShellClose(s, call.openParen, '(', ')')
+			closeIdx := lookupClose(call.openParen)
 			if closeIdx <= call.openParen {
 				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell "+meth+" call"))
-				continue
+				break
 			}
 			inner := strings.TrimSpace(s[call.openParen+1 : closeIdx])
 			if inner == "" {
@@ -154,10 +164,10 @@ func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex
 	for _, ci := range idx.byName["addscript"] {
 		call := idx.calls[ci]
 		handled = true
-		closeIdx := findBalancedPowerShellClose(s, call.openParen, '(', ')')
+		closeIdx := lookupClose(call.openParen)
 		if closeIdx <= call.openParen {
 			out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell addscript call"))
-			continue
+			break
 		}
 		args := splitPowerShellTopLevelCommas(s[call.openParen+1 : closeIdx])
 		if len(args) == 0 {
@@ -173,27 +183,47 @@ func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex
 	}
 
 	// 4. [PowerShell]::Create().AddCommand(...).AddArgument(...) in linear O(N)
-	// time: each AddCommand consumes only the AddArgument calls up to the next
-	// AddCommand/AddScript/Invoke call, with deduplication on repeated chains.
+	// time with O(1) paren lookup, fast-path plain command candidates, and a
+	// bounded nested-wrapper unpack budget.
 	addCmdIdxs := idx.byName["addcommand"]
 	var seenAddCmd map[string]struct{}
 	if len(addCmdIdxs) > 8 {
 		seenAddCmd = make(map[string]struct{}, min(len(addCmdIdxs), 64))
 	}
+	nestedUnpackBudget := 64
 	for _, ci := range addCmdIdxs {
 		call := idx.calls[ci]
 		handled = true
-		closeIdx := findBalancedPowerShellClose(s, call.openParen, '(', ')')
+		closeIdx := lookupClose(call.openParen)
 		if closeIdx <= call.openParen {
 			out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced PowerShell addcommand call"))
-			continue
+			break
 		}
-		args := splitPowerShellTopLevelCommas(s[call.openParen+1 : closeIdx])
-		if len(args) == 0 {
+		innerArg := strings.TrimSpace(s[call.openParen+1 : closeIdx])
+		if innerArg == "" {
 			out = append(out, windowsFailClosedBlockedAppDesktop("empty PowerShell addcommand call"))
 			continue
 		}
-		folded, static := foldPowerShellStringExpr(args[0])
+		var firstArg string
+		if strings.IndexByte(innerArg, ',') < 0 {
+			firstArg = innerArg
+		} else {
+			args := splitPowerShellTopLevelCommas(innerArg)
+			if len(args) == 0 {
+				out = append(out, windowsFailClosedBlockedAppDesktop("empty PowerShell addcommand call"))
+				continue
+			}
+			firstArg = args[0]
+		}
+		var (
+			folded string
+			static bool
+		)
+		if len(firstArg) >= 2 && firstArg[0] == '\'' && firstArg[len(firstArg)-1] == '\'' && strings.IndexByte(firstArg[1:len(firstArg)-1], '\'') < 0 {
+			folded, static = firstArg[1:len(firstArg)-1], true
+		} else {
+			folded, static = foldPowerShellStringExpr(firstArg)
+		}
 		if !static {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell addcommand argument"))
 			continue
@@ -211,7 +241,7 @@ func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex
 			if nextCall.nameLow != "addargument" {
 				continue
 			}
-			aClose := findBalancedPowerShellClose(s, nextCall.openParen, '(', ')')
+			aClose := lookupClose(nextCall.openParen)
 			if aClose <= nextCall.openParen {
 				hasDynArg = true
 				break
@@ -222,17 +252,31 @@ func analyzePowerShellDotExecMethodsIndexed(s, low string, idx *psDotMethodIndex
 				hasDynArg = true
 			}
 		}
-		if hasDynArg && (windowsStructuredLauncherKindForExe(folded) != winStructuredLauncherNone ||
-			windowsWrapperKindForExe(folded) != winWrapperNone ||
-			isWindowsIndirectLauncher(folded)) {
+		isComplexTarget := isPowerShellAddCommandComplexTarget(folded)
+		if hasDynArg && isComplexTarget {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell AddCommand argument"))
 		}
 		if seenAddCmd != nil {
-			key := folded + "\x00" + strings.Join(cmdArgs, "\x00")
+			key := folded
+			if len(cmdArgs) > 0 {
+				key = folded + "\x00" + strings.Join(cmdArgs, "\x00")
+			}
 			if _, dup := seenAddCmd[key]; dup {
 				continue
 			}
 			seenAddCmd[key] = struct{}{}
+		}
+		if !isComplexTarget {
+			out = append(out, windowsDesktopCandidatesFromResolvedPath(folded, true)...)
+			for _, a := range cmdArgs {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(a, true)...)
+			}
+			continue
+		}
+		nestedUnpackBudget--
+		if nestedUnpackBudget < 0 {
+			out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell AddCommand nested launcher chain exceeded budget"))
+			break
 		}
 		if subCands, subHandled := analyzeWindowsUnwrappedTargetWithFallback(folded, cmdArgs, nil, depth+1, allowTailFallback); subHandled {
 			out = append(out, subCands...)
@@ -380,9 +424,11 @@ func analyzePowerShellProviderItemRaw(rawSegment string, depth int, allowTailFal
 		return nil, false
 	}
 	var (
-		providerDrive string
-		valExpr       string
-		positionals   []string
+		providerDrive  string
+		valExpr        string
+		itemTypeExpr   string
+		hasDynamicPath bool
+		positionals    []string
 	)
 	for i := 0; i < len(toks); i++ {
 		tok := strings.TrimSpace(toks[i])
@@ -411,11 +457,14 @@ func analyzePowerShellProviderItemRaw(rawSegment string, depth int, allowTailFal
 				v := consumeVal()
 				if d := classifyPowerShellProviderDrive(v); d != "" {
 					providerDrive = d
+				} else if _, static := foldPowerShellStringExpr(v); !static {
+					hasDynamicPath = true
 				}
 			case isUnambiguousOptionPrefix(lowFlag, "value", 1):
 				valExpr = consumeVal()
+			case isUnambiguousOptionPrefix(lowFlag, "itemtype", 1):
+				itemTypeExpr = consumeVal()
 			case isUnambiguousOptionPrefix(lowFlag, "name", 1),
-				isUnambiguousOptionPrefix(lowFlag, "itemtype", 1),
 				isUnambiguousOptionPrefix(lowFlag, "filter", 2),
 				isUnambiguousOptionPrefix(lowFlag, "include", 2),
 				isUnambiguousOptionPrefix(lowFlag, "exclude", 2),
@@ -428,10 +477,31 @@ func analyzePowerShellProviderItemRaw(rawSegment string, depth int, allowTailFal
 		}
 		if d := classifyPowerShellProviderDrive(tok); d != "" {
 			providerDrive = d
+		} else if len(positionals) == 0 {
+			if _, static := foldPowerShellStringExpr(tok); !static {
+				hasDynamicPath = true
+			}
 		}
 		positionals = append(positionals, tok)
 	}
 	if providerDrive == "" {
+		if hasDynamicPath || hasPowerShellSplatToken(toks) {
+			safeFileOnly := false
+			if itemTypeExpr != "" {
+				if foldedType, staticType := foldPowerShellStringExpr(itemTypeExpr); staticType && isPowerShellSafeStaticFileItemType(foldedType) {
+					if valExpr == "" {
+						safeFileOnly = true
+					} else if foldedVal, staticVal := foldPowerShellStringExpr(valExpr); staticVal && !isPowerShellDangerousAliasTarget(foldedVal) {
+						safeFileOnly = true
+					}
+				}
+			}
+			if !safeFileOnly {
+				out := windowsDesktopCandidatesFromResolvedPath(head, true)
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell PSProvider item path"))
+				return out, true
+			}
+		}
 		return nil, false
 	}
 	out := windowsDesktopCandidatesFromResolvedPath(head, true)
@@ -590,34 +660,48 @@ func analyzeWindowsMshtaScriptPayload(script string, depth int, allowTailFallbac
 
 // analyzeWindowsMshtaArgsWithFallback inspects `mshta.exe` arguments for
 // quote-split executables (`1P"a"ssword`) and inline `vbscript:` /
-// `javascript:` / `about:` script payloads.
+// `jscript:` / `javascript:` / `about:` / `mshtml:` script payloads (including
+// quote-broken protocol prefixes like `vb"s"cript:`).
 func analyzeWindowsMshtaArgsWithFallback(args []string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
 	var out []*permission.Desktop
-	for _, rawArg := range args {
+	inspectScheme := func(scheme, payload string) {
+		switch scheme {
+		case "vbscript", "about", "mshtml":
+			out = append(out, windowsFailClosedBlockedAppDesktop("Windows mshta "+scheme+": inline script execution"))
+			out = append(out, analyzeWindowsMshtaScriptPayload(payload, depth, allowTailFallback)...)
+		case "javascript", "jscript":
+			out = append(out, windowsFailClosedBlockedAppDesktop("Windows mshta "+scheme+": inline script execution"))
+			out = append(out, analyzeWindowsMshtaScriptPayload(payload, depth, allowTailFallback)...)
+			out = append(out, analyzePosixNodeCode(payload)...)
+		}
+	}
+	for i, rawArg := range args {
 		trimmed := strings.TrimSpace(rawArg)
 		if trimmed == "" {
 			continue
 		}
-		unwrapped := unwrapMatchingQuotes(trimmed)
-		low := asciiLowerString(unwrapped)
-		switch {
-		case strings.HasPrefix(low, "vbscript:"):
-			out = append(out, analyzeWindowsMshtaScriptPayload(unwrapped[len("vbscript:"):], depth, allowTailFallback)...)
-		case strings.HasPrefix(low, "javascript:"):
-			code := unwrapped[len("javascript:"):]
-			out = append(out, analyzeWindowsMshtaScriptPayload(code, depth, allowTailFallback)...)
-			out = append(out, analyzePosixNodeCode(code)...)
-		case strings.HasPrefix(low, "about:"):
-			out = append(out, analyzeWindowsMshtaScriptPayload(unwrapped[len("about:"):], depth, allowTailFallback)...)
-		default:
-			folded := foldWindowsInlineDoubleQuotes(unwrapped)
-			out = append(out, windowsDesktopCandidatesFromString(folded, true)...)
-			if strings.ContainsAny(unwrapped, " \t") {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(folded, true, depth+1, false)...)
+		if scheme, payload, ok := normalizeWindowsScriptProtocolArg(trimmed); ok {
+			if i+1 < len(args) {
+				payload = payload + " " + strings.Join(args[i+1:], " ")
 			}
+			inspectScheme(scheme, payload)
+			break
+		}
+		unwrapped := unwrapMatchingQuotes(trimmed)
+		folded := foldWindowsInlineDoubleQuotes(unwrapped)
+		if scheme, payload, ok := normalizeWindowsScriptProtocolArg(folded); ok {
+			if i+1 < len(args) {
+				payload = payload + " " + strings.Join(args[i+1:], " ")
+			}
+			inspectScheme(scheme, payload)
+			break
+		}
+		out = append(out, windowsDesktopCandidatesFromString(folded, true)...)
+		if strings.ContainsAny(unwrapped, " \t") {
+			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(folded, true, depth+1, false)...)
 		}
 	}
 	return out, true
@@ -625,8 +709,8 @@ func analyzeWindowsMshtaArgsWithFallback(args []string, depth int, allowTailFall
 
 // collectNormalizedIndirectLOLBinArgCandidates inspects quote-collapsed and
 // caret-unescaped argument tokens for indirect Windows LOLBins (`wmic`,
-// `explorer`, `pcwrun`, `mshta`, etc.) so inline quote splitting such as
-// `1P"a"ssword` never shatters blocked app names.
+// `explorer`, `pcwrun`, `mshta`, `rundll32`, etc.) so inline quote splitting
+// such as `1P"a"ssword` never shatters blocked app names.
 func collectNormalizedIndirectLOLBinArgCandidates(headExe string, argv []string, quoted []bool, dialect windowsShellDialect, depth int, allowTailFallback bool) []*permission.Desktop {
 	if len(argv) <= 1 {
 		return nil
@@ -655,6 +739,10 @@ func collectNormalizedIndirectLOLBinArgCandidates(headExe string, argv []string,
 	if isWindowsMshtaLauncher(headExe) {
 		if mshtaCands, ok := analyzeWindowsMshtaArgsWithFallback(normArgs, depth+1, allowTailFallback); ok {
 			out = append(out, mshtaCands...)
+		}
+	} else if isWindowsRundll32Launcher(headExe) {
+		if r32Cands, ok := analyzeWindowsRundll32ArgsWithFallback(normArgs, depth+1, allowTailFallback); ok {
+			out = append(out, r32Cands...)
 		}
 	}
 	return out
@@ -741,6 +829,15 @@ func resolveStructuredWindowsLaunchPayloadCandidatesWithFallback(items []string,
 			out = append(out, cands...)
 			continue
 		}
+		if isWindowsRundll32Launcher(ref) {
+			recognizedCount++
+			cands, ok := analyzeWindowsRundll32ArgsWithFallback(items, 0, allowTailFallback)
+			if !ok {
+				allHandled = false
+			}
+			out = append(out, cands...)
+			continue
+		}
 		if isWindowsIndirectLauncher(ref) {
 			hasUnknownIndirect = true
 		}
@@ -758,6 +855,22 @@ func resolveStructuredWindowsLaunchPayloadCandidatesWithFallback(items []string,
 // shell token (stripping surrounding quote characters) without scanning or
 // allocating tokens for the remainder of a long command line.
 func scanFirstWindowsShellToken(trimmed string) string {
+	// Zero-allocation fast path when no quote appears before first whitespace.
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			if i == 0 {
+				return trimmed
+			}
+			return trimmed[:i]
+		}
+		if ch == '\'' || ch == '"' {
+			goto quotedPath
+		}
+	}
+	return trimmed
+
+quotedPath:
 	var (
 		b       strings.Builder
 		inQuote byte
