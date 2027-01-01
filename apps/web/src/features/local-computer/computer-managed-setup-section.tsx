@@ -275,9 +275,10 @@ export function ManagedSetupSection({
   }, [phase, runAction, starting]);
 
   const shouldPoll =
-    phase === "installing" ||
-    phase === "awaiting_oauth" ||
-    phase === "completing";
+    !requestError &&
+    (phase === "installing" ||
+      phase === "awaiting_oauth" ||
+      phase === "completing");
 
   useEffect(() => {
     if (!shouldPoll) return;

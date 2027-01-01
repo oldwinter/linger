@@ -34,7 +34,22 @@ function normalizeAllowedEnvList(raw: unknown): TeamHubPluginEnvKeySpec[] {
   return specs;
 }
 
-function normalizeStringList(raw: unknown): string[] {
+function optionalText(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+export function isPluginCapability(
+  value: unknown,
+): value is TeamHubPluginCapability {
+  return (
+    value === "runtime" ||
+    value === "skill" ||
+    value === "channel" ||
+    value === "connector"
+  );
+}
+
+export function normalizeStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === "string");
 }
@@ -65,10 +80,18 @@ export function normalizeLocalPlugin(
   if (!id) return null;
   const rawChannels = normalizeObjectList<
     NonNullable<TeamHubLocalComputerPlugin["channels"]>[number]
-  >(raw.channels, "id");
+  >(raw.channels, "id")?.map((channel) => ({
+    ...channel,
+    name: optionalText(channel.name) || channel.id,
+  }));
   const rawConnectors = normalizeObjectList<
     NonNullable<TeamHubLocalComputerPlugin["connectors"]>[number]
-  >(raw.connectors, "id");
+  >(raw.connectors, "id")?.map((connector) => ({
+    ...connector,
+    name: optionalText(connector.name) || connector.id,
+    description: optionalText(connector.description),
+    message: optionalText(connector.message),
+  }));
   const rawSkills = normalizeObjectList<
     NonNullable<TeamHubLocalComputerPlugin["skills"]>[number]
   >(raw.skills, "name")?.map((skill) => ({
@@ -80,25 +103,30 @@ export function normalizeLocalPlugin(
       raw.models,
       "id",
     ) ?? [];
-  const capabilities = Array.isArray(raw.capabilities)
-    ? raw.capabilities.filter(
-        (item): item is TeamHubPluginCapability => typeof item === "string",
-      )
-    : undefined;
 
   return {
     ...(raw as unknown as TeamHubLocalComputerPlugin),
     id,
-    name: typeof raw.name === "string" && raw.name ? raw.name : id,
+    name: optionalText(raw.name) || id,
+    description: optionalText(raw.description),
+    version: optionalText(raw.version),
+    plugin_version: optionalText(raw.plugin_version),
+    message: optionalText(raw.message),
+    icon_svg: optionalText(raw.icon_svg),
+    install_hint: optionalText(raw.install_hint),
+    docs_url: optionalText(raw.docs_url),
+    subscription_url: optionalText(raw.subscription_url),
     enabled: Boolean(raw.enabled),
     installed: Boolean(raw.installed),
     allowed_env: normalizeAllowedEnvList(raw.allowed_env),
     configured_env_keys: normalizeStringList(raw.configured_env_keys),
     models: rawModels,
-    ...(capabilities !== undefined ? { capabilities } : {}),
-    ...(rawChannels !== undefined ? { channels: rawChannels } : {}),
-    ...(rawConnectors !== undefined ? { connectors: rawConnectors } : {}),
-    ...(rawSkills !== undefined ? { skills: rawSkills } : {}),
+    capabilities: Array.isArray(raw.capabilities)
+      ? raw.capabilities.filter(isPluginCapability)
+      : undefined,
+    channels: rawChannels,
+    connectors: rawConnectors,
+    skills: rawSkills,
   };
 }
 
@@ -156,9 +184,7 @@ export function resolvePluginCapabilities(
   plugin: Pick<TeamHubLocalComputerPlugin, "capabilities"> | null | undefined,
 ): readonly TeamHubPluginCapability[] {
   if (!plugin || !Array.isArray(plugin.capabilities)) return [];
-  return plugin.capabilities.filter(
-    (item): item is TeamHubPluginCapability => typeof item === "string",
-  );
+  return plugin.capabilities.filter(isPluginCapability);
 }
 
 export function hasAcpRuntimeCapability(

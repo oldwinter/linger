@@ -10,6 +10,23 @@ export type RuntimeSetupLoginMethod =
   components["schemas"]["RuntimeSetupLoginMethod"];
 export type RuntimeSetupStatus = components["schemas"]["RuntimeSetupStatus"];
 
+const setupPhases = new Set<RuntimeSetupStatus["phase"]>([
+  "idle",
+  "installing",
+  "installed",
+  "awaiting_oauth",
+  "completing",
+  "ready",
+  "failed",
+]);
+
+function validateSetupStatus(status: RuntimeSetupStatus): RuntimeSetupStatus {
+  if (!status || typeof status !== "object" || !setupPhases.has(status.phase)) {
+    throw new Error("Invalid runtime setup status");
+  }
+  return status;
+}
+
 export function isManagedSetupRuntime(
   runtime: TeamHubLocalRuntimeType,
 ): runtime is ManagedSetupRuntime {
@@ -33,7 +50,7 @@ export function getLocalComputerRuntimeSetup(
         signal,
       },
     ),
-  );
+  ).then(validateSetupStatus);
 }
 
 export interface RuntimeSetupActionOptions {
@@ -64,5 +81,5 @@ export function actOnLocalComputerRuntimeSetup(
         signal,
       },
     ),
-  );
+  ).then(validateSetupStatus);
 }

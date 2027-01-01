@@ -44,6 +44,32 @@ afterEach(() => {
 });
 
 describe("ComputeMeshSection", () => {
+  it("uses the peer ID for an invalid name and keeps only displayable telemetry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/local-computers/{computerId}/compute-mesh",
+      () => ({
+        peers: [
+          null,
+          42,
+          { id: {} },
+          {
+            id: "peer1",
+            display_name: {},
+            transport: {},
+            loaded_models: [{}, null, "Demo Model"],
+          },
+        ],
+        game_mode: { enabled: false, state: "disabled", active_action: "none" },
+      }),
+    );
+    renderSection("comp-1", runtime);
+    expect(await screen.findByText("peer1")).toBeVisible();
+    expect(screen.getByText("Demo Model")).toBeVisible();
+    expect(document.body).not.toHaveTextContent("[object Object]");
+  });
+
   it("loads live mesh peers, displays game mode yield details, and toggles game mode via PUT", async () => {
     const runtime = createTestTeamHubRuntime();
     const putGameMode = vi.fn(({ body }: { body: unknown }) => {

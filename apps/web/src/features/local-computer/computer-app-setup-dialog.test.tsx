@@ -289,13 +289,23 @@ describe("AppSetupDialog zero-terminal setup", () => {
     );
   });
 
-  it("retries login when web OAuth fails after installation", async () => {
+  it.each([
+    new Error("Could not start web OAuth sign-in"),
+    {},
+    { phase: "" },
+    { phase: "unknown" },
+    { phase: {} },
+    null,
+  ])("retries login after invalid setup response %#", async (failure) => {
     const post = vi
       .fn()
       .mockResolvedValueOnce({
         data: { runtime: "claude", phase: "installed" },
       })
-      .mockRejectedValueOnce(new Error("Could not start web OAuth sign-in"))
+      .mockImplementationOnce(async () => {
+        if (failure instanceof Error) throw failure;
+        return { data: failure };
+      })
       .mockResolvedValueOnce({
         data: {
           runtime: "claude",

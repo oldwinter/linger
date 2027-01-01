@@ -1,4 +1,10 @@
-const CHANNEL_NAME = "linger.local-computer-enrollment.v1";
+const enrollmentChannel = "linger.local-computer-enrollment.v1";
+// Node shares native channels across Vitest threads. Each test module graph
+// needs a private channel while browser tabs must agree on the public name.
+const CHANNEL_NAME =
+  import.meta.env.MODE === "test"
+    ? `${enrollmentChannel}.${crypto.randomUUID()}`
+    : enrollmentChannel;
 
 export interface LocalComputerEnrollmentCreated {
   readonly computerId: string;
