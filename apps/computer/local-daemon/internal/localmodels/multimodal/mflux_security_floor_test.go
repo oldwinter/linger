@@ -223,8 +223,9 @@ func TestMFluxPillowAndPythonSecurityFloorFailClosed(t *testing.T) {
 			if st.SecurityFloorOK == nil || *st.SecurityFloorOK {
 				t.Fatalf("expected security_floor_ok=false in Status(), got %+v", st)
 			}
-			if st.PillowVulnerable != tc.wantPillowVuln {
-				t.Fatalf("status.PillowVulnerable = %v, want %v", st.PillowVulnerable, tc.wantPillowVuln)
+			gotPillowVuln := st.PillowVulnerable != nil && *st.PillowVulnerable
+			if gotPillowVuln != tc.wantPillowVuln {
+				t.Fatalf("status.PillowVulnerable = %v, want %v", gotPillowVuln, tc.wantPillowVuln)
 			}
 			foundAdv := false
 			for _, adv := range st.SecurityAdvisories {

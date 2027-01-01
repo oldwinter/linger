@@ -17,16 +17,22 @@ import (
 func TestLocalMediaMFluxV025StatusContractAndPillowSecurityFloor(t *testing.T) {
 	t.Parallel()
 
+	var capturedGenReq map[string]any
 	mockMFlux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/images/generations" {
 			http.NotFound(w, r)
 			return
 		}
+		_ = json.NewDecoder(r.Body).Decode(&capturedGenReq)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": []map[string]string{
 				{"b64_json": base64.StdEncoding.EncodeToString(testPNGBytes)},
 			},
+			"quantization":           capturedGenReq["quantization"],
+			"small_text_encoder":     capturedGenReq["small_text_encoder"],
+			"prequantized_fast_path": true,
+			"resolved_repo_id":       "mflux-community/qwen-image-2-1-mflux-q3",
 		})
 	}))
 	defer mockMFlux.Close()
@@ -98,12 +104,12 @@ func TestLocalMediaMFluxV025StatusContractAndPillowSecurityFloor(t *testing.T) {
 		t.Fatalf("missing mflux_capabilities or supported_frontier_models in %s", string(statusRaw))
 	}
 
-	// Generate qwen-image-2.1 via HTTP API and check additive LocalMediaJobRecord fields.
+	// Generate qwen-image-2.1 via HTTP API and check wire forwarding + peer-confirmed LocalMediaJobRecord fields.
 	genReq, _ := http.NewRequestWithContext(
 		t.Context(),
 		http.MethodPost,
 		svc.GatewayURL()+"/v1/local-media/images/generations",
-		bytes.NewReader([]byte(`{"model":"qwen-image-2.1","prompt":"minimalist mountain poster","quantization":"q4"}`)),
+		bytes.NewReader([]byte(`{"model":"qwen-image-2.1","prompt":"minimalist mountain poster","quantization":"q3"}`)),
 	)
 	genReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
 	genReq.Header.Set("Content-Type", "application/json")
@@ -116,15 +122,18 @@ func TestLocalMediaMFluxV025StatusContractAndPillowSecurityFloor(t *testing.T) {
 	if genResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST generate = %d body=%s", genResp.StatusCode, string(genRaw))
 	}
+	if capturedGenReq["quantization"] != multimodal.MFluxQuantTierQ3 || capturedGenReq["small_text_encoder"] != true {
+		t.Fatalf("expected attached request to send quantization and small_text_encoder, got %+v", capturedGenReq)
+	}
 	var job LocalMediaJobRecord
 	if err := json.Unmarshal(genRaw, &job); err != nil {
 		t.Fatalf("decode job: %v", err)
 	}
 	if job.Model != multimodal.PresetQwenImage21ID ||
-		job.Quantization != multimodal.MFluxQuantTierQ4 ||
+		job.Quantization != multimodal.MFluxQuantTierQ3 ||
 		!job.SmallTextEncoder ||
 		!job.PrequantizedFastPath ||
-		job.ResolvedRepoID != "mflux-community/qwen-image-2.1-mflux-q4" {
+		job.ResolvedRepoID != "mflux-community/qwen-image-2-1-mflux-q3" {
 		t.Fatalf("unexpected LocalMediaJobRecord v0.25.0 fields: %+v", job)
 	}
 
@@ -190,5 +199,176 @@ func TestLocalMediaMFluxV025StatusContractAndPillowSecurityFloor(t *testing.T) {
 	}
 	if errEnv.Error.Code != multimodal.CodeMFluxPillowVulnerable {
 		t.Fatalf("error.code = %q, want %q", errEnv.Error.Code, multimodal.CodeMFluxPillowVulnerable)
+	}
+}
+
+func TestLocalMediaMFluxV025R2StatusProjectionAndAttachedWireParity(t *testing.T) {
+	t.Parallel()
+
+	var capturedBody map[string]any
+	mockPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/images/generations" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{
+				{"b64_json": base64.StdEncoding.EncodeToString(testPNGBytes)},
+			},
+			"quantization":           capturedBody["quantization"],
+			"small_text_encoder":     capturedBody["small_text_encoder"],
+			"prequantized_fast_path": true,
+			"resolved_repo_id":       "mflux-community/qwen-image-2-1-mflux-q3",
+		})
+	}))
+	defer mockPeer.Close()
+
+	// P3 #13: Legacy 0.24.0 status must preserve known-false booleans identically
+	// in BOTH direct MFluxStatus JSON and /v1/local-media/status map.
+	arb24 := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+	})
+	mflux024, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		BaseURL:    mockPeer.URL,
+		HTTPClient: mockPeer.Client(),
+		Arbiter:    arb24,
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			return multimodal.MFluxRuntimeProbe{
+				MFluxVersion:  "0.24.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter 0.24: %v", err)
+	}
+	directRaw, _ := json.Marshal(mflux024.Status())
+	var directMap map[string]any
+	_ = json.Unmarshal(directRaw, &directMap)
+
+	svc024, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb24,
+		MFlux:          mflux024,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService 0.24: %v", err)
+	}
+	if err := svc024.Start(); err != nil {
+		t.Fatalf("Start 0.24: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc024.Close(ctx)
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	stReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, svc024.GatewayURL()+"/v1/local-media/status", nil)
+	stReq.Header.Set("Authorization", "Bearer "+svc024.BearerToken())
+	stResp, err := client.Do(stReq)
+	if err != nil {
+		t.Fatalf("GET status 0.24: %v", err)
+	}
+	stRaw, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	var httpMap map[string]any
+	_ = json.Unmarshal(stRaw, &httpMap)
+
+	for _, key := range []string{"prequantized_supported", "small_text_encoder_default", "pillow_vulnerable"} {
+		dv, dOK := directMap[key]
+		hv, hOK := httpMap[key]
+		if !dOK || !hOK || dv != false || hv != false {
+			t.Fatalf("projection mismatch for known-false %q: direct=(%v,%v) http=(%v,%v)", key, dv, dOK, hv, hOK)
+		}
+	}
+
+	// P2 #9 over HTTP: attached 0.24.0 must reject iris-3b with HTTP 503 MFLUX_VERSION_UNSUPPORTED.
+	irisReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		svc024.GatewayURL()+"/v1/local-media/images/generations",
+		bytes.NewReader([]byte(`{"model":"iris-3b","prompt":"should reject on attached 0.24.0"}`)),
+	)
+	irisReq.Header.Set("Authorization", "Bearer "+svc024.BearerToken())
+	irisReq.Header.Set("Content-Type", "application/json")
+	irisResp, err := client.Do(irisReq)
+	if err != nil {
+		t.Fatalf("POST iris 0.24: %v", err)
+	}
+	irisRaw, _ := io.ReadAll(irisResp.Body)
+	_ = irisResp.Body.Close()
+	if irisResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("attached 0.24.0 iris-3b status = %d, want 503; body=%s", irisResp.StatusCode, string(irisRaw))
+	}
+	if capturedBody != nil {
+		t.Fatalf("attached 0.24.0 must reject iris-3b before HTTP POST, got body=%+v", capturedBody)
+	}
+
+	// P2 #8 over HTTP: attached 0.25.0 Qwen q3 sends options on the wire and records peer-confirmed values.
+	mflux025, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		BaseURL:    mockPeer.URL,
+		HTTPClient: mockPeer.Client(),
+		Arbiter:    arb24,
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			return multimodal.MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter 0.25: %v", err)
+	}
+	svc025, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb24,
+		MFlux:          mflux025,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService 0.25: %v", err)
+	}
+	if err := svc025.Start(); err != nil {
+		t.Fatalf("Start 0.25: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc025.Close(ctx)
+	}()
+
+	qwenReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		svc025.GatewayURL()+"/v1/local-media/images/generations",
+		bytes.NewReader([]byte(`{"model":"qwen-image-2.1","prompt":"minimalist mountain poster","quantization":"q3"}`)),
+	)
+	qwenReq.Header.Set("Authorization", "Bearer "+svc025.BearerToken())
+	qwenReq.Header.Set("Content-Type", "application/json")
+	qwenResp, err := client.Do(qwenReq)
+	if err != nil {
+		t.Fatalf("POST qwen 0.25: %v", err)
+	}
+	qwenRaw, _ := io.ReadAll(qwenResp.Body)
+	_ = qwenResp.Body.Close()
+	if qwenResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST qwen 0.25 = %d body=%s", qwenResp.StatusCode, string(qwenRaw))
+	}
+	if capturedBody["quantization"] != multimodal.MFluxQuantTierQ3 || capturedBody["small_text_encoder"] != true {
+		t.Fatalf("attached wire request omitted options: %+v", capturedBody)
+	}
+	var job LocalMediaJobRecord
+	if err := json.Unmarshal(qwenRaw, &job); err != nil {
+		t.Fatalf("decode job: %v", err)
+	}
+	if job.Quantization != multimodal.MFluxQuantTierQ3 || !job.SmallTextEncoder || !job.PrequantizedFastPath || job.ResolvedRepoID != "mflux-community/qwen-image-2-1-mflux-q3" {
+		t.Fatalf("unexpected confirmed job record: %+v", job)
 	}
 }

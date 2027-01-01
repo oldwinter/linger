@@ -202,8 +202,46 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertIn("mflux>=0.25.0", mflux_eng.packages)
         self.assertIn("pillow>=13.0.0", mflux_eng.packages)
         self.assertEqual(mflux_eng.python_version_spec, ">=3.11")
-        self.assertIn("mflux-generate-qwen", mflux_eng.executables)
+        self.assertIn("mflux-generate-qwen-2.1", mflux_eng.executables)
+        self.assertNotIn("mflux-generate-qwen", mflux_eng.executables)
         self.assertIn("mflux-generate-iris", mflux_eng.executables)
+
+        qwen_model = [m for m in MODELS if m.id == "qwen-image-2.1"][0]
+        self.assertEqual(qwen_model.repo_id, "mflux-community/qwen-image-2-1-mflux-q4")
+        self.assertEqual(qwen_model.artifact_repo_id, "mflux-community/qwen-image-2-1-mflux-q4")
+        self.assertEqual(qwen_model.upstream_repo_id, "Qwen/Qwen-Image-2.1")
+        self.assertEqual(qwen_model.license, "qwen-research")
+        self.assertNotEqual(qwen_model.license.lower(), "apache-2.0")
+        self.assertGreaterEqual(qwen_model.estimated_disk_bytes, 10_627_329_211)
+        self.assertIn("mflux-community/qwen-image-2-1-mflux-q4", qwen_model.hf_cache_repos)
+        self.assertNotIn("mflux-community/qwen-image-2.1-mflux-q4", qwen_model.hf_cache_repos)
+        qwen_artifacts = qwen_model.effective_artifacts()
+        self.assertGreaterEqual(len(qwen_artifacts), 2)
+        self.assertEqual(qwen_artifacts[0].repo_id, "mflux-community/qwen-image-2-1-mflux-q4")
+        zen_art = [a for a in qwen_artifacts if a.repo_id == "AiArtLab/zen-image-edit"]
+        self.assertEqual(len(zen_art), 1)
+        self.assertEqual(zen_art[0].revision, "3d5717559ff5bd8b431e66032b285a3fa4a1b20c")
+        self.assertIn("text_encoder/model.safetensors", zen_art[0].files)
+        self.assertIn("transformer/diffusion_pytorch_model.safetensors.index.json", zen_art[0].files)
+        self.assertNotIn("transformer/diffusion_pytorch_model-00001-of-00002.safetensors", zen_art[0].files)
+
+        iris_model = [m for m in MODELS if m.id == "iris-3b"][0]
+        self.assertEqual(iris_model.repo_id, "mflux-community/iris-3b-turbo-mflux-q4")
+        self.assertEqual(iris_model.artifact_repo_id, "mflux-community/iris-3b-turbo-mflux-q4")
+        self.assertEqual(iris_model.upstream_repo_id, "speridlabs/iris-3b")
+        self.assertEqual(iris_model.license, "Apache-2.0")
+        self.assertGreaterEqual(iris_model.estimated_disk_bytes, 5_041_534_419)
+        self.assertIn("speridlabs/iris-3b", iris_model.hf_cache_repos)
+        self.assertNotIn("mflux-community/iris-3b", iris_model.hf_cache_repos)
+
+        # Managed qwen-image-2.1 probe requires BOTH the Q4 weights and the
+        # pinned AiArtLab/zen-image-edit small-text-encoder companion artifact.
+        qwen_dir = self.paths.model_dir(qwen_model.engine, qwen_model.dir_name)
+        qwen_dir.mkdir(parents=True, exist_ok=True)
+        (qwen_dir / "model.safetensors").write_bytes(b"qwen-weights")
+        single_status = probe_model(qwen_model, self.paths, self.platform_supported)
+        self.assertFalse(single_status["installed"])
+        self.assertEqual(single_status["artifacts_count"], 2)
 
     def test_cli_status_json_shape_and_isolation(self) -> None:
         proc = subprocess.run(

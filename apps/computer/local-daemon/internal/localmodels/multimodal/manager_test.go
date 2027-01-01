@@ -197,11 +197,14 @@ func TestBuildMFluxCLIArgsUsesLocalPathWithoutDoubleQuantize(t *testing.T) {
 	}, "/tmp/out.png", "", "/tmp/managed/flux2-klein-4b", nil)
 
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--path /tmp/managed/flux2-klein-4b") {
-		t.Fatalf("expected --path flag in %q", joined)
+	if strings.Contains(joined, "--path") {
+		t.Fatalf("must never emit save-only --path flag in %q", joined)
+	}
+	if !strings.Contains(joined, "--model /tmp/managed/flux2-klein-4b --base-model flux2-klein-4b") {
+		t.Fatalf("expected --model <dir> --base-model <preset> in %q", joined)
 	}
 	if strings.Contains(joined, " -q ") {
-		t.Fatalf("did not expect -q when loading pre-quantized local --path: %q", joined)
+		t.Fatalf("did not expect -q when loading pre-quantized local weights: %q", joined)
 	}
 }
 

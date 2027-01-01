@@ -21,8 +21,8 @@ func applyMFluxCapabilitiesToStatusPayload(payload map[string]any, mf multimodal
 	if mf.PillowVersion != "" {
 		payload["pillow_version"] = mf.PillowVersion
 	}
-	if mf.PillowVulnerable {
-		payload["pillow_vulnerable"] = true
+	if mf.PillowVulnerable != nil {
+		payload["pillow_vulnerable"] = *mf.PillowVulnerable
 	}
 	if mf.SecurityFloorOK != nil {
 		payload["security_floor_ok"] = *mf.SecurityFloorOK
@@ -33,11 +33,15 @@ func applyMFluxCapabilitiesToStatusPayload(payload map[string]any, mf multimodal
 	if mf.SecurityRemediation != "" {
 		payload["security_remediation"] = mf.SecurityRemediation
 	}
-	payload["prequantized_supported"] = mf.PrequantizedSupported
+	if mf.PrequantizedSupported != nil {
+		payload["prequantized_supported"] = *mf.PrequantizedSupported
+	}
 	if mf.RecommendedQuantTier != "" {
 		payload["recommended_quant_tier"] = mf.RecommendedQuantTier
 	}
-	payload["small_text_encoder_default"] = mf.SmallTextEncoderDefault
+	if mf.SmallTextEncoderDefault != nil {
+		payload["small_text_encoder_default"] = *mf.SmallTextEncoderDefault
+	}
 	if len(mf.SupportedFrontierModels) > 0 {
 		payload["supported_frontier_models"] = mf.SupportedFrontierModels
 	}
@@ -88,6 +92,8 @@ func classifyMFluxSecurityError(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, multimodal.CodeMFluxSecurityFloorBlocked, true
 	case errors.Is(err, multimodal.ErrMFluxVersionUnsupported):
 		return http.StatusServiceUnavailable, multimodal.CodeMFluxVersionUnsupported, true
+	case errors.Is(err, multimodal.ErrMFluxSmallTextEncoderMissing):
+		return http.StatusServiceUnavailable, multimodal.CodeMFluxSmallTextEncoderMissing, true
 	default:
 		return 0, "", false
 	}

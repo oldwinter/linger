@@ -116,7 +116,8 @@ func (e *MFluxNotInstalledError) Unwrap() error {
 	return ErrMFluxNotInstalled
 }
 
-// ImagePreset describes one vetted Apache-2.0 local MLX image generation model.
+// ImagePreset describes one vetted local MLX image generation model (per-preset
+// license is declared in License).
 type ImagePreset struct {
 	ID                       string `json:"id"`
 	Name                     string `json:"name"`
@@ -138,8 +139,9 @@ type ImagePreset struct {
 	Description              string `json:"description"`
 }
 
-// BuiltinImagePresets returns the curated Apache-2.0 MLX image presets tuned
-// for Apple Silicon Macs (including mflux v0.25.0 Qwen-Image-2.1 and Iris-3B).
+// BuiltinImagePresets returns the curated local MLX image presets tuned for
+// Apple Silicon Macs (including mflux v0.25.0 Qwen-Image-2.1 and Iris-3B).
+// Per-preset licensing is declared on each ImagePreset.License field.
 func BuiltinImagePresets() []ImagePreset {
 	base := []ImagePreset{
 		{
@@ -180,7 +182,7 @@ func BuiltinImagePresets() []ImagePreset {
 	return append(base, frontierImagePresets()...)
 }
 
-// LookupImagePreset finds a built-in Apache-2.0 preset by ID.
+// LookupImagePreset finds a built-in local image preset by ID.
 func LookupImagePreset(modelID string) (ImagePreset, bool) {
 	trimmed := strings.TrimSpace(modelID)
 	for _, preset := range BuiltinImagePresets() {
@@ -230,8 +232,8 @@ type MFluxConfig struct {
 	ExtraPathDirs []string
 	// ModelBaseDir optionally names the root directory where managed mflux
 	// weights live (<ModelBaseDir>/multimodal/mflux/<preset-id>). When a preset's
-	// local quantized weights exist there, mflux receives `--path <dir>` instead
-	// of downloading from Hugging Face on demand.
+	// local quantized weights exist there, mflux receives `--model <dir>
+	// --base-model <preset>` instead of downloading from Hugging Face on demand.
 	ModelBaseDir string
 	// ExtraArgs appends validated non-network CLI arguments to the mflux CLI.
 	ExtraArgs []string
@@ -338,13 +340,13 @@ type MFluxStatus struct {
 	MFluxVersion            string                    `json:"mflux_version,omitempty"`
 	PythonVersion           string                    `json:"python_version,omitempty"`
 	PillowVersion           string                    `json:"pillow_version,omitempty"`
-	PillowVulnerable        bool                      `json:"pillow_vulnerable,omitempty"`
+	PillowVulnerable        *bool                     `json:"pillow_vulnerable,omitempty"`
 	SecurityFloorOK         *bool                     `json:"security_floor_ok,omitempty"`
 	SecurityAdvisories      []MFluxSecurityAdvisory   `json:"security_advisories,omitempty"`
 	SecurityRemediation     string                    `json:"security_remediation,omitempty"`
-	PrequantizedSupported   bool                      `json:"prequantized_supported,omitempty"`
+	PrequantizedSupported   *bool                     `json:"prequantized_supported,omitempty"`
 	RecommendedQuantTier    string                    `json:"recommended_quant_tier,omitempty"`
-	SmallTextEncoderDefault bool                      `json:"small_text_encoder_default,omitempty"`
+	SmallTextEncoderDefault *bool                     `json:"small_text_encoder_default,omitempty"`
 	SupportedFrontierModels []string                  `json:"supported_frontier_models,omitempty"`
 	Capabilities            *MFluxRuntimeCapabilities `json:"capabilities,omitempty"`
 }
@@ -373,7 +375,7 @@ type MFluxAdapter struct {
 
 	oneShotGate oneShotAdmissionGate
 	probeMu     sync.Mutex
-	probeCache  *cachedMFluxProbe
+	probeCache  map[string]cachedMFluxProbe
 	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
@@ -453,51 +455,22 @@ func (a *MFluxAdapter) Installed() bool {
 
 // Status reports whether mflux is installed, per-preset CLI availability,
 // currently running state, v0.25.0 capabilities, security-floor status, and
-// all supported Apache-2.0 presets. Never crashes when mflux is missing.
+// all supported presets. Never crashes when mflux is missing.
 func (a *MFluxAdapter) Status() MFluxStatus {
 	presets := BuiltinImagePresets()
 	if a == nil {
-		avail := make(map[string]bool, len(presets)+1)
-		for _, p := range presets {
-			avail[p.ID] = false
-			if p.SupportsEdit {
-				avail[p.ID+":edit"] = false
-			}
-		}
 		st := MFluxStatus{
-			Installed:          false,
-			InstallHint:        MFluxInstallHint,
-			IdleTTLSeconds:     int(DefaultMFluxIdleTTL.Seconds()),
-			PresetAvailability: avail,
-			Presets:            presets,
+			Installed:      false,
+			InstallHint:    MFluxInstallHint,
+			IdleTTLSeconds: int(DefaultMFluxIdleTTL.Seconds()),
+			Presets:        presets,
 		}
-		a.populateStatusCapabilities(&st)
+		_, st.PresetAvailability = a.populateStatusFromProbes(&st, presets)
 		return st
 	}
 
 	var st MFluxStatus
-	floor := a.populateStatusCapabilities(&st)
-	presetAvail := make(map[string]bool, len(presets)+1)
-	installed := a.attachedBaseURL != ""
-	for _, p := range presets {
-		versionOK := presetSupportedByVersion(p, floor)
-		if a.attachedBaseURL != "" {
-			presetAvail[p.ID] = versionOK
-			if p.SupportsEdit {
-				presetAvail[p.ID+":edit"] = versionOK
-			}
-			continue
-		}
-		_, genErr := a.ResolveBinaryForPreset(p.ID, false)
-		presetAvail[p.ID] = genErr == nil && versionOK
-		if genErr == nil {
-			installed = true
-		}
-		if p.SupportsEdit {
-			_, editErr := a.ResolveBinaryForPreset(p.ID, true)
-			presetAvail[p.ID+":edit"] = editErr == nil && versionOK
-		}
-	}
+	installed, presetAvail := a.populateStatusFromProbes(&st, presets)
 
 	a.mu.Lock()
 	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")
@@ -617,8 +590,9 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	var imgBytes []byte
 	var contentType string
 	var cleanupSup *unconfirmedCommandCleanup
+	var peerMeta *attachedSidecarMeta
 	if a.attachedBaseURL != "" {
-		imgBytes, contentType, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized)
+		imgBytes, contentType, peerMeta, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized, plan)
 	} else {
 		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervisedWithPlan(execCtx, resolvedBin, preset, normalized, plan, localModelPath)
 	}
@@ -629,24 +603,28 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 
 	sum := sha256.Sum256(imgBytes)
 	res := ImageGenerateResult{
-		Model:                preset.ID,
-		ImageBytes:           imgBytes,
-		ContentType:          contentType,
-		Width:                normalized.Width,
-		Height:               normalized.Height,
-		Steps:                normalized.Steps,
-		Seed:                 normalized.Seed,
-		Quantization:         plan.QuantTier,
-		QuantizationClamped:  plan.QuantClamped,
-		QuantizationWarning:  plan.QuantWarning,
-		PrequantizedFastPath: plan.PrequantizedFastPath,
-		ResolvedRepoID:       plan.ResolvedRepoID,
-		SmallTextEncoder:     plan.SmallTextEncoder,
-		SizeBytes:            len(imgBytes),
-		SHA256:               hex.EncodeToString(sum[:]),
-		DurationMs:           max(int64(0), a.now().UTC().Sub(startedAt).Milliseconds()),
-		CreatedAt:            a.now().UTC(),
-		Preset:               preset,
+		Model:       preset.ID,
+		ImageBytes:  imgBytes,
+		ContentType: contentType,
+		Width:       normalized.Width,
+		Height:      normalized.Height,
+		Steps:       normalized.Steps,
+		Seed:        normalized.Seed,
+		SizeBytes:   len(imgBytes),
+		SHA256:      hex.EncodeToString(sum[:]),
+		DurationMs:  max(int64(0), a.now().UTC().Sub(startedAt).Milliseconds()),
+		CreatedAt:   a.now().UTC(),
+		Preset:      preset,
+	}
+	if a.attachedBaseURL != "" {
+		applyAttachedPeerMeta(&res, peerMeta)
+	} else {
+		res.Quantization = plan.QuantTier
+		res.QuantizationClamped = plan.QuantClamped
+		res.QuantizationWarning = plan.QuantWarning
+		res.PrequantizedFastPath = plan.PrequantizedFastPath
+		res.ResolvedRepoID = plan.ResolvedRepoID
+		res.SmallTextEncoder = plan.SmallTextEncoder
 	}
 	if lease != nil {
 		res.ArbiterStrategy = lease.Strategy
@@ -884,14 +862,40 @@ func (a *MFluxAdapter) runOneShotCLISupervisedWithPlan(
 	return raw, detected, cleanupSup, nil
 }
 
+type attachedSidecarMeta struct {
+	Quantization         string `json:"quantization"`
+	PrequantizedFastPath *bool  `json:"prequantized_fast_path"`
+	ResolvedRepoID       string `json:"resolved_repo_id"`
+	SmallTextEncoder     *bool  `json:"small_text_encoder"`
+}
+
+func applyAttachedPeerMeta(res *ImageGenerateResult, meta *attachedSidecarMeta) {
+	if res == nil || meta == nil {
+		return
+	}
+	if q, err := ParseMFluxQuantTier(meta.Quantization); err == nil && q != "" {
+		res.Quantization = q
+	}
+	if meta.PrequantizedFastPath != nil {
+		res.PrequantizedFastPath = *meta.PrequantizedFastPath
+	}
+	if IsSafeHFRepoID(meta.ResolvedRepoID) {
+		res.ResolvedRepoID = strings.TrimSpace(meta.ResolvedRepoID)
+	}
+	if meta.SmallTextEncoder != nil {
+		res.SmallTextEncoder = *meta.SmallTextEncoder
+	}
+}
+
 func (a *MFluxAdapter) invokeSidecar(
 	ctx context.Context,
 	baseURL string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
-) ([]byte, string, error) {
+	plan MFluxExecutionPlan,
+) ([]byte, string, *attachedSidecarMeta, error) {
 	if validatedLoopbackHTTPURL(baseURL) == "" {
-		return nil, "", fmt.Errorf("%w: refusing non-loopback sidecar target", ErrMFluxSidecarFailed)
+		return nil, "", nil, fmt.Errorf("%w: refusing non-loopback sidecar target", ErrMFluxSidecarFailed)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
@@ -900,73 +904,75 @@ func (a *MFluxAdapter) invokeSidecar(
 	var httpReq *http.Request
 	var err error
 	if len(req.ReferenceImageBytes) > 0 {
-		httpReq, err = buildEditHTTPRequest(reqCtx, baseURL+"/v1/images/edits", preset, req)
+		httpReq, err = buildEditHTTPRequest(reqCtx, baseURL+"/v1/images/edits", preset, req, plan)
 	} else {
-		httpReq, err = buildGenerateHTTPRequest(reqCtx, baseURL+"/v1/images/generations", preset, req)
+		httpReq, err = buildGenerateHTTPRequest(reqCtx, baseURL+"/v1/images/generations", preset, req, plan)
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 
 	client := *a.client
 	client.Transport = networkactivity.DeviceTransport(client.Transport, "media", "unknown", false)
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, err)
+		return nil, "", nil, fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, "", fmt.Errorf("%w: sidecar returned HTTP %d: %s", ErrMFluxSidecarFailed, resp.StatusCode, sanitizeSidecarHTTPErrorBody(errBody))
+		return nil, "", nil, fmt.Errorf("%w: sidecar returned HTTP %d: %s", ErrMFluxSidecarFailed, resp.StatusCode, sanitizeSidecarHTTPErrorBody(errBody))
 	}
 
 	ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 	if strings.HasPrefix(ct, "image/") {
 		raw, readErr := readBoundedImage(resp.Body, MaxGeneratedImageBytes)
 		if readErr != nil {
-			return nil, "", readErr
+			return nil, "", nil, readErr
 		}
 		detected, ok := detectImageMimeType(raw)
 		if !ok {
-			return nil, "", fmt.Errorf("%w: sidecar returned unsupported image bytes", ErrMFluxSidecarFailed)
+			return nil, "", nil, fmt.Errorf("%w: sidecar returned unsupported image bytes", ErrMFluxSidecarFailed)
 		}
-		return raw, detected, nil
+		return raw, detected, nil, nil
 	}
 
 	// OpenAI-compatible JSON envelope: { "data": [ { "b64_json": "..." } ] }.
 	maxJSONBytes := int64(((MaxGeneratedImageBytes+2)/3)*4) + (256 << 10)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: read response: %w", ErrMFluxSidecarFailed, err)
+		return nil, "", nil, fmt.Errorf("%w: read response: %w", ErrMFluxSidecarFailed, err)
 	}
 	if int64(len(body)) > maxJSONBytes {
-		return nil, "", fmt.Errorf("%w: image response exceeds %d byte limit", ErrMFluxSidecarFailed, MaxGeneratedImageBytes)
+		return nil, "", nil, fmt.Errorf("%w: image response exceeds %d byte limit", ErrMFluxSidecarFailed, MaxGeneratedImageBytes)
 	}
 
 	var envelope struct {
 		Data []struct {
 			B64JSON string `json:"b64_json"`
 		} `json:"data"`
+		attachedSidecarMeta
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, "", fmt.Errorf("%w: decode JSON response: %w", ErrMFluxSidecarFailed, err)
+		return nil, "", nil, fmt.Errorf("%w: decode JSON response: %w", ErrMFluxSidecarFailed, err)
 	}
 	if len(envelope.Data) == 0 || strings.TrimSpace(envelope.Data[0].B64JSON) == "" {
-		return nil, "", fmt.Errorf("%w: sidecar response contained no image data", ErrMFluxSidecarFailed)
+		return nil, "", nil, fmt.Errorf("%w: sidecar response contained no image data", ErrMFluxSidecarFailed)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.Data[0].B64JSON))
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: decode base64 image: %w", ErrMFluxSidecarFailed, err)
+		return nil, "", nil, fmt.Errorf("%w: decode base64 image: %w", ErrMFluxSidecarFailed, err)
 	}
 	if len(decoded) == 0 || len(decoded) > MaxGeneratedImageBytes {
-		return nil, "", fmt.Errorf("%w: decoded image size %d is out of bounds", ErrMFluxSidecarFailed, len(decoded))
+		return nil, "", nil, fmt.Errorf("%w: decoded image size %d is out of bounds", ErrMFluxSidecarFailed, len(decoded))
 	}
 	detected, ok := detectImageMimeType(decoded)
 	if !ok {
-		return nil, "", fmt.Errorf("%w: decoded payload is not a valid PNG, JPEG, or WebP image", ErrMFluxSidecarFailed)
+		return nil, "", nil, fmt.Errorf("%w: decoded payload is not a valid PNG, JPEG, or WebP image", ErrMFluxSidecarFailed)
 	}
-	return decoded, detected, nil
+	meta := envelope.attachedSidecarMeta
+	return decoded, detected, &meta, nil
 }
 
 func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}) error {
@@ -1024,6 +1030,7 @@ func buildGenerateHTTPRequest(
 	endpoint string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
+	plan MFluxExecutionPlan,
 ) (*http.Request, error) {
 	payload := map[string]any{
 		"model":           preset.UpstreamModel,
@@ -1034,6 +1041,12 @@ func buildGenerateHTTPRequest(
 		"steps":           req.Steps,
 		"response_format": "b64_json",
 		"n":               1,
+	}
+	if plan.QuantTier != "" {
+		payload["quantization"] = plan.QuantTier
+	}
+	if preset.SupportsSmallTextEncoder {
+		payload["small_text_encoder"] = plan.SmallTextEncoder
 	}
 	if req.NegativePrompt != "" {
 		payload["negative_prompt"] = req.NegativePrompt
@@ -1061,6 +1074,7 @@ func buildEditHTTPRequest(
 	endpoint string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
+	plan MFluxExecutionPlan,
 ) (*http.Request, error) {
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
@@ -1073,6 +1087,12 @@ func buildEditHTTPRequest(
 		"steps":           strconv.Itoa(req.Steps),
 		"response_format": "b64_json",
 		"n":               "1",
+	}
+	if plan.QuantTier != "" {
+		fields["quantization"] = plan.QuantTier
+	}
+	if preset.SupportsSmallTextEncoder {
+		fields["small_text_encoder"] = strconv.FormatBool(plan.SmallTextEncoder)
 	}
 	if req.NegativePrompt != "" {
 		fields["negative_prompt"] = req.NegativePrompt
@@ -1151,6 +1171,11 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 	if steps < 1 || steps > MaxInferenceSteps {
 		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidImageRequest, MaxInferenceSteps)
 	}
+	if preset.ID == PresetIris3BID {
+		// Iris-3B Turbo executes a fixed 4-step schedule in mflux; normalize
+		// so forwarded arguments and recorded telemetry match runtime behavior.
+		steps = preset.DefaultSteps
+	}
 
 	if req.Guidance != nil && (math.IsNaN(*req.Guidance) || math.IsInf(*req.Guidance, 0) || *req.Guidance < 0 || *req.Guidance > 30) {
 		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidImageRequest)
@@ -1206,6 +1231,7 @@ var allowedSidecarEnvKeys = map[string]struct{}{
 	"HF_ENDPOINT":               {},
 	"HUGGINGFACE_HUB_CACHE":     {},
 	"MLX_CACHE_DIR":             {},
+	"MFLUX_CACHE_DIR":           {},
 	"METAL_DEVICE_WRAPPER_TYPE": {},
 	"SYSTEMROOT":                {},
 	"WINDIR":                    {},
@@ -1249,6 +1275,7 @@ var blockedSidecarLongFlags = []string{
 	"--listen",
 	"--port",
 	"--model",
+	"--base-model",
 	"--model-dir",
 	"--model-path",
 	"--path",

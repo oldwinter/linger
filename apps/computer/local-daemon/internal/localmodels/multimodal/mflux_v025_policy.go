@@ -1,8 +1,12 @@
 package multimodal
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math/bits"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,20 +15,30 @@ import (
 )
 
 const (
-	// PresetQwenImage21ID is the Apache-2.0 Qwen-Image-2.1 local MLX preset
-	// supporting mflux v0.25.0 --small-text-encoder (2.1 GB vs 17.5 GB) so it
-	// fits cleanly inside the 24 GiB Apple Silicon safe redline.
+	// PresetQwenImage21ID is the Qwen-Image-2.1 (qwen-research non-commercial
+	// license) local MLX preset supporting mflux v0.25.0 --small-text-encoder
+	// (2.1 GB vs 17.5 GB) so it fits cleanly inside constrained Apple Silicon.
 	PresetQwenImage21ID = "qwen-image-2.1"
-	// PresetIris3BID is the compact 4-step no-VAE text-to-image MLX preset
-	// introduced in mflux v0.25.0 (#899) for fast 16-24 GiB local generation.
+	// PresetIris3BID is the Apache-2.0 compact 4-step no-VAE text-to-image MLX
+	// preset introduced in mflux v0.25.0 (#899) for fast 16-24 GiB generation.
 	PresetIris3BID = "iris-3b"
 
 	// MFluxQwenImageCLI is the upstream filipstrand/mflux v0.25.0 CLI entrypoint
 	// for Qwen-Image-2.1 text-to-image generation.
-	MFluxQwenImageCLI = "mflux-generate-qwen"
+	MFluxQwenImageCLI = "mflux-generate-qwen-2.1"
 	// MFluxIrisCLI is the upstream filipstrand/mflux v0.25.0 CLI entrypoint
 	// for Iris-3B 4-step no-VAE text-to-image generation.
 	MFluxIrisCLI = "mflux-generate-iris"
+
+	// QwenSmallTextEncoderRepoID is the companion Hugging Face repo required by
+	// mflux v0.25.0 Qwen21SmallTextEncoder (--small-text-encoder).
+	QwenSmallTextEncoderRepoID = "AiArtLab/zen-image-edit"
+	// QwenSmallTextEncoderRevision is the exact Hugging Face commit pinned by
+	// mflux v0.25.0 ModelRevisions for AiArtLab/zen-image-edit.
+	QwenSmallTextEncoderRevision = "3d5717559ff5bd8b431e66032b285a3fa4a1b20c"
+	// QwenSmallTextEncoderFusionFile is the extracted text_fusion adapter file
+	// cached by mflux under $MFLUX_CACHE_DIR/zen-image-edit/<revision>/.
+	QwenSmallTextEncoderFusionFile = "text_fusion.safetensors"
 
 	// MFluxQuantTierAuto delegates quantization selection to host UMA tiering.
 	MFluxQuantTierAuto = "auto"
@@ -37,7 +51,8 @@ const (
 	// MFluxQuantTierBF16 selects unquantized bf16 weights for >= 64 GiB hosts.
 	MFluxQuantTierBF16 = "bf16"
 
-	// MFluxQuantBitsBF16 denotes unquantized bf16 (omit -q on the CLI).
+	// MFluxQuantBitsBF16 denotes unquantized bf16 (-q none on mflux >= 0.25.0;
+	// omit -q on legacy mflux < 0.25.0).
 	MFluxQuantBitsBF16 = 0
 	// MFluxQuantBitsQ3 denotes 3-bit quantization (-q 3).
 	MFluxQuantBitsQ3 = 3
@@ -100,16 +115,16 @@ var presetMemoryProfiles = map[string]presetMemoryProfile{
 		q8PeakBytes:          (15 * mfluxGiB) + (512 * mfluxMiB), // 15.5 GiB
 		bf16PeakBytes:        22 * mfluxGiB,                      // 22.0 GiB
 		legacyQuantSpike:     4 * mfluxGiB,
-		prequantRepoTemplate: "mflux-community/qwen-image-2.1-mflux-q{bits}",
+		prequantRepoTemplate: "mflux-community/qwen-image-2-1-mflux-q{bits}",
 	},
 	PresetIris3BID: {
-		// Compact 4-step no-VAE architecture (mflux #899).
+		// Compact 4-step no-VAE Turbo architecture (mflux #899).
 		q3PeakBytes:          (3 * mfluxGiB) + (768 * mfluxMiB), // 3.75 GiB
 		q4PeakBytes:          (4 * mfluxGiB) + (512 * mfluxMiB), // 4.5 GiB
 		q8PeakBytes:          (6 * mfluxGiB) + (512 * mfluxMiB), // 6.5 GiB
 		bf16PeakBytes:        10 * mfluxGiB,                     // 10.0 GiB
 		legacyQuantSpike:     2 * mfluxGiB,
-		prequantRepoTemplate: "mflux-community/iris-3b-mflux-q{bits}",
+		prequantRepoTemplate: "mflux-community/iris-3b-turbo-mflux-q{bits}",
 	},
 }
 
@@ -120,10 +135,10 @@ func frontierImagePresets() []ImagePreset {
 			Name:                     "Qwen-Image-2.1 (4-bit MLX)",
 			UpstreamModel:            "qwen-image-2.1",
 			UpstreamRepoID:           "Qwen/Qwen-Image-2.1",
-			PreQuantizedRepoPattern:  "mflux-community/qwen-image-2.1-mflux-q{bits}",
-			License:                  "Apache-2.0",
+			PreQuantizedRepoPattern:  "mflux-community/qwen-image-2-1-mflux-q{bits}",
+			License:                  "qwen-research",
 			Quantization:             "4-bit",
-			EstimatedDiskBytes:       7_730_941_133,                      // ~7.2 GiB with small text encoder
+			EstimatedDiskBytes:       12_728_305_793,                     // ~11.85 GiB (q4 + AiArtLab/zen-image-edit small encoder + text_fusion)
 			EstimatedPeakBytes:       (11 * mfluxGiB) + (512 * mfluxMiB), // 11.5 GiB with --small-text-encoder
 			DefaultWidth:             1024,
 			DefaultHeight:            1024,
@@ -133,17 +148,17 @@ func frontierImagePresets() []ImagePreset {
 			NoVAE:                    false,
 			MinMFluxVersion:          MinMFluxV025Version,
 			Default:                  false,
-			Description:              "Qwen-Image-2.1 MLX preset with automatic --small-text-encoder (2.1 GB vs 17.5 GB) on <= 24 GiB Apple Silicon Macs.",
+			Description:              "Qwen-Image-2.1 MLX preset (qwen-research non-commercial license) with automatic --small-text-encoder (2.1 GB vs 17.5 GB) on constrained Apple Silicon Macs.",
 		},
 		{
 			ID:                       PresetIris3BID,
 			Name:                     "Iris-3B (4-Step No-VAE MLX)",
 			UpstreamModel:            "iris-3b",
-			UpstreamRepoID:           "mflux-community/iris-3b",
-			PreQuantizedRepoPattern:  "mflux-community/iris-3b-mflux-q{bits}",
+			UpstreamRepoID:           "speridlabs/iris-3b",
+			PreQuantizedRepoPattern:  "mflux-community/iris-3b-turbo-mflux-q{bits}",
 			License:                  "Apache-2.0",
 			Quantization:             "4-bit",
-			EstimatedDiskBytes:       2_576_980_378,                     // ~2.4 GiB
+			EstimatedDiskBytes:       5_053_078_772,                     // ~4.71 GiB (mflux-community/iris-3b-turbo-mflux-q4)
 			EstimatedPeakBytes:       (4 * mfluxGiB) + (512 * mfluxMiB), // 4.5 GiB peak (coexists with 9B LLM on 24 GiB)
 			DefaultWidth:             1024,
 			DefaultHeight:            1024,
@@ -153,7 +168,7 @@ func frontierImagePresets() []ImagePreset {
 			NoVAE:                    true,
 			MinMFluxVersion:          MinMFluxV025Version,
 			Default:                  false,
-			Description:              "Compact 4-step no-VAE text-to-image MLX preset (4.5 GiB peak) tuned for fast 16-24 GiB Apple Silicon generation.",
+			Description:              "Compact Apache-2.0 4-step no-VAE Turbo text-to-image MLX preset (4.5 GiB peak) tuned for fast 16-24 GiB Apple Silicon generation.",
 		},
 	}
 }
@@ -312,6 +327,8 @@ type MFluxPolicyContext struct {
 	MFluxVersion         string
 	MFluxV025Supported   bool
 	HasLocalWeights      bool
+	LocalWeightsRepoID   string
+	AttachedMode         bool
 }
 
 // MFluxExecutionPlan describes the deterministic quantization, repository,
@@ -323,6 +340,7 @@ type MFluxExecutionPlan struct {
 	QuantBits               int
 	QuantClamped            bool
 	QuantWarning            string
+	MFluxV025Supported      bool
 	PrequantizedFastPath    bool
 	LegacyQuantSpikeApplies bool
 	ResolvedRepoID          string
@@ -352,18 +370,74 @@ func quantTierRank(tier string) int {
 	}
 }
 
-func effectiveAvailableImageBudget(policy MFluxPolicyContext) uint64 {
+func effectiveAvailableImageBudget(policy MFluxPolicyContext) (uint64, bool) {
 	budget := policy.SafeBudgetBytes
 	if budget == 0 && policy.HostTotalMemoryBytes > 0 {
 		budget = ComputeSafeMultimodalBudget(policy.HostTotalMemoryBytes, 0)
 	}
 	if budget == 0 {
-		return 0
+		return 0, false
 	}
-	if policy.PinnedBaselineBytes > 0 && budget > policy.PinnedBaselineBytes {
-		return budget - policy.PinnedBaselineBytes
+	if policy.PinnedBaselineBytes >= budget {
+		return 0, true
 	}
-	return budget
+	return budget - policy.PinnedBaselineBytes, true
+}
+
+// DefaultSmallTextEncoderForPolicy reports whether Qwen-Image-2.1 enables
+// --small-text-encoder by default under policy, using the exact same runtime
+// version and safe memory-budget math as ResolveMFluxExecutionPlan.
+func DefaultSmallTextEncoderForPolicy(policy MFluxPolicyContext) bool {
+	if !policy.MFluxV025Supported {
+		return false
+	}
+	if DefaultSmallTextEncoderForHost(policy.HostTotalMemoryBytes) {
+		return true
+	}
+	qwen, ok := LookupImagePreset(PresetQwenImage21ID)
+	if !ok {
+		return false
+	}
+	req := ImageGenerateRequest{
+		Model:  qwen.ID,
+		Prompt: "default",
+		Width:  qwen.DefaultWidth,
+		Height: qwen.DefaultHeight,
+		Steps:  qwen.DefaultSteps,
+	}
+	return shouldUseSmallTextEncoderForBudget(qwen, req, RecommendedMFluxQuantTier(policy.HostTotalMemoryBytes), policy)
+}
+
+func shouldUseSmallTextEncoderForBudget(
+	preset ImagePreset,
+	req ImageGenerateRequest,
+	tier string,
+	policy MFluxPolicyContext,
+) bool {
+	if !preset.SupportsSmallTextEncoder || !policy.MFluxV025Supported {
+		return false
+	}
+	if DefaultSmallTextEncoderForHost(policy.HostTotalMemoryBytes) {
+		return true
+	}
+	availBudget, hasBudget := effectiveAvailableImageBudget(policy)
+	if !hasBudget {
+		return false
+	}
+	bitsVal := MFluxQuantBitsForTier(tier)
+	knownRuntime := strings.TrimSpace(policy.MFluxVersion) != ""
+	_, repoPrequant := ResolvePreQuantizedRepoID(preset, tier, policy.MFluxV025Supported)
+	prequant := !policy.AttachedMode && ((policy.HasLocalWeights && bitsVal > 0) || repoPrequant)
+	fullPeak, fullErr := EstimateImagePeakBytesForPlan(preset, req, MFluxExecutionPlan{
+		PresetID:                preset.ID,
+		QuantTier:               tier,
+		QuantBits:               bitsVal,
+		MFluxV025Supported:      policy.MFluxV025Supported,
+		PrequantizedFastPath:    prequant,
+		LegacyQuantSpikeApplies: knownRuntime && !prequant && bitsVal > 0,
+		SmallTextEncoder:        false,
+	})
+	return fullErr == nil && fullPeak > availBudget
 }
 
 // ResolveMFluxExecutionPlan computes the quantization tier, safe redline
@@ -383,7 +457,7 @@ func ResolveMFluxExecutionPlan(
 		tier = RecommendedMFluxQuantTier(policy.HostTotalMemoryBytes)
 	}
 
-	legacyDetected := strings.TrimSpace(policy.MFluxVersion) != "" && !policy.MFluxV025Supported
+	knownRuntime := strings.TrimSpace(policy.MFluxVersion) != ""
 
 	smallTE := false
 	if preset.SupportsSmallTextEncoder {
@@ -395,40 +469,44 @@ func ResolveMFluxExecutionPlan(
 				)
 			}
 			smallTE = *req.SmallTextEncoder && policy.MFluxV025Supported
-		} else if policy.MFluxV025Supported {
-			smallTE = DefaultSmallTextEncoderForHost(policy.HostTotalMemoryBytes)
-			// Also enable --small-text-encoder on intermediate hosts (e.g. 32 GiB)
-			// when the full 17.5 GB text encoder would exceed the safe redline.
-			if !smallTE {
-				availBudget := effectiveAvailableImageBudget(policy)
-				if availBudget > 0 {
-					fullPeak, fullErr := EstimateImagePeakBytesForPlan(preset, req, MFluxExecutionPlan{
-						PresetID:                preset.ID,
-						QuantTier:               tier,
-						QuantBits:               MFluxQuantBitsForTier(tier),
-						PrequantizedFastPath:    policy.HasLocalWeights || (policy.MFluxV025Supported && MFluxQuantBitsForTier(tier) > 0),
-						LegacyQuantSpikeApplies: legacyDetected && !policy.HasLocalWeights && MFluxQuantBitsForTier(tier) > 0,
-						SmallTextEncoder:        false,
-					})
-					if fullErr == nil && fullPeak > availBudget {
-						smallTE = true
-					}
-				}
-			}
+		} else {
+			smallTE = shouldUseSmallTextEncoderForBudget(preset, req, tier, policy)
 		}
 	}
 
 	buildCandidate := func(candidateTier string) (MFluxExecutionPlan, error) {
 		bitsVal := MFluxQuantBitsForTier(candidateTier)
-		repoID, repoPrequant := ResolvePreQuantizedRepoID(preset, candidateTier, policy.MFluxV025Supported)
-		prequant := policy.HasLocalWeights || repoPrequant
+		var repoID string
+		var prequant bool
+		var conversionSpike bool
+		switch {
+		case policy.AttachedMode:
+			// Attached HTTP peers do not confirm pre-quantized provenance before admission.
+			repoID = ""
+			prequant = false
+			conversionSpike = knownRuntime && bitsVal > 0
+		case policy.HasLocalWeights:
+			prequant = bitsVal > 0
+			conversionSpike = false
+			if IsSafeHFRepoID(policy.LocalWeightsRepoID) {
+				repoID = policy.LocalWeightsRepoID
+			} else {
+				repoID, _ = ResolvePreQuantizedRepoID(preset, candidateTier, policy.MFluxV025Supported || bitsVal > 0)
+			}
+		default:
+			var repoPrequant bool
+			repoID, repoPrequant = ResolvePreQuantizedRepoID(preset, candidateTier, policy.MFluxV025Supported)
+			prequant = repoPrequant
+			conversionSpike = knownRuntime && !prequant && bitsVal > 0
+		}
 		cand := MFluxExecutionPlan{
 			PresetID:                preset.ID,
 			RequestedQuantTier:      explicitQuant,
 			QuantTier:               candidateTier,
 			QuantBits:               bitsVal,
+			MFluxV025Supported:      policy.MFluxV025Supported,
 			PrequantizedFastPath:    prequant,
-			LegacyQuantSpikeApplies: legacyDetected && !prequant && bitsVal > 0,
+			LegacyQuantSpikeApplies: conversionSpike,
 			ResolvedRepoID:          repoID,
 			SmallTextEncoder:        smallTE,
 		}
@@ -447,8 +525,8 @@ func ResolveMFluxExecutionPlan(
 
 	// Clamp to a lighter quant tier when the chosen tier would breach the
 	// MemoryArbiter redline and a lighter quant tier fits safely.
-	availBudget := effectiveAvailableImageBudget(policy)
-	if availBudget > 0 && plan.EstimatedPeakBytes > availBudget && !policy.HasLocalWeights {
+	availBudget, hasBudget := effectiveAvailableImageBudget(policy)
+	if hasBudget && plan.EstimatedPeakBytes > availBudget && !policy.HasLocalWeights {
 		origRank := quantTierRank(tier)
 		for _, lowerTier := range quantClampDescendingOrder {
 			if quantTierRank(lowerTier) >= origRank {
@@ -511,12 +589,14 @@ func EstimateImagePeakBytesForPlan(
 	}
 	peak := presetPeakBytesForQuantTier(preset, tier)
 
-	// Legacy mflux < 0.25.0 without pre-quantized weights incurs an on-the-fly
-	// quantization RAM spike when quantizing bf16 checkpoints at load time.
+	// Unverified pre-quantization or legacy mflux < 0.25.0 without local weights
+	// incurs an on-the-fly quantization RAM spike when quantizing bf16 checkpoints.
 	if plan.LegacyQuantSpikeApplies && !plan.PrequantizedFastPath && MFluxQuantBitsForTier(tier) > 0 {
+		spike := 2 * mfluxGiB
 		if prof, ok := presetMemoryProfiles[preset.ID]; ok && prof.legacyQuantSpike > 0 {
-			peak = saturatingAddPeakBytes(peak, prof.legacyQuantSpike)
+			spike = prof.legacyQuantSpike
 		}
+		peak = saturatingAddPeakBytes(peak, spike)
 	}
 
 	// Qwen-Image-2.1 baseline peak assumes --small-text-encoder (2.1 GB).
@@ -570,6 +650,11 @@ func presetPeakBytesForQuantTier(preset ImagePreset, tier string) uint64 {
 // buildMFluxCLIArgsWithPlan builds validated mflux CLI arguments using the
 // resolved v0.25.0 execution plan while preserving backward compatibility for
 // older mflux < 0.25.0 runtimes and single-token --prompt=<value> hardening.
+//
+// In mflux 0.24.0 and 0.25.0, --path is save-only (mflux-save); generation CLIs
+// load local checkpoints or explicit pre-quantized repos via --model <target>
+// --base-model <preset> without -q. Explicit bf16 on mflux >= 0.25.0 emits
+// -q none to avoid upstream AUTO quantization selection.
 func buildMFluxCLIArgsWithPlan(
 	preset ImagePreset,
 	req ImageGenerateRequest,
@@ -579,13 +664,23 @@ func buildMFluxCLIArgsWithPlan(
 	plan MFluxExecutionPlan,
 	extra []string,
 ) []string {
-	args := make([]string, 0, 24+len(extra))
-	hasLocalPath := strings.TrimSpace(localModelPath) != ""
-	if preset.ID != PresetZImageTurboID {
-		args = append(args, "--model", preset.UpstreamModel)
-	}
-	if hasLocalPath {
-		args = append(args, "--path", localModelPath)
+	args := make([]string, 0, 26+len(extra))
+	cleanLocal := strings.TrimSpace(localModelPath)
+	hasLocalPath := cleanLocal != ""
+	explicitPrequantRepo := !hasLocalPath &&
+		plan.MFluxV025Supported &&
+		plan.PrequantizedFastPath &&
+		IsSafeHFRepoID(plan.ResolvedRepoID)
+
+	switch {
+	case hasLocalPath:
+		args = append(args, "--model", cleanLocal, "--base-model", preset.UpstreamModel)
+	case explicitPrequantRepo:
+		args = append(args, "--model", plan.ResolvedRepoID, "--base-model", preset.UpstreamModel)
+	default:
+		if preset.ID != PresetZImageTurboID {
+			args = append(args, "--model", preset.UpstreamModel)
+		}
 	}
 	if preset.ID == PresetFlux2Klein4BID && refImagePath != "" {
 		args = append(args, "--image-paths", refImagePath)
@@ -596,8 +691,12 @@ func buildMFluxCLIArgsWithPlan(
 		"--height", strconv.Itoa(req.Height),
 		"--steps", strconv.Itoa(req.Steps),
 	)
-	if !hasLocalPath && plan.QuantBits > 0 {
-		args = append(args, "-q", strconv.Itoa(plan.QuantBits))
+	if !hasLocalPath && !explicitPrequantRepo {
+		if plan.QuantBits > 0 {
+			args = append(args, "-q", strconv.Itoa(plan.QuantBits))
+		} else if plan.MFluxV025Supported && plan.QuantTier == MFluxQuantTierBF16 {
+			args = append(args, "-q", "none")
+		}
 	}
 	if preset.SupportsSmallTextEncoder && plan.SmallTextEncoder {
 		args = append(args, "--small-text-encoder")
@@ -625,21 +724,234 @@ func buildMFluxCLIArgsWithPlan(
 	return args
 }
 
-func (a *MFluxAdapter) resolveLocalModelPathForQuant(preset ImagePreset, quantTier string) string {
-	baseDir := strings.TrimSpace(a.cfg.ModelBaseDir)
-	if baseDir == "" {
+type localMFluxWeights struct {
+	Path      string
+	QuantTier string
+	RepoID    string
+}
+
+func inferMFluxQuantTierFromRepoID(repoID string, preset ImagePreset) string {
+	lower := strings.ToLower(strings.TrimSpace(repoID))
+	if lower == "" {
 		return ""
 	}
-	cleanBase := filepath.Clean(baseDir)
-	if bitsVal := MFluxQuantBitsForTier(quantTier); bitsVal > 0 {
-		quantCandidate := filepath.Join(cleanBase, "multimodal", "mflux", fmt.Sprintf("%s-q%d", preset.ID, bitsVal))
-		if verifyLocalModelWeightsDir(cleanBase, quantCandidate) {
-			return quantCandidate
+	if preset.UpstreamRepoID != "" && strings.EqualFold(lower, strings.TrimSpace(preset.UpstreamRepoID)) {
+		return MFluxQuantTierBF16
+	}
+	switch {
+	case strings.HasSuffix(lower, "-q3"), strings.HasSuffix(lower, "-3bit"):
+		return MFluxQuantTierQ3
+	case strings.HasSuffix(lower, "-q4"), strings.HasSuffix(lower, "-4bit"):
+		return MFluxQuantTierQ4
+	case strings.HasSuffix(lower, "-q8"), strings.HasSuffix(lower, "-8bit"):
+		return MFluxQuantTierQ8
+	case strings.HasSuffix(lower, "-bf16"), strings.HasSuffix(lower, "-fp16"), strings.HasSuffix(lower, "-16bit"):
+		return MFluxQuantTierBF16
+	default:
+		return ""
+	}
+}
+
+func inferMFluxQuantTierFromDirName(dirName string) string {
+	lower := strings.ToLower(strings.TrimSpace(dirName))
+	switch {
+	case strings.HasSuffix(lower, "-q3"):
+		return MFluxQuantTierQ3
+	case strings.HasSuffix(lower, "-q4"):
+		return MFluxQuantTierQ4
+	case strings.HasSuffix(lower, "-q8"):
+		return MFluxQuantTierQ8
+	case strings.HasSuffix(lower, "-bf16"):
+		return MFluxQuantTierBF16
+	default:
+		return ""
+	}
+}
+
+func readLocalWeightsSafetensorsQuantTier(candidateDir string) string {
+	root, err := os.OpenRoot(candidateDir)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+
+	candidates := []string{
+		"transformer/0.safetensors",
+		"transformer/model.safetensors",
+		"model.safetensors",
+	}
+	for _, rel := range candidates {
+		f, openErr := root.Open(rel)
+		if openErr != nil {
+			continue
+		}
+		var lenBuf [8]byte
+		_, readLenErr := io.ReadFull(f, lenBuf[:])
+		if readLenErr != nil {
+			_ = f.Close()
+			continue
+		}
+		hdrLen := binary.LittleEndian.Uint64(lenBuf[:])
+		if hdrLen == 0 || hdrLen > 256<<10 {
+			_ = f.Close()
+			continue
+		}
+		hdrBytes := make([]byte, hdrLen)
+		_, readHdrErr := io.ReadFull(f, hdrBytes)
+		_ = f.Close()
+		if readHdrErr != nil {
+			continue
+		}
+		var parsed struct {
+			Metadata struct {
+				QuantizationLevel string `json:"quantization_level"`
+			} `json:"__metadata__"`
+		}
+		if json.Unmarshal(hdrBytes, &parsed) != nil {
+			continue
+		}
+		if q := strings.TrimSpace(parsed.Metadata.QuantizationLevel); q != "" {
+			if tier, parseErr := ParseMFluxQuantTier(q); parseErr == nil && tier != "" {
+				return tier
+			}
 		}
 	}
-	candidate := filepath.Join(cleanBase, "multimodal", "mflux", preset.ID)
-	if !verifyLocalModelWeightsDir(cleanBase, candidate) {
+	return ""
+}
+
+func inspectLocalModelWeights(trustedRoot, candidateDir string, preset ImagePreset) (localMFluxWeights, bool) {
+	if !verifyLocalModelWeightsDir(trustedRoot, candidateDir) {
+		return localMFluxWeights{}, false
+	}
+	info := localMFluxWeights{Path: candidateDir}
+
+	if root, err := os.OpenRoot(candidateDir); err == nil {
+		defer func() { _ = root.Close() }()
+		if st, lerr := root.Lstat(".complete.json"); lerr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 256<<10 {
+			if f, ferr := root.Open(".complete.json"); ferr == nil {
+				raw, rerr := io.ReadAll(io.LimitReader(f, (256<<10)+1))
+				_ = f.Close()
+				if rerr == nil && len(raw) > 0 && len(raw) <= 256<<10 {
+					var doc struct {
+						RepoID         string `json:"repo_id"`
+						ArtifactRepoID string `json:"artifact_repo_id"`
+						Quantization   string `json:"quantization"`
+						Artifacts      []struct {
+							RepoID         string `json:"repo_id"`
+							ResolvedRepoID string `json:"resolved_repo_id"`
+						} `json:"artifacts"`
+					}
+					if json.Unmarshal(raw, &doc) == nil {
+						for _, candRepo := range []string{doc.ArtifactRepoID, doc.RepoID} {
+							if info.RepoID == "" && IsSafeHFRepoID(candRepo) {
+								info.RepoID = strings.TrimSpace(candRepo)
+							}
+							if info.QuantTier == "" {
+								info.QuantTier = inferMFluxQuantTierFromRepoID(candRepo, preset)
+							}
+						}
+						if len(doc.Artifacts) > 0 {
+							for _, candRepo := range []string{doc.Artifacts[0].ResolvedRepoID, doc.Artifacts[0].RepoID} {
+								if info.RepoID == "" && IsSafeHFRepoID(candRepo) {
+									info.RepoID = strings.TrimSpace(candRepo)
+								}
+								if info.QuantTier == "" {
+									info.QuantTier = inferMFluxQuantTierFromRepoID(candRepo, preset)
+								}
+							}
+						}
+						if info.QuantTier == "" && strings.TrimSpace(doc.Quantization) != "" {
+							if parsed, perr := ParseMFluxQuantTier(doc.Quantization); perr == nil && parsed != "" {
+								info.QuantTier = parsed
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if info.QuantTier == "" {
+		info.QuantTier = inferMFluxQuantTierFromDirName(filepath.Base(candidateDir))
+	}
+	if info.QuantTier == "" {
+		info.QuantTier = readLocalWeightsSafetensorsQuantTier(candidateDir)
+	}
+	if info.QuantTier == "" {
+		// Unmanifested local checkpoint directory defaults to the preset's
+		// declared baseline quantization tier (4-bit for built-in presets).
+		if parsed, perr := ParseMFluxQuantTier(preset.Quantization); perr == nil && parsed != "" {
+			info.QuantTier = parsed
+		} else {
+			info.QuantTier = MFluxQuantTierQ4
+		}
+	}
+	return info, true
+}
+
+func (a *MFluxAdapter) resolveLocalModelWeightsForTier(preset ImagePreset, quantTier string) (localMFluxWeights, bool) {
+	baseDir := strings.TrimSpace(a.cfg.ModelBaseDir)
+	if baseDir == "" {
+		return localMFluxWeights{}, false
+	}
+	cleanBase := filepath.Clean(baseDir)
+	targetTier := strings.TrimSpace(quantTier)
+	if targetTier == "" {
+		targetTier = MFluxQuantTierQ4
+	}
+
+	var suffixed string
+	if bitsVal := MFluxQuantBitsForTier(targetTier); bitsVal > 0 {
+		suffixed = filepath.Join(cleanBase, "multimodal", "mflux", fmt.Sprintf("%s-q%d", preset.ID, bitsVal))
+	} else if targetTier == MFluxQuantTierBF16 {
+		suffixed = filepath.Join(cleanBase, "multimodal", "mflux", preset.ID+"-bf16")
+	}
+	if suffixed != "" {
+		if w, ok := inspectLocalModelWeights(cleanBase, suffixed, preset); ok && w.QuantTier == targetTier {
+			return w, true
+		}
+	}
+
+	unsuffixed := filepath.Join(cleanBase, "multimodal", "mflux", preset.ID)
+	if w, ok := inspectLocalModelWeights(cleanBase, unsuffixed, preset); ok && w.QuantTier == targetTier {
+		return w, true
+	}
+	return localMFluxWeights{}, false
+}
+
+func (a *MFluxAdapter) resolveAllLocalModelWeights(preset ImagePreset) []localMFluxWeights {
+	baseDir := strings.TrimSpace(a.cfg.ModelBaseDir)
+	if baseDir == "" {
+		return nil
+	}
+	cleanBase := filepath.Clean(baseDir)
+	candidates := []string{
+		filepath.Join(cleanBase, "multimodal", "mflux", preset.ID+"-bf16"),
+		filepath.Join(cleanBase, "multimodal", "mflux", preset.ID+"-q8"),
+		filepath.Join(cleanBase, "multimodal", "mflux", preset.ID+"-q4"),
+		filepath.Join(cleanBase, "multimodal", "mflux", preset.ID+"-q3"),
+		filepath.Join(cleanBase, "multimodal", "mflux", preset.ID),
+	}
+	seenTiers := make(map[string]struct{}, len(candidates))
+	out := make([]localMFluxWeights, 0, len(candidates))
+	for _, cand := range candidates {
+		w, ok := inspectLocalModelWeights(cleanBase, cand, preset)
+		if !ok {
+			continue
+		}
+		if _, dup := seenTiers[w.QuantTier]; dup {
+			continue
+		}
+		seenTiers[w.QuantTier] = struct{}{}
+		out = append(out, w)
+	}
+	return out
+}
+
+func (a *MFluxAdapter) resolveLocalModelPathForQuant(preset ImagePreset, quantTier string) string {
+	w, ok := a.resolveLocalModelWeightsForTier(preset, quantTier)
+	if !ok {
 		return ""
 	}
-	return candidate
+	return w.Path
 }

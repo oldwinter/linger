@@ -46,6 +46,9 @@ const (
 	// CodeMFluxVersionUnsupported is the structured error code when a probed
 	// mflux version lacks a requested v0.25.0 feature or model.
 	CodeMFluxVersionUnsupported = "MFLUX_VERSION_UNSUPPORTED"
+	// CodeMFluxSmallTextEncoderMissing is the structured error code when
+	// Qwen-Image-2.1 --small-text-encoder assets are not cached locally.
+	CodeMFluxSmallTextEncoderMissing = "MFLUX_SMALL_TEXT_ENCODER_MISSING"
 
 	defaultMFluxProbeTimeout      = 2 * time.Second
 	defaultMFluxProbeCacheTTL     = 30 * time.Second
@@ -69,6 +72,9 @@ var (
 	// ErrMFluxVersionUnsupported reports that the detected mflux version does not
 	// support a requested v0.25.0 feature or model.
 	ErrMFluxVersionUnsupported = errors.New("mflux runtime version does not support requested v0.25.0 feature")
+	// ErrMFluxSmallTextEncoderMissing reports that required Qwen-Image-2.1
+	// --small-text-encoder companion assets are missing from local caches.
+	ErrMFluxSmallTextEncoderMissing = errors.New("mflux Qwen-Image-2.1 --small-text-encoder assets are not cached locally")
 )
 
 // MFluxSecurityFloorError carries structured advisory and remediation metadata
@@ -389,24 +395,27 @@ type MFluxSecurityFloorStatus struct {
 
 // MFluxRuntimeCapabilities is the additive Track B -> Track A status payload
 // describing mflux v0.25.0 feature readiness, memory-tier defaults, and
-// security-floor compliance.
+// security-floor compliance. Every field is optional; boolean pointers preserve
+// known-false values while omitting unknown/unset state.
 type MFluxRuntimeCapabilities struct {
 	MFluxVersion            string                  `json:"mflux_version,omitempty"`
-	MinMFluxV025Version     string                  `json:"min_mflux_v025_version"`
+	MinMFluxV025Version     string                  `json:"min_mflux_v025_version,omitempty"`
 	PythonVersion           string                  `json:"python_version,omitempty"`
-	MinPythonVersion        string                  `json:"min_python_version"`
+	MinPythonVersion        string                  `json:"min_python_version,omitempty"`
 	PillowVersion           string                  `json:"pillow_version,omitempty"`
-	MinPillowVersion        string                  `json:"min_pillow_version"`
-	PillowVulnerable        bool                    `json:"pillow_vulnerable"`
-	SecurityFloorOK         bool                    `json:"security_floor_ok"`
+	MinPillowVersion        string                  `json:"min_pillow_version,omitempty"`
+	PillowVulnerable        *bool                   `json:"pillow_vulnerable,omitempty"`
+	SecurityFloorOK         *bool                   `json:"security_floor_ok,omitempty"`
 	SecurityAdvisories      []MFluxSecurityAdvisory `json:"security_advisories,omitempty"`
 	SecurityRemediation     string                  `json:"security_remediation,omitempty"`
-	PrequantizedSupported   bool                    `json:"prequantized_supported"`
-	RecommendedQuantTier    string                  `json:"recommended_quant_tier"`
-	SmallTextEncoderDefault bool                    `json:"small_text_encoder_default"`
+	PrequantizedSupported   *bool                   `json:"prequantized_supported,omitempty"`
+	RecommendedQuantTier    string                  `json:"recommended_quant_tier,omitempty"`
+	SmallTextEncoderDefault *bool                   `json:"small_text_encoder_default,omitempty"`
 	SupportedFrontierModels []string                `json:"supported_frontier_models,omitempty"`
 	RecommendedPackageSpecs []string                `json:"recommended_package_specs,omitempty"`
 }
+
+func optionalBoolPtr(v bool) *bool { return &v }
 
 // EvaluateMFluxSecurityFloor evaluates probe against the mandatory Python >= 3.11
 // and Pillow >= 13.0.0 (GHSA-5x8w-8jj5-q52h) security floors plus mflux >= 0.25.0
@@ -540,23 +549,53 @@ func (st MFluxSecurityFloorStatus) SecurityFloorError() error {
 }
 
 // BuildMFluxRuntimeCapabilities builds the additive Track B capability summary
-// from a security-floor evaluation and host unified memory size.
+// from a security-floor evaluation and host unified memory size. Frontier model
+// readiness and small-text-encoder defaults are derived from the same runtime
+// version and effective memory-budget policy used during generation.
 func BuildMFluxRuntimeCapabilities(floor MFluxSecurityFloorStatus, hostTotalBytes uint64) MFluxRuntimeCapabilities {
-	return MFluxRuntimeCapabilities{
+	var safeBudget uint64
+	if hostTotalBytes > 0 {
+		safeBudget = ComputeSafeMultimodalBudget(hostTotalBytes, 0)
+	}
+	var readyFrontiers []string
+	if floor.OK && floor.MFluxV025Supported {
+		readyFrontiers = SupportedFrontierImageModels()
+	}
+	return buildMFluxRuntimeCapabilitiesForPolicy(floor, MFluxPolicyContext{
+		HostTotalMemoryBytes: hostTotalBytes,
+		SafeBudgetBytes:      safeBudget,
+		MFluxVersion:         floor.MFluxVersion,
+		MFluxV025Supported:   floor.MFluxV025Supported,
+	}, readyFrontiers)
+}
+
+func buildMFluxRuntimeCapabilitiesForPolicy(
+	floor MFluxSecurityFloorStatus,
+	policy MFluxPolicyContext,
+	readyFrontiers []string,
+) MFluxRuntimeCapabilities {
+	caps := MFluxRuntimeCapabilities{
 		MFluxVersion:            floor.MFluxVersion,
 		MinMFluxV025Version:     MinMFluxV025Version,
 		PythonVersion:           floor.PythonVersion,
 		MinPythonVersion:        MinMFluxPythonVersion,
 		PillowVersion:           floor.PillowVersion,
 		MinPillowVersion:        MinMFluxPillowVersion,
-		PillowVulnerable:        floor.PillowVulnerable,
-		SecurityFloorOK:         floor.OK,
+		SecurityFloorOK:         optionalBoolPtr(floor.OK),
 		SecurityAdvisories:      floor.Advisories,
 		SecurityRemediation:     floor.Remediation,
-		PrequantizedSupported:   floor.MFluxV025Supported,
-		RecommendedQuantTier:    RecommendedMFluxQuantTier(hostTotalBytes),
-		SmallTextEncoderDefault: DefaultSmallTextEncoderForHost(hostTotalBytes),
-		SupportedFrontierModels: SupportedFrontierImageModels(),
+		RecommendedQuantTier:    RecommendedMFluxQuantTier(policy.HostTotalMemoryBytes),
 		RecommendedPackageSpecs: []string{MFluxRecommendedPackageSpec, MFluxRecommendedPillowSpec},
 	}
+	if floor.PillowVersion != "" {
+		caps.PillowVulnerable = optionalBoolPtr(floor.PillowVulnerable)
+	}
+	if floor.MFluxVersion != "" {
+		caps.PrequantizedSupported = optionalBoolPtr(floor.MFluxV025Supported)
+		caps.SmallTextEncoderDefault = optionalBoolPtr(DefaultSmallTextEncoderForPolicy(policy))
+	}
+	if len(readyFrontiers) > 0 {
+		caps.SupportedFrontierModels = append([]string(nil), readyFrontiers...)
+	}
+	return caps
 }

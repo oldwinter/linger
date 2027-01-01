@@ -127,6 +127,10 @@ func runMockMFluxHelperProcess(args []string) {
 	refPath := ""
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--path" || strings.HasPrefix(arg, "--path=") {
+			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --path (save-only in mflux 0.25.0)")
+			os.Exit(2)
+		}
 		if arg == "--negative-prompt" || strings.HasPrefix(arg, "--negative-prompt=") {
 			_, _ = fmt.Fprintln(os.Stderr, "--negative-prompt is not supported for FLUX.2.")
 			os.Exit(2)
@@ -136,6 +140,18 @@ func runMockMFluxHelperProcess(args []string) {
 			continue
 		}
 		switch arg {
+		case "-q", "--quantize":
+			if i+1 >= len(args) {
+				_, _ = fmt.Fprintln(os.Stderr, "argument -q: expected one argument")
+				os.Exit(2)
+			}
+			switch strings.ToLower(args[i+1]) {
+			case "3", "4", "5", "6", "8", "16", "bf16", "none", "off", "0":
+			default:
+				_, _ = fmt.Fprintf(os.Stderr, "argument -q: invalid choice %q\n", args[i+1])
+				os.Exit(2)
+			}
+			i++
 		case "--prompt":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				_, _ = fmt.Fprintln(os.Stderr, "argument --prompt: expected one argument")

@@ -1212,7 +1212,7 @@ func mapTtsGatewayErr(err error) error {
 }
 
 // buildGatewayModelInfo resolves direct serving metadata strictly by exact
-// normalized PiModel via Library.PiSpecForModel — never by BaseURL fallback —
+// normalized PiModel via Library.PiSpecForModel -- never by BaseURL fallback --
 // so multiple models sharing an oMLX endpoint (e.g. 127.0.0.1:8000) can never
 // cross-route or expose a hidden model under another model's identity.
 func buildGatewayModelInfo(m wire.LocalModel, lookup piSpecLookup) unifiedgateway.ModelInfo {
@@ -1339,7 +1339,10 @@ func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgatewa
 	st := a.media.ImageStatus()
 	out := make([]unifiedgateway.ModelInfo, 0, len(st.Presets))
 	for _, preset := range st.Presets {
-		installed := st.Attached || st.PresetAvailability[preset.ID]
+		installed := st.PresetAvailability[preset.ID]
+		if st.PresetAvailability == nil {
+			installed = st.Attached
+		}
 		if !installed {
 			continue
 		}
@@ -1433,6 +1436,12 @@ func mapImageGatewayErr(err error) error {
 	case errors.Is(err, multimodal.ErrMFluxVersionUnsupported):
 		return &unifiedgateway.GatewayError{
 			Code:    "image_runtime_version_unsupported",
+			Message: err.Error(),
+			Status:  http.StatusServiceUnavailable,
+		}
+	case errors.Is(err, multimodal.ErrMFluxSmallTextEncoderMissing):
+		return &unifiedgateway.GatewayError{
+			Code:    "image_small_text_encoder_missing",
 			Message: err.Error(),
 			Status:  http.StatusServiceUnavailable,
 		}
