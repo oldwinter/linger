@@ -2,7 +2,7 @@ import {
   readRoomDocumentBlocks,
   restoreRoomDocumentRevision,
 } from "@linger/document-model";
-import { describe, expect, it } from "vitest";
+import { describe, it } from "vitest";
 import * as Y from "yjs";
 
 import type { DocumentChangeComputation } from "../../src/document/document-changes.js";
@@ -40,7 +40,7 @@ function firstText(stateBytes: Uint8Array): unknown {
 }
 
 describe.concurrent("Document Runtime server changes", () => {
-  it("saves a change to a Document nobody has open", async () => {
+  it("saves a change to a Document nobody has open", async ({ expect }) => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     try {
@@ -227,7 +227,9 @@ describe.concurrent("Document Runtime server changes", () => {
     }
   });
 
-  it("reports a retried change applied without applying it again", async () => {
+  it("reports a retried change applied without applying it again", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     const change = {
@@ -250,7 +252,7 @@ describe.concurrent("Document Runtime server changes", () => {
     }
   });
 
-  it("reports a stale expected sequence without saving", async () => {
+  it("reports a stale expected sequence without saving", async ({ expect }) => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     try {
@@ -269,7 +271,9 @@ describe.concurrent("Document Runtime server changes", () => {
     }
   });
 
-  it("recomputes a change whose body moved while it was computed", async () => {
+  it("recomputes a change whose body moved while it was computed", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     let moved = false;
@@ -297,7 +301,9 @@ describe.concurrent("Document Runtime server changes", () => {
     }
   });
 
-  it("reloads a stale cold open when an unopen server change commits before registration", async () => {
+  it("reloads a stale cold open when an unopen server change commits before registration", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const openLoaded = deferred<void>();
     const releaseOpen = deferred<void>();
@@ -364,7 +370,9 @@ describe.concurrent("Document Runtime server changes", () => {
     }
   });
 
-  it("serializes a cold open behind an in-flight unopen server change", async () => {
+  it("serializes a cold open behind an in-flight unopen server change", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const changeComputing = deferred<void>();
     const releaseChange = deferred<void>();
@@ -589,7 +597,9 @@ describe.concurrent("Document Runtime server changes", () => {
     }
   });
 
-  it("refreshes an open resident Document after a stale save so retries apply or report stale_head", async () => {
+  it("refreshes an open resident Document after a stale save so retries apply or report stale_head", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     let lostFirstReply = false;
     bodies.beforeSave = (save) => {
