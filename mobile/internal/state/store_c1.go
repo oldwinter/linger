@@ -696,10 +696,13 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 		return accepted
 	}
+	acked := 0
 	onOutboxAck := func(item cache.OutboxItem) {
+		acked++
 		s.clearPausedTargetOutboxItem(item.ID)
 		s.clearCommittedOutboxItem(item.ID)
 		s.clearExhaustedOutboxItem(item.ID)
+		s.clearOutboxMinAttempts(item.ID)
 	}
 	sent, err := s.drainMessageOutboxItems(ctx, session.Cache, matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		// Always reload the live SQLite outbox row before inspecting or mutating
@@ -818,7 +821,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 
 		msg, retractedAfterAccept, sendErr := s.sendOutboxMessageWithRetractionRetry(
-			dCtx, callerCtx, session, item, roomID, &pl, &sendID, &sendCtx, &sendEntry, cleanupSend,
+			dCtx, callerCtx, session, item, roomID, &pl, &sendID, &sendCtx, &sendEntry, cleanupSend, onOutboxAck,
 		)
 		if retractedAfterAccept {
 			return nil
@@ -877,14 +880,14 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	if err == nil && firstTargetErr != nil {
 		err = firstTargetErr
 	}
-	if sent > 0 || err != nil {
+	if sent > 0 || acked > 0 || err != nil {
 		s.RefreshCacheStats(ctx, session)
 	}
 	// Release messageDrainMu strictly BEFORE running host callbacks (s.notify /
 	// onRetracted) and Step-2/3 external embeddings so slow embedders never stall
 	// RevalidatePausedTargetOutboxForComputer and callbacks can safely re-enter.
 	unlockDrain()
-	if sent > 0 || err != nil || pendingNotify {
+	if sent > 0 || acked > 0 || err != nil || pendingNotify {
 		s.notify()
 	}
 	s.drainRetractedEmitQueue()

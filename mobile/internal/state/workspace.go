@@ -42,16 +42,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 			s.workspaceDraftMeta = make(map[string]map[string]RoomDraftMeta)
 		}
 		s.workspaceDraftMeta[s.workspaceScope] = cloneDraftMetaMap(s.roomDraftMeta)
-		mergedPending := mergePendingScrubMaps(nil, s.pendingCacheScrubs)
-		mergedPending = mergeInFlightScrubsInto(mergedPending, s.inFlightCacheScrubs)
-		if len(mergedPending) > 0 {
-			if s.workspacePendingCacheScrubs == nil {
-				s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
-			}
-			s.workspacePendingCacheScrubs[s.workspaceScope] = mergePendingScrubMaps(s.workspacePendingCacheScrubs[s.workspaceScope], mergedPending)
-		} else if s.workspacePendingCacheScrubs != nil && len(s.workspacePendingCacheScrubs[s.workspaceScope]) == 0 {
-			delete(s.workspacePendingCacheScrubs, s.workspaceScope)
-		}
+		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
 	}
 	s.workspaceScope = ""
 	s.recheckIdentity = false
@@ -73,8 +64,11 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.allHelperAgents = nil
 	s.pendingQuickAsks = 0
 	s.pendingHandoffs = 0
+	resetStatsTicket := s.cacheStatsTicketGen.Add(1)
 	s.cacheStats = cache.CacheStats{}
-	s.cacheStatsAppliedTicket = s.cacheStatsTicketGen.Add(1)
+	s.cacheStatsAppliedTicket = resetStatsTicket
+	s.quickAskCountAppliedTicket = resetStatsTicket
+	s.edgeHandoffCountAppliedTicket = resetStatsTicket
 	s.companionStatus = nil
 	s.identity = nil
 	s.tenants = nil
@@ -93,6 +87,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.committedOutboxOrder = nil
 	s.exhaustedOutboxItems = nil
 	s.exhaustedOutboxOrder = nil
+	s.outboxMinAttempts = nil
 	s.localModels = nil
 	s.offlineViewingCache = false
 	s.actors = nil
@@ -113,7 +108,9 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.retractedTotal = 0
 	s.inferredRetractedSeq = map[string]map[string]int64{}
 	s.pendingCacheScrubs = map[string]map[string]bool{}
+	s.pendingCacheScrubConfirmed = nil
 	s.inFlightCacheScrubs = nil
+	s.inFlightCacheScrubConfirmed = nil
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}

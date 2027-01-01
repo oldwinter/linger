@@ -243,11 +243,15 @@ func (s *AppStore) scrubOutboxRowsUnderOutboxMu(
 					delete(s.pausedTargetOutbox, item.ID)
 					delete(s.committedOutboxItems, item.ID)
 					delete(s.exhaustedOutboxItems, item.ID)
+					delete(s.outboxMinAttempts, item.ID)
 					if len(s.committedOutboxItems) == 0 {
 						s.committedOutboxOrder = nil
 					}
 					if len(s.exhaustedOutboxItems) == 0 {
 						s.exhaustedOutboxOrder = nil
+					}
+					if len(s.outboxMinAttempts) == 0 {
+						s.outboxMinAttempts = nil
 					}
 				}
 				s.mu.Unlock()
@@ -637,16 +641,9 @@ func (s *AppStore) mutateOutboxPayloadUnderOutboxMu(
 // (AttemptedIdempotencyKey + AttemptedPayloadSHA256) under a single
 // outboxMu.Lock() before wire POST.
 func (s *AppStore) prepareOutboxWALBeforePost(
-	dCtx context.Context,
-	session OutboxSession,
-	item cache.OutboxItem,
-	roomID string,
-	effectiveKey string,
-	pl *messageOutboxPayload,
-	sendID *uint64,
-	sendCtx *context.Context,
-	sendEntry **inFlightSend,
-	cleanupSend func(),
+	dCtx context.Context, session OutboxSession, item cache.OutboxItem, roomID, effectiveKey string,
+	pl *messageOutboxPayload, sendID *uint64, sendCtx *context.Context, sendEntry **inFlightSend,
+	cleanupSend func(), onAck func(cache.OutboxItem),
 ) (alreadyCommitted bool, err error) {
 	rebindNeeded := false
 	for attempts := 0; attempts < max(4, len(pl.InlineQuotes)+len(pl.ContextMessageIDs)+2); attempts++ {
@@ -686,9 +683,11 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 		inMemCommitted := false
 		var fenceErr error
 		fenced := false
+		minAtt := 0
 		if sameWS {
 			_, inMemCommitted = s.committedOutboxItems[item.ID]
 			fenceErr, fenced = s.exhaustedOutboxItems[item.ID]
+			minAtt = s.outboxMinAttempts[item.ID]
 		}
 		latestWithdrawn := s.retractedSetForRoomLocked(roomID)
 		s.mu.RUnlock()
@@ -700,7 +699,7 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 			s.outboxMu.Unlock()
 			return true, nil
 		}
-		if fenced || liveItem.Attempts >= cache.MaxOutboxAttempts {
+		if fenced || max(liveItem.Attempts, minAtt) >= cache.MaxOutboxAttempts {
 			if fenceErr == nil && strings.TrimSpace(liveItem.LastError) != "" {
 				fenceErr = errors.New(liveItem.LastError)
 			}
@@ -711,25 +710,39 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 					delete(s.pausedTargetOutbox, item.ID)
 					delete(s.committedOutboxItems, item.ID)
 					delete(s.exhaustedOutboxItems, item.ID)
+					delete(s.outboxMinAttempts, item.ID)
 					if len(s.committedOutboxItems) == 0 {
 						s.committedOutboxOrder = nil
 					}
 					if len(s.exhaustedOutboxItems) == 0 {
 						s.exhaustedOutboxOrder = nil
 					}
+					if len(s.outboxMinAttempts) == 0 {
+						s.outboxMinAttempts = nil
+					}
 				}
 				s.mu.Unlock()
+				if onAck != nil {
+					onAck(item)
+				}
 				s.outboxMu.Unlock()
+				if session.Scope != "" {
+					s.snapshotAndSyncPendingCacheScrubsFile(session.Scope)
+				}
 				if fenceErr != nil {
 					return false, outboxAttemptAccountedError{err: fenceErr, continueNext: true}
 				}
 				return false, cache.ErrSkipOutboxItem
 			}
 			s.recordExhaustedOutboxItem(session.Cache, item.ID, fenceErr)
+			s.recordOutboxMinAttempts(session.Cache, item.ID, cache.MaxOutboxAttempts)
 			if liveItem.Attempts < cache.MaxOutboxAttempts {
 				s.persistExhaustedOutboxAttemptsLocked(s.closeContext(), session.Cache, item.ID, liveItem.Attempts, fenceErr)
 			}
 			s.outboxMu.Unlock()
+			if session.Scope != "" {
+				s.snapshotAndSyncPendingCacheScrubsFile(session.Scope)
+			}
 			return false, outboxAttemptAccountedError{err: ackErr, continueNext: false}
 		}
 
@@ -807,16 +820,9 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 //     committedOutboxItems and SQLite CommittedOnServer=true are marked so even
 //     simultaneous SQLite UPDATE + AckOutbox DELETE faults never re-POST.
 func (s *AppStore) sendOutboxMessageWithRetractionRetry(
-	dCtx context.Context,
-	callerCtx context.Context,
-	session OutboxSession,
-	item cache.OutboxItem,
-	roomID string,
-	pl *messageOutboxPayload,
-	sendID *uint64,
-	sendCtx *context.Context,
-	sendEntry **inFlightSend,
-	cleanupSend func(),
+	dCtx, callerCtx context.Context, session OutboxSession, item cache.OutboxItem, roomID string,
+	pl *messageOutboxPayload, sendID *uint64, sendCtx *context.Context, sendEntry **inFlightSend,
+	cleanupSend func(), onAck func(cache.OutboxItem),
 ) (api.Message, bool, error) {
 	markCommitted := func() {
 		s.mu.RLock()
@@ -860,7 +866,7 @@ func (s *AppStore) sendOutboxMessageWithRetractionRetry(
 
 		effectiveKey := item.IdempotencyKey
 		alreadyCommitted, prepErr := s.prepareOutboxWALBeforePost(
-			dCtx, session, item, roomID, effectiveKey, pl, sendID, sendCtx, sendEntry, cleanupSend,
+			dCtx, session, item, roomID, effectiveKey, pl, sendID, sendCtx, sendEntry, cleanupSend, onAck,
 		)
 		if prepErr != nil {
 			return api.Message{}, false, prepErr

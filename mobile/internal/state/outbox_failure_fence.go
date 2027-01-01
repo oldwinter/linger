@@ -2,10 +2,7 @@ package state
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,27 +13,37 @@ import (
 const maxExhaustedOutboxItems = 512
 
 // outboxRuntimeState groups workspace-scoped outbox exhaustion fences,
-// monotonic cache-stats ticket ordering, write-ahead in-flight retraction scrubs,
-// and per-scope pending cache scrubs that survive resetWorkspaceLocked across
-// 401/SSE expiry cycles. All map/counter fields are guarded by s.mu (except
+// per-item attempt floors, independent monotonic ticket ordering for aggregate
+// and per-kind cache counts, write-ahead in-flight retraction scrubs, and
+// per-scope pending cache scrubs that survive resetWorkspaceLocked across
+// 401/SSE/biometric cycles. All map/counter fields are guarded by s.mu (except
 // cacheStatsTicketGen which is atomic); pendingScrubFileMu serializes disk
-// sidecar writes strictly outside s.mu
+// sidecar reads/writes strictly outside s.mu
 // (lock order: messageDrainMu -> cacheWriteMu -> pendingScrubFileMu -> s.mu).
 type outboxRuntimeState struct {
-	exhaustedOutboxItems        map[int64]error
-	exhaustedOutboxOrder        []int64
-	cacheStatsTicketGen         atomic.Uint64
-	cacheStatsAppliedTicket     uint64
-	workspacePendingCacheScrubs map[string]map[string]map[string]bool
-	inFlightCacheScrubs         map[string]map[string]int
-	pendingScrubFileMu          sync.Mutex
+	exhaustedOutboxItems           map[int64]error
+	exhaustedOutboxOrder           []int64
+	outboxMinAttempts              map[int64]int
+	workspaceExhaustedOutboxIDs    map[string]map[int64]bool
+	workspaceOutboxMinAttempts     map[string]map[int64]int
+	cacheStatsTicketGen            atomic.Uint64
+	cacheStatsAppliedTicket        uint64
+	quickAskCountAppliedTicket     uint64
+	edgeHandoffCountAppliedTicket  uint64
+	pendingCacheScrubConfirmed     map[string]map[string]bool
+	inFlightCacheScrubs            map[string]map[string]int
+	inFlightCacheScrubConfirmed    map[string]map[string]int
+	workspacePendingCacheScrubs    map[string]map[string]map[string]bool
+	workspacePendingScrubConfirmed map[string]map[string]map[string]bool
+	pendingScrubsLoadedScopes      map[string]bool
+	pendingScrubFileMu             sync.Mutex
 }
 
 // cacheStatsGuard snapshots workspace ownership, generation counters, and a
-// strictly monotonic read-start ticket before an unlocked cs.Stats(ctx) call.
-// Comparing g.ticket > s.cacheStatsAppliedTicket linearizes concurrent stats
-// refreshes without false rejections when an older read finishes while a newer
-// post-mutation read is in flight.
+// strictly monotonic read-start ticket before an unlocked cs.Stats(ctx) or
+// kind-count query. Independent applied-ticket watermarks for aggregate stats,
+// Quick Ask counts, and Edge Handoff counts linearize concurrent refreshes
+// without cross-kind suppression or false rejections.
 type cacheStatsGuard struct {
 	scope      string
 	tenantID   string
@@ -59,14 +66,17 @@ func (s *AppStore) snapshotCacheStatsGuardLocked(cs *cache.Store) cacheStatsGuar
 	}
 }
 
-func (s *AppStore) isCacheStatsGuardCurrentLocked(g cacheStatsGuard) bool {
+func (s *AppStore) isStatsGenerationCurrentLocked(g cacheStatsGuard) bool {
 	if !s.sameWorkspaceCacheLocked(g.scope, g.tenantID, g.cs, g.gen) {
 		return false
 	}
 	return s.workspaceGen == g.gen &&
 		s.connGen == g.connGen &&
-		s.offlineGen == g.offlineGen &&
-		g.ticket > s.cacheStatsAppliedTicket
+		s.offlineGen == g.offlineGen
+}
+
+func (s *AppStore) isCacheStatsGuardCurrentLocked(g cacheStatsGuard) bool {
+	return s.isStatsGenerationCurrentLocked(g) && g.ticket > s.cacheStatsAppliedTicket
 }
 
 func (s *AppStore) applyCacheStatsIfCurrentLocked(g cacheStatsGuard, stats cache.CacheStats) bool {
@@ -78,63 +88,22 @@ func (s *AppStore) applyCacheStatsIfCurrentLocked(g cacheStatsGuard, stats cache
 	return true
 }
 
-func (s *AppStore) preservePendingScrubsForScopeLocked(scope string) bool {
-	if strings.TrimSpace(scope) == "" {
+func (s *AppStore) applyQuickAskCountIfCurrentLocked(g cacheStatsGuard, count int) bool {
+	if !s.isStatsGenerationCurrentLocked(g) || g.ticket <= s.quickAskCountAppliedTicket {
 		return false
 	}
-	merged := mergePendingScrubMaps(nil, s.pendingCacheScrubs)
-	merged = mergeInFlightScrubsInto(merged, s.inFlightCacheScrubs)
-	if len(merged) == 0 {
-		return len(s.workspacePendingCacheScrubs[scope]) > 0
-	}
-	if s.workspacePendingCacheScrubs == nil {
-		s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
-	}
-	s.workspacePendingCacheScrubs[scope] = mergePendingScrubMaps(s.workspacePendingCacheScrubs[scope], merged)
+	s.pendingQuickAsks = count
+	s.quickAskCountAppliedTicket = g.ticket
 	return true
 }
 
-func (s *AppStore) restorePendingScrubsForScopeLocked(scope string) {
-	if strings.TrimSpace(scope) == "" {
-		return
+func (s *AppStore) applyEdgeHandoffCountIfCurrentLocked(g cacheStatsGuard, count int) bool {
+	if !s.isStatsGenerationCurrentLocked(g) || g.ticket <= s.edgeHandoffCountAppliedTicket {
+		return false
 	}
-	saved := s.workspacePendingCacheScrubs[scope]
-	if len(saved) == 0 {
-		return
-	}
-	delete(s.workspacePendingCacheScrubs, scope)
-	for rid, idSet := range saved {
-		ids := sortedIDsFromSet(idSet)
-		if len(ids) == 0 {
-			continue
-		}
-		s.recordPendingCacheScrubLocked(rid, ids)
-		for _, id := range ids {
-			s.recordRetractedIDLocked(rid, id)
-		}
-		allWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(rid), idSet)
-		curDraft := s.roomDrafts[rid]
-		curMeta := s.roomDraftMeta[rid]
-		if curDraft != "" || curMeta.ReplyToID != "" || len(curMeta.InlineQuotes) > 0 || curMeta.TargetComputerID != "" {
-			nextDraft, nextMeta, bodyCh, replyCh := CleanDraftForRetracted(curDraft, curMeta, allWithdrawn)
-			if bodyCh || replyCh {
-				if nextDraft == "" {
-					delete(s.roomDrafts, rid)
-				} else {
-					s.roomDrafts[rid] = nextDraft
-				}
-				if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 && nextMeta.TargetComputerID == "" {
-					delete(s.roomDraftMeta, rid)
-				} else {
-					if s.roomDraftMeta == nil {
-						s.roomDraftMeta = map[string]RoomDraftMeta{}
-					}
-					s.roomDraftMeta[rid] = nextMeta
-				}
-				s.roomDraftSeq[rid]++
-			}
-		}
-	}
+	s.pendingHandoffs = count
+	s.edgeHandoffCountAppliedTicket = g.ticket
+	return true
 }
 
 // outboxAttemptAccountedError marks a preflight/send failure whose SQLite
@@ -204,17 +173,12 @@ func (s *AppStore) clearCommittedOutboxItem(itemID int64) {
 	s.mu.Unlock()
 }
 
-func (s *AppStore) recordExhaustedOutboxItem(cs *cache.Store, itemID int64, cause error) {
+func (s *AppStore) recordExhaustedOutboxItemLocked(itemID int64, cause error) {
 	if itemID <= 0 {
 		return
 	}
 	if cause == nil {
 		cause = errors.New("state: outbox item exhausted")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if cs != nil && s.cacheStore != cs {
-		return
 	}
 	if s.exhaustedOutboxItems == nil {
 		s.exhaustedOutboxItems = map[int64]error{}
@@ -238,6 +202,18 @@ func (s *AppStore) recordExhaustedOutboxItem(cs *cache.Store, itemID int64, caus
 		}
 		s.exhaustedOutboxOrder = compacted
 	}
+}
+
+func (s *AppStore) recordExhaustedOutboxItem(cs *cache.Store, itemID int64, cause error) {
+	if itemID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cs != nil && s.cacheStore != cs {
+		return
+	}
+	s.recordExhaustedOutboxItemLocked(itemID, cause)
 }
 
 func (s *AppStore) exhaustedOutboxItemError(cs *cache.Store, itemID int64) (error, bool) {
@@ -265,6 +241,64 @@ func (s *AppStore) clearExhaustedOutboxItem(itemID int64) {
 	s.mu.Unlock()
 }
 
+func (s *AppStore) recordOutboxMinAttemptsLocked(itemID int64, attempts int) {
+	if itemID <= 0 || attempts <= 0 {
+		return
+	}
+	if s.outboxMinAttempts == nil {
+		s.outboxMinAttempts = map[int64]int{}
+	}
+	if attempts > s.outboxMinAttempts[itemID] {
+		s.outboxMinAttempts[itemID] = attempts
+	}
+}
+
+func (s *AppStore) recordOutboxMinAttempts(cs *cache.Store, itemID int64, attempts int) {
+	if itemID <= 0 || attempts <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if cs == nil || s.cacheStore == cs {
+		s.recordOutboxMinAttemptsLocked(itemID, attempts)
+	}
+	s.mu.Unlock()
+}
+
+func (s *AppStore) outboxMinAttemptsFor(cs *cache.Store, itemID int64) int {
+	if itemID <= 0 {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if cs != nil && s.cacheStore != cs {
+		return 0
+	}
+	return s.outboxMinAttempts[itemID]
+}
+
+func (s *AppStore) clearOutboxMinAttempts(itemID int64) bool {
+	if itemID <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	_, existed := s.outboxMinAttempts[itemID]
+	delete(s.outboxMinAttempts, itemID)
+	if len(s.outboxMinAttempts) == 0 {
+		s.outboxMinAttempts = nil
+	}
+	s.mu.Unlock()
+	return existed
+}
+
+func (s *AppStore) workspaceScopeForCache(cs *cache.Store) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if cs != nil && s.cacheStore != cs {
+		return ""
+	}
+	return s.workspaceScope
+}
+
 // persistExhaustedOutboxAttemptsLocked advances SQLite attempts to at least
 // cache.MaxOutboxAttempts when AckOutbox DELETE fails so exhaustion survives
 // store Close()/reopen even after the in-memory exhaustedOutboxItems fence is
@@ -275,9 +309,9 @@ func (s *AppStore) persistExhaustedOutboxAttemptsLocked(
 	itemID int64,
 	currentAttempts int,
 	cause error,
-) {
+) bool {
 	if cs == nil || itemID <= 0 {
-		return
+		return false
 	}
 	errMsg := "outbox item exhausted"
 	if cause != nil && strings.TrimSpace(cause.Error()) != "" {
@@ -289,15 +323,16 @@ func (s *AppStore) persistExhaustedOutboxAttemptsLocked(
 	}
 	for range needed {
 		if err := cs.MarkOutboxAttempt(opCtx, itemID, errMsg); err != nil {
-			return
+			return false
 		}
 	}
+	return true
 }
 
-// checkAndDropExhaustedOutboxItem re-checks both the in-memory exhaustion fence
-// and the live SQLite row (e.g. after releasing messageDrainMu to synchronous
-// callbacks) so an outer drain never resumes POST after a nested callback
-// exhausted or deleted the row.
+// checkAndDropExhaustedOutboxItem re-checks the in-memory exhaustion fence,
+// per-item attempt floor, and live SQLite row (e.g. after releasing
+// messageDrainMu to synchronous callbacks) so an outer drain never resumes
+// POST after a nested callback exhausted or deleted the row.
 func (s *AppStore) checkAndDropExhaustedOutboxItem(
 	cs *cache.Store,
 	item cache.OutboxItem,
@@ -307,67 +342,94 @@ func (s *AppStore) checkAndDropExhaustedOutboxItem(
 		return false, nil
 	}
 	opCtx := s.closeContext()
-	s.outboxMu.Lock()
-	defer s.outboxMu.Unlock()
+	scope := s.workspaceScopeForCache(cs)
+	needSyncSidecar := false
 
-	fenceErr, fenced := s.exhaustedOutboxItemError(cs, item.ID)
-	liveItem, exists, getErr := cs.GetOutboxItem(opCtx, item.ID)
-	if fenced {
-		ackErr := cs.AckOutbox(opCtx, item.ID)
-		if ackErr == nil {
+	handled, retErr := func() (bool, error) {
+		s.outboxMu.Lock()
+		defer s.outboxMu.Unlock()
+
+		fenceErr, fenced := s.exhaustedOutboxItemError(cs, item.ID)
+		minAtt := s.outboxMinAttemptsFor(cs, item.ID)
+		liveItem, exists, getErr := cs.GetOutboxItem(opCtx, item.ID)
+		if fenced {
+			ackErr := cs.AckOutbox(opCtx, item.ID)
+			if ackErr == nil {
+				s.clearExhaustedOutboxItem(item.ID)
+				s.clearOutboxMinAttempts(item.ID)
+				needSyncSidecar = true
+				if onAck != nil {
+					onAck(item)
+				}
+				return true, outboxAttemptAccountedError{err: fenceErr, continueNext: true}
+			}
+			attempts := item.Attempts
+			if getErr == nil && exists {
+				attempts = liveItem.Attempts
+			}
+			if attempts < cache.MaxOutboxAttempts {
+				s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, attempts, fenceErr)
+			}
+			needSyncSidecar = true
+			return true, outboxAttemptAccountedError{err: ackErr, continueNext: false}
+		}
+		if getErr != nil {
+			return false, wrapOutboxPreflightReadError(getErr)
+		}
+		if !exists {
 			s.clearExhaustedOutboxItem(item.ID)
+			if s.clearOutboxMinAttempts(item.ID) {
+				needSyncSidecar = true
+			}
 			if onAck != nil {
 				onAck(item)
 			}
-			return true, outboxAttemptAccountedError{err: fenceErr, continueNext: true}
-		}
-		attempts := item.Attempts
-		if getErr == nil && exists {
-			attempts = liveItem.Attempts
-		}
-		if attempts < cache.MaxOutboxAttempts {
-			s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, attempts, fenceErr)
-		}
-		return true, outboxAttemptAccountedError{err: ackErr, continueNext: false}
-	}
-	if getErr != nil {
-		return false, wrapOutboxPreflightReadError(getErr)
-	}
-	if !exists {
-		s.clearExhaustedOutboxItem(item.ID)
-		if onAck != nil {
-			onAck(item)
-		}
-		return true, cache.ErrSkipOutboxItem
-	}
-	if liveItem.Attempts >= cache.MaxOutboxAttempts {
-		var cause error
-		if strings.TrimSpace(liveItem.LastError) != "" {
-			cause = errors.New(liveItem.LastError)
-		}
-		ackErr := cs.AckOutbox(opCtx, item.ID)
-		if ackErr == nil {
-			s.clearExhaustedOutboxItem(item.ID)
-			if onAck != nil {
-				onAck(liveItem)
-			}
-			if cause != nil {
-				return true, outboxAttemptAccountedError{err: cause, continueNext: true}
-			}
 			return true, cache.ErrSkipOutboxItem
 		}
-		s.recordExhaustedOutboxItem(cs, item.ID, cause)
-		return true, outboxAttemptAccountedError{err: ackErr, continueNext: false}
+		if max(liveItem.Attempts, minAtt) >= cache.MaxOutboxAttempts {
+			var cause error
+			if strings.TrimSpace(liveItem.LastError) != "" {
+				cause = errors.New(liveItem.LastError)
+			}
+			ackErr := cs.AckOutbox(opCtx, item.ID)
+			if ackErr == nil {
+				s.clearExhaustedOutboxItem(item.ID)
+				s.clearOutboxMinAttempts(item.ID)
+				needSyncSidecar = true
+				if onAck != nil {
+					onAck(liveItem)
+				}
+				if cause != nil {
+					return true, outboxAttemptAccountedError{err: cause, continueNext: true}
+				}
+				return true, cache.ErrSkipOutboxItem
+			}
+			s.recordExhaustedOutboxItem(cs, item.ID, cause)
+			if liveItem.Attempts < cache.MaxOutboxAttempts {
+				s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, liveItem.Attempts, cause)
+			}
+			needSyncSidecar = true
+			return true, outboxAttemptAccountedError{err: ackErr, continueNext: false}
+		}
+		return false, nil
+	}()
+	if needSyncSidecar && scope != "" {
+		s.snapshotAndSyncPendingCacheScrubsFile(scope)
 	}
-	return false, nil
+	return handled, retErr
 }
 
 // recordOutboxItemFailure charges sendErr against item in SQLite under
 // outboxMu.Lock() using store-scoped closeContext so caller ctx cancellation
-// never aborts fifth-attempt accounting or ACK-deletion. When AckOutbox or
-// fifth-attempt lookup fails with a storage error, item.ID is fenced in
-// exhaustedOutboxItems and SQLite attempts are bumped to >= MaxOutboxAttempts
-// so neither re-entrant drains nor store restarts can replay past attempt 5.
+// never aborts failure accounting. Tracks a monotonic per-item attempt floor
+// in outboxMinAttempts (and mirrors failed DELETE/UPDATE persistence into the
+// workspace sidecar) so:
+//   - Earlier attempts (1..MaxOutboxAttempts-1) that hit transient SELECT +
+//     UPDATE faults are NEVER falsely marked exhausted or deleted, while still
+//     recording their attempt floor so total POSTs never exceed MaxOutboxAttempts.
+//   - Fifth-attempt or permanent failures whose AckOutbox DELETE fails stay
+//     fenced in RAM, bump SQLite attempts to >= MaxOutboxAttempts, and mirror
+//     their ID to disk so store Close()/reopen never sends a 6th POST.
 func (s *AppStore) recordOutboxItemFailure(
 	cs *cache.Store,
 	item cache.OutboxItem,
@@ -375,313 +437,106 @@ func (s *AppStore) recordOutboxItemFailure(
 	onAck func(cache.OutboxItem),
 ) (continueNext bool, retErr error) {
 	opCtx := s.closeContext()
-	if errors.Is(sendErr, cache.ErrPermanentOutboxFailure) {
+	scope := s.workspaceScopeForCache(cs)
+	needSyncSidecar := false
+
+	errMsg := "outbox attempt failed"
+	if sendErr != nil && strings.TrimSpace(sendErr.Error()) != "" {
+		errMsg = sendErr.Error()
+	}
+
+	continueNext, retErr = func() (bool, error) {
+		if errors.Is(sendErr, cache.ErrPermanentOutboxFailure) {
+			s.outboxMu.Lock()
+			ackErr := cs.AckOutbox(opCtx, item.ID)
+			if ackErr == nil {
+				s.clearExhaustedOutboxItem(item.ID)
+				if s.clearOutboxMinAttempts(item.ID) {
+					needSyncSidecar = true
+				}
+				if onAck != nil {
+					onAck(item)
+				}
+			} else {
+				s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
+				s.recordOutboxMinAttempts(cs, item.ID, cache.MaxOutboxAttempts)
+				s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, item.Attempts, sendErr)
+				needSyncSidecar = true
+			}
+			s.outboxMu.Unlock()
+			if ackErr != nil {
+				return false, ackErr
+			}
+			return true, sendErr
+		}
+
 		s.outboxMu.Lock()
-		ackErr := cs.AckOutbox(opCtx, item.ID)
-		if ackErr == nil {
+		liveItem, exists, getErr := cs.GetOutboxItem(opCtx, item.ID)
+		if getErr != nil {
+			knownAttempts := max(item.Attempts, s.outboxMinAttemptsFor(cs, item.ID))
+			nextAttempts := knownAttempts + 1
+			s.recordOutboxMinAttempts(cs, item.ID, nextAttempts)
+			if nextAttempts >= cache.MaxOutboxAttempts {
+				if !s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, knownAttempts, sendErr) {
+					s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
+					needSyncSidecar = true
+				}
+			} else if markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg); markErr != nil {
+				// Earlier attempt (1..MaxOutboxAttempts-1): keep attempt floor
+				// in RAM + sidecar without falsely marking exhausted or deleting.
+				needSyncSidecar = true
+			}
+			s.outboxMu.Unlock()
+			return false, getErr
+		}
+		if !exists {
 			s.clearExhaustedOutboxItem(item.ID)
+			if s.clearOutboxMinAttempts(item.ID) {
+				needSyncSidecar = true
+			}
 			if onAck != nil {
 				onAck(item)
 			}
-		} else {
-			s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
-			s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, item.Attempts, sendErr)
+			s.outboxMu.Unlock()
+			return false, sendErr
 		}
-		s.outboxMu.Unlock()
-		if ackErr != nil {
-			return false, ackErr
-		}
-		return true, sendErr
-	}
-	s.outboxMu.Lock()
-	liveItem, exists, getErr := cs.GetOutboxItem(opCtx, item.ID)
-	if getErr != nil {
-		// GetOutboxItem SELECT failed transiently; never leave the failed
-		// attempt uncharged (a nested drain may have already bumped SQLite
-		// attempts to MaxOutboxAttempts-1). Atomically increment SQLite
-		// attempts via UPDATE without requiring a SELECT, and fence if the
-		// known snapshot already reached MaxOutboxAttempts or UPDATE also fails.
-		errMsg := "outbox attempt failed"
-		if sendErr != nil && strings.TrimSpace(sendErr.Error()) != "" {
-			errMsg = sendErr.Error()
-		}
-		if item.Attempts+1 >= cache.MaxOutboxAttempts {
-			s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
-			s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, item.Attempts, sendErr)
-		} else if markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg); markErr != nil {
-			s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
-		}
-		s.outboxMu.Unlock()
-		return false, getErr
-	}
-	if !exists {
-		s.clearExhaustedOutboxItem(item.ID)
-		if onAck != nil {
-			onAck(item)
-		}
-		s.outboxMu.Unlock()
-		return false, sendErr
-	}
-	if liveItem.Attempts+1 >= cache.MaxOutboxAttempts {
-		ackErr := cs.AckOutbox(opCtx, item.ID)
-		if ackErr == nil {
-			s.clearExhaustedOutboxItem(item.ID)
-			if onAck != nil {
-				onAck(liveItem)
-			}
-		} else {
-			s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
-			s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, liveItem.Attempts, sendErr)
-		}
-		s.outboxMu.Unlock()
-		if ackErr != nil {
-			return false, ackErr
-		}
-		return true, sendErr
-	}
-	markErr := cs.MarkOutboxAttempt(opCtx, item.ID, sendErr.Error())
-	s.outboxMu.Unlock()
-	if markErr != nil {
-		return false, markErr
-	}
-	return false, sendErr
-}
-
-func clonePendingCacheScrubs(src map[string]map[string]bool) map[string]map[string]bool {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make(map[string]map[string]bool, len(src))
-	for rid, ids := range src {
-		if len(ids) == 0 {
-			continue
-		}
-		cp := make(map[string]bool, len(ids))
-		for id, v := range ids {
-			if v {
-				cp[id] = true
-			}
-		}
-		if len(cp) > 0 {
-			out[rid] = cp
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func (s *AppStore) pendingCacheScrubsFilePath(scope string) string {
-	if s.dataDir == "" || strings.TrimSpace(scope) == "" {
-		return ""
-	}
-	return filepath.Join(s.dataDir, "cache", "workspaces-v1", scope+".pending-scrubs.json")
-}
-
-// syncPendingCacheScrubsFile mirrors non-empty pending tombstone IDs (opaque
-// roomID/messageID pairs only, never message plaintext) beside the workspace
-// SQLite file so even persistent SQLite UPDATE faults before 401 expiry are
-// scrubbed immediately when the workspace reopens.
-func (s *AppStore) syncPendingCacheScrubsFile(scope string, pending map[string]map[string]bool) {
-	path := s.pendingCacheScrubsFilePath(scope)
-	if path == "" {
-		return
-	}
-	if len(pending) == 0 {
-		_ = os.Remove(path)
-		return
-	}
-	serialized := make(map[string][]string, len(pending))
-	for rid, idSet := range pending {
-		if ids := sortedIDsFromSet(idSet); len(ids) > 0 {
-			serialized[rid] = ids
-		}
-	}
-	if len(serialized) == 0 {
-		_ = os.Remove(path)
-		return
-	}
-	raw, err := json.Marshal(serialized)
-	if err != nil {
-		return
-	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	_ = os.WriteFile(path, raw, 0o600)
-}
-
-func mergePendingScrubMaps(dst, src map[string]map[string]bool) map[string]map[string]bool {
-	if len(src) == 0 {
-		return dst
-	}
-	if dst == nil {
-		dst = make(map[string]map[string]bool, len(src))
-	}
-	for rid, ids := range src {
-		if len(ids) == 0 {
-			continue
-		}
-		if dst[rid] == nil {
-			dst[rid] = make(map[string]bool, len(ids))
-		}
-		for id, v := range ids {
-			if v {
-				dst[rid][id] = true
-			}
-		}
-	}
-	return dst
-}
-
-func mergeInFlightScrubsInto(dst map[string]map[string]bool, inFlight map[string]map[string]int) map[string]map[string]bool {
-	if len(inFlight) == 0 {
-		return dst
-	}
-	if dst == nil {
-		dst = make(map[string]map[string]bool, len(inFlight))
-	}
-	for rid, counts := range inFlight {
-		for id, n := range counts {
-			if n <= 0 {
-				continue
-			}
-			if dst[rid] == nil {
-				dst[rid] = make(map[string]bool)
-			}
-			dst[rid][id] = true
-		}
-	}
-	return dst
-}
-
-func (s *AppStore) recordInFlightCacheScrubLocked(roomID string, ids []string) {
-	if roomID == "" || len(ids) == 0 {
-		return
-	}
-	if s.inFlightCacheScrubs == nil {
-		s.inFlightCacheScrubs = map[string]map[string]int{}
-	}
-	if s.inFlightCacheScrubs[roomID] == nil {
-		s.inFlightCacheScrubs[roomID] = map[string]int{}
-	}
-	for _, id := range ids {
-		s.inFlightCacheScrubs[roomID][id]++
-	}
-}
-
-func (s *AppStore) completeInFlightCacheScrubLocked(
-	scope string,
-	tenantID string,
-	cs *cache.Store,
-	gen uint64,
-	roomID string,
-	ids []string,
-	persistPending bool,
-) {
-	if s.workspaceScope == scope && s.inFlightCacheScrubs[roomID] != nil {
-		for _, id := range ids {
-			if n := s.inFlightCacheScrubs[roomID][id]; n <= 1 {
-				delete(s.inFlightCacheScrubs[roomID], id)
+		knownAttempts := max(liveItem.Attempts, s.outboxMinAttemptsFor(cs, item.ID))
+		nextAttempts := knownAttempts + 1
+		s.recordOutboxMinAttempts(cs, item.ID, nextAttempts)
+		if nextAttempts >= cache.MaxOutboxAttempts {
+			ackErr := cs.AckOutbox(opCtx, item.ID)
+			if ackErr == nil {
+				s.clearExhaustedOutboxItem(item.ID)
+				if s.clearOutboxMinAttempts(item.ID) {
+					needSyncSidecar = true
+				}
+				if onAck != nil {
+					onAck(liveItem)
+				}
 			} else {
-				s.inFlightCacheScrubs[roomID][id] = n - 1
+				s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
+				s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, liveItem.Attempts, sendErr)
+				needSyncSidecar = true
 			}
-		}
-		if len(s.inFlightCacheScrubs[roomID]) == 0 {
-			delete(s.inFlightCacheScrubs, roomID)
-		}
-	}
-	if !persistPending {
-		return
-	}
-	if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
-		s.recordPendingCacheScrubLocked(roomID, ids)
-		return
-	}
-	if strings.TrimSpace(scope) == "" || roomID == "" || len(ids) == 0 {
-		return
-	}
-	if s.workspacePendingCacheScrubs == nil {
-		s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
-	}
-	if s.workspacePendingCacheScrubs[scope] == nil {
-		s.workspacePendingCacheScrubs[scope] = make(map[string]map[string]bool)
-	}
-	if s.workspacePendingCacheScrubs[scope][roomID] == nil {
-		s.workspacePendingCacheScrubs[scope][roomID] = make(map[string]bool, len(ids))
-	}
-	for _, id := range ids {
-		s.workspacePendingCacheScrubs[scope][roomID][id] = true
-	}
-}
-
-func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
-	if s.dataDir == "" || strings.TrimSpace(scope) == "" {
-		return
-	}
-	s.pendingScrubFileMu.Lock()
-	defer s.pendingScrubFileMu.Unlock()
-	s.mu.RLock()
-	var snap map[string]map[string]bool
-	if s.workspaceScope == scope {
-		snap = mergePendingScrubMaps(snap, s.pendingCacheScrubs)
-		snap = mergeInFlightScrubsInto(snap, s.inFlightCacheScrubs)
-	}
-	if saved := s.workspacePendingCacheScrubs[scope]; len(saved) > 0 {
-		snap = mergePendingScrubMaps(snap, saved)
-	}
-	s.mu.RUnlock()
-	s.syncPendingCacheScrubsFile(scope, snap)
-}
-
-func (s *AppStore) loadPendingCacheScrubsFile(scope string) map[string][]string {
-	path := s.pendingCacheScrubsFilePath(scope)
-	if path == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return nil
-	}
-	var loaded map[string][]string
-	if json.Unmarshal(raw, &loaded) != nil {
-		return nil
-	}
-	return loaded
-}
-
-func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) {
-	if cs == nil || session.Scope == "" {
-		return
-	}
-	if diskPending := s.loadPendingCacheScrubsFile(session.Scope); len(diskPending) > 0 {
-		s.mu.Lock()
-		if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
-			for rid, ids := range diskPending {
-				if len(ids) == 0 {
-					continue
-				}
-				s.recordPendingCacheScrubLocked(rid, ids)
-				for _, id := range ids {
-					s.recordRetractedIDLocked(rid, id)
-				}
+			s.outboxMu.Unlock()
+			if ackErr != nil {
+				return false, ackErr
 			}
+			return true, sendErr
 		}
-		s.mu.Unlock()
-	}
-	if s.PendingCacheScrubCount() > 0 {
-		s.maybeFlushPendingCacheScrubs(s.closeContext(), session, cs)
-	}
-}
+		markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg)
+		if markErr != nil {
+			needSyncSidecar = true
+		}
+		s.outboxMu.Unlock()
+		if markErr != nil {
+			return false, markErr
+		}
+		return false, sendErr
+	}()
 
-// flushPendingCacheScrubsBeforeExpiry performs a bounded synchronous retry of
-// any failed retraction SQLite scrubs (e.g., transient outbox payload UPDATE
-// error) before 401 auth expiry closes the workspace cache. Caller must obey
-// messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu.
-func (s *AppStore) flushPendingCacheScrubsBeforeExpiry(session OutboxSession) {
-	if session.Cache == nil || s.PendingCacheScrubCount() == 0 {
-		return
+	if needSyncSidecar && scope != "" {
+		s.snapshotAndSyncPendingCacheScrubsFile(scope)
 	}
-	s.cacheWriteMu.Lock()
-	_, _, _, _ = s.flushPendingCacheScrubsUnderCacheMu(s.closeContext(), session, session.Cache)
-	s.cacheWriteMu.Unlock()
+	return continueNext, retErr
 }

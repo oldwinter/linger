@@ -597,11 +597,9 @@ func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	if s.isCacheStatsGuardCurrentLocked(statsGuard) {
-		s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
-		if stErr == nil {
-			s.applyCacheStatsIfCurrentLocked(statsGuard, st)
-		}
+	s.applyQuickAskCountIfCurrentLocked(statsGuard, countQuickAsks(items, s.tenantID))
+	if stErr == nil {
+		s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 	}
 	s.mu.Unlock()
 }

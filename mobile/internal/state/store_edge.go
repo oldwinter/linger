@@ -469,11 +469,9 @@ func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	if s.isCacheStatsGuardCurrentLocked(statsGuard) {
-		s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
-		if stErr == nil {
-			s.applyCacheStatsIfCurrentLocked(statsGuard, st)
-		}
+	s.applyEdgeHandoffCountIfCurrentLocked(statsGuard, countEdgeHandoffs(items, s.tenantID))
+	if stErr == nil {
+		s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 	}
 	s.mu.Unlock()
 }

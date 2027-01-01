@@ -1922,7 +1922,9 @@ func (s *AppStore) disconnectLocked() {
 	s.cacheStore = nil
 	prevScope := s.workspaceScope
 	s.resetWorkspaceLocked()
-	hasSavedPending := prevScope != "" && len(s.workspacePendingCacheScrubs[prevScope]) > 0
+	hasSavedPending := prevScope != "" && (len(s.workspacePendingCacheScrubs[prevScope]) > 0 ||
+		len(s.workspaceExhaustedOutboxIDs[prevScope]) > 0 ||
+		len(s.workspaceOutboxMinAttempts[prevScope]) > 0)
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
@@ -2371,8 +2373,8 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	if statsErr == nil {
 		s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
 	}
-	s.pendingHandoffs = countEdgeHandoffs(handoffs, tenantID)
-	s.pendingQuickAsks = countQuickAsks(quickAsks, tenantID)
+	s.applyEdgeHandoffCountIfCurrentLocked(statsGuard, countEdgeHandoffs(handoffs, tenantID))
+	s.applyQuickAskCountIfCurrentLocked(statsGuard, countQuickAsks(quickAsks, tenantID))
 	s.mu.Unlock()
 	s.notify()
 }

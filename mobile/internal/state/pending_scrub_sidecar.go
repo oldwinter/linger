@@ -1,0 +1,658 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/oldwinter/linger/mobile/internal/cache"
+)
+
+type pendingMetaSidecar struct {
+	InferredScrubs     map[string][]string `json:"inferred_scrubs,omitempty"`
+	ExhaustedOutboxIDs []int64             `json:"exhausted_outbox_ids,omitempty"`
+	OutboxMinAttempts  map[int64]int       `json:"outbox_min_attempts,omitempty"`
+}
+
+func clonePendingCacheScrubs(src map[string]map[string]bool) map[string]map[string]bool {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]bool, len(src))
+	for rid, ids := range src {
+		if len(ids) == 0 {
+			continue
+		}
+		cp := make(map[string]bool, len(ids))
+		for id, v := range ids {
+			if v {
+				cp[id] = true
+			}
+		}
+		if len(cp) > 0 {
+			out[rid] = cp
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergePendingScrubMaps(dst, src map[string]map[string]bool) map[string]map[string]bool {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]map[string]bool, len(src))
+	}
+	for rid, ids := range src {
+		if len(ids) == 0 {
+			continue
+		}
+		if dst[rid] == nil {
+			dst[rid] = make(map[string]bool, len(ids))
+		}
+		for id, v := range ids {
+			if v {
+				dst[rid][id] = true
+			}
+		}
+	}
+	return dst
+}
+
+func mergeInFlightScrubsInto(dst map[string]map[string]bool, inFlight map[string]map[string]int) map[string]map[string]bool {
+	if len(inFlight) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]map[string]bool, len(inFlight))
+	}
+	for rid, counts := range inFlight {
+		for id, n := range counts {
+			if n <= 0 {
+				continue
+			}
+			if dst[rid] == nil {
+				dst[rid] = make(map[string]bool)
+			}
+			dst[rid][id] = true
+		}
+	}
+	return dst
+}
+
+func subtractScrubMap(src, exclude map[string]map[string]bool) map[string]map[string]bool {
+	if len(src) == 0 {
+		return nil
+	}
+	var out map[string]map[string]bool
+	for rid, ids := range src {
+		ex := exclude[rid]
+		for id, v := range ids {
+			if !v || (ex != nil && ex[id]) {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]map[string]bool)
+			}
+			if out[rid] == nil {
+				out[rid] = make(map[string]bool)
+			}
+			out[rid][id] = true
+		}
+	}
+	return out
+}
+
+func (s *AppStore) recordPendingCacheScrubWithModeLocked(roomID string, ids []string, confirmed bool) {
+	if roomID == "" || len(ids) == 0 {
+		return
+	}
+	if s.pendingCacheScrubs == nil {
+		s.pendingCacheScrubs = map[string]map[string]bool{}
+	}
+	if s.pendingCacheScrubs[roomID] == nil {
+		s.pendingCacheScrubs[roomID] = map[string]bool{}
+	}
+	if confirmed {
+		if s.pendingCacheScrubConfirmed == nil {
+			s.pendingCacheScrubConfirmed = map[string]map[string]bool{}
+		}
+		if s.pendingCacheScrubConfirmed[roomID] == nil {
+			s.pendingCacheScrubConfirmed[roomID] = map[string]bool{}
+		}
+	}
+	// Never silently evict unflushed pending scrub IDs at a fixed cap; keep
+	// every ID until SQLite confirms scrub completion (cache queries chunk by 500).
+	for _, id := range ids {
+		s.pendingCacheScrubs[roomID][id] = true
+		if confirmed {
+			s.pendingCacheScrubConfirmed[roomID][id] = true
+		}
+	}
+}
+
+func (s *AppStore) recordInFlightCacheScrubLocked(roomID string, ids []string, confirmed bool) {
+	if roomID == "" || len(ids) == 0 {
+		return
+	}
+	if s.inFlightCacheScrubs == nil {
+		s.inFlightCacheScrubs = map[string]map[string]int{}
+	}
+	if s.inFlightCacheScrubs[roomID] == nil {
+		s.inFlightCacheScrubs[roomID] = map[string]int{}
+	}
+	if confirmed {
+		if s.inFlightCacheScrubConfirmed == nil {
+			s.inFlightCacheScrubConfirmed = map[string]map[string]int{}
+		}
+		if s.inFlightCacheScrubConfirmed[roomID] == nil {
+			s.inFlightCacheScrubConfirmed[roomID] = map[string]int{}
+		}
+	}
+	for _, id := range ids {
+		s.inFlightCacheScrubs[roomID][id]++
+		if confirmed {
+			s.inFlightCacheScrubConfirmed[roomID][id]++
+		}
+	}
+}
+
+func (s *AppStore) completeInFlightCacheScrubLocked(
+	scope string,
+	tenantID string,
+	cs *cache.Store,
+	gen uint64,
+	roomID string,
+	ids []string,
+	confirmed bool,
+	persistPending bool,
+) {
+	if s.workspaceScope == scope {
+		if s.inFlightCacheScrubs[roomID] != nil {
+			for _, id := range ids {
+				if n := s.inFlightCacheScrubs[roomID][id]; n <= 1 {
+					delete(s.inFlightCacheScrubs[roomID], id)
+				} else {
+					s.inFlightCacheScrubs[roomID][id] = n - 1
+				}
+			}
+			if len(s.inFlightCacheScrubs[roomID]) == 0 {
+				delete(s.inFlightCacheScrubs, roomID)
+			}
+		}
+		if confirmed && s.inFlightCacheScrubConfirmed[roomID] != nil {
+			for _, id := range ids {
+				if n := s.inFlightCacheScrubConfirmed[roomID][id]; n <= 1 {
+					delete(s.inFlightCacheScrubConfirmed[roomID], id)
+				} else {
+					s.inFlightCacheScrubConfirmed[roomID][id] = n - 1
+				}
+			}
+			if len(s.inFlightCacheScrubConfirmed[roomID]) == 0 {
+				delete(s.inFlightCacheScrubConfirmed, roomID)
+			}
+		}
+	}
+	if !persistPending {
+		return
+	}
+	if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+		s.recordPendingCacheScrubWithModeLocked(roomID, ids, confirmed)
+		return
+	}
+	if strings.TrimSpace(scope) == "" || roomID == "" || len(ids) == 0 {
+		return
+	}
+	if s.workspacePendingCacheScrubs == nil {
+		s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
+	}
+	if s.workspacePendingCacheScrubs[scope] == nil {
+		s.workspacePendingCacheScrubs[scope] = make(map[string]map[string]bool)
+	}
+	if s.workspacePendingCacheScrubs[scope][roomID] == nil {
+		s.workspacePendingCacheScrubs[scope][roomID] = make(map[string]bool, len(ids))
+	}
+	for _, id := range ids {
+		s.workspacePendingCacheScrubs[scope][roomID][id] = true
+	}
+	if confirmed {
+		if s.workspacePendingScrubConfirmed == nil {
+			s.workspacePendingScrubConfirmed = make(map[string]map[string]map[string]bool)
+		}
+		if s.workspacePendingScrubConfirmed[scope] == nil {
+			s.workspacePendingScrubConfirmed[scope] = make(map[string]map[string]bool)
+		}
+		if s.workspacePendingScrubConfirmed[scope][roomID] == nil {
+			s.workspacePendingScrubConfirmed[scope][roomID] = make(map[string]bool, len(ids))
+		}
+		for _, id := range ids {
+			s.workspacePendingScrubConfirmed[scope][roomID][id] = true
+		}
+	}
+}
+
+func (s *AppStore) preservePendingScrubsForScopeLocked(scope string) bool {
+	if strings.TrimSpace(scope) == "" {
+		return false
+	}
+	mergedAll := mergePendingScrubMaps(nil, s.pendingCacheScrubs)
+	mergedAll = mergeInFlightScrubsInto(mergedAll, s.inFlightCacheScrubs)
+	if len(mergedAll) > 0 {
+		if s.workspacePendingCacheScrubs == nil {
+			s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
+		}
+		s.workspacePendingCacheScrubs[scope] = mergePendingScrubMaps(s.workspacePendingCacheScrubs[scope], mergedAll)
+	}
+	mergedConf := mergePendingScrubMaps(nil, s.pendingCacheScrubConfirmed)
+	mergedConf = mergeInFlightScrubsInto(mergedConf, s.inFlightCacheScrubConfirmed)
+	if len(mergedConf) > 0 {
+		if s.workspacePendingScrubConfirmed == nil {
+			s.workspacePendingScrubConfirmed = make(map[string]map[string]map[string]bool)
+		}
+		s.workspacePendingScrubConfirmed[scope] = mergePendingScrubMaps(s.workspacePendingScrubConfirmed[scope], mergedConf)
+	}
+	if len(s.exhaustedOutboxItems) > 0 {
+		if s.workspaceExhaustedOutboxIDs == nil {
+			s.workspaceExhaustedOutboxIDs = make(map[string]map[int64]bool)
+		}
+		if s.workspaceExhaustedOutboxIDs[scope] == nil {
+			s.workspaceExhaustedOutboxIDs[scope] = make(map[int64]bool, len(s.exhaustedOutboxItems))
+		}
+		for id := range s.exhaustedOutboxItems {
+			s.workspaceExhaustedOutboxIDs[scope][id] = true
+		}
+	}
+	if len(s.outboxMinAttempts) > 0 {
+		if s.workspaceOutboxMinAttempts == nil {
+			s.workspaceOutboxMinAttempts = make(map[string]map[int64]int)
+		}
+		if s.workspaceOutboxMinAttempts[scope] == nil {
+			s.workspaceOutboxMinAttempts[scope] = make(map[int64]int, len(s.outboxMinAttempts))
+		}
+		for id, att := range s.outboxMinAttempts {
+			if att > s.workspaceOutboxMinAttempts[scope][id] {
+				s.workspaceOutboxMinAttempts[scope][id] = att
+			}
+		}
+	}
+	return len(s.workspacePendingCacheScrubs[scope]) > 0 ||
+		len(s.workspaceExhaustedOutboxIDs[scope]) > 0 ||
+		len(s.workspaceOutboxMinAttempts[scope]) > 0
+}
+
+func (s *AppStore) restorePendingScrubsForScopeLocked(scope string) {
+	if strings.TrimSpace(scope) == "" {
+		return
+	}
+	saved := s.workspacePendingCacheScrubs[scope]
+	savedConf := s.workspacePendingScrubConfirmed[scope]
+	delete(s.workspacePendingCacheScrubs, scope)
+	delete(s.workspacePendingScrubConfirmed, scope)
+	for rid, idSet := range saved {
+		ids := sortedIDsFromSet(idSet)
+		if len(ids) == 0 {
+			continue
+		}
+		confSet := savedConf[rid]
+		var confIDs, infIDs []string
+		for _, id := range ids {
+			if confSet != nil && confSet[id] {
+				confIDs = append(confIDs, id)
+			} else {
+				infIDs = append(infIDs, id)
+			}
+		}
+		if len(confIDs) > 0 {
+			s.recordPendingCacheScrubWithModeLocked(rid, confIDs, true)
+			for _, id := range confIDs {
+				s.recordRetractedIDLocked(rid, id)
+			}
+		}
+		if len(infIDs) > 0 {
+			// Inferred-only retractions must NEVER be promoted into confirmed
+			// s.retractedMessages so a live message on a newer page remains visible.
+			s.recordPendingCacheScrubWithModeLocked(rid, infIDs, false)
+		}
+		allWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(rid), idSet)
+		curDraft := s.roomDrafts[rid]
+		curMeta := s.roomDraftMeta[rid]
+		if curDraft != "" || curMeta.ReplyToID != "" || len(curMeta.InlineQuotes) > 0 || curMeta.TargetComputerID != "" {
+			nextDraft, nextMeta, bodyCh, replyCh := CleanDraftForRetracted(curDraft, curMeta, allWithdrawn)
+			if bodyCh || replyCh {
+				if nextDraft == "" {
+					delete(s.roomDrafts, rid)
+				} else {
+					s.roomDrafts[rid] = nextDraft
+				}
+				if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 && nextMeta.TargetComputerID == "" {
+					delete(s.roomDraftMeta, rid)
+				} else {
+					if s.roomDraftMeta == nil {
+						s.roomDraftMeta = map[string]RoomDraftMeta{}
+					}
+					s.roomDraftMeta[rid] = nextMeta
+				}
+				s.roomDraftSeq[rid]++
+			}
+		}
+	}
+	if savedExhausted := s.workspaceExhaustedOutboxIDs[scope]; len(savedExhausted) > 0 {
+		delete(s.workspaceExhaustedOutboxIDs, scope)
+		for id := range savedExhausted {
+			s.recordExhaustedOutboxItemLocked(id, nil)
+		}
+	}
+	if savedMin := s.workspaceOutboxMinAttempts[scope]; len(savedMin) > 0 {
+		delete(s.workspaceOutboxMinAttempts, scope)
+		for id, att := range savedMin {
+			s.recordOutboxMinAttemptsLocked(id, att)
+		}
+	}
+}
+
+func (s *AppStore) pendingCacheScrubsFilePath(scope string) string {
+	if s.dataDir == "" || strings.TrimSpace(scope) == "" {
+		return ""
+	}
+	return filepath.Join(s.dataDir, "cache", "workspaces-v1", scope+".pending-scrubs.json")
+}
+
+func (s *AppStore) pendingMetaFilePath(scope string) string {
+	if s.dataDir == "" || strings.TrimSpace(scope) == "" {
+		return ""
+	}
+	return filepath.Join(s.dataDir, "cache", "workspaces-v1", scope+".pending-meta.json")
+}
+
+func readPendingConfirmedFile(path string) map[string][]string {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var loaded map[string][]string
+	if json.Unmarshal(raw, &loaded) != nil {
+		return nil
+	}
+	return loaded
+}
+
+func readPendingMetaFile(path string) pendingMetaSidecar {
+	if path == "" {
+		return pendingMetaSidecar{}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return pendingMetaSidecar{}
+	}
+	var loaded pendingMetaSidecar
+	if json.Unmarshal(raw, &loaded) != nil {
+		return pendingMetaSidecar{}
+	}
+	return loaded
+}
+
+func serializeScrubMap(m map[string]map[string]bool) map[string][]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(m))
+	for rid, idSet := range m {
+		if ids := sortedIDsFromSet(idSet); len(ids) > 0 {
+			out[rid] = ids
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergeStringSliceMapIntoSet(dst map[string]map[string]bool, src map[string][]string) map[string]map[string]bool {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]map[string]bool, len(src))
+	}
+	for rid, ids := range src {
+		if len(ids) == 0 {
+			continue
+		}
+		if dst[rid] == nil {
+			dst[rid] = make(map[string]bool, len(ids))
+		}
+		for _, id := range ids {
+			if id != "" {
+				dst[rid][id] = true
+			}
+		}
+	}
+	return dst
+}
+
+// snapshotAndSyncPendingCacheScrubsFile mirrors confirmed tombstone IDs into
+// <scope>.pending-scrubs.json (pure map[string][]string for compatibility) and
+// inferred scrub IDs + outbox exhaustion/attempt floors into
+// <scope>.pending-meta.json under leaf mutex pendingScrubFileMu. When scope has
+// not yet been loaded from disk into RAM, existing unread disk entries are
+// preserved and merged rather than overwritten or deleted.
+func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
+	if s.dataDir == "" || strings.TrimSpace(scope) == "" {
+		return
+	}
+	scrubPath := s.pendingCacheScrubsFilePath(scope)
+	metaPath := s.pendingMetaFilePath(scope)
+	if scrubPath == "" {
+		return
+	}
+	s.pendingScrubFileMu.Lock()
+	defer s.pendingScrubFileMu.Unlock()
+
+	s.mu.RLock()
+	loaded := s.pendingScrubsLoadedScopes[scope]
+	var (
+		allSnap       map[string]map[string]bool
+		confSnap      map[string]map[string]bool
+		exhaustedSnap map[int64]bool
+		minAttSnap    map[int64]int
+	)
+	if s.workspaceScope == scope {
+		allSnap = mergePendingScrubMaps(allSnap, s.pendingCacheScrubs)
+		allSnap = mergeInFlightScrubsInto(allSnap, s.inFlightCacheScrubs)
+		confSnap = mergePendingScrubMaps(confSnap, s.pendingCacheScrubConfirmed)
+		confSnap = mergeInFlightScrubsInto(confSnap, s.inFlightCacheScrubConfirmed)
+		for id := range s.exhaustedOutboxItems {
+			if exhaustedSnap == nil {
+				exhaustedSnap = map[int64]bool{}
+			}
+			exhaustedSnap[id] = true
+		}
+		for id, att := range s.outboxMinAttempts {
+			if minAttSnap == nil {
+				minAttSnap = map[int64]int{}
+			}
+			minAttSnap[id] = att
+		}
+	}
+	if saved := s.workspacePendingCacheScrubs[scope]; len(saved) > 0 {
+		allSnap = mergePendingScrubMaps(allSnap, saved)
+	}
+	if savedConf := s.workspacePendingScrubConfirmed[scope]; len(savedConf) > 0 {
+		confSnap = mergePendingScrubMaps(confSnap, savedConf)
+	}
+	for id := range s.workspaceExhaustedOutboxIDs[scope] {
+		if exhaustedSnap == nil {
+			exhaustedSnap = map[int64]bool{}
+		}
+		exhaustedSnap[id] = true
+	}
+	for id, att := range s.workspaceOutboxMinAttempts[scope] {
+		if minAttSnap == nil {
+			minAttSnap = map[int64]int{}
+		}
+		if att > minAttSnap[id] {
+			minAttSnap[id] = att
+		}
+	}
+	s.mu.RUnlock()
+
+	infSnap := subtractScrubMap(allSnap, confSnap)
+
+	if !loaded {
+		// Never delete or overwrite unread cold sidecar files before mount loads them.
+		if len(confSnap) == 0 && len(infSnap) == 0 && len(exhaustedSnap) == 0 && len(minAttSnap) == 0 {
+			return
+		}
+		confSnap = mergeStringSliceMapIntoSet(confSnap, readPendingConfirmedFile(scrubPath))
+		diskMeta := readPendingMetaFile(metaPath)
+		infSnap = mergeStringSliceMapIntoSet(infSnap, diskMeta.InferredScrubs)
+		infSnap = subtractScrubMap(infSnap, confSnap)
+		for _, id := range diskMeta.ExhaustedOutboxIDs {
+			if exhaustedSnap == nil {
+				exhaustedSnap = map[int64]bool{}
+			}
+			exhaustedSnap[id] = true
+		}
+		for id, att := range diskMeta.OutboxMinAttempts {
+			if minAttSnap == nil {
+				minAttSnap = map[int64]int{}
+			}
+			if att > minAttSnap[id] {
+				minAttSnap[id] = att
+			}
+		}
+	}
+
+	if serialized := serializeScrubMap(confSnap); len(serialized) > 0 {
+		if raw, err := json.Marshal(serialized); err == nil {
+			_ = os.MkdirAll(filepath.Dir(scrubPath), 0o700)
+			_ = os.WriteFile(scrubPath, raw, 0o600)
+		}
+	} else if loaded {
+		_ = os.Remove(scrubPath)
+	}
+
+	var meta pendingMetaSidecar
+	meta.InferredScrubs = serializeScrubMap(infSnap)
+	if len(exhaustedSnap) > 0 {
+		meta.ExhaustedOutboxIDs = make([]int64, 0, len(exhaustedSnap))
+		for id := range exhaustedSnap {
+			meta.ExhaustedOutboxIDs = append(meta.ExhaustedOutboxIDs, id)
+		}
+		slices.Sort(meta.ExhaustedOutboxIDs)
+	}
+	if len(minAttSnap) > 0 {
+		meta.OutboxMinAttempts = minAttSnap
+	}
+	if len(meta.InferredScrubs) > 0 || len(meta.ExhaustedOutboxIDs) > 0 || len(meta.OutboxMinAttempts) > 0 {
+		if raw, err := json.Marshal(meta); err == nil {
+			_ = os.MkdirAll(filepath.Dir(metaPath), 0o700)
+			_ = os.WriteFile(metaPath, raw, 0o600)
+		}
+	} else if loaded {
+		_ = os.Remove(metaPath)
+	}
+}
+
+func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) {
+	if cs == nil || session.Scope == "" {
+		return
+	}
+	s.pendingScrubFileMu.Lock()
+	diskConfirmed := readPendingConfirmedFile(s.pendingCacheScrubsFilePath(session.Scope))
+	diskMeta := readPendingMetaFile(s.pendingMetaFilePath(session.Scope))
+	s.pendingScrubFileMu.Unlock()
+
+	var exhaustedToAck []int64
+	s.mu.Lock()
+	if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
+		if s.pendingScrubsLoadedScopes == nil {
+			s.pendingScrubsLoadedScopes = map[string]bool{}
+		}
+		s.pendingScrubsLoadedScopes[session.Scope] = true
+		for rid, ids := range diskConfirmed {
+			if len(ids) == 0 {
+				continue
+			}
+			s.recordPendingCacheScrubWithModeLocked(rid, ids, true)
+			for _, id := range ids {
+				s.recordRetractedIDLocked(rid, id)
+			}
+		}
+		for rid, ids := range diskMeta.InferredScrubs {
+			if len(ids) == 0 {
+				continue
+			}
+			s.recordPendingCacheScrubWithModeLocked(rid, ids, false)
+		}
+		for _, id := range diskMeta.ExhaustedOutboxIDs {
+			s.recordExhaustedOutboxItemLocked(id, nil)
+		}
+		for id, att := range diskMeta.OutboxMinAttempts {
+			s.recordOutboxMinAttemptsLocked(id, att)
+		}
+		for id := range s.exhaustedOutboxItems {
+			exhaustedToAck = append(exhaustedToAck, id)
+		}
+		for id, att := range s.outboxMinAttempts {
+			if att >= cache.MaxOutboxAttempts {
+				if _, ok := s.exhaustedOutboxItems[id]; !ok {
+					exhaustedToAck = append(exhaustedToAck, id)
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if s.PendingCacheScrubCount() > 0 {
+		s.maybeFlushPendingCacheScrubs(s.closeContext(), session, cs)
+	}
+	ackedExhausted := 0
+	if len(exhaustedToAck) > 0 {
+		opCtx := s.closeContext()
+		s.outboxMu.Lock()
+		for _, id := range exhaustedToAck {
+			if ackErr := cs.AckOutbox(opCtx, id); ackErr == nil {
+				s.clearExhaustedOutboxItem(id)
+				s.clearOutboxMinAttempts(id)
+				s.clearPausedTargetOutboxItem(id)
+				s.clearCommittedOutboxItem(id)
+				ackedExhausted++
+			}
+		}
+		s.outboxMu.Unlock()
+	}
+	s.snapshotAndSyncPendingCacheScrubsFile(session.Scope)
+	if ackedExhausted > 0 {
+		s.mu.RLock()
+		statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+		s.mu.RUnlock()
+		if stats, err := cs.Stats(s.closeContext()); err == nil {
+			s.mu.Lock()
+			s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
+			s.mu.Unlock()
+		}
+	}
+}
+
+// flushPendingCacheScrubsBeforeExpiry performs a bounded synchronous retry of
+// any failed retraction SQLite scrubs (e.g., transient outbox payload UPDATE
+// error) before 401 auth expiry closes the workspace cache. Caller must obey
+// messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu.
+func (s *AppStore) flushPendingCacheScrubsBeforeExpiry(session OutboxSession) {
+	if session.Cache == nil || s.PendingCacheScrubCount() == 0 {
+		return
+	}
+	s.cacheWriteMu.Lock()
+	_, _, _, _ = s.flushPendingCacheScrubsUnderCacheMu(s.closeContext(), session, session.Cache)
+	s.cacheWriteMu.Unlock()
+}

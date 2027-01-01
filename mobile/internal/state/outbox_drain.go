@@ -355,12 +355,21 @@ func (s *AppStore) drainMessageOutboxItems(
 		items = slices.DeleteFunc(items, func(item cache.OutboxItem) bool { return !matchFn(item) })
 	}
 	ackItem := func(item cache.OutboxItem) error {
+		scope := s.workspaceScopeForCache(cs)
 		s.outboxMu.Lock()
 		ackErr := cs.AckOutbox(ctx, item.ID)
-		if ackErr == nil && onAck != nil {
-			onAck(item)
+		hadMin := false
+		if ackErr == nil {
+			s.clearExhaustedOutboxItem(item.ID)
+			hadMin = s.clearOutboxMinAttempts(item.ID)
+			if onAck != nil {
+				onAck(item)
+			}
 		}
 		s.outboxMu.Unlock()
+		if ackErr == nil && hadMin && scope != "" {
+			s.snapshotAndSyncPendingCacheScrubsFile(scope)
+		}
 		return ackErr
 	}
 	var lastErr error
@@ -368,16 +377,28 @@ func (s *AppStore) drainMessageOutboxItems(
 		if ctx.Err() != nil {
 			return sent, ctx.Err()
 		}
-		if exhaustedErr, exhausted := s.exhaustedOutboxItemError(cs, item.ID); exhausted || item.Attempts >= cache.MaxOutboxAttempts {
+		minAtt := s.outboxMinAttemptsFor(cs, item.ID)
+		if exhaustedErr, exhausted := s.exhaustedOutboxItemError(cs, item.ID); exhausted || item.Attempts >= cache.MaxOutboxAttempts || minAtt >= cache.MaxOutboxAttempts {
+			scope := s.workspaceScopeForCache(cs)
 			s.outboxMu.Lock()
 			ackErr := cs.AckOutbox(s.closeContext(), item.ID)
 			if ackErr == nil {
 				s.clearExhaustedOutboxItem(item.ID)
+				s.clearOutboxMinAttempts(item.ID)
 				if onAck != nil {
 					onAck(item)
 				}
+			} else {
+				s.recordExhaustedOutboxItem(cs, item.ID, exhaustedErr)
+				s.recordOutboxMinAttempts(cs, item.ID, cache.MaxOutboxAttempts)
+				if item.Attempts < cache.MaxOutboxAttempts {
+					s.persistExhaustedOutboxAttemptsLocked(s.closeContext(), cs, item.ID, item.Attempts, exhaustedErr)
+				}
 			}
 			s.outboxMu.Unlock()
+			if scope != "" {
+				s.snapshotAndSyncPendingCacheScrubsFile(scope)
+			}
 			if ackErr != nil {
 				return sent, ackErr
 			}
@@ -660,11 +681,23 @@ func (s *AppStore) writeRoomDraftToCache(ctx context.Context, session OutboxSess
 	if err != nil {
 		s.mu.Lock()
 		if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
-			if tombstones := s.retractedSetForRoomLocked(roomID); len(tombstones) > 0 {
-				s.recordPendingCacheScrubLocked(roomID, sortedIDsFromSet(tombstones))
+			if conf := s.retractedMessages[roomID]; len(conf) > 0 {
+				s.recordPendingCacheScrubWithModeLocked(roomID, sortedIDsFromSet(conf), true)
+			}
+			if inf := s.inferredRetractedSeq[roomID]; len(inf) > 0 {
+				infIDs := make([]string, 0, len(inf))
+				for id := range inf {
+					if !s.retractedMessages[roomID][id] {
+						infIDs = append(infIDs, id)
+					}
+				}
+				if len(infIDs) > 0 {
+					s.recordPendingCacheScrubWithModeLocked(roomID, infIDs, false)
+				}
 			}
 		}
 		s.mu.Unlock()
+		s.snapshotAndSyncPendingCacheScrubsFile(session.Scope)
 	}
 }
 

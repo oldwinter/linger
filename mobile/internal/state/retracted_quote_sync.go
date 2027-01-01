@@ -282,20 +282,7 @@ func (s *AppStore) maybeFlushPendingCacheScrubs(ctx context.Context, session Out
 }
 
 func (s *AppStore) recordPendingCacheScrubLocked(roomID string, ids []string) {
-	if roomID == "" || len(ids) == 0 {
-		return
-	}
-	if s.pendingCacheScrubs == nil {
-		s.pendingCacheScrubs = map[string]map[string]bool{}
-	}
-	if s.pendingCacheScrubs[roomID] == nil {
-		s.pendingCacheScrubs[roomID] = map[string]bool{}
-	}
-	// Never silently evict unflushed pending scrub IDs at a fixed cap; keep
-	// every ID until SQLite confirms scrub completion (cache queries chunk by 500).
-	for _, id := range ids {
-		s.pendingCacheScrubs[roomID][id] = true
-	}
+	s.recordPendingCacheScrubWithModeLocked(roomID, ids, true)
 }
 
 func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, session OutboxSession, cs *cache.Store) ([]api.Message, context.Context, bool, error) {
@@ -392,6 +379,14 @@ func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, sess
 				}
 				if len(cur) == 0 {
 					delete(s.pendingCacheScrubs, job.roomID)
+				}
+			}
+			if curConf := s.pendingCacheScrubConfirmed[job.roomID]; curConf != nil {
+				for _, id := range job.ids {
+					delete(curConf, id)
+				}
+				if len(curConf) == 0 {
+					delete(s.pendingCacheScrubConfirmed, job.roomID)
 				}
 			}
 		}
@@ -591,7 +586,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 	offlineGen := s.offlineGen
 	afterPhase1Hook := s.testAfterRetractionPhase1
 	if cs != nil {
-		s.recordInFlightCacheScrubLocked(rid, ids)
+		s.recordInFlightCacheScrubLocked(rid, ids, confirmed)
 	}
 	s.mu.Unlock()
 
@@ -659,7 +654,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 			phase2Aborted = true
 		}
 		s.mu.Lock()
-		s.completeInFlightCacheScrubLocked(scope, tenantID, cs, gen, rid, ids, phase2Aborted || scrubErr != nil)
+		s.completeInFlightCacheScrubLocked(scope, tenantID, cs, gen, rid, ids, confirmed, phase2Aborted || scrubErr != nil)
 		s.mu.Unlock()
 		s.cacheWriteMu.Unlock()
 		s.snapshotAndSyncPendingCacheScrubsFile(scope)
