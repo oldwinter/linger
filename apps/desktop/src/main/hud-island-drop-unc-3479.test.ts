@@ -108,6 +108,8 @@ describe("P1-3: hud-island-drop Windows UNC guard (#3479)", () => {
       filename: "note.txt",
       size: 128,
       mediaType: "text/plain",
+      dev: 100n,
+      ino: 424242n,
     });
     expect(fsSpies.lstatSync).toHaveBeenCalledTimes(1);
   });

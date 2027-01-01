@@ -6,7 +6,7 @@ import {
   lstatSync,
   realpathSync,
 } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -23,6 +23,7 @@ import {
   isCaseInsensitivePlatform,
   isWindowsDeviceNamespacePath,
   isWindowsUncPath,
+  normalizePlatformPath,
   stripWindowsExtendedPrefix,
 } from "./local-models-storage.js";
 import { HOME_SENSITIVE_SUBPATHS } from "./workspace-grants.js";
@@ -116,6 +117,20 @@ export function inferDropMediaType(filename: string): string {
   return MEDIA_TYPES[ext] ?? "application/octet-stream";
 }
 
+export interface DropFileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+export interface ReadValidatedDropOptions {
+  readonly expectedIdentity?: DropFileIdentity;
+  readonly homeDir?: string;
+  readonly userDataDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly readlink?: (filePath: string) => Promise<string>;
+}
+
 export type ReadValidatedDropResult =
   | { readonly ok: true; readonly bytes: Buffer }
   | {
@@ -123,13 +138,272 @@ export type ReadValidatedDropResult =
       readonly reason: "unsafe_path" | "too_large" | "unreadable";
     };
 
+function hasUnsafeDropPathSyntax(
+  filePath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return (
+    typeof filePath !== "string" ||
+    filePath.length === 0 ||
+    filePath.includes("\0") ||
+    (platform === "win32" &&
+      (isWindowsDeviceNamespacePath(filePath) ||
+        isWindowsUncPath(filePath) ||
+        hasWindowsAdsPath(filePath, "win32")))
+  );
+}
+
+function isAbsoluteForDropHost(
+  filePath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return platform === "win32"
+    ? isAbsolutePlatformPath(filePath, "win32") ||
+        (process.platform !== "win32" && path.isAbsolute(filePath))
+    : path.isAbsolute(filePath);
+}
+
+function hasRelativeTraversalSegment(filePath: string): boolean {
+  const stripped = stripWindowsExtendedPrefix(filePath);
+  const parts = stripped.split(/[\\/]/u);
+  return parts.some((seg) => seg === "." || seg === "..");
+}
+
+function normalizeExpectedDropPath(
+  filePath: string,
+  hostPlatform: NodeJS.Platform,
+): string {
+  if (hostPlatform === "win32") {
+    return normalizePlatformPath(filePath, "win32");
+  }
+  const normalized = path.posix.normalize(filePath);
+  // Direct unit-test callers on macOS may pass paths under /var/... or /tmp/...
+  // without first canonicalizing through validateDropFilePath; expand only the
+  // read-only macOS root symlinks so real user-controlled symlinks below them
+  // remain strictly rejected.
+  if (
+    hostPlatform === "darwin" &&
+    (normalized.startsWith("/var/") || normalized.startsWith("/tmp/"))
+  ) {
+    return `/private${normalized}`;
+  }
+  return normalized;
+}
+
+function sameCanonicalDropPath(
+  actualRealPath: string,
+  expectedPath: string,
+  hostPlatform: NodeJS.Platform,
+): boolean {
+  const normalizedActual = normalizePlatformPath(actualRealPath, hostPlatform);
+  return hostPlatform === "win32"
+    ? normalizedActual.toLowerCase() === expectedPath.toLowerCase()
+    : normalizedActual === expectedPath;
+}
+
+function matchesDropFileIdentity(
+  stat: Pick<BigIntStats, "dev" | "ino">,
+  expected: DropFileIdentity,
+): boolean {
+  const expectedIno = BigInt.asUintN(64, expected.ino);
+  if (expected.dev < 0n || expectedIno === 0n) {
+    return false;
+  }
+  return (
+    stat.dev === expected.dev && BigInt.asUintN(64, stat.ino) === expectedIno
+  );
+}
+
+async function verifyNoSymlinkAncestors(
+  expectedPath: string,
+  hostPlatform: NodeJS.Platform,
+): Promise<"ok" | "unsafe_path" | "unreadable"> {
+  if (hostPlatform === "win32") {
+    const parsed = path.win32.parse(expectedPath);
+    if (!parsed.root) return "unsafe_path";
+    const dir = path.win32.dirname(expectedPath);
+    const rel = dir.slice(parsed.root.length);
+    const segments = rel.split("\\").filter(Boolean);
+    let cursor = parsed.root;
+    for (const seg of segments) {
+      cursor = path.win32.join(cursor, seg);
+      try {
+        const st = await lstat(cursor, { bigint: true });
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          return "unsafe_path";
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        return code === "ELOOP" ? "unsafe_path" : "unreadable";
+      }
+    }
+    return "ok";
+  }
+
+  const dir = path.posix.dirname(expectedPath);
+  const segments = dir.split("/").filter(Boolean);
+  let cursor = "";
+  for (const seg of segments) {
+    cursor = `${cursor}/${seg}`;
+    try {
+      const st = await lstat(cursor, { bigint: true });
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return "unsafe_path";
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      return code === "ELOOP" ? "unsafe_path" : "unreadable";
+    }
+  }
+  return "ok";
+}
+
+function collectBlockedDropRoots(options: {
+  readonly homeDir: string;
+  readonly userDataDir?: string;
+  readonly platform: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): readonly string[] {
+  const { homeDir, userDataDir, platform, env } = options;
+  const platformPath = platform === "win32" ? path.win32 : path;
+  const homePath =
+    platform === "win32" && isAbsolutePlatformPath(homeDir, "win32")
+      ? path.win32
+      : path;
+  const blockedRoots: string[] = [
+    ...HOME_SENSITIVE_SUBPATHS.map((sub) =>
+      homePath.join(homeDir, ...sub.split("/")),
+    ),
+    homePath.join(homeDir, ".netrc"),
+    homePath.join(homeDir, ".npmrc"),
+    homePath.join(homeDir, ".pypirc"),
+    homePath.join(homeDir, ".git-credentials"),
+    "/Applications/LingerX.app",
+    "/System",
+    "/etc/shadow",
+    "/private/etc/shadow",
+    "/etc/master.passwd",
+    "/private/etc/master.passwd",
+    "/var/db",
+    "/private/var/db",
+    "/var/root",
+    "/private/var/root",
+  ];
+  if (env?.LINGER_HOME) {
+    blockedRoots.push(env.LINGER_HOME);
+  }
+  if (platform === "win32" && env) {
+    for (const appRoot of [env.APPDATA, env.LOCALAPPDATA]) {
+      if (appRoot && isAbsolutePlatformPath(appRoot, "win32")) {
+        blockedRoots.push(
+          platformPath.join(appRoot, "Linger"),
+          platformPath.join(appRoot, "LingerX"),
+          platformPath.join(appRoot, "SimplexAI"),
+        );
+      }
+    }
+  }
+  if (userDataDir) {
+    blockedRoots.push(userDataDir);
+  }
+  return blockedRoots;
+}
+
+function hasBlockedDropBasename(
+  rawPath: string,
+  resolvedPath: string,
+  platform: NodeJS.Platform,
+): { readonly blocked: boolean; readonly filename: string } {
+  const rawPathApi =
+    platform === "win32" && isAbsolutePlatformPath(rawPath, "win32")
+      ? path.win32
+      : path;
+  const resolvedPathApi =
+    platform === "win32" && isAbsolutePlatformPath(resolvedPath, "win32")
+      ? path.win32
+      : path;
+  const filename = resolvedPathApi.basename(resolvedPath);
+  return {
+    blocked:
+      isSensitiveDropFilename(rawPathApi.basename(rawPath)) ||
+      isSensitiveDropFilename(filename),
+    filename,
+  };
+}
+
+async function isBlockedDropTargetAsync(
+  rawPath: string,
+  resolvedPath: string,
+  options: {
+    readonly homeDir?: string;
+    readonly userDataDir?: string;
+    readonly platform: NodeJS.Platform;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
+): Promise<boolean> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const env =
+    options.env ?? (options.homeDir === undefined ? process.env : undefined);
+  const blockedRoots = collectBlockedDropRoots({
+    homeDir,
+    userDataDir: options.userDataDir,
+    platform: options.platform,
+    env,
+  });
+  for (const root of blockedRoots) {
+    let realRoot: string;
+    try {
+      realRoot = await realpath(root);
+    } catch {
+      realRoot = root;
+    }
+    if (
+      isInsideOrEqual(rawPath, root, options.platform) ||
+      isInsideOrEqual(resolvedPath, root, options.platform) ||
+      isInsideOrEqual(resolvedPath, realRoot, options.platform)
+    ) {
+      return true;
+    }
+  }
+  return hasBlockedDropBasename(rawPath, resolvedPath, options.platform)
+    .blocked;
+}
+
 export async function readValidatedDropFile(
   resolvedPath: string,
   maxBytes: number,
+  options: ReadValidatedDropOptions = {},
 ): Promise<ReadValidatedDropResult> {
+  const hostPlatform = process.platform;
+  const targetPlatform = options.platform ?? hostPlatform;
+  if (
+    hasUnsafeDropPathSyntax(resolvedPath, targetPlatform) ||
+    !isAbsoluteForDropHost(resolvedPath, targetPlatform) ||
+    hasRelativeTraversalSegment(resolvedPath) ||
+    /[\\/]$/u.test(resolvedPath)
+  ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+  if (
+    options.expectedIdentity &&
+    (options.expectedIdentity.dev < 0n ||
+      BigInt.asUintN(64, options.expectedIdentity.ino) === 0n)
+  ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+
+  const expectedPath = normalizeExpectedDropPath(resolvedPath, hostPlatform);
+  const preAncestors = await verifyNoSymlinkAncestors(
+    expectedPath,
+    hostPlatform,
+  );
+  if (preAncestors !== "ok") {
+    return { ok: false, reason: preAncestors };
+  }
+
   let linfo: BigIntStats;
   try {
-    linfo = await lstat(resolvedPath, { bigint: true });
+    linfo = await lstat(expectedPath, { bigint: true });
   } catch {
     return { ok: false, reason: "unreadable" };
   }
@@ -139,6 +413,35 @@ export async function readValidatedDropFile(
   ) {
     return { ok: false, reason: "unsafe_path" };
   }
+  if (
+    options.expectedIdentity &&
+    !matchesDropFileIdentity(linfo, options.expectedIdentity)
+  ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+
+  let realBefore: string;
+  try {
+    realBefore = await realpath(expectedPath);
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (
+    !sameCanonicalDropPath(realBefore, expectedPath, hostPlatform) ||
+    (targetPlatform === "win32" &&
+      (isWindowsDeviceNamespacePath(realBefore) ||
+        isWindowsUncPath(realBefore) ||
+        hasWindowsAdsPath(realBefore, "win32"))) ||
+    (await isBlockedDropTargetAsync(resolvedPath, realBefore, {
+      homeDir: options.homeDir,
+      userDataDir: options.userDataDir,
+      platform: targetPlatform,
+      env: options.env,
+    }))
+  ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+
   const maxBytesBig = BigInt(Math.max(0, Math.floor(maxBytes)));
   if (linfo.size > maxBytesBig) {
     return { ok: false, reason: "too_large" };
@@ -149,7 +452,7 @@ export async function readValidatedDropFile(
     (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(resolvedPath, flags);
+    handle = await open(expectedPath, flags);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ELOOP") {
@@ -159,9 +462,54 @@ export async function readValidatedDropFile(
   }
   try {
     const stat = await handle.stat({ bigint: true });
-    if (!isValidOpenedRegularFileIdentity(linfo, stat)) {
+    if (
+      isHardlinkedRegularFile(stat) ||
+      !isValidOpenedRegularFileIdentity(linfo, stat)
+    ) {
       return { ok: false, reason: "unsafe_path" };
     }
+    if (
+      options.expectedIdentity &&
+      !matchesDropFileIdentity(stat, options.expectedIdentity)
+    ) {
+      return { ok: false, reason: "unsafe_path" };
+    }
+
+    if (targetPlatform === "linux") {
+      const readlinkFn = options.readlink ?? readlink;
+      const fdLink = await readlinkFn(
+        `/proc/self/fd/${String(handle.fd)}`,
+      ).catch(() => null);
+      if (
+        !fdLink ||
+        fdLink.endsWith(" (deleted)") ||
+        normalizePlatformPath(fdLink, "linux") !== expectedPath
+      ) {
+        return { ok: false, reason: "unsafe_path" };
+      }
+    }
+
+    const postAncestors = await verifyNoSymlinkAncestors(
+      expectedPath,
+      hostPlatform,
+    );
+    if (postAncestors !== "ok") {
+      return { ok: false, reason: "unsafe_path" };
+    }
+    const realAfter = await realpath(expectedPath);
+    if (!sameCanonicalDropPath(realAfter, expectedPath, hostPlatform)) {
+      return { ok: false, reason: "unsafe_path" };
+    }
+    const postLinfo = await lstat(expectedPath, { bigint: true });
+    if (
+      isHardlinkedRegularFile(postLinfo) ||
+      !isValidOpenedRegularFileIdentity(postLinfo, stat) ||
+      (options.expectedIdentity &&
+        !matchesDropFileIdentity(postLinfo, options.expectedIdentity))
+    ) {
+      return { ok: false, reason: "unsafe_path" };
+    }
+
     const sizeCheck = validateBigIntFileSize(stat.size);
     if (!sizeCheck.ok) {
       return { ok: false, reason: "unreadable" };
@@ -200,6 +548,8 @@ export type DropFileValidationResult =
       readonly filename: string;
       readonly size: number;
       readonly mediaType: string;
+      readonly dev: bigint;
+      readonly ino: bigint;
     }
   | {
       readonly ok: false;
@@ -275,23 +625,9 @@ export function validateDropFilePath(
   const homeDir = options.homeDir ?? os.homedir();
 
   if (
-    typeof filePath !== "string" ||
-    filePath.length === 0 ||
-    filePath.includes("\0") ||
-    (platform === "win32" &&
-      (isWindowsDeviceNamespacePath(filePath) ||
-        isWindowsUncPath(filePath) ||
-        hasWindowsAdsPath(filePath, "win32")))
+    hasUnsafeDropPathSyntax(filePath, platform) ||
+    !isAbsoluteForDropHost(filePath, platform)
   ) {
-    return { ok: false, reason: "unsafe_path" };
-  }
-
-  const isAbsoluteForHost =
-    platform === "win32"
-      ? isAbsolutePlatformPath(filePath, "win32") ||
-        (process.platform !== "win32" && path.isAbsolute(filePath))
-      : path.isAbsolute(filePath);
-  if (!isAbsoluteForHost) {
     return { ok: false, reason: "unsafe_path" };
   }
 
@@ -331,49 +667,14 @@ export function validateDropFilePath(
     return { ok: false, reason: "unsafe_path" };
   }
 
-  const platformPath = platform === "win32" ? path.win32 : path;
-  const homePath =
-    platform === "win32" && isAbsolutePlatformPath(homeDir, "win32")
-      ? path.win32
-      : path;
-  const blockedRoots: string[] = [
-    ...HOME_SENSITIVE_SUBPATHS.map((sub) =>
-      homePath.join(homeDir, ...sub.split("/")),
-    ),
-    homePath.join(homeDir, ".netrc"),
-    homePath.join(homeDir, ".npmrc"),
-    homePath.join(homeDir, ".pypirc"),
-    homePath.join(homeDir, ".git-credentials"),
-    "/Applications/LingerX.app",
-    "/System",
-    "/etc/shadow",
-    "/private/etc/shadow",
-    "/etc/master.passwd",
-    "/private/etc/master.passwd",
-    "/var/db",
-    "/private/var/db",
-    "/var/root",
-    "/private/var/root",
-  ];
   const env =
     options.env ?? (options.homeDir === undefined ? process.env : undefined);
-  if (env?.LINGER_HOME) {
-    blockedRoots.push(env.LINGER_HOME);
-  }
-  if (platform === "win32" && env) {
-    for (const appRoot of [env.APPDATA, env.LOCALAPPDATA]) {
-      if (appRoot && isAbsolutePlatformPath(appRoot, "win32")) {
-        blockedRoots.push(
-          platformPath.join(appRoot, "Linger"),
-          platformPath.join(appRoot, "LingerX"),
-          platformPath.join(appRoot, "SimplexAI"),
-        );
-      }
-    }
-  }
-  if (options.userDataDir) {
-    blockedRoots.push(options.userDataDir);
-  }
+  const blockedRoots = collectBlockedDropRoots({
+    homeDir,
+    userDataDir: options.userDataDir,
+    platform,
+    env,
+  });
 
   for (const root of blockedRoots) {
     let realRoot: string;
@@ -391,19 +692,12 @@ export function validateDropFilePath(
     }
   }
 
-  const rawPathApi =
-    platform === "win32" && isAbsolutePlatformPath(filePath, "win32")
-      ? path.win32
-      : path;
-  const resolvedPathApi =
-    platform === "win32" && isAbsolutePlatformPath(resolvedPath, "win32")
-      ? path.win32
-      : path;
-  const filename = resolvedPathApi.basename(resolvedPath);
-  if (
-    isSensitiveDropFilename(rawPathApi.basename(filePath)) ||
-    isSensitiveDropFilename(filename)
-  ) {
+  const { blocked, filename } = hasBlockedDropBasename(
+    filePath,
+    resolvedPath,
+    platform,
+  );
+  if (blocked) {
     return { ok: false, reason: "unsafe_path" };
   }
 
@@ -413,5 +707,7 @@ export function validateDropFilePath(
     filename,
     size: sizeCheck.sizeBytes,
     mediaType: inferDropMediaType(filename),
+    dev: linfo.dev,
+    ino: BigInt.asUintN(64, linfo.ino),
   };
 }
