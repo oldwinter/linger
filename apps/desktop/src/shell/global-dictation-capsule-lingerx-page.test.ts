@@ -438,7 +438,8 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
       }),
     );
     const noticeEl = document.getElementById("notice")!;
-    expect(noticeEl.textContent).toBe(unsafeNotice);
+    expect(noticeEl.textContent).toBe(zh.noticeAsrUnavailable);
+    expect(noticeEl.textContent).not.toContain(unsafeNotice);
     expect(noticeEl.querySelector("img")).toBeNull();
   });
 
@@ -484,4 +485,42 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
     expect(document.getElementById("copy-btn")?.textContent).toBe("Copy");
     expect(document.getElementById("cancel-btn")?.textContent).toBe("Esc");
   });
+});
+
+describe("#3600 dictation notice sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "keeps unknown notice details out of the capsule while preserving known copy (%s)",
+    (language) => {
+      const leak =
+        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at dictation/ipc.js:142";
+      const page = mountCapsulePage({ language });
+      page.pushState(
+        samplePayload({
+          expanded: true,
+          noticeCode: "INTERNAL_ERROR" as never,
+          noticeMessage: leak,
+        }),
+      );
+      const notice = document.getElementById("notice")!;
+      expect(notice.textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      page.pushState(
+        samplePayload({
+          expanded: true,
+          noticeCode: "unknown_notice" as never,
+          noticeMessage: leak,
+        }),
+      );
+      expect(notice.textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      page.pushState(samplePayload({ noticeCode: "no_editable_target" }));
+      expect(notice.textContent).toBe(
+        language === "zh-CN"
+          ? zhCN.globalDictationCapsule.noticeNoEditableTarget
+          : "No editable text field was detected. Copy your last dictation from memory.",
+      );
+    },
+  );
 });

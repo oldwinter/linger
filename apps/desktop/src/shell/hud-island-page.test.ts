@@ -1318,3 +1318,97 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(() => hud.pushState(null as unknown as HudSnapshot)).not.toThrow();
   });
 });
+
+describe("#3600 HUD error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "falls back for prototype recall reasons and IPC error payloads (%s)",
+    async (language) => {
+      const leak =
+        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at hud/ipc.js:142";
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          worldRadio: {
+            enabled: true,
+            playing: false,
+            breakMode: {
+              active: true,
+              recalled: true,
+              recallReason: "toString",
+            },
+          },
+        } as unknown as Partial<HudSnapshot>),
+        decideResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDecisionResult,
+        handoffResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDropHandoffResult,
+      });
+      await Promise.resolve();
+      expect(
+        document.getElementById("radio-recall-reason")?.textContent,
+      ).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+
+      hud.pushState(
+        defaultSnapshot({
+          state: "needs_you",
+          needsYouItems: [
+            {
+              decisionId: "d1",
+              expectedVersion: 1,
+              roomId: "room-am",
+              roomName: "Another Me",
+              requesterName: "Another Me",
+              title: "Review this",
+              riskTier: "low",
+              canInlineApprove: true,
+              kind: "approval",
+              requiresSecondStepConfirm: false,
+            },
+          ],
+        }),
+      );
+      expect(() =>
+        (
+          document.getElementById("ny-approve-btn") as HTMLButtonElement
+        ).click(),
+      ).not.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("ny-status")?.textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+
+      const drop = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({ state: "drop_hungry" }),
+        handoffResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDropHandoffResult,
+      });
+      const event = new Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { dataTransfer: { files: File[] } };
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [new File(["x"], "demo.txt")] },
+      });
+      document.dispatchEvent(event);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("drop-status")?.textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      expect(drop.handoffFiles).toHaveBeenCalled();
+    },
+  );
+});

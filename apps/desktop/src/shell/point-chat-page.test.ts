@@ -3977,3 +3977,48 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     },
   );
 });
+
+describe("#3600 point-chat malformed payloads", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "renders missing agent labels, non-string captures, and prototype error codes (%s)",
+    async (language) => {
+      let pushState!: (next: unknown) => void;
+      const leaked =
+        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder";
+      const state = {
+        stage: "composer",
+        connected: true,
+        signedIn: true,
+        airgapEnabled: false,
+        capture: { captureId: "c2", selectedText: 123 },
+        agents: [{ actorId: "a1" }],
+        selectedAgentActorId: "a1",
+        messages: [],
+        activeRun: null,
+        error: { code: "toString", message: leaked },
+      };
+      const api = {
+        platform: "darwin",
+        getState: vi.fn(async () => state),
+        onState: (cb: (next: unknown) => void) => {
+          pushState = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        setInteractionState: vi.fn(),
+        resize: vi.fn(),
+      };
+      Object.defineProperty(window, "lingerPointChatCard", {
+        configurable: true,
+        value: api,
+      });
+      expect(() => mountShellHtml(rawCard, language)).not.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(() => pushState(state)).not.toThrow();
+      const bodyText = document.body.textContent ?? "";
+      expect(bodyText).not.toContain(leaked);
+      expect(bodyText).not.toContain("[object Object]");
+    },
+  );
+});

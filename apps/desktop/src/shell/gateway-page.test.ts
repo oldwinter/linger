@@ -5854,3 +5854,77 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     });
   });
 });
+
+describe("#3600 gateway error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "keeps IPC paths, sockets, URLs, credentials, and stacks out of every surface (%s)",
+    async (language) => {
+      const leak =
+        "ENOENT: open /run/mock-host/daemon.sock http://127.0.0.1:18789/internal Bearer sk_synthetic_placeholder at ipc.js:142";
+      const mounted = await mountGatewayConsoleScript({
+        language,
+        waitForBootstrap: true,
+        gatewayModeState: {
+          lastError: { code: "INTERNAL_ERROR", message: leak },
+        },
+        exitGateway: async () => {
+          throw new Error(leak);
+        },
+        networkSnapshot: async () => {
+          throw new Error(leak);
+        },
+        catalogSnapshot: async () => ({
+          available: false,
+          airgapBlocked: false,
+          reason: leak,
+          models: [],
+        }),
+        unifiedGatewayOverrides: {
+          getStatus: async () => ({
+            daemonReachable: true,
+            running: true,
+            port: 23333,
+            lastError: { code: "INTERNAL_ERROR", message: leak },
+          }),
+        },
+      });
+      await mounted.navItems.get("models")!.dispatch("click");
+      await mounted.navItems.get("network")!.dispatch("click");
+      await flushMicrotasks();
+      await mounted.byId.get("btn-return-full")!.dispatch("click");
+      await flushMicrotasks();
+      const text = [
+        mounted.byId.get("global-banner"),
+        mounted.byId.get("gw-error-banner"),
+        mounted.byId.get("toast"),
+        mounted.byId.get("catalog-models-list"),
+        mounted.byId.get("panel-network"),
+      ]
+        .map((el) => (el ? collectText(el) : ""))
+        .join(" ");
+      expect(text).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|ipc\.js|Bearer|sk_synthetic_placeholder|127\.0\.0\.1:18789/,
+      );
+      expect(text).toContain(
+        language === "zh-CN"
+          ? zhCN.gatewayConsole.errUnknownAction
+          : "Request failed",
+      );
+
+      const known = await mountGatewayConsoleScript({
+        language,
+        waitForBootstrap: true,
+        unifiedGatewayOverrides: {
+          getStatus: async () => ({
+            running: false,
+            daemonReachable: true,
+            lastError: { code: "PORT_IN_USE" },
+          }),
+        },
+      });
+      expect(known.byId.get("gw-error-banner")?.textContent).toContain(
+        "PORT_IN_USE",
+      );
+    },
+  );
+});

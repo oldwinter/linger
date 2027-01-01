@@ -813,3 +813,39 @@ describe("offline.html", () => {
     ).not.toThrow();
   });
 });
+
+it.each(["en", "zh-CN"] as const)(
+  "sanitizes arbitrary query errors while preserving the offline allowlist (%s)",
+  (language) => {
+    const leak = encodeURIComponent("ENOENT: open /run/mock-host/daemon.sock");
+    openOfflinePage(
+      `?lang=${language}&server=http://127.0.0.1:48210&error=${leak}`,
+      language,
+    );
+    expect(document.getElementById("code")?.textContent).not.toMatch(
+      /ENOENT|daemon\.sock|\/run\/mock-host/,
+    );
+    expect(document.getElementById("hint")?.textContent).not.toMatch(
+      /ENOENT|daemon\.sock|\/run\/mock-host/,
+    );
+
+    openOfflinePage(
+      "?server=http://127.0.0.1:48210&error=invalid-server",
+      language,
+    );
+    expect(document.getElementById("code")?.textContent).toBe("invalid-server");
+    expect(document.getElementById("hint")?.textContent).toBe(
+      language === "zh-CN"
+        ? zhCN.offline.invalidServer
+        : offlineMessages.invalidServer.source,
+    );
+
+    openOfflinePage(
+      "?server=http://127.0.0.1:48210&error=-ERR_CONNECTION_REFUSED",
+      language,
+    );
+    expect(document.getElementById("code")?.textContent).toBe(
+      "-ERR_CONNECTION_REFUSED",
+    );
+  },
+);

@@ -2597,3 +2597,82 @@ describe("setup page installing", () => {
     }
   });
 });
+
+describe("#3600 setup error boundary contract", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes local, install, diagnostics, and sign-in errors and ignores malformed state (%s)",
+    async (language) => {
+      const leak =
+        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at setup/ipc.js:142";
+      const mounted = await openPage(
+        state("installing"),
+        "installing",
+        language,
+      );
+      const malformed = [null, { bad: true }];
+      for (const next of malformed) {
+        expect(() =>
+          (mounted.push as unknown as (value: unknown) => void)(next),
+        ).not.toThrow();
+      }
+      const failedInstall = state("installing");
+      mounted.push({
+        ...failedInstall,
+        localServer: {
+          ...failedInstall.localServer,
+          phase: "failed",
+          failure: "INTERNAL_ERROR" as never,
+          message: leak,
+        },
+      });
+      expect($("installing-error").textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      const sendState = state("installing");
+      mounted.push({
+        ...sendState,
+        diagnosticsSend: { phase: "failed", retry: false, message: leak },
+      } as unknown as SetupState);
+      mounted.run.mockRejectedValueOnce(new Error(leak));
+      $("send-primary").click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect($("send-error").textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      const signInState = state("installing");
+      mounted.push({
+        ...signInState,
+        localServer: {
+          ...signInState.localServer,
+          step: "signin",
+          signIn: {
+            runtime: "claude",
+            state: "failed",
+            reason: "UNKNOWN_REASON",
+          },
+        },
+      } as unknown as SetupState);
+      expect($("runtime-signin-error").textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      mounted.push({
+        ...signInState,
+        localServer: {
+          ...signInState.localServer,
+          step: "signin",
+          signIn: {
+            runtime: "claude",
+            state: "failed",
+            reason: "toString",
+            message: leak,
+          },
+        },
+      } as unknown as SetupState);
+      expect($("runtime-signin-error").textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      expect(() => $("runtime-signin-start").click()).not.toThrow();
+    },
+  );
+});

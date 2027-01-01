@@ -28,6 +28,7 @@ interface MountOptions {
   language?: "en" | "zh-CN";
   platform?: string;
   submitResult?: { ok: true } | { ok: false; message: string };
+  apiOverrides?: Record<string, unknown>;
 }
 
 function mountQuickNote(options: MountOptions = {}) {
@@ -58,6 +59,7 @@ function mountQuickNote(options: MountOptions = {}) {
       cancel,
       cancelAutoClose,
       setAutoClosePaused,
+      ...options.apiOverrides,
       onLanguageChanged: (cb: (payload: ResolvedPageMessages) => void) => {
         langListener = cb;
         return () => {
@@ -959,4 +961,80 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
       "Rendered safely",
     );
   });
+});
+
+describe("#3600 quick-note error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes submit, context, ask snapshot, and dispatch failures (%s)",
+    async (language) => {
+      const leak =
+        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at quick/ipc.js:142";
+      let snapshotListener: ((snapshot: unknown) => void) | undefined;
+      const getContext = vi.fn(async () => {
+        throw new Error(leak);
+      });
+      const askStart = vi.fn(async () => {
+        throw new Error(leak);
+      });
+      const dispatch = vi.fn(async () => {
+        throw new Error(leak);
+      });
+      const mounted = mountQuickNote({
+        language,
+        apiOverrides: {
+          getContext,
+          askStart,
+          dispatch,
+          onAskSnapshot: (cb: (snapshot: unknown) => void) => {
+            snapshotListener = cb;
+            return () => undefined;
+          },
+        },
+      });
+      const note = document.getElementById("note") as HTMLTextAreaElement;
+      note.value = "Save this";
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+      mounted.submit.mockRejectedValueOnce(new Error(leak));
+      document.getElementById("save")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      const clean = () => {
+        const text = `${document.getElementById("status")?.textContent ?? ""} ${document.getElementById("preview-status-text")?.textContent ?? ""}`;
+        expect(text).not.toMatch(
+          /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+        );
+      };
+      clean();
+
+      document.getElementById("tab-ask")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      clean();
+      note.value = "Ask this";
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("save")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      clean();
+      snapshotListener?.({
+        sideChatId: "sc-leak",
+        title: "Leaked response",
+        runStatus: "failed",
+        error: leak,
+        messages: [],
+      });
+      clean();
+
+      document.getElementById("tab-dispatch")!.click();
+      note.value = "Dispatch this";
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("save")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      clean();
+      expect(getContext).toHaveBeenCalled();
+      expect(askStart).toHaveBeenCalled();
+      expect(dispatch).toHaveBeenCalled();
+    },
+  );
 });
