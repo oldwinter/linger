@@ -259,11 +259,16 @@ func (u *unconfirmedCommandCleanup) runBoundedHold() bool {
 		return u.runReleaseOnlyHold(rel)
 	}
 
+	nowFn := u.hooks.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	hold := u.holdBudget
 	if hold <= 0 {
 		return u.tryConfirmClean(unconfirmedCleanupStepBudget)
 	}
 	stepBudget := min(unconfirmedCleanupStepBudget, hold)
+	holdDeadline := nowFn().Add(hold)
 	holdTimer := time.NewTimer(hold)
 	defer holdTimer.Stop()
 	ticker := time.NewTicker(min(unconfirmedCleanupPollInterval, hold))
@@ -279,7 +284,11 @@ func (u *unconfirmedCommandCleanup) runBoundedHold() bool {
 				return u.tryConfirmClean(stepBudget)
 			default:
 			}
-			if u.tryConfirmClean(stepBudget) {
+			remHold := holdDeadline.Sub(nowFn())
+			if remHold <= 0 {
+				return u.tryConfirmClean(stepBudget)
+			}
+			if u.tryConfirmClean(min(stepBudget, remHold)) {
 				return true
 			}
 		}

@@ -19,10 +19,10 @@ const (
 	// MemoryArbiter lease under background supervision when subprocess teardown
 	// ends with unconfirmed survivors (such as EPERM, ENOSYS, or reap timeout).
 	defaultUnconfirmedSurvivorLeaseHold = 5 * time.Second
-	maxTeardownLineageReserve           = 350 * time.Millisecond
+	maxTeardownLineageReserve           = 400 * time.Millisecond
 	maxTeardownReleaseReserve           = 250 * time.Millisecond
 	unconfirmedCleanupPollInterval      = 40 * time.Millisecond
-	unconfirmedCleanupStepBudget        = 150 * time.Millisecond
+	unconfirmedCleanupStepBudget        = 600 * time.Millisecond
 	maxPostCloseDrainJoinBound          = 50 * time.Millisecond
 	maxBoundedProcessReleaseWait        = 500 * time.Millisecond
 	minCleanProcessReleaseWait          = 5 * time.Millisecond
@@ -250,7 +250,7 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	}
 
 	rem := deadline.Sub(nowFn())
-	releaseReserve := min(rem/4, maxTeardownReleaseReserve)
+	releaseReserve := min(max(rem/4, min(minCleanProcessReleaseWait, rem/2)), maxTeardownReleaseReserve)
 	workRem := rem - releaseReserve
 	lineageReserve := min(workRem/3, maxTeardownLineageReserve)
 	preReleaseDeadline := deadline.Add(-releaseReserve)
@@ -264,9 +264,6 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	signalTimedOut := false
 	if !empty {
 		sigRem := preReleaseDeadline.Sub(nowFn())
-		if sigRem <= 0 {
-			sigRem = deadline.Sub(nowFn())
-		}
 		if sigRem > 0 {
 			if !callBoundedDuration(sigRem, func() {
 				_ = hooks.signalCmd(cmd, syscall.SIGKILL)
@@ -281,9 +278,6 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	var lineageRep process.ReapReport
 	lineageSkippedOnDeadline := false
 	linRem := preReleaseDeadline.Sub(nowFn())
-	if linRem <= 0 {
-		linRem = deadline.Sub(nowFn())
-	}
 	if linRem > 0 {
 		lineageRep = hooks.reapLineage(cmd, linRem)
 	} else {
@@ -318,11 +312,7 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	if !empty {
 		empty = hooks.waitEmpty(cmd, 0)
 		if !empty && !signalTimedOut {
-			waitRem := preReleaseDeadline.Sub(nowFn())
-			if waitRem <= 0 {
-				waitRem = deadline.Sub(nowFn())
-			}
-			if waitRem > 0 {
+			if waitRem := preReleaseDeadline.Sub(nowFn()); waitRem > 0 {
 				empty = hooks.waitEmpty(cmd, waitRem)
 			}
 		}
@@ -334,7 +324,15 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 		postCloseReserve := min(drainRem/2, maxPostCloseDrainJoinBound)
 		graceDrain = min(defaultMultimodalPipeWaitDelay, max(time.Duration(0), drainRem-postCloseReserve))
 	}
-	drainTimedOut := drainAndDetachManagedCommandTracker(cmd, graceDrain, deadline, nowFn)
+	drainJoinDeadline := preReleaseDeadline
+	if minJoin := nowFn().Add(minCleanProcessReleaseWait); drainJoinDeadline.Before(minJoin) {
+		if minJoin.Before(deadline) {
+			drainJoinDeadline = minJoin
+		} else {
+			drainJoinDeadline = deadline
+		}
+	}
+	drainTimedOut := drainAndDetachManagedCommandTracker(cmd, graceDrain, drainJoinDeadline, nowFn)
 
 	res := managedReapResult{
 		status:       managedReapClean,

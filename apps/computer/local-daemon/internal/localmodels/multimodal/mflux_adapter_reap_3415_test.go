@@ -319,8 +319,8 @@ func TestMultimodal3415_NaturalPipeEOFFastPathAndFailClosedGuards(t *testing.T) 
 		if got := procScans.Load(); got != 0 {
 			t.Fatalf("expected 0 /proc ReadDir scans when both pipes hit natural EOF, got %d", got)
 		}
-		if elapsed >= 5*time.Millisecond {
-			t.Fatalf("expected natural-EOF fast-path in < 5ms, took %v", elapsed)
+		if elapsed >= 2*naturalEOFFastPathMaxWait {
+			t.Fatalf("expected natural-EOF fast-path in < %v, took %v", 2*naturalEOFFastPathMaxWait, elapsed)
 		}
 		if len(observedReports) != 1 || observedReports[0].status != managedReapClean || len(observedReports[0].signaledPIDs) != 0 {
 			t.Fatalf("expected onPipeReap to fire once with clean empty report, got %+v", observedReports)
@@ -599,8 +599,9 @@ func TestMultimodal3415_WithinDeadlineReleaseReserveAndZeroOverrun(t *testing.T)
 		defer close(releaseGate)
 
 		var platformCalls atomic.Int32
+		cmd := exec.Command("true")
 		wallStart := time.Now()
-		res, sup := reapManagedCommandTreeSupervisedWith(exec.Command("true"), managedReapHooks{
+		res, sup := reapManagedCommandTreeSupervisedWith(cmd, managedReapHooks{
 			now:       func() time.Time { return fixedNow },
 			budget:    0,
 			hasBudget: true,
