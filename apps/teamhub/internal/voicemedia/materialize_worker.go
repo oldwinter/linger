@@ -48,7 +48,7 @@ func (s *Service) materializeStep(ctx context.Context, captureID string) (time.D
 	if err != nil {
 		return jobErrorWait, err
 	}
-	processErr := s.processMaterialization(ctx, captureID)
+	roomDeleted, processErr := s.processMaterialization(ctx, captureID)
 	if processErr == nil {
 		return JobDone, nil
 	}
@@ -75,7 +75,7 @@ func (s *Service) materializeStep(ctx context.Context, captureID string) (time.D
 		return voiceRetryBase, processErr
 	}
 	if code := voiceMaterializationTerminalCode(processErr, claim.MaterializeAttempts); code != "" {
-		return settled(s.failMaterialization(context.WithoutCancel(ctx), captureID, code))
+		return settled(s.failMaterialization(context.WithoutCancel(ctx), captureID, code, roomDeleted))
 	}
 	delay := voiceRetryDelay(claim.MaterializeAttempts)
 	_ = release(delay, false)
@@ -104,7 +104,7 @@ func voiceMaterializationTerminalCode(err error, attempts int32) string {
 	}
 }
 
-func (s *Service) failMaterialization(ctx context.Context, captureID string, failureCode string) error {
+func (s *Service) failMaterialization(ctx context.Context, captureID string, failureCode string, roomDeleted bool) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -118,12 +118,14 @@ func (s *Service) failMaterialization(ctx context.Context, captureID string, fai
 	if err != nil {
 		return err
 	}
-	err = roomevent.AppendCaptureSessionChanged(
-		ctx, queries, failed.TenantID, failed.RoomID, failed.CreatedByActorID, failed.ID, "failed",
-	)
-	// A Room under deletion accepts no events but must still stop the retry.
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
+	// A Thread can still allocate events after its parent has been deleted.
+	if !roomDeleted {
+		err = roomevent.AppendCaptureSessionChanged(
+			ctx, queries, failed.TenantID, failed.RoomID, failed.CreatedByActorID, failed.ID, "failed",
+		)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 	}
 	if err = enqueue(ctx, tx, StagingCleanupArgs{CaptureSessionID: failed.ID}); err != nil {
 		return err
@@ -165,25 +167,36 @@ func (s *Service) failTranscriptFinalization(ctx context.Context, captureID stri
 	return tx.Commit(ctx)
 }
 
-func (s *Service) processMaterialization(ctx context.Context, captureID string) error {
+func (s *Service) processMaterialization(ctx context.Context, captureID string) (roomDeleted bool, err error) {
 	job, err := s.queries.GetVoiceMediaMaterializationContext(ctx, captureID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	err = s.materializeCapture(ctx, job)
+	if errors.Is(err, pgx.ErrNoRows) && ctx.Err() == nil && s.materializationRoomDeleted(ctx, job) {
+		return true, document.ErrNotFound
+	}
+	return false, err
+}
+
+// Account-scoped Capture reads require both the Room and a Thread's parent
+// to be active. A missing active row alone does not prove deletion.
+func (s *Service) materializationRoomDeleted(ctx context.Context, job store.GetVoiceMediaMaterializationContextRow) bool {
+	roomID := job.RoomID
+	active, err := s.queries.GetActiveRoomForMutation(ctx, roomID)
+	if err == nil && active == roomID {
+		thread, lookupErr := s.queries.GetThreadRoomByRoomID(ctx, roomID)
+		if lookupErr != nil || thread.RoomID != roomID || thread.TenantID != job.TenantID || thread.ParentRoomID == "" {
+			return false
+		}
+		roomID = thread.ParentRoomID
+		_, err = s.queries.GetActiveRoomForMutation(ctx, roomID)
+	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return false
 	}
-	// Account-scoped Capture reads hide deleting Rooms. Only treat the miss
-	// as terminal when the same Tenant's Room exists and is no longer active.
-	if _, activeErr := s.queries.GetActiveRoomForMutation(ctx, job.RoomID); !errors.Is(activeErr, pgx.ErrNoRows) {
-		return err
-	}
-	rooms, lookupErr := s.queries.ListRoomTenants(ctx, []string{job.RoomID})
-	if lookupErr == nil && len(rooms) == 1 && rooms[0].ID == job.RoomID && rooms[0].TenantID == job.TenantID {
-		return document.ErrNotFound
-	}
-	return err
+	rooms, err := s.queries.ListRoomTenants(ctx, []string{roomID})
+	return err == nil && len(rooms) == 1 && rooms[0].ID == roomID && rooms[0].TenantID == job.TenantID
 }
 
 func (s *Service) materializeCapture(ctx context.Context, job store.GetVoiceMediaMaterializationContextRow) error {
