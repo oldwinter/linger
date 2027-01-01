@@ -102,14 +102,18 @@ func (a *App) configureLocalComputerPlugin(c *gin.Context) {
 		a.internalError(c, "project Local Computer local plugin", err)
 		return
 	}
+	view := httpapi.PluginConfigureView{
+		ComputerId:    computer.ComputerID,
+		ViewerIsOwner: true,
+		Online:        true,
+		Plugin:        publicPlugin,
+	}
+	// Without a change to the switch the field describes only this plugin.
+	if request.AllowUnverified != nil {
+		view.AllowUnverified = publicPlugin.AllowUnverified
+	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, httpapi.PluginConfigureView{
-		ComputerId:      computer.ComputerID,
-		ViewerIsOwner:   true,
-		Online:          true,
-		AllowUnverified: publicPlugin.AllowUnverified,
-		Plugin:          publicPlugin,
-	})
+	c.JSON(http.StatusOK, view)
 }
 
 func validPluginConfigureRequest(request httpapi.PluginConfigureRequest) bool {
@@ -123,7 +127,7 @@ func validPluginConfigureRequest(request httpapi.PluginConfigureRequest) bool {
 	if connector != nil {
 		return publicPluginIDPattern.MatchString(*connector) &&
 			request.Fingerprint != nil && len(*request.Fingerprint) == 64 && request.Enabled == nil &&
-			request.Uninstall == nil && request.AllowUnverified == nil && request.Env == nil && request.ClearEnvKeys == nil
+			request.Uninstall == nil && request.SignIn == nil && request.Install == nil && request.AllowUnverified == nil && request.Env == nil && request.ClearEnvKeys == nil
 	}
 	if request.Env != nil {
 		if len(*request.Env) > 16 {

@@ -954,3 +954,38 @@ it("shows locked credentials before prompting for setup", () => {
     "Credentials unavailable",
   );
 });
+
+it("renders safely when local_plugins contains null entries and null env arrays", () => {
+  render(
+    <ComputerDetail
+      agents={[]}
+      onRemove={vi.fn()}
+      tenantId="tenant-1"
+      computer={{
+        computer_id: "desktop",
+        display_name: "Desktop",
+        status: "online",
+        upgrade_required: false,
+        active_operations: 0,
+        workspace_grants: [],
+        runtimes: [],
+        local_plugins: [
+          null as never,
+          {
+            id: "broken-cli",
+            name: "Broken CLI",
+            capabilities: ["runtime"],
+            enabled: false,
+            installed: true,
+            status: "authentication_required",
+            source: "local",
+            allowed_env: null as never,
+            configured_env_keys: null as never,
+            models: null as never,
+          },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByTitle("Broken CLI")).toBeVisible();
+});

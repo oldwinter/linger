@@ -1,6 +1,7 @@
 import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { localExecutionBlocked } from "@/features/local-computer/local-plugin";
 import type {
   TeamHubLocalComputer,
   TeamHubLocalComputerPlugin,
@@ -147,8 +148,7 @@ export function buildPairedChannelTargets(
       if (
         !pluginId ||
         !fingerprint ||
-        (plugin.source === "local" &&
-          computer.allow_unverified_plugins === false)
+        localExecutionBlocked(computer, plugin)
       ) {
         continue;
       }

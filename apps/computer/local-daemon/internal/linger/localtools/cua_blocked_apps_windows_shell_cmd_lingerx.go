@@ -47,7 +47,10 @@ func isWindowsPowerShellLauncher(raw string) bool {
 	if isWindowsPowerShellAUMID(trimmed) {
 		return true
 	}
-	lowTrim := strings.Join(strings.Fields(asciiLowerString(trimmed)), " ")
+	lowTrim := ""
+	if len(trimmed) <= 64 && strings.ContainsAny(trimmed, " \t") {
+		lowTrim = strings.Join(strings.Fields(asciiLowerString(trimmed)), " ")
+	}
 	switch lowTrim {
 	case "windows powershell", "windows powershell (x86)", "windows powershell ise", "windows powershell ise (x86)", "powershell ise":
 		return true
@@ -64,40 +67,8 @@ func isWindowsStartWrapper(raw string) bool {
 	return normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw))) == "start"
 }
 
-func isWindowsConhostWrapper(raw string) bool {
-	base := normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw)))
-	return base == "conhost" || matchesWindows83LauncherPrefix(base, "conhos~")
-}
-
-func isWindowsWTWrapper(raw string) bool {
-	return isWindowsTerminalAUMIDOrAlias(raw)
-}
-
-func isWindowsPcaluaWrapper(raw string) bool {
-	return normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw))) == "pcalua"
-}
-
 func windowsWrapperKindForExe(raw string) windowsWrapperKind {
-	switch {
-	case isWindowsCmdLauncher(raw):
-		return winWrapperCmd
-	case isWindowsPowerShellLauncher(raw):
-		return winWrapperPowerShell
-	case isWindowsStartWrapper(raw):
-		return winWrapperStart
-	case isWindowsConhostWrapper(raw):
-		return winWrapperConhost
-	case isWindowsWTWrapper(raw):
-		return winWrapperWT
-	case isWindowsPcaluaWrapper(raw):
-		return winWrapperPcalua
-	case isWindowsWSLWrapper(raw):
-		return winWrapperWSL
-	case isWindowsPosixShellWrapper(raw):
-		return winWrapperPosixShell
-	default:
-		return winWrapperNone
-	}
+	return windowsWrapperKindForExeFast(raw)
 }
 
 // splitWindowsShellCommandSegments splits a command string into segments

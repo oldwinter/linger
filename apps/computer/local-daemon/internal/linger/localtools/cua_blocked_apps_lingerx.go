@@ -1016,10 +1016,8 @@ func (op *operation) resolveWindowsStepTargetForTool(ctx context.Context, tool s
 		return op.resolveWindowsForegroundTarget(ctx)
 	}
 	cands := op.collectWindowsStepCandidates(tool, step, 0)
-	for _, cand := range cands {
-		if op.isBlockedDesktopTarget(cand) {
-			return cand
-		}
+	if blocked := op.findBlockedWindowsDesktopCandidate(cands); blocked != nil {
+		return blocked
 	}
 	if len(cands) > 0 {
 		return cands[0]
@@ -1046,15 +1044,7 @@ func (op *operation) checkBlockedWindowsLaunchAttempts(ctx context.Context, argu
 			errNotSent,
 		)
 	}
-	if err := op.blockedTargetError(op.resolveWindowsStepTargetForTool(ctx, "launch_app", arguments)); err != nil {
-		return err
-	}
-	for _, attempt := range attempts {
-		if err := op.blockedTargetError(op.resolveWindowsStepTargetForTool(ctx, "launch_app", attempt)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return op.checkBlockedWindowsLaunchAttemptsFast(ctx, arguments, attempts)
 }
 
 func windowsPathBase(raw string) string {

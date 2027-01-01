@@ -286,3 +286,11 @@ README demo materials
     apps/web (`infographic-preview-runtime.html`) with remote icon and font
     fetching disabled in favor of static local Hugeicons assets.
     License text: third_party/licenses/antv-infographic-MIT.txt
+
+15. Hanconv (fhluo/hanconv)
+   TeamHub uses the Go T2S converter for shared meeting Quick Notes.
+   Copyright (c) 2022 fhluo. MIT License.
+   Source: https://github.com/fhluo/hanconv/tree/45425fcfe5d3ee871e0de8706677b2be942e3bfb/go
+   License text: third_party/licenses/hanconv-MIT.txt
+   The embedded dictionary data comes from OpenCC (https://github.com/BYVoid/OpenCC)
+   under the Apache License 2.0. License text: third_party/licenses/Apache-2.0.txt

@@ -1,11 +1,29 @@
 package localmodels
 
 import (
+	"cmp"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+var detectHostUnifiedMemoryOverride atomic.Pointer[func() (uint64, uint64)]
+
+func detectLiveHostUnifiedMemory() (uint64, uint64) {
+	if fn := detectHostUnifiedMemoryOverride.Load(); fn != nil {
+		return (*fn)()
+	}
+	return DetectHostUnifiedMemory()
+}
+
+func liveHostMetalForTotal(targetTotal, detTotal, detMetal uint64) uint64 {
+	if targetTotal > 0 && detTotal > 0 && detTotal == targetTotal && detMetal > 0 {
+		return detMetal
+	}
+	return 0
+}
 
 func saturatingAddOMLXBytes(a, b uint64) uint64 {
 	if a > math.MaxUint64-b {
@@ -25,9 +43,10 @@ func saturatingAddOMLXBytes(a, b uint64) uint64 {
 //     DetectHostUnifiedMemory is consulted and its Metal working-set ceiling
 //     (including live iogpu.wired_limit_mb caps on Darwin) is adopted whenever
 //     the live host physical memory matches cfg.TotalMemoryBytes.
-//  3. When both TotalMemoryBytes and DetectUnifiedMemory are unset (for example
-//     non-Apple-Silicon hosts or unconfigured test fixtures), zeros are
-//     returned so safeBudget == 0 graceful behavior is preserved.
+//  3. When the resolved physical total is 0 (for example non-Apple-Silicon
+//     hosts, unconfigured test fixtures, or partial zero-RAM samples), zeros
+//     are returned so safeBudget == 0 graceful behavior is preserved and
+//     unpaired Metal limits are never adopted.
 func resolveOMLXUnifiedMemory(cfg OMLXConfig) (totalBytes, metalWorkingSetBytes uint64) {
 	totalBytes = cfg.TotalMemoryBytes
 	metalWorkingSetBytes = cfg.MetalWorkingSetBytes
@@ -37,17 +56,67 @@ func resolveOMLXUnifiedMemory(cfg OMLXConfig) (totalBytes, metalWorkingSetBytes 
 			totalBytes = detTotal
 		}
 		if metalWorkingSetBytes == 0 {
-			metalWorkingSetBytes = detMetal
+			metalWorkingSetBytes = liveHostMetalForTotal(totalBytes, detTotal, detMetal)
+		}
+		if totalBytes == 0 {
+			return 0, 0
 		}
 		return totalBytes, metalWorkingSetBytes
 	}
-	if totalBytes > 0 && metalWorkingSetBytes == 0 {
-		detTotal, detMetal := DetectHostUnifiedMemory()
-		if detMetal > 0 && (detTotal == 0 || detTotal == totalBytes) {
-			metalWorkingSetBytes = detMetal
+	if totalBytes == 0 {
+		return 0, 0
+	}
+	if metalWorkingSetBytes == 0 {
+		detTotal, detMetal := detectLiveHostUnifiedMemory()
+		if liveMetal := liveHostMetalForTotal(totalBytes, detTotal, detMetal); liveMetal > 0 {
+			metalWorkingSetBytes = liveMetal
 		}
 	}
 	return totalBytes, metalWorkingSetBytes
+}
+
+type omlxBackendsUnifiedMemory struct {
+	totalBytes, metalWorkingSetBytes, safeBudgetBytes uint64
+	guard                                             OMLXMemoryGuard
+	hasGuard, suppressLiveHostProbe                   bool
+}
+
+func tightenPositiveUint64(cur, cand uint64) uint64 {
+	if cand > 0 && (cur == 0 || cand < cur) {
+		return cand
+	}
+	return cur
+}
+
+func omlxGuardPrecedes(aSafe uint64, a OMLXMemoryGuard, bSafe uint64, b OMLXMemoryGuard) bool {
+	// x-1 maps positive uint64 values ascending ahead of 0 (MaxUint64).
+	cmpPos := func(x, y uint64) int { return cmp.Compare(x-1, y-1) }
+	return cmp.Or(
+		cmpPos(aSafe, bSafe), cmpPos(uint64(max(0, a.LimitGB)), uint64(max(0, b.LimitGB))), cmpPos(uint64(max(0, a.MaxConcurrentRequests)), uint64(max(0, b.MaxConcurrentRequests))),
+		cmp.Compare(a.Mode, b.Mode), cmp.Compare(a.HotCacheMaxSize, b.HotCacheMaxSize), cmp.Compare(a.PagedSSDCacheMaxSize, b.PagedSSDCacheMaxSize),
+	) < 0
+}
+
+func resolveOMLXBackendsUnifiedMemory(backends []*OMLXBackend) omlxBackendsUnifiedMemory {
+	res, allInjected := omlxBackendsUnifiedMemory{}, true
+	for _, b := range backends {
+		if b == nil {
+			continue
+		}
+		cfg := b.Config()
+		allInjected = allInjected && cfg.DetectUnifiedMemory != nil
+		bTotal, bMetal := resolveOMLXUnifiedMemory(cfg)
+		if bTotal > 0 {
+			res.totalBytes, res.metalWorkingSetBytes = tightenPositiveUint64(res.totalBytes, bTotal), tightenPositiveUint64(res.metalWorkingSetBytes, bMetal)
+		}
+		cfg.TotalMemoryBytes = bTotal
+		candGuard, candSafe := cfg.EffectiveMemoryGuard(), computeOMLXSafeBudgetBytes(bTotal, bMetal)
+		if !res.hasGuard || omlxGuardPrecedes(candSafe, candGuard, res.safeBudgetBytes, res.guard) {
+			res.guard, res.hasGuard, res.safeBudgetBytes = candGuard, true, candSafe
+		}
+	}
+	res.suppressLiveHostProbe = res.hasGuard && allInjected
+	return res
 }
 
 // computeOMLXSafeBudgetBytes computes the overflow-safe Apple Silicon unified

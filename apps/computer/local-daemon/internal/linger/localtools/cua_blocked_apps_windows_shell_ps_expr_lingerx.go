@@ -1,11 +1,8 @@
 package localtools
 
 import (
-	"encoding/base64"
 	"strconv"
 	"strings"
-	"unicode/utf16"
-	"unicode/utf8"
 )
 
 func isPowerShellEncodedCommandFlag(tok string) bool {
@@ -34,45 +31,6 @@ func extractPowerShellEncodedCommandInline(tok string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(valPart), true
-}
-
-func decodePowerShellEncodedCommand(raw string) string {
-	cleaned := cleanPowerShellEncodedBase64(raw)
-	if cleaned == "" || len(cleaned) > 24*1024 {
-		return ""
-	}
-	var decoded []byte
-	var err error
-	if decoded, err = base64.StdEncoding.DecodeString(cleaned); err != nil {
-		if decoded, err = base64.RawStdEncoding.DecodeString(cleaned); err != nil {
-			return ""
-		}
-	}
-	if len(decoded) == 0 || len(decoded) > 16*1024 {
-		return ""
-	}
-	if len(decoded)%2 == 0 {
-		zeroHigh := 0
-		units := make([]uint16, len(decoded)/2)
-		for i := range units {
-			lo := decoded[i*2]
-			hi := decoded[i*2+1]
-			if hi == 0 && lo != 0 {
-				zeroHigh++
-			}
-			units[i] = uint16(lo) | uint16(hi)<<8
-		}
-		if len(units) > 0 && units[0] == 0xFEFF {
-			units = units[1:]
-		}
-		if len(units) > 0 && zeroHigh >= len(units)/2 {
-			return strings.TrimSpace(strings.TrimLeft(string(utf16.Decode(units)), "\uFEFF"))
-		}
-	}
-	if utf8.Valid(decoded) {
-		return strings.TrimSpace(strings.TrimLeft(string(decoded), "\uFEFF"))
-	}
-	return ""
 }
 
 func isWindowsPowerShellIEXCmdlet(raw string) bool {
@@ -217,10 +175,10 @@ func extractPowerShellSubexpressions(raw string) []string {
 // `do { ... } until (...)`).
 func extractPowerShellConditionParens(raw string) []string {
 	s := strings.TrimSpace(raw)
-	if !strings.ContainsRune(s, '(') {
+	if strings.IndexByte(s, '(') < 0 || strings.IndexByte(s, ')') < 0 {
 		return nil
 	}
-	low := asciiLowerString(s)
+	var parenMatches []int
 	n := len(s)
 	inQuote := byte(0)
 	braceDepth := 0
@@ -258,18 +216,29 @@ func extractPowerShellConditionParens(raw string) []string {
 			}
 			continue
 		}
-		if braceDepth != 0 || !isASCIIIdentChar(ch) || (i > 0 && isASCIIIdentChar(low[i-1])) {
+		if braceDepth != 0 || !isASCIIIdentChar(ch) || (i > 0 && isASCIIIdentChar(s[i-1])) {
 			continue
 		}
 		end := i + 1
-		for end < n && isASCIIIdentChar(low[end]) {
+		for end < n && isASCIIIdentChar(s[end]) {
 			end++
 		}
-		switch low[i:end] {
+		kwLen := end - i
+		if kwLen < 2 || kwLen > 6 {
+			i = end - 1
+			continue
+		}
+		switch asciiLowerString(s[i:end]) {
 		case "if", "elseif", "while", "until", "for", "switch":
 			pos := skipASCIIHorizSpace(s, end)
 			if pos < n && s[pos] == '(' {
-				closeIdx := findBalancedPowerShellClose(s, pos, '(', ')')
+				if parenMatches == nil {
+					parenMatches = computePowerShellParenMatches(s)
+				}
+				closeIdx := -1
+				if pos < len(parenMatches) {
+					closeIdx = parenMatches[pos]
+				}
 				if closeIdx > pos+1 {
 					if inner := strings.TrimSpace(s[pos+1 : closeIdx]); inner != "" {
 						out = append(out, inner)

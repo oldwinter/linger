@@ -139,6 +139,7 @@ func (m *Manager) evaluatePlugin(
 			AllowedEnv: []wire.PluginEnvKeySpec{}, ConfiguredEnvKeys: []string{}, Models: []wire.RuntimeModel{},
 		}}
 	}
+	allowUnverified = spec.mayRunLocally(allowUnverified)
 	stored = stored.forSpec(spec)
 	enabled := stored.enabled()
 	allowedSet := make(map[string]bool, len(spec.AllowedEnv))
@@ -208,6 +209,8 @@ func (m *Manager) evaluatePlugin(
 		entryPath:      entryPath,
 		executableMod:  modUnixNs,
 		env:            filteredEnv,
+		signedIn:       stored.SignedIn,
+		toInstall:      spec.programsToInstall(mergedEnv),
 		connectors:     resolvedConns,
 		diagnostic: wire.PluginDiagnostic{
 			ID:                spec.ID,
@@ -288,7 +291,7 @@ func (m *Manager) evaluatePlugin(
 		return out
 	}
 
-	if !specHasConfiguredCredential(spec, filteredEnv) {
+	if !specHasConfiguredCredential(spec, filteredEnv, stored.SignedIn) {
 		out.diagnostic.Status = "authentication_required"
 		out.diagnostic.Error = &wire.PluginDiagnosticError{
 			Code:    "RUNTIME_AUTHENTICATION_REQUIRED",
@@ -347,7 +350,7 @@ func (spec Spec) skillsRequireExecution() bool {
 
 func (p resolvedPlugin) evaluateToolsAndSkills(allowUnverified bool) resolvedPlugin {
 	p.diagnostic.Error = nil
-	if p.spec.skillsRequireExecution() && !allowUnverified {
+	if p.spec.skillsRequireExecution() && !p.spec.mayRunLocally(allowUnverified) {
 		p.diagnostic.Status = "error"
 		p.diagnostic.Error = &wire.PluginDiagnosticError{
 			Code:    "RUNTIME_DIAGNOSTIC_FAILED",

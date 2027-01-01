@@ -183,15 +183,17 @@ describe("local-gateway-queries helpers", () => {
     expect(isLocalLibraryPiModel("localmodels-library/qwen3")).toBe(true);
     expect(isLocalLibraryPiModel("extgw-magpie/fast-chat")).toBe(false);
 
+    const codingPool = { id: "coding-pool", owned_by: "magpie" };
+    const upstreamModel = { id: "openai/gpt-5", owned_by: "magpie" }; // contains slash -> upstream model, not route group
     const catalog = [
-      { id: "coding-pool", owned_by: "magpie" },
+      codingPool,
       { id: "fast-pool", owned_by: "Magpie" },
       { id: "anthropic/claude-sonnet-4", owned_by: "anthropic" },
-      { id: "openai/gpt-5", owned_by: "magpie" }, // contains slash -> upstream model, not route group
+      upstreamModel,
       { id: "plain-model", owned_by: undefined },
     ];
-    expect(isMagpieRouteGroupModel(catalog[0]!)).toBe(true);
-    expect(isMagpieRouteGroupModel(catalog[3]!)).toBe(false);
+    expect(isMagpieRouteGroupModel(codingPool)).toBe(true);
+    expect(isMagpieRouteGroupModel(upstreamModel)).toBe(false);
     expect(countMagpieRouteGroups(catalog)).toBe(2);
     expect(countMagpieRouteGroups(undefined)).toBe(0);
   });

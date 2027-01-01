@@ -884,12 +884,33 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		return nil, err
 	}
 	defer release()
-	if c.needsFocus(ctx, name, args) {
-		var releaseFocus func()
+	var releaseFocus func()
+	defer func() {
+		if releaseFocus != nil {
+			releaseFocus()
+		}
+	}()
+	var axFallbackHint *UIEscalationHint
+	defer func() {
+		if axFallbackHint == nil {
+			return
+		}
+		if callErr != nil {
+			var leaseErr *ForegroundLeaseHeldError
+			if !errors.As(callErr, &leaseErr) {
+				callErr = withEscalationHint(callErr, axFallbackHint)
+			}
+			return
+		}
+		if failed(output) {
+			output = attachEscalationHintToMCPResult(output, axFallbackHint)
+		}
+	}()
+	deferredTypeFocus := c.deferFocusForMacBackgroundAXType(ctx, name, args)
+	if !deferredTypeFocus && c.needsFocus(ctx, name, args) {
 		if ctx, releaseFocus, err = c.op.manager.holdFocusedInput(ctx); err != nil {
 			return nil, err
 		}
-		defer releaseFocus()
 	}
 	// Re-verify human takeover AFTER acquiring desktopLane/focus locks and
 	// before touching journals or dispatching to the driver so human input that
@@ -1348,7 +1369,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if ht != nil {
 			endSelfInject = ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
 		}
-		bgResult, handled, bgErr := c.tryMacBackgroundAXType(ctx, arguments)
+		bgResult, handled, hint, bgErr := c.tryMacBackgroundAXType(ctx, arguments)
 		if endSelfInject != nil {
 			endSelfInject()
 		}
@@ -1359,6 +1380,37 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if handled {
 			result = bgResult
 			bgAXHandled = true
+		} else if hint != nil {
+			axFallbackHint = hint
+		}
+	}
+	if !bgAXHandled && deferredTypeFocus {
+		// Release the unsent background journal slot before acquiring focusGate
+		// to preserve strict desktopLane -> focusGate -> journal.slot lock order
+		// and ensure the subsequent foreground input is journaled with
+		// Background: false (blocksFocus() == true on unknown outcome).
+		if receipt != nil {
+			r := receipt
+			receipt = nil
+			if finErr := r.finish(true); finErr != nil {
+				c.mu.Lock()
+				c.unknown = r
+				c.mu.Unlock()
+				c.op.markUnknown()
+				return nil, errors.Join(mcpproxy.ErrCleanupUnconfirmed, finErr)
+			}
+		}
+		if ctx, releaseFocus, err = c.op.manager.holdFocusedInput(ctx); err != nil {
+			confirmed = !errors.Is(err, errOutcomeUnknown)
+			return nil, err
+		}
+		if !(inBatch && batch.journaled) {
+			id.Background = !holdsFocus(ctx)
+			nextReceipt, beginErr := c.op.manager.journal.begin(ctx, id)
+			if beginErr != nil {
+				return nil, beginErr
+			}
+			receipt = nextReceipt
 		}
 	}
 	if !bgAXHandled && (appKeys || c.targetOS() == "darwin" && foregroundInput(name, arguments)) {
@@ -1399,7 +1451,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if ht != nil {
 			endSelfInject = ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
 		}
-		pressRes, pressHandled, pressErr := c.tryMacBackgroundAXPress(ctx, arguments)
+		pressRes, pressHandled, pressHint, pressErr := c.tryMacBackgroundAXPress(ctx, arguments)
 		if endSelfInject != nil {
 			endSelfInject()
 		}
@@ -1410,6 +1462,8 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if pressHandled {
 			result = pressRes
 			bgAXHandled = true
+		} else if pressHint != nil {
+			axFallbackHint = pressHint
 		}
 	}
 	if !bgAXHandled {
@@ -1590,66 +1644,6 @@ func isPermissionDeniedDriverReply(result json.RawMessage) bool {
 		}
 	}
 	return false
-}
-
-// cuaReadTools send no input.
-var cuaReadTools = map[string]bool{"list_windows": true, "get_window_state": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true, checkPermissionsTool: true, "report_blocker": true}
-
-// backgroundTools are the macOS inputs Cua delivers to the target app in the
-// background, without the front window or the clipboard. A double-click and
-// invoke_menu are excluded: double_click may fall back to foreground on Finder
-// rows, and invoke_menu may activate or retry in foreground when macOS disables
-// a menu item in the background.
-var backgroundTools = map[string]bool{"click": true, "right_click": true, "scroll": true}
-
-// needsFocus reports a call that must not run beside browser calls; see
-// focusGate. Only reads and a macOS background input to a known app other
-// than a Chromium browser run beside them. Keys and text may go to the
-// front app or through the clipboard, and a script or a batch may send
-// anything. Chrome is left out because its window may be a Playwright
-// browser's, whose page a background click would meet mid-action.
-func (c *cuaSession) needsFocus(ctx context.Context, name string, args json.RawMessage) bool {
-	switch {
-	case cuaReadTools[name]:
-		return false
-	case runtime.GOOS != "darwin" || !backgroundTools[name]:
-		return true
-	}
-	var arguments map[string]any
-	if json.Unmarshal(args, &arguments) != nil {
-		return true
-	}
-	if modifiers, _ := arguments["modifier"].([]any); len(modifiers) > 0 || foregroundInput(name, arguments) {
-		return true
-	}
-	if c.isWindowOtherSpace(arguments["window_id"]) {
-		// Windows open on another macOS Space refuse background input until
-		// their Space is brought active via focusApp.
-		return true
-	}
-	if name == "click" && arguments["x"] != nil && c.isWindowAXUnresolved(arguments["window_id"]) {
-		// On-screen windows with unresolved AX surfaces refuse background pixel
-		// clicks and may upgrade to foreground delivery in sendInputDetailed.
-		return true
-	}
-	pid, _ := arguments["pid"].(float64)
-	if token, ok := arguments["element_token"].(string); ok {
-		if name == "click" && (c.isMenuBarToken(token) || c.isOverlayEditableToken(token)) {
-			// Menu bar items and floating inline editors (such as Finder's
-			// ShrinkToFit Text Field) sit outside the window bounds and may
-			// upgrade to foreground delivery in sendInput.
-			return true
-		}
-		if key, _, found := c.op.reads.row(token); found {
-			if c.isWindowOtherSpace(float64(key.window)) {
-				return true
-			}
-			if pid == 0 {
-				pid = float64(key.pid)
-			}
-		}
-	}
-	return pid <= 0 || c.op.manager.chromiumProcess(ctx, int(pid))
 }
 
 // callWindowsOpenURL journals Windows open_url so it cannot run while an

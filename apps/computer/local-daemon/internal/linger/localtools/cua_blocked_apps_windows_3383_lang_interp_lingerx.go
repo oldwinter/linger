@@ -126,61 +126,7 @@ func containsCallIdent(low, name string) bool {
 }
 
 func analyzePosixPythonCode(code string) []*permission.Desktop {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
-		return nil
-	}
-	low := asciiLowerString(trimmed)
-	for _, mod := range []string{
-		"subprocess", "pty", "ctypes", "cffi", "win32process", "win32api", "win32com",
-		"importlib", "webbrowser", "__builtins__", "builtins",
-		"__dict__", "__getattribute__", "__subclasses__", "__globals__",
-		"attrgetter", "create_subprocess_shell", "create_subprocess_exec",
-	} {
-		if containsIdentWord(low, mod) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python process/dynamic execution module " + mod)}
-		}
-	}
-	if hasPythonDangerousFromImport(low) {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python from-import process execution primitive")}
-	}
-	for _, attr := range []string{
-		"os.system", "os.popen", "os.startfile", "os.spawn", "os.exec", "os.fork", "os.posix_spawn",
-		"posix.system", "posix.popen", "posix.spawn", "posix.exec", "posix.fork", "posix.posix_spawn",
-		"nt.system", "nt.popen", "nt.startfile", "nt.spawn", "nt.exec",
-		"sys.modules",
-	} {
-		if strings.Contains(low, attr) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python process execution primitive " + attr)}
-		}
-	}
-	if containsIdentWord(low, "os") || containsIdentWord(low, "posix") || containsIdentWord(low, "nt") {
-		for _, dotAttr := range []string{
-			".system", ".popen", ".startfile", ".posix_spawn", ".posix_spawnp", ".forkpty",
-			".execl", ".execle", ".execlp", ".execlpe", ".execv", ".execve", ".execvp", ".execvpe",
-			".spawnl", ".spawnle", ".spawnlp", ".spawnlpe", ".spawnv", ".spawnve", ".spawnvp", ".spawnvpe",
-		} {
-			if strings.Contains(low, dotAttr) {
-				return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python aliased os process primitive " + dotAttr)}
-			}
-		}
-	}
-	for _, fn := range []string{
-		"system", "popen", "startfile", "spawnl", "spawnle", "spawnlp", "spawnlpe",
-		"spawnv", "spawnve", "spawnvp", "spawnvpe", "execl", "execle", "execlp",
-		"execlpe", "execv", "execve", "execvp", "execvpe", "fork", "forkpty",
-		"posix_spawn", "posix_spawnp",
-	} {
-		if containsCallIdent(low, fn) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python process/dynamic execution call " + fn)}
-		}
-	}
-	for _, builtinFn := range []string{"eval", "exec", "__import__", "compile", "getattr", "globals", "locals", "vars"} {
-		if containsStandaloneCallIdent(low, builtinFn) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python dynamic builtin call " + builtinFn)}
-		}
-	}
-	return nil
+	return analyzePosixPythonCode3562(code)
 }
 
 func analyzePosixPythonArgs(args []string) []*permission.Desktop {
@@ -234,7 +180,7 @@ func analyzePosixPythonArgs(args []string) []*permission.Desktop {
 				}
 				lowMod := asciiLowerString(strings.TrimSpace(mod))
 				switch lowMod {
-				case "subprocess", "pty", "webbrowser", "code", "pdb", "cmd", "idlelib":
+				case "subprocess", "pty", "webbrowser", "code", "pdb", "cmd", "idlelib", "timeit":
 					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX python dangerous module execution"))
 				}
 				return out
@@ -250,7 +196,7 @@ func analyzePosixPythonArgs(args []string) []*permission.Desktop {
 }
 
 func analyzePosixNodeCode(code string) []*permission.Desktop {
-	return analyzePosixNodeCode3453(code)
+	return analyzePosixNodeCode3562(code)
 }
 
 func analyzePosixNodeArgs(args []string) []*permission.Desktop {
@@ -301,45 +247,7 @@ func analyzePosixNodeArgs(args []string) []*permission.Desktop {
 }
 
 func analyzePosixRubyCode(code string) []*permission.Desktop {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
-		return nil
-	}
-	low := asciiLowerString(trimmed)
-	if strings.ContainsRune(trimmed, '`') || strings.Contains(low, "%x") {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX ruby backtick/%x command execution")}
-	}
-	for _, marker := range []string{
-		"open3", "io.popen", "io.open", "io.sysopen", "pty", "fiddle", "win32ole", "const_get",
-		"kernel.method", "kernel.public_method", "kernel.open", "kernel.exec", "kernel.system",
-		"process.spawn", "process.exec", "process.fork",
-	} {
-		if strings.Contains(low, marker) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX ruby process/dynamic execution primitive")}
-		}
-	}
-	for _, ioRead := range []string{"io.read", "io.readlines", "io.foreach", "io.binread"} {
-		if rubyIOReadCallIsUnsafe(trimmed, low, ioRead) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX ruby piped/dynamic " + ioRead + " command execution")}
-		}
-	}
-	for _, callFn := range []string{"method", "public_method", "instance_method", "define_method"} {
-		if containsCallIdent(low, callFn) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX ruby dynamic method lookup " + callFn)}
-		}
-	}
-	for _, word := range []string{
-		"system", "exec", "spawn", "fork", "popen", "eval", "instance_eval",
-		"class_eval", "module_eval", "send", "public_send", "__send__", "open",
-	} {
-		if containsIdentWord(low, word) {
-			if word == "open" && !strings.ContainsAny(trimmed, `|\+#$`) && !strings.Contains(low, "kernel.open") && !strings.Contains(low, "io.open") {
-				continue
-			}
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX ruby process/dynamic execution " + word)}
-		}
-	}
-	return nil
+	return analyzePosixRubyCode3562(code)
 }
 
 func analyzePosixRubyArgs(args []string) []*permission.Desktop {
@@ -394,25 +302,7 @@ func analyzePosixRubyArgs(args []string) []*permission.Desktop {
 }
 
 func analyzePosixPHPCode(code string) []*permission.Desktop {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
-		return nil
-	}
-	low := asciiLowerString(trimmed)
-	if strings.ContainsRune(trimmed, '`') || hasPHPDynamicCallableInvocation(trimmed) {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX php dynamic/backtick command execution")}
-	}
-	for _, fn := range []string{
-		"system", "exec", "shell_exec", "passthru", "popen", "proc_open",
-		"pcntl_exec", "eval", "assert", "call_user_func", "call_user_func_array",
-		"forward_static_call", "forward_static_call_array", "reflectionfunction",
-		"fromcallable", "create_function", "preg_replace", "com", "dotnet",
-	} {
-		if containsCallIdent(low, fn) {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX php process/dynamic execution call " + fn)}
-		}
-	}
-	return nil
+	return analyzePosixPHPCode3562(code)
 }
 
 func analyzePosixPHPArgs(args []string) []*permission.Desktop {

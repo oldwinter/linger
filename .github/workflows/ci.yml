@@ -1176,9 +1176,9 @@ jobs:
           create table teamhub_test_sentinel(run_token text primary key);
           insert into teamhub_test_sentinel(run_token) values (:'run_token');
           SQL
-      - name: Verify fresh installs, v0.9.0 upgrade/rollback rehearsal, local plugin upgrades and channel sessions
+      - name: Verify fresh installs, v0.9.0 upgrade/rollback rehearsal, fork history, local plugin upgrades and channel sessions
         working-directory: apps/teamhub
-        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^(TestFreshPostgresMigration|TestStableV090UpgradeAndRollbackRehearsal|TestLocalPluginMigrationUpgrade|TestChannelPluginMigrationUpgrade|TestChannelSessionLifecycle)$'
+        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^(TestFreshPostgresMigration|TestStableV090UpgradeAndRollbackRehearsal|TestForkSchema869UpgradesToCurrentMigrations|TestForkReportSubjectsUpgradeRollback|TestLocalPluginMigrationUpgrade|TestChannelPluginMigrationUpgrade|TestChannelSessionLifecycle)$'
 
   # The daemon ships on Windows, and its Windows-only files build and run only
   # there. The same paths as check (computer-go) select it.
@@ -1248,11 +1248,12 @@ jobs:
       - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/process/sandbox ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
       - run: go test -trimpath -v ./internal/provider -run '^(TestWindowsAntigravityProbeUsesPrivateTempBase|TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders)$'
       - run: go test -trimpath -v ./internal/provider/native -run '^TestOwnedCommand'
+      - run: go test -trimpath -v ./internal/plugins -run '^(TestPackageExecutableNeedsExecuteBitsOnlyWhereTheHostHasThem|TestUnchangedDependenciesAreReadOnce)$'
       - name: Compile remaining non-executed Windows packages and tests
         run: |
           set -euo pipefail
           mapfile -t complement < <(
-            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/process/sandbox$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$|/internal/provider/native$)'
+            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/process/sandbox$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$|/internal/provider/native$|/internal/plugins$)'
           )
           if [ "${#complement[@]}" -gt 0 ]; then
             go test -trimpath -run '^$' "${complement[@]}"

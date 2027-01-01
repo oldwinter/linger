@@ -1,3 +1,5 @@
+@reference "../../app/globals.css";
+
 .meeting-document [data-spoken-now] {
   border-radius: 8px;
   background: var(--app-selected);
@@ -17,6 +19,12 @@
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.45;
+}
+
+@layer utilities {
+  .meeting-lead-overview {
+    @apply border-app-ink/50 bg-app-ink/5;
+  }
 }
 
 .meeting-lead-overview .read-only-blocknote-document,

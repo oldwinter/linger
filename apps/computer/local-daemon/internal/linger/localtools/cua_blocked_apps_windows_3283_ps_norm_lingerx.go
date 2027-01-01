@@ -80,6 +80,9 @@ func normalizePowerShellToken(tok string) string {
 // unquoted parameter-leading Unicode dashes (U+2013/U+2014/U+2015) to ASCII
 // equivalents while leaving dashes inside quoted strings untouched.
 func normalizePowerShellCommandText(raw string) string {
+	if strings.Contains(raw, "<#") {
+		raw = stripPowerShellBlockComments(raw)
+	}
 	if !hasNonASCIIByte(raw) {
 		return raw
 	}

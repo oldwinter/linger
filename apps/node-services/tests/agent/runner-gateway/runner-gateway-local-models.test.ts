@@ -234,6 +234,30 @@ describe("Runner Gateway plugin management", () => {
       ).toBe(false);
     },
   );
+  it.each([
+    { enabled: true, signIn: true },
+    { signIn: false },
+    { install: true },
+    { install: false },
+  ])(
+    "never sends %o to a Computer that does not report plugin setup",
+    async (request) => {
+      const { gateway, sent } = await connectWithPlugins();
+      await expect(
+        gateway.configurePlugin({
+          ...target,
+          pluginId: "demo",
+          fingerprint: "a".repeat(64),
+          ...request,
+        }),
+      ).rejects.toBeInstanceOf(LocalComputerCapabilityError);
+      expect(
+        sent.some(
+          (frame) => frame.type === "execute" && frame.kind === "local_plugin",
+        ),
+      ).toBe(false);
+    },
+  );
   it("does not reuse plugin support after a reconnect", async () => {
     const { connection, gateway, sent, accept } = await connectWithPlugins();
     connection.disconnect();
@@ -420,6 +444,7 @@ describe("Runner Gateway local models", () => {
     "runtime_catalog_diagnostic_codes",
     "runtime_diagnostics_pending",
     "local_plugins",
+    "local_plugin_setup",
     "mcp_diagnosis",
     "mcp_tools_baseline",
   ] as const;

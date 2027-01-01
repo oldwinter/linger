@@ -76,6 +76,8 @@ type Config struct {
 	LocalModelsUpdateChannel string
 	// UIFeatures holds rollout toggles parsed from LINGER_COMPUTER_UI_FEATURES.
 	UIFeatures UIFeatures
+	// UIAdvisorModel optionally names an explicit model for UI Advisor calls.
+	UIAdvisorModel string
 }
 
 // LocalModels is where the installer put the localmodels tool and its state.
@@ -436,6 +438,7 @@ func Load(path string, environment map[string]string) (Config, error) {
 		StandaloneGatewayOnly:               value.StandaloneGatewayOnly,
 		LocalModelsUpdateChannel:            localModelsUpdateChannel,
 		UIFeatures:                          UIFeaturesFromEnv(environment),
+		UIAdvisorModel:                      UIAdvisorModelFromEnv(environment),
 	}, nil
 }
 

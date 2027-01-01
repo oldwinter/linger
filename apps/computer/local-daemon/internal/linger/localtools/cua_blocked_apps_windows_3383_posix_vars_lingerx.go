@@ -7,15 +7,10 @@ import (
 )
 
 // isPosixStdinDevicePath reports whether raw names standard input (`-`,
-// `/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`, or `/proc/thread-self/fd/0`).
+// `/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`, or `/proc/thread-self/fd/0`),
+// after canonicalizing redundant slashes, `.`/`..`, and leading zeros.
 func isPosixStdinDevicePath(raw string) bool {
-	s := asciiLowerString(unwrapMatchingQuotes(strings.TrimSpace(raw)))
-	switch s {
-	case "-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/thread-self/fd/0":
-		return true
-	default:
-		return false
-	}
+	return isPosixStdinDevicePathCanonical(raw)
 }
 
 func hasPosixProcessSubArg(argv []string) bool {
@@ -39,7 +34,7 @@ func hasPosixInputFileRedir(argv []string) bool {
 // analyzePosixSourceOrProcSub fails closed when `source`/`.` or any shell/
 // script interpreter consumes a process substitution `<(...)`, stdin/FD device
 // path, or dynamic file path.
-func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut bool, hasHereDoc bool, hasHereStr bool) []*permission.Desktop {
+func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut bool, hasHereDoc bool, hasHereStr bool, hadInputRedir bool) []*permission.Desktop {
 	if len(argv) == 0 {
 		return nil
 	}
@@ -61,7 +56,7 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 	}
 
 	isExecConsumer := isWindowsPosixShellWrapper(head) ||
-		base == "dash" || base == "zsh" || base == "ash" || base == "ksh" || base == "mksh" ||
+		base == "dash" || base == "zsh" || base == "ash" || base == "ksh" || base == "mksh" || base == "rbash" ||
 		isPosixScriptInterpreter(head) ||
 		isWindowsCmdLauncher(head) ||
 		isWindowsPowerShellLauncher(head) ||
@@ -72,7 +67,7 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 	if hasHereDoc && isStdinExecutingCommand(argv) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX here-doc stdin execution"))
 	}
-	if hasPosixInputFileRedir(argv[1:]) && isStdinExecutingCommand(argv) {
+	if (hadInputRedir || hasPosixInputFileRedir(argv[1:])) && isStdinExecutingCommand(argv) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX redirected stdin execution"))
 	}
 	if !hasHereStr && isExecConsumer {
@@ -304,39 +299,7 @@ func extractPosixVarMutations(segArgv []string) (tainted []string, appends map[s
 // expansion syntax (`{a,b}`, `{1P,}`, `{a..z}`) outside `${...}` parameter
 // expansions.
 func tokenHasBraceExpansionSyntax(tok string) bool {
-	if !strings.ContainsRune(tok, '{') || !strings.ContainsRune(tok, '}') {
-		return false
-	}
-	for i := 0; i < len(tok); i++ {
-		if tok[i] != '{' {
-			continue
-		}
-		if i > 0 && tok[i-1] == '$' {
-			continue
-		}
-		depth := 1
-		hasCommaOrSeq := false
-		for j := i + 1; j < len(tok) && depth > 0; j++ {
-			switch tok[j] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 && hasCommaOrSeq {
-					return true
-				}
-			case ',':
-				if depth == 1 {
-					hasCommaOrSeq = true
-				}
-			case '.':
-				if depth == 1 && j+1 < len(tok) && tok[j+1] == '.' {
-					hasCommaOrSeq = true
-				}
-			}
-		}
-	}
-	return false
+	return tokenHasBraceExpansionSyntaxLinear(tok)
 }
 
 // decodePosixAnsiCQuoted decodes a POSIX ANSI-C $'...' literal starting at

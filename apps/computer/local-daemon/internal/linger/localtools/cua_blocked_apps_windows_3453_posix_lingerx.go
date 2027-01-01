@@ -29,40 +29,10 @@ func isPosixNumericFD(s string) bool {
 
 // isPosixNonZeroFDDevicePath reports whether raw names a non-zero POSIX file
 // descriptor device path (`/dev/fd/<n>`, `/proc/self/fd/<n>`,
-// `/proc/thread-self/fd/<n>`, or `/proc/<pid>/fd/<n>` with n > 0).
+// `/proc/thread-self/fd/<n>`, or `/proc/<pid>/fd/<n>` with n > 0), after
+// canonicalizing redundant slashes, `.`/`..`, and leading zeros.
 func isPosixNonZeroFDDevicePath(raw string) bool {
-	s := asciiLowerString(unwrapMatchingQuotes(strings.TrimSpace(raw)))
-	var fdPart string
-	switch {
-	case strings.HasPrefix(s, "/dev/fd/"):
-		fdPart = s[len("/dev/fd/"):]
-	case strings.HasPrefix(s, "/proc/self/fd/"):
-		fdPart = s[len("/proc/self/fd/"):]
-	case strings.HasPrefix(s, "/proc/thread-self/fd/"):
-		fdPart = s[len("/proc/thread-self/fd/"):]
-	case strings.HasPrefix(s, "/proc/"):
-		rest := s[len("/proc/"):]
-		pidEnd := strings.IndexByte(rest, '/')
-		if pidEnd <= 0 || !isPosixAllDigits(rest[:pidEnd]) {
-			return false
-		}
-		tail := rest[pidEnd:]
-		if !strings.HasPrefix(tail, "/fd/") {
-			return false
-		}
-		fdPart = tail[len("/fd/"):]
-	default:
-		return false
-	}
-	if !isPosixNumericFD(fdPart) {
-		return false
-	}
-	for i := 0; i < len(fdPart); i++ {
-		if fdPart[i] != '0' {
-			return true
-		}
-	}
-	return false
+	return isPosixNonZeroFDDevicePathCanonical(raw)
 }
 
 func isPosixAllDigits(s string) bool {
@@ -385,13 +355,17 @@ func skipPosixExtraWrapperPrefix(argv []string, idx int) (int, bool) {
 		}
 		return idx, true
 	default:
-		return idx, false
+		return skipPosix3562WrapperPrefix(argv, idx)
 	}
 }
 
 type posixVarControlInfo struct {
 	wasConditional bool
 	forLoopVars    []string
+	definedFunc    string
+	openedFuncBody bool
+	hadInputRedir  bool
+	hadFDTarget    bool
 }
 
 // stripPosixVarControlPrefixes strips shell control-flow keywords and builtin/
@@ -408,8 +382,34 @@ func stripPosixVarControlPrefixes(argv []string, flags []uint8) ([]string, []uin
 			idx++
 			continue
 		}
+		if !isPosixRedirTokenQuoted(flags, idx) {
+			if consumesNext, isInput, isRedir, inlineTarget := matchPosixRedirToken(tok); isRedir {
+				target := inlineTarget
+				idx++
+				if consumesNext && idx < len(argv) {
+					target = argv[idx]
+					idx++
+				}
+				if isInput && canonicalizePosixDevicePath(target) != "/dev/null" {
+					info.hadInputRedir = true
+				}
+				if isPosixFDOrStdinDevicePath(target) {
+					info.hadFDTarget = true
+				}
+				continue
+			}
+		}
 		if idx < len(flags) && flags[idx]&posixTokQuoted != 0 {
 			break
+		}
+		if fnName, nextIdx, openedBrace, ok := matchPosixFuncDefHeader(argv, idx); ok {
+			info.wasConditional = true
+			info.definedFunc = fnName
+			if openedBrace {
+				info.openedFuncBody = true
+			}
+			idx = nextIdx
+			continue
 		}
 		low := asciiLowerString(tok)
 		switch low {

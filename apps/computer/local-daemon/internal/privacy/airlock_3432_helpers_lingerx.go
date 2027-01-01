@@ -51,25 +51,28 @@ func hasASCIIDigitSIMD3432(s string) bool {
 // splitting on LF (\n), CRLF (\r\n), and bare CR (\r) while preserving the
 // SIMD IndexByte fast path when the input contains no CR bytes.
 func nextLineBreak3432(s string, start int, hasCR bool) (line string, nextStart int) {
+	relLF := strings.IndexByte(s[start:], '\n')
 	if !hasCR {
-		rel := strings.IndexByte(s[start:], '\n')
-		if rel < 0 {
+		if relLF < 0 {
 			return s[start:], len(s) + 1
 		}
-		return s[start : start+rel], start + rel + 1
+		return s[start : start+relLF], start + relLF + 1
 	}
-	relLF := strings.IndexByte(s[start:], '\n')
-	relCR := strings.IndexByte(s[start:], '\r')
-	if relLF < 0 && relCR < 0 {
-		return s[start:], len(s) + 1
+	searchEnd := len(s)
+	if relLF >= 0 {
+		searchEnd = start + relLF
 	}
-	if relCR >= 0 && (relLF < 0 || relCR < relLF) {
+	relCR := strings.IndexByte(s[start:searchEnd], '\r')
+	if relCR >= 0 {
 		end := start + relCR
 		next := end + 1
 		if next < len(s) && s[next] == '\n' {
 			next++
 		}
 		return s[start:end], next
+	}
+	if relLF < 0 {
+		return s[start:], len(s) + 1
 	}
 	end := start + relLF
 	return s[start:end], end + 1
@@ -380,6 +383,9 @@ func isBenignGluedSegment3432(seg string, nextByte byte) bool {
 	if seg == "" {
 		return true
 	}
+	if strings.IndexByte(seg, '/') >= 0 {
+		return !strings.ContainsAny(seg, "+=") && looksLikeBenignSlashToken(seg)
+	}
 	if isAllUpperMultiSegExplicitBinary3445(seg) {
 		return false
 	}
@@ -388,11 +394,12 @@ func isBenignGluedSegment3432(seg string, nextByte byte) bool {
 		isBenignCLIFlagToken3366(seg) || isSafeSnakeCaseCodeIdentifier3305(seg) ||
 		isUpperSnakeCaseIdentifier(seg) || isISO8601DateHourPrefix3432(seg) ||
 		(isLowercaseBenignPathSlug(seg) && !hasEdgeOrConsecutiveSlugSep(seg)) ||
+		isBenignLowerKebabBEMSlug3502(seg) ||
 		isBenignTrailingEqToken3386(seg, nextByte) || isBenignKeyValueToken3432(seg) ||
 		isBenignHyphenUnderscoreToken3432(seg) || isHyphenatedTitleCaseHeaderName3445(seg) {
 		return true
 	}
-	return !strings.ContainsAny(seg, "+=") && strings.IndexByte(seg, '/') >= 0 && looksLikeBenignSlashToken(seg)
+	return false
 }
 
 func probeTrimExcessEq3432(s string, tryCandidate func(string) bool) {

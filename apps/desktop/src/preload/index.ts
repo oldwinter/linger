@@ -503,6 +503,8 @@ const api: LingerDesktopApi = {
     },
   },
   plugins: {
+    marketplace: (computerId, request) =>
+      ipcRenderer.invoke(IPC.pluginMarketplace, computerId, request),
     importZip: (computerId) =>
       ipcRenderer.invoke(IPC.pluginImportZip, computerId),
   },
