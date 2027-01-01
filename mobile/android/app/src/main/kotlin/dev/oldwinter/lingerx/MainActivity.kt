@@ -2805,6 +2805,8 @@ private fun RenderRoomChatDestination(
             onOpenRunWatch = { runId -> viewModel.openRunWatch(roomId, runId) },
             returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
             chatActions = if (writable) viewModel.chatActions else null,
+            downloadSession = viewModel.attachmentDownloads.session.collectAsState().value
+                ?.takeIf { it.book.owner == state.identityKey() },
             onTearOff = { messageId, title, settings ->
                 viewModel.companion.saveCommute(title, settings, messageId = messageId) { ok ->
                     if (ok) viewModel.openPinnedCards()

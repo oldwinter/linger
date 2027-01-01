@@ -64,10 +64,15 @@ extension CoreScopeDTO {
 }
 
 extension LingerAppStore {
-    func invalidateWorkspace() {
-        workspaceEpoch &+= 1
+    func revokeAttachmentAccess() {
+        attachmentDownloads.reset()
         workspaceLease?.invalidate()
         workspaceLease = nil
+    }
+
+    func invalidateWorkspace() {
+        revokeAttachmentAccess()
+        workspaceEpoch &+= 1
         roomAttachmentOwners.removeAll()
         roomRefreshSequenceByRoom.removeAll()
         runPresentationSequenceByRunId.removeAll()

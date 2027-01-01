@@ -141,6 +141,11 @@
             android:foregroundServiceType="mediaPlayback" />
 
         <service
+            android:name=".core.AttachmentDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name=".ondevice.ModelDownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

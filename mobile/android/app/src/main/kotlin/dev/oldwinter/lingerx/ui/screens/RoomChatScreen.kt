@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.AdvancedAction
+import dev.oldwinter.lingerx.core.AttachmentDownloadSession
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
 import dev.oldwinter.lingerx.core.ContextGaugeMapper
@@ -133,7 +134,9 @@ import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
 import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
-import dev.oldwinter.lingerx.ui.components.MessageAttachments
+import dev.oldwinter.lingerx.ui.components.AttachmentCards
+import dev.oldwinter.lingerx.ui.components.AttachmentSourceLabel
+import dev.oldwinter.lingerx.ui.components.attachmentSource
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
 import dev.oldwinter.lingerx.ui.components.MobileEmptyChatStarters
 import dev.oldwinter.lingerx.ui.components.ModeMenuRow
@@ -245,6 +248,7 @@ fun RoomChatScreen(
     onOpenRunWatch: (runId: String) -> Unit = {},
     returnKeySends: Boolean = false,
     chatActions: ChatActionsController? = null,
+    downloadSession: AttachmentDownloadSession? = null,
     onDraftRoutine: ((String) -> Unit)? = null,
     onTearOff: ((String, String, dev.oldwinter.lingerx.core.CommuteSettings) -> Unit)? = null,
     rooms: List<RoomListItemDto> = emptyList(),
@@ -548,6 +552,14 @@ fun RoomChatScreen(
         )
     }
 
+    val switchComputer = {
+        onRefreshTargetComputers()
+        showTargetComputerSheet = true
+    }
+    val attachmentCards = AttachmentCards(
+        downloadSession, targetComputers, targetComputersLoaded, if (readOnly) null else switchComputer,
+        ::shareAttachment, chatActionsState.sharingAttachmentIds,
+    )
     val targetComputerProblem = remember(
         selectedTargetComputerId,
         targetComputers,
@@ -861,8 +873,7 @@ fun RoomChatScreen(
                                                     )
                                                 },
                                                 onOpenThread = onOpenThread,
-                                                onShareAttachment = { att -> shareAttachment(att) },
-                                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                                attachmentCards = attachmentCards,
                                                 onOpenMailCanvas = { mailController.open(it) },
                                                 onOpenHtmlPreview = { htmlPreviewTarget = it },
                                             )
@@ -898,8 +909,7 @@ fun RoomChatScreen(
                                                     )
                                                 },
                                                 onOpenThread = onOpenThread,
-                                                onShareAttachment = { att -> shareAttachment(att) },
-                                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                                attachmentCards = attachmentCards,
                                                 onOpenMailCanvas = { mailController.open(it) },
                                                 onOpenHtmlPreview = { htmlPreviewTarget = it },
                                             )
@@ -1019,7 +1029,12 @@ fun RoomChatScreen(
 
                 if (readOnly) return@Column
 
-                // Pending photo/file upload chips directly above the floating composer
+                if (roomUploads.isNotEmpty()) {
+                    AttachmentSourceLabel(
+                        attachmentSource(selectedTargetComputerId, targetComputers, targetComputerProblem),
+                        colors.inkMuted, switchComputer, Modifier.padding(horizontal = 12.dp),
+                    )
+                }
                 ComposerUploadChipRow(
                     uploads = roomUploads,
                     onCancelOrRemove = { localId -> chatActions?.cancelOrRemoveUpload(detail.roomId, localId) },
@@ -1072,10 +1087,7 @@ fun RoomChatScreen(
                 if (targetComputerProblem != null && !targetComputerNoticeDismissed) {
                     TargetComputerNoticeBanner(
                         problem = targetComputerProblem,
-                        onSwitchComputer = {
-                            onRefreshTargetComputers()
-                            showTargetComputerSheet = true
-                        },
+                        onSwitchComputer = switchComputer,
                         onKeepDraft = onDismissTargetComputerNotice,
                         onRetryComputer = onRetryTargetComputer,
                     )
@@ -1085,10 +1097,7 @@ fun RoomChatScreen(
                         selectedComputerId = selectedTargetComputerId,
                         computers = targetComputers,
                         problem = targetComputerProblem,
-                        onClick = {
-                            onRefreshTargetComputers()
-                            showTargetComputerSheet = true
-                        },
+                        onClick = switchComputer,
                     )
                 }
                 retractedNotice?.let { activeNotice ->
@@ -1823,8 +1832,7 @@ private fun OwnMessageBubble(
     onLongPress: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onOpenThread: (String) -> Unit,
-    onShareAttachment: (MessageAttachmentDto) -> Unit,
-    sharingAttachmentIds: Set<String>,
+    attachmentCards: AttachmentCards,
     onOpenMailCanvas: (String) -> Unit,
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
@@ -1870,8 +1878,7 @@ private fun OwnMessageBubble(
                     ),
                     mentions = mentions,
                     attachmentTile = bubbleInk.copy(alpha = 0.12f),
-                    onShareAttachment = onShareAttachment,
-                    sharingAttachmentIds = sharingAttachmentIds,
+                    attachmentCards = attachmentCards,
                     onOpenMailCanvas = onOpenMailCanvas,
                     onOpenHtmlPreview = onOpenHtmlPreview,
                 )
@@ -1917,8 +1924,7 @@ private fun PeerMessageRow(
     onLongPress: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onOpenThread: (String) -> Unit,
-    onShareAttachment: (MessageAttachmentDto) -> Unit,
-    sharingAttachmentIds: Set<String>,
+    attachmentCards: AttachmentCards,
     onOpenMailCanvas: (String) -> Unit,
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
@@ -1989,8 +1995,7 @@ private fun PeerMessageRow(
                     markdownStyle = TownMarkdownDefaults.peer(),
                     mentions = remember(message.segments) { messageMentions(message) },
                     attachmentTile = colors.muted,
-                    onShareAttachment = onShareAttachment,
-                    sharingAttachmentIds = sharingAttachmentIds,
+                    attachmentCards = attachmentCards,
                     onOpenMailCanvas = onOpenMailCanvas,
                     onOpenHtmlPreview = onOpenHtmlPreview,
                 )
@@ -2020,8 +2025,7 @@ private fun MessageBody(
     markdownStyle: TownMarkdownStyle,
     mentions: List<String>,
     attachmentTile: Color,
-    onShareAttachment: (MessageAttachmentDto) -> Unit,
-    sharingAttachmentIds: Set<String>,
+    attachmentCards: AttachmentCards,
     onOpenMailCanvas: (String) -> Unit,
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
@@ -2043,13 +2047,12 @@ private fun MessageBody(
             onOpenHtmlPreview = onOpenHtmlPreview,
         )
         if (regularAttachments.isNotEmpty()) {
-            MessageAttachments(
+            attachmentCards.Content(
                 attachments = regularAttachments,
+                target = message.targetComputerId,
                 ink = markdownStyle.ink,
                 muted = markdownStyle.muted,
                 tileBackground = attachmentTile,
-                onShareAttachment = onShareAttachment,
-                sharingAttachmentIds = sharingAttachmentIds,
             )
         }
     }

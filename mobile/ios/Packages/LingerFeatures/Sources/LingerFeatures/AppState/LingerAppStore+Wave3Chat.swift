@@ -433,7 +433,11 @@ extension LingerAppStore {
         }
 
         var loadError: String?
-        if loadFromServer && (workspace.scope == nil || canUseWorkspaceNetwork) {
+        // A cold offline workspace has a scoped cache but no Go API client.
+        // Load its SQLite messages before reading the in-memory room snapshot.
+        let offlineCache = workspace.scope != nil && core.workspaceVerified == false
+            && core.identity == nil && !core.online && core.phase == "reconnecting"
+        if loadFromServer && (workspace.scope == nil || canUseWorkspaceNetwork || offlineCache) {
             let response = await dispatchWorkspace(
                 type: "rooms.loadMessages",
                 payload: .object(["room_id": .string(roomId), "older": .bool(false)]),

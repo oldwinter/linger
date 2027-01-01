@@ -58,6 +58,12 @@ For the wire-protocol specification and migration record, see [docs/ARCHITECTURE
 
 ## Resumable attachment downloads
 
+Android and iOS show the execution computer separately from the shared TeamHub space where files sync. Switching computers changes where the agent runs. It does not move the files. If the selected computer is offline, use **Switch computer** or keep the draft and return later.
+
+On an attachment card, tap **Download**, then **Pause**, **Resume**, or **Cancel**. **Open** uses the verified private copy through Android FileProvider or the iOS share sheet. A new session checks the local cache on the first download request. Older messages without download metadata keep their existing preview and sharing controls.
+
+Transfers continue when you leave a Room. Android uses a data sync foreground service with one combined progress notification. iOS requests background time and asks the core to pause when that time expires. Notifications contain byte counts without filenames and disappear when transfers stop or workspace access ends. Device notification settings control visibility.
+
 CoreBridge accepts these workspace-scoped actions in a verified online session. Send the current `workspace_scope` and `workspace_generation` in the action envelope. Subscribe to `attachment.progress` before dispatch.
 
 | Action                                       | Payload                                                                                                                              | Result                                                                                          |

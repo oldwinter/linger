@@ -1811,6 +1811,12 @@ public struct RoomChatView: View {
         if !message.attachments.isEmpty, let workspace = store.attachmentOwner(roomId: roomId, message: message) {
             MessageAttachmentsView(
                 store: store, workspace: workspace, attachments: message.attachments,
+                target: message.targetComputerId,
+                onSwitch: {
+                    guard workspace === store.attachmentWorkspace else { return }
+                    Task { await store.refreshTargetComputers(workspace: workspace) }
+                    showTargetComputerPicker = true
+                },
                 ink: ink, muted: muted, tileBackground: background,
                 onOpenLightbox: { lightboxItem = $0 },
                 onShareAttachment: { attachment in
