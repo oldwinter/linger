@@ -106,6 +106,7 @@ import {
 import { checkWave6GitRceSkillsConfinementRatchet } from "./wave6-git-rce-skills-confinement-ratchet.mjs";
 import { checkWave6Post1846DshHubClitoolsRatchet } from "./wave6-post1846-dsh-hub-clitools-ratchet.mjs";
 import { checkWave6WebVoiceLogoutGlossaryRatchet } from "./wave6-web-voice-logout-glossary-ratchet.mjs";
+import { checkWave7StrictAirlockOffloadSsrfRatchet } from "./wave7-strict-airlock-offload-ssrf-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -1070,6 +1071,7 @@ export function runAllAntiRegressionRatchets(
     checkWave6Post1846DshHubClitoolsRatchet(repoRoot),
     checkWave6WebVoiceLogoutGlossaryRatchet(repoRoot, baseline),
     checkWave6GitRceSkillsConfinementRatchet(repoRoot),
+    checkWave7StrictAirlockOffloadSsrfRatchet(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations ?? []);
   const ratchetDownCandidates = checks.flatMap(
