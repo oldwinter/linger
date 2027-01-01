@@ -971,29 +971,33 @@ UPDATE capture_sessions SET staging_deleted_at=clock_timestamp()
 WHERE id=$1 AND staging_deleted_at IS NULL;
 
 -- name: ListUnfinishedVoiceWork :many
--- A Capture can owe several independent jobs. Expand all matching kinds
--- in one pass, skipping settled history before constructing the array.
+-- Each eligible job contributes a singleton array. Concatenating a NULL
+-- array adds nothing, so overlapping jobs survive and no match emits no row.
+WITH jobs AS (
+    SELECT id,status,quick_notes_state,
+        CASE WHEN voice_session_id IS NOT NULL THEN ARRAY['capture'] END AS capture,
+        CASE WHEN stop_requested_at IS NOT NULL THEN ARRAY['stop'] END AS stop,
+        CASE WHEN materialize_requested_at IS NOT NULL THEN ARRAY['materialize'] END AS materialize,
+        CASE WHEN transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running')
+             THEN ARRAY['transcript_recovery'] END AS recovery,
+        CASE WHEN transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL
+                  AND (document_version_id IS NOT NULL OR status='recovering')
+             THEN ARRAY['completion'] END AS completion,
+        CASE WHEN staging_deleted_at IS NULL AND voice_session_id IS NOT NULL
+             THEN ARRAY['staging_cleanup'] END AS cleanup
+    FROM capture_sessions
+)
 SELECT 'session'::text AS kind,id FROM voice_sessions WHERE status<>'closed'
 UNION ALL
-SELECT unnest(array_remove(ARRAY[
-    CASE WHEN voice_session_id IS NOT NULL AND status IN ('starting','recording','finalizing')
-         THEN 'capture' END,
-    CASE WHEN status='finalizing' AND stop_requested_at IS NOT NULL
-         THEN 'stop' END,
-    CASE WHEN status IN ('finalizing','recovering') AND materialize_requested_at IS NOT NULL
-         THEN 'materialize' END,
-    CASE WHEN status='recovering' AND transcript_recovered_at IS NULL
-              AND transcript_recovery_status IN ('pending','running')
-         THEN 'transcript_recovery' END,
-    CASE WHEN ((status='finalized' AND document_version_id IS NOT NULL)
-                OR (status='recovering' AND quick_notes_state IS NULL))
-              AND transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL
-         THEN 'completion' END,
-    CASE WHEN voice_session_id IS NOT NULL AND status IN ('finalized','failed') AND staging_deleted_at IS NULL
-         THEN 'staging_cleanup' END
-],NULL)) AS kind,id
-FROM capture_sessions
--- Terminal captures can only owe staging cleanup or document completion.
-WHERE staging_deleted_at IS NULL
-   OR (transcript_document_version_id IS NULL AND document_version_id IS NOT NULL AND voice_completion_failed_at IS NULL)
-   OR status NOT IN ('finalized','failed');
+SELECT unnest(CASE status
+    WHEN 'recovering' THEN materialize || recovery || CASE WHEN quick_notes_state IS NULL THEN completion END
+    WHEN 'finalizing' THEN capture || stop || materialize
+    WHEN 'finalized' THEN cleanup || completion
+    WHEN 'failed' THEN cleanup
+    WHEN 'starting' THEN capture
+    WHEN 'recording' THEN capture
+END) AS kind,id
+FROM jobs
+-- Skip settled terminal history before expanding job kinds.
+WHERE cleanup IS NOT NULL OR completion IS NOT NULL
+   OR (status<>'finalized' AND status<>'failed');
