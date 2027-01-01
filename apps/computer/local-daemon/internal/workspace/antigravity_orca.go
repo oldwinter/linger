@@ -405,6 +405,7 @@ func ResolveAntigravityOrcaExecutable(goos string, env map[string]string, allowH
 		isAbs:        isAbsoluteOrcaPath,
 		isExecutable: isOrcaExecutableFile,
 		lookPath:     exec.LookPath,
+		windowsHost:  runtime.GOOS == "windows",
 	}
 	return lookup.resolve(goos, env, allowHostFallback)
 }
@@ -413,6 +414,7 @@ type orcaExecutableLookup struct {
 	isAbs        func(goos, path string) bool
 	isExecutable func(path string) bool
 	lookPath     func(name string) (string, error)
+	windowsHost  bool
 }
 
 func (l orcaExecutableLookup) resolve(goos string, env map[string]string, allowHostFallback bool) string {
@@ -478,7 +480,7 @@ func (l orcaExecutableLookup) lookPathInEnv(goos, name, pathEnv string, allowPro
 			if l.isAbs(goos, candidate) && l.isExecutable(candidate) {
 				return filepath.Clean(candidate)
 			}
-			if (goos == "windows" || runtime.GOOS == "windows") && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			if (goos == "windows" || l.windowsHost) && !strings.HasSuffix(strings.ToLower(name), ".exe") {
 				exeCandidate := candidate + ".exe"
 				if l.isAbs(goos, exeCandidate) && l.isExecutable(exeCandidate) {
 					return filepath.Clean(exeCandidate)

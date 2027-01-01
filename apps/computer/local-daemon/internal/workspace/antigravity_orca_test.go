@@ -835,10 +835,16 @@ func TestOrcaExecutableCandidates(t *testing.T) {
 		noFallback             bool
 		wantLookup, processHit string
 		want                   string
+		wantProbes             []string
 	}{
 		{
 			name: "linux ignores screen reader", goos: "linux", searchPath: "/bin",
 			files: []string{"/bin/orca"}, wantLookup: "orca-ide",
+		},
+		{
+			name: "linux ignores exe suffix", goos: "linux", searchPath: "/bin",
+			files: []string{"/bin/orca-ide.exe"}, wantLookup: "orca-ide",
+			wantProbes: []string{"/bin/orca-ide"},
 		},
 		{
 			name: "linux first IDE on PATH", goos: "linux", searchPath: "/first:/second",
@@ -859,6 +865,11 @@ func TestOrcaExecutableCandidates(t *testing.T) {
 		{
 			name: "linux rechecks process executable", goos: "linux", searchPath: "/bin",
 			wantLookup: "orca-ide", processHit: "/missing/orca-ide",
+		},
+		{
+			name: "darwin ignores earlier exe", goos: "darwin", searchPath: "/bin:/next",
+			files: []string{"/bin/orca.exe", "/next/orca"}, want: "/next/orca",
+			wantProbes: []string{"/bin/orca", "/next/orca"},
 		},
 		{
 			name: "darwin PATH before bundles", goos: "darwin", searchPath: "/bin", home: "/home/test",
@@ -883,6 +894,7 @@ func TestOrcaExecutableCandidates(t *testing.T) {
 		{
 			name: "windows exe in first directory", goos: "windows", searchPath: `"C:/Orca Bin";D:/bin`,
 			files: []string{"D:/bin/orca", "C:/Orca Bin/orca.exe"}, want: "C:/Orca Bin/orca.exe",
+			wantProbes: []string{"C:/Orca Bin/orca", "C:/Orca Bin/orca.exe"},
 		},
 		{
 			name: "windows exact before exe", goos: "windows", searchPath: "C:/bin",
@@ -896,6 +908,7 @@ func TestOrcaExecutableCandidates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Model target paths in memory, independent of the host's volume syntax.
 			var lookedUp string
+			var probes []string
 			lookup := orcaExecutableLookup{
 				isAbs: func(goos, file string) bool {
 					if goos == "windows" {
@@ -904,7 +917,9 @@ func TestOrcaExecutableCandidates(t *testing.T) {
 					return path.IsAbs(filepath.ToSlash(file))
 				},
 				isExecutable: func(file string) bool {
-					return slices.Contains(tc.files, filepath.ToSlash(file))
+					file = filepath.ToSlash(file)
+					probes = append(probes, file)
+					return slices.Contains(tc.files, file)
 				},
 				lookPath: func(name string) (string, error) {
 					if lookedUp != "" {
@@ -923,6 +938,9 @@ func TestOrcaExecutableCandidates(t *testing.T) {
 			}
 			if lookedUp != tc.wantLookup {
 				t.Fatalf("process lookup %q, want %q", lookedUp, tc.wantLookup)
+			}
+			if tc.wantProbes != nil && !slices.Equal(probes, tc.wantProbes) {
+				t.Fatalf("executable probes %q, want %q", probes, tc.wantProbes)
 			}
 		})
 	}
