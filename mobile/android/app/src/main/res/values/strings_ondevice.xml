@@ -185,10 +185,17 @@
     <string name="ondevice_hw_tier_high_mem">High-memory ready</string>
     <string name="ondevice_hw_tier_standard">Balanced phone</string>
     <string name="ondevice_hw_tier_constrained">Compact tier</string>
+    <string name="ondevice_hw_tier_engine_needed">Engine needed</string>
+    <string name="ondevice_hw_tier_engine_unavailable">Engine unavailable</string>
     <string name="ondevice_hw_simple_line1_flagship">Flagship phone performance ready for smooth offline conversations and high-fidelity local reasoning.</string>
     <string name="ondevice_hw_simple_line1_high_mem">Strong phone memory ready for smooth everyday offline chats and local photo understanding.</string>
     <string name="ondevice_hw_simple_line1_standard">Ready for fast, compact offline models that run privately right on this phone.</string>
     <string name="ondevice_hw_simple_line1_constrained">Best suited for ultra-compact offline models to keep your phone cool and responsive.</string>
+    <string name="ondevice_hw_simple_line1_flagship_pending">This flagship phone can accelerate offline chats once the latest engine is installed.</string>
+    <string name="ondevice_hw_simple_line1_high_mem_pending">With the latest engine installed, this phone has enough memory for fast offline chats and photo analysis.</string>
+    <string name="ondevice_hw_simple_line1_standard_pending">This phone can run compact offline models faster once the latest engine is installed.</string>
+    <string name="ondevice_hw_simple_line1_constrained_pending">Once the latest engine is installed, choose a lightweight offline model to keep this phone responsive.</string>
+    <string name="ondevice_hw_simple_line1_engine_unavailable">This phone can still run compatible offline models without the acceleration engine.</string>
     <string name="ondevice_hw_simple_line2_storage">Works completely offline · %1$s free storage available.</string>
     <string name="ondevice_hw_simple_line2_thermal">Phone feels warm right now · Auto-pacing keeps replies steady.</string>
     <string name="ondevice_hw_simple_pack_cta">Enable Phone Acceleration Engine</string>

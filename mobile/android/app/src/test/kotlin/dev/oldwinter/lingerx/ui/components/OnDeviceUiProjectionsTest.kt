@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.components
 
+import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.INFER_PACK_BASE_PINNED_ENGINE_VERSION
 import dev.oldwinter.lingerx.core.INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION
 import dev.oldwinter.lingerx.core.InterfaceMode
@@ -32,6 +33,8 @@ import dev.oldwinter.lingerx.ondevice.OnDeviceSettingsConfig
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
 import dev.oldwinter.lingerx.ondevice.UfsReadSpeedTier
+import dev.oldwinter.lingerx.ui.theme.TownDarkColors
+import dev.oldwinter.lingerx.ui.theme.TownLightColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -81,6 +84,8 @@ class OnDeviceUiProjectionsTest {
             "ondevice_hw_tier_high_mem",
             "ondevice_hw_tier_standard",
             "ondevice_hw_tier_constrained",
+            "ondevice_hw_tier_engine_needed",
+            "ondevice_hw_tier_engine_unavailable",
             "ondevice_hw_simple_line1_flagship",
             "ondevice_hw_simple_line1_high_mem",
             "ondevice_hw_simple_line1_standard",
@@ -290,7 +295,7 @@ class OnDeviceUiProjectionsTest {
         }
 
         // Full 1:1 EN/zh-rCN key parity + 0 raw CJK in EN XML.
-        assertEquals("EN and zh-rCN strings_ondevice.xml keys must match 1:1", enStrings.keys, zhStrings.keys)
+        assertEquals("EN and zh-rCN keys must match in order", enStrings.keys.toList(), zhStrings.keys.toList())
         val cjkRegex = Regex("""[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]""")
         for ((k, v) in enStrings) {
             assertFalse("EN key '$k' must contain 0 raw CJK characters: $v", cjkRegex.containsMatchIn(v))
@@ -382,6 +387,90 @@ class OnDeviceUiProjectionsTest {
         assertFalse(fallbackProj.showInferPackCtaInSimple)
         assertTrue(fallbackProj.isaBadges.contains("Vulkan Safe"))
         assertTrue(fallbackProj.isaBadges.contains("HTP v81"))
+    }
+
+    @Test
+    fun dimensity9500AccelerationRequiresReadyEngine() {
+        val hardware = DeviceHardwareProfile(
+            totalRamBytes = gib(12), androidApiLevel = 35, supportsFastGgmlEngine = true,
+            isMediaTek = true, isDimensityFlagship = true, dimensityTier = "9500", vulkanSupported = true,
+        )
+        val missing = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        val ready = missing.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+        for (pack in listOf(
+            missing, missing.copy(phase = NativePackPhase.DOWNLOADING),
+            ready.copy(phase = NativePackPhase.DOWNLOADING), ready.copy(phase = NativePackPhase.REMOVING),
+            ready.copy(engineVersion = "0.2.0"),
+        )) {
+            val card = OnDeviceUiProjections.projectHardwareHealth(hardware, pack)
+            assertFalse(pack.phase.name, card.inferPackReady)
+            assertFalse(pack.phase.name, card.isDimensityParallelAccelActive)
+            for (colors in listOf(TownLightColors, TownDarkColors)) {
+                val summary = resolveHardwareHealthSummary(card, colors)
+                assertEquals(R.string.ondevice_hw_tier_engine_needed, summary.badgeRes)
+                assertEquals(R.string.ondevice_hw_simple_line1_flagship_pending, summary.line1Res)
+                assertEquals(colors.warn, summary.dotColor)
+            }
+        }
+        val card = OnDeviceUiProjections.projectHardwareHealth(hardware, ready)
+        assertTrue(card.inferPackReady)
+        assertTrue(card.isDimensityParallelAccelActive)
+        for (colors in listOf(TownLightColors, TownDarkColors)) {
+            val summary = resolveHardwareHealthSummary(card, colors)
+            assertEquals(R.string.ondevice_hw_tier_flagship, summary.badgeRes)
+            assertEquals(R.string.ondevice_hw_simple_line1_flagship, summary.line1Res)
+            assertEquals(colors.successDot, summary.dotColor)
+        }
+    }
+
+    @Test
+    fun hardwareTierCopyAndBadgeFollowPackReadiness() {
+        val hardware = DeviceHardwareProfile(androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val missing = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        val ready = missing.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.BUNDLED)
+        for (colors in listOf(TownLightColors, TownDarkColors)) {
+            fun checkTier(ramGb: Long, pendingLine: Int, installed: HardwareHealthSummary) {
+                val phone = hardware.copy(totalRamBytes = gib(ramGb))
+                fun summary(pack: NativePackUiState) =
+                    resolveHardwareHealthSummary(OnDeviceUiProjections.projectHardwareHealth(phone, pack), colors)
+                for (phase in NativePackPhase.entries) {
+                    if (phase == NativePackPhase.READY || phase == NativePackPhase.UNSUPPORTED_DEVICE) continue
+                    val pack = if (phase == NativePackPhase.REMOVING) ready.copy(phase = phase) else missing.copy(phase = phase)
+                    assertEquals(
+                        phase.name,
+                        HardwareHealthSummary(R.string.ondevice_hw_tier_engine_needed, pendingLine, colors.warn),
+                        summary(pack),
+                    )
+                }
+                assertEquals(installed, summary(ready))
+            }
+            checkTier(12, R.string.ondevice_hw_simple_line1_high_mem_pending, HardwareHealthSummary(
+                R.string.ondevice_hw_tier_high_mem, R.string.ondevice_hw_simple_line1_high_mem, colors.successDot,
+            ))
+            checkTier(8, R.string.ondevice_hw_simple_line1_standard_pending, HardwareHealthSummary(
+                R.string.ondevice_hw_tier_standard, R.string.ondevice_hw_simple_line1_standard, colors.infoDot,
+            ))
+            checkTier(4, R.string.ondevice_hw_simple_line1_constrained_pending, HardwareHealthSummary(
+                R.string.ondevice_hw_tier_constrained, R.string.ondevice_hw_simple_line1_constrained, colors.warn,
+            ))
+        }
+    }
+
+    @Test
+    fun unsupportedHardwareShowsNeitherReadyNorInstallAdvice() {
+        val hardware = DeviceHardwareProfile(totalRamBytes = gib(16), androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val missing = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        for ((phone, pack) in listOf(
+            hardware.copy(androidApiLevel = 28, supportsFastGgmlEngine = false) to missing,
+            hardware to missing.copy(phase = NativePackPhase.UNSUPPORTED_DEVICE),
+        )) {
+            val card = OnDeviceUiProjections.projectHardwareHealth(phone, pack)
+            val summary = resolveHardwareHealthSummary(card, TownLightColors)
+            assertEquals(R.string.ondevice_hw_tier_engine_unavailable, summary.badgeRes)
+            assertEquals(R.string.ondevice_hw_simple_line1_engine_unavailable, summary.line1Res)
+            assertEquals(TownLightColors.infoDot, summary.dotColor)
+            assertFalse(card.showInferPackCtaInSimple)
+        }
     }
 
     @Test

@@ -1212,7 +1212,8 @@ object OnDeviceUiProjections {
         val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
             (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
         val inferPackGuidance = projectInferPackGuidance(hardware, inferPack)
-        val inferPackReady = inferPack.isReady && !inferPackGuidance.needsUpgrade
+        val inferPackReady = inferPack.phase == NativePackPhase.READY &&
+            inferPackGuidance.status == InferPackUpgradeStatus.UP_TO_DATE
         val showSimpleCta = !apiBelowMin &&
             hardware.supportsFastGgmlEngine &&
             !inferPack.isReady &&
@@ -1233,7 +1234,7 @@ object OnDeviceUiProjections {
             activeBackend = activeBackend,
             engineFamily = engineFamily,
         )
-        val dimensityParallel = hardware.isMediaTek && !hardware.isQualcomm &&
+        val dimensityParallel = inferPackReady && hardware.isMediaTek && !hardware.isQualcomm &&
             ((hardware.vulkanSupported && !hardware.vulkanBlacklisted) || hardware.hasSme2 || hardware.hasI8mm || hardware.hasDotProd)
 
         return HardwareHealthProjection(

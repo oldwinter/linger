@@ -185,10 +185,17 @@
     <string name="ondevice_hw_tier_high_mem">大内存就绪</string>
     <string name="ondevice_hw_tier_standard">均衡机型</string>
     <string name="ondevice_hw_tier_constrained">轻量机型</string>
+    <string name="ondevice_hw_tier_engine_needed">待装加速引擎</string>
+    <string name="ondevice_hw_tier_engine_unavailable">加速引擎不可用</string>
     <string name="ondevice_hw_simple_line1_flagship">旗舰级手机算力已就绪，可流畅运行高保真离线对话与本机推理。</string>
     <string name="ondevice_hw_simple_line1_high_mem">本机内存充裕，可流畅运行日常离线对话与本机看图识字。</string>
     <string name="ondevice_hw_simple_line1_standard">适合运行轻快紧凑的端侧模型，全程在本机私密完成回复。</string>
     <string name="ondevice_hw_simple_line1_constrained">建议优先选用极速轻量离线模型，保持手机清凉流畅。</string>
+    <string name="ondevice_hw_simple_line1_flagship_pending">这台手机具备旗舰级算力，安装最新版加速引擎后即可加速离线对话。</string>
+    <string name="ondevice_hw_simple_line1_high_mem_pending">这台手机内存充裕，安装最新版加速引擎后可加速离线对话和本机看图识字。</string>
+    <string name="ondevice_hw_simple_line1_standard_pending">安装最新版加速引擎后，这台手机可以更快地运行小型离线模型。</string>
+    <string name="ondevice_hw_simple_line1_constrained_pending">安装最新版加速引擎后，建议优先选用轻量离线模型，让手机保持流畅。</string>
+    <string name="ondevice_hw_simple_line1_engine_unavailable">这台手机无需加速引擎也能运行兼容的离线模型。</string>
     <string name="ondevice_hw_simple_line2_storage">全程离线可用 · 当前剩余存储空间 %1$s。</string>
     <string name="ondevice_hw_simple_line2_thermal">机身略热 · 已自动平稳调速，保障持久对话体验。</string>
     <string name="ondevice_hw_simple_pack_cta">启用手机加速引擎</string>
