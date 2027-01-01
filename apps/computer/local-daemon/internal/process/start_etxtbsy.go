@@ -22,37 +22,53 @@ func etxtbsyBackoff(attempt int) time.Duration {
 }
 
 // StartWithETXTBSYRetry starts a new command from build until Unix stops
-// returning ETXTBSY. Each attempt is a fresh exec.Cmd, so a failed Start
+// returning ETXTBSY. Each attempt is a fresh exec.Cmd, so a failed start
 // closes its own pipes and start gate before the next build runs. build must
-// not reuse a command whose Start already failed.
+// not reuse a command whose start already failed. A failed attempt never
+// returns that command.
 func StartWithETXTBSYRetry(ctx context.Context, build func() (*exec.Cmd, error)) (*exec.Cmd, error) {
 	if build == nil {
 		return nil, errors.New("start owned command: nil builder")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	startCtx := ctx
+	if startCtx == nil {
+		startCtx = context.Background()
 	}
 	var last error
 	for attempt := 0; attempt <= etxtbsyRetries; attempt++ {
-		if attempt > 0 && !waitETXTBSYBackoff(ctx, attempt-1) {
-			return nil, last
+		if attempt > 0 && !waitETXTBSYBackoff(startCtx, attempt-1) {
+			return nil, joinETXTBSYCancel(startCtx, last)
 		}
-		if err := ctx.Err(); err != nil {
-			if last != nil {
-				return nil, last
-			}
-			return nil, err
+		if err := startCtx.Err(); err != nil {
+			return nil, joinETXTBSYCancel(startCtx, last)
 		}
 		cmd, err := build()
 		if err != nil {
 			return nil, err
 		}
-		if err = Start(cmd); err == nil || !isETXTBSY(err) {
-			return cmd, err
+		if cmd == nil {
+			return nil, errors.New("start owned command: nil command")
+		}
+		err = start(startCtx, cmd, runOptions{})
+		if err == nil {
+			return cmd, nil
+		}
+		if !isETXTBSY(err) {
+			return nil, err
 		}
 		last = err
 	}
 	return nil, last
+}
+
+func joinETXTBSYCancel(ctx context.Context, last error) error {
+	if ctx == nil || ctx.Err() == nil {
+		return last
+	}
+	if last == nil {
+		return ctx.Err()
+	}
+	return errors.Join(ctx.Err(), last)
 }
 
 func waitETXTBSYBackoff(ctx context.Context, attempt int) bool {
