@@ -449,14 +449,35 @@ final class EdgeOfflineStreamGuardTests: XCTestCase {
         let cancelCountWhileStarting = await stub.recordedCancelCount()
         XCTAssertEqual(cancelCountWhileStarting, 0)
 
-        // Start Stream B -> accepted immediately as ios_stream_1.
-        await controller.startStream(question: "Prompt B")
+        // Start Stream B while Stream A's RPC is still held: serialized dispatch must queue B
+        // until A completes and cancels id_A strictly before B enters Go.
+        let taskB = Task { @MainActor in
+            await controller.startStream(question: "Prompt B")
+        }
+        while controller.state.status != .starting || controller.state.question != "Prompt B" {
+            await Task.yield()
+        }
+        XCTAssertEqual(controller.state.status, .starting)
+        let dispatchesWhileAHeld = await stub.recordedDispatches()
+        XCTAssertEqual(dispatchesWhileAHeld, ["edge.streamOfflineEmergency"])
+
+        // Release delayed Stream A response -> must cancel ONLY id_A before B starts.
+        await stub.releaseHeldStart(streamId: "id_A", scope: "ws_1", generation: 2)
+        await taskA.value
+        await taskB.value
+
         XCTAssertEqual(controller.state.status, .streaming)
         XCTAssertEqual(controller.state.streamId, "ios_stream_1")
 
-        // Release delayed Stream A response -> must cancel ONLY id_A, leaving Stream B untouched.
-        await stub.releaseHeldStart(streamId: "id_A", scope: "ws_1", generation: 2)
-        await taskA.value
+        let dispatchesAfterBoth = await stub.recordedDispatches()
+        XCTAssertEqual(
+            dispatchesAfterBoth,
+            [
+                "edge.streamOfflineEmergency",
+                "edge.cancelOfflineEmergencyStream",
+                "edge.streamOfflineEmergency",
+            ]
+        )
 
         let cancelCountAfterRelease = await stub.recordedCancelCount()
         let cancelPayloads = await stub.recordedCancelPayloads()
@@ -473,6 +494,139 @@ final class EdgeOfflineStreamGuardTests: XCTestCase {
         )
         XCTAssertEqual(controller.state.status, .streaming)
         XCTAssertEqual(controller.state.text, "Stream B alive.")
+    }
+
+    @MainActor
+    func testConcurrentStartStreamQueuedBehindInFlightSkipsSupersededMiddleCall() async throws {
+        let stub = EdgeStreamStubBridge()
+        await stub.holdStart(forQuestion: "Prompt 1")
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_1", generation: 2))
+        let leaseBox = EdgeStreamLeaseBox(lease: lease, epoch: 1)
+
+        let controller = EdgeOfflineStreamController(
+            bridge: stub,
+            workspaceProvider: { leaseBox.lease },
+            epochProvider: { leaseBox.epoch },
+            isDemoMode: { false }
+        )
+
+        let task1 = Task { @MainActor in
+            await controller.startStream(question: "Prompt 1")
+        }
+        await stub.waitUntilStartHeld()
+
+        // Launch Prompt 2 (superseded) and Prompt 3 (winner) deterministically while Prompt 1 holds the gate.
+        let task2 = Task { @MainActor in
+            await controller.startStream(question: "Prompt 2")
+        }
+        while controller.state.question != "Prompt 2" {
+            await Task.yield()
+        }
+        let task3 = Task { @MainActor in
+            await controller.startStream(question: "Prompt 3")
+        }
+        while controller.state.question != "Prompt 3" {
+            await Task.yield()
+        }
+
+        await stub.releaseHeldStart(streamId: "id_1", scope: "ws_1", generation: 2)
+        await task1.value
+        await task2.value
+        await task3.value
+
+        // Prompt 2 MUST skip Go completely; only Prompt 1 (canceled) and Prompt 3 (winner) hit Go.
+        let dispatches = await stub.recordedDispatches()
+        XCTAssertEqual(
+            dispatches,
+            [
+                "edge.streamOfflineEmergency",
+                "edge.cancelOfflineEmergencyStream",
+                "edge.streamOfflineEmergency",
+            ]
+        )
+        XCTAssertEqual(controller.state.status, .streaming)
+        XCTAssertEqual(controller.state.question, "Prompt 3")
+        XCTAssertEqual(controller.state.streamId, "ios_stream_1")
+    }
+
+    func testBoundedAccumulatedTextCapPreservesUnicodeScalars() {
+        var st = EdgeOfflineStreamGuard.beginStart(
+            current: EdgeOfflineStreamState(),
+            question: "Bounded output",
+            sourceHint: "memory",
+            workspaceScope: "ws_cap",
+            workspaceGeneration: 5,
+            workspaceEpoch: 1,
+            isDemoMode: false
+        ).state
+        st = EdgeOfflineStreamGuard.acceptStart(
+            current: st,
+            start: EdgeStreamStartDTO(
+                streamId: "s_cap_text",
+                accepted: true,
+                workspaceScope: "ws_cap",
+                workspaceGeneration: 5
+            )
+        ).state
+
+        let targetBeforeEmoji = EdgeOfflineStreamGuard.maxAccumulatedTextBytes - 2
+        var seq: UInt64 = 1
+        while st.text.utf8.count < targetBeforeEmoji {
+            let need = min(EdgeOfflineStreamGuard.maxDeltaBytes, targetBeforeEmoji - st.text.utf8.count)
+            st = EdgeOfflineStreamGuard.applyEvent(
+                current: st,
+                event: makeDelta(
+                    streamId: "s_cap_text",
+                    seq: seq,
+                    delta: String(repeating: "A", count: need),
+                    scope: "ws_cap",
+                    gen: 5
+                ),
+                currentScope: "ws_cap",
+                currentGeneration: 5,
+                currentEpoch: 1,
+                isDemoMode: false
+            )
+            seq += 1
+        }
+        XCTAssertEqual(st.text.utf8.count, targetBeforeEmoji)
+        XCTAssertFalse(st.textTruncated)
+
+        st = EdgeOfflineStreamGuard.applyEvent(
+            current: st,
+            event: makeDelta(
+                streamId: "s_cap_text",
+                seq: seq,
+                delta: "\u{1F680}tail",
+                scope: "ws_cap",
+                gen: 5
+            ),
+            currentScope: "ws_cap",
+            currentGeneration: 5,
+            currentEpoch: 1,
+            isDemoMode: false
+        )
+        seq += 1
+        XCTAssertTrue(st.textTruncated)
+        XCTAssertEqual(st.text.utf8.count, targetBeforeEmoji)
+
+        st = EdgeOfflineStreamGuard.applyEvent(
+            current: st,
+            event: makeDelta(
+                streamId: "s_cap_text",
+                seq: seq,
+                delta: "Z\u{1F680}",
+                scope: "ws_cap",
+                gen: 5
+            ),
+            currentScope: "ws_cap",
+            currentGeneration: 5,
+            currentEpoch: 1,
+            isDemoMode: false
+        )
+        XCTAssertLessThanOrEqual(st.text.utf8.count, EdgeOfflineStreamGuard.maxAccumulatedTextBytes)
+        XCTAssertEqual(st.text.utf8.count, targetBeforeEmoji + 1)
+        XCTAssertTrue(st.text.hasSuffix("AZ"))
     }
 
     func testPreAckBufferEnforces256KiBByteBudgetAndUTF8SafeFieldCaps() {
