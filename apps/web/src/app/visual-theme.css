@@ -41,9 +41,6 @@
     0 0 0 1px #1a191a0d, 0 8px 32px #00000014, 0 2px 8px -4px #0000000a;
   --town-shadow-button:
     0 1px 3px rgba(0, 0, 0, 0.1), 0 1px 2px -1px rgba(0, 0, 0, 0.1);
-}
-
-:root {
   --app-canvas: hsl(var(--town-background));
   --app-surface: hsl(var(--town-card));
   --app-surface-soft: hsl(var(--town-muted));
@@ -252,6 +249,18 @@
     transparent 62%,
     hsl(var(--town-card) / 0.12) 100%
   );
+  /* Subtle Raycast-grade Live Atmosphere micro-glow (100% offline solar phases). */
+  --app-atmosphere-glow: none;
+  --app-atmosphere-preview: none;
+  --app-atmosphere-rim: transparent;
+  --app-atmosphere-dot: hsl(var(--town-muted-foreground) / 0.45);
+  --atmo-a: 130 172 216;
+  --atmo-b: 164 198 224;
+  --atmo-alpha-a: 0.145;
+  --atmo-alpha-b: 0.1;
+  --atmo-rim-alpha: 0.22;
+  --atmo-preview-alpha-a: 0.28;
+  --atmo-preview-alpha-b: 0.2;
 }
 
 /* Town Dark uses the 5-level Matte Graphite ladder synced with native clients:
@@ -346,12 +355,10 @@
   --app-status-success-border: hsl(var(--town-success) / 0.35);
   --app-status-danger-surface: hsl(var(--town-destructive) / 0.14);
   --app-status-danger-border: hsl(var(--town-destructive) / 0.35);
-  --app-status-danger-text: hsl(0 100% 76%);
   --app-card-info-surface: hsl(var(--town-info) / 0.12);
   --app-card-info-border: hsl(var(--town-info) / 0.35);
   --app-card-feedback-surface: hsl(var(--town-destructive) / 0.12);
   --app-card-feedback-border: hsl(var(--town-destructive) / 0.35);
-  --app-mention-surface: hsl(var(--town-info) / 0.12);
   --app-mention-hover: hsl(var(--town-info) / 0.18);
   --composer-action-hover: hsl(var(--town-foreground) / 0.12);
   --composer-attachment-pdf-surface: color-mix(
@@ -442,6 +449,11 @@
     hsl(var(--town-background) / 0.18) 0%,
     hsl(var(--town-card) / 0.48) 100%
   );
+  --atmo-alpha-a: 0.13;
+  --atmo-alpha-b: 0.09;
+  --atmo-rim-alpha: 0.24;
+  --atmo-preview-alpha-a: 0.3;
+  --atmo-preview-alpha-b: 0.22;
 }
 
 /* Pure Black (OLED) surface overrides layered on top of Town Dark. */
@@ -501,29 +513,6 @@
   );
 }
 
-/* Subtle Raycast-grade Live Atmosphere micro-glow (100% offline solar phases). */
-:root {
-  --app-atmosphere-glow: none;
-  --app-atmosphere-preview: none;
-  --app-atmosphere-rim: transparent;
-  --app-atmosphere-dot: hsl(var(--town-muted-foreground) / 0.45);
-  --atmo-a: 130 172 216;
-  --atmo-b: 164 198 224;
-  --atmo-alpha-a: 0.145;
-  --atmo-alpha-b: 0.1;
-  --atmo-rim-alpha: 0.22;
-  --atmo-preview-alpha-a: 0.28;
-  --atmo-preview-alpha-b: 0.2;
-}
-
-:root[data-theme="dark"] {
-  --atmo-alpha-a: 0.13;
-  --atmo-alpha-b: 0.09;
-  --atmo-rim-alpha: 0.24;
-  --atmo-preview-alpha-a: 0.3;
-  --atmo-preview-alpha-b: 0.22;
-}
-
 :root[data-atmosphere="on"] {
   --app-atmosphere-glow:
     radial-gradient(
@@ -577,13 +566,6 @@
   --atmo-a: 96 122 178;
   --atmo-b: 74 92 144;
   --app-atmosphere-dot: #6e86b8;
-}
-
-:root[data-theme="dark"][data-theme-variant="black"] {
-  --app-atmosphere-glow: none;
-  --app-atmosphere-preview: none;
-  --app-atmosphere-rim: transparent;
-  --app-atmosphere-dot: transparent;
 }
 
 /* Full-window sky micro-glow layered above docked shell chrome (.app-navigation

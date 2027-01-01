@@ -113,7 +113,7 @@ Used deterministically for rounded-square agent/room avatars, document glyphs, w
 - **Web / Desktop Sans**: `Geist Variable`, OS Han fallback (`PingFang SC`, `Noto Sans SC Variable` when `data-han-font="sc"`), `ui-sans-serif`, `system-ui`, `-apple-system`, `sans-serif`.
 - **Web Editorial Display Slab** (auth hero & special editorial headings only): `Roboto Slab Variable`, `Georgia`, OS Han sans fallback (never Songti next to sans UI).
 - **Monospace**: `JetBrains Mono`, `SF Mono`, `Menlo`, `ui-monospace`, `Consolas`, `monospace`.
-- **Mobile Native (Android Compose)**: Geist Variable / OS native sans (`Roboto` + `Noto Sans CJK` on Android, `SF Pro` + `PingFang SC` on future iOS) and `FontFamily.Monospace` exclusively for code, terminal output, commands, diffs, work-item numbers (`#12`), and URLs/paths. **Never** use monospace for prose timestamps (`Jan 15`) where fixed-width spaces look awkwardly stretched.
+- **Mobile Native (Android Compose & iOS SwiftUI)**: Geist Variable / OS native sans (`Roboto` + `Noto Sans CJK` on Android, `SF Pro` + `PingFang SC` on iOS) and `FontFamily.Monospace` exclusively for code, terminal output, commands, diffs, work-item numbers (`#12`), and URLs/paths. **Never** use monospace for prose timestamps (`Jan 15`) where fixed-width spaces look awkwardly stretched.
 
 ### 3.2 Weight Restraint
 
@@ -178,7 +178,7 @@ Every interactive control on Mobile maintains a **`>= 44×44` DIP** accessible h
 
 ### 5.3 Segmented Controls & Underline Tabs
 
-- **`SegmentedControl`** — Use a muted track with 3px padding and a rounded thumb. Use the card surface on Web. On Android the active thumb uses `#FFFFFF` in Light and `#292C34` in Dark. Keep the label in primary ink.
+- **`SegmentedControl`** — Use a muted track with 3px padding and a rounded thumb. Use the card surface on Web. On Android the active thumb uses `#FFFFFF` in Light and `#282C35` in Dark. Keep the label in primary ink.
 - **`AppearanceQuickCard`**: Theme and Language inline segmented tracks share an **identical fixed width** with equal-width segments so stacked settings rows align vertically down their left and right edges.
 - **`FilterPillBar` / `CompactFilterPillBar`** (underline tabs): Mirrors `apps/web/src/components/ui/underline-tabs.tsx`. `1px` bottom hairline divider, muted inactive labels, primary ink active label (`FontWeight(600)`), crisp `2px` coral underline in Dark and ink underline in Light.
 
@@ -210,7 +210,7 @@ Every interactive control on Mobile maintains a **`>= 44×44` DIP** accessible h
 - **Acoustic Medallion**: Three whisper-fine warm concentric rings (`1px` hairline strokes) framing a sculpted primary-ink central orb (`56px` base diameter) that houses live vertical hairline waveform bars — echoing the Web composer's circular dark voice mark — with a subtle semantic outer ring (`Success` when agent speaks, `Danger` when muted, `Warning` when policy-blocked).
 - **Waveform Strip**: 19–21 fine `2px` vertical acoustic lines mirroring `apps/web/src/features/rooms/chat/voice-mode/voice-mode.module.css` (warm ink for user speech, botanical `Lake` `#3D7D63`/`#7FC9A9` for agent speech).
 - **Call Control Dock** (mirrors Web Voice Island `--app-voice-island` / `--app-voice-end`):
-  - `Mute` and `Speaker`: Calm soft neutral circular buttons (`56×56`, warm `#F0F0EA` / `#1E2026`, `1px` border). Active state uses restrained primary ink ring/fill — never loud blue.
+  - `Mute` and `Speaker`: Calm soft neutral circular buttons (`56×56`, warm `#F0F0EA` / `#1F2229`, `1px` border). Active state uses restrained primary ink ring/fill — never loud blue.
   - `End Call`: Solid crimson `#D42734` circle with crisp `#FFFFFF` hang-up icon — unmistakable telephony hierarchy.
 
 ### 5.8 Terminals & Quick Keys
@@ -242,7 +242,7 @@ Every interactive control on Mobile maintains a **`>= 44×44` DIP** accessible h
 7. **No Colored Outer Glow Shadows**: Shadows remain faint, warm-neutral, and ground-hugging (`alpha <= 0.10` in Light).
 8. **No Monospace Dates or Shouting `700` Bold Everywhere**: Reserve monospace strictly for code, terminal output, IDs, and paths; cap ordinary UI headings at `FontWeight(600)`.
 9. **No Misaligned Stacked Segmented Controls**: Sibling inline controls (`Theme`, `Language`) must share identical widths and right/left edges.
-10. **No Hardcoded Color Literals Outside Theme**: In `mobile/android/`, every color belongs in `TownTheme.kt`; in `mobile/ios/Packages/`, every color belongs in `TownTheme.swift` (`TownColors` / `TownNaturePalette`), with zero system `.teal` leaks or overlapping circle stacks in `BotsView.swift`.
+10. **No Hardcoded Color Literals Outside Theme**: In `mobile/android/`, every color belongs in `TownTheme.kt`; in `mobile/ios/Packages/`, structural surfaces and actions bridge to `TownTheme.swift` (`TownColors` / `TownNaturePalette` — including `RoomChatView` own bubbles and `HubComponents` structural `hub*` roles, leaving only test-pinned dark system status accents), with zero `.teal` leaks or overlapping circle stacks in `BotsView.swift`.
 
 ---
 

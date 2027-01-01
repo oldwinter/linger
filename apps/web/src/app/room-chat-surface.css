@@ -1824,16 +1824,32 @@
 .card-surface .card-primary {
   padding-inline: 18px;
   background: var(--chat-card-primary-bg);
-  color: var(--chat-card-primary-fg);
-  box-shadow: var(--chat-card-primary-shadow);
+  color: var(--app-action-foreground);
+  box-shadow:
+    0 1px 2px rgba(23, 23, 21, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .card-surface .card-primary:hover:not(:disabled) {
-  background: var(--chat-card-primary-hover-bg);
+  background: linear-gradient(180deg, #353531 0%, #1f1f1d 100%);
 }
 
 .card-surface .card-primary:active:not(:disabled) {
-  background: var(--chat-card-primary-active-bg);
+  background: #111110;
+}
+
+:root[data-theme="dark"] .card-surface .card-primary {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+:root[data-theme="dark"] .card-surface .card-primary:hover:not(:disabled) {
+  background: var(--app-action-hover);
+}
+
+:root[data-theme="dark"] .card-surface .card-primary:active:not(:disabled) {
+  background: var(--app-action-active);
 }
 
 .card-surface .card-primary:disabled:not([aria-busy]) {
@@ -3453,8 +3469,15 @@ button.question-choice:focus-visible {
 
 .room-message-card[data-current-actor="true"] .room-message-bubble {
   --room-bubble-background: var(--chat-own-bubble-bg);
+  --chat-own-bubble-code-bg: hsl(var(--town-foreground) / 0.08);
   margin-left: auto;
   color: var(--chat-own-bubble-text);
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble {
+  --chat-own-bubble-code-bg: hsl(0 0% 100% / 0.12);
 }
 
 .room-message-card[data-current-actor="true"]

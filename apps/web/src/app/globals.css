@@ -43,15 +43,6 @@
   --chat-card-button-gap: 8px;
   --chat-card-button-radius: var(--app-pill-radius);
   --chat-card-primary-bg: linear-gradient(180deg, #292926 0%, #161614 100%);
-  --chat-card-primary-hover-bg: linear-gradient(
-    180deg,
-    #353531 0%,
-    #1f1f1d 100%
-  );
-  --chat-card-primary-active-bg: #111110;
-  --chat-card-primary-fg: var(--app-action-foreground);
-  --chat-card-primary-shadow:
-    0 1px 2px rgba(23, 23, 21, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   --chat-card-button: light-dark(#ffffff, #ffffff14);
   --chat-card-button-shadow:
     0 0 0 1px rgba(23, 23, 21, 0.1), 0 1px 2px rgba(23, 23, 21, 0.04);
@@ -74,24 +65,6 @@
 
   --chat-card-ease-state: cubic-bezier(0.4, 0, 0.2, 1);
   --chat-card-ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-:root[data-theme="dark"] {
-  --chat-card-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 16px rgba(0, 0, 0, 0.36);
-  --chat-card-primary-bg: var(--app-action);
-  --chat-card-primary-hover-bg: var(--app-action-hover);
-  --chat-card-primary-active-bg: var(--app-action-active);
-  --chat-card-primary-fg: var(--app-action-foreground);
-  --chat-card-primary-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.35);
-  --chat-card-button-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.25);
-  --chat-card-tile-brand-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.12), 0 2px 6px rgba(0, 0, 0, 0.28);
-  --chat-card-receipt-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09);
-  --chat-card-receipt-hover-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
-  --chat-card-account-pill-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11);
 }
 
 /* Keep these utilities variable-backed so a card can set its own type scale. */
@@ -282,7 +255,6 @@
   --app-header-font: var(--app-font-sans);
   --app-tracking-body: -0.006em;
   --app-body-line-height: 1.5;
-  --app-prose-line-height: 1.5;
   --app-control-radius: 6px;
   --app-control-radius-large: 8px;
   --app-button-radius-large: 8px;
@@ -306,7 +278,6 @@
   --chat-bubble-bg: hsl(var(--town-muted) / 0.7);
   --chat-own-bubble-bg: #efeee8;
   --chat-own-bubble-text: var(--app-ink);
-  --chat-own-bubble-code-bg: hsl(var(--town-foreground) / 0.08);
   /* An Agent reply's bubble: a lighter tint than the person's own. */
   --chat-agent-bubble-bg: hsl(var(--town-muted) / 0.7);
   --chat-quote-bg: hsl(var(--town-muted) / 0.4);
@@ -387,7 +358,6 @@
     "Roboto Slab Variable", Georgia, var(--app-font-han), sans-serif;
   --app-tracking-body: 0;
   --app-body-line-height: 1.62;
-  --app-prose-line-height: 1.62;
 }
 
 * {
@@ -2181,12 +2151,18 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
   --chat-bubble-bg: hsl(var(--town-popover));
   --chat-agent-bubble-bg: hsl(var(--town-muted));
   --chat-own-bubble-bg: #272a32;
-  --chat-own-bubble-text: hsl(var(--town-foreground));
-  --chat-own-bubble-code-bg: hsl(0 0% 100% / 0.12);
   --chat-quote-bg: hsl(var(--town-muted) / 0.7);
   --chat-card-bg: hsl(var(--town-popover));
   --chat-card-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 3%), 0 4px 14px rgb(0 0 0 / 20%);
+    0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 16px rgba(0, 0, 0, 0.36);
+  --chat-card-primary-bg: var(--app-action);
+  --chat-card-button-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.25);
+  --chat-card-tile-brand-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.12), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --chat-card-receipt-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --chat-card-receipt-hover-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
+  --chat-card-account-pill-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11);
 }
 
 :root[data-theme="dark"] .room-avatar-empty {

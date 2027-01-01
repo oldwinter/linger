@@ -8,12 +8,12 @@ extension TownColors {
     var hubAttention: Color { isDark ? .orange : Color(sRGBHex: 0xAD4600) }
     var hubProgress: Color { isDark ? .yellow : Color(sRGBHex: 0x996600) }
     var hubSuccess: Color { isDark ? .green : ok }
-    var hubAction: Color { isDark ? .blue : info }
-    var hubCanvas: Color { isDark ? Color(sRGBHex: 0x0B0B0B) : .white }
-    var hubDetail: Color { isDark ? Color(sRGBHex: 0x171717) : Color(uiColor: .systemGroupedBackground) }
-    var hubPanel: Color { isDark ? Color(sRGBHex: 0x262626) : .white }
-    var hubControl: Color { isDark ? hubPanel : Color(sRGBHex: 0xEFEFF1) }
-    var hubHint: Color { isDark ? Color(sRGBHex: 0xA5A5AA) : Color(sRGBHex: 0x626268) }
+    var hubAction: Color { info }
+    var hubCanvas: Color { canvasFlush }
+    var hubDetail: Color { isDark ? sidebar : canvas }
+    var hubPanel: Color { isDark ? surfaceElevated : surface }
+    var hubControl: Color { muted }
+    var hubHint: Color { inkMuted }
 }
 
 extension LingerAppStore {

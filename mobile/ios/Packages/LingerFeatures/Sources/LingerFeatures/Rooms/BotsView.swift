@@ -161,6 +161,8 @@ struct BotsView: View {
                         Text("+\(overflow)")
                             .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
                             .foregroundStyle(colors.inkSecondary)
                             .frame(width: cell, height: cell)
                             .background(

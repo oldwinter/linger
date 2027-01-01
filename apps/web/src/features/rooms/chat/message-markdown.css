@@ -4,7 +4,7 @@
   font-size: 15px;
   font-weight: 400;
   letter-spacing: var(--app-tracking-body);
-  line-height: var(--app-prose-line-height, 1.5);
+  line-height: 22px;
   word-break: break-word;
   --chat-code-tok-comment: #6b7280;
   --chat-code-tok-string: #0f766e;
@@ -33,7 +33,7 @@
 
 .message-markdown p {
   margin: 0 0 8px;
-  line-height: inherit;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
@@ -109,7 +109,12 @@
 .message-markdown li {
   min-width: 0;
   margin: 0;
-  line-height: inherit;
+  line-height: 1.5;
+}
+
+:root[data-han-font="sc"] .message-markdown:not([data-variant]),
+:root[data-han-font="sc"] .message-markdown:not([data-variant]) :is(p, li) {
+  line-height: 1.62;
 }
 
 .message-markdown li::marker {
@@ -468,32 +473,6 @@
   background: hsl(var(--town-foreground) / 0.02);
 }
 
-/* Inside own-bubble dark code plates, keep copy controls high-contrast. */
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-toggle {
-  color: rgb(255 255 255 / 72%);
-}
-
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn:hover,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-toggle:hover {
-  background: rgb(255 255 255 / 14%);
-  color: inherit;
-}
-
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn[data-copied="true"] {
-  color: inherit;
-}
-
 .message-markdown pre code {
   padding: 0;
   border-radius: 0;
@@ -549,6 +528,13 @@
   margin: 24px 0;
   border: none;
   border-top: 1px solid var(--app-border);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  hr {
+  border-top-color: color-mix(in srgb, currentColor 14%, transparent);
 }
 
 .message-markdown .tiptap-table-scroll-wrapper {
@@ -792,27 +778,32 @@ button.agent-mention:focus-visible {
 
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
-  .message-code-lines,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-toggle,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-expand-footer {
+  .message-code-block
+  :is(
+    .message-code-lines,
+    .message-code-toggle,
+    .message-code-action-btn,
+    .message-code-expand-footer
+  ) {
   color: light-dark(#b4b3aa, var(--app-muted));
 }
 
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
+  .message-code-block
   :is(
     .message-code-toggle,
     .message-code-action-btn,
     .message-code-expand-footer
   ):hover {
   background: rgba(255, 255, 255, 0.1);
+  color: light-dark(#f4f3ee, var(--app-ink));
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-block
+  .message-code-action-btn[data-copied="true"] {
   color: light-dark(#f4f3ee, var(--app-ink));
 }
 

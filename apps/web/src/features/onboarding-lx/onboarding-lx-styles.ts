@@ -98,7 +98,7 @@ const ONBOARDING_LX_CSS = `
 :root[data-theme="dark"] .olx-starters-scope {
   --olx-surface: var(--app-surface);
   --olx-surface-soft: hsl(var(--town-popover));
-  --olx-card-bg: hsl(var(--town-popover));
+  --olx-card-bg: var(--app-surface);
   --olx-card-hover: var(--app-selected);
   --olx-border: var(--app-border);
   --olx-border-strong: var(--app-border-strong);
@@ -119,7 +119,7 @@ const ONBOARDING_LX_CSS = `
   --olx-keycap-text: var(--app-ink);
   --olx-keycap-shadow:
     0 2px 0 hsl(0 0% 0% / 0.55), inset 0 1px 0 var(--olx-inner-stroke);
-  --olx-mini-bg: var(--app-selected);
+  --olx-mini-bg: hsl(var(--town-card));
   --olx-switch-off: hsl(var(--town-foreground) / 0.2);
   --olx-switch-thumb-off: hsl(var(--town-foreground));
   --olx-seg-off: hsl(var(--town-foreground) / 0.16);
@@ -129,7 +129,7 @@ const ONBOARDING_LX_CSS = `
 :root[data-theme="dark"][data-theme-variant="black"] .olx-drawer-root,
 :root[data-theme="dark"][data-theme-variant="black"] .olx-starters-scope {
   --olx-surface: var(--app-surface);
-  --olx-surface-soft: var(--app-surface-soft);
+  --olx-surface-soft: hsl(var(--town-popover));
   --olx-card-bg: hsl(var(--town-sidebar));
   --olx-card-hover: hsl(var(--town-accent));
   --olx-border: var(--app-border);
@@ -352,6 +352,10 @@ const ONBOARDING_LX_CSS = `
     var(--town-shadow-md),
     inset 0 1px 0 var(--olx-inner-stroke);
   animation: olxSpringPop 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.olx-mini-panel .bg-muted {
+  box-shadow: inset 0 0 0 1px var(--olx-border);
 }
 
 .olx-island-pill {
