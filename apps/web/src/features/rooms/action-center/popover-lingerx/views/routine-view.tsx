@@ -29,6 +29,8 @@ import {
 } from "@/features/routines/routines-model";
 import { routineRunsMessages as rrm } from "@/features/routines/routine-runs.messages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -37,10 +39,11 @@ import type {
   TeamHubRoutineRunTriggerKind,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { formatLocale } from "@/i18n/language";
+import { formatLocale, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { connectedAppDisplayName } from "../../../cards/connected-app-names";
 import { MessageMarkdown } from "../../../chat/message-markdown";
@@ -87,10 +90,7 @@ import {
   setPromotedSuggestionWorkItem,
   useActivityPopoverDraft,
 } from "../activity-popover-drafts";
-import {
-  formatPopoverError,
-  type PopoverSuggestionTarget,
-} from "../activity-popover-types";
+import type { PopoverSuggestionTarget } from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import {
   buildPopoverRoomReplyPayload,
@@ -102,6 +102,42 @@ const MAX_RUNNING_RUN_POLLS = 20;
 // CompleteQuietRoutineRunsForLocalRun persists this exact fallback only
 // when neither the caller nor the stored run supplied a summary.
 const DEFAULT_QUIET_SUMMARY = "quiet run: no changes or owner action needed";
+
+function useMountedSimpleErrorToast(isSimpleMode: boolean, t: Translate) {
+  const simpleRef = useRef(isSimpleMode);
+  const mountedRef = useRef(true);
+  useLayoutEffect(() => {
+    simpleRef.current = isSimpleMode;
+  }, [isSimpleMode]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const showError = (cause: unknown, fallback: string) =>
+    showToast({
+      message:
+        !mountedRef.current || simpleRef.current
+          ? fallback
+          : cause instanceof TeamHubError
+            ? teamHubErrorText(cause, t)
+            : formatSafeUiError(cause, fallback),
+      tone: "danger",
+    });
+  return { mountedRef, showError };
+}
+
+function runWithLock(lockRef: { current: boolean }, action: () => void) {
+  if (lockRef.current) return;
+  lockRef.current = true;
+  try {
+    action();
+  } catch (cause) {
+    lockRef.current = false;
+    throw cause;
+  }
+}
 
 export function resetPromotedSuggestionsForTest(): void {
   resetActivityPopoverDraftsForTest();
@@ -117,35 +153,37 @@ const TRIGGER_LABELS: Record<TeamHubRoutineRunTriggerKind, Message<string>> = {
   webhook: rrm.triggerWebhook,
 };
 
-function routineRunStatusInfo(run: TeamHubRoutineRun): {
-  label: Message<string>;
-  tone: "danger" | "info" | "neutral" | "success" | "warning";
-} {
+const RUN_STATUS_INFO: Record<
+  string,
+  {
+    label: Message<string>;
+    tone: "danger" | "info" | "neutral" | "success" | "warning";
+  }
+> = {
+  running: { label: rrm.statusRunning, tone: "info" },
+  succeeded: { label: rrm.statusSucceeded, tone: "success" },
+  failed: { label: rrm.statusFailed, tone: "danger" },
+  failed_missing_source: {
+    label: rrm.statusFailedMissingSource,
+    tone: "danger",
+  },
+  skipped_precheck: { label: rrm.statusSkippedPrecheck, tone: "warning" },
+  skipped_overlap: { label: rrm.statusSkippedOverlap, tone: "warning" },
+  skipped_missed_grace: {
+    label: rrm.statusSkippedMissedGrace,
+    tone: "warning",
+  },
+  skipped_quiet: { label: pm.automationRunQuiet, tone: "neutral" },
+  canceled: { label: rrm.statusCanceled, tone: "neutral" },
+};
+
+function routineRunStatusInfo(run: TeamHubRoutineRun) {
   if (run.status === "running" && run.cancellation_requested_at) {
-    return { label: rrm.statusCanceling, tone: "warning" };
+    return { label: rrm.statusCanceling, tone: "warning" as const };
   }
-  switch (run.status) {
-    case "running":
-      return { label: rrm.statusRunning, tone: "info" };
-    case "succeeded":
-      return { label: rrm.statusSucceeded, tone: "success" };
-    case "failed":
-      return { label: rrm.statusFailed, tone: "danger" };
-    case "failed_missing_source":
-      return { label: rrm.statusFailedMissingSource, tone: "danger" };
-    case "skipped_precheck":
-      return { label: rrm.statusSkippedPrecheck, tone: "warning" };
-    case "skipped_overlap":
-      return { label: rrm.statusSkippedOverlap, tone: "warning" };
-    case "skipped_missed_grace":
-      return { label: rrm.statusSkippedMissedGrace, tone: "warning" };
-    case "skipped_quiet":
-      return { label: pm.automationRunQuiet, tone: "neutral" };
-    case "canceled":
-      return { label: rrm.statusCanceled, tone: "neutral" };
-    default:
-      return { label: rrm.statusUnknown, tone: "neutral" };
-  }
+  return Object.hasOwn(RUN_STATUS_INFO, run.status)
+    ? RUN_STATUS_INFO[run.status]!
+    : { label: rrm.statusUnknown, tone: "neutral" as const };
 }
 
 export interface RoutinePopoverViewProps {
@@ -171,19 +209,15 @@ export function RoutinePopoverView({
   const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
-  const isSimpleModeRef = useRef(isSimpleMode);
-  const mountedRef = useRef(true);
-  useLayoutEffect(() => {
-    isSimpleModeRef.current = isSimpleMode;
-  }, [isSimpleMode]);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { mountedRef, showError: showErrorToast } = useMountedSimpleErrorToast(
+    isSimpleMode,
+    t,
+  );
   const [editOpen, setEditOpen] = useState(false);
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
+  const toggleInFlightRef = useRef(false);
+  const runNowInFlightRef = useRef(false);
+  const cancelingRunIdsRef = useRef(new Set<string>());
   const pollCountRef = useRef(0);
 
   const scheduled = isScheduled(routine);
@@ -259,15 +293,9 @@ export function RoutinePopoverView({
           params: { path: { routineId: routine.id } },
         }),
       ),
-    onError: (cause) => {
-      showToast({
-        message: formatPopoverError(
-          cause,
-          t(rm.updateFailed),
-          !mountedRef.current || isSimpleModeRef.current,
-        ),
-        tone: "danger",
-      });
+    onError: (cause) => showErrorToast(cause, t(rm.updateFailed)),
+    onSettled: () => {
+      toggleInFlightRef.current = false;
     },
     onSuccess: async () => {
       await invalidateRoutineQueries(
@@ -286,15 +314,9 @@ export function RoutinePopoverView({
           params: { path: { routineId: routine.id } },
         }),
       ),
-    onError: (cause) => {
-      showToast({
-        message: formatPopoverError(
-          cause,
-          t(rm.runFailed),
-          !mountedRef.current || isSimpleModeRef.current,
-        ),
-        tone: "danger",
-      });
+    onError: (cause) => showErrorToast(cause, t(rm.runFailed)),
+    onSettled: () => {
+      runNowInFlightRef.current = false;
     },
     onSuccess: async () => {
       showToast({ message: t(pm.automationRunQueued), tone: "neutral" });
@@ -309,7 +331,8 @@ export function RoutinePopoverView({
   });
 
   async function handleCancelRun(runId: string) {
-    if (cancelingRunId) return;
+    if (cancelingRunId || cancelingRunIdsRef.current.has(runId)) return;
+    cancelingRunIdsRef.current.add(runId);
     setCancelingRunId(runId);
     try {
       await teamHubData(
@@ -328,18 +351,10 @@ export function RoutinePopoverView({
         ),
       ]);
     } catch (cause) {
-      showToast({
-        message: formatPopoverError(
-          cause,
-          t(rrm.cancelRunFailed),
-          !mountedRef.current || isSimpleModeRef.current,
-        ),
-        tone: "danger",
-      });
+      showErrorToast(cause, t(rrm.cancelRunFailed));
     } finally {
-      if (mountedRef.current) {
-        setCancelingRunId(null);
-      }
+      cancelingRunIdsRef.current.delete(runId);
+      if (mountedRef.current) setCancelingRunId(null);
     }
   }
 
@@ -420,7 +435,9 @@ export function RoutinePopoverView({
               )}
               data-testid="activity-popover-routine-toggle"
               disabled={toggleMutation.isPending}
-              onClick={() => toggleMutation.mutate()}
+              onClick={() =>
+                runWithLock(toggleInFlightRef, () => toggleMutation.mutate())
+              }
               type="button"
             >
               <Icon icon={routine.enabled ? PauseIcon : PlayIcon} size={11} />
@@ -443,7 +460,11 @@ export function RoutinePopoverView({
                   className="inline-flex h-7 items-center gap-1 rounded-lg bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
                   data-testid="activity-popover-routine-run-now"
                   disabled={runNowMutation.isPending}
-                  onClick={() => runNowMutation.mutate()}
+                  onClick={() =>
+                    runWithLock(runNowInFlightRef, () =>
+                      runNowMutation.mutate(),
+                    )
+                  }
                   type="button"
                 >
                   <Icon icon={PlayIcon} size={11} />
@@ -611,7 +632,10 @@ export function RoutinePopoverView({
                       >
                         {isSimpleMode
                           ? t(pm.automationRunErrorSimple)
-                          : run.error_message}
+                          : formatSafeUiError(
+                              { message: run.error_message },
+                              t(pm.automationRunErrorSimple),
+                            )}
                       </p>
                     ) : null}
                   </li>
@@ -690,24 +714,16 @@ export function SuggestionPopoverView({
   const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
-  const isSimpleModeRef = useRef(isSimpleMode);
-  useLayoutEffect(() => {
-    isSimpleModeRef.current = isSimpleMode;
-  }, [isSimpleMode]);
+  const { mountedRef, showError } = useMountedSimpleErrorToast(isSimpleMode, t);
   const { submitting } = useActivityPopoverDraft(itemKey);
   const [dismissing, setDismissing] = useState(false);
   const [promotedWorkItemId, setPromotedWorkItemId] = useState<string | null>(
     () => getPromotedSuggestionWorkItem(itemKey) ?? null,
   );
   const [noteRetryHint, setNoteRetryHint] = useState<string | null>(null);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const dismissInFlightRef = useRef(false);
+  const showSuggestionError = (cause: unknown) =>
+    showError(cause, t(m.upNextActionFailed));
 
   useEffect(() => {
     setPromotedWorkItemId(getPromotedSuggestionWorkItem(itemKey) ?? null);
@@ -832,21 +848,15 @@ export function SuggestionPopoverView({
       if (migratedId && currentDraft.text.trim()) {
         clearActivityPopoverDraft(itemKey);
       }
-      showToast({
-        message: formatPopoverError(
-          cause,
-          t(m.upNextActionFailed),
-          !mountedRef.current || isSimpleModeRef.current,
-        ),
-        tone: "danger",
-      });
+      showSuggestionError(cause);
     } finally {
       endActivityPopoverSubmit(itemKey);
     }
   }
 
   async function handleDismiss() {
-    if (!suggestion.canManage || busy) return;
+    if (!suggestion.canManage || busy || dismissInFlightRef.current) return;
+    dismissInFlightRef.current = true;
     setDismissing(true);
     try {
       await dismissLookAroundSuggestion(client, {
@@ -867,18 +877,10 @@ export function SuggestionPopoverView({
         onClose();
       }
     } catch (cause) {
-      showToast({
-        message: formatPopoverError(
-          cause,
-          t(m.upNextActionFailed),
-          !mountedRef.current || isSimpleModeRef.current,
-        ),
-        tone: "danger",
-      });
+      showSuggestionError(cause);
     } finally {
-      if (mountedRef.current) {
-        setDismissing(false);
-      }
+      dismissInFlightRef.current = false;
+      if (mountedRef.current) setDismissing(false);
     }
   }
 

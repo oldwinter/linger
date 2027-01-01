@@ -6,6 +6,8 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWebSearchKeyBackend } from "@/features/teamhub/teamhub-types";
 import {
@@ -21,6 +23,7 @@ import { WebSearchKeysUnavailable } from "@/features/web-search/web-search-keys-
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { decisionCardHeading } from "./card-prompts";
 import {
@@ -39,14 +42,17 @@ function describeSearchKeyError(
   backend: { key_url?: string; name: string },
   t: Translate,
 ): string {
-  if (error instanceof TeamHubError && error.code === "WEB_SEARCH_KEY_REJECTED")
-    return backend.key_url
-      ? t(webSearchMessages.keyRejectedAt, {
-          backend: backend.name,
-          site: webSearchKeySite(backend.key_url),
-        })
-      : t(webSearchMessages.keyRejected, { backend: backend.name });
-  return error.message;
+  if (error instanceof TeamHubError) {
+    if (error.code === "WEB_SEARCH_KEY_REJECTED")
+      return backend.key_url
+        ? t(webSearchMessages.keyRejectedAt, {
+            backend: backend.name,
+            site: webSearchKeySite(backend.key_url),
+          })
+        : t(webSearchMessages.keyRejected, { backend: backend.name });
+    return teamHubErrorText(error, t);
+  }
+  return formatSafeUiError(error, t(teamHubErrorMessages.unavailable));
 }
 
 /**
@@ -212,7 +218,7 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
     >
       {showInteractive && list.isError ? (
         <div className="mt-2.5 flex items-center justify-between gap-2">
-          <CardError>{list.error.message}</CardError>
+          <CardError>{describeSearchKeyError(list.error, target, t)}</CardError>
           <CardButton
             inline
             tone="subtle"

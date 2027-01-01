@@ -2,10 +2,13 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { formatWorkItemCommentTime } from "./work-item-format";
 import { tenantWorkItemCommentsQueryOptions } from "./work-item-queries";
@@ -45,7 +48,11 @@ export function WorkItemCommentsList({
           className="space-y-2 text-xs text-(--app-status-danger-text)"
           role="alert"
         >
-          <p>{commentsQuery.error.message || t(m.commentsLoadFailed)}</p>
+          <p>
+            {commentsQuery.error instanceof TeamHubError
+              ? teamHubErrorText(commentsQuery.error, t)
+              : formatSafeUiError(commentsQuery.error, t(m.commentsLoadFailed))}
+          </p>
           <Button
             onClick={() => void commentsQuery.refetch()}
             size="compact"

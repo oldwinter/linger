@@ -1,4 +1,5 @@
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import type {
   AudioTranscribeRequest,
@@ -165,17 +166,18 @@ export function createVoiceCompanionClient(
       throw new VoiceCompanionApiError({
         status: 0,
         code: "network_error",
-        message:
-          error instanceof Error
-            ? error.message
-            : "Unable to reach local voice companion service.",
+        message: formatSafeUiError(
+          error,
+          "Unable to reach local voice companion service.",
+        ),
       });
     }
 
     if (!response.ok) {
       let code: string | undefined;
       let requestId: string | undefined;
-      let message = `Voice companion request failed (${response.status})`;
+      const fallbackMessage = `Voice companion request failed (${response.status})`;
+      let message = fallbackMessage;
       try {
         const parsed = (await response.json()) as {
           readonly error?: {
@@ -185,8 +187,13 @@ export function createVoiceCompanionClient(
           };
         };
         if (parsed.error?.code) code = parsed.error.code;
-        if (parsed.error?.message) message = parsed.error.message;
         if (parsed.error?.request_id) requestId = parsed.error.request_id;
+        if (response.status < 500 && parsed.error?.message) {
+          message = formatSafeUiError(
+            { message: parsed.error.message },
+            fallbackMessage,
+          );
+        }
       } catch {
         // Non-JSON error body from gateway or proxy.
       }

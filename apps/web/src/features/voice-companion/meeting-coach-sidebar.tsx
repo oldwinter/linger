@@ -7,7 +7,7 @@ import {
   NotificationOff01Icon,
   PinIcon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -105,6 +105,30 @@ function categoryMeta(
  * shield, quiet/active toggle, category filters (Jargon, Key Figures, Risks &
  * Questions), and one-click pin-to-notes actions.
  */
+function runWithBooleanLock(
+  lockRef: { current: boolean },
+  action: () => Promise<void> | void,
+) {
+  if (lockRef.current) return;
+  lockRef.current = true;
+  let result: Promise<void> | void;
+  try {
+    result = action();
+  } catch (error) {
+    lockRef.current = false;
+    throw error;
+  }
+  if (result && typeof result.then === "function") {
+    void Promise.resolve(result)
+      .catch(() => undefined)
+      .finally(() => {
+        lockRef.current = false;
+      });
+  } else {
+    lockRef.current = false;
+  }
+}
+
 export function MeetingCoachSidebar({
   compact = false,
   errorMessage,
@@ -117,6 +141,30 @@ export function MeetingCoachSidebar({
   const t = useT();
   const [filter, setFilter] = useState<CoachFilter>("all");
   const [pinnedOnly, setPinnedOnly] = useState(false);
+  const resetInFlightRef = useRef(false);
+  const quietModeInFlightRef = useRef(false);
+  const pinInFlightRef = useRef(new Set<string>());
+
+  function handlePinCard(cardId: string, pinned: boolean) {
+    if (pinInFlightRef.current.has(cardId)) return;
+    pinInFlightRef.current.add(cardId);
+    let result: Promise<void> | void;
+    try {
+      result = onTogglePinCard(cardId, pinned);
+    } catch (error) {
+      pinInFlightRef.current.delete(cardId);
+      throw error;
+    }
+    if (result && typeof result.then === "function") {
+      void Promise.resolve(result)
+        .catch(() => undefined)
+        .finally(() => {
+          pinInFlightRef.current.delete(cardId);
+        });
+    } else {
+      pinInFlightRef.current.delete(cardId);
+    }
+  }
 
   const filterTabs: readonly SegmentedTab<CoachFilter>[] = [
     { id: "all", label: t(m.filterAll) },
@@ -162,9 +210,9 @@ export function MeetingCoachSidebar({
               aria-label={t(m.coachResetAriaLabel)}
               data-voice-risk="never"
               disabled={isUpdating}
-              onClick={() => {
-                void onReset();
-              }}
+              onClick={() =>
+                runWithBooleanLock(resetInFlightRef, () => onReset())
+              }
               size="compact"
               tone="ghost"
             >
@@ -175,9 +223,11 @@ export function MeetingCoachSidebar({
           <Button
             aria-pressed={state.quietMode}
             disabled={isUpdating}
-            onClick={() => {
-              void onToggleQuietMode(!state.quietMode);
-            }}
+            onClick={() =>
+              runWithBooleanLock(quietModeInFlightRef, () =>
+                onToggleQuietMode(!state.quietMode),
+              )
+            }
             size="compact"
             tone={state.quietMode ? "secondary" : "subtle"}
           >
@@ -240,7 +290,7 @@ export function MeetingCoachSidebar({
               card={card}
               disabled={isUpdating}
               key={card.id}
-              onTogglePin={onTogglePinCard}
+              onTogglePin={handlePinCard}
             />
           ))}
         </ul>

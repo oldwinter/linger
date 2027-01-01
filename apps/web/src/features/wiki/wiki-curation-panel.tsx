@@ -24,7 +24,7 @@ import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
-import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { useWikiPageAnnotations } from "./wiki-annotations-queries";
 import { isWikiPageHidden, useWikiDisplayState } from "./wiki-display-state";
@@ -566,12 +566,5 @@ function WikiCurationPanelContent({
 }
 
 function safeCurationError(error: unknown, fallback: string): string {
-  if (
-    error instanceof Error &&
-    /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/.test(error.name)
-  ) {
-    return fallback;
-  }
-  const message = error instanceof Error ? error.message.trim() : "";
-  return message && !hasUnsafeErrorDetail(message) ? message : fallback;
+  return formatSafeUiError(error, fallback);
 }

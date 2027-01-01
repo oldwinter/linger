@@ -80,6 +80,10 @@ describe("formatSafeUiError", () => {
   it("rejects errno codes, host paths, sockets, Windows paths, stack frames, and SQL internals", () => {
     const unsafeMessages = [
       "ENOENT: open /var/run/secret.sock",
+      "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)",
+      "at connectLocalSocket (/app/internal/ipc.js:142:11)",
+      "at async connectLocalSocket (ipc.js:142:11)",
+      "Socket error on /var/folders/xx/synthetic-sandbox/daemon.sock",
       "EACCES: permission denied, open '/etc/shadow'",
       "EPERM: operation not permitted",
       "connect ECONNREFUSED 127.0.0.1:5432",
@@ -129,5 +133,32 @@ describe("formatSafeUiError", () => {
       );
       expect(formatSafeUiError({ message }, fallback)).toBe(message);
     }
+  });
+
+  it("redacts an unsafe serverMessage even when TeamHubError.message looks clean, and keeps a clean serverMessage", () => {
+    expect(
+      formatSafeUiError(
+        new TeamHubError({
+          code: "STORAGE_UNAVAILABLE",
+          message: "The server is temporarily unavailable. Try again shortly.",
+          serverMessage:
+            "ENOENT: open '/var/folders/xx/synthetic-sandbox/daemon.sock'",
+          status: 500,
+        }),
+        fallback,
+      ),
+    ).toBe(fallback);
+
+    expect(
+      formatSafeUiError(
+        new TeamHubError({
+          code: "CONFLICT",
+          message: "This email was already sent.",
+          serverMessage: "This email was already sent.",
+          status: 409,
+        }),
+        fallback,
+      ),
+    ).toBe("This email was already sent.");
   });
 });

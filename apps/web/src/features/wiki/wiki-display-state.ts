@@ -17,7 +17,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { WikiGraphData } from "@/features/memory/wiki-graph-model";
 import { translate, type Translate } from "@/i18n/language";
-import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   clearAllWikiDisplayState,
@@ -309,20 +309,10 @@ function adjustInFlight(
   return next;
 }
 
-const RUNTIME_ERROR_NAME_RE =
-  /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/;
-
 function sanitizeDisplayStateError(error: unknown): Error | null {
   if (!error) return null;
   const fallback = translate(m.updatePaused);
-  if (error instanceof Error && RUNTIME_ERROR_NAME_RE.test(error.name)) {
-    return new Error(fallback);
-  }
-  const message = error instanceof Error ? error.message.trim() : "";
-  if (!message || hasUnsafeErrorDetail(message)) {
-    return new Error(fallback);
-  }
-  return error instanceof Error ? error : new Error(message);
+  return new Error(formatSafeUiError(error, fallback));
 }
 
 interface DisplayStateWriteInput {

@@ -5,11 +5,14 @@ import { Button } from "@/components/ui/button";
 import { fieldControlClassName } from "@/components/ui/field";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWebSearchKeyBackend } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import { RichMessage, useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { webSearchKeySite, webSearchQueryKey } from "./web-search-backends";
 import { webSearchMessages as m } from "./web-search.messages";
@@ -168,12 +171,15 @@ function describeKeyError(
   backend: WebSearchKeyTarget,
   t: Translate,
 ): string {
-  if (error instanceof TeamHubError && error.code === "WEB_SEARCH_KEY_REJECTED")
-    return backend.key_url
-      ? t(m.keyRejectedAt, {
-          backend: backend.name,
-          site: webSearchKeySite(backend.key_url),
-        })
-      : t(m.keyRejected, { backend: backend.name });
-  return error.message;
+  if (error instanceof TeamHubError) {
+    if (error.code === "WEB_SEARCH_KEY_REJECTED")
+      return backend.key_url
+        ? t(m.keyRejectedAt, {
+            backend: backend.name,
+            site: webSearchKeySite(backend.key_url),
+          })
+        : t(m.keyRejected, { backend: backend.name });
+    return teamHubErrorText(error, t);
+  }
+  return formatSafeUiError(error, t(teamHubErrorMessages.unavailable));
 }

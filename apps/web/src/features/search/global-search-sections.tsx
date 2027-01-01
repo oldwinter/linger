@@ -14,8 +14,11 @@ import { Link, useInRouterContext } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import type { ResultKindOption } from "./global-search-kind-filter";
 import {
@@ -319,7 +322,11 @@ export function GlobalSearchResultList({
         />
         {error && sections.length === 0 ? (
           <EmptyState
-            detail={error.message || t(m.unavailable)}
+            detail={
+              error instanceof TeamHubError
+                ? teamHubErrorText(error, t)
+                : formatSafeUiError(error, t(m.unavailable))
+            }
             title={t(m.failed)}
             tone="danger"
           />
@@ -526,7 +533,7 @@ export function GlobalSearchFooter({
           className="px-5 py-2 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
-          {openError}
+          {formatSafeUiError({ message: openError }, t(m.openFailedUnknown))}
         </p>
       ) : null}
       <div className="flex h-10 shrink-0 items-center justify-between gap-4 border-t border-app-border/60 px-5 text-xs text-app-subtle">

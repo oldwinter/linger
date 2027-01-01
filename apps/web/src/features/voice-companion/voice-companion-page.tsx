@@ -1,4 +1,3 @@
-import { errorMessage } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   AudioWave01Icon,
@@ -61,6 +60,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { getLanguage } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   createVoiceCompanionClient,
@@ -391,13 +391,13 @@ function formatVoiceCompanionError(
     if (
       code === "VOICE_COMPANION_UPSTREAM_FAILED" ||
       code === "NETWORK_ERROR" ||
-      error.status === 502 ||
+      error.status >= 500 ||
       error.status === 0
     ) {
       return t(m.errorLoadingState);
     }
   }
-  return errorMessage(error);
+  return formatSafeUiError(error, t(m.errorLoadingState));
 }
 
 interface VoiceCompanionPageContentProps extends VoiceCompanionPageProps {
@@ -560,6 +560,9 @@ function VoiceCompanionPageContent({
 
   const schedulingRef = useRef(false);
   const generatingRef = useRef(false);
+  const quietModeInFlightRef = useRef(false);
+  const pinInFlightRef = useRef(new Set<string>());
+  const resetCoachInFlightRef = useRef(false);
   const scheduleMorningRoutineMutation = useMutation({
     mutationFn: async () => {
       if (!runtime || !tenantId || !anotherMeRoomId) {
@@ -800,7 +803,10 @@ function VoiceCompanionPageContent({
           setBargeInReceiptForScope(fallbackReceipt, requestScopeKey);
           return fallbackReceipt;
         } catch (fallbackError) {
-          setHandoffErrorForScope(errorMessage(fallbackError), requestScopeKey);
+          setHandoffErrorForScope(
+            formatSafeUiError(fallbackError, t(m.errorLoadingState)),
+            requestScopeKey,
+          );
           throw fallbackError;
         }
       }
@@ -1052,26 +1058,38 @@ function VoiceCompanionPageContent({
   }
 
   async function handleToggleQuietMode(quietMode: boolean) {
+    if (quietModeInFlightRef.current) return;
+    quietModeInFlightRef.current = true;
     try {
       await toggleQuietMode.mutateAsync(quietMode);
     } catch {
       // Surfaced via toggleQuietMode.error.
+    } finally {
+      quietModeInFlightRef.current = false;
     }
   }
 
   async function handleTogglePinCard(cardId: string, pinned: boolean) {
+    if (pinInFlightRef.current.has(cardId)) return;
+    pinInFlightRef.current.add(cardId);
     try {
       await pinCoachCard.mutateAsync({ cardId, pinned });
     } catch {
       // Surfaced via pinCoachCard.error.
+    } finally {
+      pinInFlightRef.current.delete(cardId);
     }
   }
 
   async function handleResetCoach() {
+    if (resetCoachInFlightRef.current) return;
+    resetCoachInFlightRef.current = true;
     try {
       await resetCoach.mutateAsync();
     } catch {
       // Surfaced via resetCoach.error.
+    } finally {
+      resetCoachInFlightRef.current = false;
     }
   }
 
