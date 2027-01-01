@@ -93,6 +93,50 @@ FROM generate_series(1,100000) i;
 ANALYZE capture_sessions;`)
 }
 
+func TestListUnfinishedVoiceWorkTranscriptOnlyPostgres(t *testing.T) {
+	conn := voiceWorkFixture(t, zm6SetupIsolatedPool(t, "voice_transcript_only"))
+	// Keep the restart cases separate from the plan and benchmark fixtures.
+	// Only the synthetic no-input row lacks both audio and a frozen end.
+	voiceWorkExec(t, conn, `
+INSERT INTO voice_sessions(id,tenant_id,room_id,created_by_actor_id,status,provider_room_name,participant_identity,purpose,closed_at)
+SELECT 'v'||i,'tenant','room','actor','closed','room'||i,'participant'||i,'hardware_control',now()
+FROM generate_series(1,8) i;
+INSERT INTO capture_sessions(id,tenant_id,room_id,created_by_actor_id,status,voice_session_id,
+ requested_transcript_start_offset_ms,transcript_start_offset_ms,transcript_end_offset_ms,staging_deleted_at)
+VALUES
+ ('pending-clean','tenant','room','actor','finalized','v1',0,0,1000,now()),
+ ('pending','tenant','room','actor','finalized','v2',0,0,1000,NULL),
+ ('delivered-clean','tenant','room','actor','finalized','v3',0,0,1000,now()),
+ ('delivered','tenant','room','actor','finalized','v4',0,0,1000,NULL),
+ ('terminal-clean','tenant','room','actor','finalized','v5',0,0,1000,now()),
+ ('terminal','tenant','room','actor','finalized','v6',0,0,1000,NULL),
+ ('failed','tenant','room','actor','failed','v7',0,0,1000,NULL),
+ ('no-input','tenant','room','actor','finalized','v8',0,0,NULL,now());
+UPDATE capture_sessions SET transcript_document_id='tr-'||id,transcript_document_version_id='tv-'||id
+WHERE id IN ('delivered-clean','delivered');
+UPDATE capture_sessions SET voice_completion_attempts=1,voice_completion_failed_at=now(),voice_completion_failure_code='retry_exhausted'
+WHERE id IN ('terminal-clean','terminal');`)
+	rows, err := store.New(conn).ListUnfinishedVoiceWork(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[store.ListUnfinishedVoiceWorkRow]int{}
+	for _, row := range rows {
+		got[row]++
+	}
+	want := map[store.ListUnfinishedVoiceWorkRow]int{
+		{Kind: "completion", ID: "pending-clean"}:  1,
+		{Kind: "completion", ID: "pending"}:        1,
+		{Kind: "staging_cleanup", ID: "pending"}:   1,
+		{Kind: "staging_cleanup", ID: "delivered"}: 1,
+		{Kind: "staging_cleanup", ID: "terminal"}:  1,
+		{Kind: "staging_cleanup", ID: "failed"}:    1,
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("transcript-only work = %v, want %v", got, want)
+	}
+}
+
 func TestListUnfinishedVoiceWorkPostgres(t *testing.T) {
 	ctx := t.Context()
 	conn := voiceWorkFixture(t, zm6SetupIsolatedPool(t, "voice_work"))
