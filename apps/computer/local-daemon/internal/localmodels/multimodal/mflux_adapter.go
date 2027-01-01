@@ -346,8 +346,11 @@ type MFluxAdapter struct {
 	testPrepareTracker   func(*exec.Cmd, *managedCommandTracker)
 	testAfterWaiterStart func(<-chan struct{})
 
-	probeMu    sync.Mutex
-	probeCache map[string]cachedMFluxProbe
+	probeMu       sync.Mutex
+	probeCache    map[string]cachedMFluxProbe
+	reqProbeSeq   uint64
+	reqProbeState map[<-chan struct{}]*activeRequestMFluxProbes
+	binSuccessSeq map[string]uint64
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc

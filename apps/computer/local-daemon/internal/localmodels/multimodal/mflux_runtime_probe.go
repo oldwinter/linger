@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +18,10 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
-const maxMFluxLauncherReadBytes = 1024
+const (
+	maxMFluxLauncherReadBytes         = 1024
+	maxActiveRequestMFluxProbeEntries = 64
+)
 
 type cachedMFluxProbe struct {
 	binaryPath     string
@@ -26,6 +31,253 @@ type cachedMFluxProbe struct {
 	manifestDigest [32]byte
 	probedAt       time.Time
 	probe          MFluxRuntimeProbe
+}
+
+type mfluxBinaryFingerprint struct {
+	binaryPath     string
+	resolvedPath   string
+	fileExists     bool
+	modTimeNs      int64
+	size           int64
+	manifestExists bool
+	manifestDigest [32]byte
+}
+
+type activeRequestBinProbe struct {
+	fp       mfluxBinaryFingerprint
+	floor    MFluxSecurityFloorStatus
+	probeErr bool
+	seq      uint64
+	consumed bool
+}
+
+type activeRequestMFluxProbes struct {
+	ctx         context.Context
+	server      *http.Server
+	localAddr   string
+	createdSeq  uint64
+	statusCalls int
+	bins        map[string]*activeRequestBinProbe
+}
+
+func fingerprintMFluxBinary(binaryPath string) mfluxBinaryFingerprint {
+	clean := filepath.Clean(binaryPath)
+	fp := mfluxBinaryFingerprint{
+		binaryPath:   clean,
+		resolvedPath: clean,
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		fp.resolvedPath = filepath.Clean(resolved)
+	}
+	if info, err := os.Stat(clean); err == nil && !info.IsDir() && info.Mode().IsRegular() {
+		fp.fileExists = true
+		fp.modTimeNs = info.ModTime().UnixNano()
+		fp.size = info.Size()
+	}
+	fp.manifestExists, fp.manifestDigest = manifestDigestForBinary(clean)
+	return fp
+}
+
+func httpServerAndAddr(ctx context.Context) (*http.Server, string, bool) {
+	if ctx == nil {
+		return nil, "", false
+	}
+	srv, ok := ctx.Value(http.ServerContextKey).(*http.Server)
+	if !ok || srv == nil {
+		return nil, "", false
+	}
+	localAddr := ""
+	if addr, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok && addr != nil {
+		localAddr = addr.String()
+	}
+	return srv, localAddr, true
+}
+
+func httpRequestContextMeta(ctx context.Context) (<-chan struct{}, *http.Server, string, bool) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, nil, "", false
+	}
+	done := ctx.Done()
+	if done == nil {
+		return nil, nil, "", false
+	}
+	srv, localAddr, ok := httpServerAndAddr(ctx)
+	if !ok {
+		return nil, nil, "", false
+	}
+	return done, srv, localAddr, true
+}
+
+func (a *MFluxAdapter) pruneCanceledRequestProbesLocked() {
+	for key, entry := range a.reqProbeState {
+		if entry == nil || entry.ctx == nil || entry.ctx.Err() != nil {
+			delete(a.reqProbeState, key)
+		}
+	}
+}
+
+func (a *MFluxAdapter) deleteRequestProbeState(reqKey <-chan struct{}) {
+	if a == nil || reqKey == nil {
+		return
+	}
+	a.probeMu.Lock()
+	delete(a.reqProbeState, reqKey)
+	a.probeMu.Unlock()
+}
+
+func (a *MFluxAdapter) lookupRequestBinProbe(reqKey <-chan struct{}, cleanBin string, fp mfluxBinaryFingerprint) (MFluxSecurityFloorStatus, bool) {
+	if a == nil || reqKey == nil {
+		return MFluxSecurityFloorStatus{}, false
+	}
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	a.pruneCanceledRequestProbesLocked()
+	entry, ok := a.reqProbeState[reqKey]
+	if !ok || entry == nil || entry.ctx.Err() != nil {
+		return MFluxSecurityFloorStatus{}, false
+	}
+	binState, ok := entry.bins[cleanBin]
+	if !ok || binState == nil || binState.fp != fp {
+		return MFluxSecurityFloorStatus{}, false
+	}
+	isBlocked := binState.probeErr || !binState.floor.OK
+	if isBlocked && a.binSuccessSeq[cleanBin] > binState.seq {
+		return MFluxSecurityFloorStatus{}, false
+	}
+	return binState.floor, true
+}
+
+func (a *MFluxAdapter) recordBinProbeOutcome(
+	ctx context.Context,
+	reqKey <-chan struct{},
+	isHTTPReq bool,
+	srv *http.Server,
+	localAddr string,
+	cleanBin string,
+	fp mfluxBinaryFingerprint,
+	floor MFluxSecurityFloorStatus,
+	probeErr bool,
+) {
+	if a == nil {
+		return
+	}
+	registerCleanup := false
+	a.probeMu.Lock()
+	a.pruneCanceledRequestProbesLocked()
+	a.reqProbeSeq++
+	seq := a.reqProbeSeq
+	if !probeErr && floor.OK {
+		if a.binSuccessSeq == nil {
+			a.binSuccessSeq = make(map[string]uint64, 4)
+		}
+		a.binSuccessSeq[cleanBin] = seq
+	}
+	if isHTTPReq && reqKey != nil && ctx != nil && ctx.Err() == nil {
+		if a.reqProbeState == nil {
+			a.reqProbeState = make(map[<-chan struct{}]*activeRequestMFluxProbes, 8)
+		}
+		entry, exists := a.reqProbeState[reqKey]
+		if !exists {
+			if len(a.reqProbeState) >= maxActiveRequestMFluxProbeEntries {
+				var oldestKey <-chan struct{}
+				var oldestSeq uint64
+				for k, e := range a.reqProbeState {
+					if oldestKey == nil || e.createdSeq < oldestSeq {
+						oldestKey = k
+						oldestSeq = e.createdSeq
+					}
+				}
+				if oldestKey != nil {
+					delete(a.reqProbeState, oldestKey)
+				}
+			}
+			entry = &activeRequestMFluxProbes{
+				ctx:        ctx,
+				server:     srv,
+				localAddr:  localAddr,
+				createdSeq: seq,
+				bins:       make(map[string]*activeRequestBinProbe, 4),
+			}
+			a.reqProbeState[reqKey] = entry
+			registerCleanup = true
+		}
+		entry.bins[cleanBin] = &activeRequestBinProbe{
+			fp:       fp,
+			floor:    floor,
+			probeErr: probeErr,
+			seq:      seq,
+		}
+	}
+	a.probeMu.Unlock()
+	if registerCleanup {
+		context.AfterFunc(ctx, func() {
+			a.deleteRequestProbeState(reqKey)
+		})
+	}
+}
+
+func (a *MFluxAdapter) finishRequestStatusCall(ctx context.Context, reqKey <-chan struct{}) {
+	if a == nil || reqKey == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	a.probeMu.Lock()
+	a.pruneCanceledRequestProbesLocked()
+	if entry, ok := a.reqProbeState[reqKey]; ok && entry != nil && entry.ctx.Err() == nil {
+		entry.statusCalls++
+	}
+	a.probeMu.Unlock()
+}
+
+func (a *MFluxAdapter) recordBinProbeSuccess(cleanBin string) {
+	if a == nil {
+		return
+	}
+	a.probeMu.Lock()
+	a.reqProbeSeq++
+	if a.binSuccessSeq == nil {
+		a.binSuccessSeq = make(map[string]uint64, 4)
+	}
+	a.binSuccessSeq[cleanBin] = a.reqProbeSeq
+	a.probeMu.Unlock()
+}
+
+func (a *MFluxAdapter) consumeActiveHTTPRequestBlockedProbe(ctx context.Context, cleanBin string, fp mfluxBinaryFingerprint) (error, bool) {
+	if a == nil || !a.cfg.RequireVerifiedSecurityFloor || ctx == nil || ctx.Err() != nil {
+		return nil, false
+	}
+	srv, localAddr, ok := httpServerAndAddr(ctx)
+	if !ok {
+		return nil, false
+	}
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	a.pruneCanceledRequestProbesLocked()
+	successSeq := a.binSuccessSeq[cleanBin]
+	var matched *activeRequestBinProbe
+	for _, entry := range a.reqProbeState {
+		if entry == nil || entry.ctx.Err() != nil || entry.statusCalls < 2 {
+			continue
+		}
+		if entry.server != srv || entry.localAddr != localAddr {
+			continue
+		}
+		binState, exists := entry.bins[cleanBin]
+		if !exists || binState == nil || binState.consumed || binState.fp != fp {
+			continue
+		}
+		isBlocked := binState.probeErr || !binState.floor.OK
+		if !isBlocked || binState.seq <= successSeq {
+			continue
+		}
+		if matched == nil || binState.seq > matched.seq {
+			matched = binState
+		}
+	}
+	if matched == nil {
+		return nil, false
+	}
+	matched.consumed = true
+	return matched.floor.SecurityFloorError(), true
 }
 
 func manifestDigestForBinary(binaryPath string) (bool, [32]byte) {
@@ -145,6 +397,14 @@ func (a *MFluxAdapter) probeRuntimeForBinary(ctx context.Context, binaryPath str
 // (GHSA-5x8w-8jj5-q52h) floor for local managed/one-shot mflux executions
 // BEFORE MemoryArbiter.Acquire() so blocked requests never evict a loaded LLM.
 func (a *MFluxAdapter) checkLocalSecurityFloor(ctx context.Context, resolvedBin string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	cleanBin := filepath.Clean(resolvedBin)
+	fp := fingerprintMFluxBinary(cleanBin)
+	if floorErr, ok := a.consumeActiveHTTPRequestBlockedProbe(ctx, cleanBin, fp); ok {
+		return floorErr
+	}
 	probe, probeErr := a.probeRuntimeForBinary(ctx, resolvedBin)
 	if probeErr != nil {
 		if ctx != nil && ctx.Err() != nil {
@@ -155,6 +415,9 @@ func (a *MFluxAdapter) checkLocalSecurityFloor(ctx context.Context, resolvedBin 
 		}
 	}
 	floor := EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
+	if probeErr == nil && floor.OK {
+		a.recordBinProbeSuccess(cleanBin)
+	}
 	return floor.SecurityFloorError()
 }
 
@@ -202,9 +465,18 @@ func (a *MFluxAdapter) populateStatusFromProbes(ctx context.Context, st *MFluxSt
 
 	tracker := newAggregateMFluxFloorTracker()
 	installed := false
+	for _, p := range presets {
+		presetAvail[p.ID] = false
+		if p.SupportsEdit {
+			presetAvail[p.ID+":edit"] = false
+		}
+	}
+	reqKey, reqSrv, reqLocalAddr, isHTTPReq := httpRequestContextMeta(ctx)
 	// Reuse each resolved binary path's probe outcome within a single status
-	// listing so a timed-out or failing single-path probe is not repeated for
-	// every preset, while keeping retries open on the next request.
+	// listing (and within an active HTTP request for unchanged binary inputs)
+	// so a timed-out or failing single-path probe is not repeated across
+	// presets or pre/post-slot resolver refreshes, while keeping retries open
+	// on the next independent request.
 	callFloors := make(map[string]MFluxSecurityFloorStatus, len(presets)+1)
 	probeForBin := func(binPath string) MFluxSecurityFloorStatus {
 		key := filepath.Clean(binPath)
@@ -214,16 +486,27 @@ func (a *MFluxAdapter) populateStatusFromProbes(ctx context.Context, st *MFluxSt
 		if ctx.Err() != nil {
 			return EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{Source: "unknown"}, a.cfg.RequireVerifiedSecurityFloor)
 		}
+		fp := fingerprintMFluxBinary(key)
+		if isHTTPReq {
+			if reqFloor, ok := a.lookupRequestBinProbe(reqKey, key, fp); ok {
+				callFloors[key] = reqFloor
+				return reqFloor
+			}
+		}
 		probe, probeErr := a.probeRuntimeForBinary(ctx, binPath)
 		if probeErr != nil {
 			probe = MFluxRuntimeProbe{Source: "unknown"}
 		}
 		floor := EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
+		a.recordBinProbeOutcome(ctx, reqKey, isHTTPReq, reqSrv, reqLocalAddr, key, fp, floor, probeErr != nil)
 		callFloors[key] = floor
 		return floor
 	}
 
 	for _, p := range presets {
+		if ctx.Err() != nil {
+			break
+		}
 		genBin, genErr := a.ResolveBinaryForPreset(p.ID, false)
 		if genErr == nil && strings.TrimSpace(genBin) != "" {
 			installed = true
@@ -231,8 +514,9 @@ func (a *MFluxAdapter) populateStatusFromProbes(ctx context.Context, st *MFluxSt
 			pFloor := probeForBin(genBin)
 			tracker.add(pFloor)
 			presetCaps[p.ID] = buildPresetCapability(pFloor, true, true, EstimatePresetPeakBytes(p, false))
-		} else {
-			presetAvail[p.ID] = false
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		if p.SupportsEdit {
 			editBin, editErr := a.ResolveBinaryForPreset(p.ID, true)
@@ -242,10 +526,11 @@ func (a *MFluxAdapter) populateStatusFromProbes(ctx context.Context, st *MFluxSt
 				eFloor := probeForBin(editBin)
 				tracker.add(eFloor)
 				presetCaps[p.ID+":edit"] = buildPresetCapability(eFloor, true, true, EstimatePresetPeakBytes(p, true))
-			} else {
-				presetAvail[p.ID+":edit"] = false
 			}
 		}
+	}
+	if isHTTPReq && ctx.Err() == nil && len(callFloors) > 0 {
+		a.finishRequestStatusCall(ctx, reqKey)
 	}
 
 	aggFloor, v025Capable, pillowVulnPtr := tracker.finalize()

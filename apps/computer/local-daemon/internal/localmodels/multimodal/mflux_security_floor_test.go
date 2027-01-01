@@ -1014,29 +1014,37 @@ func TestMFluxSecurityRawVersionValidationParity(t *testing.T) {
 		return
 	}
 
-	// Subprocess reader must strip only stdout framing newline, NOT decoded JSON field newlines.
-	tmp := t.TempDir()
-	fakePy := filepath.Join(tmp, "python3")
-	fakePyScript := "#!/bin/sh\n" +
-		"printf '{\"python\":\"3.11.0\",\"mflux\":\"0.25.0\",\"pillow_attr\":\"13.0.0\\\\n\",\"pillow_meta\":\"13.0.0\"}\\n'\n"
-	if err := os.WriteFile(fakePy, []byte(fakePyScript), 0o700); err != nil {
-		t.Fatalf("write fake python: %v", err)
-	}
-	cliPath := filepath.Join(tmp, MFluxFlux2CLI)
-	if err := os.WriteFile(cliPath, []byte("#!"+fakePy+"\n"), 0o700); err != nil {
-		t.Fatalf("write cliPath: %v", err)
-	}
-	subAdapter, err := NewMFluxAdapter(MFluxConfig{
-		BinaryPath:                   cliPath,
-		RequireVerifiedSecurityFloor: true,
-	})
-	if err != nil {
-		t.Fatalf("NewMFluxAdapter subprocess: %v", err)
-	}
-	defer func() { _ = subAdapter.Close(context.Background()) }()
-	subSt := subAdapter.Status()
-	if subSt.SecurityFloorOK == nil || *subSt.SecurityFloorOK || subSt.SecurityFloorReason != ReasonMFluxRuntimeUnverified {
-		t.Fatalf("subprocess JSON with trailing newline pillow_attr must fail closed, got %+v", subSt)
+	// Subprocess reader must strip only stdout framing newline, NOT decoded JSON field control chars (\n, \r).
+	for _, tc := range []struct {
+		name        string
+		escapedAttr string
+	}{
+		{name: "trailing_lf", escapedAttr: `13.0.0\\n`},
+		{name: "trailing_cr", escapedAttr: `13.0.0\\r`},
+	} {
+		tmp := t.TempDir()
+		fakePy := filepath.Join(tmp, "python3")
+		fakePyScript := "#!/bin/sh\n" +
+			"printf '{\"python\":\"3.11.0\",\"mflux\":\"0.25.0\",\"pillow_attr\":\"" + tc.escapedAttr + "\",\"pillow_meta\":\"13.0.0\"}\\n'\n"
+		if err := os.WriteFile(fakePy, []byte(fakePyScript), 0o700); err != nil {
+			t.Fatalf("%s: write fake python: %v", tc.name, err)
+		}
+		cliPath := filepath.Join(tmp, MFluxFlux2CLI)
+		if err := os.WriteFile(cliPath, []byte("#!"+fakePy+"\n"), 0o700); err != nil {
+			t.Fatalf("%s: write cliPath: %v", tc.name, err)
+		}
+		subAdapter, err := NewMFluxAdapter(MFluxConfig{
+			BinaryPath:                   cliPath,
+			RequireVerifiedSecurityFloor: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: NewMFluxAdapter subprocess: %v", tc.name, err)
+		}
+		subSt := subAdapter.Status()
+		_ = subAdapter.Close(context.Background())
+		if subSt.SecurityFloorOK == nil || *subSt.SecurityFloorOK || subSt.SecurityFloorReason != ReasonMFluxRuntimeUnverified {
+			t.Fatalf("%s: subprocess JSON with control char pillow_attr must fail closed, got %+v", tc.name, subSt)
+		}
 	}
 }
 
@@ -1058,8 +1066,12 @@ func TestMFluxSecurityStatusContextCancellationAndRelocatableLiveProbe(t *testin
 		}
 
 		var calls atomic.Int32
+		var lookPathCalls atomic.Int32
+		var lookupsAtCancel atomic.Int32
+		var cancelFn atomic.Pointer[context.CancelFunc]
 		adapter, err := NewMFluxAdapter(MFluxConfig{
 			LookPath: func(file string) (string, error) {
+				lookPathCalls.Add(1)
 				if p, found := bins[file]; found {
 					return p, nil
 				}
@@ -1069,6 +1081,10 @@ func TestMFluxSecurityStatusContextCancellationAndRelocatableLiveProbe(t *testin
 			RequireVerifiedSecurityFloor: true,
 			RuntimeProbe: func(ctx context.Context, _ string) (MFluxRuntimeProbe, error) {
 				calls.Add(1)
+				lookupsAtCancel.Store(lookPathCalls.Load())
+				if fn := cancelFn.Load(); fn != nil {
+					(*fn)()
+				}
 				<-ctx.Done()
 				return MFluxRuntimeProbe{Source: "unknown"}, ctx.Err()
 			},
@@ -1078,23 +1094,31 @@ func TestMFluxSecurityStatusContextCancellationAndRelocatableLiveProbe(t *testin
 		}
 		defer func() { _ = adapter.Close(context.Background()) }()
 
-		// 1. Pre-canceled context starts 0 probes.
+		// 1. Pre-canceled context starts 0 probes and 0 LookPath calls.
 		preCanceled, cancelPre := context.WithCancel(context.Background())
 		cancelPre()
 		_ = adapter.StatusContext(preCanceled)
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("pre-canceled StatusContext started %d probes, want 0", got)
 		}
+		if got := lookPathCalls.Load(); got != 0 {
+			t.Fatalf("pre-canceled StatusContext performed %d LookPath calls, want 0", got)
+		}
 
-		// 2. Context canceled during probe 1 stops immediately without probing bins 2 or 3.
-		midCtx, cancelMid := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		// 2. Context canceled during probe 1 stops immediately without resolving or probing bins 2 or 3.
+		midCtx, cancelMid := context.WithCancel(context.Background())
 		defer cancelMid()
+		cancelFn.Store(&cancelMid)
 		st := adapter.StatusContext(midCtx)
 		if st.SecurityFloorOK == nil || *st.SecurityFloorOK {
 			t.Fatalf("expected canceled StatusContext fail-closed, got %+v", st)
 		}
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("mid-listing canceled StatusContext started %d probes across 3 distinct bins, want 1", got)
+		}
+		if afterCancel := lookPathCalls.Load() - lookupsAtCancel.Load(); afterCancel != 0 {
+			t.Fatalf("mid-listing canceled StatusContext performed %d LookPath calls after cancel (total=%d), want 0",
+				afterCancel, lookPathCalls.Load())
 		}
 	})
 

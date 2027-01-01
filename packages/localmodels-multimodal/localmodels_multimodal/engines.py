@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -45,15 +46,6 @@ _MFLUX_MIN_PILLOW_VERSION = "13.0.0"
 _MAX_VERSION_COMPONENT = 1_000_000
 _PRE_TAG_RANKS = {"dev": 0, "a": 1, "b": 2, "pre": 3, "rc": 4}
 _POSIX_SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
-
-
-def _strip_single_trailing_newline(text: str) -> str:
-    """Remove only the single stdout line terminator added by print()/echo."""
-    if text.endswith("\r\n"):
-        return text[:-2]
-    if text.endswith("\n"):
-        return text[:-1]
-    return text
 
 
 def _is_safe_version_suffix(text: str) -> bool:
@@ -438,74 +430,70 @@ def _run_checked(argv: List[str], env: Dict[str, str]) -> str:
     return output
 
 
+def _run_json_version_probe(venv_python: Path, script: str, env: Dict[str, str]) -> Tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [str(venv_python), "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+    if proc.returncode != 0:
+        return False, ""
+    raw = (proc.stdout or b"").strip()
+    if not raw:
+        return False, ""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False, ""
+    if not isinstance(payload, dict):
+        return False, ""
+    value = payload.get("version")
+    if not isinstance(value, str):
+        return False, ""
+    return True, value
+
+
 def _probe_installed_package_version(venv_python: Path, package_name: str, env: Dict[str, str]) -> str:
     probe_name = package_name.split()[0].split("==")[0].split(">=")[0].split("<=")[0].split("<")[0].strip()
     if probe_name.startswith("git+"):
         probe_name = "mlx-video"
-    try:
-        proc = subprocess.run(
-            [
-                str(venv_python),
-                "-c",
-                f"import importlib.metadata as m; print(m.version({probe_name!r}))",
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return _strip_single_trailing_newline(proc.stdout or "")
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
+    ok, value = _run_json_version_probe(
+        venv_python,
+        f"import importlib.metadata as m, json; v = m.version({probe_name!r}); "
+        "print(json.dumps({'version': '' if v is None else str(v)}))",
+        env,
+    )
+    return value if ok else ""
 
 
 def _probe_venv_python_version(venv_python: Path, env: Dict[str, str]) -> str:
-    try:
-        proc = subprocess.run(
-            [
-                str(venv_python),
-                "-c",
-                "import platform; print(platform.python_version())",
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return _strip_single_trailing_newline(proc.stdout or "")
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
+    ok, value = _run_json_version_probe(
+        venv_python,
+        "import json, platform; v = platform.python_version(); "
+        "print(json.dumps({'version': '' if v is None else str(v)}))",
+        env,
+    )
+    return value if ok else ""
 
 
 def _probe_pillow_version(venv_python: Path, env: Dict[str, str]) -> str:
     meta_ver = _probe_installed_package_version(venv_python, "pillow", env)
-    attr_ver = ""
-    try:
-        proc = subprocess.run(
-            [
-                str(venv_python),
-                "-c",
-                "import PIL; v = getattr(PIL, '__version__', ''); print('' if v is None else v)",
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode == 0:
-            attr_ver = _strip_single_trailing_newline(proc.stdout or "")
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if not meta_ver:
+        meta_ver = _probe_installed_package_version(venv_python, "Pillow", env)
+    ok_attr, attr_ver = _run_json_version_probe(
+        venv_python,
+        "import PIL, json; v = getattr(PIL, '__version__', ''); "
+        "print(json.dumps({'version': '' if v is None else str(v)}))",
+        env,
+    )
+    if not ok_attr:
+        return ""
     return _select_conservative_pillow_version(attr_ver, meta_ver)
 
 
@@ -534,7 +522,7 @@ def _python_fits_version_bounds(
             )
             if proc.returncode != 0:
                 return False
-            parts = _strip_single_trailing_newline(proc.stdout or "").split()
+            parts = (proc.stdout or "").strip().split()
             if len(parts) == 5:
                 detected_str = _format_version_info_as_pep440(
                     (int(parts[0]), int(parts[1]), int(parts[2]), parts[3], int(parts[4]))

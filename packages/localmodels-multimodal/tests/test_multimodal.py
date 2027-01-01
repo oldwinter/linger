@@ -277,9 +277,9 @@ class MultimodalManagerTests(unittest.TestCase):
             "  cat << 'EOF' > \"$1/bin/python\"\n"
             "#!/bin/sh\n"
             "case \"$*\" in\n"
-            "  *platform.python_version*) echo 3.12.8 ;;\n"
-            "  *\"'pillow'\"*) echo 13.0.0 ;;\n"
-            "  *\"'mflux'\"*) echo 0.25.0 ;;\n"
+            "  *platform.python_version*) printf '{\"version\":\"3.12.8\"}\\n' ;;\n"
+            "  *\"'pillow'\"*|*\"'Pillow'\"*|*__version__*) printf '{\"version\":\"13.0.0\"}\\n' ;;\n"
+            "  *\"'mflux'\"*) printf '{\"version\":\"0.25.0\"}\\n' ;;\n"
             "  *) exit 0 ;;\n"
             "esac\n"
             "EOF\n"
@@ -362,9 +362,9 @@ class MultimodalManagerTests(unittest.TestCase):
             "  cat << 'EOF' > \"$1/bin/python\"\n"
             "#!/bin/sh\n"
             "case \"$*\" in\n"
-            "  *platform.python_version*) echo 3.12.8 ;;\n"
-            "  *\"'pillow'\"*) echo 13.0.0 ;;\n"
-            "  *\"'mflux'\"*) echo 0.25.0 ;;\n"
+            "  *platform.python_version*) printf '{\"version\":\"3.12.8\"}\\n' ;;\n"
+            "  *\"'pillow'\"*|*\"'Pillow'\"*|*__version__*) printf '{\"version\":\"13.0.0\"}\\n' ;;\n"
+            "  *\"'mflux'\"*) printf '{\"version\":\"0.25.0\"}\\n' ;;\n"
             "  *) exit 0 ;;\n"
             "esac\n"
             "EOF\n"
@@ -523,9 +523,9 @@ class MultimodalManagerTests(unittest.TestCase):
                     "  cat << 'EOF' > \"$1/bin/python\"\n"
                     "#!/bin/sh\n"
                     "case \"$*\" in\n"
-                    f"  *platform.python_version*) echo {py_ver} ;;\n"
-                    f"  *\"'pillow'\"*) echo {pil_ver} ;;\n"
-                    "  *\"'mflux'\"*) echo 0.25.0 ;;\n"
+                    f"  *platform.python_version*) printf '{{\"version\":\"{py_ver}\"}}\\n' ;;\n"
+                    f"  *\"'pillow'\"*|*\"'Pillow'\"*|*__version__*) printf '{{\"version\":\"{pil_ver}\"}}\\n' ;;\n"
+                    "  *\"'mflux'\"*) printf '{\"version\":\"0.25.0\"}\\n' ;;\n"
                     "  *) exit 0 ;;\n"
                     "esac\n"
                     "EOF\n"
@@ -762,6 +762,127 @@ class MultimodalManagerTests(unittest.TestCase):
             engines._verify_engine_launchers(space_final / "venv" / "bin", mflux_spec, forbidden_root=space_stage)
             space_run = subprocess.run([str(space_activated)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
             self.assertEqual(space_run.stdout.strip(), "SPACE_OK")
+
+    def test_mflux_real_subprocess_probe_and_staged_install_reject_trailing_cr(self) -> None:
+        from localmodels_multimodal import engines
+
+        if os.name == "nt":
+            self.skipTest("POSIX local wheel installer subprocess boundary test")
+
+        # 1. Direct real subprocess boundary check: PIL.__version__ ending in \r, \n, \r\n, or space
+        #    must survive subprocess framing verbatim and fail strict floor verification.
+        for label, attr_val in (
+            ("trailing_cr", "13.0.0\r"),
+            ("trailing_lf", "13.0.0\n"),
+            ("trailing_crlf", "13.0.0\r\n"),
+            ("trailing_space", "13.0.0 "),
+        ):
+            with self.subTest(direct_probe=label):
+                site_dir = Path(self._tmp.name) / f"probe-site-{label}"
+                (site_dir / "PIL").mkdir(parents=True, exist_ok=True)
+                (site_dir / "PIL" / "__init__.py").write_text(
+                    f"__version__ = {attr_val!r}\n",
+                    encoding="utf-8",
+                )
+                dist_info = site_dir / "pillow-13.0.0.dist-info"
+                dist_info.mkdir(parents=True, exist_ok=True)
+                (dist_info / "METADATA").write_text(
+                    "Metadata-Version: 2.1\nName: pillow\nVersion: 13.0.0\n",
+                    encoding="utf-8",
+                )
+                env = dict(os.environ)
+                env["PYTHONPATH"] = str(site_dir)
+                probed = engines._probe_pillow_version(Path(sys.executable), env)
+                self.assertEqual(probed, attr_val)
+                self.assertFalse(engines._version_at_least(probed, "13.0.0"))
+
+        # 2. Full staged wheel install (uv when present, else pip) with Pillow metadata 13.0.0
+        #    and malformed PIL.__version__ (including trailing \r) must fail closed before activation.
+        use_disable_uv = shutil.which("uv") is None
+        for label, attr_val in (
+            ("trailing_cr", "13.0.0\r"),
+            ("trailing_lf", "13.0.0\n"),
+            ("trailing_space", "13.0.0 "),
+        ):
+            with self.subTest(staged_install=label):
+                index_dir = Path(self._tmp.name) / f"cr-index-{label}"
+                mflux_pkg_dir = index_dir / "mflux"
+                pillow_pkg_dir = index_dir / "pillow"
+                mflux_pkg_dir.mkdir(parents=True, exist_ok=True)
+                pillow_pkg_dir.mkdir(parents=True, exist_ok=True)
+
+                mflux_whl = mflux_pkg_dir / "mflux-0.25.0-py3-none-any.whl"
+                with zipfile.ZipFile(mflux_whl, "w") as zf:
+                    zf.writestr(
+                        "mflux/__init__.py",
+                        "def flux2(): print('OK')\n"
+                        "def flux2_edit(): print('OK')\n"
+                        "def z_image(): print('OK')\n",
+                    )
+                    zf.writestr(
+                        "mflux-0.25.0.dist-info/METADATA",
+                        "Metadata-Version: 2.1\nName: mflux\nVersion: 0.25.0\n",
+                    )
+                    zf.writestr(
+                        "mflux-0.25.0.dist-info/WHEEL",
+                        "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                    )
+                    zf.writestr(
+                        "mflux-0.25.0.dist-info/entry_points.txt",
+                        "[console_scripts]\n"
+                        "mflux-generate-flux2 = mflux:flux2\n"
+                        "mflux-generate-flux2-edit = mflux:flux2_edit\n"
+                        "mflux-generate-z-image-turbo = mflux:z_image\n",
+                    )
+                    zf.writestr("mflux-0.25.0.dist-info/RECORD", "")
+                (mflux_pkg_dir / "index.html").write_text(
+                    f'<a href="{mflux_whl.name}">{mflux_whl.name}</a>\n',
+                    encoding="utf-8",
+                )
+
+                pillow_whl = pillow_pkg_dir / "pillow-13.0.0-py3-none-any.whl"
+                with zipfile.ZipFile(pillow_whl, "w") as zf:
+                    zf.writestr("PIL/__init__.py", f"__version__ = {attr_val!r}\n")
+                    zf.writestr(
+                        "pillow-13.0.0.dist-info/METADATA",
+                        "Metadata-Version: 2.1\nName: pillow\nVersion: 13.0.0\n",
+                    )
+                    zf.writestr(
+                        "pillow-13.0.0.dist-info/WHEEL",
+                        "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                    )
+                    zf.writestr("pillow-13.0.0.dist-info/RECORD", "")
+                (pillow_pkg_dir / "index.html").write_text(
+                    f'<a href="{pillow_whl.name}">{pillow_whl.name}</a>\n',
+                    encoding="utf-8",
+                )
+
+                index_url = index_dir.as_uri()
+                case_root = Path(self._tmp.name) / f"cr-stage-{label}"
+                case_paths = RuntimePaths(
+                    base_dir=case_root / "models",
+                    state_dir=case_root / "state",
+                    tools_dir=case_root / "tools",
+                    home_dir=case_root / "home",
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "UV_DEFAULT_INDEX": index_url,
+                        "PIP_INDEX_URL": index_url,
+                    },
+                ):
+                    with self.assertRaises(MultimodalError) as err_ctx:
+                        install_engine(
+                            "mflux",
+                            case_paths,
+                            self.platform_supported,
+                            lambda _e: None,
+                            python_bin=sys.executable,
+                            disable_uv=use_disable_uv,
+                        )
+                self.assertEqual(err_ctx.exception.code, "INSTALL_VERIFY_FAILED")
+                self.assertFalse(case_paths.engine_root("mflux").exists())
 
     def test_managed_vs_external_engine_detection_and_uninstall_guard(self) -> None:
         external_bin = self.paths.resolved_home() / ".local" / "bin" / "mflux-generate-flux2"

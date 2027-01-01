@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1165,5 +1166,497 @@ func TestUnifiedGatewayListImageModelsRespectsCancellationAndDeduplicatesTimeout
 	}
 	if calls := probeCalls.Load(); calls != 2 {
 		t.Fatalf("total probe calls after recovery = %d, want 2", calls)
+	}
+}
+
+func TestUnifiedGatewayPublicImagePostDeduplicatesTimedOutProbeAndRetriesNextRequest(t *testing.T) {
+	t.Run("hanging_callback_post_runs_single_probe_zero_arbiter_and_retries_after_recovery", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell stub binary test")
+		}
+		tmp := t.TempDir()
+		fixturePNG := filepath.Join(tmp, "fixture.png")
+		if err := os.WriteFile(fixturePNG, minimalValidTestPNG(t), 0o600); err != nil {
+			t.Fatalf("write fixture png: %v", err)
+		}
+		stubBin := filepath.Join(tmp, multimodal.MFluxFlux2CLI)
+		stubScript := "#!/bin/sh\n" +
+			"out=\"\"\n" +
+			"while [ \"$#\" -gt 0 ]; do\n" +
+			"  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n" +
+			"  shift\n" +
+			"done\n" +
+			"cp \"" + fixturePNG + "\" \"$out\"\n"
+		if err := os.WriteFile(stubBin, []byte(stubScript), 0o700); err != nil {
+			t.Fatalf("write stub binary: %v", err)
+		}
+
+		var probeCalls atomic.Int32
+		var shouldHang atomic.Bool
+		shouldHang.Store(true)
+		var unloadCount atomic.Int32
+		var llmLoaded atomic.Bool
+		llmLoaded.Store(true)
+
+		llmCtrl := multimodal.NewSnapshotLLMController(
+			func() *wire.LocalModelsSnapshot {
+				if !llmLoaded.Load() {
+					return &wire.LocalModelsSnapshot{Available: true}
+				}
+				return &wire.LocalModelsSnapshot{
+					Available: true,
+					Models: []wire.LocalModel{
+						{ID: "resident-20b-llm", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 14 << 30},
+					},
+				}
+			},
+			func(context.Context, string) error {
+				unloadCount.Add(1)
+				llmLoaded.Store(false)
+				return nil
+			},
+		)
+		arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes: 24 << 30,
+			SafeBudgetBytes:      14 << 30,
+			PinnedBytes:          1 << 30,
+			LLM:                  llmCtrl,
+		})
+		defer arbiter.Close()
+
+		mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+			BinaryPath:                   stubBin,
+			Arbiter:                      arbiter,
+			ProbeTimeout:                 30 * time.Millisecond,
+			RequireVerifiedSecurityFloor: true,
+			RuntimeProbe: func(ctx context.Context, _ string) (multimodal.MFluxRuntimeProbe, error) {
+				probeCalls.Add(1)
+				if shouldHang.Load() {
+					<-ctx.Done()
+					return multimodal.MFluxRuntimeProbe{Source: "unknown"}, ctx.Err()
+				}
+				return multimodal.MFluxRuntimeProbe{
+					MFluxVersion:  "0.25.0",
+					PythonVersion: "3.12.8",
+					PillowVersion: "13.0.0",
+					Source:        "injected",
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+			Arbiter:        arbiter,
+			MFlux:          mfluxAdapter,
+			StateDirectory: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewLocalMediaService: %v", err)
+		}
+		defer func() { _ = mediaSvc.Close(context.Background()) }()
+
+		gwSvc, _ := newDaemonUnifiedGateway(t.TempDir(), nil, nil, "", nil, nil, mediaSvc)
+		if gwSvc == nil {
+			t.Fatal("newDaemonUnifiedGateway returned nil")
+		}
+		defer gwSvc.Close(context.Background())
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("allocate port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+
+		if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+			Port: &port,
+			ModelExposure: map[string]bool{
+				multimodal.PresetFlux2Klein4BID: true,
+			},
+		}); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		snap, err := gwSvc.Start()
+		if err != nil {
+			t.Fatalf("gwSvc.Start: %v", err)
+		}
+		apiKey, _ := gwSvc.SecretAPIKey()
+
+		getModels := func() (int, string) {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, snap.BaseURL+"/models", nil)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("GET /v1/models: %v", doErr)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode, string(raw)
+		}
+
+		postImage := func() (int, string) {
+			body := `{"model":"` + multimodal.PresetFlux2Klein4BID + `","prompt":"timeout dedupe check","response_format":"b64_json"}`
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, snap.Endpoints.ImagesGenerations, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("POST /v1/images/generations: %v", doErr)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var errDoc struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			_ = json.Unmarshal(raw, &errDoc)
+			return resp.StatusCode, errDoc.Error.Code
+		}
+
+		// 1. Two independent GET /v1/models calls while hanging each run 1 probe.
+		before := probeCalls.Load()
+		st1, body1 := getModels()
+		if st1 != http.StatusOK || !strings.Contains(body1, `"state":"failed"`) {
+			t.Fatalf("GET /v1/models #1 = (%d, %s), want (200, failed)", st1, body1)
+		}
+		if delta := probeCalls.Load() - before; delta != 1 {
+			t.Fatalf("GET /v1/models #1 probe delta = %d, want 1", delta)
+		}
+
+		before = probeCalls.Load()
+		st2, body2 := getModels()
+		if st2 != http.StatusOK || !strings.Contains(body2, `"state":"failed"`) {
+			t.Fatalf("GET /v1/models #2 = (%d, %s), want (200, failed)", st2, body2)
+		}
+		if delta := probeCalls.Load() - before; delta != 1 {
+			t.Fatalf("GET /v1/models #2 probe delta = %d, want 1", delta)
+		}
+
+		// 2. One POST /v1/images/generations while hanging must run only 1 probe,
+		//    return 503 image_security_floor_blocked, and evict 0 LLMs.
+		before = probeCalls.Load()
+		postSt1, postCode1 := postImage()
+		if postSt1 != http.StatusServiceUnavailable || postCode1 != multimodal.CodeImageSecurityFloorBlocked {
+			t.Fatalf("POST #1 while hanging = (%d, %q), want (503, %s)", postSt1, postCode1, multimodal.CodeImageSecurityFloorBlocked)
+		}
+		if delta := probeCalls.Load() - before; delta != 1 {
+			t.Fatalf("POST #1 while hanging ran %d probes, want 1", delta)
+		}
+		if unloadCount.Load() != 0 {
+			t.Fatalf("blocked POST evicted resident LLM %d times, want 0", unloadCount.Load())
+		}
+
+		// 3. A second independent POST while still hanging must still retry once (no sticky timeout cache).
+		before = probeCalls.Load()
+		postSt2, postCode2 := postImage()
+		if postSt2 != http.StatusServiceUnavailable || postCode2 != multimodal.CodeImageSecurityFloorBlocked {
+			t.Fatalf("POST #2 while hanging = (%d, %q), want (503, %s)", postSt2, postCode2, multimodal.CodeImageSecurityFloorBlocked)
+		}
+		if delta := probeCalls.Load() - before; delta != 1 {
+			t.Fatalf("POST #2 while hanging ran %d probes, want 1", delta)
+		}
+		if unloadCount.Load() != 0 {
+			t.Fatalf("second blocked POST evicted resident LLM %d times, want 0", unloadCount.Load())
+		}
+
+		// 4. Recovery immediately restores healthy listing and 200 generation.
+		shouldHang.Store(false)
+		before = probeCalls.Load()
+		st3, body3 := getModels()
+		if st3 != http.StatusOK || !strings.Contains(body3, `"state":"idle"`) {
+			t.Fatalf("GET /v1/models after recovery = (%d, %s), want (200, idle)", st3, body3)
+		}
+		if delta := probeCalls.Load() - before; delta != 1 {
+			t.Fatalf("GET /v1/models after recovery probe delta = %d, want 1", delta)
+		}
+
+		postStOK, postCodeOK := postImage()
+		if postStOK != http.StatusOK || postCodeOK != "" {
+			t.Fatalf("POST after recovery = (%d, %q), want (200, \"\")", postStOK, postCodeOK)
+		}
+		if unloadCount.Load() != 1 {
+			t.Fatalf("recovered POST should soft-yield resident LLM once, got %d", unloadCount.Load())
+		}
+	})
+
+	t.Run("real_subprocess_timeout_post_runs_single_interpreter_start", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX real subprocess interpreter timeout test")
+		}
+		tmp := t.TempDir()
+		fixturePNG := filepath.Join(tmp, "fixture.png")
+		if err := os.WriteFile(fixturePNG, minimalValidTestPNG(t), 0o600); err != nil {
+			t.Fatalf("write fixture png: %v", err)
+		}
+		countFile := filepath.Join(tmp, "probe_starts.log")
+		hangFile := filepath.Join(tmp, "hang.flag")
+		if err := os.WriteFile(hangFile, []byte("1"), 0o600); err != nil {
+			t.Fatalf("write hang flag: %v", err)
+		}
+		fakePy := filepath.Join(tmp, "python3")
+		fakePyScript := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"-I\" ]; then\n" +
+			"  printf '1\\n' >> \"" + countFile + "\"\n" +
+			"  if [ -f \"" + hangFile + "\" ]; then\n" +
+			"    exec sleep 2\n" +
+			"  fi\n" +
+			"  printf '{\"python\":\"3.12.8\",\"mflux\":\"0.25.0\",\"pillow_attr\":\"13.0.0\",\"pillow_meta\":\"13.0.0\"}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"out=\"\"\n" +
+			"while [ \"$#\" -gt 0 ]; do\n" +
+			"  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n" +
+			"  shift\n" +
+			"done\n" +
+			"cp \"" + fixturePNG + "\" \"$out\"\n"
+		if err := os.WriteFile(fakePy, []byte(fakePyScript), 0o700); err != nil {
+			t.Fatalf("write fake python3: %v", err)
+		}
+		stubBin := filepath.Join(tmp, multimodal.MFluxFlux2CLI)
+		if err := os.WriteFile(stubBin, []byte("#!"+fakePy+"\n"), 0o700); err != nil {
+			t.Fatalf("write stubBin: %v", err)
+		}
+
+		readStarts := func() int {
+			raw, err := os.ReadFile(countFile)
+			if err != nil {
+				return 0
+			}
+			return bytes.Count(raw, []byte("\n"))
+		}
+
+		var unloadCount atomic.Int32
+		var llmLoaded atomic.Bool
+		llmLoaded.Store(true)
+		llmCtrl := multimodal.NewSnapshotLLMController(
+			func() *wire.LocalModelsSnapshot {
+				if !llmLoaded.Load() {
+					return &wire.LocalModelsSnapshot{Available: true}
+				}
+				return &wire.LocalModelsSnapshot{
+					Available: true,
+					Models: []wire.LocalModel{
+						{ID: "resident-20b-llm", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 14 << 30},
+					},
+				}
+			},
+			func(context.Context, string) error {
+				unloadCount.Add(1)
+				llmLoaded.Store(false)
+				return nil
+			},
+		)
+		arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes: 24 << 30,
+			SafeBudgetBytes:      14 << 30,
+			PinnedBytes:          1 << 30,
+			LLM:                  llmCtrl,
+		})
+		defer arbiter.Close()
+
+		mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+			BinaryPath:                   stubBin,
+			Arbiter:                      arbiter,
+			ProbeTimeout:                 150 * time.Millisecond,
+			RequireVerifiedSecurityFloor: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+			Arbiter:        arbiter,
+			MFlux:          mfluxAdapter,
+			StateDirectory: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewLocalMediaService: %v", err)
+		}
+		defer func() { _ = mediaSvc.Close(context.Background()) }()
+
+		gwSvc, _ := newDaemonUnifiedGateway(t.TempDir(), nil, nil, "", nil, nil, mediaSvc)
+		if gwSvc == nil {
+			t.Fatal("newDaemonUnifiedGateway returned nil")
+		}
+		defer gwSvc.Close(context.Background())
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("allocate port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+
+		if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+			Port: &port,
+			ModelExposure: map[string]bool{
+				multimodal.PresetFlux2Klein4BID: true,
+			},
+		}); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		snap, err := gwSvc.Start()
+		if err != nil {
+			t.Fatalf("gwSvc.Start: %v", err)
+		}
+		apiKey, _ := gwSvc.SecretAPIKey()
+
+		getModels := func() (int, string) {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, snap.BaseURL+"/models", nil)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("GET /v1/models: %v", doErr)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode, string(raw)
+		}
+
+		postImage := func() (int, string) {
+			body := `{"model":"` + multimodal.PresetFlux2Klein4BID + `","prompt":"real subprocess timeout check","response_format":"b64_json"}`
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, snap.Endpoints.ImagesGenerations, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("POST /v1/images/generations: %v", doErr)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var errDoc struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			_ = json.Unmarshal(raw, &errDoc)
+			return resp.StatusCode, errDoc.Error.Code
+		}
+
+		// 1-2. First and second GET /v1/models while hanging: 1 start each, HTTP 200 failed.
+		for i := 1; i <= 2; i++ {
+			before := readStarts()
+			st, body := getModels()
+			if st != http.StatusOK || !strings.Contains(body, `"state":"failed"`) {
+				t.Fatalf("GET /v1/models #%d = (%d, %s), want (200, failed)", i, st, body)
+			}
+			if delta := readStarts() - before; delta != 1 {
+				t.Fatalf("GET /v1/models #%d started interpreter %d times, want 1", i, delta)
+			}
+		}
+
+		// 3. One POST /v1/images/generations while hanging: 1 start, HTTP 503, 0 unloads.
+		before := readStarts()
+		postSt, postCode := postImage()
+		if postSt != http.StatusServiceUnavailable || postCode != multimodal.CodeImageSecurityFloorBlocked {
+			t.Fatalf("POST while hanging = (%d, %q), want (503, %s)", postSt, postCode, multimodal.CodeImageSecurityFloorBlocked)
+		}
+		if delta := readStarts() - before; delta != 1 {
+			t.Fatalf("POST while hanging started interpreter %d times, want 1", delta)
+		}
+		if unloadCount.Load() != 0 {
+			t.Fatalf("blocked POST evicted resident LLM %d times, want 0", unloadCount.Load())
+		}
+
+		// 4. First GET /v1/models after recovery: 1 start, HTTP 200 idle.
+		if err := os.Remove(hangFile); err != nil {
+			t.Fatalf("remove hang flag: %v", err)
+		}
+		before = readStarts()
+		stRec, bodyRec := getModels()
+		if stRec != http.StatusOK || !strings.Contains(bodyRec, `"state":"idle"`) {
+			t.Fatalf("GET /v1/models after recovery = (%d, %s), want (200, idle)", stRec, bodyRec)
+		}
+		if delta := readStarts() - before; delta != 1 {
+			t.Fatalf("GET /v1/models after recovery started interpreter %d times, want 1", delta)
+		}
+
+		// 5. Next GET /v1/models hits probeCache: 0 starts, HTTP 200 idle.
+		before = readStarts()
+		stCached, bodyCached := getModels()
+		if stCached != http.StatusOK || !strings.Contains(bodyCached, `"state":"idle"`) {
+			t.Fatalf("GET /v1/models cached = (%d, %s), want (200, idle)", stCached, bodyCached)
+		}
+		if delta := readStarts() - before; delta != 0 {
+			t.Fatalf("GET /v1/models cached started interpreter %d times, want 0", delta)
+		}
+
+		// 6. POST after recovery hits probeCache: 0 starts, HTTP 200, 1 soft yield.
+		before = readStarts()
+		postOK, codeOK := postImage()
+		if postOK != http.StatusOK || codeOK != "" {
+			t.Fatalf("POST after recovery = (%d, %q), want (200, \"\")", postOK, codeOK)
+		}
+		if delta := readStarts() - before; delta != 0 {
+			t.Fatalf("POST after recovery started interpreter %d times, want 0", delta)
+		}
+		if unloadCount.Load() != 1 {
+			t.Fatalf("recovered POST soft-yielded resident LLM %d times, want 1", unloadCount.Load())
+		}
+	})
+}
+
+func TestUnifiedGatewayListImageModelsMidCancelStopsLookPath(t *testing.T) {
+	binDir := t.TempDir()
+	bins := map[string]string{
+		multimodal.MFluxFlux2CLI:       filepath.Join(binDir, multimodal.MFluxFlux2CLI),
+		multimodal.MFluxFlux2EditCLI:   filepath.Join(binDir, multimodal.MFluxFlux2EditCLI),
+		multimodal.MFluxZImageTurboCLI: filepath.Join(binDir, multimodal.MFluxZImageTurboCLI),
+	}
+	for _, p := range bins {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write stub %s: %v", p, err)
+		}
+	}
+
+	midCtx, cancelMid := context.WithCancel(context.Background())
+	defer cancelMid()
+
+	var lookPathCalls atomic.Int32
+	var probeCalls atomic.Int32
+	var lookupsAtCancel atomic.Int32
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		LookPath: func(file string) (string, error) {
+			lookPathCalls.Add(1)
+			if p, ok := bins[file]; ok {
+				return p, nil
+			}
+			return "", errors.New("not found")
+		},
+		ProbeTimeout:                 2 * time.Second,
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(ctx context.Context, _ string) (multimodal.MFluxRuntimeProbe, error) {
+			probeCalls.Add(1)
+			lookupsAtCancel.Store(lookPathCalls.Load())
+			cancelMid()
+			<-ctx.Done()
+			return multimodal.MFluxRuntimeProbe{Source: "unknown"}, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() { _ = mediaSvc.Close(context.Background()) }()
+
+	adapter := &imageGatewayAdapter{media: mediaSvc}
+	got := adapter.ListImageModels(midCtx)
+	if len(got) != 0 {
+		t.Fatalf("ListImageModels(mid-cancel) returned %d models, want 0", len(got))
+	}
+	if probes := probeCalls.Load(); probes != 1 {
+		t.Fatalf("ListImageModels(mid-cancel) ran %d probes, want 1", probes)
+	}
+	if afterCancel := lookPathCalls.Load() - lookupsAtCancel.Load(); afterCancel != 0 {
+		t.Fatalf("ListImageModels(mid-cancel) performed %d LookPath calls after cancel (total=%d), want 0",
+			afterCancel, lookPathCalls.Load())
 	}
 }
