@@ -2,6 +2,82 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.18.0",
+      "publishedAt": "2027-01-02",
+      "zh": {
+        "headline": "3D 大厦 81 款音乐小人与画布联动、软件工厂视图、全局离线听写与通话倒计时、移动端断点续传及内网网页通道",
+        "summary": "本次版本围绕可视化协同体验、桌面生产力效率与跨端连接能力带来全面升级。3D 智能体大厦内置全部 81 款音乐小人角色，并与 2D 协作画布实现角色检查与双向联动，同时焕新电影级主页与交互式房间演示。工作项上线「软件工厂」看板视图，会议工作区完成模板、系列默认配置与偏好设置的界面及命令行全量对齐，桌面端新增跨应用全局离线听写、系统通话 5 秒录音倒计时与官方及自定义插件市场，桌面伴侣端上线默认关闭的内网网页访问通道。Android 与 iOS 移动客户端新增可断点续传的附件下载、后台进度通知与跨电脑来源标识，全端同步强化隐私气闸严格模式、本地模型内存协调与电脑操控稳定性。",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "studio",
+            "actionPath": "studio",
+            "title": "3D 智能体大厦 81 款音乐小人、3D 角色检查器与画布双向联动，及电影级主页焕新",
+            "summary": "3D 智能体大厦全面内置 81 款音乐小人角色，支持按名称、编号与乐器/节拍/音符系列实时检索，并可一键切换办公角色与音乐小人模式或定制多张办公桌摆件。2D 协作画布同步为角色卡片新增 81 款音乐小人徽章与按需加载的 3D 角色检查器，支持拖动与方向键多角度旋转、重置视角，并与 3D 智能体大厦实现点击双向定位跳转，切换更流畅。主页同步融合电影级视觉动效、多场景展示与交互式房间体验，带来更直观的产品上手预览。"
+          },
+          {
+            "icon": "layout",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "工作项软件工厂视图、会议工作区命令行对齐、全局离线听写与通话倒计时及插件市场",
+            "summary": "工作项上线全新「软件工厂」看板视图，提供实况运行与隔离沙盒演练双模式、24 小时流转图、成员队列悬停联动、批量批审及收起式高级设置（默认遵循系统减弱动效与省电偏好）。会议工作区补齐模板、系列默认配置与偏好设置的界面及命令行全量对齐。桌面端新增跨应用全局离线听写（自定义快捷键、按住或按键切换、浮动预览、密码框与剪贴板保护及一键兜底复制）与系统通话自动检测及 5 秒录音倒计时横幅（支持排除应用、勿扰暂停、通话结束自动停止与本地/云端转写提示）。桌面端同步支持浏览并安装官方及自定义 GitHub 插件市场，可在设置页查看实时进度安装依赖并完成浏览器登录。"
+          },
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/computers",
+            "title": "移动端可断点续传附件下载与来源透明标识，及桌面伴侣端内网网页访问通道",
+            "summary": "Android 与 iOS 移动客户端上线房间附件断点续传下载与完整性校验本地缓存，支持后台下载进度通知、随时暂停与断点续传、已缓存文件秒开以及系统安全分享；聊天界面清晰区分当前执行电脑与共享空间托管来源，即使电脑离线也能随时下载并查看已同步附件，并优化了离线重启后的消息缓存恢复。桌面伴侣端新增默认关闭的「内网网页访问通道」，允许本人已配对手机通过加密连接访问家庭或办公局域网中的路由器、NAS 与本地开发预览页，仅支持在电脑本机修改放行清单，始终屏蔽本机服务与高危端口，并在离线飞行模式下严格拦截。"
+          }
+        ],
+        "fixes": [
+          "桌面端与伴侣端：官方插件市场包经校验后无需开启未验证插件开关即可运行，安装依赖时保留既有授权与配置、显示平稳进度并支持取消后立即重装，大型插件改用增量校验大幅提速保存；PDF 预览支持竖向连续滚动，隔离预览补充来源与权限策略；优化桌面弹窗提示文案，收紧工作区、压缩包、拖放与本地代码仓库目录边界，并强化伴侣端空间发布与配额序列化稳定性",
+          "聊天与界面体验：切换房间时按需读取草稿减少卡顿，将外部访问熔断提醒置顶至折叠区域之外，Another Me 新消息首次阅读保持静默提醒；统一设置页顶部按钮与插件开关对齐样式并移除重复的保持在线开关；全面收紧聊天链接、OAuth 授权、分享弹窗、插件设置、Webhook 与网页搜索密钥链接校验，减少异常返回引起的界面故障并防止工作项、技能、知识库、回收站与消息渠道重复提交",
+          "本地模型与多模态：将本机内存统计对齐 Apple 芯片 Metal 可用工作集与 24 GB 预算上限，新增毫秒级本地内存让渡协同与有界调优重启回滚；加固模型下载完整性校验、断点续传、磁盘空间预检与离线飞行模式保护；拦截不完整的自备密钥（BYOK）保存并保护模型来源更新；修复本地运行时安装与切换并发冲突，Android 端侧模型加载前先校验推理组件就绪状态并统一硬件徽章显示",
+          "隐私气闸与安全加固：跨全部本地通道与流式转发持续加固隐私气闸严格模式，强化对分段、结构化内容、多列表格、特殊标点与标签拆分等复杂文本的识别边界，消除真实代码与日常文档误判并将复杂扫描控制在稳定低耗时；强化企业会话有效期续期与多租户登录策略；收紧技能包与本地代码仓库边界、MCP 响应解压上限与拒绝闸门、浏览器与工作区预览隔离，并兼容 Linux 沙盒下的工作区写入",
+          "移动端与跨端协同：Android 与 iOS 优化后台附件下载结算、锁屏权限回收、系统分享与冷启动缓存消息恢复；消除首次连接重复拉取事件以及多电脑切换时的暂停与撤回状态竞态；串行化端侧离线流式输出并限制文本缓存上限以防抖动与截断；加固桌面端与移动端配对链接校验、异常消息数据防护与渠道打开切换体验",
+          "房间、资料库、会议与性能：统一房间、文档、画廊、评论、发布组、采集视图、会议、个人脉搏与工作项访问权限，及时回收撤回附件、已离开成员编辑权限与已停用企业账号访问，并理顺成员移除时的侧聊清理顺序；新生成的中文日周报、知识库、随手记与会议纪要自动统一为简体中文并修复升级后折叠异常，同时尊重账号语言；改进大体积邮件草稿上传、Notion 日期范围与 Slack 导入标识；加速重启语音恢复与高频状态查询，补齐断连流式用量统计",
+          "语音与电脑操控：电脑操控与浏览器操控新增轻量级界面顾问、步骤里程碑记录、重复列表折叠、跨语言界面检索与前台桌面租约协作；强化受限应用命令拦截边界，同时减少正常开发命令误判与高负载卡顿，并优化 Linux 进程清理响应；停止对已删除房间或子话题的语音整理，重启时自动补齐仅含转写的待完成采集任务，并优化语音纠偏输入法体验与异常提示"
+        ]
+      },
+      "en": {
+        "headline": "3D Agent Tower 81 Music Minis & Canvas Sync, Software Factory View, Global Offline Dictation, Mobile Resumable Downloads & Intranet Web Access",
+        "summary": "This release elevates visual collaboration, desktop productivity, and cross-device connectivity across LingerX. The 3D Agent Tower embeds all 81 Music Mini characters with bidirectional 2D Canvas inspection and a refreshed cinematic homepage with an interactive room demo. Work Items launches the Software Factory view, Meeting Workspace reaches UI and CLI parity for templates, series defaults, and preferences, Desktop adds cross-app global offline dictation, a 5-second OS call countdown banner, and GitHub plugin marketplaces, and Desktop Companion introduces opt-in intranet web access. The Mobile App (Android and iOS) gains resumable attachment downloads, background progress notifications, and cross-computer source labels, alongside major Privacy Airlock, local-model memory, and Computer Use upgrades.",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "studio",
+            "actionPath": "studio",
+            "title": "3D Agent Tower 81 Music Minis, 3D Turntable inspector, bidirectional Canvas sync & cinematic homepage",
+            "summary": "The 3D Agent Tower now includes all 81 Music Mini characters with live search and filtering by name, number, or family, instant switching between Office Bots and Music Minis, and customizable multi-desk figurines. On the 2D Ops Canvas, agent cards display matching 81 Music Mini badges with an on-demand 3D Turntable inspector supporting drag and keyboard rotation plus view reset, and bidirectional selection lets you jump seamlessly between any character on the Canvas and in the 3D Tower. The homepage has also been refreshed with cinematic visuals, curated scenes, and an interactive room demo for a clearer first-run preview."
+          },
+          {
+            "icon": "layout",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Work Items Software Factory view, Meeting Workspace CLI parity, global offline dictation, call countdown & plugin marketplaces",
+            "summary": "Work Items adds a Software Factory board view with live operations and an isolated sandbox demo, a 24-hour flow chart, agent crew highlighting, batch approvals, and tucked advanced settings that respect reduced-motion preferences. Meeting Workspace completes UI and CLI parity for templates, series defaults, and preferences. Desktop introduces cross-app global offline dictation (custom shortcut, hold or toggle modes, live floating preview, secure-field and clipboard guards, and one-click fallback copy) plus automatic call detection with a 5-second countdown banner, app exclusions, Do Not Disturb pause, auto-stop, and cloud-vs-local alerts. Desktop also supports browsing and installing plugins from official and custom GitHub marketplaces with Setup dependency progress and browser sign-in."
+          },
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/computers",
+            "title": "Mobile resumable attachment downloads & source transparency, plus Desktop Companion intranet web access",
+            "summary": "The Mobile App (Android and iOS) adds resumable room attachment downloads backed by an integrity-verified local cache, background progress notifications, pause and resume controls, instant opens for cached files, and secure native sharing. Conversations now clearly distinguish the active execution computer from shared workspace storage so synced files stay accessible even when a computer is offline, alongside smoother offline-restart cache recovery. Desktop Companion adds opt-in intranet web access so your Paired Phone can open home or office network pages (routers, NAS, local dev previews) over an encrypted connection—managed strictly on the host computer, always blocking host services and high-risk ports, and blocked automatically in offline Air-Gap mode."
+          }
+        ],
+        "fixes": [
+          "Desktop & Companion: Verified official marketplace plugins run without enabling unverified local plugins, keeping grants and settings across installs with steady progress, fast restarts, and cached checks; added vertical PDF preview scroll, isolated preview policies, cleaner overlay banners, tighter archive/drop/repository paths, and serialized Companion quotas",
+          "Chat & Web Experience: Lazily load room drafts on switch, hoist outbound pause banners above folds, keep Another Me notices silent on first read, align Settings/Connectors/Library controls, and remove a duplicate keep-online switch; tightened URL checks for chat links, OAuth, share dialogs, plugins, webhooks, and search keys, and guarded UI error copy and double-submits across Work Items, Skills, Wiki, Trash, and channels",
+          "Local Models & Multimodal: Aligned host memory telemetry with Apple silicon Metal working-set and 24 GB budgets, added sub-100ms local memory yield coordination, and bounded tuning rollback; hardened verified resumable model downloads with disk preflight and Air-Gap guards; rejected incomplete BYOK saves and guarded source updates; improved runtime switch stability and Android on-device readiness checks and badges",
+          "Privacy Airlock & Security: Hardened Strict Privacy Airlock across all local and streaming channels for split, structured, tabular, and fragmented text while eliminating real-code false positives and bounding scan latency; enforced enterprise session lifetimes on renewal and login; tightened repository/skill boundaries, MCP decompression caps, tool preview roots, and Linux sandbox writes",
+          "Mobile & Cross-Device: Refined Android and iOS background attachment downloads, secure file sharing, lock cleanup, and cold-restart cached message recovery; eliminated duplicate initial event drains and multi-computer pause/retraction races; serialized on-device offline streaming with bounded buffers; and hardened pairing link validation, Desktop iMessage handling, and channel open controls",
+          "Rooms / Library / Meetings: Unified access across rooms, docs, galleries, captures, meetings, Pulse, and Work Items, revoking withdrawn files, departed edits, and suspended accounts cleanly; auto-simplified new Chinese reports, Wiki, and meeting notes and repaired collapsed upgrades; improved Gmail, Notion, and Slack imports; sped up restart voice recovery, runtime queries, and disconnect usage accounting",
+          "Voice & Computer Use: Added a lightweight UI advisor, milestone tracking, sibling folding, cross-language search, and foreground desktop leases; tightened blocked-app command guards while cutting benign false positives and high-load latency; improved Linux cleanup; stopped voice processing on deleted rooms, restored pending transcript captures on restart, and refined voice-steering input and error handling"
+        ]
+      }
+    },
+    {
       "version": "0.17.0",
       "publishedAt": "2026-12-31",
       "zh": {
