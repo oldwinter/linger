@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -1451,4 +1453,635 @@ func TestAntigravityKeychainProjectionPurgeFailureFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func withAntigravityKeychainMetaAccountProbeForTest(
+	t *testing.T,
+	fn func(context.Context, string) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error),
+) {
+	t.Helper()
+	withAntigravityKeychainHooks(t, "darwin", nil, func() bool { return false })
+	antigravityKeychainHooksMu.Lock()
+	origMetaAccount := antigravityKeychainMetaAccountFn
+	origMeta := antigravityKeychainMetaFn
+	origMetaHooked := antigravityKeychainMetaHooked
+	antigravityKeychainMetaAccountFn = fn
+	antigravityKeychainMetaFn = probeAntigravityKeychainMetadataPlatform
+	antigravityKeychainMetaHooked = true
+	antigravityKeychainHooksMu.Unlock()
+	t.Cleanup(func() {
+		antigravityKeychainHooksMu.Lock()
+		antigravityKeychainMetaAccountFn = origMetaAccount
+		antigravityKeychainMetaFn = origMeta
+		antigravityKeychainMetaHooked = origMetaHooked
+		antigravityKeychainHooksMu.Unlock()
+	})
+}
+
+func withAntigravityKeychainLaunchSecretAccountReaderForTest(
+	t *testing.T,
+	fn func(context.Context, string) ([]byte, error),
+) {
+	t.Helper()
+	withAntigravityKeychainHooks(t, "darwin", nil, func() bool { return false })
+	antigravityKeychainHooksMu.Lock()
+	origAccountFn := antigravityKeychainLaunchSecretAccountFn
+	origLaunchFn := antigravityKeychainLaunchSecretFn
+	origHooked := antigravityKeychainLaunchSecretHooked
+	antigravityKeychainLaunchSecretAccountFn = fn
+	antigravityKeychainLaunchSecretFn = readAntigravityKeychainSecretForLaunchPlatform
+	antigravityKeychainLaunchSecretHooked = true
+	antigravityKeychainHooksMu.Unlock()
+	t.Cleanup(func() {
+		antigravityKeychainHooksMu.Lock()
+		antigravityKeychainLaunchSecretAccountFn = origAccountFn
+		antigravityKeychainLaunchSecretFn = origLaunchFn
+		antigravityKeychainLaunchSecretHooked = origHooked
+		antigravityKeychainHooksMu.Unlock()
+	})
+}
+
+func TestAntigravityKeychainAccountPriorityAndArgBuilders(t *testing.T) {
+	t.Parallel()
+	wantAccounts := []string{"antigravity-unified", "antigravity"}
+	if !slices.Equal(antigravityKeychainAccounts[:], wantAccounts) {
+		t.Fatalf("antigravityKeychainAccounts = %v, want %v", antigravityKeychainAccounts, wantAccounts)
+	}
+	for _, account := range wantAccounts {
+		metaArgs := antigravityKeychainMetadataArgsForAccount(account)
+		wantMeta := []string{"find-generic-password", "-s", AntigravityKeychainService, "-a", account}
+		if !slices.Equal(metaArgs, wantMeta) {
+			t.Fatalf("metadata args(%q) = %v, want %v", account, metaArgs, wantMeta)
+		}
+		for _, forbidden := range []string{"-w", "-g"} {
+			if slices.Contains(metaArgs, forbidden) {
+				t.Fatalf("zero-prompt metadata args(%q) must never contain %q: %v", account, forbidden, metaArgs)
+			}
+		}
+		secretArgs := antigravityKeychainLaunchSecretArgsForAccount(account)
+		wantSecret := []string{"find-generic-password", "-s", AntigravityKeychainService, "-a", account, "-w"}
+		if !slices.Equal(secretArgs, wantSecret) {
+			t.Fatalf("launch secret args(%q) = %v, want %v", account, secretArgs, wantSecret)
+		}
+	}
+}
+
+func TestAntigravityKeychainUnifiedPriorityAndFallbackMetadata(t *testing.T) {
+	type accountMetaResult struct {
+		meta   AntigravityKeychainMetadata
+		status AntigravityKeychainProbeStatus
+		err    error
+	}
+
+	var (
+		mu      sync.Mutex
+		entries = make(map[string]accountMetaResult)
+		queried []string
+	)
+	resetQueried := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := slices.Clone(queried)
+		queried = nil
+		return out
+	}
+	setEntry := func(account string, res accountMetaResult) {
+		mu.Lock()
+		entries[account] = res
+		mu.Unlock()
+	}
+
+	withAntigravityKeychainMetaAccountProbeForTest(t, func(_ context.Context, account string) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+		mu.Lock()
+		queried = append(queried, account)
+		res, ok := entries[account]
+		mu.Unlock()
+		if !ok {
+			return AntigravityKeychainMetadata{}, AntigravityKeychainNotFound, nil
+		}
+		return res.meta, res.status, res.err
+	})
+
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyMeta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/alice/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261215174214Z",
+		ModifiedAt:   "20261215174214Z",
+	}
+	unifiedMeta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/alice/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityUnifiedKeychainAccount,
+		CreatedAt:    "20261228164607Z",
+		ModifiedAt:   "20261231064323Z",
+	}
+
+	// 1. Only legacy `antigravity` exists: checks unified first (44), then falls back to legacy.
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{status: AntigravityKeychainNotFound})
+	setEntry(AntigravityKeychainAccount, accountMetaResult{meta: legacyMeta, status: AntigravityKeychainFound})
+	mode, revLegacyOnly, present := AntigravityCredentialProbe(env)
+	if mode != AntigravityStorageKeychain || !present || revLegacyOnly == "" {
+		t.Fatalf("legacy-only probe = (%s, %q, %v), want (keychain, non-empty, true)", mode, revLegacyOnly, present)
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount, AntigravityKeychainAccount}) {
+		t.Fatalf("legacy-only probe order = %v, want [antigravity-unified antigravity]", calls)
+	}
+	authLegacyOnly, acctLegacyOnly := AntigravitySessionFingerprintsForMode(env, true)
+	resetQueried()
+
+	// 2. Adding `antigravity-unified` alongside stale `antigravity` (even with identical
+	// timestamps) MUST prefer `antigravity-unified`, skip querying legacy, and strictly
+	// change both credential revision and stable account/auth fingerprints.
+	unifiedSameTimes := legacyMeta
+	unifiedSameTimes.Account = AntigravityUnifiedKeychainAccount
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{meta: unifiedSameTimes, status: AntigravityKeychainFound})
+	mode, revUnifiedSameTimes, present := AntigravityCredentialProbe(env)
+	if mode != AntigravityStorageKeychain || !present {
+		t.Fatalf("both-exist probe = (%s, %q, %v), want (keychain, non-empty, true)", mode, revUnifiedSameTimes, present)
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("both-exist probe queried legacy unnecessarily: %v", calls)
+	}
+	if revUnifiedSameTimes == revLegacyOnly {
+		t.Fatal("adding antigravity-unified alongside legacy did not change AntigravityCredentialRevision")
+	}
+	authUnifiedSameTimes, acctUnifiedSameTimes := AntigravitySessionFingerprintsForMode(env, true)
+	resetQueried()
+	if authUnifiedSameTimes == authLegacyOnly || acctUnifiedSameTimes == acctLegacyOnly {
+		t.Fatal("adding antigravity-unified alongside legacy did not change auth/account fingerprints")
+	}
+
+	// 3. Updating `antigravity-unified` mdat strictly changes AntigravityCredentialRevision
+	// while keeping stable resident auth/account fingerprints constant; updating cdat changes all.
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{meta: unifiedMeta, status: AntigravityKeychainFound})
+	revUnified1 := AntigravityCredentialRevision(env)
+	authUnified1, acctUnified1 := AntigravitySessionFingerprintsForMode(env, true)
+	resetQueried()
+
+	unifiedRefreshed := unifiedMeta
+	unifiedRefreshed.ModifiedAt = "20261231071500Z"
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{meta: unifiedRefreshed, status: AntigravityKeychainFound})
+	revUnifiedMdat := AntigravityCredentialRevision(env)
+	authUnifiedMdat, acctUnifiedMdat := AntigravitySessionFingerprintsForMode(env, true)
+	resetQueried()
+	if revUnifiedMdat == revUnified1 {
+		t.Fatal("updating antigravity-unified mdat did not change AntigravityCredentialRevision")
+	}
+	if authUnifiedMdat != authUnified1 || acctUnifiedMdat != acctUnified1 {
+		t.Fatal("routine antigravity-unified mdat refresh unexpectedly churned stable auth/account fingerprints")
+	}
+
+	// Mutating stale legacy metadata while unified exists must not affect fingerprints.
+	staleLegacyEdited := legacyMeta
+	staleLegacyEdited.ModifiedAt = "20261231080000Z"
+	staleLegacyEdited.CreatedAt = "20261231080000Z"
+	setEntry(AntigravityKeychainAccount, accountMetaResult{meta: staleLegacyEdited, status: AntigravityKeychainFound})
+	if gotRev := AntigravityCredentialRevision(env); gotRev != revUnifiedMdat {
+		t.Fatal("mutating stale legacy entry affected revision while antigravity-unified is active")
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("stale legacy check should not have been queried: %v", calls)
+	}
+
+	unifiedRelogin := unifiedRefreshed
+	unifiedRelogin.CreatedAt = "20261231090000Z"
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{meta: unifiedRelogin, status: AntigravityKeychainFound})
+	revUnifiedCdat := AntigravityCredentialRevision(env)
+	authUnifiedCdat, acctUnifiedCdat := AntigravitySessionFingerprintsForMode(env, true)
+	resetQueried()
+	if revUnifiedCdat == revUnifiedMdat || authUnifiedCdat == authUnified1 || acctUnifiedCdat == acctUnified1 {
+		t.Fatal("updating antigravity-unified cdat did not change revision and stable fingerprints")
+	}
+
+	// 4. Only `antigravity-unified` exists (fresh agy >= 1.6.7 install, legacy absent).
+	setEntry(AntigravityKeychainAccount, accountMetaResult{status: AntigravityKeychainNotFound})
+	mode, revUnifiedOnly, present := AntigravityCredentialProbe(env)
+	if mode != AntigravityStorageKeychain || !present || revUnifiedOnly != revUnifiedCdat {
+		t.Fatalf("unified-only probe = (%s, %q, %v), want (keychain, %q, true)", mode, revUnifiedOnly, present, revUnifiedCdat)
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("unified-only probe calls = %v, want [antigravity-unified]", calls)
+	}
+
+	// 5. Neither exists (both exit 44): falls back to file_store and marks absent.
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{status: AntigravityKeychainNotFound})
+	setEntry(AntigravityKeychainAccount, accountMetaResult{status: AntigravityKeychainNotFound})
+	mode, revNeither, present := AntigravityCredentialProbe(env)
+	if mode != AntigravityStorageFileStore || present || revNeither == revUnifiedOnly {
+		t.Fatalf("neither-exist probe = (%s, %q, %v), want (file_store, distinct, false)", mode, revNeither, present)
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount, AntigravityKeychainAccount}) {
+		t.Fatalf("neither-exist probe calls = %v, want [antigravity-unified antigravity]", calls)
+	}
+
+	// 6. Unified non-44 error (locked/denied) while legacy exists MUST fail closed:
+	// never fall back to legacy, mark checked fingerprint inconclusive, and sanitize errors.
+	const rawSecretErr = "security stderr leak-meta-secret-token"
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{
+		status: AntigravityKeychainUnavailable,
+		err:    errors.New(rawSecretErr),
+	})
+	setEntry(AntigravityKeychainAccount, accountMetaResult{meta: legacyMeta, status: AntigravityKeychainFound})
+	metaOut, statusOut, errOut := probeAntigravityKeychainMetadataPlatform(context.Background())
+	if statusOut != AntigravityKeychainUnavailable || metaOut != (AntigravityKeychainMetadata{}) || errOut == nil {
+		t.Fatalf("unified non-44 probe = (%+v, %v, %v), want unavailable with error", metaOut, statusOut, errOut)
+	}
+	if strings.Contains(errOut.Error(), "leak-meta-secret-token") {
+		t.Fatalf("metadata probe error leaked raw stderr: %v", errOut)
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("unified non-44 probe must not fall back to legacy: %v", calls)
+	}
+	fpChecked, inconclusive := AntigravityAccountIdentityFingerprintChecked(env)
+	if !inconclusive || fpChecked != "" {
+		t.Fatalf("checked fingerprint on unified non-44 = (%q, %v), want (\"\", true)", fpChecked, inconclusive)
+	}
+	resetQueried()
+
+	// 7. Minimal/empty and unrecognized metadata formats still distinguish unified vs legacy
+	// and preserve rawDigest changes.
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{
+		meta:   ParseAntigravityKeychainMetadata(""),
+		status: AntigravityKeychainFound,
+	})
+	metaEmptyUnified, statusEmptyUnified, errEmptyUnified := probeAntigravityKeychainMetadataPlatform(context.Background())
+	if errEmptyUnified != nil || statusEmptyUnified != AntigravityKeychainFound || metaEmptyUnified.Account != AntigravityUnifiedKeychainAccount {
+		t.Fatalf("empty unified meta = (%+v, %v, %v)", metaEmptyUnified, statusEmptyUnified, errEmptyUnified)
+	}
+	setEntry(AntigravityUnifiedKeychainAccount, accountMetaResult{status: AntigravityKeychainNotFound})
+	setEntry(AntigravityKeychainAccount, accountMetaResult{
+		meta:   ParseAntigravityKeychainMetadata(""),
+		status: AntigravityKeychainFound,
+	})
+	metaEmptyLegacy, statusEmptyLegacy, errEmptyLegacy := probeAntigravityKeychainMetadataPlatform(context.Background())
+	if errEmptyLegacy != nil || statusEmptyLegacy != AntigravityKeychainFound || metaEmptyLegacy.Account != AntigravityKeychainAccount {
+		t.Fatalf("empty legacy meta = (%+v, %v, %v)", metaEmptyLegacy, statusEmptyLegacy, errEmptyLegacy)
+	}
+	if metaEmptyUnified.Fingerprint() == "" || metaEmptyLegacy.Fingerprint() == "" ||
+		metaEmptyUnified.Fingerprint() == metaEmptyLegacy.Fingerprint() ||
+		metaEmptyUnified.StableIdentityFingerprint() == metaEmptyLegacy.StableIdentityFingerprint() {
+		t.Fatalf("empty-output metadata failed to distinguish unified vs legacy: unified=(%q,%q) legacy=(%q,%q)",
+			metaEmptyUnified.Fingerprint(), metaEmptyUnified.StableIdentityFingerprint(),
+			metaEmptyLegacy.Fingerprint(), metaEmptyLegacy.StableIdentityFingerprint())
+	}
+
+	rawV1 := ParseAntigravityKeychainMetadata("unexpected-format-v1")
+	rawV1.Account = AntigravityUnifiedKeychainAccount
+	rawV2 := ParseAntigravityKeychainMetadata("unexpected-format-v2")
+	rawV2.Account = AntigravityUnifiedKeychainAccount
+	if rawV1.Fingerprint() == rawV2.Fingerprint() || rawV1.StableIdentityFingerprint() == rawV2.StableIdentityFingerprint() {
+		t.Fatal("unrecognized metadata with filled account lost rawDigest differentiation")
+	}
+}
+
+func TestAntigravityKeychainUnifiedPriorityAndFallbackLaunchProjection(t *testing.T) {
+	type accountSecretResult struct {
+		raw []byte
+		err error
+	}
+
+	var (
+		mu      sync.Mutex
+		entries = make(map[string]accountSecretResult)
+		queried []string
+	)
+	resetQueried := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := slices.Clone(queried)
+		queried = nil
+		return out
+	}
+	setEntry := func(account string, res accountSecretResult) {
+		mu.Lock()
+		entries[account] = res
+		mu.Unlock()
+	}
+
+	withAntigravityKeychainLaunchSecretAccountReaderForTest(t, func(_ context.Context, account string) ([]byte, error) {
+		mu.Lock()
+		queried = append(queried, account)
+		res, ok := entries[account]
+		mu.Unlock()
+		if !ok {
+			return nil, ErrAntigravityKeychainItemNotFound
+		}
+		return res.raw, res.err
+	})
+
+	wrapGoKeyring := func(s string) []byte {
+		return []byte(antigravityGoKeyringBase64Prefix + base64.StdEncoding.EncodeToString([]byte(s)) + "\n")
+	}
+
+	staleLegacyJSON := `{"auth_method":"consumer","id_token_email":"stale-legacy@example.com","token":{"access_token":"test-access-stale-legacy","refresh_token":"test-refresh-stale-legacy"}}`
+	unifiedExplicitJSON := `{"auth_method":"consumer","unified":true,"id_token_email":"active-unified@example.com","token":{"access_token":"test-access-active-unified","refresh_token":"test-refresh-active-unified"}}`
+	// Stored under -a antigravity-unified without an explicit `"unified": true` field (omitempty).
+	unifiedImplicitJSON := `{"auth_method":"consumer","id_token_email":"implicit-unified@example.com","token":{"access_token":"test-access-implicit-unified","refresh_token":"test-refresh-implicit-unified"}}`
+	staleHostFileJSON := `{"auth_method":"consumer","id_token_email":"host-file@example.com","token":{"access_token":"test-access-host-file","refresh_token":"test-refresh-host-file"}}`
+
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	userHome := t.TempDir()
+	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range antigravityOAuthFiles {
+		if err := os.WriteFile(filepath.Join(sourceDir, name), []byte(staleHostFileJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := map[string]string{"HOME": userHome}
+	identity := antigravityTestIdentity()
+
+	assertProjectedUnified := func(t *testing.T, appDataDir, wantJSON, wantEmail string) {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(appDataDir, antigravityOAuthTokenFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale legacy file %s survived unified projection: err=%v", antigravityOAuthTokenFile, err)
+		}
+		gotUnified, err := os.ReadFile(filepath.Join(appDataDir, antigravityUnifiedOAuthTokenFile))
+		if err != nil || string(gotUnified) != wantJSON {
+			t.Fatalf("projected unified token = %q err=%v, want %q", string(gotUnified), err, wantJSON)
+		}
+		gotSession, err := os.ReadFile(filepath.Join(appDataDir, antigravityUnifiedOAuthSessionFile))
+		if err != nil || string(gotSession) != antigravityUnifiedSessionMarkerValue {
+			t.Fatalf("projected unified session = %q err=%v, want %q", string(gotSession), err, antigravityUnifiedSessionMarkerValue)
+		}
+		pubID, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+		if !ok || pubID.Email != wantEmail {
+			t.Fatalf("projected public identity = (%+v, %v), want email %q", pubID, ok, wantEmail)
+		}
+	}
+
+	assertProjectedLegacy := func(t *testing.T, appDataDir, wantJSON, wantEmail string) {
+		t.Helper()
+		gotLegacy, err := os.ReadFile(filepath.Join(appDataDir, antigravityOAuthTokenFile))
+		if err != nil || string(gotLegacy) != wantJSON {
+			t.Fatalf("projected legacy token = %q err=%v, want %q", string(gotLegacy), err, wantJSON)
+		}
+		for _, stale := range []string{antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
+			if _, err := os.Lstat(filepath.Join(appDataDir, stale)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stale unified file %s survived legacy fallback projection: err=%v", stale, err)
+			}
+		}
+		pubID, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir)
+		if !ok || pubID.Email != wantEmail {
+			t.Fatalf("projected public identity = (%+v, %v), want email %q", pubID, ok, wantEmail)
+		}
+	}
+
+	assertAllPurged := func(t *testing.T, appDataDir string) {
+		t.Helper()
+		for _, name := range antigravityOAuthFiles {
+			if _, err := os.Lstat(filepath.Join(appDataDir, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s to be purged, err=%v", name, err)
+			}
+		}
+	}
+
+	// 1. Only legacy `antigravity` exists -> fallback works and projects legacy file.
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{err: ErrAntigravityKeychainItemNotFound})
+	setEntry(AntigravityKeychainAccount, accountSecretResult{raw: wrapGoKeyring(staleLegacyJSON)})
+	home, err := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("legacy-only prepare: %v", err)
+	}
+	destAppData := AntigravityAppDataDir(home.Path)
+	assertProjectedLegacy(t, destAppData, staleLegacyJSON, "stale-legacy@example.com")
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount, AntigravityKeychainAccount}) {
+		t.Fatalf("legacy-only launch calls = %v, want [antigravity-unified antigravity]", calls)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Both `antigravity-unified` and stale `antigravity` exist -> prefers unified,
+	// ignores stale legacy, removes stale legacy projected file, writes unified + session marker.
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{raw: wrapGoKeyring(unifiedExplicitJSON)})
+	setEntry(AntigravityKeychainAccount, accountSecretResult{raw: wrapGoKeyring(staleLegacyJSON)})
+	retires := 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, func(string) error {
+		retires++
+		return nil
+	}, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("both-exist prepare: %v", err)
+	}
+	if retires != 1 {
+		t.Fatalf("legacy->unified switch retires = %d, want 1", retires)
+	}
+	assertProjectedUnified(t, destAppData, unifiedExplicitJSON, "active-unified@example.com")
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("both-exist launch must not read legacy: %v", calls)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2b. `antigravity-unified` payload omitting `"unified": true` MUST STILL project as unified
+	// (both in PrepareAntigravityRuntimeHomeWithOptions and ProjectAntigravityKeychainTokenIntoAppDataDir).
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{raw: wrapGoKeyring(unifiedImplicitJSON)})
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("implicit-unified prepare: %v", err)
+	}
+	assertProjectedUnified(t, destAppData, unifiedImplicitJSON, "implicit-unified@example.com")
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("implicit-unified launch calls = %v, want [antigravity-unified]", calls)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sweepAppData := filepath.Join(t.TempDir(), "sweep-appdata")
+	projected, err := ProjectAntigravityKeychainTokenIntoAppDataDir(t.Context(), sweepAppData, env)
+	if err != nil || !projected {
+		t.Fatalf("ProjectAntigravityKeychainTokenIntoAppDataDir(implicit unified) = (%v, %v)", projected, err)
+	}
+	assertProjectedUnified(t, sweepAppData, unifiedImplicitJSON, "implicit-unified@example.com")
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("sweep implicit-unified calls = %v, want [antigravity-unified]", calls)
+	}
+
+	// 3. Only `antigravity-unified` exists (fresh install, legacy returns exit 44):
+	// succeeds cleanly and does NOT trigger exit 44 logout purge.
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{raw: wrapGoKeyring(unifiedExplicitJSON)})
+	setEntry(AntigravityKeychainAccount, accountSecretResult{err: ErrAntigravityKeychainItemNotFound})
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("unified-only prepare: %v", err)
+	}
+	assertProjectedUnified(t, destAppData, unifiedExplicitJSON, "active-unified@example.com")
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+		t.Fatalf("unified-only launch calls = %v, want [antigravity-unified]", calls)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Switching back from unified to legacy-only cleanly purges unified files (no split-brain).
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{err: ErrAntigravityKeychainItemNotFound})
+	setEntry(AntigravityKeychainAccount, accountSecretResult{raw: wrapGoKeyring(staleLegacyJSON)})
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, func(string) error {
+		retires++
+		return nil
+	}, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("unified->legacy fallback prepare: %v", err)
+	}
+	if retires != 1 {
+		t.Fatalf("unified->legacy switch retires = %d, want 1", retires)
+	}
+	assertProjectedLegacy(t, destAppData, staleLegacyJSON, "stale-legacy@example.com")
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount, AntigravityKeychainAccount}) {
+		t.Fatalf("unified->legacy fallback calls = %v, want [antigravity-unified antigravity]", calls)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Neither exists (both exit 44): returns ErrAntigravityKeychainItemNotFound internally
+	// and purges ALL 3 projected OAuth files with zero fallback to host files.
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{err: ErrAntigravityKeychainItemNotFound})
+	setEntry(AntigravityKeychainAccount, accountSecretResult{err: ErrAntigravityKeychainItemNotFound})
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, func(string) error {
+		retires++
+		return nil
+	}, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("both-44 logout prepare: %v", err)
+	}
+	if retires != 1 {
+		t.Fatalf("both-44 logout retires = %d, want 1", retires)
+	}
+	assertAllPurged(t, destAppData)
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount, AntigravityKeychainAccount}) {
+		t.Fatalf("both-44 logout calls = %v, want [antigravity-unified antigravity]", calls)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Unified non-44 errors (locked/denied/timeout/malformed) while stale legacy exists
+	// MUST fail closed: never query legacy, wipe stale projected files, and leak zero secrets.
+	const secretLeakSentinel = "super-secret-unified-token-must-never-leak"
+	for _, tc := range []struct {
+		name       string
+		unifiedRes accountSecretResult
+		wantErr    error
+	}{
+		{
+			name:       "unified_locked_non_44",
+			unifiedRes: accountSecretResult{err: errors.New("keychain locked: " + secretLeakSentinel)},
+			wantErr:    ErrAntigravityKeychainSecretUnavailable,
+		},
+		{
+			name:       "unified_context_deadline",
+			unifiedRes: accountSecretResult{err: context.DeadlineExceeded},
+			wantErr:    ErrAntigravityKeychainSecretUnavailable,
+		},
+		{
+			name:       "unified_oversized_malformed",
+			unifiedRes: accountSecretResult{err: ErrAntigravityKeychainSecretMalformed},
+			wantErr:    ErrAntigravityKeychainSecretMalformed,
+		},
+		{
+			name:       "unified_malformed_json_payload",
+			unifiedRes: accountSecretResult{raw: []byte(`{"bad":"` + secretLeakSentinel + `"}`)},
+			wantErr:    ErrAntigravityKeychainSecretMalformed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Seed a valid unified projection first so we prove fail-closed purges stale files.
+			setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{raw: wrapGoKeyring(unifiedExplicitJSON)})
+			setEntry(AntigravityKeychainAccount, accountSecretResult{raw: wrapGoKeyring(staleLegacyJSON)})
+			seeded, seedErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+			if seedErr != nil {
+				t.Fatalf("seed before %s: %v", tc.name, seedErr)
+			}
+			if err := seeded.Close(); err != nil {
+				t.Fatal(err)
+			}
+			resetQueried()
+
+			setEntry(AntigravityUnifiedKeychainAccount, tc.unifiedRes)
+			setEntry(AntigravityKeychainAccount, accountSecretResult{raw: wrapGoKeyring(staleLegacyJSON)})
+			retires = 0
+			_, gotErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, func(string) error {
+				retires++
+				return nil
+			}, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+			if !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("%s err = %v, want %v", tc.name, gotErr, tc.wantErr)
+			}
+			if strings.Contains(gotErr.Error(), secretLeakSentinel) {
+				t.Fatalf("%s error leaked secret sentinel: %v", tc.name, gotErr)
+			}
+			if retires != 1 {
+				t.Fatalf("%s fail-closed wipe retires = %d, want 1", tc.name, retires)
+			}
+			if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+				t.Fatalf("%s must not fall back to legacy: %v", tc.name, calls)
+			}
+			assertAllPurged(t, destAppData)
+
+			// Same fail-closed guarantee on direct sweep projection.
+			directDir := filepath.Join(t.TempDir(), "sweep-fail-closed")
+			if err := os.MkdirAll(directDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(directDir, antigravityUnifiedOAuthTokenFile), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, directErr := ProjectAntigravityKeychainTokenIntoAppDataDir(t.Context(), directDir, env)
+			if !errors.Is(directErr, tc.wantErr) {
+				t.Fatalf("%s direct err = %v, want %v", tc.name, directErr, tc.wantErr)
+			}
+			if strings.Contains(directErr.Error(), secretLeakSentinel) {
+				t.Fatalf("%s direct error leaked secret sentinel: %v", tc.name, directErr)
+			}
+			if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount}) {
+				t.Fatalf("%s direct must not fall back to legacy: %v", tc.name, calls)
+			}
+			assertAllPurged(t, directDir)
+		})
+	}
+
+	// 7. Unified exit 44 + legacy non-44 error also fails closed and purges without secret leak.
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{raw: wrapGoKeyring(unifiedExplicitJSON)})
+	seeded, seedErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if seedErr != nil {
+		t.Fatalf("seed before legacy non-44: %v", seedErr)
+	}
+	if err := seeded.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resetQueried()
+
+	setEntry(AntigravityUnifiedKeychainAccount, accountSecretResult{err: ErrAntigravityKeychainItemNotFound})
+	setEntry(AntigravityKeychainAccount, accountSecretResult{err: errors.New("legacy denied: " + secretLeakSentinel)})
+	_, legacyFailErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if !errors.Is(legacyFailErr, ErrAntigravityKeychainSecretUnavailable) {
+		t.Fatalf("legacy non-44 err = %v, want ErrAntigravityKeychainSecretUnavailable", legacyFailErr)
+	}
+	if strings.Contains(legacyFailErr.Error(), secretLeakSentinel) {
+		t.Fatalf("legacy non-44 error leaked secret: %v", legacyFailErr)
+	}
+	if calls := resetQueried(); !slices.Equal(calls, []string{AntigravityUnifiedKeychainAccount, AntigravityKeychainAccount}) {
+		t.Fatalf("legacy non-44 calls = %v, want [antigravity-unified antigravity]", calls)
+	}
+	assertAllPurged(t, destAppData)
 }

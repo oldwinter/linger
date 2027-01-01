@@ -335,11 +335,12 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		options.AdoptedAccountKeyHash = ""
 		if !options.SkipKeychainProjection && shouldProjectAntigravityHostKeychain(environment) {
 			keychainProjected = true
-			rawSecret, secretErr := readAntigravityKeychainSecretForLaunch(ctx)
+			launchSecret, secretErr := readAntigravityKeychainSecretForLaunch(ctx)
 			switch {
 			case errors.Is(secretErr, ErrAntigravityKeychainItemNotFound):
-				// User signed out of host Keychain (exit 44): clear all 3
-				// projected OAuth files with zero fallback to host files.
+				// User signed out of host Keychain (exit 44 on both unified and
+				// legacy items): clear all 3 projected OAuth files with zero
+				// fallback to host files.
 			case secretErr != nil:
 				// Fail closed on locked keychain, timeout, or denied ACL: wipe
 				// any stale projected OAuth files first and return only a
@@ -350,7 +351,7 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 				}
 				return nil, sanitized
 			default:
-				projected, decodeErr := decodeAntigravityKeychainSecretPayload(rawSecret)
+				projected, decodeErr := decodeAntigravityKeychainSecretForAccount(launchSecret.Account, launchSecret.Raw)
 				if decodeErr != nil {
 					if purgeErr := purgeProjectedAntigravityOAuthFiles(homeRoot, appDataRel, retireOnce); purgeErr != nil {
 						return nil, fmt.Errorf("%w: %w", ErrAntigravityKeychainSecretMalformed, ErrAntigravityKeychainPurgeFailed)
@@ -1439,10 +1440,11 @@ func AntigravityRuntimeHomeKeychainProjected(runtimeHome string) bool {
 	return false
 }
 
-// ProjectAntigravityKeychainTokenIntoAppDataDir projects the single active
-// `gemini/antigravity` macOS Keychain OAuth token into an isolated appDataDir
-// during active launch (such as a read_only_sweep). It never reads host
-// `antigravity-oauth-token*` files.
+// ProjectAntigravityKeychainTokenIntoAppDataDir projects the active
+// Antigravity macOS Keychain OAuth token (`gemini/antigravity-unified` first,
+// falling back to `gemini/antigravity` only on exit 44) into an isolated
+// appDataDir during active launch (such as a read_only_sweep). It never reads
+// host `antigravity-oauth-token*` files.
 func ProjectAntigravityKeychainTokenIntoAppDataDir(
 	ctx context.Context,
 	appDataDir string,
@@ -1461,7 +1463,7 @@ func ProjectAntigravityKeychainTokenIntoAppDataDir(
 	defer appDataRoot.Close()
 
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
-	rawSecret, secretErr := readAntigravityKeychainSecretForLaunch(ctx)
+	launchSecret, secretErr := readAntigravityKeychainSecretForLaunch(ctx)
 	switch {
 	case errors.Is(secretErr, ErrAntigravityKeychainItemNotFound):
 	case secretErr != nil:
@@ -1471,7 +1473,7 @@ func ProjectAntigravityKeychainTokenIntoAppDataDir(
 		}
 		return false, sanitized
 	default:
-		projected, decodeErr := decodeAntigravityKeychainSecretPayload(rawSecret)
+		projected, decodeErr := decodeAntigravityKeychainSecretForAccount(launchSecret.Account, launchSecret.Raw)
 		if decodeErr != nil {
 			if purgeErr := purgeProjectedAntigravityOAuthFiles(appDataRoot, ".", func() error { return nil }); purgeErr != nil {
 				return false, fmt.Errorf("%w: %w", ErrAntigravityKeychainSecretMalformed, ErrAntigravityKeychainPurgeFailed)
