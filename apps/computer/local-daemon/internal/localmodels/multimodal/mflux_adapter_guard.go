@@ -50,30 +50,19 @@ const (
 // reservation for preset and req, scaling above the preset's baseline pixel
 // area and charging edit-mode reference latent overhead.
 func EstimateImagePeakBytes(preset ImagePreset, req ImageGenerateRequest) (uint64, error) {
-	if req.Width <= 0 || req.Height <= 0 || req.Steps <= 0 {
-		return 0, fmt.Errorf("%w: image dimensions and steps must be positive", ErrInvalidImageRequest)
+	tier, err := ParseMFluxQuantTier(req.Quantization)
+	if err != nil {
+		return 0, err
 	}
-	hi, reqPixels := bits.Mul64(uint64(req.Width), uint64(req.Height))
-	if hi != 0 || reqPixels == 0 {
-		return 0, fmt.Errorf("%w: image dimensions overflow", ErrInvalidImageRequest)
+	if tier == "" {
+		tier = MFluxQuantTierQ4
 	}
-	baseW := uint64(max(1, preset.DefaultWidth))
-	baseH := uint64(max(1, preset.DefaultHeight))
-	_, basePixels := bits.Mul64(baseW, baseH)
-	if basePixels == 0 {
-		basePixels = 1024 * 1024
-	}
-
-	peak := preset.EstimatedPeakBytes
-	if reqPixels > basePixels {
-		extraPixels := reqPixels - basePixels
-		resExtra := mulDivCeilUint64(extraPixels, extraImageBytesPerMegapixel, basePixels)
-		peak = saturatingAddPeakBytes(peak, resExtra)
-	}
-	if len(req.ReferenceImageBytes) > 0 {
-		peak = saturatingAddPeakBytes(peak, extraImageEditReferenceBytes)
-	}
-	return peak, nil
+	return EstimateImagePeakBytesForPlan(preset, req, MFluxExecutionPlan{
+		PresetID:             preset.ID,
+		QuantTier:            tier,
+		QuantBits:            MFluxQuantBitsForTier(tier),
+		PrequantizedFastPath: true,
+	})
 }
 
 func mulDivCeilUint64(a, b, denom uint64) uint64 {

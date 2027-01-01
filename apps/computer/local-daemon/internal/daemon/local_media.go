@@ -63,27 +63,32 @@ type LocalMediaGatewayDescriptor struct {
 // image or video generation job. Raw media bytes live in the bounded artifact
 // store and are fetched separately via GET /v1/local-media/artifacts/{artifactId}.
 type LocalMediaJobRecord struct {
-	RequestID       string              `json:"request_id"`
-	Modality        string              `json:"modality,omitempty"`
-	Model           string              `json:"model"`
-	Status          string              `json:"status"`
-	Width           int                 `json:"width,omitempty"`
-	Height          int                 `json:"height,omitempty"`
-	FPS             int                 `json:"fps,omitempty"`
-	DurationSeconds int                 `json:"duration_seconds,omitempty"`
-	NumFrames       int                 `json:"num_frames,omitempty"`
-	Steps           int                 `json:"steps,omitempty"`
-	Seed            *int64              `json:"seed,omitempty"`
-	SizeBytes       int                 `json:"size_bytes,omitempty"`
-	SHA256          string              `json:"sha256,omitempty"`
-	ContentType     string              `json:"content_type,omitempty"`
-	ArtifactID      string              `json:"artifact_id,omitempty"`
-	ArbiterStrategy multimodal.Strategy `json:"arbiter_strategy,omitempty"`
-	YieldedModels   []string            `json:"yielded_models,omitempty"`
-	YieldReason     string              `json:"yield_reason,omitempty"`
-	DurationMs      int64               `json:"duration_ms,omitempty"`
-	Error           string              `json:"error,omitempty"`
-	CreatedAt       string              `json:"created_at"`
+	RequestID            string              `json:"request_id"`
+	Modality             string              `json:"modality,omitempty"`
+	Model                string              `json:"model"`
+	Status               string              `json:"status"`
+	Width                int                 `json:"width,omitempty"`
+	Height               int                 `json:"height,omitempty"`
+	FPS                  int                 `json:"fps,omitempty"`
+	DurationSeconds      int                 `json:"duration_seconds,omitempty"`
+	NumFrames            int                 `json:"num_frames,omitempty"`
+	Steps                int                 `json:"steps,omitempty"`
+	Seed                 *int64              `json:"seed,omitempty"`
+	Quantization         string              `json:"quantization,omitempty"`
+	QuantizationClamped  bool                `json:"quantization_clamped,omitempty"`
+	QuantizationWarning  string              `json:"quantization_warning,omitempty"`
+	PrequantizedFastPath bool                `json:"prequantized_fast_path,omitempty"`
+	ResolvedRepoID       string              `json:"resolved_repo_id,omitempty"`
+	SizeBytes            int                 `json:"size_bytes,omitempty"`
+	SHA256               string              `json:"sha256,omitempty"`
+	ContentType          string              `json:"content_type,omitempty"`
+	ArtifactID           string              `json:"artifact_id,omitempty"`
+	ArbiterStrategy      multimodal.Strategy `json:"arbiter_strategy,omitempty"`
+	YieldedModels        []string            `json:"yielded_models,omitempty"`
+	YieldReason          string              `json:"yield_reason,omitempty"`
+	DurationMs           int64               `json:"duration_ms,omitempty"`
+	Error                string              `json:"error,omitempty"`
+	CreatedAt            string              `json:"created_at"`
 }
 
 type cachedLocalMediaArtifact struct {
@@ -953,6 +958,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		},
 		"video_models": wv.Presets,
 	}
+	applyMFluxCapabilitiesToStatusPayload(payload, mf)
 	if resolvedMgrStatus != nil {
 		payload["management_available"] = true
 		payload["platform_supported"] = resolvedMgrStatus.Platform.Supported
@@ -1393,6 +1399,7 @@ type localMediaGenerateBody struct {
 	Steps                int      `json:"steps,omitempty"`
 	Guidance             *float64 `json:"guidance,omitempty"`
 	Seed                 *int64   `json:"seed,omitempty"`
+	Quantization         string   `json:"quantization,omitempty"`
 	ReferenceImageBase64 string   `json:"reference_image_base64,omitempty"`
 	DisallowSoftYield    bool     `json:"disallow_soft_yield,omitempty"`
 }
@@ -1445,6 +1452,7 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 		DurationMs:      res.DurationMs,
 		CreatedAt:       res.CreatedAt.UTC().Format(time.RFC3339),
 	}
+	applyMFluxResultMetadataToJobRecord(&record, res)
 	s.storeResult(record, cachedLocalMediaArtifact{
 		id:          artifactID,
 		contentType: res.ContentType,
@@ -2053,6 +2061,10 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 					}
 					req.Seed = &v
 				}
+			case "quantization":
+				if optErr := parseMFluxMultipartOptionField(&req, name, val); optErr != nil {
+					return multimodal.ImageGenerateRequest{}, optErr
+				}
 			}
 		}
 		return req, nil
@@ -2089,6 +2101,7 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 		Steps:               body.Steps,
 		Guidance:            body.Guidance,
 		Seed:                body.Seed,
+		Quantization:        body.Quantization,
 		ReferenceImageBytes: refBytes,
 		DisallowSoftYield:   body.DisallowSoftYield,
 	}, nil
@@ -2114,6 +2127,9 @@ func classifyLocalMediaError(err error) (int, string) {
 	}
 	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 		return http.StatusServiceUnavailable, arbCode
+	}
+	if status, code, ok := classifyMFluxSecurityError(err); ok {
+		return status, code
 	}
 	switch {
 	case errors.Is(err, multimodal.ErrONNXAirgapBlocked):

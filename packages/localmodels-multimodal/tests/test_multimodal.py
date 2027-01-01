@@ -195,6 +195,21 @@ class MultimodalManagerTests(unittest.TestCase):
                 "lx-qwen3-tts-0.6b-customvoice",
             ],
         )
+        mflux_eng = [e for e in ENGINES if e.id == "mflux"][0]
+        self.assertEqual(mflux_eng.package_spec, "mflux>=0.25.0")
+        self.assertIn("mflux>=0.25.0", mflux_eng.packages)
+        self.assertIn("pillow>=13.0.0", mflux_eng.packages)
+        self.assertIn("PIL", mflux_eng.verify_imports)
+        self.assertEqual(mflux_eng.python_version_spec, ">=3.11")
+        self.assertEqual(mflux_eng.min_python, "3.11")
+        self.assertEqual(
+            mflux_eng.executables,
+            (
+                "mflux-generate-flux2",
+                "mflux-generate-flux2-edit",
+                "mflux-generate-z-image-turbo",
+            ),
+        )
 
     def test_cli_status_json_shape_and_isolation(self) -> None:
         proc = subprocess.run(
@@ -319,6 +334,87 @@ class MultimodalManagerTests(unittest.TestCase):
         after = uninstall_engine("mflux", self.paths, self.platform_supported)
         self.assertEqual(after["state"], "absent")
         self.assertEqual(after["origin"], "none")
+
+    def test_mflux_engine_install_pins_floor_and_records_manifest_versions(self) -> None:
+        fake_bin = self.paths.resolved_home() / ".local" / "bin"
+        fake_uv = fake_bin / "uv"
+        pip_args_log = self.paths.state_dir / "uv_pip_args.txt"
+        self.paths.state_dir.mkdir(parents=True, exist_ok=True)
+        _make_executable(
+            fake_uv,
+            "#!/bin/sh\n"
+            "cmd=\"$1\"\n"
+            "if [ \"$cmd\" = \"venv\" ]; then\n"
+            "  shift\n"
+            "  while [ \"$#\" -gt 1 ]; do shift; done\n"
+            "  mkdir -p \"$1/bin\"\n"
+            "  cat << 'EOF' > \"$1/bin/python\"\n"
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *platform.python_version*) echo 3.12.8 ;;\n"
+            "  *\"'pillow'\"*) echo 13.0.0 ;;\n"
+            "  *\"'mflux'\"*) echo 0.25.0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n"
+            "EOF\n"
+            "  chmod +x \"$1/bin/python\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$cmd\" = \"pip\" ]; then\n"
+            f"  printf '%s\\n' \"$@\" > \"{pip_args_log}\"\n"
+            "  shift; shift\n"
+            "  py=\"\"\n"
+            "  while [ \"$#\" -gt 0 ]; do\n"
+            "    if [ \"$1\" = \"--python\" ]; then py=\"$2\"; shift 2; continue; fi\n"
+            "    shift\n"
+            "  done\n"
+            "  bindir=$(dirname \"$py\")\n"
+            "  printf '#!/bin/sh\\necho mflux\\n' > \"$bindir/mflux-generate-flux2\"\n"
+            "  chmod +x \"$bindir/mflux-generate-flux2\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-s",
+                "-m",
+                "localmodels_multimodal",
+                "engine",
+                "install",
+                "mflux",
+                "--base-dir",
+                str(self.paths.base_dir),
+                "--state-dir",
+                str(self.paths.state_dir),
+                "--tools-dir",
+                str(self.paths.tools_dir),
+                "--home-dir",
+                str(self.paths.home_dir),
+                "--allow-unsupported-platform",
+                "--jsonl",
+            ],
+            env={
+                "PYTHONPATH": str(PACKAGE_ROOT),
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "HOME": str(self.paths.home_dir),
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.returncode, 0)
+        pip_args = pip_args_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("mflux>=0.25.0", pip_args)
+        self.assertIn("pillow>=13.0.0", pip_args)
+        manifest_path = self.paths.engine_root("mflux") / ".installed.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("version"), "0.25.0")
+        self.assertEqual(manifest.get("python_version"), "3.12.8")
+        self.assertEqual(manifest.get("pillow_version"), "13.0.0")
 
     def test_managed_vs_external_engine_detection_and_uninstall_guard(self) -> None:
         external_bin = self.paths.resolved_home() / ".local" / "bin" / "mflux-generate-flux2"
