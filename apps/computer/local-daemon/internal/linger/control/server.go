@@ -643,6 +643,23 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 		data, err := healthController.RecheckRuntimeHealth(ctx)
 		writeResult(writer, data, err)
+	case "/desktop/foreground-lease":
+		s.handleForegroundLease(ctx, writer, request)
+	case "/desktop/stop-all":
+		if request.Method != http.MethodPost {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		leaseCtrl, supported := s.controller.(DesktopForegroundLeaseController)
+		if !supported {
+			writeError(writer, http.StatusNotImplemented, "not_implemented", "Desktop stop-all is not supported")
+			return
+		}
+		data, err := leaseCtrl.StopAllDesktopComputerUse(ctx)
+		writeResult(writer, data, err)
 	case "/shutdown":
 		if request.Method != http.MethodPost {
 			writeMethod(writer)

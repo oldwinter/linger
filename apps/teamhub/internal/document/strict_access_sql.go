@@ -324,7 +324,9 @@ const strictHumanGrantedCTEsSQL = `
 		       ) AS is_personal_creator,
 		       membership.membership_epoch_id, membership.joined_at,
 		       COALESCE(parent_floor.floor_room_seq, 0::bigint) AS parent_floor_seq,
-		       COALESCE(room_floor.floor_room_seq, 0::bigint) AS room_floor_seq
+		       COALESCE(room_floor.floor_room_seq, 0::bigint) AS room_floor_seq,
+		       parent_floor.updated_at AS parent_floor_updated_at,
+		       room_floor.updated_at AS room_floor_updated_at
 		FROM tenant_captures tc
 		JOIN rooms room
 		  ON room.id = tc.room_id AND room.tenant_id = tc.tenant_id
@@ -360,11 +362,20 @@ const strictHumanGrantedCTEsSQL = `
 		           (ev.event_type = 'room.member.removed' AND ev.room_seq <= cr.parent_floor_seq)
 		           OR (ev.event_type = 'room.participation.changed' AND ev.payload ->> 'status' = 'left' AND ev.room_seq <= cr.parent_floor_seq)
 		       ) AS had_prior_exit,
-		       COUNT(*) FILTER (WHERE ev.event_type = 'room.member.added') > 1 AS had_multi_add
+		       COUNT(*) FILTER (WHERE ev.event_type = 'room.member.added') > 1 AS had_multi_add,
+		       MAX(ev.occurred_at) FILTER (
+		           WHERE ev.room_seq <= cr.parent_floor_seq
+		             AND (
+		                 (ev.event_type = 'room.participation.changed' AND ev.payload ->> 'status' IN ('left', 'joined'))
+		                 OR ev.event_type = 'room.member.removed'
+		                 OR ev.event_type = 'room.member.added'
+		             )
+		       ) AS rejoin_event_at
 		FROM (
 			SELECT DISTINCT cr0.access_room_id, cr0.tenant_id, cr0.actor_id, cr0.parent_floor_seq
 			FROM capture_rooms cr0
-			WHERE cr0.membership_epoch_id IS NOT NULL AND (cr0.parent_floor_seq > 0 OR cr0.room_floor_seq > 0)
+			WHERE cr0.membership_epoch_id IS NOT NULL
+			  AND (cr0.parent_floor_seq > 0 OR cr0.room_floor_seq > 0 OR cr0.parent_floor_updated_at IS NOT NULL OR cr0.room_floor_updated_at IS NOT NULL)
 		) cr
 		JOIN room_events ev
 		  ON ev.room_id = cr.access_room_id AND ev.tenant_id = cr.tenant_id
@@ -395,20 +406,34 @@ const strictHumanGrantedCTEsSQL = `
 		   OR (
 		       cr.membership_epoch_id IS NOT NULL AND NOT COALESCE(cms.departed_member, false)
 		       AND (
-		           (cr.parent_floor_seq = 0 AND cr.room_floor_seq = 0)
-		           OR NOT (
-		               COALESCE(cms.had_prior_departure, false)
-		               OR COALESCE(cre.had_prior_exit, false)
-		               OR COALESCE(cre.had_multi_add, false)
+		           (cr.parent_floor_seq = 0 AND cr.room_floor_seq = 0 AND cr.parent_floor_updated_at IS NULL AND cr.room_floor_updated_at IS NULL)
+		           OR (
+		               cr.parent_floor_updated_at IS NULL
+		               AND cr.room_floor_updated_at IS NULL
+		               AND NOT (
+		                   COALESCE(cms.had_prior_departure, false)
+		                   OR COALESCE(cre.had_prior_exit, false)
+		                   OR COALESCE(cre.had_multi_add, false)
+		               )
 		           )
 		           OR (
 		               CASE
 		                   WHEN cr.room_floor_seq > 0 THEN
 		                       CASE
 		                           WHEN css.starting_room_seq IS NOT NULL THEN css.starting_room_seq > cr.room_floor_seq
-		                           ELSE cr.created_at >= cr.joined_at
+		                           ELSE cr.created_at >= GREATEST(
+		                               cr.joined_at,
+		                               COALESCE(cr.parent_floor_updated_at, cr.joined_at),
+		                               COALESCE(cr.room_floor_updated_at, cr.joined_at),
+		                               COALESCE(cre.rejoin_event_at, cr.joined_at)
+		                           )
 		                       END
-		                   ELSE cr.created_at >= cr.joined_at
+		                   ELSE cr.created_at >= GREATEST(
+		                       cr.joined_at,
+		                       COALESCE(cr.parent_floor_updated_at, cr.joined_at),
+		                       COALESCE(cr.room_floor_updated_at, cr.joined_at),
+		                       COALESCE(cre.rejoin_event_at, cr.joined_at)
+		                   )
 		               END
 		           )
 		       )

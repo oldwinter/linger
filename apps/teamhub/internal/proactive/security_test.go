@@ -178,7 +178,7 @@ func TestAgentEventJudgeAndWorkerNilSafety(t *testing.T) {
 	if _, err := nilJudge(t.Context(), EventJudgeRequest{}); !errors.Is(err, ErrNoJudge) {
 		t.Fatalf("nil call judge = %v, want ErrNoJudge", err)
 	}
-	blankJudge := AgentEventJudge(func(context.Context, agentapi.ProactiveEventJudgeRequest) (agentapi.ProactiveEventJudgement, error) {
+	blankJudge := AgentEventJudge(func(context.Context, *agentapi.JudgeProactiveEventParams, agentapi.ProactiveEventJudgeRequest) (agentapi.ProactiveEventJudgement, error) {
 		return agentapi.ProactiveEventJudgement{Instructions: "   \n\t  "}, nil
 	})
 	if _, err := blankJudge(t.Context(), EventJudgeRequest{}); err == nil {

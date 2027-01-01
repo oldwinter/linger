@@ -187,97 +187,80 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 	if buf.Cap()-buf.Len() < len(s)+2 {
 		buf.Grow(len(s) + len(s)/4 + 16)
 	}
-	var inBuf [4096]byte
 	var outBuf [4096]byte
 	outLen := 0
 	n := len(s)
-	off := 0
-	inLen := 0
-
-	for {
-		if off < n && inLen < len(inBuf) {
-			copied := copy(inBuf[inLen:], s[off:])
-			inLen += copied
-			off += copied
+	for i := 0; i < n; {
+		if outLen >= len(outBuf)-8 {
+			buf.Write(outBuf[:outLen])
+			outLen = 0
 		}
-		if inLen == 0 {
-			break
-		}
-		limit := inLen
-		if off < n {
-			limit = inLen - 4
-		}
-		j := 0
-		for j < limit {
-			if outLen >= len(outBuf)-8 {
-				buf.Write(outBuf[:outLen])
-				outLen = 0
-			}
-			c := inBuf[j]
-			if c < utf8.RuneSelf {
-				if c >= 0x20 && c != '"' && c != '\\' {
-					outBuf[outLen] = c
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' {
+				maxRun := min(n, i+(len(outBuf)-8-outLen))
+				outBuf[outLen] = c
+				outLen++
+				i++
+				for i < maxRun {
+					ch := s[i]
+					if ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\' {
+						break
+					}
+					outBuf[outLen] = ch
 					outLen++
-					j++
-					continue
+					i++
 				}
-				outBuf[outLen] = '\\'
-				switch c {
-				case '"', '\\':
-					outBuf[outLen+1] = c
-					outLen += 2
-				case '\b':
-					outBuf[outLen+1] = 'b'
-					outLen += 2
-				case '\f':
-					outBuf[outLen+1] = 'f'
-					outLen += 2
-				case '\n':
-					outBuf[outLen+1] = 'n'
-					outLen += 2
-				case '\r':
-					outBuf[outLen+1] = 'r'
-					outLen += 2
-				case '\t':
-					outBuf[outLen+1] = 't'
-					outLen += 2
-				default:
-					outBuf[outLen+1] = 'u'
-					outBuf[outLen+2] = '0'
-					outBuf[outLen+3] = '0'
-					outBuf[outLen+4] = jsonHexLower3432[c>>4]
-					outBuf[outLen+5] = jsonHexLower3432[c&0x0f]
-					outLen += 6
-				}
-				j++
 				continue
 			}
-			r, size := utf8.DecodeRune(inBuf[j:inLen])
-			if r == utf8.RuneError && size == 1 {
-				outLen += copy(outBuf[outLen:], `\ufffd`)
-				j++
-				continue
+			outBuf[outLen] = '\\'
+			switch c {
+			case '"', '\\':
+				outBuf[outLen+1] = c
+				outLen += 2
+			case '\b':
+				outBuf[outLen+1] = 'b'
+				outLen += 2
+			case '\f':
+				outBuf[outLen+1] = 'f'
+				outLen += 2
+			case '\n':
+				outBuf[outLen+1] = 'n'
+				outLen += 2
+			case '\r':
+				outBuf[outLen+1] = 'r'
+				outLen += 2
+			case '\t':
+				outBuf[outLen+1] = 't'
+				outLen += 2
+			default:
+				outBuf[outLen+1] = 'u'
+				outBuf[outLen+2] = '0'
+				outBuf[outLen+3] = '0'
+				outBuf[outLen+4] = jsonHexLower3432[c>>4]
+				outBuf[outLen+5] = jsonHexLower3432[c&0x0f]
+				outLen += 6
 			}
-			if r == '\u2028' || r == '\u2029' {
-				if r == '\u2028' {
-					outLen += copy(outBuf[outLen:], `\u2028`)
-				} else {
-					outLen += copy(outBuf[outLen:], `\u2029`)
-				}
-				j += size
-				continue
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			outLen += copy(outBuf[outLen:], `\ufffd`)
+			i++
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if r == '\u2028' {
+				outLen += copy(outBuf[outLen:], `\u2028`)
+			} else {
+				outLen += copy(outBuf[outLen:], `\u2029`)
 			}
-			outLen += copy(outBuf[outLen:], inBuf[j:j+size])
-			j += size
+			i += size
+			continue
 		}
-		rem := inLen - j
-		if rem > 0 {
-			copy(inBuf[:rem], inBuf[j:inLen])
-		}
-		inLen = rem
-		if off >= n && inLen == 0 {
-			break
-		}
+		outLen += copy(outBuf[outLen:], s[i:i+size])
+		i += size
 	}
 	if outLen > 0 {
 		buf.Write(outBuf[:outLen])

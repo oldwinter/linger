@@ -89,17 +89,6 @@ describe("HerdrCoreUxV3Service hardlink & FIFO confinement (#3380)", () => {
     const outsideTokenFile = path.join(outsideDir, "secret-token.txt");
     writeFileSync(outsideTokenFile, `${secretToken}\n`);
 
-    // 1. Hardlink external 64-hex secret into .git/refs/heads/hl-leak.
-    const hardlinkedRef = path.join(
-      repoDir,
-      ".git",
-      "refs",
-      "heads",
-      "hl-leak",
-    );
-    linkSync(outsideTokenFile, hardlinkedRef);
-
-    // 2. Hardlink external packed-refs carrying another 64-hex secret.
     const packedSecret =
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const outsidePackedFile = path.join(outsideDir, "outside-packed-refs");
@@ -107,8 +96,6 @@ describe("HerdrCoreUxV3Service hardlink & FIFO confinement (#3380)", () => {
       outsidePackedFile,
       `${packedSecret} refs/heads/hl-packed-leak\n`,
     );
-    const hardlinkedPackedRefs = path.join(repoDir, ".git", "packed-refs");
-    linkSync(outsidePackedFile, hardlinkedPackedRefs);
 
     const bridge = new HerdrCoreLocalBridge({
       uxStateDir: stateDir,
@@ -119,7 +106,7 @@ describe("HerdrCoreUxV3Service hardlink & FIFO confinement (#3380)", () => {
     const port = await bridge.start();
     const headers = { Authorization: `Bearer ${bridge.token()}` };
 
-    // Benign single-link branch still succeeds via HTTP GET /herdr-core/landed.
+    // Benign single-link repository succeeds via HTTP GET /herdr-core/landed.
     const okRes = await fetch(
       `http://127.0.0.1:${port}/herdr-core/landed?cwd=${encodeURIComponent(repoDir)}&branch=main&base=main`,
       { headers },
@@ -131,6 +118,20 @@ describe("HerdrCoreUxV3Service hardlink & FIFO confinement (#3380)", () => {
     };
     expect(okBody.branch_oid).toBe(headOid);
     expect(okBody.landed).toBe(true);
+
+    // 1. Hardlink external 64-hex secret into .git/refs/heads/hl-leak.
+    const hardlinkedRef = path.join(
+      repoDir,
+      ".git",
+      "refs",
+      "heads",
+      "hl-leak",
+    );
+    linkSync(outsideTokenFile, hardlinkedRef);
+
+    // 2. Hardlink external packed-refs carrying another 64-hex secret.
+    const hardlinkedPackedRefs = path.join(repoDir, ".git", "packed-refs");
+    linkSync(outsidePackedFile, hardlinkedPackedRefs);
 
     // Hardlinked loose ref must NOT leak secretToken.
     const hlRefRes = await fetch(

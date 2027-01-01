@@ -652,7 +652,7 @@ describe("Issue #3379 P0 RCE: hardened Git prefix and dynamic config neutralizat
     const incCleanMarker = path.join(baseDir, "inc-clean.marker");
     const incSmudgeMarker = path.join(baseDir, "inc-smudge.marker");
     const incHookMarker = path.join(baseDir, "inc-hook.marker");
-    const incConfigPath = path.join(baseDir, "included-evil.gitconfig");
+    const incConfigPath = path.join(repoDir, "included-evil.gitconfig");
 
     writeFileSync(
       path.join(repoDir, ".gitattributes"),
@@ -677,7 +677,11 @@ describe("Issue #3379 P0 RCE: hardened Git prefix and dynamic config neutralizat
       ].join("\n"),
       "utf8",
     );
-    runSetupGit(repoDir, ["config", "include.path", incConfigPath]);
+    runSetupGit(repoDir, [
+      "config",
+      "include.path",
+      "../included-evil.gitconfig",
+    ]);
 
     writeFileSync(path.join(repoDir, "doc.txt"), "v2\n", "utf8");
     const ws = makeWorkspaceRoot(repoDir);
@@ -701,6 +705,21 @@ describe("Issue #3379 P0 RCE: hardened Git prefix and dynamic config neutralizat
     expect(existsSync(incCleanMarker)).toBe(false);
     expect(existsSync(incSmudgeMarker)).toBe(false);
     expect(existsSync(incHookMarker)).toBe(false);
+
+    // Out-of-repo include.path fails closed with 403 UNSAFE_GIT_CONFIG and zero execution.
+    const extConfigPath = path.join(baseDir, "external-evil.gitconfig");
+    writeFileSync(
+      extConfigPath,
+      `[filter "incpwn"]\n\tclean = ${shellMarkerCmd(incCleanMarker, "EXT_CLEAN", true)}\n`,
+      "utf8",
+    );
+    runSetupGit(repoDir, ["config", "include.path", extConfigPath]);
+    expect(await inspectWorkspaceGit(ws, {})).toMatchObject({
+      ok: false,
+      status: 403,
+      code: "UNSAFE_GIT_CONFIG",
+    });
+    expect(existsSync(incCleanMarker)).toBe(false);
   });
 
   it("fails closed on repo-local conditional includeIf (onbranch: bypass against git worktree add)", async () => {

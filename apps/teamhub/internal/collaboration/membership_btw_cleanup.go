@@ -50,6 +50,50 @@ func (p btwSideChatCleanupPlan) allIDs() []string {
 	return slices.Compact(slices.Sorted(slices.Values(combined)))
 }
 
+// lockAndRefreshBtwSideChatCleanupPlan acquires child room-membership locks
+// under the already-held parent room-membership lock, unconditionally refreshes
+// the /btw cleanup plan afterward, and locks any newly discovered /btw child
+// Rooms in canonical sorted order before returning the settled plan and full
+// sorted child lock set.
+func lockAndRefreshBtwSideChatCleanupPlan(
+	ctx context.Context,
+	queries *store.Queries,
+	parentRoomID, targetActorID string,
+	sideChatIDs []string,
+) (btwSideChatCleanupPlan, []string, error) {
+	btwPlan, err := loadBtwSideChatCleanupPlan(ctx, queries, parentRoomID, targetActorID)
+	if err != nil {
+		return btwSideChatCleanupPlan{}, nil, err
+	}
+	lockedChildren := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(sideChatIDs), btwPlan.allIDs()...))))
+	if len(lockedChildren) > 0 {
+		if err := roomcreation.LockMemberships(ctx, queries, lockedChildren...); err != nil {
+			return btwSideChatCleanupPlan{}, nil, err
+		}
+	}
+	for {
+		btwPlan, err = loadBtwSideChatCleanupPlan(ctx, queries, parentRoomID, targetActorID)
+		if err != nil {
+			return btwSideChatCleanupPlan{}, nil, err
+		}
+		var missing []string
+		for _, id := range btwPlan.allIDs() {
+			if _, found := slices.BinarySearch(lockedChildren, id); !found {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			break
+		}
+		if err := roomcreation.LockMemberships(ctx, queries, missing...); err != nil {
+			return btwSideChatCleanupPlan{}, nil, err
+		}
+		lockedChildren = slices.Compact(slices.Sorted(slices.Values(append(lockedChildren, missing...))))
+	}
+	childLockIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(sideChatIDs), btwPlan.allIDs()...))))
+	return btwPlan, childLockIDs, nil
+}
+
 func loadOwnedBtwMemberPairs(
 	ctx context.Context,
 	queries *store.Queries,

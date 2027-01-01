@@ -9,7 +9,10 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 
-import { voiceInventoryItems } from "./voice-inventory";
+import {
+  normalizeLocalTtsModels,
+  normalizeLocalTtsView,
+} from "./voice-inventory-normalize";
 import {
   DEFAULT_VOICE_SETTINGS,
   isRemoteAudio,
@@ -34,7 +37,7 @@ const PREFERRED_LOCAL_TTS_MODEL_ID = "moss-tts-nano-100m";
 export function sortLocalTtsModels(
   models: readonly TeamHubLocalTtsModel[],
 ): TeamHubLocalTtsModel[] {
-  return voiceInventoryItems(models).sort(
+  return normalizeLocalTtsModels(models).sort(
     (left, right) =>
       Number(right.id === PREFERRED_LOCAL_TTS_MODEL_ID) -
       Number(left.id === PREFERRED_LOCAL_TTS_MODEL_ID),
@@ -60,12 +63,14 @@ export function localTtsQueryOptions(
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localTtsPath, {
-          params: { path: { computerId, tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeLocalTtsView(
+        await teamHubData(
+          client.api.GET(localTtsPath, {
+            params: { path: { computerId, tenantId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: localTtsQueryKey(tenantId, computerId),
     refetchOnMount: "always",

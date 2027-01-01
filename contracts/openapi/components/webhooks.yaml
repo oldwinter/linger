@@ -128,6 +128,19 @@ components:
         - disabled
         - payload_invalid
         - delivery_failed
+      x-enum-varnames:
+        - WebhookDeliveryStatusAccepted
+        - WebhookDeliveryStatusRoutedSubscription
+        - WebhookDeliveryStatusRoutedProactive
+        - WebhookDeliveryStatusRoutedRoom
+        - WebhookDeliveryStatusRoutedOnceWait
+        - WebhookDeliveryStatusRoutedEventListener
+        - WebhookDeliveryStatusFilteredOut
+        - WebhookDeliveryStatusSignatureFailed
+        - WebhookDeliveryStatusRateLimited
+        - WebhookDeliveryStatusDisabled
+        - WebhookDeliveryStatusPayloadInvalid
+        - WebhookDeliveryStatusDeliveryFailed
     WebhookEndpoint:
       type: object
       additionalProperties: false

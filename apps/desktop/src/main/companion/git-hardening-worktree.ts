@@ -20,15 +20,19 @@ import {
   type DiscoveredRepoBoundary,
   type RepoDotGitInfo,
 } from "./git-hardening-gitdir.js";
+import { validateRepoLocalConfigFiles } from "./git-hardening-includes.js";
+import { validateGitDirInternals } from "./git-hardening-internals.js";
 import {
   KNOWN_GIT_CONFIG_SCOPES,
   MAX_DYNAMIC_GIT_DRIVERS,
   REPO_LOCAL_CONFIG_SCOPES,
+  UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
 } from "./git-hardening-policy.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
   isHardlinkedRegularFile,
+  isValidPreOpenRegularFileIdentity,
 } from "./workspace-path-guard.js";
 
 export {
@@ -386,14 +390,8 @@ export async function validateRepoLocalCoreWorktree(
         "^(core\\.worktree|extensions\\.worktreeconfig)$",
       ],
     ));
-  } catch (error) {
-    const detail = options.formatExecDetail(
-      error,
-      "core.worktree probe failed",
-    );
-    return fail(
-      `Git config local core.worktree probe failed closed: ${detail}`,
-    );
+  } catch {
+    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
   }
 
   const decoded = options.decodeProbeEntries(stdout);
@@ -590,11 +588,13 @@ async function checkNonBlockingRegularOrAbsent(
     lst.isSocket() ||
     lst.isBlockDevice() ||
     lst.isCharacterDevice() ||
-    !lst.isFile()
+    !lst.isFile() ||
+    isHardlinkedRegularFile(lst) ||
+    !isValidPreOpenRegularFileIdentity(lst)
   ) {
     return {
       ok: false,
-      reason: `Refusing to run Git: ${label} must be a regular non-symlink file.`,
+      reason: `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
     };
   }
   return { ok: true };
@@ -603,8 +603,9 @@ async function checkNonBlockingRegularOrAbsent(
 /**
  * Unconditional pure-FS pre-flight check invoked before spawning `git config`
  * probes: enforces `.git` non-symlink/non-hardlink/bidirectional ownership,
- * bans `.git/` directory `commondir` files, and fails fast on FIFO/symlink
- * Git control files.
+ * bans `.git/` directory `commondir` files, validates internal directories,
+ * single-link control files, `worktrees/`, `objects/info/alternates`, and
+ * confined repo-local `[include]` targets.
  */
 export async function validateRepoDotGitBoundary(
   cwd: string,
@@ -625,35 +626,29 @@ export async function validateRepoDotGitBoundary(
   }
   if (boundary.kind === "worktree" || boundary.kind === "standalone") {
     const pathApi = platformPathApi(platform);
-    const gitDirs = [boundary.gitDirReal];
-    if (
-      !sameCanonicalPath(boundary.commonDirReal, boundary.gitDirReal, platform)
-    ) {
-      gitDirs.push(boundary.commonDirReal);
+    if (boundary.kind === "worktree") {
+      const attrRes = await checkNonBlockingRegularOrAbsent(
+        pathApi.join(boundary.repoRootReal, ".gitattributes"),
+        ".gitattributes",
+      );
+      if (!attrRes.ok) return attrRes;
     }
-    const checks: readonly [string, string][] = [
-      ...(boundary.kind === "worktree"
-        ? [
-            [
-              pathApi.join(boundary.repoRootReal, ".gitattributes"),
-              ".gitattributes",
-            ] as [string, string],
-          ]
-        : []),
-      ...gitDirs.flatMap((dir): [string, string][] => [
-        [pathApi.join(dir, "config"), "git config"],
-        [pathApi.join(dir, "config.worktree"), "git config.worktree"],
-        [pathApi.join(dir, "info", "attributes"), "git info/attributes"],
-        [
-          pathApi.join(dir, "objects", "info", "alternates"),
-          "git objects/info/alternates",
-        ],
-      ]),
-    ];
-    for (const [target, label] of checks) {
-      const res = await checkNonBlockingRegularOrAbsent(target, label);
-      if (!res.ok) return res;
-    }
+    const internals = await validateGitDirInternals(
+      boundary.gitDirReal,
+      boundary.commonDirReal,
+      platform,
+    );
+    if (!internals.ok) return internals;
+    const cfgRes = await validateRepoLocalConfigFiles({
+      repoRootReal:
+        boundary.kind === "worktree" ? boundary.repoRootReal : undefined,
+      gitDirReal: boundary.gitDirReal,
+      commonDirReal: boundary.commonDirReal,
+      isVerifiedLinkedWorktree:
+        boundary.kind === "worktree" && boundary.isVerifiedLinkedWorktree,
+      platform,
+    });
+    if (!cfgRes.ok) return cfgRes;
   }
   return { ok: true, boundary };
 }

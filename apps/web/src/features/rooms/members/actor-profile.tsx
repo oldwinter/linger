@@ -32,7 +32,10 @@ import {
   SettingsRow,
   SettingsRowText,
 } from "@/components/ui/settings-group";
-import { stripPluginPrefixFromModelLabel } from "@/features/local-computer/local-plugin";
+import {
+  localExecutionBlocked,
+  stripPluginPrefixFromModelLabel,
+} from "@/features/local-computer/local-plugin";
 import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import {
@@ -967,8 +970,8 @@ function PanelAgentInfoDetails({
         .filter(
           (skill) =>
             !skill.has_scripts ||
-            plugin.source !== "local" ||
-            Boolean(computer?.allow_unverified_plugins),
+            !computer ||
+            !localExecutionBlocked(computer, plugin),
         )
         .map((skill) => ({ plugin, skill })),
     );

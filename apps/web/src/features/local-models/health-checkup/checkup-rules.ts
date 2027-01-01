@@ -1,8 +1,13 @@
 import type { Language, Translate } from "@/i18n/language";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 
+import { localModelsMessages } from "../local-models.messages";
 import { checkupMessages as m } from "./local-model-checkup.messages";
 import {
   normalizeLocalHealthFindings,
@@ -1108,10 +1113,39 @@ export function formatKnobKeyFriendly(knobKey: string): string {
   return FRIENDLY_KNOB_NAMES[knobKey] ?? knobKey;
 }
 
+const CHECKUP_ERROR_CODE_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  BAD_GATEWAY: localModelsMessages.refusalServiceUnavailable,
+  COMPUTER_NOT_FOUND: localModelsMessages.refusalComputerNotFound,
+  COMPUTER_NOT_OWNED: localModelsMessages.refusalForbidden,
+  COMPUTER_OFFLINE: localModelsMessages.refusalOffline,
+  DAEMON_UNAVAILABLE: localModelsMessages.refusalServiceUnavailable,
+  FORBIDDEN: localModelsMessages.refusalForbidden,
+  GATEWAY_TIMEOUT: localModelsMessages.refusalServiceUnavailable,
+  INTERNAL_ERROR: teamHubErrorMessages.internal,
+  LOCAL_AI_CONTROL_EXPIRED: localModelsMessages.refusalServiceUnavailable,
+  LOCAL_AI_CONTROL_TIMEOUT: localModelsMessages.refusalServiceUnavailable,
+  LOCAL_AI_FORBIDDEN: localModelsMessages.refusalForbidden,
+  LOCAL_COMPUTER_NOT_FOUND: localModelsMessages.refusalComputerNotFound,
+  LOCAL_COMPUTER_OFFLINE: localModelsMessages.refusalOffline,
+  LOCAL_HEALTH_FORBIDDEN: localModelsMessages.refusalForbidden,
+  RATE_LIMITED: teamHubErrorMessages.rateLimited,
+  SERVICE_UNAVAILABLE: localModelsMessages.refusalServiceUnavailable,
+  UNAUTHENTICATED: teamHubErrorMessages.unauthenticated,
+  UPSTREAM_UNAVAILABLE: localModelsMessages.refusalServiceUnavailable,
+};
+
 export function extractConflictInfo(
   error: unknown,
   t: Translate,
 ): CheckupConflictInfo {
+  if (error instanceof TeamHubTransportError) {
+    return {
+      kind: "unknown",
+      driftedKeys: [],
+      friendlyDriftedKeys: [],
+      message: t(teamHubErrorMessages.unreachable),
+    };
+  }
   if (!(error instanceof TeamHubError)) {
     return {
       kind: "unknown",
@@ -1121,7 +1155,9 @@ export function extractConflictInfo(
     };
   }
   const driftedFromField = Array.isArray(error.driftedKeys)
-    ? error.driftedKeys
+    ? error.driftedKeys.filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      )
     : [];
   const driftedFromDetails = Array.isArray(error.details)
     ? error.details
@@ -1138,8 +1174,10 @@ export function extractConflictInfo(
     ...new Set([...driftedFromField, ...driftedFromDetails]),
   ];
   const friendlyDriftedKeys = driftedKeys.map(formatKnobKeyFriendly);
+  const code =
+    typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
 
-  switch (error.code) {
+  switch (code) {
     case "APPLY_IN_PROGRESS":
       return {
         kind: "apply_in_progress",
@@ -1168,13 +1206,17 @@ export function extractConflictInfo(
         friendlyDriftedKeys,
         message: t(m.conflictRollbackInProgress),
       };
-    default:
+    default: {
+      const mapped = Object.hasOwn(CHECKUP_ERROR_CODE_MESSAGES, code)
+        ? CHECKUP_ERROR_CODE_MESSAGES[code]
+        : undefined;
       return {
         kind: "unknown",
         driftedKeys,
         friendlyDriftedKeys,
-        message: error.message || t(m.genericActionError),
+        message: t(mapped ?? m.genericActionError),
       };
+    }
   }
 }
 

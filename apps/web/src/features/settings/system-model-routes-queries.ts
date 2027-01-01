@@ -260,13 +260,31 @@ export function formatSystemModelTarget(
   options?: { readonly includeComputer?: boolean },
 ): string | null {
   if (!target) return null;
-  const runtimeLabel =
-    runtimeLabels[target.local_runtime_type] ?? target.local_runtime_type;
-  const modelLabel = target.runtime_model?.trim() || defaultModelLabel;
+  const rawRuntime =
+    typeof target.local_runtime_type === "string"
+      ? target.local_runtime_type.trim()
+      : "";
+  const runtimeLabel = rawRuntime
+    ? Object.hasOwn(runtimeLabels, rawRuntime)
+      ? runtimeLabels[rawRuntime as keyof typeof runtimeLabels]
+      : rawRuntime
+    : "";
+  const rawModel =
+    typeof target.runtime_model === "string" ? target.runtime_model.trim() : "";
+  const modelLabel =
+    rawModel ||
+    (typeof defaultModelLabel === "string" ? defaultModelLabel : "");
+  const computerName =
+    typeof target.computer_name === "string" ? target.computer_name.trim() : "";
   const parts: string[] = [];
-  if (options?.includeComputer && target.computer_name?.trim()) {
-    parts.push(target.computer_name.trim());
+  if (options?.includeComputer && computerName) {
+    parts.push(computerName);
   }
-  parts.push(runtimeLabel, modelLabel);
-  return parts.join(" · ");
+  if (runtimeLabel) {
+    parts.push(runtimeLabel);
+  }
+  if (modelLabel) {
+    parts.push(modelLabel);
+  }
+  return parts.length > 0 ? parts.join(" \u00b7 ") : null;
 }

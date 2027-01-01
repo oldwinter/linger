@@ -2402,10 +2402,39 @@ type MemorySourceProfileRevisionDate struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
+type MemorySourceReportSubject struct {
+	TenantID                    string      `json:"tenant_id"`
+	AgentActorID                string      `json:"agent_actor_id"`
+	AgentManagementID           pgtype.Text `json:"agent_management_id"`
+	AgentDisplayName            string      `json:"agent_display_name"`
+	RepresentedHumanActorID     pgtype.Text `json:"represented_human_actor_id"`
+	RepresentedHumanDisplayName string      `json:"represented_human_display_name"`
+	RepresentedHumanAccountID   pgtype.Text `json:"represented_human_account_id"`
+	UserProfileRevisionID       pgtype.Text `json:"user_profile_revision_id"`
+	UserProfileMarkdown         pgtype.Text `json:"user_profile_markdown"`
+	HumanIsTenantMember         bool        `json:"human_is_tenant_member"`
+	ReportLanguage              pgtype.Text `json:"report_language"`
+}
+
 type MemorySourceRevokedAnotherMeAgent struct {
 	TenantID                string      `json:"tenant_id"`
 	RepresentedHumanActorID pgtype.Text `json:"represented_human_actor_id"`
 	AgentManagementID       pgtype.Text `json:"agent_management_id"`
+}
+
+type MemorySourceSubjectConversationMessage struct {
+	AgentManagementID       pgtype.Text        `json:"agent_management_id"`
+	AgentActorID            string             `json:"agent_actor_id"`
+	RepresentedHumanActorID pgtype.Text        `json:"represented_human_actor_id"`
+	ID                      string             `json:"id"`
+	TenantID                string             `json:"tenant_id"`
+	RoomID                  string             `json:"room_id"`
+	AuthorActorID           string             `json:"author_actor_id"`
+	AuthorDisplayName       string             `json:"author_display_name"`
+	AuthorKind              string             `json:"author_kind"`
+	MessageKind             string             `json:"message_kind"`
+	Body                    string             `json:"body"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
 }
 
 type MemorySourceSubjectRecording struct {
@@ -3148,9 +3177,10 @@ type RoomMemberState struct {
 }
 
 type RoomMembershipEventFloor struct {
-	MembershipEpochID string `json:"membership_epoch_id"`
-	RoomID            string `json:"room_id"`
-	FloorRoomSeq      int64  `json:"floor_room_seq"`
+	MembershipEpochID string             `json:"membership_epoch_id"`
+	RoomID            string             `json:"room_id"`
+	FloorRoomSeq      int64              `json:"floor_room_seq"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
 type RoomReminder struct {

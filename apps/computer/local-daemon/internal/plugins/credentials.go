@@ -4,6 +4,7 @@ import (
 	"crypto/cipher"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -20,10 +21,52 @@ type sealedStore struct {
 }
 
 type sealedEntry struct {
-	PublicIssues map[string]accessIssue `json:"public_issues,omitempty"`
-	Fingerprint  string                 `json:"fingerprint,omitempty"`
-	Enabled      *bool                  `json:"enabled,omitempty"`
-	Credentials  []byte                 `json:"credentials,omitempty"`
+	PublicIssues               map[string]accessIssue `json:"public_issues,omitempty"`
+	Fingerprint                string                 `json:"fingerprint,omitempty"`
+	OfficialRuntimeFingerprint string                 `json:"official_runtime_fingerprint,omitempty"`
+	Enabled                    *bool                  `json:"enabled,omitempty"`
+	SignedIn                   bool                   `json:"signed_in,omitempty"`
+	Credentials                []byte                 `json:"credentials,omitempty"`
+}
+
+// storeVerifyPolicy records which packages have persisted state or an accepted
+// official runtime so discovery can require full dependency content hashing
+// without opening the credential vault twice.
+type storeVerifyPolicy struct {
+	forceFull         bool
+	hasGrant          map[string]bool
+	officialRuntimeFP map[string]string
+}
+
+func (m *Manager) readStoreVerifyPolicy() storeVerifyPolicy {
+	path := m.storePath()
+	if path == "" {
+		return storeVerifyPolicy{}
+	}
+	data, err := privatefs.ReadFile(path, 2*maxStoreBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return storeVerifyPolicy{}
+	}
+	if err != nil {
+		return storeVerifyPolicy{forceFull: true}
+	}
+	var disk sealedStore
+	if json.Unmarshal(data, &disk) != nil || disk.Schema != sealedSchema || disk.Plugins == nil {
+		return storeVerifyPolicy{forceFull: true}
+	}
+	policy := storeVerifyPolicy{
+		hasGrant:          make(map[string]bool, len(disk.Plugins)),
+		officialRuntimeFP: make(map[string]string, len(disk.Plugins)),
+	}
+	for id, record := range disk.Plugins {
+		if record.Fingerprint != "" || record.Enabled != nil || record.SignedIn || len(record.Credentials) > 0 || len(record.PublicIssues) > 0 {
+			policy.hasGrant[id] = true
+		}
+		if record.OfficialRuntimeFingerprint != "" {
+			policy.officialRuntimeFP[id] = record.OfficialRuntimeFingerprint
+		}
+	}
+	return policy
 }
 
 type pluginSecrets struct {
@@ -56,7 +99,13 @@ func (m *Manager) decodeStore(data []byte) (storedState, error) {
 	var key cipher.AEAD
 	verified := false
 	for id, record := range disk.Plugins {
-		entry := storedPluginEntry{Fingerprint: record.Fingerprint, Enabled: record.Enabled, AccessIssues: record.PublicIssues}
+		entry := storedPluginEntry{
+			Fingerprint:                record.Fingerprint,
+			OfficialRuntimeFingerprint: record.OfficialRuntimeFingerprint,
+			Enabled:                    record.Enabled,
+			SignedIn:                   record.SignedIn,
+			AccessIssues:               record.PublicIssues,
+		}
 		if record.Credentials != nil {
 			if !state.hadCredentials {
 				key, _ = m.storeCipher(false, disk.KeyFile)
@@ -111,7 +160,13 @@ func (m *Manager) sealEntries(state storedState) ([]byte, error) {
 	disk := sealedStore{Schema: sealedSchema, AllowUnverified: state.AllowUnverified, Plugins: make(map[string]sealedEntry, len(state.Plugins))}
 	var key cipher.AEAD
 	for id, entry := range state.Plugins {
-		record := sealedEntry{Fingerprint: entry.Fingerprint, Enabled: entry.Enabled, Credentials: entry.locked}
+		record := sealedEntry{
+			Fingerprint:                entry.Fingerprint,
+			OfficialRuntimeFingerprint: entry.OfficialRuntimeFingerprint,
+			Enabled:                    entry.Enabled,
+			SignedIn:                   entry.SignedIn,
+			Credentials:                entry.locked,
+		}
 		if entry.locked != nil {
 			disk.KeyFile = state.keyFile
 		}

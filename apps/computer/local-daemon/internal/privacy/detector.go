@@ -13,15 +13,14 @@ import (
 const maxHighEntropyTokenLen = 4096
 
 var (
-	placeholderPattern      = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
-	emailPattern            = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
-	ipv4Pattern             = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
-	ssnPattern              = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
-	cnResidentIDPattern     = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
-	creditCardPattern       = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
-	phonePattern            = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
-	cnMobilePattern         = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
-	credentialFieldReplacer = strings.NewReplacer("-", "_", ".", "_")
+	placeholderPattern  = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
+	emailPattern        = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
+	ipv4Pattern         = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
+	ssnPattern          = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
+	cnResidentIDPattern = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
+	creditCardPattern   = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
+	phonePattern        = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
+	cnMobilePattern     = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
 )
 
 // DetectResult contains all normalized findings plus classifier execution status.
@@ -149,10 +148,19 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	}
 	raw = append(raw, detectInternalIPs(text)...)
 	raw = append(raw, detectEmails(text)...)
-	raw = append(raw, detectCreditCards(text)...)
-	raw = append(raw, detectSSNs(text)...)
-	raw = append(raw, detectCNResidentIDs(text)...)
-	raw = append(raw, detectPhones(text)...)
+	if hasASCIIDigitSIMD3432(text) {
+		raw = append(raw, detectSSNs(text)...)
+		hasCC, hasCN, hasPhone := scanDigitPIICandidates3502(text)
+		if hasCC {
+			raw = append(raw, detectCreditCards(text)...)
+		}
+		if hasCN {
+			raw = append(raw, detectCNResidentIDs(text)...)
+		}
+		if hasPhone {
+			raw = append(raw, detectPhones(text)...)
+		}
+	}
 	raw = append(raw, detectGlossary(text, glossary)...)
 	if regexMatcher != nil {
 		raw = append(raw, regexMatcher.Detect(text)...)
@@ -252,53 +260,7 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 }
 
 func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
-	if len(token) < 15 {
-		return "", "", ""
-	}
-	token = strings.TrimRight(token, ".")
-	if len(token) < 15 {
-		return "", "", ""
-	}
-	if (strings.HasPrefix(token, "sk-") || strings.HasPrefix(token, "pk-") || strings.HasPrefix(token, "rk-")) && len(token) >= 19 {
-		return CategoryAPIKey, "API_KEY", RiskHigh
-	}
-	if (strings.HasPrefix(token, "AKIA") || strings.HasPrefix(token, "ASIA")) && len(token) == 20 && isUpperAlphaNum(token) {
-		return CategoryAPIKey, "AWS_ACCESS_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "LTAI") && len(token) >= 16 && len(token) <= 28 && isAlphaNumStr(token) {
-		return CategoryAPIKey, "ALIBABA_ACCESS_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "AKID") && len(token) == 36 && isAlphaNumStr(token) {
-		return CategoryAPIKey, "TENCENT_SECRET_ID", RiskHigh
-	}
-	if strings.HasPrefix(token, "AIza") && len(token) == 39 {
-		return CategoryAPIKey, "GOOGLE_API_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "github_pat_") && len(token) >= 24 {
-		return CategoryAPIKey, "GITHUB_PAT", RiskHigh
-	}
-	for _, prefix := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"} {
-		if strings.HasPrefix(token, prefix) && len(token) >= 24 {
-			return CategoryAPIKey, "GITHUB_TOKEN", RiskHigh
-		}
-	}
-	if strings.HasPrefix(token, "glpat-") && len(token) >= 26 {
-		return CategoryAPIKey, "GITLAB_TOKEN", RiskHigh
-	}
-	for _, prefix := range []string{"xoxb-", "xoxp-", "xoxo-", "xoxr-", "xoxa-", "xoxs-", "xoxe-", "xapp-"} {
-		if strings.HasPrefix(token, prefix) && len(token) >= 15 {
-			return CategoryAPIKey, "SLACK_TOKEN", RiskHigh
-		}
-	}
-	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_")) && len(token) >= 24 {
-		return CategoryAPIKey, "STRIPE_LIVE_KEY", RiskHigh
-	}
-	if len(token) >= 34 && strings.HasPrefix(token, "ey") && strings.IndexByte(token, '.') >= 12 {
-		if parts := strings.Split(token, "."); len(parts) == 3 && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
-			return CategoryJWT, "JWT_TOKEN", RiskHigh
-		}
-	}
-	return "", "", ""
+	return classifyKnownTokenFast3502(token)
 }
 
 func isHighEntropyCandidate(input string, start, end int, minLen int, minEntropy float64) bool {
@@ -553,8 +515,24 @@ func passesLuhn(digits string) bool {
 	return sum%10 == 0
 }
 
+func hasSSNDigitDashCandidate3502(input string) bool {
+	n := len(input)
+	for pos := 0; pos < n; {
+		idx := strings.IndexByte(input[pos:], '-')
+		if idx < 0 {
+			return false
+		}
+		dash := pos + idx
+		if dash > 0 && dash+1 < n && isDigit(input[dash-1]) && isDigit(input[dash+1]) {
+			return true
+		}
+		pos = dash + 1
+	}
+	return false
+}
+
 func detectSSNs(input string) []Finding {
-	if len(input) < 11 || strings.IndexByte(input, '-') < 0 || !hasASCIIDigitSIMD3432(input) {
+	if len(input) < 11 || strings.IndexByte(input, '-') < 0 || !hasASCIIDigitSIMD3432(input) || !hasSSNDigitDashCandidate3502(input) {
 		return nil
 	}
 	matches := ssnPattern.FindAllStringSubmatchIndex(input, -1)
@@ -854,17 +832,7 @@ func extractAssignedValue(input string, at int) (int, int) {
 }
 
 func isCredentialFieldName(name string) bool {
-	norm := strings.ToLower(credentialFieldReplacer.Replace(name))
-	switch norm {
-	case "password", "passwd", "secret", "api_key", "apikey", "access_token", "auth_token", "refresh_token", "client_secret", "private_key", "database_url", "db_url", "redis_url":
-		return true
-	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_password", "_private_key"} {
-		if strings.HasSuffix("_"+norm, suffix) {
-			return true
-		}
-	}
-	return false
+	return isCredentialFieldNameFast3502(name)
 }
 
 func isBenignPlaceholderWord(val string) bool {

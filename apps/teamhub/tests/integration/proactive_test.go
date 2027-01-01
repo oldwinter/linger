@@ -263,8 +263,8 @@ func TestProactiveRoutinesEventsAndListeners(t *testing.T) {
 		t.Fatal("a Routine of a done Tracking Item woke AnotherMe")
 	}
 
-	if _, err := pool.Exec(t.Context(), `INSERT INTO memory_index.tracking_items(id,tenant_id,owner_actor_id,kind,content,due_at,source_ref,source_timezone)
-		VALUES('ti_00000000000000000000000000000009',$1,'actor_acme_alice','question','waiting for Lisa to reply to the quote',NULL,'evidence/2026-10-21/sessions/s1.md','UTC')`, acmeTenant); err != nil {
+	if _, err := pool.Exec(t.Context(), `INSERT INTO memory_index.tracking_items(id,tenant_id,owner_actor_id,kind,content,due_text,source_date,source_ref,source_timezone)
+		VALUES('ti_00000000000000000000000000000009',$1,'actor_acme_alice','question','waiting for Lisa to reply to the quote','next week','2026-10-21','evidence/2026-10-21/sessions/s1.md','UTC')`, acmeTenant); err != nil {
 		t.Fatal(err)
 	}
 	var statements []string
@@ -312,6 +312,9 @@ func TestProactiveRoutinesEventsAndListeners(t *testing.T) {
 	// Only active rules decide; shadow rules are handed over apart, by ID.
 	if want := `"Rules":{"version":2,"rules":["client replies → remind directly"],"shadow_rules":[{"id":"` + proactiveShadowRuleID + `","text":"vendor invoices → track for follow-up"}],"mandate_rules":[]}`; !strings.Contains(states[0], want) {
 		t.Fatalf("judge input=%s, want %s", states[0], want)
+	}
+	if !strings.Contains(states[0], `"due_text":"next week"`) || !strings.Contains(states[0], `"source_date":"2026-10-21"`) {
+		t.Fatalf("missing timing context in event: %s", states[0])
 	}
 	if outcome, err := day.HandleEvent(t.Context(), mail); err != nil || outcome.Skipped != "already_judged" || wakes() != 1 {
 		t.Fatalf("same state=%+v err=%v", outcome, err)
@@ -811,8 +814,8 @@ func TestProactivePlanWakeCarriesTheHumansRules(t *testing.T) {
 	seedProactiveRules(t, pool, "actor_acme_alice", 1,
 		proactiveRuleRecord(proactiveActiveRuleID, "Never remind me about groceries", "active", false, "learned"),
 		proactiveRuleRecord(proactiveShadowRuleID, "Remind me about every bakery", "shadow", false, "learned"))
-	if _, err := pool.Exec(t.Context(), `INSERT INTO memory_index.tracking_items(id,tenant_id,owner_actor_id,kind,content,source_ref,source_timezone)
-		VALUES('ti_0000000000000000000000000000000a',$1,'actor_acme_alice','todo','Buy milk','evidence/2026-11-06/sessions/pocket-note.md','UTC')`, acmeTenant); err != nil {
+	if _, err := pool.Exec(t.Context(), `INSERT INTO memory_index.tracking_items(id,tenant_id,owner_actor_id,kind,content,due_text,source_date,source_ref,source_timezone)
+		VALUES('ti_0000000000000000000000000000000a',$1,'actor_acme_alice','todo','Buy milk','tomorrow','2026-11-06','evidence/2026-11-06/sessions/pocket-note.md','UTC')`, acmeTenant); err != nil {
 		t.Fatal(err)
 	}
 	service := proactive.New(pool, nil, nil)
@@ -821,7 +824,7 @@ func TestProactivePlanWakeCarriesTheHumansRules(t *testing.T) {
 	}
 	// AnotherMe plans the item under the Human's own rules.
 	if countRows(t, env, `SELECT count(*) FROM proactive_pending_wakes WHERE room_id=$1 AND source='plan'
-		AND body LIKE '[Proactive plan:%<part-1>%- Never remind me about groceries%</part-1>%<items>%ti_0000000000000000000000000000000a (todo) Buy milk%</items>%'`, roomID) != 1 {
+		AND body LIKE '[Proactive plan:%<part-1>%- Never remind me about groceries%</part-1>%<items>%ti_0000000000000000000000000000000a (todo) Buy milk; due text: tomorrow (as of 2026-11-06)%</items>%'`, roomID) != 1 {
 		t.Fatal("the plan wake did not carry the Human's rules and items")
 	}
 	if countRows(t, env, `SELECT count(*) FROM proactive_pending_wakes WHERE room_id=$1 AND source='plan' AND body LIKE '%bakery%'`, roomID) != 0 {

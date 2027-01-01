@@ -42,6 +42,11 @@ type PluginSkills struct {
 	Digest string
 }
 
+// ErrUIAdvisorKVUnsafe indicates that an out-of-band UI Advisor model call was
+// intentionally skipped so a single-slot local inference engine does not evict
+// the active Operation's conversation KV cache.
+var ErrUIAdvisorKVUnsafe = errors.New("UI advisor skipped to preserve single-slot KV cache")
+
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
 	PluginSkills  PluginSkills
@@ -115,6 +120,9 @@ type OperationSpec struct {
 	LocalVaultIDs                           []string
 	MCPReady                                func(context.Context) error
 	TrustedLocalMCPTools                    []string
+	// InferencePriority optionally tags managed Kit Pi requests with
+	// X-Skydive-Priority ("foreground" or "background").
+	InferencePriority string
 	// ColdCachePreviousContext applies only to a fresh retry requested by this Daemon.
 	ColdCachePreviousContext bool
 	// OnSessionStarted observes native turn starts and successful results, including
@@ -180,6 +188,10 @@ type OperationSpec struct {
 	// OMLXController bridges a managed loopback oMLX backend into Pi turns for
 	// per-request prefill progress polling and single-request abort.
 	OMLXController native.OMLXRequestController `json:"-"`
+	// UIAdvisor runs a bounded, stateless out-of-band reasoning escalation for
+	// Computer-Use and Browser-Use when an Operation hits a complex fork or
+	// repeated impasse.
+	UIAdvisor func(ctx context.Context, instructions, input string) (string, error) `json:"-"`
 }
 
 // ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
@@ -969,7 +981,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		for k := range environment {
 			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) ||
 				strings.EqualFold(k, native.PiUIBudgetEnvKey) ||
-				strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
+				strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) ||
+				strings.EqualFold(k, native.PiSkydivePriorityEnvKey) {
 				delete(environment, k)
 			}
 		}
@@ -979,6 +992,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			if spec.PiUIBudget != "" {
 				environment[native.PiUIBudgetEnvKey] = spec.PiUIBudget
+			}
+			effectiveModel := strings.TrimSpace(spec.Model)
+			if effectiveModel == "" || effectiveModel == "default" || effectiveModel == "pi-default" {
+				effectiveModel = strings.TrimSpace(spec.DefaultModel)
+			}
+			if priority := native.NormalizeSkydivePriority(spec.InferencePriority); priority != "" && native.IsManagedLocalKitModel(effectiveModel) {
+				environment[native.PiSkydivePriorityEnvKey] = priority
 			}
 		}
 		if spec.Ephemeral && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)) {

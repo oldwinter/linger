@@ -3,7 +3,6 @@ package privacy
 import (
 	"encoding/json"
 	"slices"
-	"strings"
 )
 
 // contentObjectNestedKeys lists every recursive content-object child key
@@ -399,31 +398,7 @@ func collectProviderIDFieldSlots(parent map[string]any, key string, trusted opaq
 }
 
 func isKnownProviderIDPrefixToken(raw string) bool {
-	lower := strings.ToLower(raw)
-	for _, prefix := range []string{
-		"call_", "call-",
-		"toolu_", "toolu-", "srvtoolu_", "srvtoolu-",
-		"msg_", "msg-",
-		"resp_", "resp-",
-		"fc_", "fc-",
-		"rs_", "rs-",
-		"item_", "item-",
-		"file_", "file-",
-		"audio_", "audio-",
-		"conv_", "conv-",
-		"cntr_", "cntr-", "container_", "container-",
-		"chatcmpl_", "chatcmpl-", "cmpl_", "cmpl-",
-		"run_", "run-", "step_", "step-",
-		"thread_", "thread-", "asst_", "asst-",
-		"vs_", "vs-", "batch_", "batch-",
-		"tc_", "tc-", "req_", "req-",
-		"org_", "org-", "proj_", "proj-",
-	} {
-		if strings.HasPrefix(lower, prefix) && len(raw) > len(prefix) {
-			return true
-		}
-	}
-	return false
+	return isKnownProviderIDPrefixTokenFast3502(raw)
 }
 
 func collectKnownEnumFieldSlots(

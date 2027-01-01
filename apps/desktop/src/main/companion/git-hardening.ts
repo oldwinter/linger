@@ -5,7 +5,21 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import {
-  CONFIG_AFFECTING_ENV_KEYS,
+  isPathWithinRoot,
+  normalizePlatformPath,
+} from "../local-models-storage.js";
+import type { DiscoveredRepoBoundary } from "./git-hardening-gitdir.js";
+import {
+  decodeProbeEntries,
+  isRegisteredLinkedWorktreeSync,
+  probeSessionCacheKey,
+  resolveConfigOriginFile,
+  resolveVerifiedLinkedMainRoot,
+  statKind,
+  validateConfinedIncludeTarget,
+  verifyConfinedLinkedWorktreeAdmin,
+} from "./git-hardening-includes.js";
+import {
   DANGEROUS_CONFIG_PROBE_REGEX,
   GIT_CONFIG_PROBE_MAX_BUFFER,
   GIT_CONFIG_PROBE_TIMEOUT_MS,
@@ -16,8 +30,8 @@ import {
   MAX_DYNAMIC_GIT_OVERRIDE_BYTES,
   PROBE_STATIC_CONFIG_OVERRIDES,
   REPO_LOCAL_CONFIG_SCOPES,
-  STRICT_UTF8_DECODER,
   UNSAFE_DRIVER_SUBSECTION_RE,
+  UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
   gitDevNullPath,
   hardenedGitEnv,
   hardenedGitPrefixArgs,
@@ -31,6 +45,10 @@ import {
   verifyConfinedGitTopLevel,
   verifyConfinedWorktreeMainRoot,
 } from "./git-hardening-worktree.js";
+import {
+  isHardlinkedRegularFile,
+  isValidPreOpenRegularFileIdentity,
+} from "./workspace-path-guard.js";
 
 export {
   GIT_CONFIG_PROBE_MAX_BUFFER,
@@ -39,11 +57,15 @@ export {
   MAX_DYNAMIC_GIT_DRIVER_NAME_BYTES,
   MAX_DYNAMIC_GIT_DRIVERS,
   MAX_DYNAMIC_GIT_OVERRIDE_BYTES,
+  UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
   gitDevNullPath,
   hardenedGitEnv,
   hardenedGitPrefixArgs,
+  isRegisteredLinkedWorktreeSync,
   staticHardenedGitConfigPairs,
+  validateRepoDotGitBoundary,
   verifyConfinedGitTopLevel,
+  verifyConfinedLinkedWorktreeAdmin,
   verifyConfinedWorktreeMainRoot,
   type DynamicGitConfigResult,
   type GitConfigPair,
@@ -85,40 +107,6 @@ export interface GitConfigProbeOptions {
   readonly exactEnv?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
   readonly probeSession?: GitHardeningSession;
-}
-
-function decodeProbeEntries(
-  rawStdout: Buffer | string,
-):
-  | { readonly ok: true; readonly entries: readonly string[] }
-  | { readonly ok: false; readonly reason: string } {
-  const buf = Buffer.isBuffer(rawStdout)
-    ? rawStdout
-    : Buffer.from(rawStdout, "utf8");
-  const entries: string[] = [];
-  let start = 0;
-  for (let i = 0; i <= buf.byteLength; i += 1) {
-    if (i < buf.byteLength && buf[i] !== 0) continue;
-    if (i === buf.byteLength && start === buf.byteLength) break;
-    const slice = buf.subarray(start, i);
-    start = i + 1;
-    if (slice.byteLength === 0) {
-      return {
-        ok: false,
-        reason: "Git config safety probe returned an empty config key.",
-      };
-    }
-    try {
-      entries.push(STRICT_UTF8_DECODER.decode(slice));
-    } catch {
-      return {
-        ok: false,
-        reason:
-          "Git config contains non-UTF-8 driver bytes that cannot be neutralized safely.",
-      };
-    }
-  }
-  return { ok: true, entries };
 }
 
 /** Parses NUL-delimited `--name-only -z` config keys into neutralizing `-c` overrides. */
@@ -172,9 +160,7 @@ function parseScopedDangerousGitConfigInternal(
     const lowerKey = key.toLowerCase();
     if (REPO_LOCAL_CONFIG_SCOPES.has(scope)) {
       if (lowerKey.startsWith("includeif.")) {
-        return fail(
-          "Refusing to run Git on repository with conditional includeIf directive in local Git config.",
-        );
+        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
       }
       if (lowerKey === "core.attributesfile") neutralizeAttributesFile = true;
       else if (lowerKey === "include.path") hasRepoLocalIncludePath = true;
@@ -399,15 +385,6 @@ function buildConfigProbeArgs(
   return args;
 }
 
-async function statKind(p: string, kind: "dir" | "file"): Promise<boolean> {
-  try {
-    const st = await fsp.stat(p);
-    return kind === "dir" ? st.isDirectory() : st.isFile();
-  } catch {
-    return false;
-  }
-}
-
 function execGitConfigProbe(
   cwd: string,
   platform: NodeJS.Platform,
@@ -452,76 +429,36 @@ export async function hasBrokenGitDirFile(cwd: string): Promise<boolean> {
   }
 }
 
-async function resolveConfigOriginFile(
-  cwd: string,
-  originRaw: string,
-): Promise<string | undefined> {
-  if (!originRaw) return undefined;
-  if (path.isAbsolute(originRaw)) return originRaw;
-  let dir = path.resolve(cwd);
-  let fallback: string | undefined;
-  for (;;) {
-    const candidate = path.resolve(dir, originRaw);
-    try {
-      await fsp.lstat(path.join(dir, ".git"));
-      return (await statKind(candidate, "file")) ? candidate : undefined;
-    } catch {
-      if (!fallback && (await statKind(candidate, "file"))) {
-        fallback = candidate;
-      }
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return fallback;
-    dir = parent;
-  }
-}
-
-function resolveIncludeTargetPath(
-  originFile: string,
-  rawValue: string,
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
-): string | undefined {
-  if (!rawValue) return undefined;
-  if (rawValue.startsWith("~")) {
-    if (
-      !rawValue.startsWith("~/") &&
-      !(platform === "win32" && rawValue.startsWith("~\\"))
-    ) {
-      return undefined;
-    }
-    const getEnv = (name: string): string | undefined => {
-      if (env[name]) return env[name];
-      if (platform !== "win32") return undefined;
-      for (const [k, v] of Object.entries(env)) {
-        if (v && k.toUpperCase() === name) return v;
-      }
-      return undefined;
-    };
-    const drive = getEnv("HOMEDRIVE");
-    const homePath = getEnv("HOMEPATH");
-    const home =
-      getEnv("HOME") ||
-      (platform === "win32"
-        ? getEnv("USERPROFILE") ||
-          (drive && homePath ? `${drive}${homePath}` : undefined)
-        : undefined);
-    return home ? path.join(home, rawValue.slice(2)) : undefined;
-  }
-  return path.isAbsolute(rawValue)
-    ? rawValue
-    : path.resolve(path.dirname(originFile), rawValue);
-}
-
 async function validateRepoLocalIncludePaths(
   cwd: string,
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   timeout: number,
+  boundary: DiscoveredRepoBoundary,
 ): Promise<
   { readonly ok: true } | { readonly ok: false; readonly reason: string }
 > {
-  const fail = (reason: string) => ({ ok: false as const, reason });
+  const reject = () => ({
+    ok: false as const,
+    reason: UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+  });
+  if (boundary.kind !== "worktree" && boundary.kind !== "standalone") {
+    return reject();
+  }
+  const linkedMainRoot =
+    boundary.kind === "worktree"
+      ? resolveVerifiedLinkedMainRoot(
+          boundary.commonDirReal,
+          boundary.isVerifiedLinkedWorktree,
+          platform,
+        )
+      : undefined;
+  const allowedRoots = [
+    ...(boundary.kind === "worktree" ? [boundary.repoRootReal] : []),
+    ...(linkedMainRoot ? [linkedMainRoot] : []),
+    boundary.gitDirReal,
+    boundary.commonDirReal,
+  ];
   let stdout: Buffer;
   try {
     ({ stdout } = await execGitConfigProbe(cwd, platform, env, timeout, [
@@ -530,86 +467,65 @@ async function validateRepoLocalIncludePaths(
       "--get-regexp",
       "^include\\.path$",
     ]));
-  } catch (error) {
-    const detail = rawExecDetail(
-      error as ExecFileErrorShape | undefined,
-      "include.path probe failed",
-    );
-    return fail(`Git config local include.path probe failed closed: ${detail}`);
+  } catch {
+    return reject();
   }
-
   const decoded = decodeProbeEntries(stdout);
-  if (!decoded.ok) return decoded;
-  if (decoded.entries.length === 0 || decoded.entries.length % 3 !== 0) {
-    return fail("Git config include.path probe returned malformed output.");
+  if (
+    !decoded.ok ||
+    decoded.entries.length === 0 ||
+    decoded.entries.length % 3 !== 0
+  ) {
+    return reject();
   }
-
   let checkedLocal = 0;
   for (let i = 0; i < decoded.entries.length; i += 3) {
     const scope = decoded.entries[i]!.toLowerCase();
     const origin = decoded.entries[i + 1]!;
     const keyVal = decoded.entries[i + 2]!;
-    if (!KNOWN_GIT_CONFIG_SCOPES.has(scope)) {
-      return fail(`Git config include.path probe unexpected scope: ${scope}.`);
-    }
+    if (!KNOWN_GIT_CONFIG_SCOPES.has(scope)) return reject();
     if (!REPO_LOCAL_CONFIG_SCOPES.has(scope)) continue;
-    if (++checkedLocal > MAX_DYNAMIC_GIT_DRIVERS) {
-      return fail(
-        `Refusing to run Git: repository exceeds ${MAX_DYNAMIC_GIT_DRIVERS} local include.path entries.`,
-      );
-    }
+    if (++checkedLocal > MAX_DYNAMIC_GIT_DRIVERS) return reject();
     const nl = keyVal.indexOf("\n");
     if (nl <= 0 || keyVal.slice(0, nl).toLowerCase() !== "include.path") {
-      return fail("Git config include.path probe returned malformed entry.");
+      return reject();
     }
     const originFile = origin.startsWith("file:")
       ? await resolveConfigOriginFile(cwd, origin.slice("file:".length))
       : undefined;
-    const target = originFile
-      ? resolveIncludeTargetPath(
-          originFile,
-          keyVal.slice(nl + 1),
-          platform,
-          env,
-        )
-      : undefined;
-    if (!target) {
-      return fail("Refusing to run Git: local include.path target invalid.");
-    }
+    if (!originFile) return reject();
+    let originReal: string;
     try {
-      const st = await fsp.lstat(target);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        return fail("Refusing to run Git: local include.path must be a file.");
+      const originLst = await fsp.lstat(originFile, { bigint: true });
+      if (
+        originLst.isSymbolicLink() ||
+        isHardlinkedRegularFile(originLst) ||
+        !isValidPreOpenRegularFileIdentity(originLst)
+      ) {
+        return reject();
       }
-      await fsp.access(target, fsConstants.R_OK);
-    } catch {
-      return fail(
-        "Refusing to run Git: local include.path missing/unreadable.",
+      await fsp.access(originFile, fsConstants.R_OK);
+      originReal = normalizePlatformPath(
+        await fsp.realpath(originFile),
+        platform,
       );
+    } catch {
+      return reject();
     }
-  }
-  return checkedLocal > 0
-    ? { ok: true }
-    : fail("Refusing to run Git: local include.path missing on validation.");
-}
-
-function probeSessionCacheKey(
-  cwd: string,
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-): string {
-  const pathApi = platform === "win32" ? path.win32 : path.posix;
-  const normalizedCwd = pathApi.resolve(cwd);
-  const envParts: string[] = [];
-  for (const [key, value] of Object.entries(env)) {
-    const upper = key.toUpperCase();
-    if (upper.startsWith("GIT_") || CONFIG_AFFECTING_ENV_KEYS.has(upper)) {
-      envParts.push(`${key}=${value ?? ""}`);
+    if (
+      !allowedRoots.some((root) => isPathWithinRoot(root, originReal, platform))
+    ) {
+      return reject();
     }
+    const checked = await validateConfinedIncludeTarget(
+      originReal,
+      keyVal.slice(nl + 1),
+      allowedRoots,
+      platform,
+    );
+    if (!checked.ok) return reject();
   }
-  envParts.sort();
-  return `${platform}\0${timeoutMs}\0${normalizedCwd}\0${envParts.join("\0")}`;
+  return checkedLocal > 0 ? { ok: true } : reject();
 }
 
 async function runDynamicGitConfigProbe(
@@ -644,6 +560,7 @@ async function runDynamicGitConfigProbe(
         platform,
         env,
         timeout,
+        boundary.boundary,
       );
       if (!checked.ok) return checked;
     }
@@ -676,7 +593,7 @@ async function runDynamicGitConfigProbe(
     }
     return {
       ok: false,
-      reason: `Git config safety probe failed closed: ${rawExecDetail(err, "unknown probe error")}`,
+      reason: UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
     };
   }
 }

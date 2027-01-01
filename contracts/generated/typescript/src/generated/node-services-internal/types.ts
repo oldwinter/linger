@@ -1589,6 +1589,8 @@ export interface components {
         content: string;
         /** Format: date-time */
         dueAt?: string;
+        dueText?: string;
+        sourceDate?: string;
       }[];
     };
     /** @description The rules Another Me applies when it is woken with the event. */
@@ -3197,6 +3199,10 @@ export interface components {
       disconnect_connector?: components["schemas"]["PluginId"];
       /** @description Start browser authorization for this enabled connector, with the reviewed fingerprint and no other change. */
       authorize_connector?: components["schemas"]["PluginId"];
+      /** @description Run the plugin's own browser sign-in on the Computer first. Enabling and the env values of this request apply once it succeeds. A running sign-in continues. False cancels it, with no other change. */
+      sign_in?: boolean;
+      /** @description Download and install the plugin's npm packages on the Computer, with the reviewed fingerprint and no other change. A running install continues. False cancels it. */
+      install?: boolean;
       enabled?: boolean;
       allow_unverified?: boolean;
       uninstall?: boolean;
@@ -3223,6 +3229,22 @@ export interface components {
       | "incompatible"
       | "error"
       | "unknown";
+    /** @description Byte-level download progress reported while installing a runtime. */
+    RuntimeSetupProgress: {
+      /** Format: int64 */
+      completed: number;
+      /** Format: int64 */
+      total?: number;
+    };
+    /** @description The npm packages this plugin still needs on its Computer. Absent when nothing is left to install. */
+    PluginInstall: {
+      /** @enum {string} */
+      state: "available" | "installing" | "failed";
+      packages: string[];
+      progress?: components["schemas"]["RuntimeSetupProgress"];
+      /** @description Why the last install failed. */
+      message?: string;
+    };
     /** @description One allowlisted business environment variable declared by a trusted local local plugin. */
     PluginEnvKeySpec: {
       key: string;
@@ -3311,12 +3333,19 @@ export interface components {
       plugin_version?: string;
       icon_svg?: string;
       uninstalled?: boolean;
+      /** @description True when this plugin may run local programs whatever the Computer-wide switch says, as an unmodified plugin from the official marketplace may. Otherwise the switch decides. */
       allow_unverified?: boolean;
       install_hint?: string;
       /** @description Exact HTTPS origins declared for the plugin's CLI sign-in links. */
       authorization_origins?: string[];
       /** @description Optional public HTTPS page for subscribing to or managing a runtime plan. */
       subscription_url?: string;
+      /**
+       * @description State of the plugin's own browser sign-in. Absent when the plugin declares none or its Computer cannot run one.
+       * @enum {string}
+       */
+      sign_in?: "available" | "pending" | "failed" | "signed_in";
+      install?: components["schemas"]["PluginInstall"];
       docs_url?: string;
       allowed_env: components["schemas"]["PluginEnvKeySpec"][];
       configured_env_keys: string[];
@@ -4049,13 +4078,6 @@ export interface components {
       | "completing"
       | "ready"
       | "failed";
-    /** @description Byte-level download progress reported while installing a runtime. */
-    RuntimeSetupProgress: {
-      /** Format: int64 */
-      completed: number;
-      /** Format: int64 */
-      total?: number;
-    };
     /** @description Structured failure reported by the Local Computer during runtime setup. */
     RuntimeSetupError: {
       code: string;
@@ -4971,7 +4993,10 @@ export interface operations {
   judgeProactiveEvent: {
     parameters: {
       query?: never;
-      header?: never;
+      header?: {
+        /** @description Unicode code points in the trimmed event summary TeamHub appends to the instructions. When omitted, reserve the maximum length. */
+        "X-Linger-Event-Summary-Runes"?: number;
+      };
       path?: never;
       cookie?: never;
     };

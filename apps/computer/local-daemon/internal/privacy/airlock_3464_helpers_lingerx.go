@@ -9,28 +9,30 @@ const (
 	maxPlusAffixProbesPerString3464 = 1024
 	maxMultilineTableCols3464       = 64
 	maxMultilineKeyLen3464          = 128
-	prose4HistCap3464               = 32
-	prose4CacheCap3464              = 64
+	prose4HistCap3464               = 256
+	prose4CacheCap3464              = 512
 	benignRunCacheCap3464           = 16
 	largeFastAbortRawThresh3464     = 8192
 )
 
 // recordStrictFastAbort3464 records a Strict-mode opaque/DoS violation and,
-// when the input exceeds largeFastAbortRawThresh3464 and fast-abort is
-// eligible, sets strictDoSAbortedRecordKind so downstream scanners and
-// Detector.Detect short-circuit immediately.
-func recordStrictFastAbort3464(trusted opaqueTokenChecker, kind opaqueTokenKind, reason string, rawLen int) {
+// when the input exceeds the fast-abort threshold and fast-abort is eligible,
+// sets strictDoSAbortedRecordKind so downstream scanners and Detector.Detect
+// short-circuit immediately. Returns true if fast-abort was triggered.
+func recordStrictFastAbort3464(trusted opaqueTokenChecker, kind opaqueTokenKind, reason string, rawLen int) bool {
 	if trusted == nil {
-		return
+		return false
 	}
 	trusted(kind, reason)
 	thresh := largeFastAbortRawThresh3464
 	if kind == strictBinaryBase64RecordKind {
-		thresh = 65536
+		thresh = 32768
 	}
 	if rawLen > thresh && trusted(strictFastAbortEligibleQueryKind, "") {
 		trusted(strictDoSAbortedRecordKind, reason)
+		return true
 	}
+	return false
 }
 
 // isBenignTrailingEqAssignToken3464 reports whether tok is a benign trailing
@@ -352,7 +354,7 @@ func findPrefixAdvanceSpans3464(
 	if lastHasPad {
 		tailBoundaries := 0
 		for j := n - 2; j >= 0 && tailBoundaries < 4 && count < len(spans); j-- {
-			if hasPrefixPoisonToken3445(full[j]) {
+			if hasPrefixPoisonToken3445(full[j]) || isBenignTwoWordTechPascal3464(full[j]) {
 				addSpan(j+1, n)
 				if j+2 <= n-2 {
 					addSpan(j+2, n)
@@ -408,12 +410,22 @@ func findPrefixAdvanceSpans3464(
 				addStartVariants(pSkip + 2)
 			}
 		}
+		// Unlimited contiguous PascalCase/header prefix advance in O(N).
+		pascalSkip := base
+		for pascalSkip < n-2 && (isBenignTwoWordTechPascal3464(full[pascalSkip]) ||
+			isHyphenatedTitleCaseHeaderName3445(full[pascalSkip])) {
+			pascalSkip++
+		}
+		if pascalSkip > base {
+			addStartVariants(pascalSkip)
+		}
 		// Unlimited contiguous mixed poison/benign-word advance in O(N).
 		mSkip := pSkip
 		for mSkip < n-2 && (hasPrefixPoisonToken3445(full[mSkip]) ||
 			isSpaceSplitBenignWordOrIdent3366(full[mSkip]) ||
 			isBenignStructuredAlphaWord3386(full[mSkip]) ||
-			isSimpleStructuredIdentToken3378(full[mSkip])) {
+			isSimpleStructuredIdentToken3378(full[mSkip]) ||
+			isBenignTwoWordTechPascal3464(full[mSkip])) {
 			mSkip++
 		}
 		if mSkip > pSkip {
@@ -424,6 +436,9 @@ func findPrefixAdvanceSpans3464(
 			if mSkip+1 <= n-2 {
 				addStartVariants(mSkip + 1)
 			}
+		}
+		if fullLen >= 4096 && !lastHasPad {
+			break
 		}
 		for k := 1; k <= maxPrefixAdvance3445 && base+k <= n-2; k++ {
 			addStartVariants(base + k)

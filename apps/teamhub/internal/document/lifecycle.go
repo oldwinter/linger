@@ -187,17 +187,26 @@ func restoreDocumentInTx(
 		return err
 	}
 	if ownerActorID == actorID {
-		var hasPersonalPlacement bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(
-			SELECT 1 FROM document_placements
-			WHERE tenant_id=$1 AND scope_kind='personal' AND owner_human_actor_id=$2
-			  AND node_kind='document' AND document_id=$3 AND deleted_at IS NULL
-		)`, tenantID, actorID, documentID).Scan(&hasPersonalPlacement); err != nil {
+		isCaptureLinked, err := store.New(tx).IsCaptureLinkedDocument(ctx, store.IsCaptureLinkedDocumentParams{
+			DocumentID: documentID,
+			TenantID:   tenantID,
+		})
+		if err != nil {
 			return err
 		}
-		if !hasPersonalPlacement {
-			if err := insertPersonalDocumentPlacement(ctx, tx, tenantID, actorID, documentID, nil); err != nil {
+		if !isCaptureLinked {
+			var hasPersonalPlacement bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(
+				SELECT 1 FROM document_placements
+				WHERE tenant_id=$1 AND scope_kind='personal' AND owner_human_actor_id=$2
+				  AND node_kind='document' AND document_id=$3 AND deleted_at IS NULL
+			)`, tenantID, actorID, documentID).Scan(&hasPersonalPlacement); err != nil {
 				return err
+			}
+			if !hasPersonalPlacement {
+				if err := insertPersonalDocumentPlacement(ctx, tx, tenantID, actorID, documentID, nil); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -219,10 +228,7 @@ func lockTrashRequester(ctx context.Context, tx pgx.Tx, accountID, documentID, p
 	if err != nil {
 		return "", "", "", err
 	}
-	if row.OwnerActorID != row.ActorID {
-		if row.Status != "active" {
-			return "", "", "", ErrNotFound
-		}
+	if row.Status == "active" {
 		access, err := queries.ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
 			AccountID:  accountID,
 			DocumentID: documentID,
@@ -234,6 +240,21 @@ func lockTrashRequester(ctx context.Context, tx pgx.Tx, accountID, documentID, p
 			return "", "", "", err
 		}
 		if access.ContentRole != "owner" && access.ContentRole != "manager" {
+			return "", "", "", ErrNotFound
+		}
+	} else {
+		if row.OwnerActorID != row.ActorID {
+			return "", "", "", ErrNotFound
+		}
+		blocked, err := queries.IsCaptureDocumentBlockedForHuman(ctx, store.IsCaptureDocumentBlockedForHumanParams{
+			AccountID:      accountID,
+			DocumentID:     documentID,
+			PinnedTenantID: pinnedTenantID,
+		})
+		if err != nil {
+			return "", "", "", err
+		}
+		if blocked {
 			return "", "", "", ErrNotFound
 		}
 	}
@@ -265,9 +286,23 @@ func lockLifecycleOwner(
 		  AND `+effectiveDocumentOwnerSQL+`
 		FOR UPDATE OF document`, documentID, accountID, pinnedTenantID).Scan(&tenantID, &actorID, &ownerActorID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrNotFound
+		return "", "", "", "", ErrNotFound
 	}
-	return
+	if err != nil {
+		return "", "", "", "", err
+	}
+	blocked, blockErr := store.New(tx).IsCaptureDocumentBlockedForHuman(ctx, store.IsCaptureDocumentBlockedForHumanParams{
+		AccountID:      accountID,
+		DocumentID:     documentID,
+		PinnedTenantID: pinnedTenantID,
+	})
+	if blockErr != nil {
+		return "", "", "", "", blockErr
+	}
+	if blocked {
+		return "", "", "", "", ErrNotFound
+	}
+	return tenantID, actorID, ownerActorID, status, nil
 }
 
 func appendLifecycleEvent(

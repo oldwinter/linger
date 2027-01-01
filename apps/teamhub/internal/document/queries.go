@@ -493,52 +493,6 @@ const listViewCursorOrderSQL = `
 	LIMIT $2
 `
 
-// listOwnedIDsSQL reads directly via documents_owner_idx because every active
-// Document owned by the Human unconditionally satisfies can_read = true.
-const listOwnedIDsSQL = `
-	WITH principal AS MATERIALIZED (
-		SELECT actor.id,actor.tenant_id
-		FROM actors actor
-		WHERE actor.account_id=$1 AND actor.kind='human'
-	)
-	SELECT document.id,
-	       greatest(document.updated_at,body.updated_at) AS sort_time
-	FROM principal
-	JOIN documents document
-	  ON document.tenant_id=principal.tenant_id
-	 AND document.owner_actor_id=principal.id
-	 AND document.status='active'
-	LEFT JOIN document_bodies body ON body.document_id=document.id
-	WHERE true
-` + excludeWikiSourceItemsSQL + listViewCursorOrderSQL
-
-// listUnfiledIDsSQL reads owned active Documents directly via documents_owner_idx
-// and anti-joins against materialized personal placements.
-const listUnfiledIDsSQL = `
-	WITH principal AS MATERIALIZED (
-		SELECT actor.id,actor.tenant_id
-		FROM actors actor
-		WHERE actor.account_id=$1 AND actor.kind='human'
-	), placed_docs AS MATERIALIZED (
-		SELECT DISTINCT placement.document_id
-		FROM document_placements placement
-		JOIN principal ON principal.id=placement.owner_human_actor_id
-		WHERE placement.scope_kind='personal'
-		  AND placement.node_kind='document'
-		  AND placement.deleted_at IS NULL
-	)
-	SELECT document.id,
-	       greatest(document.updated_at,body.updated_at) AS sort_time
-	FROM principal
-	JOIN documents document
-	  ON document.tenant_id=principal.tenant_id
-	 AND document.owner_actor_id=principal.id
-	 AND document.status='active'
-	LEFT JOIN document_bodies body ON body.document_id=document.id
-	LEFT JOIN placed_docs pd ON pd.document_id=document.id
-	WHERE pd.document_id IS NULL
-` + excludeWikiSourceItemsSQL + listViewCursorOrderSQL
-
 const listSharedIDsSQL = `
 	WITH principal AS MATERIALIZED (
 		SELECT actor.id,actor.tenant_id
@@ -651,6 +605,7 @@ func listRoomIDs(ctx context.Context, tx pgx.Tx, input ListRoomInput, cursor *cu
 func listPersonalWikiIDs(
 	ctx context.Context,
 	tx pgx.Tx,
+	accountID string,
 	wikiID string,
 	limit int,
 	cursor *cursorState,
@@ -660,22 +615,7 @@ func listPersonalWikiIDs(
 		cursorUpdated = cursor.Updated
 		cursorID = cursor.ID
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT document.id,greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) AS updated_at
-		FROM documents document
-		WHERE document.status='active'
-		  AND EXISTS (
-		      SELECT 1 FROM document_context_bindings binding
-		      WHERE binding.tenant_id=document.tenant_id
-		        AND binding.document_id=document.id
-		        AND binding.wiki_id=$1
-		        AND binding.binding_kind IN ('wiki_source','wiki_page')
-		        AND binding.status='active'
-		  )
-		  AND ($2::timestamptz IS NULL OR (greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)),document.id)<($2,$3))
-		ORDER BY greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) DESC,document.id DESC
-		LIMIT $4
-	`, wikiID, cursorUpdated, cursorID, limit+1)
+	rows, err := tx.Query(ctx, listPersonalWikiIDsSQL, wikiID, cursorUpdated, cursorID, limit+1, accountID)
 	if err != nil {
 		return nil, err
 	}

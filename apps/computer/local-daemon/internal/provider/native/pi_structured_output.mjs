@@ -1,5 +1,5 @@
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { types } from "node:util";
 
 const BUDGET_FIELD_RE = /^[a-z][a-z0-9_]{0,40}_budget(_tokens)?$/;
@@ -268,9 +268,81 @@ function finiteInRange(value, minVal, maxVal, { minExclusive = false } = {}) {
   return value;
 }
 
-const rawConfig = JSON.parse(
-  readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
+const schemaPath = new URL("./structured.json", import.meta.url);
+const rawConfig = existsSync(schemaPath)
+  ? JSON.parse(readFileSync(schemaPath, "utf8"))
+  : undefined;
+
+const SKYDIVE_PRIORITY_HEADER = "X-Skydive-Priority";
+const SKYDIVE_PRIORITY_CACHE_KEY = Symbol.for("linger.pi.skydivePriority");
+const hasSkydivePriorityEnv = Object.hasOwn(
+  process.env,
+  "LINGER_PI_SKYDIVE_PRIORITY",
 );
+const rawSkydivePriority = hasSkydivePriorityEnv
+  ? (process.env.LINGER_PI_SKYDIVE_PRIORITY ?? "").trim().toLowerCase()
+  : typeof globalThis[SKYDIVE_PRIORITY_CACHE_KEY] === "string"
+    ? globalThis[SKYDIVE_PRIORITY_CACHE_KEY]
+    : "";
+if (hasSkydivePriorityEnv) {
+  delete process.env.LINGER_PI_SKYDIVE_PRIORITY;
+}
+const skydivePriority =
+  rawSkydivePriority === "foreground" || rawSkydivePriority === "background"
+    ? rawSkydivePriority
+    : "";
+globalThis[SKYDIVE_PRIORITY_CACHE_KEY] = skydivePriority;
+
+function isManagedKitModel(model) {
+  if (!model || typeof model !== "object" || Array.isArray(model)) {
+    return false;
+  }
+  const provider =
+    typeof model.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  const api = typeof model.api === "string" ? model.api.trim() : "";
+  return (
+    provider.startsWith("localmodels-lib-") && api === "openai-completions"
+  );
+}
+
+function applySkydivePriorityHeader(headers, modelHeaders, priority) {
+  const target = SKYDIVE_PRIORITY_HEADER.toLowerCase();
+  const matches = (key) => key.toLowerCase() === target;
+  const eventMatches = Object.keys(headers).filter(matches);
+  const modelMatches = isPlainRecord(modelHeaders)
+    ? Object.keys(modelHeaders).filter(matches)
+    : [];
+  if (!priority) {
+    const keys = [...eventMatches, ...modelMatches];
+    if (!keys.every((key) => canWritePlainProperty(headers, key))) return;
+    for (const key of keys) headers[key] = null;
+    return;
+  }
+  const writeKey =
+    modelMatches.length > 0 &&
+    modelMatches.includes(SKYDIVE_PRIORITY_HEADER) &&
+    modelMatches[modelMatches.length - 1] !== SKYDIVE_PRIORITY_HEADER
+      ? modelMatches[modelMatches.length - 1]
+      : SKYDIVE_PRIORITY_HEADER;
+  // Validate the whole update before replacing differently cased headers.
+  if (
+    !Object.isExtensible(headers) ||
+    eventMatches.some(
+      (key) => !GET_OWN_PROPERTY_DESCRIPTOR(headers, key).configurable,
+    ) ||
+    ![...modelMatches, writeKey].every((key) =>
+      canWritePlainProperty(headers, key),
+    )
+  ) {
+    return;
+  }
+  for (const key of eventMatches) delete headers[key];
+  for (const key of modelMatches) headers[key] = null;
+  headers[writeKey] = priority;
+}
+
 const isPlainObject =
   rawConfig !== null &&
   typeof rawConfig === "object" &&
@@ -928,27 +1000,14 @@ function isClaudeTemperatureBlocked(
 
 export default function registerStructuredOutputExtension(pi) {
   let startTracking;
+  const omlxCacheHeaders = [];
   if (omlxCacheStoreOff || omlxCacheOff) {
-    const omlxCacheHeaders = [];
     if (omlxCacheStoreOff) {
       omlxCacheHeaders.push(["X-oMLX-Cache-Store", "off"]);
     }
     if (omlxCacheOff) {
       omlxCacheHeaders.push(["X-oMLX-Cache", "off"]);
     }
-    pi.on("before_provider_headers", (event, ctx) => {
-      const headers = event?.headers;
-      if (
-        !isPlainRecord(headers) ||
-        !hasStrictLoopbackTarget(event, ctx) ||
-        !omlxCacheHeaders.every(([key]) => canWritePlainProperty(headers, key))
-      ) {
-        return;
-      }
-      for (const [key, value] of omlxCacheHeaders) {
-        headers[key] = value;
-      }
-    });
     const requestStates = new WeakMap();
     const inFlight = new Set();
     const pendingByOrigin = new Map();
@@ -1095,10 +1154,33 @@ export default function registerStructuredOutputExtension(pi) {
     };
   }
   let warmup;
+  pi.on("before_provider_headers", (event, ctx) => {
+    const headers = event?.headers;
+    if (!isPlainRecord(headers)) return undefined;
+    if (
+      omlxCacheHeaders.length > 0 &&
+      hasStrictLoopbackTarget(event, ctx) &&
+      omlxCacheHeaders.every(([key]) => canWritePlainProperty(headers, key))
+    ) {
+      for (const [key, value] of omlxCacheHeaders) {
+        headers[key] = value;
+      }
+    }
+    const effectivePriority =
+      skydivePriority && isManagedKitModel(ctx?.model) ? skydivePriority : "";
+    applySkydivePriorityHeader(headers, ctx?.model?.headers, effectivePriority);
+    return undefined;
+  });
   pi.on("before_provider_request", (event, ctx) => {
     startTracking?.(event, ctx);
     warmup = undefined;
     if (!isPlainRecord(event?.payload)) {
+      return undefined;
+    }
+    if (
+      rawConfig === undefined &&
+      process.env.LINGER_PI_WARMUP_READ_ONLY !== "1"
+    ) {
       return undefined;
     }
     const payloadModel =

@@ -194,8 +194,13 @@ func warmupPiPrefixCore(
 		profile.Logger = slog.Default()
 	}
 
-	env := make(map[string]string, len(profile.Env)+len(extraEnv)+4)
+	env := make(map[string]string, len(profile.Env)+len(extraEnv)+5)
 	for key, value := range profile.Env {
+		if strings.EqualFold(key, PiPrefillProgressEnvKey) ||
+			strings.EqualFold(key, PiUIBudgetEnvKey) ||
+			strings.EqualFold(key, PiSkydivePriorityEnvKey) {
+			continue
+		}
 		env[key] = value
 	}
 	delete(env, PiPrefillProgressEnvKey)
@@ -212,6 +217,10 @@ func warmupPiPrefixCore(
 	} else {
 		env[piDeferExternalMCPEnvKey] = "0"
 	}
+	if IsManagedLocalKitModel(model) {
+		env[PiSkydivePriorityEnvKey] = SkydivePriorityBackground
+	}
+
 	piExtensionNodePath(env, profile.ManagedMCPExtension)
 	hasWindowsGitBash := runtime.GOOS == "windows" && strings.TrimSpace(profile.WindowsGitBashPath) != ""
 	if hasWindowsGitBash {
