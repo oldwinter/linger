@@ -971,26 +971,29 @@ UPDATE capture_sessions SET staging_deleted_at=clock_timestamp()
 WHERE id=$1 AND staging_deleted_at IS NULL;
 
 -- name: ListUnfinishedVoiceWork :many
--- Every voice session and Capture that still owes background work, by the
--- kind of job that does it.
+-- A Capture can owe several independent jobs. Expand all matching kinds
+-- in one pass, skipping settled history before constructing the array.
 SELECT 'session'::text AS kind,id FROM voice_sessions WHERE status<>'closed'
 UNION ALL
-SELECT 'capture'::text,id FROM capture_sessions
-WHERE voice_session_id IS NOT NULL AND status IN ('starting','recording','finalizing')
-UNION ALL
-SELECT 'stop'::text,id FROM capture_sessions
-WHERE status='finalizing' AND stop_requested_at IS NOT NULL
-UNION ALL
-SELECT 'materialize'::text,id FROM capture_sessions
-WHERE status IN ('finalizing','recovering') AND materialize_requested_at IS NOT NULL
-UNION ALL
-SELECT 'transcript_recovery'::text,id FROM capture_sessions
-WHERE status='recovering' AND transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running')
-UNION ALL
-SELECT 'completion'::text,id FROM capture_sessions
-WHERE ((status='finalized' AND document_version_id IS NOT NULL)
-       OR (status='recovering' AND quick_notes_state IS NULL))
-  AND transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL
-UNION ALL
-SELECT 'staging_cleanup'::text,id FROM capture_sessions
-WHERE voice_session_id IS NOT NULL AND status IN ('finalized','failed') AND staging_deleted_at IS NULL;
+SELECT unnest(array_remove(ARRAY[
+    CASE WHEN voice_session_id IS NOT NULL AND status IN ('starting','recording','finalizing')
+         THEN 'capture' END,
+    CASE WHEN status='finalizing' AND stop_requested_at IS NOT NULL
+         THEN 'stop' END,
+    CASE WHEN status IN ('finalizing','recovering') AND materialize_requested_at IS NOT NULL
+         THEN 'materialize' END,
+    CASE WHEN status='recovering' AND transcript_recovered_at IS NULL
+              AND transcript_recovery_status IN ('pending','running')
+         THEN 'transcript_recovery' END,
+    CASE WHEN ((status='finalized' AND document_version_id IS NOT NULL)
+                OR (status='recovering' AND quick_notes_state IS NULL))
+              AND transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL
+         THEN 'completion' END,
+    CASE WHEN voice_session_id IS NOT NULL AND status IN ('finalized','failed') AND staging_deleted_at IS NULL
+         THEN 'staging_cleanup' END
+],NULL)) AS kind,id
+FROM capture_sessions
+-- Terminal captures can only owe staging cleanup or document completion.
+WHERE staging_deleted_at IS NULL
+   OR (transcript_document_version_id IS NULL AND document_version_id IS NOT NULL AND voice_completion_failed_at IS NULL)
+   OR status NOT IN ('finalized','failed');
