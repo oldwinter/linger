@@ -147,7 +147,7 @@ fun LocalChatScreen(
     var htpResetState by remember { mutableStateOf(OnDeviceUiProjections.HtpSafeModeRecoveryState()) }
     var lastParkResult by remember(state.loadedModelId) { mutableStateOf<ExpertMemoryParkResult?>(null) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
-    var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
+    var pendingUpgradeState by rememberSaveable { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState.IDLE) }
     val latestLoadedModelId by rememberUpdatedState(state.loadedModelId)
 
     val packGuidance = OnDeviceUiProjections.projectInferPackGuidance(state.hardware, state.inferPack)
@@ -172,7 +172,7 @@ fun LocalChatScreen(
     }
 
     fun cancelInferPackUpgrade() {
-        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
         controller.cancelInferPackBaseDownload()
     }
 
@@ -219,7 +219,7 @@ fun LocalChatScreen(
                 if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
                     delay(1_500L)
                     if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
-                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
                     }
                 }
             }
@@ -393,24 +393,23 @@ fun LocalChatScreen(
     }
 
     fun submitDraft() {
-        val trimmed = draft.trim()
+        val submittedText = draft
         val imagesToSend = if (supportsVision) {
             pendingImages.map { it.copy(maxEdge = state.config.visionResolution) }
         } else {
             emptyList()
         }
-        if ((trimmed.isEmpty() && imagesToSend.isEmpty()) || state.isGenerating) return
-        val accepted = controller.sendMessage(
-            rawText = trimmed,
+        controller.sendMessage(
+            rawText = submittedText,
             images = imagesToSend,
             thinkingEffortOverride = effectiveThinkingEffort,
+            onTurnCommitted = {
+                if (draft == submittedText) draft = ""
+                pendingImages = pendingImages.filterNot { image -> imagesToSend.any { it.path == image.path } }
+                imagePickError = null
+                sourceSwitchNotice = null
+            },
         )
-        if (accepted) {
-            draft = ""
-            pendingImages = emptyList()
-            imagePickError = null
-            sourceSwitchNotice = null
-        }
     }
 
     Column(

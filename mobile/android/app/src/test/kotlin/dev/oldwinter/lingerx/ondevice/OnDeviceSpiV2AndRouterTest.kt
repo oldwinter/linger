@@ -1,6 +1,5 @@
 package dev.oldwinter.lingerx.ondevice
 
-import android.content.ComponentCallbacks2
 import dev.oldwinter.lingerx.ondevice.nativebridge.InferPackLoadException
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNativeBridge
@@ -87,7 +86,7 @@ class OnDeviceSpiV2AndRouterTest {
             activeBackendLabel = ""
         }
         override fun handleTrimMemory(level: Int) {
-            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            if (level >= LegacyTrimLevel.RUNNING_CRITICAL) {
                 loadedModelId = null
             }
         }
@@ -361,6 +360,27 @@ class OnDeviceSpiV2AndRouterTest {
     }
 
     @Test
+    fun missingInferLibraryRequiresTheExactFailedOperand() {
+        for (error in listOf(
+            """dlopen failed: library "libother_liblinger_infer.so" not found""",
+            """couldn't find "liblinger_infer.so.debug"""",
+            "dlopen failed: liblinger_infer.so: open libvulkan.so failed (ENOENT)",
+            "dlopen failed: /data/libother_liblinger_infer_jni.so: ENOENT",
+            "dlopen failed: library LIBLINGER_INFER.so not found",
+        )) {
+            assertEquals(error, NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED, LingerInferNative.classifyLoadFailure(error))
+        }
+        for (error in listOf(
+            """dlopen failed: library "/data/app/liblinger_infer.so" not found""",
+            "open /data/app/liblinger_infer_jni.so failed (ENOENT)",
+            "liblinger_infer.so: ENOENT",
+            "dlopen failed: /data/app/liblinger_infer.so: open failed: ENOENT",
+        )) {
+            assertEquals(error, NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY, LingerInferNative.classifyLoadFailure(error))
+        }
+    }
+
+    @Test
     fun `DeviceHardwareInspector skips absent native library probes until pack is ready`() {
         val ensureCalls = AtomicInteger(0)
         val probeCalls = AtomicInteger(0)
@@ -569,9 +589,9 @@ class OnDeviceSpiV2AndRouterTest {
             )
             assertEquals(3, bridge.lastThinking)
 
-            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_LOW)
             mgr.awaitPendingTasksForTesting()
-            assertEquals(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW, bridge.lastTrimLevel)
+            assertEquals(LegacyTrimLevel.RUNNING_LOW, bridge.lastTrimLevel)
             assertEquals("linger-fast-ggml", bridge.lastTrimThreadName)
 
             mgr.unload()
@@ -673,8 +693,8 @@ class OnDeviceSpiV2AndRouterTest {
 
             val trimThread = Thread {
                 assertTrue(turnEntered.await(2, TimeUnit.SECONDS))
-                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
-                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_LOW)
+                mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_CRITICAL)
                 trimQueued.countDown()
             }
             trimThread.start()
@@ -699,7 +719,7 @@ class OnDeviceSpiV2AndRouterTest {
 
             // Calling handleTrimMemory after close must be a safe no-op with zero use-after-free.
             mgr.close()
-            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_CRITICAL)
             assertFalse("No native call may run after destroy", bridge.callAfterDestroy.get())
         } finally {
             dir.deleteRecursively()

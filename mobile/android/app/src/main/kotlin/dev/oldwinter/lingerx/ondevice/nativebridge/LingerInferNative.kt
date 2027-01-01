@@ -98,17 +98,18 @@ object LingerInferNative {
 
     fun isSdkSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= MIN_ANDROID_API
 
+    private const val INFER_SO = """(?-i:liblinger_infer(?:_jni)?\.so)"""
+    private const val INFER_OPERAND = """(?:"(?:[^"\n]*/)?$INFER_SO"|(?:[^\s"]*/)?$INFER_SO)"""
     private val missingInferSoPatterns = listOf(
-        Regex("""library\s+"?[^"\n]*liblinger_infer(?:_jni)?\.so"?\s+not found"""),
-        Regex("""file\s+"?[^"\n]*liblinger_infer(?:_jni)?\.so"?\s+not found"""),
-        Regex("""couldn't find\s+"?liblinger_infer(?:_jni)?\.so"?"""),
-        Regex("""no\s+linger_infer(?:_jni)?\s+in\s+java\.library\.path"""),
-        Regex("""liblinger_infer(?:_jni)?\.so[^\n]*enoent"""),
+        Regex("""(?i)\b(?:library|file)\s+$INFER_OPERAND\s+not found\b"""),
+        Regex("""(?i)\bcouldn't find\s+$INFER_OPERAND(?=\s|$)"""),
+        Regex("""\bno\s+linger_infer(?:_jni)?\s+in\s+java\.library\.path\b"""),
+        Regex("""(?i)(?:^|\s)$INFER_OPERAND(?::?\s+(?:open\s+)?failed)?:?\s+\(?enoent\b"""),
     )
 
     internal fun looksLikeMissingNativeLibraryError(raw: String?): Boolean {
-        val text = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (text.isEmpty()) return false
+        if (raw.isNullOrBlank()) return false
+        val text = raw.lowercase(Locale.ROOT)
         if (text.contains("cannot locate symbol") ||
             text.contains("undefined symbol") ||
             text.contains("unexpected e_machine") ||
@@ -118,7 +119,7 @@ object LingerInferNative {
         ) {
             return false
         }
-        return missingInferSoPatterns.any { it.containsMatchIn(text) }
+        return missingInferSoPatterns.any { it.containsMatchIn(raw) }
     }
 
     internal fun classifyLoadFailure(raw: String?): NativeLibraryLoadFailureKind = when {

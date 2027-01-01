@@ -138,75 +138,48 @@ class NativePackManager(
     fun refreshStatus(packId: NativePackId) {
         val spec = NativePackSpec.ALL.firstOrNull { it.id == packId } ?: return
         val flow = states.getOrPut(packId) { MutableStateFlow(computeInitialState(spec)) }
-        val current = flow.value
+        refreshPackState(flow) { current -> readPackStatus(spec, current) }
+    }
 
-        if (!spec.availableInCurrentPhase) {
-            flow.value = NativePackUiState.initial(spec)
-            return
-        }
+    private fun readPackStatus(spec: NativePackSpec, current: NativePackUiState): NativePackUiState {
+        if (!spec.availableInCurrentPhase) return NativePackUiState.initial(spec)
         val eligibilityErr = checkDeviceEligibilityError(spec)
         if (eligibilityErr != null) {
             if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
                 HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(appContext)
             }
-            flow.update {
-                it.copy(
-                    phase = NativePackPhase.UNSUPPORTED_DEVICE,
-                    installSource = NativePackInstallSource.NOT_INSTALLED,
-                    errorCode = eligibilityErr.code,
-                    errorDetail = eligibilityErr.message,
-                )
-            }
-            return
+            return current.copy(
+                phase = NativePackPhase.UNSUPPORTED_DEVICE,
+                installSource = NativePackInstallSource.NOT_INSTALLED,
+                errorCode = eligibilityErr.code,
+                errorDetail = eligibilityErr.message,
+            )
         }
 
         val source = detectInstallSource(spec)
         val cachedBytes = computeCachedBytes(spec)
-        if (source == NativePackInstallSource.NOT_INSTALLED &&
-            NativePackPrefs.readInstalledMetadata(appContext, spec.splitName) != null
-        ) {
-            NativePackPrefs.clearInstalledMetadata(appContext, spec.splitName)
-        }
-
+        val meta = NativePackPrefs.readInstalledMetadata(appContext, spec.splitName)
         if (source != NativePackInstallSource.NOT_INSTALLED) {
-            if (current.phase == NativePackPhase.REMOVING && activeJobs[packId]?.isActive == true) {
-                return
-            }
-            val meta = NativePackPrefs.readInstalledMetadata(appContext, spec.splitName)
-            flow.update {
-                it.copy(
-                    phase = NativePackPhase.READY,
-                    installSource = source,
-                    installedSha256 = meta?.sha256?.takeIf { s -> s.isNotEmpty() },
-                    installedBytes = meta?.sizeBytes ?: 0L,
-                    installedVersion = meta?.versionName?.takeIf { v -> v.isNotEmpty() } ?: BuildConfig.VERSION_NAME,
-                    engineVersion = meta?.engineVersion?.takeIf { v -> v.isNotEmpty() } ?: spec.engineVersion,
-                    installedAtEpochMs = meta?.installedAtEpochMs ?: 0L,
-                    sourceHost = meta?.sourceHost?.takeIf { h -> h.isNotEmpty() } ?: "github.com",
-                    cachedApkBytes = cachedBytes,
-                    errorCode = null,
-                    errorDetail = null,
-                )
-            }
-            return
+            return current.copy(
+                phase = NativePackPhase.READY,
+                installSource = source,
+                installedSha256 = meta?.sha256?.takeIf { it.isNotEmpty() },
+                installedBytes = meta?.sizeBytes ?: 0L,
+                installedVersion = meta?.versionName?.takeIf { it.isNotEmpty() } ?: BuildConfig.VERSION_NAME,
+                engineVersion = meta?.engineVersion?.takeIf { it.isNotEmpty() } ?: spec.engineVersion,
+                installedAtEpochMs = meta?.installedAtEpochMs ?: 0L,
+                sourceHost = meta?.sourceHost?.takeIf { it.isNotEmpty() } ?: "github.com",
+                cachedApkBytes = cachedBytes,
+                errorCode = null,
+                errorDetail = null,
+            )
         }
 
+        if (meta != null) NativePackPrefs.clearInstalledMetadata(appContext, spec.splitName)
         if (current.phase == NativePackPhase.PERMISSION_REQUIRED && ApkInstaller.canRequestInstalls(appContext)) {
-            val staged = stagedApks[packId]?.takeIf { it.isFile && it.length() > 0L }
-            if (staged != null) {
-                flow.update {
-                    it.copy(
-                        phase = NativePackPhase.READY_TO_INSTALL,
-                        cachedApkBytes = cachedBytes,
-                        errorCode = null,
-                        errorDetail = null,
-                    )
-                }
-                return
-            }
+            return afterInstallPermissionGranted(current, stagedApks[spec.id], cachedBytes)
         }
-
-        flow.update { resolveNextStateWhenNotInstalled(it, cachedBytes) }
+        return resolveNextStateWhenNotInstalled(current, cachedBytes)
     }
 
     fun startDownloadAndInstall(packId: NativePackId) {
@@ -517,6 +490,8 @@ class NativePackManager(
     fun removePack(packId: NativePackId) {
         val spec = NativePackSpec.ALL.firstOrNull { it.id == packId } ?: return
         val flow = states.getOrPut(packId) { MutableStateFlow(computeInitialState(spec)) }
+        val current = flow.value
+        if (current.isBusy) return
         if (detectInstallSource(spec) != NativePackInstallSource.SPLIT_INSTALLED) {
             clearStaged(spec)
             refreshStatus(packId)
@@ -526,8 +501,9 @@ class NativePackManager(
             ApkInstaller.openUnknownSourcesSettings(appContext)
             return
         }
-        flow.update { it.copy(phase = NativePackPhase.REMOVING, errorCode = null, errorDetail = null) }
-        val job = scope.launch(Dispatchers.IO) {
+        val removing = current.copy(phase = NativePackPhase.REMOVING, errorCode = null, errorDetail = null)
+        if (!flow.compareAndSet(current, removing)) return
+        scope.launch(Dispatchers.IO) {
             try {
                 val installer = appContext.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_INHERIT_EXISTING).apply {
@@ -545,18 +521,9 @@ class NativePackManager(
                     session.commit(pending.intentSender)
                 }
             } catch (err: Throwable) {
-                flow.update {
-                    it.copy(
-                        phase = NativePackPhase.ERROR,
-                        errorCode = NativePackErrorCode.REMOVE_FAILED,
-                        errorDetail = err.message,
-                    )
-                }
-            } finally {
-                activeJobs.remove(packId)
+                handleInstallResult(spec, NativePackInstallReceiver.OP_REMOVE, PackageInstaller.STATUS_FAILURE, err.message.orEmpty())
             }
         }
-        activeJobs[packId] = job
     }
 
     private suspend fun commitSplitInstall(
@@ -608,45 +575,40 @@ class NativePackManager(
 
     private fun handleInstallResult(spec: NativePackSpec, operation: String, status: Int, message: String) {
         val flow = states[spec.id] ?: return
+        if (operation == NativePackInstallReceiver.OP_REMOVE) {
+            if (status == PackageInstaller.STATUS_SUCCESS) {
+                stagedApks.remove(spec.id)
+                stagedManifests.remove(spec.id)
+                stagedHosts.remove(spec.id)
+            }
+            val cachedBytes = computeCachedBytes(spec)
+            flow.update { resolveRemovalResult(it, status, message, cachedBytes) }
+            return
+        }
         when (status) {
             PackageInstaller.STATUS_SUCCESS -> {
                 stagedApks.remove(spec.id)
                 stagedManifests.remove(spec.id)
-                if (operation == NativePackInstallReceiver.OP_REMOVE) {
-                    NativePackPrefs.clearInstalledMetadata(appContext, spec.splitName)
-                    if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
-                        HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(appContext)
-                    }
-                }
                 refreshStatus(spec.id)
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
-                if (operation == NativePackInstallReceiver.OP_REMOVE) {
-                    refreshStatus(spec.id)
-                } else {
-                    val hasStaged = stagedApks[spec.id]?.isFile == true
-                    flow.update {
-                        it.copy(
-                            phase = if (hasStaged) NativePackPhase.READY_TO_INSTALL else NativePackPhase.NOT_INSTALLED,
-                            errorCode = NativePackErrorCode.INSTALL_DECLINED,
-                            errorDetail = null,
-                        )
-                    }
+                val hasStaged = stagedApks[spec.id]?.isFile == true
+                flow.update {
+                    it.copy(
+                        phase = if (hasStaged) NativePackPhase.READY_TO_INSTALL else NativePackPhase.NOT_INSTALLED,
+                        errorCode = NativePackErrorCode.INSTALL_DECLINED,
+                        errorDetail = null,
+                    )
                 }
             }
             else -> {
-                val errCode = if (operation == NativePackInstallReceiver.OP_REMOVE) {
-                    NativePackErrorCode.REMOVE_FAILED
-                } else {
-                    stagedApks.remove(spec.id)
-                    stagedManifests.remove(spec.id)
-                    NativePackErrorCode.INSTALL_FAILED
-                }
+                stagedApks.remove(spec.id)
+                stagedManifests.remove(spec.id)
                 flow.update {
                     it.copy(
                         phase = NativePackPhase.ERROR,
                         cachedApkBytes = computeCachedBytes(spec),
-                        errorCode = errCode,
+                        errorCode = NativePackErrorCode.INSTALL_FAILED,
                         errorDetail = message.takeIf { m -> m.isNotBlank() },
                     )
                 }
@@ -848,6 +810,43 @@ class NativePackManager(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
 
     companion object {
+        internal fun refreshPackState(
+            flow: MutableStateFlow<NativePackUiState>,
+            readStatus: (NativePackUiState) -> NativePackUiState,
+        ) {
+            // commit() only submits the removal. The installer result owns its terminal state.
+            val current = flow.value
+            if (current.phase == NativePackPhase.REMOVING) return
+            flow.compareAndSet(current, readStatus(current))
+        }
+
+        internal fun resolveRemovalResult(
+            current: NativePackUiState,
+            status: Int,
+            message: String,
+            cachedBytes: Long,
+        ): NativePackUiState = when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> current
+            PackageInstaller.STATUS_SUCCESS -> resolveNextStateWhenNotInstalled(current, cachedBytes)
+            PackageInstaller.STATUS_FAILURE_ABORTED -> current.copy(phase = NativePackPhase.READY, cachedApkBytes = cachedBytes)
+            else -> current.copy(
+                phase = NativePackPhase.ERROR,
+                cachedApkBytes = cachedBytes,
+                errorCode = NativePackErrorCode.REMOVE_FAILED,
+                errorDetail = message.takeIf { it.isNotBlank() },
+            )
+        }
+
+        internal fun afterInstallPermissionGranted(
+            current: NativePackUiState,
+            stagedApk: File?,
+            cachedBytes: Long,
+        ): NativePackUiState = if (stagedApk != null && stagedApk.isFile && stagedApk.length() > 0L) {
+            current.copy(phase = NativePackPhase.READY_TO_INSTALL, cachedApkBytes = cachedBytes, errorCode = null, errorDetail = null)
+        } else {
+            NativePackUiState.initial(NativePackSpec.ALL.first { it.id == current.packId }).copy(cachedApkBytes = cachedBytes)
+        }
+
         internal fun resolveSplitNamesFromLookup(
             freshLookup: () -> Array<String>?,
             fallbackSplits: () -> Array<String>?,
@@ -869,20 +868,7 @@ class NativePackManager(
         internal fun isPhaseReadyForLoad(
             phase: NativePackPhase?,
             installSource: NativePackInstallSource,
-        ): Boolean {
-            if (installSource == NativePackInstallSource.NOT_INSTALLED) return false
-            return when (phase) {
-                NativePackPhase.REMOVING,
-                NativePackPhase.RESOLVING,
-                NativePackPhase.DOWNLOADING,
-                NativePackPhase.VERIFYING,
-                NativePackPhase.INSTALLING,
-                NativePackPhase.UNSUPPORTED_DEVICE,
-                NativePackPhase.COMING_SOON,
-                -> false
-                else -> true
-            }
-        }
+        ): Boolean = phase == NativePackPhase.READY && installSource != NativePackInstallSource.NOT_INSTALLED
 
         internal fun resolveNextStateWhenNotInstalled(
             current: NativePackUiState,

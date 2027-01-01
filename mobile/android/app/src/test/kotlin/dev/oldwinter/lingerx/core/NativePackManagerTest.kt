@@ -1,5 +1,9 @@
 package dev.oldwinter.lingerx.core
 
+import android.content.pm.PackageInstaller
+import dev.oldwinter.lingerx.ondevice.DeviceHardwareProfile
+import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -1002,6 +1006,77 @@ class NativePackManagerTest {
                 libsResolvable = true,
             ),
         )
+    }
+
+    @Test
+    fun refreshCannotFinishRemovalBeforeTheInstallerResult() {
+        val ready = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED,
+        )
+        val removing = ready.copy(phase = NativePackPhase.REMOVING)
+        val flow = MutableStateFlow(ready)
+        NativePackManager.refreshPackState(flow) {
+            flow.value = removing
+            ready
+        }
+        assertEquals(removing, flow.value)
+        flow.value = NativePackManager.resolveRemovalResult(flow.value, PackageInstaller.STATUS_PENDING_USER_ACTION, "", 0L)
+        val pending = OnDeviceUiProjections.PendingPackUpgradeState.REMOVING
+        for (observed in listOf(ready, NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64))) {
+            NativePackManager.refreshPackState(flow) { observed }
+            assertEquals(removing, flow.value)
+            assertFalse(NativePackManager.isPhaseReadyForLoad(flow.value.phase, observed.installSource))
+            val (next, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(pending, flow.value.phase)
+            assertEquals(pending, next)
+            assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.NONE, action)
+        }
+        val removed = NativePackManager.resolveRemovalResult(removing, PackageInstaller.STATUS_SUCCESS, "", 0L)
+        assertEquals(NativePackPhase.NOT_INSTALLED, removed.phase)
+        assertFalse(NativePackManager.isPhaseReadyForLoad(removed.phase, NativePackInstallSource.SPLIT_INSTALLED))
+        val (done, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(pending, removed.phase)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR, action)
+        assertEquals(
+            OnDeviceUiProjections.PendingPackUpgradeAction.NONE,
+            OnDeviceUiProjections.advancePendingPackUpgradeState(done, removed.phase).second,
+        )
+        val aborted = NativePackManager.resolveRemovalResult(removing, PackageInstaller.STATUS_FAILURE_ABORTED, "", 0L)
+        assertEquals(ready, aborted)
+        val failed = NativePackManager.resolveRemovalResult(removing, PackageInstaller.STATUS_FAILURE, "failed", 0L)
+        assertEquals(NativePackPhase.ERROR, failed.phase)
+        assertEquals(NativePackErrorCode.REMOVE_FAILED, failed.errorCode)
+        for (phase in listOf(aborted.phase, failed.phase)) {
+            assertEquals(
+                OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY,
+                OnDeviceUiProjections.advancePendingPackUpgradeState(pending, phase).second,
+            )
+        }
+    }
+
+    @Test
+    fun permissionGrantAfterStagedApkEvictionOffersDownloadAgain() {
+        val waiting = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.PERMISSION_REQUIRED, cachedApkBytes = 4L, downloadedBytes = 4L, totalBytes = 4L,
+        )
+        val apk = Files.createTempFile("infer-pack", ".apk").toFile()
+        try {
+            apk.writeBytes(ByteArray(4))
+            assertEquals(NativePackPhase.READY_TO_INSTALL, NativePackManager.afterInstallPermissionGranted(waiting, apk, 4L).phase)
+            assertTrue(apk.delete())
+            val retry = NativePackManager.afterInstallPermissionGranted(waiting, apk, 0L)
+            assertEquals(NativePackPhase.NOT_INSTALLED, retry.phase)
+            assertEquals(0L, retry.cachedApkBytes)
+            assertEquals(0L, retry.downloadedBytes)
+            assertEquals(retry, NativePackManager.resolveNextStateWhenNotInstalled(retry, 0L))
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(
+                DeviceHardwareProfile(androidApiLevel = 35, supportsFastGgmlEngine = true), retry,
+            )
+            assertEquals(
+                OnDeviceUiProjections.InlineInferPackActionKind.START_INSTALL,
+                OnDeviceUiProjections.resolveInlineInferPackAction(retry, guidance),
+            )
+        } finally {
+            apk.delete()
+        }
     }
 
     @Test

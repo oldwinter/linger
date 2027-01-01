@@ -35,7 +35,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
-import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.ondevice.AcceleratorPreference
 import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
@@ -105,8 +104,7 @@ fun OnDeviceSettingsScreen(
     var preflightLoading by remember { mutableStateOf(false) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var externalHighlightModelId by remember { mutableStateOf<String?>(null) }
-    var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
-    var upgradeFlowActive by rememberSaveable { mutableStateOf(false) }
+    var pendingUpgradeState by rememberSaveable { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState.IDLE) }
     var freeingMemoryInProgress by remember { mutableStateOf(false) }
     var hexagonActionInProgress by remember { mutableStateOf(false) }
     var htpResetState by remember { mutableStateOf(OnDeviceUiProjections.HtpSafeModeRecoveryState()) }
@@ -122,28 +120,19 @@ fun OnDeviceSettingsScreen(
         pendingUpgradeState = nextPending
         when (action) {
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED -> Unit
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION -> {
-                upgradeFlowActive = false
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION ->
                 ApkInstaller.openUnknownSourcesSettings(context)
-            }
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED -> {
-                upgradeFlowActive = true
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED ->
                 controller.installStagedInferPackBase()
-            }
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL -> {
-                upgradeFlowActive = true
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL ->
                 controller.removeInferPackBase()
-            }
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT -> {
-                upgradeFlowActive = true
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT ->
                 controller.installInferPackBase()
-            }
         }
     }
 
     fun cancelInferPackUpgrade() {
-        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
-        upgradeFlowActive = false
+        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
         controller.cancelInferPackBaseDownload()
     }
 
@@ -232,25 +221,15 @@ fun OnDeviceSettingsScreen(
             OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR -> {
                 controller.installInferPackBase()
             }
-            OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY -> {
-                if (!state.inferPack.isBusy && state.inferPack.phase == NativePackPhase.READY) {
-                    upgradeFlowActive = false
-                }
-            }
+            OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY -> Unit
             OnDeviceUiProjections.PendingPackUpgradeAction.NONE -> {
                 if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
                     delay(1_500L)
                     if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
-                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
-                        upgradeFlowActive = false
+                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
                     }
                 }
             }
-        }
-        if (packGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE ||
-            packGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UNSUPPORTED
-        ) {
-            upgradeFlowActive = false
         }
     }
 
@@ -357,7 +336,7 @@ fun OnDeviceSettingsScreen(
         OnDeviceHardwareHealthCard(
             state = state,
             interfaceMode = interfaceMode,
-            upgradeInFlight = upgradeFlowActive || pendingUpgradeState.pendingAfterRemove,
+            upgradeInFlight = pendingUpgradeState.upgradeInFlight,
             onInstallInferPack = { controller.installInferPackBase() },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },

@@ -15,8 +15,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -146,6 +148,113 @@ class OnDeviceControllerRound2ReworkTest {
     }
 
     private fun gib(n: Long): Long = n * 1024L * 1024L * 1024L
+
+    private fun withImportedModel(
+        gguf: Boolean,
+        beforeLoad: suspend () -> Unit,
+        check: suspend (OnDeviceController, MutableStateFlow<NativePackUiState>, LocalChatStore) -> Unit,
+    ) = runBlocking {
+        val root = Files.createTempDirectory("linger-auto-load").toFile()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(coroutineContext + job)
+        try {
+            val file = File(root, if (gguf) "vision.gguf" else "tiny.litertlm").apply { writeBytes(ByteArray(2048)) }
+            val model = OnDeviceModelSpec(
+                id = "imported_test", displayName = "Imported", family = "Test", fileName = file.name,
+                expectedSizeBytes = file.length(), estimatedRamMb = 1024, defaultContextTokens = 4096,
+                quantization = "Q4", tier = ModelTierBadge.IMPORTED, isImported = true,
+                localPathOverride = file.absolutePath, supportsVision = gguf,
+                engineFamily = if (gguf) OnDeviceEngineFamily.LINGER_FAST_GGML else OnDeviceEngineFamily.LITERT_LM,
+                artifactFormat = if (gguf) ModelArtifactFormat.GGUF_SINGLE else ModelArtifactFormat.LITERTLM,
+            )
+            val store = LocalChatStore(root).apply { saveImportedModels(listOf(model)) }
+            val initial = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+            val pack = MutableStateFlow(
+                if (gguf) initial.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+                else initial,
+            )
+            val engine = object : OnDeviceInferenceEngine by NoOpEngine() {
+                override suspend fun loadBundle(bundle: EngineModelBundle, options: EngineLoadOptions): EngineLoadResult {
+                    beforeLoad()
+                    return EngineLoadResult(model.id, model.displayName, "CPU", false, 1L, model.engineFamily)
+                }
+            }
+            val hardware = DeviceHardwareProfile(
+                totalRamBytes = gib(12), availableRamBytes = gib(6), androidApiLevel = 35, supportsFastGgmlEngine = true,
+            )
+            OnDeviceController(
+                appContext = null, scope = scope, store = store, storage = OnDeviceModelStorage(File(root, "models")),
+                nativePackManager = null, hardwareProvider = { hardware }, desktopNotesProvider = { emptyList() },
+                engineOverride = engine, openAiClient = LocalOpenAiLoopbackClient(), piClient = PhonePiBridgeClient(),
+                downloadDispatcher = RecordingDispatcher(), isMeteredNetworkProvider = { false }, onShowToast = { _, _ -> },
+                token = OnDeviceControllerInternalToken, inferPackStateFlowProvider = { pack },
+                inferPackReadyProvider = { pack.value.isReady },
+            ).use { controller ->
+                controller.selectModel(model.id)
+                withTimeout(5_000L) { check(controller, pack, store) }
+            }
+        } finally {
+            job.cancelAndJoin()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lateGgufLoadFailureKeepsDraftAndImagesUntilSuccessfulRetry() {
+        val loadStarted = CompletableDeferred<Unit>()
+        val releaseLoad = CompletableDeferred<Unit>()
+        var attempts = 0
+        withImportedModel(gguf = true, beforeLoad = {
+            if (++attempts == 1) {
+                loadStarted.complete(Unit)
+                releaseLoad.await()
+                throw UnsatisfiedLinkError("dlopen failed: cannot locate symbol vkCreateBuffer")
+            }
+        }) { controller, _, store ->
+            val text = "  describe this  "
+            val images = listOf(LocalImageAttachment("/cache/vision.jpg"))
+            var draft = text
+            var pendingImages = images
+            fun send() = controller.sendMessage(draft, pendingImages, onTurnCommitted = {
+                draft = ""
+                pendingImages = emptyList()
+            })
+            assertTrue(send())
+            loadStarted.await()
+            assertEquals(text, draft)
+            assertEquals(images, pendingImages)
+            releaseLoad.complete(Unit)
+            val failed = controller.state.first { !it.isGenerating }
+            assertEquals(EngineErrorKind.INFER_PACK_LOAD_FAILED, failed.engineErrorKind)
+            assertTrue(failed.activeSession!!.messages.isEmpty())
+            assertTrue(store.loadSessions().single().messages.isEmpty())
+            assertEquals(text, draft)
+            assertEquals(images, pendingImages)
+
+            assertTrue(send())
+            val sent = controller.state.first { !it.isGenerating }.activeSession!!.messages.first()
+            assertEquals(text.trim(), sent.content)
+            assertEquals(images, sent.imageAttachments)
+            assertEquals("", draft)
+            assertTrue(pendingImages.isEmpty())
+            assertEquals(2, attempts)
+        }
+    }
+
+    @Test
+    fun packReadyPreservesTypedLiteRtErrorWithIdenticalText() = withImportedModel(
+        gguf = false,
+        beforeLoad = { throw IllegalStateException(LingerInferNative.MISSING_INFER_PACK_MESSAGE) },
+    ) { controller, pack, _ ->
+        controller.loadModel(controller.state.value.config.selectedModelId)
+        val error = controller.state.first { it.enginePhase == EngineRuntimePhase.ERROR }
+        assertEquals(EngineErrorKind.GENERIC, error.engineErrorKind)
+        pack.value = pack.value.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+        val ready = controller.state.first { it.inferPack.isReady }
+        assertEquals(EngineRuntimePhase.ERROR, ready.enginePhase)
+        assertEquals(EngineErrorKind.GENERIC, ready.engineErrorKind)
+        assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, ready.engineError)
+    }
 
     @Test
     fun `evaluateDownloadPreflightAsync runs off caller thread and evaluates battery and thermal even when Wi-Fi-only blocks`() = runBlocking {

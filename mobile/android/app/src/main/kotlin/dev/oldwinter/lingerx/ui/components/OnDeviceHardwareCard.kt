@@ -593,11 +593,7 @@ fun InferPackUpgradeBanner(
                 if (interfaceMode == InterfaceMode.SIMPLE) {
                     stringResource(R.string.ondevice_pack_removing_simple_body)
                 } else {
-                    stringResource(
-                        R.string.ondevice_pack_removing_expert_body,
-                        guidance.splitName,
-                        guidance.targetEngineVersion,
-                    )
+                    stringResource(R.string.ondevice_pack_removing_expert_body, guidance.splitName)
                 }
             OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING ->
                 if (interfaceMode == InterfaceMode.SIMPLE) {

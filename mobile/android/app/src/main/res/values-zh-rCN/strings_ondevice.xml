@@ -464,11 +464,11 @@
     <string name="ondevice_pack_missing_expert_title">需要安装加速引擎包</string>
     <string name="ondevice_pack_missing_expert_body">运行 LingerFast（GGUF）本机模型需先安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
     <string name="ondevice_pack_installing_expert_busy">正在安装 %1$s v%2$s…</string>
-    <string name="ondevice_pack_removing_simple_title">正在移除旧版加速组件</string>
-    <string name="ondevice_pack_removing_simple_body">正在移除旧版加速组件，完成后将自动安装新版…</string>
+    <string name="ondevice_pack_removing_simple_title">正在移除加速组件</string>
+    <string name="ondevice_pack_removing_simple_body">移除组件后，离线加速将暂时不可用。</string>
     <string name="ondevice_pack_removing_simple_busy">正在移除离线加速组件…</string>
-    <string name="ondevice_pack_removing_expert_title">正在移除旧版加速引擎包</string>
-    <string name="ondevice_pack_removing_expert_body">正在移除旧版 %1$s，完成后将安装 v%2$s…</string>
+    <string name="ondevice_pack_removing_expert_title">正在移除加速引擎包</string>
+    <string name="ondevice_pack_removing_expert_body">正在从此设备移除 %1$s…</string>
     <string name="ondevice_pack_removing_expert_busy">正在移除 %1$s…</string>
     <string name="ondevice_pack_load_failed_simple_body">离线加速组件启动失败，请重新安装后再试。</string>
     <string name="ondevice_pack_load_failed_expert_body">原生加速引擎包（%1$s）初始化失败，请重新安装后再试。</string>

@@ -249,9 +249,7 @@ class OnDeviceController internal constructor(
                 inferFlow.collect { packState ->
                     val becameReady = packState.isReady && !prevInferReady
                     _state.update { st ->
-                        val isMissingPackError = st.engineErrorKind == EngineErrorKind.MISSING_INFER_PACK_BASE ||
-                            st.engineError == LingerInferNative.MISSING_INFER_PACK_MESSAGE
-                        if (becameReady && isMissingPackError) {
+                        if (becameReady && st.engineErrorKind == EngineErrorKind.MISSING_INFER_PACK_BASE) {
                             st.copy(
                                 inferPack = packState,
                                 enginePhase = if (st.enginePhase == EngineRuntimePhase.ERROR) {
@@ -1131,6 +1129,7 @@ class OnDeviceController internal constructor(
         rawText: String,
         images: List<LocalImageAttachment> = emptyList(),
         thinkingEffortOverride: ThinkingEffort? = null,
+        onTurnCommitted: () -> Unit = {},
     ): Boolean {
         val text = rawText.trim()
         if ((text.isEmpty() && images.isEmpty()) || _state.value.isGenerating) return false
@@ -1198,6 +1197,7 @@ class OnDeviceController internal constructor(
 
         activeGenerationSource = source
         _state.update { it.copy(isGenerating = true, engineError = null, engineErrorKind = null) }
+        if (source != LocalExecutionSource.ON_DEVICE_LITERT) onTurnCommitted()
 
         activeGenJob = scope.launch {
             try {
@@ -1209,6 +1209,7 @@ class OnDeviceController internal constructor(
                         assistantMsgId = assistantMsgId,
                         images = images,
                         thinkingEffort = thinkingEffortOverride ?: _state.value.config.effectiveThinkingEffort(),
+                        onTurnCommitted = onTurnCommitted,
                     )
                     LocalExecutionSource.LOCAL_OPENAI_SERVER -> runLocalOpenAiTurn(
                         sessionId = session.id,
@@ -1295,6 +1296,7 @@ class OnDeviceController internal constructor(
         assistantMsgId: String,
         images: List<LocalImageAttachment>,
         thinkingEffort: ThinkingEffort,
+        onTurnCommitted: () -> Unit,
     ): LocalInferenceMetrics {
         val cfg = _state.value.config
         val targetSpec = _state.value.selectedModel
@@ -1325,6 +1327,7 @@ class OnDeviceController internal constructor(
             }
         }
 
+        onTurnCommitted()
         _state.update { it.copy(enginePhase = EngineRuntimePhase.GENERATING) }
 
         return engine.generateChatTurnV2(

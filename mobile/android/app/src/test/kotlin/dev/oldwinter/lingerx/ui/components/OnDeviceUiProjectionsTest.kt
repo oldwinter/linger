@@ -2393,6 +2393,70 @@ class OnDeviceUiProjectionsTest {
     }
 
     @Test
+    fun onlyReplacingAnInstalledSplitShowsUpgradeProgress() {
+        val hw = DeviceHardwareProfile(androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val missing = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        val downloading = OnDeviceUiProjections.projectInferPackGuidance(hw, missing.copy(phase = NativePackPhase.DOWNLOADING))
+        for (phase in listOf(NativePackPhase.NOT_INSTALLED, NativePackPhase.READY_TO_INSTALL, NativePackPhase.ERROR)) {
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, missing.copy(phase = phase))
+            val (firstInstall, _) = OnDeviceUiProjections.beginInferPackUpgrade(guidance, true, phase)
+            assertEquals(
+                OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL,
+                OnDeviceUiProjections.resolveInferPackBannerMode(downloading, upgradeInFlight = firstInstall.upgradeInFlight),
+            )
+        }
+        val old = missing.copy(
+            phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED, engineVersion = "0.1.0",
+        )
+        val (pending, _) = OnDeviceUiProjections.beginInferPackUpgrade(OnDeviceUiProjections.projectInferPackGuidance(hw, old), true)
+        val (replacement, _) = OnDeviceUiProjections.advancePendingPackUpgradeState(pending, NativePackPhase.NOT_INSTALLED)
+        assertEquals(
+            OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING,
+            OnDeviceUiProjections.resolveInferPackBannerMode(downloading, upgradeInFlight = replacement.upgradeInFlight),
+        )
+        val (finished, _) = OnDeviceUiProjections.advancePendingPackUpgradeState(replacement, NativePackPhase.READY)
+        assertFalse(finished.upgradeInFlight)
+    }
+
+    @Test
+    fun manualRemovalDoesNotPromiseAnUpdateInEitherLocale() {
+        for (locale in listOf("values", "values-zh-rCN")) {
+            val strings = parseStringsXml("src/main/res/$locale/strings_ondevice.xml")
+            for (mode in listOf("simple", "expert")) {
+                val body = strings.getValue("ondevice_pack_removing_${mode}_body")
+                assertFalse(body, body.contains("install", ignoreCase = true))
+                assertFalse(body, body.contains("\u5B89\u88C5"))
+                assertFalse(body, body.contains("%2\$s"))
+            }
+        }
+    }
+
+    @Test
+    fun qwen4SuppressesEngramInstallAdviceOnUnsupportedDevices() {
+        val model = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val hw = DeviceHardwareProfile(androidApiLevel = 35, supportsFastGgmlEngine = true, totalRamBytes = gib(16))
+        val missing = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+        for ((hardware, pack) in listOf(
+            hw.copy(androidApiLevel = 28, supportsFastGgmlEngine = false) to missing,
+            hw to missing.copy(phase = NativePackPhase.UNSUPPORTED_DEVICE),
+        )) {
+            val launch = OnDeviceUiProjections.projectLaunchPreflight(model, hardware, pack)
+            assertTrue(launch.unsupportedApiForFastGgml)
+            val card = OnDeviceUiProjections.projectModelCard(model, hardware, inferPack = pack)
+            val download = OnDeviceUiProjections.projectPreflight(
+                DownloadPreflightResult(true, 1L, 2L), hardware, false, false, model, pack,
+            )
+            for (hint in listOf(launch.engramOffload, card.engramOffload, download.engramOffload)) {
+                assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.NOT_APPLICABLE, hint.status)
+                assertFalse(hint.isApplicable)
+            }
+        }
+        val supported = OnDeviceUiProjections.projectLaunchPreflight(model, hw, missing)
+        assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING, supported.engramOffload.status)
+        assertTrue(supported.engramOffload.isApplicable)
+    }
+
+    @Test
     fun `resolveModelRowPackCue distinguishes API 28 unsupported from missing pack and Engram missing Simple copy says install`() {
         val api28Hw = DeviceHardwareProfile(
             totalRamBytes = gib(12),

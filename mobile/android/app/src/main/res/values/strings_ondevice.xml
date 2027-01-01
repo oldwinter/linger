@@ -464,11 +464,11 @@
     <string name="ondevice_pack_missing_expert_title">Acceleration engine pack required</string>
     <string name="ondevice_pack_missing_expert_body">Loading LingerFast (GGUF) local models requires %1$s v%2$s (%3$d KB ELF aligned · signed).</string>
     <string name="ondevice_pack_installing_expert_busy">Installing %1$s v%2$s…</string>
-    <string name="ondevice_pack_removing_simple_title">Removing old acceleration component</string>
-    <string name="ondevice_pack_removing_simple_body">Removing the previous component before installing the update…</string>
+    <string name="ondevice_pack_removing_simple_title">Removing acceleration component</string>
+    <string name="ondevice_pack_removing_simple_body">Offline acceleration will be unavailable after removal.</string>
     <string name="ondevice_pack_removing_simple_busy">Removing offline acceleration component…</string>
-    <string name="ondevice_pack_removing_expert_title">Removing old engine pack</string>
-    <string name="ondevice_pack_removing_expert_body">Removing existing %1$s before installing v%2$s…</string>
+    <string name="ondevice_pack_removing_expert_title">Removing engine pack</string>
+    <string name="ondevice_pack_removing_expert_body">Removing %1$s from this device…</string>
     <string name="ondevice_pack_removing_expert_busy">Removing %1$s…</string>
     <string name="ondevice_pack_load_failed_simple_body">Could not start the offline acceleration component. Please reinstall it and try again.</string>
     <string name="ondevice_pack_load_failed_expert_body">Native engine pack (%1$s) failed to initialize. Reinstall the pack and try again.</string>
