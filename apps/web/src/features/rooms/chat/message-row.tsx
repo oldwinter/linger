@@ -98,7 +98,7 @@ import { formatDateTime, formatShortTime } from "@/lib/date-format";
 import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 import { artifactFileTypeLabel } from "../files/artifact-file-kind";
 
-import { selectArtifactRenderer } from "../files/artifact-renderer-policy";
+import { artifactPreviewMaxFileBytes } from "../files/artifact-preview-limits";
 import { chatImageSize, useDecodedImage } from "../files/local-message-images";
 import { FolderFanCard } from "../files/folder-fan-card";
 import {
@@ -466,6 +466,16 @@ function CardSettlementTransition({
 const EMPTY_MESSAGE_MENTIONS: TeamHubActorRef[] = [];
 const EMPTY_ATTACHMENTS: TeamHubPresentedAttachment[] = [];
 const EMPTY_SEGMENTS: TeamHubMessageSegment[] = [];
+const EMPTY_CONTEXT_MESSAGES: TeamHubMessage[] = [];
+
+function compactItems<T>(
+  items: readonly T[] | undefined,
+  empty: readonly T[],
+  keep: (item: T) => boolean = Boolean,
+): readonly T[] {
+  if (!Array.isArray(items)) return empty;
+  return items.every(keep) ? items : items.filter(keep);
+}
 
 function ConversationMessageRow({
   authorizationComputer,
@@ -522,33 +532,22 @@ function ConversationMessageRow({
     return applySearchTermHighlight(body, focusHighlight);
   }, [focused, focusHighlight, message.raw_message, message.segments]);
   const safeSegments = useMemo(
-    () =>
-      Array.isArray(message.segments)
-        ? message.segments.every(Boolean)
-          ? message.segments
-          : message.segments.filter(Boolean)
-        : EMPTY_SEGMENTS,
+    () => compactItems(message.segments, EMPTY_SEGMENTS),
     [message.segments],
   );
-  const presentationAttachments = Array.isArray(presentation?.attachments)
-    ? presentation.attachments.every((attachment) =>
-        Boolean(attachment?.document),
-      )
-      ? presentation.attachments
-      : presentation.attachments.filter((attachment) =>
-          Boolean(attachment?.document),
-        )
-    : EMPTY_ATTACHMENTS;
-  const presentationMentions = Array.isArray(presentation?.mentions)
-    ? presentation.mentions.every(Boolean)
-      ? presentation.mentions
-      : presentation.mentions.filter(Boolean)
-    : EMPTY_MESSAGE_MENTIONS;
-  const safeContextMessages = Array.isArray(message.context_messages)
-    ? message.context_messages.every(Boolean)
-      ? message.context_messages
-      : message.context_messages.filter(Boolean)
-    : [];
+  const presentationAttachments = compactItems(
+    presentation?.attachments,
+    EMPTY_ATTACHMENTS,
+    (attachment) => Boolean(attachment?.document),
+  );
+  const presentationMentions = compactItems(
+    presentation?.mentions,
+    EMPTY_MESSAGE_MENTIONS,
+  );
+  const safeContextMessages = compactItems(
+    message.context_messages,
+    EMPTY_CONTEXT_MESSAGES,
+  );
   const isAgent = message.author.kind === "agent";
   const isOwn = message.author.id === currentActorId;
   const targetBot = isOwn
@@ -1506,12 +1505,16 @@ function ConversationMessageActions({
       text: messagePlainText(rawMessage),
     });
 
+  const menuIcon = (icon: Parameters<typeof Icon>[0]["icon"]) => (
+    <Icon icon={icon} size={14} />
+  );
+
   // Dynamic selection section (injected at the top only when right-clicking a text selection).
   const selectedText = contextMenu?.selectedText ?? "";
   const selectionItems: ActionMenuItem[] = selectedText
     ? [
         {
-          icon: <Icon icon={Copy01Icon} size={14} />,
+          icon: menuIcon(Copy01Icon),
           id: "msg-copy-selection",
           label: t(chatMessages.copySelectedText),
           onSelect: () => copyToClipboard("selection", selectedText),
@@ -1519,7 +1522,7 @@ function ConversationMessageActions({
         ...(onReplyWithQuote
           ? [
               {
-                icon: <Icon icon={TextQuoteIcon} size={14} />,
+                icon: menuIcon(TextQuoteIcon),
                 id: "msg-quote-selection",
                 label: t(chatMessages.quoteSelectedText),
                 onSelect: () =>
@@ -1540,12 +1543,7 @@ function ConversationMessageActions({
   const continueItems: ActionMenuItem[] = [];
   if (readAloudEligible) {
     continueItems.push({
-      icon: (
-        <Icon
-          icon={isReadingAloud ? StopCircleIcon : VolumeHighIcon}
-          size={14}
-        />
-      ),
+      icon: menuIcon(isReadingAloud ? StopCircleIcon : VolumeHighIcon),
       id: "msg-read-aloud",
       label: t(
         isReadingAloud
@@ -1558,7 +1556,7 @@ function ConversationMessageActions({
   }
   if (onReplyWithQuote) {
     continueItems.push({
-      icon: <Icon icon={TextQuoteIcon} size={14} />,
+      icon: menuIcon(TextQuoteIcon),
       id: "msg-reply-quote",
       label: t(chatMessages.replyWithQuote),
       onSelect: () =>
@@ -1573,7 +1571,7 @@ function ConversationMessageActions({
   }
   if (onOpenThread && !hasCardPayload) {
     continueItems.push({
-      icon: <Icon icon={Message01Icon} size={14} />,
+      icon: menuIcon(Message01Icon),
       id: "msg-reply-thread",
       label: t(chatMessages.replyToThread),
       onSelect: () => {
@@ -1587,7 +1585,7 @@ function ConversationMessageActions({
   }
   if (onForkToSideChat && canFork) {
     continueItems.push({
-      icon: <Icon icon={GitForkIcon} size={14} />,
+      icon: menuIcon(GitForkIcon),
       id: "msg-fork-side-chat",
       label: t(forkToSideChatMessage),
       onSelect: () => onForkToSideChat(message),
@@ -1595,7 +1593,7 @@ function ConversationMessageActions({
   }
   if (onTogglePin) {
     continueItems.push({
-      icon: <Icon icon={isPinned ? PinOffIcon : PinIcon} size={14} />,
+      icon: menuIcon(isPinned ? PinOffIcon : PinIcon),
       id: "msg-toggle-pin",
       label: t(isPinned ? chatMessages.unpinMessage : chatMessages.pinMessage),
       onSelect: onTogglePin,
@@ -1603,7 +1601,7 @@ function ConversationMessageActions({
   }
   if (devMode?.state.enabled && message.author.kind === "agent") {
     continueItems.push({
-      icon: <Icon icon={Bug01Icon} size={14} />,
+      icon: menuIcon(Bug01Icon),
       id: "msg-inspect-trace",
       label: t(inspectTraceMessage),
       onSelect: () =>
@@ -1621,7 +1619,7 @@ function ConversationMessageActions({
   // Section 2: Copy & save (Copy more formats submenu + Save & route submenu).
   const copyMoreChildren: ActionMenuItem[] = [
     {
-      icon: <Icon icon={Link01Icon} size={14} />,
+      icon: menuIcon(Link01Icon),
       id: "msg-copy-link",
       label: t(chatMessages.copyLink),
       // Absolute, so the link opens from a document or another app.
@@ -1632,7 +1630,7 @@ function ConversationMessageActions({
         ),
     },
     {
-      icon: <Icon icon={TextQuoteIcon} size={14} />,
+      icon: menuIcon(TextQuoteIcon),
       id: "msg-copy-quote",
       label: t(chatMessages.copyAsQuote),
       onSelect: () =>
@@ -1646,7 +1644,7 @@ function ConversationMessageActions({
         ),
     },
     {
-      icon: <Icon icon={Copy01Icon} size={14} />,
+      icon: menuIcon(Copy01Icon),
       id: "msg-copy-text",
       label: t(chatMessages.copyText),
       onSelect: () => copyToClipboard("text", messagePlainText(rawMessage)),
@@ -1657,7 +1655,7 @@ function ConversationMessageActions({
   if (runtime) {
     saveAndRouteChildren.push({
       disabled: pocketSave === "saving",
-      icon: <Icon icon={NoteEditIcon} size={14} />,
+      icon: menuIcon(NoteEditIcon),
       id: "msg-save-pocket-note",
       label: t(chatMessages.saveToPocketNote),
       onSelect: saveToPocketNote,
@@ -1670,7 +1668,7 @@ function ConversationMessageActions({
   }
   if (onCreateIssueMessage) {
     saveAndRouteChildren.push({
-      icon: <Icon icon={CheckListIcon} size={14} />,
+      icon: menuIcon(CheckListIcon),
       id: "msg-create-issue",
       label: t(chatMessages.createIssue),
       onSelect: () => onCreateIssueMessage(message),
@@ -1678,7 +1676,7 @@ function ConversationMessageActions({
   }
   if (onForwardMessage) {
     saveAndRouteChildren.push({
-      icon: <Icon icon={SentIcon} size={14} />,
+      icon: menuIcon(SentIcon),
       id: "msg-forward",
       label: t(chatMessages.forwardMessage),
       onSelect: () => onForwardMessage(message),
@@ -1686,7 +1684,7 @@ function ConversationMessageActions({
   }
   if (tearOffEnabled && !hasCardPayload && rawMessage) {
     saveAndRouteChildren.push({
-      icon: <Icon icon={DragDropVerticalIcon} size={14} />,
+      icon: menuIcon(DragDropVerticalIcon),
       id: "msg-tear-off",
       label: t(tearOffMessages.action),
       onSelect: tearOff,
@@ -1696,7 +1694,7 @@ function ConversationMessageActions({
   const copySaveItems: ActionMenuItem[] = [
     {
       children: copyMoreChildren,
-      icon: <Icon icon={Copy01Icon} size={14} />,
+      icon: menuIcon(Copy01Icon),
       id: "msg-copy-more",
       label: t(chatMessages.copyMoreFormats),
     },
@@ -1704,7 +1702,7 @@ function ConversationMessageActions({
       ? [
           {
             children: saveAndRouteChildren,
-            icon: <Icon icon={SparklesIcon} size={14} />,
+            icon: menuIcon(SparklesIcon),
             id: "msg-save-and-route",
             label: t(chatMessages.saveAndRoute),
           },
@@ -1943,15 +1941,12 @@ export function PendingMessageRow({
 }) {
   const t = useT();
   const body = typeof message.body === "string" ? message.body : "";
-  const contextMessages = Array.isArray(message.contextMessages)
-    ? message.contextMessages.filter(Boolean)
-    : [];
-  const attachments = Array.isArray(message.attachments)
-    ? message.attachments.filter(Boolean)
-    : [];
-  const mentions = Array.isArray(message.mentions)
-    ? message.mentions.filter(Boolean)
-    : EMPTY_MESSAGE_MENTIONS;
+  const contextMessages = compactItems(
+    message.contextMessages,
+    EMPTY_CONTEXT_MESSAGES,
+  );
+  const attachments = compactItems(message.attachments, []);
+  const mentions = compactItems(message.mentions, EMPTY_MESSAGE_MENTIONS);
   const canRestore =
     canRestoreFailedDraft(message) &&
     !attachments.length &&
@@ -2071,11 +2066,7 @@ export function PendingMessageRow({
             )}
             key={attachment.clientId}
           >
-            {selectArtifactRenderer({
-              filename: attachment.file.name,
-              mediaType: attachment.file.type,
-              sizeBytes: attachment.file.size,
-            }).kind === "image" ? (
+            {isPendingPreviewableImage(attachment.file) ? (
               <PendingImage file={attachment.file} />
             ) : (
               <MessageFileItem
@@ -2157,6 +2148,28 @@ export function PendingMessageRow({
         ) : null}
       </div>
     </article>
+  );
+}
+
+const PENDING_IMAGE_MEDIA_BY_EXT: Readonly<Record<string, string>> = {
+  avif: "image/avif",
+  bmp: "image/bmp",
+  gif: "image/gif",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+};
+
+function isPendingPreviewableImage(file: File): boolean {
+  const dot = file.name.lastIndexOf(".");
+  if (dot < 0 || file.size > artifactPreviewMaxFileBytes) return false;
+  const expected =
+    PENDING_IMAGE_MEDIA_BY_EXT[file.name.slice(dot + 1).toLowerCase()];
+  if (!expected) return false;
+  const media = file.type.toLowerCase().split(";", 1)[0]?.trim() ?? "";
+  return (
+    media === "" || media === "application/octet-stream" || media === expected
   );
 }
 

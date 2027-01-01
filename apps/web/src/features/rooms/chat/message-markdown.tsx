@@ -95,6 +95,16 @@ const InlineInfographicBlock = lazy(async () => ({
 
 const CODE_COLLAPSE_THRESHOLD = 24;
 const CODE_COLLAPSE_PREVIEW_LINES = 16;
+const CODE_WRAP_STYLE = {
+  overflowWrap: "anywhere",
+  whiteSpace: "pre-wrap",
+  wordBreak: "break-word",
+} as const;
+const CODE_NOWRAP_STYLE = {
+  overflowWrap: "normal",
+  whiteSpace: "pre",
+  wordBreak: "normal",
+} as const;
 const LONG_STREAM_MEDIUM_CHARS = 2_400;
 const LONG_STREAM_MEDIUM_INTERVAL_MS = 80;
 const LONG_STREAM_HEAVY_CHARS = 12_000;
@@ -1408,6 +1418,12 @@ function MarkdownCodeBlock({
     );
   };
 
+  const wrapClass = isWrapped
+    ? "whitespace-pre-wrap break-words"
+    : "whitespace-pre break-normal";
+  const wrapStyle = isWrapped ? CODE_WRAP_STYLE : CODE_NOWRAP_STYLE;
+  const wrapAttr = isWrapped ? "true" : "false";
+
   const codeBlockElement = (
     <div
       className={`message-code-block${collapsed ? " is-collapsed" : ""}`}
@@ -1473,50 +1489,15 @@ function MarkdownCodeBlock({
       </div>
       <div className="message-code-body">
         <pre
-          className={
-            isWrapped
-              ? "whitespace-pre-wrap break-words"
-              : "whitespace-pre break-normal overflow-x-auto"
-          }
-          data-code-wrap={isWrapped ? "true" : "false"}
+          className={isWrapped ? wrapClass : `${wrapClass} overflow-x-auto`}
+          data-code-wrap={wrapAttr}
           ref={preRef}
-          style={
-            isWrapped
-              ? {
-                  overflowWrap: "anywhere",
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-word",
-                }
-              : {
-                  overflowWrap: "normal",
-                  whiteSpace: "pre",
-                  wordBreak: "normal",
-                }
-          }
+          style={wrapStyle}
         >
           <code
-            className={[
-              codeClassName,
-              isWrapped
-                ? "whitespace-pre-wrap break-words"
-                : "whitespace-pre break-normal",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-            data-code-wrap={isWrapped ? "true" : "false"}
-            style={
-              isWrapped
-                ? {
-                    overflowWrap: "anywhere",
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                  }
-                : {
-                    overflowWrap: "normal",
-                    whiteSpace: "pre",
-                    wordBreak: "normal",
-                  }
-            }
+            className={[codeClassName, wrapClass].filter(Boolean).join(" ")}
+            data-code-wrap={wrapAttr}
+            style={wrapStyle}
           >
             {tokens
               ? tokens.map((token, index) =>

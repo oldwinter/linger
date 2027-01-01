@@ -3,6 +3,7 @@
     "expandLongReply": "展开全文（共约 {count} 字）",
     "collapseLongReply": "收起长回复",
     "longReplyPreviewLabel": "长回复预览",
+    "longReplyContentLabel": "长回复内容",
     "draftClearedNotice": "已清空刚才的草稿",
     "undoClearDraft": "撤回恢复",
     "draftRestoredNotice": "已恢复上次未发送的草稿",

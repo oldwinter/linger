@@ -1,4 +1,12 @@
-import { lazy, memo, Suspense, useCallback } from "react";
+import {
+  Component,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useState,
+  type ReactNode,
+} from "react";
 
 import type {
   TeamHubActorRef,
@@ -23,19 +31,72 @@ const LazyLongReplyFold = lazy(
   () => import("./long-reply-lingerx/long-reply-fold"),
 );
 
+function nthNewline(body: string, count: number, maxEnd: number): number {
+  let idx = -1;
+  for (let n = 0; n < count; n += 1) {
+    idx = body.indexOf("\n", idx + 1);
+    if (idx === -1 || idx >= maxEnd) return -1;
+  }
+  return idx;
+}
+
 function shouldFoldLongReply(body: string, isRecentMessage: boolean): boolean {
   if (body.length < 3_000) return false;
-  const charLimit = isRecentMessage ? 16_000 : 6_000;
-  if (body.length >= charLimit) return true;
-  const lineLimit = isRecentMessage ? 260 : 120;
-  let lines = 1;
-  let index = body.indexOf("\n");
-  while (index !== -1) {
-    lines += 1;
-    if (lines >= lineLimit) return true;
-    index = body.indexOf("\n", index + 1);
+  return (
+    body.length >= (isRecentMessage ? 16_000 : 6_000) ||
+    nthNewline(body, isRecentMessage ? 259 : 119, body.length) !== -1
+  );
+}
+
+function BoundedPlainTextPreview({
+  body,
+  kind,
+}: {
+  readonly body: string;
+  readonly kind: "loading" | "error";
+}) {
+  const cap = Math.min(body.length, 1_800);
+  const cut = nthNewline(body, 36, cap);
+  const end = cut === -1 ? cap : cut;
+  const text =
+    end > 0 && end < body.length
+      ? `${body.slice(0, body.charCodeAt(end - 1) >= 0xd800 && body.charCodeAt(end - 1) <= 0xdbff ? end - 1 : end).trimEnd()}\n…`
+      : body;
+  return (
+    <div
+      className="whitespace-pre-wrap break-words text-sm leading-relaxed"
+      data-long-reply-fallback={kind}
+      data-testid={`long-reply-${kind}-fallback`}
+    >
+      {text}
+    </div>
+  );
+}
+
+class LongReplyErrorBoundary extends Component<
+  {
+    readonly children: ReactNode;
+    readonly fallback: ReactNode;
+    readonly k: string;
+  },
+  { readonly e: boolean; readonly k: string }
+> {
+  override state = { e: false, k: this.props.k };
+
+  static getDerivedStateFromError() {
+    return { e: true };
   }
-  return false;
+
+  static getDerivedStateFromProps(
+    p: { readonly k: string },
+    s: { readonly e: boolean; readonly k: string },
+  ) {
+    return p.k !== s.k ? { e: false, k: p.k } : null;
+  }
+
+  override render() {
+    return this.state.e ? this.props.fallback : this.props.children;
+  }
 }
 
 /**
@@ -111,6 +172,31 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   const interfaceMode = useInterfaceMode();
   const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
   const setReplyRhythm = interfaceMode?.setReplyRhythm;
+  const id = messageId ?? "";
+
+  const [fold, setFold] = useState(() => ({
+    e: Boolean(focused),
+    f: Boolean(focused),
+    i: id,
+    n: focusNonce,
+  }));
+
+  let foldExpanded = fold.e;
+  if (fold.i !== id || Boolean(focused) !== fold.f || focusNonce !== fold.n) {
+    foldExpanded = fold.i !== id ? Boolean(focused) : focused ? true : fold.e;
+    setFold({
+      e: foldExpanded,
+      f: Boolean(focused),
+      i: id,
+      n: focusNonce,
+    });
+  }
+
+  const handleFoldExpandedChange = useCallback(
+    (e: boolean) => setFold((prev) => ({ ...prev, e, i: id })),
+    [id],
+  );
+
   const onOpenDocument = useCallback(
     (document: TeamHubMessageDocumentSegment) =>
       onOpenMessageFile({
@@ -130,21 +216,19 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
     ? handleSwitchToDetailed
     : undefined;
 
-  const markdownFallback = (
-    <MessageMarkdown
-      authorizationComputer={authorizationComputer}
-      streaming={streaming}
-      authorKind={authorKind}
-      body={body}
-      documentTitles={documentTitles}
-      mentionEveryone={mentionEveryone}
-      mentions={mentions}
-      onOpenActor={onOpenActor}
-      onOpenDocument={onOpenDocument}
-      onOpenUrl={onOpenUrl}
-      segments={segments}
-    />
-  );
+  const mdProps = {
+    authorizationComputer,
+    authorKind,
+    body,
+    documentTitles,
+    mentionEveryone,
+    mentions,
+    onOpenActor,
+    onOpenDocument,
+    onOpenUrl,
+    segments,
+    streaming,
+  };
 
   const agentPlain = authorKind === "agent" && !hasCard;
   const effectiveRhythm =
@@ -153,48 +237,38 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
 
   if (interfaceMode?.simple && effectiveRhythm === "concise" && agentPlain) {
     return (
-      <Suspense fallback={markdownFallback}>
+      <Suspense fallback={<MessageMarkdown {...mdProps} />}>
         <LazyConciseReplyCard
-          body={body}
-          documentTitles={documentTitles}
-          mentions={mentions}
-          onOpenActor={onOpenActor}
-          onOpenDocument={onOpenDocument}
-          onOpenUrl={onOpenUrl}
+          {...mdProps}
           onQuickFollowUp={onQuickFollowUp}
           onSwitchToDetailed={onSwitchToDetailed}
-          segments={segments}
-          streaming={streaming}
         />
       </Suspense>
     );
   }
 
   const renderedBody =
-    !streaming &&
-    !hasCard &&
-    !focused &&
-    shouldFoldLongReply(body, isRecentMessage) ? (
-      <Suspense fallback={markdownFallback}>
-        <LazyLongReplyFold
-          authorKind={authorKind}
-          body={body}
-          documentTitles={documentTitles}
-          focused={focused}
-          focusNonce={focusNonce}
-          isRecentMessage={isRecentMessage}
-          mentionEveryone={mentionEveryone}
-          mentions={mentions}
-          messageId={messageId}
-          onOpenActor={onOpenActor}
-          onOpenDocument={onOpenDocument}
-          onOpenUrl={onOpenUrl}
-          segments={segments}
-          streaming={streaming}
-        />
-      </Suspense>
+    !hasCard && shouldFoldLongReply(body, isRecentMessage) ? (
+      <LongReplyErrorBoundary
+        fallback={<BoundedPlainTextPreview body={body} kind="error" />}
+        k={id}
+      >
+        <Suspense
+          fallback={<BoundedPlainTextPreview body={body} kind="loading" />}
+        >
+          <LazyLongReplyFold
+            {...mdProps}
+            expanded={foldExpanded}
+            focused={focused}
+            focusNonce={focusNonce}
+            isRecentMessage={isRecentMessage}
+            messageId={messageId}
+            onExpandedChange={handleFoldExpandedChange}
+          />
+        </Suspense>
+      </LongReplyErrorBoundary>
     ) : (
-      markdownFallback
+      <MessageMarkdown {...mdProps} />
     );
 
   if (

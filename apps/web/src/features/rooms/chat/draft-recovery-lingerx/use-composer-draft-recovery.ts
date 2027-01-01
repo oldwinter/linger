@@ -14,7 +14,7 @@ import {
   flushPendingRoomDrafts,
   readRoomComposerDraftMeta,
   registerDraftRecoveryResetter,
-  roomDraftPersistence,
+  roomDraftStorageFailure,
   subscribeRoomComposerDrafts,
   type RoomComposerDocumentContext,
   type RoomComposerDocumentReference,
@@ -61,11 +61,17 @@ export function useComposerDraftRecovery(
   const fallback = useId();
   const key = scope ? draftRecoveryScopeKey(scope) : `ephemeral:${fallback}`;
   const ephemeral = !scope;
-  const persistence = useSyncExternalStore(subscribeRoomComposerDrafts, () =>
-    scope ? roomDraftPersistence(scope) : "persisted",
+  const storageFailure = useSyncExternalStore(
+    subscribeRoomComposerDrafts,
+    () => (scope && !scope.memoryOnly ? roomDraftStorageFailure(scope) : null),
   );
-  const [dismissed, setDismissed] = useState(false);
-  if (dismissed && persistence === "persisted") setDismissed(false);
+  const [dismissedQuotaKey, setDismissedQuotaKey] = useState<string | null>(
+    null,
+  );
+  if (dismissedQuotaKey !== null && storageFailure !== "quota_exceeded") {
+    setDismissedQuotaKey(null);
+  }
+  const quotaDismissed = dismissedQuotaKey === key;
   const [restored, setRestored] = useState(() => {
     if (!scope || initialValue.trim().length < RESTORED_DRAFT_MIN_CHARS)
       return false;
@@ -123,7 +129,12 @@ export function useComposerDraftRecovery(
 
   function noticeFor(body: string): DraftRecoveryNoticeKind | null {
     const hasText = Boolean(body.trim());
-    if (persistence === "memory_only" && hasText && !dismissed)
+    if (
+      !scope?.memoryOnly &&
+      storageFailure === "quota_exceeded" &&
+      hasText &&
+      !quotaDismissed
+    )
       return "memory_only";
     if (discarded && (!hasText || body === discarded.replacedBody))
       return "discarded";
@@ -169,7 +180,7 @@ export function useComposerDraftRecovery(
       onUserTypedNonEmpty();
     },
     dismiss(notice: DraftRecoveryNoticeKind | null) {
-      if (notice === "memory_only") setDismissed(true);
+      if (notice === "memory_only") setDismissedQuotaKey(key);
       if (notice === "discarded") clearDiscardedDraft(key);
       if (notice === "restored") setRestored(false);
     },

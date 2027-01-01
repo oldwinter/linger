@@ -335,6 +335,127 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
     });
   });
 
+  it("never renders a storage-full alert for intentional memoryOnly scopes or SecurityError, and alerts on real quota variants (P1-2)", async () => {
+    const privateRoom: RoomDraftScope = {
+      ...roomA,
+      memoryOnly: true,
+      roomId: "room-private-btw",
+    };
+
+    const { rerender } = render(
+      <StrictMode>
+        <MessageComposer
+          historyScope={privateRoom}
+          onDraftStateChange={(next) => {
+            writeRoomComposerDraft(privateRoom, next);
+          }}
+          onSend={vi.fn()}
+        />
+      </StrictMode>,
+    );
+
+    const editor = screen.getByRole("textbox", { name: "Message Room" });
+    fireEvent.change(editor, {
+      target: {
+        selectionStart: 38,
+        value: "Private BTW draft must stay quiet here",
+      },
+    });
+    expect(readRoomComposerDraft(privateRoom).body).toBe(
+      "Private BTW draft must stay quiet here",
+    );
+    expect(
+      screen.queryByTestId("draft-recovery-strip"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const setItemSpy = vi
+      .spyOn(window.localStorage, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Storage blocked", "SecurityError");
+      });
+
+    rerender(
+      <StrictMode>
+        <MessageComposer
+          historyScope={roomB}
+          key="security-error-room"
+          onDraftStateChange={(next) => {
+            writeRoomComposerDraft(roomB, next);
+          }}
+          onSend={vi.fn()}
+        />
+      </StrictMode>,
+    );
+    const securityEditor = screen.getByRole("textbox", {
+      name: "Message Room",
+    });
+    fireEvent.change(securityEditor, {
+      target: {
+        selectionStart: 36,
+        value: "Draft while storage throws Security!",
+      },
+    });
+    expect(readRoomComposerDraft(roomB).body).toBe(
+      "Draft while storage throws Security!",
+    );
+    expect(
+      screen.queryByTestId("draft-recovery-strip"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    setItemSpy.mockImplementation(() => {
+      throw new DOMException("Quota reached", "NS_ERROR_DOM_QUOTA_REACHED");
+    });
+    const ffScope: RoomDraftScope = { ...roomA, roomId: "room-ff-quota" };
+    rerender(
+      <StrictMode>
+        <MessageComposer
+          historyScope={ffScope}
+          key="firefox-quota-room"
+          onDraftStateChange={(next) => {
+            writeRoomComposerDraft(ffScope, next);
+          }}
+          onSend={vi.fn()}
+        />
+      </StrictMode>,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Room" }), {
+      target: { selectionStart: 27, value: "Firefox quota warning draft" },
+    });
+    expect(await screen.findByTestId("draft-recovery-strip")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+
+    setItemSpy.mockImplementation(() => {
+      throw Object.assign(new Error("DOM quota code 22"), { code: 22 });
+    });
+    const code22Scope: RoomDraftScope = {
+      ...roomA,
+      roomId: "room-code22-quota",
+    };
+    rerender(
+      <StrictMode>
+        <MessageComposer
+          historyScope={code22Scope}
+          key="code22-quota-room"
+          onDraftStateChange={(next) => {
+            writeRoomComposerDraft(code22Scope, next);
+          }}
+          onSend={vi.fn()}
+        />
+      </StrictMode>,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Room" }), {
+      target: { selectionStart: 25, value: "Code 22 quota alert draft" },
+    });
+    expect(await screen.findByTestId("draft-recovery-strip")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+  });
+
   it("flushes dirty and pending drafts synchronously on pagehide and visibilitychange(hidden)", () => {
     let failWrites = true;
     const storage = window.localStorage;

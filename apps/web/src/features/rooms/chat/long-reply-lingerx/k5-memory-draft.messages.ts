@@ -4,6 +4,7 @@ export const k5MemoryDraftMessages = defineMessages("k5MemoryDraftLingerx", {
   expandLongReply: "Show full reply (about {count} characters)",
   collapseLongReply: "Collapse long reply",
   longReplyPreviewLabel: "Long reply preview",
+  longReplyContentLabel: "Long reply",
   draftClearedNotice: "Draft cleared",
   undoClearDraft: "Undo",
   draftRestoredNotice: "Restored your unsent draft",

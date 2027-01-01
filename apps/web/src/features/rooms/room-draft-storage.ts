@@ -3,57 +3,60 @@ import { isRecord } from "@linger/service-kit";
 export const roomComposerDraftPrefix = "linger.room-composer-draft:";
 export const composerDraftFormat = "linger-composer-draft-v3";
 export const roomComposerHistoryPrefix = "linger.room-composer-history:";
-export const MAX_STORED_DRAFTS_TOTAL = 60;
+export const MAX_STORED_DRAFTS_TOTAL = 200;
 const QUOTA_EVICT_STALE_AGE_MS = 60_000;
 const QUOTA_EVICT_COMBINED_CHARS = 16_384;
 const QUOTA_EVICT_MIN_ENTRIES = 10;
 
-function isQuotaError(error: unknown) {
+export const PERSIST_OK = 0;
+export const PERSIST_OK_EVICTED = -1;
+export const PERSIST_QUOTA = 1;
+export const PERSIST_UNAVAILABLE = 2;
+export type PersistRoomDraftCode = -1 | 0 | 1 | 2;
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const name = "name" in error ? error.name : undefined;
+  const code = "code" in error ? error.code : undefined;
   return (
-    isRecord(error) &&
-    (error.name === "QuotaExceededError" ||
-      error.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
-      error.code === 22 ||
-      error.code === 1014)
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    code === 22 ||
+    code === 1014
   );
 }
 
 function entries(storage: Storage, prefix: string, excludeKey: string) {
-  const result: {
-    key: string;
-    size: number;
-    savedAt?: number;
-    corrupted: boolean;
-  }[] = [];
-  for (let index = 0; index < storage.length; index += 1) {
-    const key = storage.key(index);
-    if (!key?.startsWith(prefix) || key === excludeKey) continue;
-    const raw = storage.getItem(key);
-    if (raw === null) continue;
-    let savedAt: number | undefined;
-    let corrupted = false;
-    if (prefix === roomComposerDraftPrefix) {
-      try {
-        const value: unknown = JSON.parse(raw);
-        if (!isRecord(value) || value.format !== composerDraftFormat)
-          corrupted = true;
-        else if (
-          typeof value.savedAt === "number" &&
-          Number.isFinite(value.savedAt)
-        )
-          savedAt = value.savedAt;
-      } catch {
-        corrupted = true;
+  const result: { k: string; s: number; t?: number; c: boolean }[] = [];
+  try {
+    for (let index = 0; index < storage.length; index += 1) {
+      const k = storage.key(index);
+      if (!k?.startsWith(prefix) || k === excludeKey) continue;
+      const raw = storage.getItem(k);
+      if (raw === null) continue;
+      let t: number | undefined;
+      let c = false;
+      if (prefix === roomComposerDraftPrefix) {
+        try {
+          const v: unknown = JSON.parse(raw);
+          if (!isRecord(v) || v.format !== composerDraftFormat) c = true;
+          else if (typeof v.savedAt === "number" && Number.isFinite(v.savedAt))
+            t = v.savedAt;
+        } catch {
+          c = true;
+        }
       }
+      result.push({ k, s: raw.length, t, c });
     }
-    result.push({ key, size: raw.length, savedAt, corrupted });
+  } catch {
+    return [];
   }
   return result.sort(
     (a, b) =>
-      Number(b.corrupted) - Number(a.corrupted) ||
-      (a.savedAt ?? 0) - (b.savedAt ?? 0) ||
-      b.size - a.size ||
-      (a.key < b.key ? -1 : 1),
+      Number(b.c) - Number(a.c) ||
+      (a.t ?? 0) - (b.t ?? 0) ||
+      b.s - a.s ||
+      (a.k < b.k ? -1 : 1),
   );
 }
 
@@ -67,49 +70,53 @@ function remove(storage: Storage, key: string) {
 }
 
 /** Reclaim history before drafts. An unavailable storage API must not evict sibling drafts. */
-export function persistRoomDraft(storage: Storage, key: string, value: string) {
+export function persistRoomDraft(
+  storage: Storage,
+  key: string,
+  value: string,
+): PersistRoomDraftCode {
+  let evicted = false;
   try {
     if (
-      storage.getItem(key) === null &&
-      storage.length >= MAX_STORED_DRAFTS_TOTAL
+      storage.length >= MAX_STORED_DRAFTS_TOTAL &&
+      storage.getItem(key) === null
     ) {
       const others = entries(storage, roomComposerDraftPrefix, key);
-      const excess = others.length - MAX_STORED_DRAFTS_TOTAL + 1;
-      for (let i = 0; i < excess; i++) remove(storage, others[i]!.key);
+      for (let i = 0; i < others.length - MAX_STORED_DRAFTS_TOTAL + 1; i++) {
+        if (remove(storage, others[i]!.k)) evicted = true;
+      }
     }
   } catch {
     // Some browsers allow writes but not enumeration.
   }
-  function tryWrite() {
+  const tryWrite = (): PersistRoomDraftCode => {
     try {
       storage.setItem(key, value);
-      return true;
+      return evicted ? PERSIST_OK_EVICTED : PERSIST_OK;
     } catch (error) {
-      if (!isQuotaError(error)) throw error;
-      return false;
+      return isQuotaExceededError(error) ? PERSIST_QUOTA : PERSIST_UNAVAILABLE;
     }
-  }
-  if (tryWrite()) return true;
-  for (const entry of entries(storage, roomComposerHistoryPrefix, key)) {
-    if (remove(storage, entry.key) && tryWrite()) return true;
+  };
+  let status = tryWrite();
+  if (status !== PERSIST_QUOTA) return status;
+  for (const e of entries(storage, roomComposerHistoryPrefix, key)) {
+    if (remove(storage, e.k) && (status = tryWrite()) !== PERSIST_QUOTA)
+      return status;
   }
   const drafts = entries(storage, roomComposerDraftPrefix, key);
   const now = Date.now();
-  const stale = drafts.some(
-    (entry) =>
-      entry.corrupted ||
-      (entry.savedAt !== undefined &&
-        now - entry.savedAt > QUOTA_EVICT_STALE_AGE_MS),
-  );
   if (
-    stale ||
     drafts.length > QUOTA_EVICT_MIN_ENTRIES ||
-    drafts.reduce((sum, entry) => sum + entry.size, 0) >=
-      QUOTA_EVICT_COMBINED_CHARS
+    drafts.some(
+      (e) => e.c || (e.t !== undefined && now - e.t > QUOTA_EVICT_STALE_AGE_MS),
+    ) ||
+    drafts.reduce((sum, e) => sum + e.s, 0) >= QUOTA_EVICT_COMBINED_CHARS
   ) {
-    for (const entry of drafts) {
-      if (remove(storage, entry.key) && tryWrite()) return true;
+    for (const e of drafts) {
+      if (!remove(storage, e.k)) continue;
+      evicted = true;
+      if ((status = tryWrite()) !== PERSIST_QUOTA) return status;
     }
   }
-  return false;
+  return PERSIST_QUOTA;
 }
