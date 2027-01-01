@@ -2,7 +2,10 @@
 
 package provider
 
-import "time"
+import (
+	"reflect"
+	"time"
+)
 
 func (h *accountCacheTraceHarness) OpStart(key string) {
 	h.t.Helper()
@@ -440,13 +443,21 @@ func (h *accountCacheTraceHarness) CompleteRefreshLive(readingValid, clearLimit 
 
 func (h *accountCacheTraceHarness) LkgSaveReady(acct, exec string) {
 	h.t.Helper()
+	if h.pendingLkg != nil {
+		h.t.Fatalf("LkgSaveReady called while ApplyFallback holds c.mu (pendingLkg != nil)")
+	}
+	modelID := formalLkgModelID(acct, exec)
 	diag := RuntimeDiagnostic{
 		Type:           "antigravity",
 		Status:         "ready",
 		ExecutablePath: h.execPath(exec),
 		Version:        formalLKGVersion,
 		AccountKeyHash: formalAcctHash(acct),
-		Models:         []RuntimeModel{{ID: "gemini-3-pro", Label: "Gemini 3 Pro"}},
+		Models: []RuntimeModel{{
+			ID:                     modelID,
+			Label:                  modelID,
+			AllowedReasoningEffort: []string{"low", "high"},
+		}},
 	}
 	saved := h.lkg.SaveFromDiagnostic(diag)
 	after := h.captureLKGSnap()
@@ -461,7 +472,7 @@ func (h *accountCacheTraceHarness) LkgSaveRejected(kind string) {
 		ExecutablePath: h.execE1,
 		Version:        formalLKGVersion,
 		AccountKeyHash: formalAcctHashA1,
-		Models:         []RuntimeModel{{ID: "gemini-3-pro", Label: "Gemini 3 Pro"}},
+		Models:         []RuntimeModel{{ID: formalLkgModelID("a1", "e1"), Label: formalLkgModelID("a1", "e1")}},
 	}
 	switch kind {
 	case "degraded":
@@ -484,12 +495,18 @@ func (h *accountCacheTraceHarness) LkgSaveRejected(kind string) {
 
 func (h *accountCacheTraceHarness) LkgExpire() {
 	h.t.Helper()
+	if h.pendingLkg != nil {
+		h.t.Fatalf("LkgExpire called while ApplyFallback holds c.mu (pendingLkg != nil)")
+	}
 	h.clock.Advance(DefaultRuntimeCatalogLKGTTL + time.Hour)
 	h.recordNeutralStep("LkgExpire", nil)
 }
 
 func (h *accountCacheTraceHarness) LkgInvalidate(viaAuthRequired bool) {
 	h.t.Helper()
+	if h.pendingLkg != nil {
+		h.t.Fatalf("LkgInvalidate called while ApplyFallback holds c.mu (pendingLkg != nil)")
+	}
 	if viaAuthRequired {
 		_, used := h.lkg.ApplyFallback(RuntimeDiagnostic{
 			Type:           "antigravity",
@@ -507,9 +524,11 @@ func (h *accountCacheTraceHarness) LkgInvalidate(viaAuthRequired bool) {
 	h.recordLkgInvalidate(after)
 }
 
-// LkgLookupBegin drives real lock-held AntigravityLKGCache.Lookup (step 1 of
-// ApplyFallback at antigravity_lkg_cache.go:237) and holds the returned copy
-// while c.mu is released.
+// LkgLookupBegin drives real AntigravityLKGCache.ApplyFallback (step 1:
+// acquires c.mu, executes lookupLocked, and builds the fallback diagnostic).
+// On hit, ApplyFallback stays paused inside testAfterLookupLockedHook while
+// still holding c.mu until LkgApplyFallbackComplete releases it; on miss,
+// lookupLocked purges conflicts or expiry and releases c.mu immediately.
 func (h *accountCacheTraceHarness) LkgLookupBegin(queryAcct, queryExec string) {
 	h.t.Helper()
 	if h.pendingLkg != nil {
@@ -518,49 +537,81 @@ func (h *accountCacheTraceHarness) LkgLookupBegin(queryAcct, queryExec string) {
 	queryAcctHash := formalAcctHash(queryAcct)
 	queryExecPath := h.execPath(queryExec)
 	before := h.captureLKGSnap()
-	entry, ok := h.lkg.Lookup("antigravity", queryExecPath, formalLKGVersion, queryAcctHash)
-	if ok {
-		h.pendingLkg = &formalPendingLkgLookup{entry: entry}
+
+	enteredCh := make(chan formalPendingLkgHookSnap, 1)
+	releaseCh := make(chan struct{})
+	doneCh := make(chan formalPendingLkgResult, 1)
+	h.lkg.setTestAfterLookupLockedHook(func(fallback RuntimeDiagnostic, lookupEntry, liveEntry RuntimeCatalogLKGEntry) {
+		enteredCh <- formalPendingLkgHookSnap{
+			builtFallback: fallback,
+			lookupEntry:   cloneRuntimeCatalogLKGEntry(lookupEntry),
+			liveMemEntry:  cloneRuntimeCatalogLKGEntry(liveEntry),
+		}
+		<-releaseCh
+	})
+
+	diag := RuntimeDiagnostic{
+		Type:              "antigravity",
+		Status:            "error",
+		ExecutablePath:    queryExecPath,
+		Version:           formalLKGVersion,
+		authProbeTimedOut: true,
+		Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
 	}
-	after := h.captureLKGSnap()
+	go func() {
+		fb, used := h.lkg.ApplyFallback(diag, queryAcctHash)
+		doneCh <- formalPendingLkgResult{fb: fb, used: used}
+	}()
+
 	args := map[string]any{"queryAcct": queryAcct, "queryExec": queryExec}
-	h.recordLkgLookupBegin(args, queryAcctHash, queryExecPath, entry, ok, before, after)
+	select {
+	case snap := <-enteredCh:
+		if h.lkg.mu.TryLock() {
+			h.lkg.mu.Unlock()
+			h.t.Fatalf("LkgLookupBegin observed c.mu unlocked while paused after buildAntigravityLKGFallbackDiagnostic")
+		}
+		h.pendingLkg = &formalPendingLkgLookup{
+			builtFallback: snap.builtFallback,
+			lookupEntry:   snap.lookupEntry,
+			liveMemEntry:  snap.liveMemEntry,
+			releaseCh:     releaseCh,
+			doneCh:        doneCh,
+		}
+		after := h.captureLKGSnap()
+		h.recordLkgLookupBegin(args, queryAcctHash, queryExecPath, snap.builtFallback, snap.lookupEntry, true, before, after)
+	case res := <-doneCh:
+		h.lkg.setTestAfterLookupLockedHook(nil)
+		if res.used {
+			h.t.Fatalf("LkgLookupBegin received ApplyFallback used=true without hitting locked hook")
+		}
+		after := h.captureLKGSnap()
+		h.recordLkgLookupBegin(args, queryAcctHash, queryExecPath, RuntimeDiagnostic{}, RuntimeCatalogLKGEntry{}, false, before, after)
+	}
 }
 
-// LkgApplyFallbackComplete models step 2 of ApplyFallback (lines 241-256) after
-// c.mu was released, observing live LKG state to distinguish served_current
-// from served_post_invalidation.
+// LkgApplyFallbackComplete unblocks the live ApplyFallback goroutine so it
+// releases c.mu and returns the stale-ready fallback diagnostic constructed
+// under c.mu.
 func (h *accountCacheTraceHarness) LkgApplyFallbackComplete() {
 	h.t.Helper()
 	if h.pendingLkg == nil {
 		h.t.Fatalf("LkgApplyFallbackComplete called with nil pendingLkg")
 	}
-	copied := h.pendingLkg.entry
+	pending := h.pendingLkg
 	h.pendingLkg = nil
+	close(pending.releaseCh)
+	res := <-pending.doneCh
+	h.lkg.setTestAfterLookupLockedHook(nil)
 
 	after := h.captureLKGSnap()
-	stillCurrent := after.hasMem && !after.memExpired &&
-		after.mem.Key.AccountKeyHash == copied.Key.AccountKeyHash &&
-		after.mem.Key.CanonicalExecutable == copied.Key.CanonicalExecutable
-
-	var fb RuntimeDiagnostic
-	var used bool
-	if stillCurrent {
-		diag := RuntimeDiagnostic{
-			Type:              "antigravity",
-			Status:            "error",
-			ExecutablePath:    copied.Key.CanonicalExecutable,
-			Version:           formalLKGVersion,
-			authProbeTimedOut: true,
-			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
-		}
-		fb, used = h.lkg.ApplyFallback(diag, copied.Key.AccountKeyHash)
-	}
-	h.recordLkgApplyFallbackComplete(copied, fb, used, stillCurrent, after)
+	h.recordLkgApplyFallbackComplete(pending.builtFallback, pending.lookupEntry, res.fb, res.used, after)
 }
 
 func (h *accountCacheTraceHarness) LkgRestartReload() {
 	h.t.Helper()
+	if h.pendingLkg != nil {
+		h.t.Fatalf("LkgRestartReload called while ApplyFallback holds c.mu (pendingLkg != nil)")
+	}
 	h.lkg = NewAntigravityLKGCacheWithClock(h.stateDir, DefaultRuntimeCatalogLKGTTL, h.clock.Now)
 	after := h.captureLKGSnap()
 	h.recordLkgRestartReload(after)
@@ -850,13 +901,17 @@ func (h *accountCacheTraceHarness) recordLkgSaveReady(args map[string]any, diag 
 	if !saved || !after.hasMem || !after.hasDisk {
 		h.t.Fatalf("LkgSaveReady expected saved=true with mem+disk entry, got saved=%v hasMem=%v hasDisk=%v", saved, after.hasMem, after.hasDisk)
 	}
-	if after.mem.Key != after.disk.Key || after.mem.Key.AccountKeyHash != diag.AccountKeyHash || after.mem.Key.CanonicalExecutable != diag.ExecutablePath {
+	if !lkgEntryEqual(after.mem, after.disk) || after.mem.Key.AccountKeyHash != diag.AccountKeyHash || after.mem.Key.CanonicalExecutable != diag.ExecutablePath {
 		h.t.Fatalf("LkgSaveReady mem/disk mismatch: mem=%+v disk=%+v diag=%+v", after.mem.Key, after.disk.Key, diag)
 	}
 	qAcct := decodeFormalDiscHash(diag.AccountKeyHash)
 	qExec := h.decodeExec(diag.ExecutablePath)
 	sAcct := decodeFormalDiscHash(after.mem.Key.AccountKeyHash)
 	sExec := h.decodeExec(after.mem.Key.CanonicalExecutable)
+	wantModel := formalLkgModelID(sAcct, sExec)
+	if len(after.mem.Models) != 1 || after.mem.Models[0].ID != wantModel {
+		h.t.Fatalf("LkgSaveReady persisted models=%+v want model=%q", after.mem.Models, wantModel)
+	}
 	h.emitStep("LkgSaveReady", args, "lkg", "saved", "none", qAcct, sAcct, "none", "none", qExec, sExec, "none")
 }
 
@@ -879,6 +934,7 @@ func (h *accountCacheTraceHarness) recordLkgInvalidate(after lkgLiveSnap) {
 func (h *accountCacheTraceHarness) recordLkgLookupBegin(
 	args map[string]any,
 	queryAcctHash, queryExecPath string,
+	builtFallback RuntimeDiagnostic,
 	entry RuntimeCatalogLKGEntry,
 	ok bool,
 	before, after lkgLiveSnap,
@@ -887,11 +943,21 @@ func (h *accountCacheTraceHarness) recordLkgLookupBegin(
 	qAcct := decodeFormalDiscHash(queryAcctHash)
 	qExec := h.decodeExec(queryExecPath)
 	if ok {
-		if !after.hasMem || entry.Key != after.mem.Key {
-			h.t.Fatalf("LkgLookupBegin ok=true returned key %+v mismatches live mem %+v", entry.Key, after.mem.Key)
+		if !after.hasMem || !lkgEntryEqual(entry, after.mem) {
+			h.t.Fatalf("LkgLookupBegin ok=true returned entry %+v mismatches independent live mem %+v", entry, after.mem)
 		}
-		sAcct := decodeFormalDiscHash(entry.Key.AccountKeyHash)
-		sExec := h.decodeExec(entry.Key.CanonicalExecutable)
+		if builtFallback.Status != "ready" || builtFallback.AccountKeyHash != after.mem.Key.AccountKeyHash ||
+			!builtFallback.AccountObservationCached || !builtFallback.authProbeDegraded ||
+			builtFallback.Error == nil || builtFallback.Error.Code != RuntimeErrorCodeCatalogStale ||
+			!reflect.DeepEqual(builtFallback.Models, after.mem.Models) {
+			h.t.Fatalf("LkgLookupBegin hook observed unbuilt or mismatched fallback under c.mu: %+v vs mem %+v", builtFallback, after.mem)
+		}
+		sAcct := decodeFormalDiscHash(builtFallback.AccountKeyHash)
+		sExec := h.decodeExec(builtFallback.ExecutablePath)
+		wantModel := formalLkgModelID(sAcct, sExec)
+		if len(builtFallback.Models) != 1 || builtFallback.Models[0].ID != wantModel {
+			h.t.Fatalf("LkgLookupBegin ok=true built fallback models=%+v want model=%q", builtFallback.Models, wantModel)
+		}
 		h.emitStep("LkgLookupBegin", args, "lkg", "hit", "none", qAcct, sAcct, "none", "none", qExec, sExec, "none")
 		return
 	}
@@ -908,27 +974,32 @@ func (h *accountCacheTraceHarness) recordLkgLookupBegin(
 }
 
 func (h *accountCacheTraceHarness) recordLkgApplyFallbackComplete(
+	builtFallback RuntimeDiagnostic,
 	copied RuntimeCatalogLKGEntry,
 	fb RuntimeDiagnostic,
-	used, stillCurrent bool,
+	used bool,
 	after lkgLiveSnap,
 ) {
 	h.t.Helper()
-	servedAcct := decodeFormalDiscHash(copied.Key.AccountKeyHash)
-	servedExec := h.decodeExec(copied.Key.CanonicalExecutable)
-	result := "served_post_invalidation"
-	if stillCurrent {
-		if !used || fb.Status != "ready" || fb.AccountKeyHash != copied.Key.AccountKeyHash ||
-			fb.Error == nil || fb.Error.Code != RuntimeErrorCodeCatalogStale {
-			h.t.Fatalf("ApplyFallback live cross-check mismatch: used=%v fb=%+v", used, fb)
-		}
-		servedAcct = decodeFormalDiscHash(fb.AccountKeyHash)
-		servedExec = h.decodeExec(fb.ExecutablePath)
-		result = "served_current"
-	} else if after.hasMem && !after.memExpired && after.mem.Key == copied.Key {
-		h.t.Fatalf("LkgApplyFallbackComplete marked post-invalidation while live LKG still matches")
+	if !used || fb.Status != "ready" || fb.AccountKeyHash != copied.Key.AccountKeyHash ||
+		!fb.AccountObservationCached || !fb.authProbeDegraded ||
+		fb.Error == nil || fb.Error.Code != RuntimeErrorCodeCatalogStale ||
+		!reflect.DeepEqual(fb, builtFallback) {
+		h.t.Fatalf("ApplyFallback live cross-check mismatch: used=%v fb=%+v built=%+v", used, fb, builtFallback)
 	}
-	h.emitStep("LkgApplyFallbackComplete", nil, "lkg", result, "none", servedAcct, servedAcct, "none", "none", servedExec, servedExec, "none")
+	if !after.hasMem || after.memExpired || !lkgEntryEqual(after.mem, copied) {
+		h.t.Fatalf("LkgApplyFallbackComplete expected live matching LKG entry %+v, got hasMem=%v expired=%v entry=%+v",
+			copied, after.hasMem, after.memExpired, after.mem)
+	}
+	servedAcct := decodeFormalDiscHash(fb.AccountKeyHash)
+	servedExec := h.decodeExec(fb.ExecutablePath)
+	wantModel := formalLkgModelID(servedAcct, servedExec)
+	if !reflect.DeepEqual(fb.Models, copied.Models) || !reflect.DeepEqual(fb.Models, after.mem.Models) ||
+		len(fb.Models) != 1 || fb.Models[0].ID != wantModel {
+		h.t.Fatalf("LkgApplyFallbackComplete served models=%+v mismatch copied=%+v live=%+v want=%q",
+			fb.Models, copied.Models, after.mem.Models, wantModel)
+	}
+	h.emitStep("LkgApplyFallbackComplete", nil, "lkg", "served_current", "none", servedAcct, servedAcct, "none", "none", servedExec, servedExec, "none")
 }
 
 func (h *accountCacheTraceHarness) recordLkgRestartReload(after lkgLiveSnap) {
@@ -939,11 +1010,15 @@ func (h *accountCacheTraceHarness) recordLkgRestartReload(after lkgLiveSnap) {
 	}
 	sAcct, sExec := "none", "none"
 	if after.hasMem {
-		if after.mem.Key != after.disk.Key {
-			h.t.Fatalf("LkgRestartReload mem key %+v mismatches disk key %+v", after.mem.Key, after.disk.Key)
+		if !lkgEntryEqual(after.mem, after.disk) {
+			h.t.Fatalf("LkgRestartReload mem entry %+v mismatches disk entry %+v", after.mem, after.disk)
 		}
 		sAcct = decodeFormalDiscHash(after.mem.Key.AccountKeyHash)
 		sExec = h.decodeExec(after.mem.Key.CanonicalExecutable)
+		wantModel := formalLkgModelID(sAcct, sExec)
+		if len(after.mem.Models) != 1 || after.mem.Models[0].ID != wantModel {
+			h.t.Fatalf("LkgRestartReload reloaded models=%+v want=%q", after.mem.Models, wantModel)
+		}
 	}
 	h.emitStep("LkgRestartReload", nil, "lkg", "reloaded", "none", "none", sAcct, "none", "none", "none", sExec, "none")
 }

@@ -53,10 +53,29 @@ type formalPendingRefresh struct {
 	closure func(AntigravityStatusSnapshot)
 }
 
-// formalPendingLkgLookup holds the real RuntimeCatalogLKGEntry returned by
-// AntigravityLKGCache.Lookup after c.mu is released in ApplyFallback.
+type formalPendingLkgResult struct {
+	fb   RuntimeDiagnostic
+	used bool
+}
+
+type formalPendingLkgHookSnap struct {
+	builtFallback RuntimeDiagnostic
+	lookupEntry   RuntimeCatalogLKGEntry
+	liveMemEntry  RuntimeCatalogLKGEntry
+}
+
+// formalPendingLkgLookup holds a live AntigravityLKGCache.ApplyFallback call
+// paused inside testAfterLookupLockedHook while c.mu is still held right after
+// buildAntigravityLKGFallbackDiagnostic has constructed the fallback diagnostic
+// and before c.mu.Unlock(). builtFallback is the constructed diagnostic about
+// to be returned; lookupEntry is the copy returned by lookupLocked; liveMemEntry
+// is an independent clone read directly from c.entries under c.mu.
 type formalPendingLkgLookup struct {
-	entry RuntimeCatalogLKGEntry
+	builtFallback RuntimeDiagnostic
+	lookupEntry   RuntimeCatalogLKGEntry
+	liveMemEntry  RuntimeCatalogLKGEntry
+	releaseCh     chan struct{}
+	doneCh        <-chan formalPendingLkgResult
 }
 
 // trackerEntrySnap is a point-in-time read of one live quotaCooldownEntry under
@@ -125,9 +144,6 @@ func newAccountCacheTraceHarness(t *testing.T) *accountCacheTraceHarness {
 	execE2 := filepath.Clean(filepath.Join(stateDir, "bin-e2", "agy"))
 
 	tracker := NewQuotaCooldownTracker(clock.Now)
-	t.Cleanup(func() {
-		tracker.Close()
-	})
 	lkg := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, clock.Now)
 
 	h := &accountCacheTraceHarness{
@@ -143,6 +159,15 @@ func newAccountCacheTraceHarness(t *testing.T) *accountCacheTraceHarness {
 		keyToScope: make(map[string]string, 5),
 		scopeToKey: make(map[string]string, 5),
 	}
+	t.Cleanup(func() {
+		if h.pendingLkg != nil {
+			close(h.pendingLkg.releaseCh)
+			<-h.pendingLkg.doneCh
+			h.pendingLkg = nil
+		}
+		h.lkg.setTestAfterLookupLockedHook(nil)
+		tracker.Close()
+	})
 
 	legacySpec := OperationSpec{Provider: "antigravity", Model: "gemini-3-pro"}
 	loginSpec := OperationSpec{
@@ -466,11 +491,22 @@ func (h *accountCacheTraceHarness) captureTrackerSnap() trackerLiveSnap {
 	return snap
 }
 
+func formalLkgModelID(acct, exec string) string {
+	return fmt.Sprintf("gemini-3-pro-%s-%s", acct, exec)
+}
+
 func (h *accountCacheTraceHarness) captureLKGSnap() lkgLiveSnap {
 	h.t.Helper()
 	now := h.clock.Now().UTC()
 	var snap lkgLiveSnap
-	if entry, ok := h.lkg.Snapshot("antigravity"); ok && len(entry.Models) > 0 {
+	if h.pendingLkg != nil {
+		// ApplyFallback currently holds h.lkg.mu; liveMemEntry was cloned
+		// directly from c.entries under c.mu independently of lookupLocked's
+		// returned copy so paused-memory cross-checks are non-circular.
+		snap.mem = cloneRuntimeCatalogLKGEntry(h.pendingLkg.liveMemEntry)
+		snap.hasMem = len(snap.mem.Models) > 0
+		snap.memExpired = snap.hasMem && !snap.mem.ExpiresAt.IsZero() && now.After(snap.mem.ExpiresAt)
+	} else if entry, ok := h.lkg.Snapshot("antigravity"); ok && len(entry.Models) > 0 {
 		snap.mem = entry
 		snap.hasMem = true
 		snap.memExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
@@ -628,8 +664,8 @@ func (h *accountCacheTraceHarness) emitStep(
 	}
 	lkgFbAcct, lkgFbExec := "none", "none"
 	if h.pendingLkg != nil {
-		lkgFbAcct = decodeFormalDiscHash(h.pendingLkg.entry.Key.AccountKeyHash)
-		lkgFbExec = h.decodeExec(h.pendingLkg.entry.Key.CanonicalExecutable)
+		lkgFbAcct = decodeFormalDiscHash(h.pendingLkg.builtFallback.AccountKeyHash)
+		lkgFbExec = h.decodeExec(h.pendingLkg.builtFallback.ExecutablePath)
 	}
 
 	opActive := h.inFlight != nil

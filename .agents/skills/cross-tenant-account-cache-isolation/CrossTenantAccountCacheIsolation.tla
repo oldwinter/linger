@@ -63,7 +63,8 @@ lkgFbVars == <<lkgFbAcct, lkgFbExec>>
 CoreView == <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgVars, lkgFbVars, opCount>>
 witnessVars == <<lastSurface, lastActionResult, lastRefreshQuality, lastQueryAcct, lastServedAcct, lastQueryCred, lastQueryHome, lastQueryExec, lastServedExec, lastMutatedKey>>
 
-Idle == ~opActive /\ refreshMode = "none" /\ lkgFbAcct = "none"
+lkgLookupActive == lkgFbAcct /= "none"
+Idle == ~opActive /\ refreshMode = "none" /\ ~lkgLookupActive
 OtherAccount(a) == IF a = "a1" THEN "a2" ELSE "a1"
 
 KeyAuth(k) ==
@@ -729,10 +730,10 @@ CompleteRefreshLive ==
         \/ (entryReady /\ CompleteRefreshLiveWith(TRUE, FALSE))
         \/ (entryReady /\ CompleteRefreshLiveWith(FALSE, TRUE))
 
-(* ---- 6. AntigravityLKGCache Memory, Disk, & Two-Step Lookup/ApplyFallback Isolation ---- *)
+(* ---- 6. AntigravityLKGCache Memory, Disk, & Atomic c.mu Lookup/ApplyFallback Isolation ---- *)
 
 LkgSaveReadyFor(acct, exec) ==
-  /\ opCount < MaxOps /\ acct \in Accounts /\ exec \in Execs
+  /\ opCount < MaxOps /\ ~lkgLookupActive /\ acct \in Accounts /\ exec \in Execs
   /\ lkgMemAcct' = acct /\ lkgMemExec' = exec /\ lkgMemExpired' = FALSE
   /\ lkgDiskAcct' = acct /\ lkgDiskExec' = exec /\ lkgDiskExpired' = FALSE
   /\ opCount' = opCount + 1
@@ -753,8 +754,12 @@ LkgSaveRejected ==
   /\ opCount < MaxOps /\ (lkgMemAcct /= "none" \/ opCount = 0)
   /\ LkgSaveRejectedFor
 
+(* Models the sampled-clock TTL boundary outside ApplyFallback's lookupLocked linearization
+   point: lookupLocked samples c.now() once under c.mu (antigravity_lkg_cache.go:184-189), so
+   wall-clock expiry after lookupLocked returns is not observed by the in-flight fallback
+   and is observed only by subsequent lookups or daemon restart reload. *)
 LkgExpire ==
-  /\ opCount < MaxOps
+  /\ opCount < MaxOps /\ ~lkgLookupActive
   /\ (lkgMemAcct /= "none" /\ ~lkgMemExpired) \/ (lkgDiskAcct /= "none" /\ ~lkgDiskExpired)
   /\ lkgMemExpired' = (lkgMemAcct /= "none")
   /\ lkgDiskExpired' = (lkgDiskAcct /= "none")
@@ -764,18 +769,19 @@ LkgExpire ==
                  lkgMemAcct, lkgMemExec, lkgDiskAcct, lkgDiskExec, lkgFbVars>>
 
 LkgInvalidate ==
-  /\ opCount < MaxOps /\ (lkgMemAcct /= "none" \/ lkgDiskAcct /= "none")
+  /\ opCount < MaxOps /\ ~lkgLookupActive /\ (lkgMemAcct /= "none" \/ lkgDiskAcct /= "none")
   /\ lkgMemAcct' = "none" /\ lkgMemExec' = "none" /\ lkgMemExpired' = FALSE
   /\ lkgDiskAcct' = "none" /\ lkgDiskExec' = "none" /\ lkgDiskExpired' = FALSE
   /\ opCount' = opCount + 1
   /\ SetWitness("lkg", "cleared", "none", "none", "none", "none", "none", "none")
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgFbVars>>
 
-(* Step 1 of ApplyFallback: lock-held Lookup (antigravity_lkg_cache.go:145-185,237).
-   Releases c.mu after copying the matched entry into lkgFbVars; any conflict or expiry
-   immediately purges BOTH memory and disk under c.mu. *)
+(* Step 1 of ApplyFallback: acquires c.mu and executes lookupLocked (antigravity_lkg_cache.go:156-191,260-272).
+   On hit, retains c.mu (lkgLookupActive) until LkgApplyFallbackComplete returns,
+   mutually excluding concurrent LkgInvalidate, LkgSaveReady, and LkgLookupBegin; any
+   conflict or expiry immediately purges BOTH memory and disk and releases c.mu. *)
 LkgLookupBeginFor(queryAcct, queryExec) ==
-  /\ opCount < MaxOps /\ lkgFbAcct = "none" /\ queryAcct \in Accounts /\ queryExec \in Execs
+  /\ opCount < MaxOps /\ ~lkgLookupActive /\ queryAcct \in Accounts /\ queryExec \in Execs
   /\ IF lkgMemAcct = "none" THEN
        /\ UNCHANGED <<lkgVars, lkgFbVars>>
        /\ SetWitness("lkg", "miss", "none", queryAcct, "none", queryExec, "none", "none")
@@ -792,16 +798,19 @@ LkgLookupBeginFor(queryAcct, queryExec) ==
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars>>
 
 LkgLookupBegin ==
-  /\ opCount < MaxOps /\ lkgFbAcct = "none"
+  /\ opCount < MaxOps /\ ~lkgLookupActive
   /\ \E queryAcct \in Accounts, queryExec \in Execs :
        (lkgMemAcct /= "none" \/ (queryAcct = "a1" /\ queryExec = "e1"))
        /\ LkgLookupBeginFor(queryAcct, queryExec)
 
-(* Step 2 of ApplyFallback: lock-released completion (antigravity_lkg_cache.go:241-256).
-   Honestly models the post-Lookup window where an intervening Invalidate/Save/Expire can occur
-   before the already-copied entry is returned to the in-flight caller. *)
+(* Step 2 of ApplyFallback: finishes buildAntigravityLKGFallbackDiagnostic under c.mu and
+   releases c.mu (antigravity_lkg_cache.go:260-295). Because c.mu excludes concurrent
+   LkgInvalidate and LkgSaveReady (while LkgExpire models sampled-once lookup clock
+   linearization and LkgRestartReload models quiescent LKG-only reconstruction),
+   served_post_invalidation is provably unreachable and forbidden by
+   NoCrossAccountCacheLeakage. *)
 LkgApplyFallbackComplete ==
-  /\ lkgFbAcct /= "none"
+  /\ lkgLookupActive
   /\ LET res ==
        IF lkgMemAcct = lkgFbAcct /\ lkgMemExec = lkgFbExec /\ ~lkgMemExpired
        THEN "served_current"
@@ -810,8 +819,11 @@ LkgApplyFallbackComplete ==
   /\ lkgFbAcct' = "none" /\ lkgFbExec' = "none"
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgVars, opCount>>
 
+(* Models quiescent LKG-only reconstruction via NewAntigravityLKGCacheWithClock -> loadFromDisk
+   (antigravity_lkg_cache.go:80-99,345-374) while leaving cooldown/op/refresh state untouched,
+   not a concurrent constructor racing under c.mu. *)
 LkgRestartReloadFor ==
-  /\ opCount < MaxOps
+  /\ opCount < MaxOps /\ ~lkgLookupActive
   /\ IF lkgDiskAcct /= "none" /\ ~lkgDiskExpired THEN
        /\ lkgMemAcct' = lkgDiskAcct /\ lkgMemExec' = lkgDiskExec /\ lkgMemExpired' = FALSE
      ELSE
@@ -851,17 +863,25 @@ LkgMemoryDiskCoherence ==
        (lkgDiskAcct = lkgMemAcct /\ lkgDiskExec = lkgMemExec /\ lkgDiskExpired = lkgMemExpired)
   /\ (lkgMemAcct = "none") =>
        (lkgDiskAcct = "none" \/ lkgDiskExpired)
+  /\ lkgLookupActive =>
+       (lkgMemAcct = lkgFbAcct /\ lkgMemExec = lkgFbExec /\ ~lkgMemExpired)
 
 NoCrossAccountCacheLeakageStep ==
+  /\ (lkgLookupActive /\ lastSurface' = "lkg") =>
+       lastActionResult' \in {"ignored", "served_current"}
+  /\ lkgLookupActive =>
+       /\ UNCHANGED lkgVars
+       /\ ~lkgMemExpired' /\ ~lkgDiskExpired'
   /\ (lastSurface' = "lkg" /\ lastActionResult' = "hit") =>
        /\ lkgMemAcct /= "none" /\ ~lkgMemExpired
        /\ lastServedAcct' = lastQueryAcct' /\ lastServedAcct' = lkgMemAcct
        /\ lastServedExec' = lastQueryExec' /\ lastServedExec' = lkgMemExec
        /\ lkgFbAcct' = lkgMemAcct /\ lkgFbExec' = lkgMemExec
   /\ (lastSurface' = "lkg" /\ lastActionResult' \in {"served_current", "served_post_invalidation"}) =>
-       /\ lkgFbAcct /= "none" /\ lkgFbAcct' = "none"
+       /\ lastActionResult' = "served_current"
+       /\ lkgLookupActive /\ ~lkgLookupActive'
        /\ lastServedAcct' = lkgFbAcct /\ lastServedExec' = lkgFbExec
-       /\ (lastActionResult' = "served_current" => (lkgMemAcct = lkgFbAcct /\ lkgMemExec = lkgFbExec /\ ~lkgMemExpired))
+       /\ lkgMemAcct = lkgFbAcct /\ lkgMemExec = lkgFbExec /\ ~lkgMemExpired
   /\ (lastSurface' = "lkg" /\ lastActionResult' = "miss" /\ lkgMemAcct /= "none") =>
        (lkgMemAcct' = "none" /\ lkgDiskAcct' = "none")
   /\ (lastSurface' = "lkg" /\ lastActionResult' = "cleared") =>
