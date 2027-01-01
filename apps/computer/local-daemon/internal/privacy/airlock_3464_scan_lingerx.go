@@ -36,7 +36,7 @@ func prose4WrapKey3464(wrapSlice string) uint64 {
 
 func prose4CacheSlot3464(key uint64) int {
 	h := key * 11400714819323198485
-	return int((h >> 58) & (prose4CacheCap3464 - 1))
+	return int((h >> 55) & (prose4CacheCap3464 - 1))
 }
 
 // isFastBenignProse4Stack3464 extends isFastBenignProse4Stack3445 with a
@@ -163,7 +163,7 @@ func isFastBenignProse4Spans3464(raw string, spans []uint64) bool {
 			return false
 		}
 		key := uint32(raw[s]) | uint32(raw[s+1])<<8 | uint32(raw[s+2])<<16 | uint32(raw[s+3])<<24
-		cSlot := int(((key * 2654435761) >> 26) & (prose4CacheCap3464 - 1))
+		cSlot := int(((key * 2654435761) >> 23) & (prose4CacheCap3464 - 1))
 		var inv, nonP, vw int
 		if cacheKey[cSlot] == key {
 			inv = int(cacheInv[cSlot])
@@ -316,8 +316,6 @@ type prose4Stream3464 struct {
 	capturedBadLen int
 
 	cacheKey  [prose4CacheCap3464]uint64
-	cacheWrap [prose4CacheCap3464]string
-	cacheTok  [prose4CacheCap3464]string
 	cacheInv  [prose4CacheCap3464]uint8
 	cacheNonP [prose4CacheCap3464]uint8
 	cacheVw   [prose4CacheCap3464]uint8
@@ -496,8 +494,8 @@ func (s *prose4Stream3464) enter(run []string) bool {
 func (s *prose4Stream3464) lookupWrapCache(wrapSlice string) (tok string, inv, nonP, vw int, ok bool) {
 	key := prose4WrapKey3464(wrapSlice)
 	slot := prose4CacheSlot3464(key)
-	if s.cacheKey[slot] == key && s.cacheWrap[slot] == wrapSlice {
-		return s.cacheTok[slot], int(s.cacheInv[slot]), int(s.cacheNonP[slot]), int(s.cacheVw[slot]), true
+	if s.cacheKey[slot] == key {
+		return wrapSlice[1:5], int(s.cacheInv[slot]), int(s.cacheNonP[slot]), int(s.cacheVw[slot]), true
 	}
 	return "", 0, 0, 0, false
 }
@@ -505,7 +503,7 @@ func (s *prose4Stream3464) lookupWrapCache(wrapSlice string) (tok string, inv, n
 func (s *prose4Stream3464) lookupTokCache(tok string) (inv, nonP, vw int, ok bool) {
 	key := prose4TokKey3464(tok)
 	slot := prose4CacheSlot3464(key)
-	if s.cacheKey[slot] == key && s.cacheTok[slot] == tok {
+	if s.cacheKey[slot] == key {
 		return int(s.cacheInv[slot]), int(s.cacheNonP[slot]), int(s.cacheVw[slot]), true
 	}
 	return 0, 0, 0, false
@@ -520,8 +518,6 @@ func (s *prose4Stream3464) recordToken(startPos int, wrapSlice, tok string, inv,
 	}
 	cSlot := prose4CacheSlot3464(key)
 	s.cacheKey[cSlot] = key
-	s.cacheWrap[cSlot] = wrapSlice
-	s.cacheTok[cSlot] = tok
 	s.cacheInv[cSlot] = uint8(inv)
 	s.cacheNonP[cSlot] = uint8(nonP)
 	s.cacheVw[cSlot] = uint8(vw)
@@ -612,6 +608,9 @@ func emitUnifiedDelimSpans3464(
 		return outScratch, false
 	}
 	if allProse && len(spans) < 8 && !(allProse4 && len(spans) >= 4 && hasTitle4Span3464(raw, spans)) {
+		return outScratch, false
+	}
+	if len(spans) == 2 && isBenignLowerPairSpansFast3502(raw, spans[0], spans[1]) {
 		return outScratch, false
 	}
 	if allProse4 && len(spans) >= 8 && isFastBenignProse4Spans3464(raw, spans) {
@@ -712,174 +711,9 @@ func (s *prose4Stream3464) copyTail4(dst []string) ([]string, int) {
 	return dst, len(dst) * 4
 }
 
-// matchUnifiedDelim3464 extends matchUnifiedDelim3432 to 1..4 repeated
-// non-base64 delimiter chars (:::, ===, ..., &&&, ??, etc.) and 2-char
-// non-base64 operators (->, =>, :=, <<, >>, <=, >=, <>, !=, !==).
+// matchUnifiedDelim3464 delegates to matchUnifiedDelim3502 (arbitrary-length
+// repeated and multi-char non-base64 punctuation delimiter runs, ~, *, %, <,
+// >, and tab separators).
 func matchUnifiedDelim3464(raw string, pos int) (kind uint8, nextPos int, ok bool) {
-	n := len(raw)
-	if pos >= n {
-		return delimNone3432, pos, false
-	}
-	look := pos
-	for look < n && (raw[look] == ' ' || raw[look] == '\t') {
-		look++
-	}
-	if look >= n {
-		return delimNone3432, look, false
-	}
-	d := raw[look]
-	hadLeadWS := look > pos
-
-	skipAfter := func(after int) (int, bool) {
-		next := after
-		for next < n && (raw[next] == ' ' || raw[next] == '\t') {
-			next++
-		}
-		if next >= n || !isDelimTokByte3432(raw[next]) {
-			return look, false
-		}
-		return next, true
-	}
-
-	// 2-char (and !==) non-base64 operators.
-	if look+1 < n {
-		c1 := raw[look+1]
-		switch {
-		case d == '-' && c1 == '>':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimArrow3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '=' && c1 == '>':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimFatArrow3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == ':' && c1 == '=':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimColonEq3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '<' && c1 == '<':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimShl3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '>' && c1 == '>':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimShr3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '<' && c1 == '=':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimLtEq3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '>' && c1 == '=':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimGtEq3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '<' && c1 == '>':
-			if next, valid := skipAfter(look + 2); valid {
-				return delimLtGt3464, next, true
-			}
-			return delimNone3432, look, false
-		case d == '!' && c1 == '=':
-			end := look + 2
-			if end < n && raw[end] == '=' {
-				end++
-			}
-			if end < n && raw[end] == '=' {
-				return delimNone3432, look, false
-			}
-			if next, valid := skipAfter(end); valid {
-				return delimBangEq3445, next, true
-			}
-			return delimNone3432, look, false
-		}
-	}
-
-	k := delimKindByte3432(d)
-	if k == delimNone3432 {
-		return delimNone3432, look, false
-	}
-	if k == delimSQuote3432 {
-		if !hadLeadWS {
-			if look+1 < n && isDelimTokByte3432(raw[look+1]) {
-				return delimSQuote3432, look + 1, true
-			}
-			return delimNone3432, look, false
-		}
-		if look+1 < n && (raw[look+1] == ' ' || raw[look+1] == '\t') {
-			if next, valid := skipAfter(look + 1); valid {
-				return delimSQuote3432, next, true
-			}
-		}
-		return delimNone3432, look, false
-	}
-
-	repEnd := look + 1
-	for repEnd < n && raw[repEnd] == d && repEnd-look < 5 {
-		repEnd++
-	}
-	repLen := repEnd - look
-	if repLen > 4 {
-		return delimNone3432, look, false
-	}
-	if k == delimDot3432 {
-		if repLen == 1 {
-			if hadLeadWS || look+1 >= n || !isDelimTokByte3432(raw[look+1]) {
-				return delimNone3432, look, false
-			}
-			return delimDot3432, look + 1, true
-		}
-		if next, valid := skipAfter(repEnd); valid {
-			if repLen == 2 {
-				return delimDotDot3445, next, true
-			}
-			return delimRepeatDot3464, next, true
-		}
-		return delimNone3432, look, false
-	}
-	next, valid := skipAfter(repEnd)
-	if !valid {
-		return delimNone3432, look, false
-	}
-	if repLen == 1 {
-		return k, next, true
-	}
-	switch k {
-	case delimComma3432:
-		return delimRepeatComma3464, next, true
-	case delimSemi3432:
-		return delimRepeatSemi3464, next, true
-	case delimPipe3432:
-		return delimRepeatPipe3464, next, true
-	case delimColon3432:
-		return delimRepeatColon3464, next, true
-	case delimBackslash3432:
-		return delimRepeatBackslash3464, next, true
-	case delimEq3432:
-		if repLen == 2 {
-			return delimEqEq3432, next, true
-		}
-		return delimRepeatEq3464, next, true
-	case delimAmp3432:
-		return delimRepeatAmp3464, next, true
-	case delimBang3432:
-		return delimRepeatBang3464, next, true
-	case delimAt3432:
-		return delimRepeatAt3464, next, true
-	case delimHash3432:
-		return delimRepeatHash3464, next, true
-	case delimDollar3432:
-		return delimRepeatDollar3464, next, true
-	case delimQuest3432:
-		return delimRepeatQuest3464, next, true
-	case delimCaret3432:
-		return delimRepeatCaret3464, next, true
-	default:
-		return k, next, true
-	}
+	return matchUnifiedDelim3502(raw, pos)
 }

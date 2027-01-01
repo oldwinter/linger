@@ -127,9 +127,12 @@ func isHighEntropyCandidate3187(input string, start, end int, minLen int, minEnt
 	if strings.Count(token, ".") >= 2 {
 		return false
 	}
+	if strings.IndexByte(token, '_') >= 0 && token[0] >= 'a' && token[0] <= 'z' && isSafeSnakeCaseCodeIdentifier3305(token) {
+		return false
+	}
 	if isUUIDShape(token) || isGitSHAShape(token) || isHexDigestToken(token) ||
 		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) ||
-		isSafeSnakeCaseCodeIdentifier3305(token) {
+		isSafeSnakeCaseCodeIdentifier3305(token) || isBenignDottedCodeIdent3502(token) {
 		return false
 	}
 	if isBenignURLOrPathComponent(input, start, end, token) {
@@ -214,49 +217,8 @@ func isKnownBenignFileExt(word string) bool {
 	}
 }
 
-func isBenignPathSegmentToken(seg string) bool {
-	return isBenignPathSegmentToken3386(seg)
-}
-
 func isBenignSlashPath(input string, start, end int, raw string) bool {
-	if strings.ContainsAny(raw, "+=") {
-		return false
-	}
-	wStart := start
-	for wStart > 0 && !isASCIIWhitespace(input[wStart-1]) {
-		wStart--
-	}
-	wEnd := end
-	for wEnd < len(input) && !isASCIIWhitespace(input[wEnd]) {
-		wEnd++
-	}
-	word := strings.Trim(input[wStart:wEnd], `"'<>()[],;`)
-	if word == "" {
-		return false
-	}
-	segs := strings.Split(strings.Trim(raw, "/"), "/")
-	if len(segs) < 2 {
-		return false
-	}
-	for _, seg := range segs {
-		if !isBenignPathSegmentToken(seg) {
-			return false
-		}
-	}
-	if strings.Contains(word, "://") {
-		if start >= 3 && input[start-3:start] == "://" && !strings.ContainsRune(segs[0], '.') {
-			return false
-		}
-		return true
-	}
-	if strings.HasPrefix(word, "/") || strings.HasPrefix(word, "./") ||
-		strings.HasPrefix(word, "../") || strings.HasPrefix(word, "~/") {
-		return true
-	}
-	if isKnownBenignFileExt(word) {
-		return true
-	}
-	return slashIdxHasDomainPrefix(word)
+	return isBenignSlashPath3502(input, start, end, raw)
 }
 
 func slashIdxHasDomainPrefix(word string) bool {
@@ -265,22 +227,7 @@ func slashIdxHasDomainPrefix(word string) bool {
 }
 
 func looksLikeBenignSlashToken(tok string) bool {
-	if isAllUpperMultiSegExplicitBinary3445(tok) {
-		return false
-	}
-	if isCanonicalCleanMediaType(tok) || isMediaTypeShape(tok) {
-		return true
-	}
-	parts := strings.Split(strings.Trim(tok, "/"), "/")
-	if len(parts) < 2 {
-		return false
-	}
-	for _, p := range parts {
-		if !isBenignPathSegmentToken(p) {
-			return false
-		}
-	}
-	return true
+	return looksLikeBenignSlashToken3502(tok)
 }
 
 func hasBinaryFileMagic(b []byte) bool {
@@ -404,7 +351,7 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	hasExplicitCtrl := hasExplicitControlHeavyBinary3265(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
 		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact) || isCamelCaseCodeIdentifier(compact))) ||
-		(!hasMagic && !hasExplicitCtrl && (isHyphenatedTitleCaseHeaderName3445(compact) || isBenignPlusGluedToken3445(compact))) ||
+		(!hasMagic && !hasExplicitCtrl && (isHyphenatedTitleCaseHeaderName3445(compact) || isBenignPlusGluedToken3445(compact) || isBenignLowerKebabBEMSlug3502(compact) || isBenignCLIFlagToken3366(compact))) ||
 		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}

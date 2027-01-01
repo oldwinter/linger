@@ -58,14 +58,8 @@ func matchWrapClose3432(s string, pos int, kind uint8) (size int, ok bool) {
 		return 0, false
 	}
 	switch kind {
-	case wrapParen3432:
-		return 1, s[pos] == ')'
-	case wrapBracket3432:
-		return 1, s[pos] == ']'
-	case wrapBrace3432:
-		return 1, s[pos] == '}'
-	case wrapAngle3432:
-		return 1, s[pos] == '>'
+	case wrapParen3432, wrapBracket3432, wrapBrace3432, wrapAngle3432:
+		return 1, isBracketClose3502(s[pos])
 	case wrapBacktick3432:
 		return 1, s[pos] == '`'
 	case wrapDQuote3432:

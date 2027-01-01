@@ -83,40 +83,7 @@ func simpleWrapClose3432(c byte) byte {
 }
 
 func delimKindByte3432(c byte) uint8 {
-	switch c {
-	case ',':
-		return delimComma3432
-	case ';':
-		return delimSemi3432
-	case '|':
-		return delimPipe3432
-	case '.':
-		return delimDot3432
-	case '\'':
-		return delimSQuote3432
-	case ':':
-		return delimColon3432
-	case '\\':
-		return delimBackslash3432
-	case '=':
-		return delimEq3432
-	case '&':
-		return delimAmp3432
-	case '!':
-		return delimBang3432
-	case '@':
-		return delimAt3432
-	case '#':
-		return delimHash3432
-	case '$':
-		return delimDollar3432
-	case '?':
-		return delimQuest3432
-	case '^':
-		return delimCaret3432
-	default:
-		return delimNone3432
-	}
+	return delimKindByte3502(c)
 }
 
 // scanUnifiedWrappedRuns3432 replaces the 15 separate quote and wrapper passes
@@ -154,14 +121,14 @@ func emitUnifiedDelimSpans3432(
 // non-escaping stack span buffer, avoiding closures so hot loop variables stay
 // off the heap and incur zero TSAN instrumentation under Go -race.
 func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]string, int)) {
-	scanUnifiedDelimitedRuns3464(raw, stop, func(full []string, fullLen int) bool {
+	scanUnifiedDelimitedRuns3464(raw, stop, nil, func(full []string, fullLen int) bool {
 		flushWithTrim(full, fullLen)
 		return false
 	})
 }
 
-func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool) {
-	if *stop || !containsAnyASCIIByteSIMD3432(raw, ",;|.':\\=&!@#$?^<>") {
+func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChecker, flushWithTrim func([]string, int) bool) {
+	if *stop || !containsAnyASCIIByteSIMD3432(raw, unifiedDelimPrefilter3502) {
 		return
 	}
 	var spanBuf [64]uint64
@@ -169,7 +136,9 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 	var extraSpans []uint64
 	var outScratch []string
 	var dStream *prose4Stream3464
+	var pCollapse *periodicCollapse3502
 	var benignCache benignRunCache3464
+	var firstSpan uint64
 	mixedBytes := 0
 	var mixedMask uint64
 	mixedAllProse := true
@@ -181,30 +150,38 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 	sameAllProse4 := true
 	stopped := false
 
-	var chunk [4096]byte
-	chunkStart := 0
-	chunkEnd := 0
 	lineStart := 0
 	lineDirty := false
 	noOpStart := -1
 	noOpToks := 0
+	lastSafeSnakePfx := ""
+	lastSafeSnakeLen := 0
 
 	n := len(raw)
 	for i := 0; i < n && !stopped; {
 		if dStream != nil && dStream.active {
 			if nextPos, repeated := dStream.tryFastRepeat(raw, i, false); repeated {
 				i = nextPos
-				chunkStart = 0
-				chunkEnd = 0
 				continue
 			}
 		}
-		if i < chunkStart || i >= chunkEnd {
-			chunkStart = i
-			chunkEnd = i + copy(chunk[:], raw[i:])
-		}
-		c := chunk[i-chunkStart]
-		if !isDelimTokByte3432(c) {
+		c := raw[i]
+		if embB64Class3502[c]-1 >= 6 {
+			if spanLen == 0 && (dStream == nil || !dStream.active) {
+				noOpStart = -1
+				noOpToks = 0
+				i++
+				if c == '\n' {
+					if !lineDirty && i < n && raw[lineStart] == raw[i] {
+						if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+							i = nextI
+						}
+					}
+					lineStart = i
+					lineDirty = false
+				}
+				continue
+			}
 			if dStream != nil && dStream.active {
 				if dStream.hasViolation() {
 					var wLen int
@@ -219,7 +196,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				dStream.reset()
 			}
 			var e1, e2 bool
-			if !stopped && mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
+			if !stopped && spanLen >= 2 && mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 				if extraSpans != nil {
 					outScratch, e1 = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
@@ -227,7 +204,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				}
 				stopped = *stop
 			}
-			if !stopped && sameBytes >= 12 {
+			if !stopped && spanLen-sameStart >= 2 && sameBytes >= 12 {
 				if extraSpans != nil {
 					outScratch, e2 = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
@@ -240,6 +217,9 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			}
 			spanLen = 0
 			extraSpans = nil
+			if pCollapse != nil {
+				pCollapse.reset()
+			}
 			mixedBytes = 0
 			mixedMask = 0
 			mixedAllProse = true
@@ -256,7 +236,6 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				if !stopped && !lineDirty {
 					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
 						i = nextI
-						chunkStart, chunkEnd = 0, 0
 					}
 				}
 				lineStart = i
@@ -270,15 +249,12 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		tokAllProse := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 		i++
 		for i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			ch := chunk[i-chunkStart]
-			if !isDelimTokByte3432(ch) {
+			ch := raw[i]
+			cls := embB64Class3502[ch]
+			if cls-1 >= 6 {
 				break
 			}
-			if ch == '/' {
+			if cls == ebSlash3502 {
 				hasSlash = true
 			}
 			if tokAllProse && (ch < 'a' || ch > 'z') {
@@ -287,36 +263,27 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			i++
 		}
 		tokEnd := i
-		if tokEnd > start+1 && i < n &&
-			((tokEnd-1 >= chunkStart && tokEnd-1 < chunkEnd && chunk[tokEnd-1-chunkStart] == '-') ||
-				((tokEnd-1 < chunkStart || tokEnd-1 >= chunkEnd) && raw[tokEnd-1] == '-')) &&
-			raw[i] == '>' {
+		if tokEnd > start+1 && i < n && raw[tokEnd-1] == '-' && raw[i] == '>' {
 			tokEnd--
 			i--
 		}
 
 		hasTrailPad := false
-		if i < n {
-			if i >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
+		if i < n && raw[i] == '=' && !(i+1 < n && isDelimTokByte3432(raw[i+1])) {
+			eqEnd := i
+			for eqEnd < n && raw[eqEnd] == '=' {
+				eqEnd++
 			}
-			if chunk[i-chunkStart] == '=' && !(i+1 < chunkEnd && isDelimTokByte3432(chunk[i+1-chunkStart])) {
-				eqEnd := i
-				for eqEnd < n && raw[eqEnd] == '=' {
-					eqEnd++
+			if eqEnd-i <= 2 && !(eqEnd < n && isUnifiedDelimPunct3502(raw[eqEnd])) {
+				afterEq := eqEnd
+				for afterEq < n && (raw[afterEq] == ' ' || raw[afterEq] == '\t') {
+					afterEq++
 				}
-				if eqEnd-i <= 2 && !(eqEnd-i == 1 && eqEnd < n && raw[eqEnd] == '>') {
-					afterEq := eqEnd
-					for afterEq < n && (raw[afterEq] == ' ' || raw[afterEq] == '\t') {
-						afterEq++
-					}
-					if afterEq >= n || !isDelimTokByte3432(raw[afterEq]) {
-						tokEnd = eqEnd
-						i = eqEnd
-						hasTrailPad = true
-						tokAllProse = false
-					}
+				if afterEq >= n || !isDelimTokByte3432(raw[afterEq]) {
+					tokEnd = eqEnd
+					i = eqEnd
+					hasTrailPad = true
+					tokAllProse = false
 				}
 			}
 		}
@@ -325,10 +292,33 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		if tokLen > 64 {
 			tokAllProse = false
 		}
+		// Ultra-fast skip for single-token lines (e.g. multiline_punct_500k:
+		// "Item0000\n.\nReady\n...") when no delimited run or stream is active.
+		if spanLen == 0 && !hasTrailPad && (dStream == nil || !dStream.active) && i < n && (raw[i] == '\n' || raw[i] == '\r') {
+			cEnd := raw[i]
+			i++
+			if cEnd == '\r' && i < n && raw[i] == '\n' {
+				i++
+				cEnd = '\n'
+			}
+			if cEnd == '\n' {
+				if !lineDirty && i < n && raw[lineStart] == raw[i] {
+					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+						i = nextI
+					}
+				}
+				lineStart = i
+				lineDirty = false
+			}
+			noOpStart = -1
+			noOpToks = 0
+			continue
+		}
 		tokProse4 := tokAllProse && tokLen == 4
 		if (tokLen > 1 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) &&
 			(isMultilineRuleSeparator3366(raw[start:tokEnd]) || isCodeCommentOrOperatorToken3366(raw[start:tokEnd]))) ||
-			(hasSlash && (isMediaTypeShape(raw[start:tokEnd]) || looksLikeBenignSlashToken(raw[start:tokEnd]))) {
+			(c == '/' && start > 0 && raw[start-1] == '<' && tokEnd < n && raw[tokEnd] == '>' && isAllLowerHTMLCloseTag3386(raw[start:tokEnd])) ||
+			(hasSlash && (isFastLowerSlashPath3502(raw[start:tokEnd]) || isBenignSlashMediaType3502(raw[start:tokEnd]) || looksLikeBenignSlashToken3502(raw[start:tokEnd]))) {
 			if dStream != nil && dStream.active {
 				if dStream.hasViolation() {
 					var wLen int
@@ -340,7 +330,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				}
 				dStream.reset()
 			}
-			if !stopped && mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
+			if !stopped && spanLen >= 2 && mixedBytes >= 12 && mixedMask&(mixedMask-1) != 0 {
 				if extraSpans != nil {
 					outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans, mixedBytes, mixedAllProse, mixedAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
@@ -348,7 +338,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				}
 				stopped = *stop
 			}
-			if !stopped && sameBytes >= 12 {
+			if !stopped && spanLen-sameStart >= 2 && sameBytes >= 12 {
 				if extraSpans != nil {
 					outScratch, _ = emitUnifiedDelimSpans3432(raw, extraSpans[sameStart:], sameBytes, sameAllProse, sameAllProse4, outScratch, &benignCache, flushWithTrim)
 				} else {
@@ -358,6 +348,9 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			}
 			spanLen = 0
 			extraSpans = nil
+			if pCollapse != nil {
+				pCollapse.reset()
+			}
 			mixedBytes = 0
 			mixedMask = 0
 			mixedAllProse = true
@@ -406,6 +399,9 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				if extraSpans != nil {
 					extraSpans = append(extraSpans, packed)
 				} else if spanLen < len(spanBuf) {
+					if spanLen == 1 {
+						spanBuf[0] = firstSpan
+					}
 					spanBuf[spanLen] = packed
 				} else {
 					extraSpans = make([]uint64, len(spanBuf)+1, len(spanBuf)*2)
@@ -451,30 +447,76 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		var hasDelim bool
 		skipSlowDelim := false
 		if i+1 < n {
-			if i+2 >= chunkEnd && i+2 < n {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			} else if i+1 >= chunkEnd {
-				chunkStart = i
-				chunkEnd = i + copy(chunk[:], raw[i:])
-			}
-			cDelim := chunk[i-chunkStart]
-			cNext := chunk[i+1-chunkStart]
+			cDelim := raw[i]
+			cNext := raw[i+1]
 			if dk := delimKindByte3432(cDelim); dk != delimNone3432 {
-				if isDelimTokByte3432(cNext) {
+				if isASCIIAlnum3502(cNext) {
 					delimKind = dk
 					nextPos = i + 1
 					hasDelim = true
-				} else if cNext == ' ' && dk != delimDot3432 && dk != delimSQuote3432 && dk != delimEq3432 &&
-					i+2 < chunkEnd && isDelimTokByte3432(chunk[i+2-chunkStart]) {
-					delimKind = dk
+				} else if cNext == ' ' && dk != delimSQuote3432 && dk != delimEq3432 &&
+					i+2 < n && isASCIIAlnum3502(raw[i+2]) {
+					if dk == delimDot3432 {
+						delimKind = delimDotSpaced3502
+					} else {
+						delimKind = dk
+					}
 					nextPos = i + 2
 					hasDelim = true
 				}
-			} else if cDelim == ' ' && isDelimTokByte3432(cNext) {
+			} else if cDelim == '\t' && isASCIIAlnum3502(cNext) {
+				delimKind = delimTab3502
+				nextPos = i + 1
+				hasDelim = true
+			} else if cDelim == ' ' && isASCIIAlnum3502(cNext) {
 				nextPos = i + 1
 				skipSlowDelim = true
-			} else if cDelim != ' ' && cDelim != '\t' && cDelim != '-' && cDelim != '<' && cDelim != '>' {
+			} else if cDelim == ' ' && cNext == '=' && i+3 < n && raw[i+2] == ' ' && isASCIIAlnum3502(raw[i+3]) {
+				if spanLen == 0 && (dStream == nil || !dStream.active) && tokLen >= 3 && c >= 'a' && c <= 'z' && !hasSlash &&
+					raw[i+3] >= 'a' && raw[i+3] <= 'z' {
+					rhsStart := i + 3
+					rhsEnd := rhsStart + 1
+					for rhsEnd < n && raw[rhsEnd] >= 'a' && raw[rhsEnd] <= 'z' {
+						rhsEnd++
+					}
+					if rhsLen := rhsEnd - rhsStart; rhsLen >= 3 && rhsLen <= 64 && rhsEnd < n && (raw[rhsEnd] == '\n' || raw[rhsEnd] == '\r') {
+						lhs := raw[start:tokEnd]
+						fastKV := matchesSafeSnakeDigitSuffix3502(lhs, lastSafeSnakePfx, lastSafeSnakeLen)
+						if !fastKV && isSafeLowerSnakeCaseFast3502(lhs) {
+							fastKV = true
+							if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(lhs); ok {
+								lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+							}
+						}
+						if !fastKV && isOrdinaryProseWord(lhs) {
+							fastKV = true
+						}
+						if fastKV {
+							cEnd := raw[rhsEnd]
+							i = rhsEnd + 1
+							if cEnd == '\r' && i < n && raw[i] == '\n' {
+								i++
+								cEnd = '\n'
+							}
+							if cEnd == '\n' {
+								if !lineDirty && i < n && raw[lineStart] == raw[i] {
+									if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+										i = nextI
+									}
+								}
+								lineStart = i
+								lineDirty = false
+							}
+							noOpStart = -1
+							noOpToks = 0
+							continue
+						}
+					}
+				}
+				delimKind = delimEq3432
+				nextPos = i + 3
+				hasDelim = true
+			} else if cDelim != ' ' && cDelim != '\t' && cDelim != '-' {
 				nextPos = i + 1
 				skipSlowDelim = true
 			}
@@ -579,10 +621,30 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 					sameAllProse4 = false
 				}
 				emitted := false
-				if mixedBytes >= 12 || sameBytes >= 12 {
+				fastLowerPair := false
+				if spanLen == 1 && sameStart == 0 && extraSpans == nil && tokAllProse && tokLen >= 3 && raw[start] >= 'a' && raw[start] <= 'z' {
+					s0, e0 := int(firstSpan>>32), int(uint32(firstSpan))
+					if e0-s0 >= 3 && raw[s0] >= 'a' && raw[s0] <= 'z' {
+						lhs := raw[s0:e0]
+						if matchesSafeSnakeDigitSuffix3502(lhs, lastSafeSnakePfx, lastSafeSnakeLen) {
+							fastLowerPair = true
+						} else if isSafeLowerSnakeCaseFast3502(lhs) {
+							fastLowerPair = true
+							if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(lhs); ok {
+								lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+							}
+						} else if isOrdinaryProseWord(lhs) {
+							fastLowerPair = true
+						}
+					}
+				}
+				if (mixedBytes >= 12 || sameBytes >= 12) && !fastLowerPair {
 					if extraSpans != nil {
 						extraSpans = append(extraSpans, packed)
 					} else if spanLen < len(spanBuf) {
+						if spanLen == 1 {
+							spanBuf[0] = firstSpan
+						}
 						spanBuf[spanLen] = packed
 					} else {
 						extraSpans = make([]uint64, len(spanBuf)+1, len(spanBuf)*2)
@@ -614,7 +676,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				}
 				if !emitted && !stopped && skipSlowDelim && extraSpans == nil && i < n && raw[i] == ' ' {
 					canRepeatSkip = true
-					groupStart = int(spanBuf[0] >> 32)
+					groupStart = int(firstSpan >> 32)
 				}
 				spanLen = 0
 				extraSpans = nil
@@ -632,10 +694,9 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			hadSpan := groupStart > 0 || !skipSlowDelim
 			i = nextPos
 			if endedNL {
-				if !stopped && !lineDirty {
+				if !stopped && !lineDirty && i < n && raw[lineStart] == raw[i] {
 					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
 						i = nextI
-						chunkStart, chunkEnd = 0, 0
 					}
 				}
 				lineStart = i
@@ -645,7 +706,6 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			} else if canRepeatSkip {
 				if nextI := skipRepeatedNoOpUnit3464(raw, groupStart, nextPos); nextI > nextPos {
 					i = nextI
-					chunkStart, chunkEnd = 0, 0
 				}
 				noOpStart = -1
 				noOpToks = 0
@@ -658,7 +718,6 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 					if noOpToks == 2 && nextPos-noOpStart <= 64 {
 						if nextI := skipRepeatedNoOpUnit3464(raw, noOpStart, nextPos); nextI > nextPos {
 							i = nextI
-							chunkStart, chunkEnd = 0, 0
 							noOpStart = -1
 							noOpToks = 0
 						} else {
@@ -684,7 +743,12 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 		noOpToks = 0
 		if extraSpans != nil {
 			extraSpans = append(extraSpans, packed)
+		} else if spanLen == 0 {
+			firstSpan = packed
 		} else if spanLen < len(spanBuf) {
+			if spanLen == 1 {
+				spanBuf[0] = firstSpan
+			}
 			spanBuf[spanLen] = packed
 		} else {
 			extraSpans = make([]uint64, len(spanBuf)+1, len(spanBuf)*2)
@@ -763,6 +827,59 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 				sameAllProse = true
 				sameAllProse4 = true
 			}
+		}
+		if !stopped && extraSpans != nil && (dStream == nil || !dStream.active) {
+			// Early peek at 128 tokens for large (>32 KiB) heavily non-benign
+			// delimited runs (e.g. random_b64ish_words_64k_semi) so Strict
+			// opaque_binary_base64 fast-aborts at ~1 KiB instead of buffering
+			// and decoding 64 KiB first.
+			if len(extraSpans) == 128 && sameStart == 0 && sameBytes >= 512 && n > 32768 && !sameAllProse &&
+				trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
+				outScratch = outScratch[:0]
+				for _, sp := range extraSpans {
+					outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
+				}
+				if shouldEarlyAbortNonBenignBinary3502(outScratch, sameBytes, false) &&
+					recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", n) {
+					*stop = true
+					stopped = true
+					break
+				}
+			}
+			tok := raw[start:tokEnd]
+			if pCollapse == nil {
+				pCollapse = &periodicCollapse3502{}
+				for k := 0; k < len(extraSpans)-1; k++ {
+					sp := extraSpans[k]
+					sPos := int(sp >> 32)
+					ePos := int(uint32(sp))
+					pCollapse.record(sPos, raw[sPos:ePos])
+				}
+			}
+			if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, start, tok); collapsed {
+				if mixedBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+					extraSpans = extraSpans[:len(extraSpans)-1]
+					spanLen--
+					mixedBytes -= tokLen
+					sameBytes -= tokLen
+					for r := 0; r < keepReps; r++ {
+						for k := 0; k < pLen; k++ {
+							hi := (pStart + k) & (periodicHistCap3502 - 1)
+							sPos := pCollapse.histStart[hi]
+							ePos := sPos + len(pCollapse.histTok[hi])
+							pk := (uint64(sPos) << 32) | uint64(ePos)
+							extraSpans = append(extraSpans, pk)
+							spanLen++
+							mixedBytes += ePos - sPos
+							sameBytes += ePos - sPos
+						}
+					}
+					pCollapse.reset()
+					i = nextSkip
+					continue
+				}
+			}
+			pCollapse.record(start, tok)
 		}
 		i = nextPos
 	}
