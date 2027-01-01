@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -59,11 +60,12 @@ type runtimeCatalogLKGFile struct {
 //  3. Explicit authentication_required, account switches, or executable changes
 //     immediately invalidate and purge both memory and disk LKG.
 type AntigravityLKGCache struct {
-	mu      sync.Mutex
-	path    string
-	ttl     time.Duration
-	now     func() time.Time
-	entries map[string]RuntimeCatalogLKGEntry
+	mu                        sync.Mutex
+	path                      string
+	ttl                       time.Duration
+	now                       func() time.Time
+	entries                   map[string]RuntimeCatalogLKGEntry
+	testAfterLookupLockedHook func(fallback RuntimeDiagnostic, lookupEntry, liveEntry RuntimeCatalogLKGEntry)
 }
 
 // NewAntigravityLKGCache constructs an LKG cache backed by
@@ -146,6 +148,12 @@ func (c *AntigravityLKGCache) Lookup(runtimeType, canonicalExecutable, version, 
 	if c == nil {
 		return RuntimeCatalogLKGEntry{}, false
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lookupLocked(runtimeType, canonicalExecutable, version, accountKeyHash)
+}
+
+func (c *AntigravityLKGCache) lookupLocked(runtimeType, canonicalExecutable, version, accountKeyHash string) (RuntimeCatalogLKGEntry, bool) {
 	rt := strings.TrimSpace(runtimeType)
 	exe := strings.TrimSpace(canonicalExecutable)
 	if exe != "" {
@@ -154,8 +162,6 @@ func (c *AntigravityLKGCache) Lookup(runtimeType, canonicalExecutable, version, 
 	ver := strings.TrimSpace(version)
 	acct := strings.TrimSpace(accountKeyHash)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	entry, ok := c.entries[rt]
 	if !ok || len(entry.Models) == 0 {
 		return RuntimeCatalogLKGEntry{}, false
@@ -182,6 +188,15 @@ func (c *AntigravityLKGCache) Lookup(runtimeType, canonicalExecutable, version, 
 		return RuntimeCatalogLKGEntry{}, false
 	}
 	return cloneRuntimeCatalogLKGEntry(entry), true
+}
+
+func (c *AntigravityLKGCache) setTestAfterLookupLockedHook(hook func(fallback RuntimeDiagnostic, lookupEntry, liveEntry RuntimeCatalogLKGEntry)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.testAfterLookupLockedHook = hook
+	c.mu.Unlock()
 }
 
 // Invalidate immediately removes the cached LKG entry for runtimeType from
@@ -220,6 +235,14 @@ func (c *AntigravityLKGCache) Snapshot(runtimeType string) (RuntimeCatalogLKGEnt
 // using selectable models while background retries continue. Explicit
 // authentication_required, not_installed, and incompatible statuses never fall
 // back to LKG (and authentication_required immediately purges LKG).
+//
+// Lookup and fallback diagnostic construction execute atomically under a
+// single c.mu critical section so concurrent Invalidate, authentication_required,
+// or SaveFromDiagnostic calls cannot interleave between lookup and fallback
+// construction. Cached Models (including AllowedReasoningEffort slices),
+// Health (including SandboxPassport slices), AvailableCommands, Error, and
+// candidate slices are deep-copied so mutating the returned diagnostic never
+// aliases cached or caller state.
 func (c *AntigravityLKGCache) ApplyFallback(diag RuntimeDiagnostic, accountKeyHash string) (RuntimeDiagnostic, bool) {
 	if c == nil || diag.Type != "antigravity" {
 		return diag, false
@@ -234,13 +257,28 @@ func (c *AntigravityLKGCache) ApplyFallback(diag RuntimeDiagnostic, accountKeyHa
 	if !isTransientAntigravityCatalogFailure(diag) {
 		return diag, false
 	}
-	entry, ok := c.Lookup(diag.Type, diag.ExecutablePath, diag.Version, accountKeyHash)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.lookupLocked(diag.Type, diag.ExecutablePath, diag.Version, accountKeyHash)
 	if !ok {
 		return diag, false
 	}
+	fallback := buildAntigravityLKGFallbackDiagnostic(diag, entry)
+	if c.testAfterLookupLockedHook != nil {
+		liveEntry := c.entries[strings.TrimSpace(diag.Type)]
+		c.testAfterLookupLockedHook(fallback, entry, cloneRuntimeCatalogLKGEntry(liveEntry))
+	}
+	return fallback, true
+}
+
+func buildAntigravityLKGFallbackDiagnostic(diag RuntimeDiagnostic, entry RuntimeCatalogLKGEntry) RuntimeDiagnostic {
 	fallback := diag
 	fallback.Status = "ready"
 	fallback.Models = cloneRuntimeModels(entry.Models)
+	fallback.Health = cloneRuntimeHealth(diag.Health)
+	fallback.AvailableCommands = native.CloneRuntimeCommands(diag.AvailableCommands)
+	fallback.candidatePaths = slices.Clone(diag.candidatePaths)
+	fallback.candidateInfos = slices.Clone(diag.candidateInfos)
 	fallback.ModelCatalogError = ""
 	fallback.AccountKeyHash = entry.Key.AccountKeyHash
 	fallback.AccountObservationCached = true
@@ -253,7 +291,7 @@ func (c *AntigravityLKGCache) ApplyFallback(diag RuntimeDiagnostic, accountKeyHa
 		Code:    RuntimeErrorCodeCatalogStale,
 		Message: staleMsg,
 	}
-	return fallback, true
+	return fallback
 }
 
 // ReconcileAntigravityDiagnostic updates the LKG cache from diag and, when
@@ -393,6 +431,21 @@ func (c *AntigravityLKGCache) persistLocked() {
 		cleanupTmp()
 		slog.Warn("runner.runtime_catalog_lkg.rename_failed", "error", err)
 	}
+}
+
+func cloneRuntimeHealth(health *RuntimeHealth) *RuntimeHealth {
+	if health == nil {
+		return nil
+	}
+	copied := *health
+	if health.SandboxPassport != nil {
+		passport := *health.SandboxPassport
+		passport.WritableScopeLabels = slices.Clone(passport.WritableScopeLabels)
+		passport.DeniedCategories = slices.Clone(passport.DeniedCategories)
+		passport.GitGatewayRepos = slices.Clone(passport.GitGatewayRepos)
+		copied.SandboxPassport = &passport
+	}
+	return &copied
 }
 
 func cloneRuntimeCatalogLKGEntry(entry RuntimeCatalogLKGEntry) RuntimeCatalogLKGEntry {
