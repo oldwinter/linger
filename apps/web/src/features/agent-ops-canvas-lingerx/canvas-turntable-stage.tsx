@@ -9,6 +9,7 @@ import {
 } from "@/features/agent-tower-lingerx/pocket/album/turntable";
 import { useT } from "@/i18n/use-translation";
 
+import { CANVAS_TURNTABLE_STAGE_STYLE } from "./canvas-turntable-shell";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 
 export interface CanvasTurntableStageProps {
@@ -159,11 +160,10 @@ export default function CanvasTurntableStage({
       data-testid="ops-canvas-turntable-stage"
       data-turntable-active={active ? "true" : "false"}
       style={{
+        ...CANVAS_TURNTABLE_STAGE_STYLE,
         backgroundImage: dark
           ? "radial-gradient(ellipse 68% 58% at 50% 48%, color-mix(in oklab, var(--app-surface) 72%, transparent), transparent 76%)"
           : "radial-gradient(ellipse 68% 58% at 50% 48%, color-mix(in oklab, var(--app-surface) 92%, transparent), transparent 78%)",
-        height: "clamp(136px, 21vh, 172px)",
-        minHeight: 136,
       }}
     >
       {!active ? (
@@ -171,7 +171,7 @@ export default function CanvasTurntableStage({
           className="pointer-events-none flex flex-col items-center justify-center gap-2"
           data-testid="ops-canvas-turntable-fallback"
         >
-          <PocketMini color={figureColor} figure={figureId} size={92} />
+          <PocketMini color={figureColor} figure={figureId} size={72} />
           <span className="text-2xs font-medium text-app-muted">
             {webglUnavailable || loadFailed
               ? t(m.turntableStillPreview)

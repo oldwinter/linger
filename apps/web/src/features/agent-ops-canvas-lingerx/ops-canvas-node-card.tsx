@@ -620,10 +620,7 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
             </button>
           ) : null}
 
-          {node.kind === "agent" &&
-          agentFigure &&
-          onInspectFigure &&
-          selected ? (
+          {node.kind === "agent" && onInspectFigure && selected ? (
             <button
               aria-label={t(m.figureInspect3dAria, { title: projected.title })}
               className="inline-flex h-7 items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2.5 text-2xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

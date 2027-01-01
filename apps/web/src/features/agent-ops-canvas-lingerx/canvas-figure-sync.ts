@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   useCallback,
   useEffect,
@@ -15,7 +15,7 @@ import {
   type FigureOverrides,
 } from "@/features/agent-tower-lingerx/preferences";
 import type { Player } from "@/features/agent-tower-lingerx/pocket/album/seating";
-import { liveStudioSnapshotQueryKey } from "@/features/live-studio/queries";
+import { useLiveStudioSnapshot } from "@/features/live-studio/queries";
 import {
   buildStudioUrl,
   buildTowerHash,
@@ -23,7 +23,6 @@ import {
   type StudioSelectionHandoff,
   type StudioSelectionStore,
 } from "@/features/live-studio/studio-hash";
-import type { LiveStudioSnapshotResponse } from "@/features/live-studio/types";
 import { tenantAgentsQueryOptions } from "@/features/rooms/bootstrap-queries";
 import {
   agentAvatarAppearance,
@@ -100,7 +99,7 @@ export function resolveCanvasAgentFigure(input: {
   readonly avatarKey?: string;
   readonly storedKey?: string;
   readonly overrides: FigureOverrides;
-}): CanvasAgentFigureInfo {
+}): CanvasAgentFigureInfo | undefined {
   const overrideRaw = Object.hasOwn(input.overrides, input.actorId)
     ? input.overrides[input.actorId]
     : undefined;
@@ -119,9 +118,12 @@ export function resolveCanvasAgentFigure(input: {
     resolvedAvatarKey,
     input.actorId || input.name,
   );
-  const figure: Player =
+  const figure =
     overrideFigure ??
-    (isCanonicalPlayerId(appearance.figure) ? appearance.figure : "band_01");
+    (appearance.kind === "figure" && isCanonicalPlayerId(appearance.figure)
+      ? appearance.figure
+      : undefined);
+  if (!figure) return undefined;
   const meta = figureNumberForId(figure);
 
   return {
@@ -202,8 +204,8 @@ export function useCanvasAgentFigures(
   client: TeamHubClient,
   tenantId: string,
   nodes: readonly OpsCanvasNode[],
+  visible = true,
 ) {
-  const queryClient = useQueryClient();
   const [overrides, setOverrides] = useState<FigureOverrides>(() =>
     tenantId ? readFigureOverrides(tenantId) : {},
   );
@@ -226,6 +228,8 @@ export function useCanvasAgentFigures(
     enabled: Boolean(tenantId && hasAgentNodes),
   });
 
+  const snapshotQuery = useLiveStudioSnapshot(tenantId, visible, hasAgentNodes);
+
   const rosterKeys = useMemo(() => {
     const map = new Map<string, string>();
     for (const agent of agentsQuery.data?.items ?? []) {
@@ -238,33 +242,29 @@ export function useCanvasAgentFigures(
 
   const snapshotKeys = useMemo(() => {
     const map = new Map<string, string>();
-    if (!tenantId) return map;
-    const snap = queryClient.getQueryData<LiveStudioSnapshotResponse>(
-      liveStudioSnapshotQueryKey(tenantId),
-    );
-    for (const agent of snap?.agents ?? []) {
+    for (const agent of snapshotQuery.data?.agents ?? []) {
       if (agent?.actor_id && agent.avatar_key) {
         map.set(agent.actor_id, agent.avatar_key);
       }
     }
     return map;
-  }, [queryClient, tenantId]);
+  }, [snapshotQuery.data]);
 
   const figureByNodeId = useMemo(() => {
     const map = new Map<string, CanvasAgentFigureInfo>();
     for (const node of nodes) {
       if (node.kind !== "agent") continue;
       const actorId = resolveCanvasNodeActorId(node);
-      map.set(
-        node.id,
-        resolveCanvasAgentFigure({
-          actorId,
-          avatarKey: rosterKeys.get(actorId),
-          name: node.title || actorId,
-          overrides,
-          storedKey: snapshotKeys.get(actorId),
-        }),
-      );
+      const info = resolveCanvasAgentFigure({
+        actorId,
+        avatarKey: rosterKeys.get(actorId),
+        name: node.title || actorId,
+        overrides,
+        storedKey: snapshotKeys.get(actorId),
+      });
+      if (info) {
+        map.set(node.id, info);
+      }
     }
     return map;
   }, [nodes, overrides, rosterKeys, snapshotKeys]);
@@ -288,6 +288,7 @@ export function useCanvasAgentFigures(
 export function useCanvasFigureController(params: {
   readonly client: TeamHubClient;
   readonly tenantId: string;
+  readonly visible: boolean;
   readonly location: { readonly pathname: string; readonly search: string };
   readonly nodes: readonly OpsCanvasNode[];
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
@@ -320,10 +321,11 @@ export function useCanvasFigureController(params: {
     stageSizeRef,
     tenantId,
     viewportRef,
+    visible,
   } = params;
 
   const { figureByNodeId, overrides, updateAgentFigure } =
-    useCanvasAgentFigures(client, tenantId, nodes);
+    useCanvasAgentFigures(client, tenantId, nodes, visible);
 
   useCanvasSelectionHandoff({
     flyViewportTo,
@@ -361,10 +363,10 @@ export function useCanvasFigureController(params: {
     ? (projectedById.get(inspectingNodeId) ?? null)
     : null;
   const inspectingInfo = inspectingProjected
-    ? (figureByNodeId.get(inspectingProjected.node.id) ?? null)
-    : null;
+    ? figureByNodeId.get(inspectingProjected.node.id)
+    : undefined;
   const inspectingTarget =
-    inspectingProjected && inspectingInfo
+    inspectingProjected && inspectingProjected.node.kind === "agent"
       ? {
           actorId: resolveCanvasNodeActorId(inspectingProjected.node),
           agentTitle: inspectingProjected.title,

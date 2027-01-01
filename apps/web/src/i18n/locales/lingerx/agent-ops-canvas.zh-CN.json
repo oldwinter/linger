@@ -340,6 +340,7 @@
     "turntableStillPreview": "平面预览",
     "turntableRotateAria": "使用左右方向键旋转「{name}」",
     "turntableViewInTower": "在 3D 大厦中查看",
-    "turntablePickerHeading": "音乐小人（81）"
+    "turntablePickerHeading": "音乐小人（81）",
+    "turntablePickPrompt": "选择一位音乐小人即可开启 3D 预览"
   }
 }

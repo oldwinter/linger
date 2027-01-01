@@ -61,6 +61,7 @@ export interface FigurePickerProps {
   currentFigure?: string;
   hasOverride: boolean;
   characterMode: CharacterMode;
+  fillHeight?: boolean;
   onSelect: (figureId: Player) => void;
   onReset: () => void;
   onSwitchToMinis: () => void;
@@ -70,6 +71,7 @@ export function FigurePicker({
   currentFigure,
   hasOverride,
   characterMode,
+  fillHeight = false,
   onSelect,
   onReset,
   onSwitchToMinis,
@@ -77,6 +79,7 @@ export function FigurePicker({
   const t = useT();
   const [familyFilter, setFamilyFilter] = useState<FigureFamilyFilter>("all");
   const [query, setQuery] = useState("");
+  const gridRef = useRef<HTMLDivElement | null>(null);
   const selectedTileRef = useRef<HTMLButtonElement | null>(null);
 
   const activeEntry = currentFigure
@@ -114,7 +117,17 @@ export function FigurePicker({
 
   useLayoutEffect(() => {
     if (!query && currentFigure) {
-      selectedTileRef.current?.scrollIntoView?.({ block: "center" });
+      const grid = gridRef.current;
+      const tile = selectedTileRef.current;
+      if (!grid || !tile) return;
+      const gridRect = grid.getBoundingClientRect();
+      const tileRect = tile.getBoundingClientRect();
+      if (gridRect.height <= 0 || tileRect.height <= 0) return;
+      const tileOffsetTop = tileRect.top - gridRect.top + grid.scrollTop;
+      const targetScrollTop =
+        tileOffsetTop - (gridRect.height - tileRect.height) / 2;
+      const maxScrollTop = Math.max(0, grid.scrollHeight - grid.clientHeight);
+      grid.scrollTop = Math.min(maxScrollTop, Math.max(0, targetScrollTop));
     }
   }, [currentFigure, familyFilter, query]);
 
@@ -132,9 +145,20 @@ export function FigurePicker({
   }
 
   return (
-    <div className="flex flex-col gap-2" data-testid="tower-figure-picker">
+    <div
+      className={
+        fillHeight
+          ? "flex min-h-0 flex-1 flex-col gap-2 overflow-hidden"
+          : "flex flex-col gap-2"
+      }
+      data-testid="tower-figure-picker"
+    >
       {activeEntry && (
-        <div className="flex items-center gap-2 rounded-xl border border-border bg-app-surface-soft/80 px-2.5 py-2">
+        <div
+          className="flex shrink-0 items-center gap-2 rounded-xl border border-border bg-app-surface-soft/80 px-2.5 py-2"
+          data-testid="tower-figure-summary"
+          style={fillHeight ? { paddingTop: 6, paddingBottom: 6 } : undefined}
+        >
           <PocketMini
             figure={activeEntry.id}
             color={activeEntry.color}
@@ -170,7 +194,7 @@ export function FigurePicker({
       )}
 
       {characterMode === "bots" && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft/60 px-2.5 py-1.5 text-[11px] text-app-muted">
+        <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft/60 px-2.5 py-1.5 text-[11px] text-app-muted">
           <span className="min-w-0 truncate">{t(m.figureBotsHint)}</span>
           <button
             type="button"
@@ -183,7 +207,7 @@ export function FigurePicker({
         </div>
       )}
 
-      <div className="flex items-center gap-1.5 rounded-xl border border-border bg-app-surface px-2.5 py-1.5 focus-within:ring-2 focus-within:ring-ring">
+      <div className="flex shrink-0 items-center gap-1.5 rounded-xl border border-border bg-app-surface px-2.5 py-1.5 focus-within:ring-2 focus-within:ring-ring">
         <Icon
           icon={Search01Icon}
           size={14}
@@ -215,7 +239,8 @@ export function FigurePicker({
       <div
         role="group"
         aria-label={t(m.figureFamilies)}
-        className="flex flex-wrap items-center gap-1"
+        className="flex shrink-0 flex-wrap items-center gap-1"
+        data-testid="tower-figure-families"
       >
         {FAMILY_PILLS.map((pill) => {
           const active = familyFilter === pill.id;
@@ -246,10 +271,18 @@ export function FigurePicker({
         </p>
       ) : (
         <div
+          ref={gridRef}
           role="group"
           aria-label={t(m.tabMinis)}
           data-testid="tower-figure-grid"
-          className="grid max-h-56 grid-cols-5 gap-1.5 overflow-y-auto overscroll-contain pr-0.5"
+          className={
+            fillHeight
+              ? "grid min-h-0 flex-1 grid-cols-5 gap-1.5 overflow-y-auto overscroll-contain pr-0.5"
+              : "grid max-h-56 grid-cols-5 gap-1.5 overflow-y-auto overscroll-contain pr-0.5"
+          }
+          style={
+            fillHeight ? { alignContent: "start", minHeight: 72 } : undefined
+          }
         >
           {matches.map((entry) => {
             const selected = currentFigure === entry.id;

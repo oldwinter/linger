@@ -5,7 +5,6 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  Suspense,
   lazy,
   useCallback,
   useEffect,
@@ -18,6 +17,7 @@ import {
 } from "react";
 import { useLocation, useParams } from "react-router";
 
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -45,6 +45,7 @@ import {
   selectionHandoffForCanvasNode,
   useCanvasFigureController,
 } from "./canvas-figure-sync";
+import { CanvasTurntableBoundary } from "./canvas-turntable-shell";
 import { OpsCanvasConflictBar } from "./ops-canvas-conflict-bar";
 import { OpsCanvasHandoffApprovalCard } from "./ops-canvas-handoff-approval-card";
 import { OpsCanvasHandoffConfigPopover } from "./ops-canvas-handoff-config-popover";
@@ -164,8 +165,8 @@ import {
   useIsMobileViewport,
 } from "./ops-canvas-view-state";
 
-const LazyCanvasTurntablePopover = lazy(
-  () => import("./canvas-turntable-popover"),
+const LazyCanvasTurntablePopover = lazy(() =>
+  withLocalPreloadRetry(() => import("./canvas-turntable-popover")),
 );
 
 export interface OpsCanvasViewProps {
@@ -625,6 +626,7 @@ function OpsCanvasWorkspace({
     stageSizeRef,
     tenantId,
     viewportRef,
+    visible,
   });
   const inspectingFigureNodeId = figureCtrl.inspectingTarget?.nodeId ?? null;
 
@@ -2965,11 +2967,25 @@ function OpsCanvasWorkspace({
       {figureCtrl.inspectingTarget &&
       !handoffApprovalSession &&
       !approvalTarget ? (
-        <Suspense fallback={null}>
+        <CanvasTurntableBoundary
+          actorId={figureCtrl.inspectingTarget.actorId}
+          agentTitle={figureCtrl.inspectingTarget.agentTitle}
+          figureInfo={figureCtrl.inspectingTarget.figureInfo}
+          nodeId={figureCtrl.inspectingTarget.nodeId}
+          onBeforeOpenTower={() => {
+            closeFigureInspector();
+            onSelectionChange?.(figureCtrl.inspectingTarget!.handoff);
+          }}
+          onClose={closeFigureInspector}
+          roomHref={figureCtrl.inspectingTarget.roomHref}
+          towerHref={figureCtrl.inspectingTarget.towerHref}
+          towerState={figureCtrl.hudTowerState}
+        >
           <LazyCanvasTurntablePopover
             actorId={figureCtrl.inspectingTarget.actorId}
             agentTitle={figureCtrl.inspectingTarget.agentTitle}
             figureInfo={figureCtrl.inspectingTarget.figureInfo}
+            manageFocusRestore={false}
             nodeId={figureCtrl.inspectingTarget.nodeId}
             onBeforeOpenTower={() => {
               closeFigureInspector();
@@ -2986,7 +3002,7 @@ function OpsCanvasWorkspace({
             towerState={figureCtrl.hudTowerState}
             visible={visible}
           />
-        </Suspense>
+        </CanvasTurntableBoundary>
       ) : null}
 
       {zoneCreateOpen ? (

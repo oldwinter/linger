@@ -412,4 +412,5 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   turntableRotateAria: "Rotate {name} with left and right arrow keys",
   turntableViewInTower: "View in 3D Tower",
   turntablePickerHeading: "Music Minis (81)",
+  turntablePickPrompt: "Pick a Music Mini to preview in 3D",
 });

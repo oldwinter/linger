@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { ComponentProps } from "react";
+import { lazy, useEffect, type ComponentProps } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -33,6 +33,7 @@ import {
   findNodeIdForStudioSelection,
   resolveCanvasAgentFigure,
 } from "./canvas-figure-sync";
+import { CanvasTurntableBoundary } from "./canvas-turntable-shell";
 import CanvasTurntableStage from "./canvas-turntable-stage";
 import type { OpsCanvasSnapshotResponse } from "./ops-canvas-types";
 import OpsCanvasView from "./ops-canvas-view";
@@ -187,7 +188,9 @@ function StubApprovalDrawer({
 
 function LocationProbe({ onChange }: { onChange: (hash: string) => void }) {
   const location = useLocation();
-  onChange(location.hash);
+  useEffect(() => {
+    onChange(location.hash);
+  }, [location.hash, onChange]);
   return null;
 }
 
@@ -400,9 +403,9 @@ describe("2D Ops Canvas 81 Music Minis, Lazy Single-WebGL2 Turntable & 3D<->Canv
       name: "Lyra",
       overrides: {},
     });
-    expect(serverResolved.figure).toBe("band_06");
-    expect(serverResolved.number).toBe("06");
-    expect(serverResolved.hasOverride).toBe(false);
+    expect(serverResolved?.figure).toBe("band_06");
+    expect(serverResolved?.number).toBe("06");
+    expect(serverResolved?.hasOverride).toBe(false);
 
     const overridden = resolveCanvasAgentFigure({
       actorId: "agent-lyra",
@@ -410,9 +413,26 @@ describe("2D Ops Canvas 81 Music Minis, Lazy Single-WebGL2 Turntable & 3D<->Canv
       name: "Lyra",
       overrides: { "agent-lyra": "note_14" },
     });
-    expect(overridden.figure).toBe("note_14");
-    expect(overridden.number).toBe("68");
-    expect(overridden.hasOverride).toBe(true);
+    expect(overridden?.figure).toBe("note_14");
+    expect(overridden?.number).toBe("68");
+    expect(overridden?.hasOverride).toBe(true);
+
+    const photoUnoverridden = resolveCanvasAgentFigure({
+      actorId: "agent-photo",
+      avatarKey: "image:AABBCC",
+      name: "Photo Agent",
+      overrides: {},
+    });
+    expect(photoUnoverridden).toBeUndefined();
+
+    const photoOverridden = resolveCanvasAgentFigure({
+      actorId: "agent-photo",
+      avatarKey: "image:AABBCC",
+      name: "Photo Agent",
+      overrides: { "agent-photo": "note_03" },
+    });
+    expect(photoOverridden?.figure).toBe("note_03");
+    expect(photoOverridden?.hasOverride).toBe(true);
 
     expect(
       buildCanvasHash({ actorId: "agent-lyra", roomId: "room-design" }),
@@ -437,6 +457,12 @@ describe("2D Ops Canvas 81 Music Minis, Lazy Single-WebGL2 Turntable & 3D<->Canv
     const forbiddenStaticImports = [
       "ops-canvas-view.tsx",
       "ops-canvas-node-card.tsx",
+      "ops-canvas-hud.tsx",
+      "ops-canvas-stage.tsx",
+      "ops-canvas-view-state.ts",
+      "canvas-figure-badge.tsx",
+      "canvas-figure-sync.ts",
+      "canvas-turntable-shell.tsx",
       "../live-studio/live-studio-page.tsx",
       "../live-studio/studio-hash.ts",
       "../rooms/room-shell.tsx",
@@ -834,5 +860,372 @@ describe("2D Ops Canvas 81 Music Minis, Lazy Single-WebGL2 Turntable & 3D<->Canv
 
     view.unmount();
     queryClient.clear();
+  });
+
+  it("does not fabricate a Music Mini badge for uploaded photo avatars (image:RRGGBB), lets users assign/reset via 3D inspector, and avoids Element.scrollIntoView", async () => {
+    const scrollIntoViewSpy = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      const { runtime, tenantId } = setupRuntime();
+      const now = "2027-01-01T10:00:00Z";
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          {
+            actor: {
+              created_at: now,
+              display_name: "Lyra",
+              handle: "@lyra",
+              id: "agent-lyra",
+              kind: "agent",
+              tenant_id: tenantId,
+            },
+            agent_management_id: "mgmt-lyra",
+            agent_type: "general",
+            availability: {
+              active_task_count: 1,
+              label: "Online",
+              status: "online",
+            },
+            avatar_key: "image:AABBCC",
+            configuration_revision: 1,
+            created_at: now,
+            created_by: {
+              display_name: "Owner",
+              id: "human-1",
+              kind: "human",
+              tenant_id: tenantId,
+            },
+            description: "Uploaded photo avatar",
+            direct_room_id: "room-design",
+            runtime: { placement: { runtime_type: "claude" } },
+            skill_bindings: [],
+            status: "active",
+            updated_at: now,
+            visibility_scope: "sponsor",
+          },
+        ],
+      }));
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/studio/snapshot",
+        () => ({
+          agents: [
+            {
+              actor_id: "agent-lyra",
+              avatar_key: "image:AABBCC",
+              compacting: false,
+              display_name: "Lyra",
+              error_streak: 0,
+              room_id: "room-design",
+              state: "working",
+              updated_at: now,
+            },
+          ],
+          generated_at: now,
+          handoff_edges: [],
+          studio_lighting: "day",
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as NonNullable<
+                  React.ContextType<typeof InterfaceContext>
+                >
+              }
+            >
+              <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+                <Routes>
+                  <Route
+                    element={
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                    }
+                    path="/t/:tenantId/studio"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const lyraCard = await screen.findByTestId(
+        "ops-canvas-node-agent:agent-lyra",
+      );
+      await waitFor(() => {
+        expect(
+          screen.queryByTestId("ops-canvas-figure-badge-agent:agent-lyra"),
+        ).not.toBeInTheDocument();
+      });
+
+      // Selecting the uploaded-photo card still reveals the 3D inspector action.
+      fireEvent.pointerDown(lyraCard, { button: 0, isPrimary: true });
+      const inspect3dBtn = await screen.findByTestId(
+        "ops-canvas-inspect-3d-agent:agent-lyra",
+      );
+      fireEvent.click(inspect3dBtn);
+
+      const popover = await screen.findByTestId("ops-canvas-turntable-popover");
+      expect(
+        screen.getByTestId("ops-canvas-turntable-unassigned"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("ops-canvas-turntable-picker-section").className,
+      ).toContain("overflow-hidden");
+      expect(
+        screen.getByTestId("ops-canvas-turntable-picker-section").className,
+      ).not.toContain("overflow-y-auto");
+
+      // Assigning a Music Mini shows the #57 badge and writes ONLY to tenant storage.
+      fireEvent.click(screen.getByTestId("tower-figure-family-note"));
+      const grid = screen.getByTestId("tower-figure-grid");
+      fireEvent.click(grid.querySelector('[data-figure-id="note_03"]')!);
+
+      await waitFor(() => {
+        const badge = screen.getByTestId(
+          "ops-canvas-figure-badge-agent:agent-lyra",
+        );
+        expect(badge).toHaveAttribute("data-figure-id", "note_03");
+        expect(badge).toHaveAttribute("data-figure-number", "#57");
+      });
+      expect(
+        localStorage.getItem(`lingerx:tower:outfits:figures:${tenantId}`),
+      ).toBe(JSON.stringify({ "agent-lyra": "note_03" }));
+      expect(localStorage.getItem("linger.agent-avatar-keys")).toBeNull();
+
+      // Clicking Default clears the override and removes the badge cleanly.
+      fireEvent.click(within(popover).getByRole("button", { name: "Default" }));
+      await waitFor(() => {
+        expect(
+          screen.queryByTestId("ops-canvas-figure-badge-agent:agent-lyra"),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.getByTestId("ops-canvas-turntable-unassigned"),
+        ).toBeInTheDocument();
+      });
+      expect(
+        localStorage.getItem(`lingerx:tower:outfits:figures:${tenantId}`),
+      ).toBeNull();
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+
+      view.unmount();
+      queryClient.clear();
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it("reactively subscribes to /studio/snapshot on cold #canvas loads when roster avatar_key is empty", async () => {
+    const { runtime, tenantId } = setupRuntime();
+    const now = "2027-01-01T10:00:00Z";
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+      agents: [
+        {
+          actor_id: "agent-lyra",
+          avatar_key: "figure:band_06:C5AFDC",
+          compacting: false,
+          display_name: "Lyra",
+          error_streak: 0,
+          room_id: "room-design",
+          state: "working",
+          updated_at: now,
+        },
+        {
+          actor_id: "agent-echo",
+          avatar_key: "figure:note_03:DA785A",
+          compacting: false,
+          display_name: "Echo",
+          error_streak: 0,
+          room_id: "room-launch",
+          state: "idle",
+          updated_at: now,
+        },
+      ],
+      generated_at: now,
+      handoff_edges: [],
+      studio_lighting: "day",
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              { simple: true } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/t/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const echoBadge = await screen.findByTestId(
+      "ops-canvas-figure-badge-agent:agent-echo",
+    );
+    await waitFor(() => {
+      expect(echoBadge).toHaveAttribute("data-figure-id", "note_03");
+      expect(echoBadge).toHaveAttribute("data-figure-number", "#57");
+    });
+
+    view.unmount();
+    queryClient.clear();
+  });
+
+  it("moves focus into the Turntable dialog on open and restores focus to the trigger on Escape and close button", async () => {
+    const { runtime, tenantId } = setupRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              { simple: true } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/t/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const lyraBadge = await screen.findByTestId(
+      "ops-canvas-figure-badge-agent:agent-lyra",
+    );
+    lyraBadge.focus();
+    expect(document.activeElement).toBe(lyraBadge);
+
+    fireEvent.click(lyraBadge);
+    const popover = await screen.findByTestId("ops-canvas-turntable-popover");
+    await waitFor(() => {
+      expect(popover.contains(document.activeElement)).toBe(true);
+    });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("ops-canvas-turntable-popover"),
+      ).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(lyraBadge);
+    });
+
+    // Reopen and close via close button -> focus also restores to trigger.
+    fireEvent.click(lyraBadge);
+    const reopened = await screen.findByTestId("ops-canvas-turntable-popover");
+    await waitFor(() => {
+      expect(reopened.contains(document.activeElement)).toBe(true);
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-turntable-close"));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("ops-canvas-turntable-popover"),
+      ).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(lyraBadge);
+    });
+
+    view.unmount();
+    queryClient.clear();
+  });
+
+  it("isolates lazy chunk rejections inside CanvasTurntableBoundary with an instant loading shell and closeable 2D fallback", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const onClose = vi.fn();
+    let rejectChunk!: (err: Error) => void;
+    const FailingLazyPopover = lazy(
+      () =>
+        new Promise<{ default: () => null }>((_resolve, reject) => {
+          rejectChunk = reject;
+        }),
+    );
+
+    const figureInfo = resolveCanvasAgentFigure({
+      actorId: "agent-lyra",
+      avatarKey: "figure:band_06:C5AFDC",
+      name: "Lyra",
+      overrides: {},
+    });
+
+    const view = render(
+      <MemoryRouter initialEntries={["/t/ten-1/studio#canvas"]}>
+        <div data-testid="canvas-host-alive">Host intact</div>
+        <CanvasTurntableBoundary
+          actorId="agent-lyra"
+          agentTitle="Lyra"
+          figureInfo={figureInfo}
+          nodeId="agent:agent-lyra"
+          onBeforeOpenTower={vi.fn()}
+          onClose={onClose}
+          roomHref="/t/ten-1/rooms/room-design/chat"
+          towerHref="/t/ten-1/studio#tower?actor=agent-lyra"
+        >
+          <FailingLazyPopover />
+        </CanvasTurntableBoundary>
+      </MemoryRouter>,
+    );
+
+    // 1. Instant zero-WebGL loading shell renders while lazy chunk is pending.
+    expect(
+      screen.getByTestId("ops-canvas-turntable-loading-shell"),
+    ).toBeInTheDocument();
+
+    // 2. Rejecting the lazy chunk degrades cleanly to closeable 2D fallback without crashing host.
+    act(() => {
+      rejectChunk(new Error("Simulated chunk preload error"));
+    });
+
+    const fallbackDialog = await screen.findByTestId(
+      "ops-canvas-turntable-error-fallback",
+    );
+    expect(fallbackDialog).toHaveAttribute("role", "dialog");
+    expect(screen.getByTestId("canvas-host-alive")).toBeInTheDocument();
+    expect(screen.getByTestId("ops-canvas-view-in-tower")).toBeInTheDocument();
+
+    const closeBtn = screen.getByTestId("ops-canvas-turntable-close");
+    expect(closeBtn).toHaveAttribute("data-voice-close", "");
+    fireEvent.click(closeBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+    consoleErrorSpy.mockRestore();
   });
 });
