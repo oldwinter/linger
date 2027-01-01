@@ -90,6 +90,7 @@ check-heavy-lane:
 # plan selects every check; without one, the whole repository.
 check-repository:
 	pnpm env:inventory:check
+	node scripts/ci/check-agent-context-budget.mjs
 	@if [ -z "$(strip $(BASE))" ] || [ "$$($(CHECK_PLAN) --format scope)" = all ]; then \
 		echo "pnpm format:check && pnpm lint"; pnpm format:check && pnpm lint; \
 	else \
