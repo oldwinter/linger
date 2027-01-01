@@ -17,7 +17,7 @@ import type {
 import {
   normalizeLocalSpeechModels,
   normalizeLocalSpeechView,
-} from "./voice-inventory";
+} from "./voice-inventory-normalize";
 import { legacySpeechModelId } from "./voice-model-choice";
 
 const voiceSettingsPath = "/v0/tenants/{tenantId}/voice-settings";

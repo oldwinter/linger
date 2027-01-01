@@ -11,7 +11,7 @@ import type { Message } from "@/i18n/messages";
 import {
   normalizeLocalTtsModels,
   normalizeLocalTtsVoices,
-} from "./voice-inventory";
+} from "./voice-inventory-normalize";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import { fallbackReasonCopy } from "./voice-speech-copy";
 

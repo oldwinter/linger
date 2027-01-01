@@ -12,7 +12,7 @@ import type {
 import {
   normalizeLocalTtsModels,
   normalizeLocalTtsView,
-} from "./voice-inventory";
+} from "./voice-inventory-normalize";
 import {
   DEFAULT_VOICE_SETTINGS,
   isRemoteAudio,
