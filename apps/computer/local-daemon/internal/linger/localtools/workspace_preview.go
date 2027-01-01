@@ -132,26 +132,11 @@ func (p *workspacePreview) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// Stat through the confined os.Root before opening so a Unix FIFO or
-	// device node in the workspace cannot block the HTTP handler in Open.
-	preInfo, err := p.root.Lstat(relReal)
+	// Open through the confined os.Root handle without blocking on FIFOs and
+	// verify the opened descriptor is a single-link regular file inside rootReal.
+	f, info, err := openConfinedSingleLinkFile(p.root, relReal)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	if !preInfo.Mode().IsRegular() {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	// Open through the confined os.Root handle and stat the opened descriptor
-	// so symlink swaps or renames after EvalSymlinks cannot escape rootReal.
-	f, err := p.root.Open(relReal)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errConfinedNotRegular) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
@@ -159,11 +144,6 @@ func (p *workspacePreview) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
 	if ct := previewContentType(realTarget); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
