@@ -2477,7 +2477,7 @@ function WorkItemsError({
         </h1>
         <p className="mt-2 text-sm leading-6 text-app-muted">
           {error instanceof TeamHubError
-            ? teamHubErrorText(error, t)
+            ? formatSafeUiError(error, teamHubErrorText(error, t))
             : formatSafeUiError(error, t(m.loadFailed))}
         </p>
         <Button className="mt-5" disabled={isRetrying} onClick={onRetry}>

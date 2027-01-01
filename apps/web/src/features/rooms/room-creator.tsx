@@ -132,7 +132,7 @@ export function RoomCreator({
             : error instanceof TeamHubError && error.code === "ROOM_NAME_TAKEN"
               ? t(m.defaultNamesTaken)
               : error instanceof TeamHubError
-                ? teamHubErrorText(error, t)
+                ? formatSafeUiError(error, teamHubErrorText(error, t))
                 : formatSafeUiError(error, t(m.createUnconfirmed))
       }
       onClose={onClose}

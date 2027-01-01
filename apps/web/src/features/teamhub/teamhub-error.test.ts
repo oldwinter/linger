@@ -160,16 +160,18 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       const serverErr = await readTeamHubError(
         teamHubResponse("SERVICE_UNAVAILABLE", sample, 503),
       );
-      expect(serverErr.message).toBe(
+      expect(teamHubErrorText(serverErr, translate)).toBe(
         "The server is temporarily unavailable. Try again shortly.",
       );
+      expect(serverErr.serverMessage).toBe(sample);
 
       const clientErr = await readTeamHubError(
         teamHubResponse("INVALID_REQUEST", sample, 400),
       );
-      expect(clientErr.message).toBe(
+      expect(teamHubErrorText(clientErr, translate)).toBe(
         "The server could not complete this request (400). Try again.",
       );
+      expect(clientErr.serverMessage).toBe(sample);
     }
   });
 

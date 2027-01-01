@@ -50,7 +50,10 @@ export function WorkItemCommentsList({
         >
           <p>
             {commentsQuery.error instanceof TeamHubError
-              ? teamHubErrorText(commentsQuery.error, t)
+              ? formatSafeUiError(
+                  commentsQuery.error,
+                  teamHubErrorText(commentsQuery.error, t),
+                )
               : formatSafeUiError(commentsQuery.error, t(m.commentsLoadFailed))}
           </p>
           <Button

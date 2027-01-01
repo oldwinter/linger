@@ -121,7 +121,7 @@ function useMountedSimpleErrorToast(isSimpleMode: boolean, t: Translate) {
         !mountedRef.current || simpleRef.current
           ? fallback
           : cause instanceof TeamHubError
-            ? teamHubErrorText(cause, t)
+            ? formatSafeUiError(cause, teamHubErrorText(cause, t))
             : formatSafeUiError(cause, fallback),
       tone: "danger",
     });

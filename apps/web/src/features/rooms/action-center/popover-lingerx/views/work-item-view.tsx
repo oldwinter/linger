@@ -206,7 +206,10 @@ export function WorkItemPopoverView({
         : isSimpleMode
           ? actionErrorState.fallback
           : actionErrorState.error instanceof TeamHubError
-            ? teamHubErrorText(actionErrorState.error, t)
+            ? formatSafeUiError(
+                actionErrorState.error,
+                teamHubErrorText(actionErrorState.error, t),
+              )
             : formatSafeUiError(
                 actionErrorState.error,
                 formatPopoverError(

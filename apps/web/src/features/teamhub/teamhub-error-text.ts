@@ -1,6 +1,9 @@
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { formatSafeUiError } from "@/lib/safe-error-detail";
+import {
+  formatSafeUiError,
+  hasUnsafeErrorDetail,
+} from "@/lib/safe-error-detail";
 
 import { teamHubErrorMessages as m } from "./teamhub-error.messages";
 
@@ -43,7 +46,17 @@ export function teamHubErrorText(
   if (message) return t(message);
   const fallback = statusText(error.status, t);
   if (error.code === `HTTP_${error.status}`) return fallback;
-  return formatSafeUiError(error, fallback);
+  const raw = error.message?.trim() ?? "";
+  // readTeamHubError stores this result on TeamHubError.message. Callers that
+  // pass a domain fallback to formatSafeUiError must still see the raw detail
+  // so they can substitute that fallback. Direct rendering redacts below.
+  if (!(error instanceof Error) && raw && hasUnsafeErrorDetail(raw)) {
+    return raw;
+  }
+  return formatSafeUiError(
+    error instanceof Error ? error : { message: error.message },
+    fallback,
+  );
 }
 
 // Only the status class is meaningful without a TeamHub error body.

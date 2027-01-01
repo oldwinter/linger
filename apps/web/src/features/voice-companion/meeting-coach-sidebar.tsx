@@ -206,7 +206,9 @@ export function MeetingCoachSidebar({
               aria-label={t(m.coachResetAriaLabel)}
               data-voice-risk="never"
               disabled={isUpdating}
-              onClick={() => runWithBooleanLock(resetInFlightRef, onReset)}
+              onClick={() =>
+                runWithBooleanLock(resetInFlightRef, () => onReset())
+              }
               size="compact"
               tone="ghost"
             >
