@@ -33,9 +33,11 @@ const CONFLICTING_LOCALE_VARS = [
   "LANGUAGE",
   "LC_COLLATE",
   "LC_CTYPE",
+  "LC_IDENTIFICATION",
   "LC_MESSAGES",
   "LC_MONETARY",
   "LC_NUMERIC",
+  "LC_PAPER",
   "LC_TIME",
 ] as const;
 
@@ -50,17 +52,24 @@ const CONFLICTING_PG_VARS = [
   "PGPASSFILE",
   "PGOPTIONS",
   "PGSSLMODE",
+  "PGSSLNEGOTIATION",
   "PGSSLCERT",
+  "PGSSLCERTMODE",
   "PGSSLKEY",
+  "PGSSLKEYLOGFILE",
   "PGSSLROOTCERT",
   "PGSSLCRL",
   "PGSSLCRLDIR",
   "PGSSLSNI",
   "PGSSLMINPROTOCOLVERSION",
   "PGSSLMAXPROTOCOLVERSION",
+  "PGMINPROTOCOLVERSION",
+  "PGMAXPROTOCOLVERSION",
   "PGGSSENCMODE",
   "PGGSSLIB",
+  "PGGSSDELEGATION",
   "PGCHANNELBINDING",
+  "PGREQUIREAUTH",
   "PGREQUIREPEER",
   "PGREQUIRESSL",
   "PGKRBSRVNAME",
@@ -68,8 +77,14 @@ const CONFLICTING_PG_VARS = [
   "PGCLIENTENCODING",
   "PGAPPNAME",
   "PGCONNECT_TIMEOUT",
+  "PGLOADBALANCEHOSTS",
   "PGTARGETSESSIONATTRS",
+  "PG_FUTURE_LIBPQ_OPTION",
 ] as const;
+
+function shSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
 
 afterEach(async () => {
   await Promise.all(
@@ -151,8 +166,10 @@ interface FakePgFixture {
 
 async function createFakePgFixture(options?: {
   readonly pgCtlStartMode?: PgCtlStartMode;
+  readonly pgCtlExitCode?: number;
 }): Promise<FakePgFixture> {
   const mode = options?.pgCtlStartMode ?? "succeed";
+  const failExitCode = options?.pgCtlExitCode ?? 1;
   const root = await makeTempDir("linger-with-test-db-");
   const pgBin = path.join(root, "pg-bin");
   const fakeHome = path.join(root, "home");
@@ -171,7 +188,7 @@ async function createFakePgFixture(options?: {
     path.join(pgBin, "postgres"),
     `#!/usr/bin/env bash
 set -euo pipefail
-env > ${JSON.stringify(path.join(envDir, "postgres.env"))}
+env > ${shSingleQuote(path.join(envDir, "postgres.env"))}
 printf 'postgres (PostgreSQL) 17.12 (Fake)\\n'
 `,
   );
@@ -180,7 +197,7 @@ printf 'postgres (PostgreSQL) 17.12 (Fake)\\n'
     path.join(pgBin, "initdb"),
     `#!/usr/bin/env bash
 set -euo pipefail
-env > ${JSON.stringify(path.join(envDir, "initdb.env"))}
+env > ${shSingleQuote(path.join(envDir, "initdb.env"))}
 data_dir=""
 while (($# > 0)); do
   case "$1" in
@@ -207,7 +224,7 @@ mkdir -p "$data_dir"
   if (mode === "fail-normal-diagnostics") {
     pgCtlStartBehavior = `
     pg_root=$(dirname "$log_file")
-    printf 'PG_ROOT=%s\\n' "$pg_root" > ${JSON.stringify(secretsFile)}
+    printf 'PG_ROOT=%s\\n' "$pg_root" > ${shSingleQuote(secretsFile)}
     long_line=$(printf 'x%.0s' {1..340})
     {
       printf 'EARLY_DROPPED_NOISE_01\\n'
@@ -220,7 +237,7 @@ mkdir -p "$data_dir"
       printf 'LOG: line 02 home=%s/config.ini\\n' "\${HOME:-}"
       printf 'LOG: line 03 bypass check passed on loopback\\n'
       printf 'LOG: line 04 https://127.0.0.1:5432/healthz ok\\n'
-      printf 'LOG: line 05 \\033]0;window-title\\007\\033[31mcolored startup message\\033[0m\\r\\n'
+      printf 'LOG: line 05 \\033]0;bel-title\\007\\033]0;st-title\\033\\\\\\033[31mcolored startup message\\033[0m\\r\\n'
       printf 'LOG: line 06 long=%s\\n' "$long_line"
       printf 'LOG: line 07 listening on IPv4 address "127.0.0.1", port 54321\\n'
       printf 'LOG: line 08 starting PostgreSQL 17.12 (Homebrew)\\n'
@@ -230,12 +247,12 @@ mkdir -p "$data_dir"
       printf 'LOG: line 12 unterminated final diagnostic line'
     } > "$log_file"
     printf 'pg_ctl: could not start server\\nExamine the log output.\\n' >&2
-    exit 1
+    exit ${failExitCode}
   `;
   } else if (mode === "fail-uri-edge-cases") {
     pgCtlStartBehavior = `
     pg_root=$(dirname "$log_file")
-    printf 'PG_ROOT=%s\\n' "$pg_root" > ${JSON.stringify(secretsFile)}
+    printf 'PG_ROOT=%s\\n' "$pg_root" > ${shSingleQuote(secretsFile)}
     cat <<'EOFLOG' > "$log_file"
 LOG: replica=https://unit:demo'value@example.test/path
 LOG: replica=https://unit:demo,value@example.test/path
@@ -249,12 +266,12 @@ LOG: custom=redis://ruser:rpass@127.0.0.1:6379/0
 LOG: 2027-01-01 14:21:17.811 CST [77333] FATAL:  postmaster became multithreaded during startup
 EOFLOG
     printf 'pg_ctl: could not start server\\n' >&2
-    exit 1
+    exit ${failExitCode}
   `;
   } else if (mode === "fail-sensitive-keywords") {
     pgCtlStartBehavior = `
     pg_root=$(dirname "$log_file")
-    printf 'PG_ROOT=%s\\n' "$pg_root" > ${JSON.stringify(secretsFile)}
+    printf 'PG_ROOT=%s\\n' "$pg_root" > ${shSingleQuote(secretsFile)}
     pad=$(printf 'z%.0s' {1..320})
     {
       printf 'LOG: detail password=my_db_pass host=127.0.0.1\\n'
@@ -271,39 +288,40 @@ EOFLOG
       printf 'LOG: bypass check passed without leaking\\n'
     } > "$log_file"
     printf 'pg_ctl: could not start server\\n' >&2
-    exit 1
+    exit ${failExitCode}
   `;
   } else if (mode === "fail-literal-secrets-and-metachars") {
     pgCtlStartBehavior = `
     pg_root=$(dirname "$log_file")
+    generated_pw=$(cat "$pg_root/password")
     {
       printf 'PG_ROOT=%s\\n' "$pg_root"
-      printf 'PGPASSWORD=%s\\n' "\${PGPASSWORD:-}"
+      printf 'PGPASSWORD=%s\\n' "$generated_pw"
       printf 'TEAMHUB_TEST_RUN_TOKEN=%s\\n' "\${TEAMHUB_TEST_RUN_TOKEN:-}"
-    } > ${JSON.stringify(secretsFile)}
+    } > ${shSingleQuote(secretsFile)}
     {
-      printf 'LOG: literal-pw %s\\n' "\${PGPASSWORD:-}"
+      printf 'LOG: literal-pw %s\\n' "$generated_pw"
       printf 'LOG: literal-tok %s\\n' "\${TEAMHUB_TEST_RUN_TOKEN:-}"
       printf 'LOG: safe-home %s\\\\pg.conf and root %s/data\\n' "\${HOME:-}" "$pg_root"
       printf 'LOG: 2027-01-01 14:21:17.811 CST [77333] HINT:  Set the LC_ALL environment variable to a valid locale.\\n'
     } > "$log_file"
     printf 'pg_ctl: could not start server\\n' >&2
-    exit 1
+    exit ${failExitCode}
   `;
   } else if (mode === "fail-missing-log") {
     pgCtlStartBehavior = `
     pg_root=$(dirname "$log_file")
-    printf 'PG_ROOT=%s\\n' "$pg_root" > ${JSON.stringify(secretsFile)}
+    printf 'PG_ROOT=%s\\n' "$pg_root" > ${shSingleQuote(secretsFile)}
     printf 'pg_ctl: could not start server\\n' >&2
-    exit 1
+    exit ${failExitCode}
   `;
   } else if (mode === "fail-empty-log") {
     pgCtlStartBehavior = `
     pg_root=$(dirname "$log_file")
-    printf 'PG_ROOT=%s\\n' "$pg_root" > ${JSON.stringify(secretsFile)}
+    printf 'PG_ROOT=%s\\n' "$pg_root" > ${shSingleQuote(secretsFile)}
     printf '   \\n\\t\\r\\n' > "$log_file"
     printf 'pg_ctl: could not start server\\n' >&2
-    exit 1
+    exit ${failExitCode}
   `;
   }
 
@@ -336,7 +354,7 @@ while (($# > 0)); do
       ;;
   esac
 done
-env > ${JSON.stringify(envDir)}"/pg_ctl_\${action}.env"
+env > ${shSingleQuote(envDir)}"/pg_ctl_\${action}.env"
 if [[ "$action" == "start" ]]; then
   ${pgCtlStartBehavior}
 fi
@@ -352,7 +370,7 @@ exit 1
     path.join(pgBin, "createdb"),
     `#!/usr/bin/env bash
 set -euo pipefail
-env > ${JSON.stringify(path.join(envDir, "createdb.env"))}
+env > ${shSingleQuote(path.join(envDir, "createdb.env"))}
 `,
   );
 
@@ -360,7 +378,7 @@ env > ${JSON.stringify(path.join(envDir, "createdb.env"))}
     path.join(pgBin, "psql"),
     `#!/usr/bin/env bash
 set -euo pipefail
-env > ${JSON.stringify(path.join(envDir, "psql.env"))}
+env > ${shSingleQuote(path.join(envDir, "psql.env"))}
 `,
   );
 
@@ -368,7 +386,7 @@ env > ${JSON.stringify(path.join(envDir, "psql.env"))}
     childScript,
     `#!/usr/bin/env bash
 set -euo pipefail
-env > ${JSON.stringify(childEnvFile)}
+env > ${shSingleQuote(childEnvFile)}
 `,
   );
 
@@ -418,13 +436,19 @@ describe("scripts/verification/with-test-database.sh", () => {
       );
       expect(captured.LC_ALL, `${tool} LC_ALL`).toBe("C");
       expect(captured.LANG, `${tool} LANG`).toBe("C");
+      expect(
+        captured.WITH_TEST_DB_PGPASSWORD,
+        `${tool} internal pw`,
+      ).toBeUndefined();
       for (const localeVar of CONFLICTING_LOCALE_VARS) {
         expect(captured[localeVar], `${tool} ${localeVar}`).toBeUndefined();
       }
-      if (tool !== "postgres") {
+      if (tool === "createdb" || tool === "psql") {
         expect(captured.PGPASSWORD, `${tool} PGPASSWORD`).toMatch(
           /^[0-9a-f]{40}$/,
         );
+      } else {
+        expect(captured.PGPASSWORD, `${tool} PGPASSWORD`).toBeUndefined();
       }
     }
 
@@ -453,34 +477,46 @@ describe("scripts/verification/with-test-database.sh", () => {
       E2E_REAL_PG_BIN: fixture.pgBin,
       TEAMHUB_TEST_POSTGRES_PORT: String(port),
       LANG: "UTF-8",
+      LC_ALL: "en_US.UTF-8",
       LANGUAGE: "zh_CN",
       LC_COLLATE: "en_US.UTF-8",
       LC_CTYPE: "UTF-8",
+      LC_IDENTIFICATION: "zh_CN.UTF-8",
       LC_MESSAGES: "zh_CN.UTF-8",
       LC_MONETARY: "en_US.UTF-8",
       LC_NUMERIC: "en_US.UTF-8",
+      LC_PAPER: "en_US.UTF-8",
       LC_TIME: "en_US.UTF-8",
       PGHOST: "10.0.0.1",
       PGHOSTADDR: "10.0.0.1",
       PGPORT: "9999",
       PGDATABASE: "prod",
       PGUSER: "admin",
+      PGPASSWORD: "host-secret-password",
+      WITH_TEST_DB_PGPASSWORD: "host-spoofed-password",
       PGSERVICE: "prod",
       PGSERVICEFILE: "/tmp/pg_service.conf",
       PGPASSFILE: "/tmp/host-pgpass",
       PGOPTIONS: "-c statement_timeout=1",
-      PGSSLMODE: "require",
+      PGSSLMODE: "verify-full",
+      PGSSLNEGOTIATION: "direct",
       PGSSLCERT: "/tmp/client.crt",
+      PGSSLCERTMODE: "require",
       PGSSLKEY: "/tmp/client.key",
+      PGSSLKEYLOGFILE: "/tmp/ssl-keylog.txt",
       PGSSLROOTCERT: "/tmp/root.crt",
       PGSSLCRL: "/tmp/root.crl",
       PGSSLCRLDIR: "/tmp/crl",
       PGSSLSNI: "1",
       PGSSLMINPROTOCOLVERSION: "TLSv1.3",
       PGSSLMAXPROTOCOLVERSION: "TLSv1.3",
+      PGMINPROTOCOLVERSION: "3.0",
+      PGMAXPROTOCOLVERSION: "3.0",
       PGGSSENCMODE: "require",
       PGGSSLIB: "gssapi",
+      PGGSSDELEGATION: "1",
       PGCHANNELBINDING: "require",
+      PGREQUIREAUTH: "md5",
       PGREQUIREPEER: "postgres",
       PGREQUIRESSL: "1",
       PGKRBSRVNAME: "postgres",
@@ -488,7 +524,9 @@ describe("scripts/verification/with-test-database.sh", () => {
       PGCLIENTENCODING: "LATIN1",
       PGAPPNAME: "host-app",
       PGCONNECT_TIMEOUT: "1",
-      PGTARGETSESSIONATTRS: "read-write",
+      PGLOADBALANCEHOSTS: "random",
+      PGTARGETSESSIONATTRS: "read-only",
+      PG_FUTURE_LIBPQ_OPTION: "future-value",
       OPENSSL_CONF: "/tmp/custom-openssl.cnf",
       OPENSSL_MODULES: "/tmp/custom-ossl-modules",
       SSL_CERT_FILE: "/tmp/custom-ca.pem",
@@ -518,6 +556,14 @@ describe("scripts/verification/with-test-database.sh", () => {
       );
       expect(captured.LC_ALL, `${tool} LC_ALL`).toBe("C");
       expect(captured.LANG, `${tool} LANG`).toBe("C");
+      expect(
+        Object.keys(captured).filter((key) => key.startsWith("LC_")),
+        `${tool} LC_* keys`,
+      ).toEqual(["LC_ALL"]);
+      expect(
+        captured.WITH_TEST_DB_PGPASSWORD,
+        `${tool} internal pw`,
+      ).toBeUndefined();
       for (const localeVar of CONFLICTING_LOCALE_VARS) {
         expect(captured[localeVar], `${tool} ${localeVar}`).toBeUndefined();
       }
@@ -533,18 +579,36 @@ describe("scripts/verification/with-test-database.sh", () => {
       expect(captured.HOME).toBe(fixture.fakeHome);
       expect(captured.TMPDIR).toBe(fixture.fakeTmp);
       expect(captured.PATH).toBe(env.PATH);
-      if (tool !== "postgres") {
+      const pgKeys = Object.keys(captured).filter((key) =>
+        key.startsWith("PG"),
+      );
+      if (tool === "createdb" || tool === "psql") {
+        expect(pgKeys, `${tool} PG* keys`).toEqual(["PGPASSWORD"]);
         expect(captured.PGPASSWORD, `${tool} PGPASSWORD`).toMatch(
           /^[0-9a-f]{40}$/,
         );
+        expect(captured.PGPASSWORD).not.toBe("host-secret-password");
+        expect(captured.PGPASSWORD).not.toBe("host-spoofed-password");
+      } else {
+        expect(pgKeys, `${tool} PG* keys`).toEqual([]);
       }
     }
 
     const childEnv = parseEnvDump(await readFile(fixture.childEnvFile, "utf8"));
     expect(childEnv.LANG).toBe("UTF-8");
+    expect(childEnv.LC_ALL).toBe("en_US.UTF-8");
     expect(childEnv.LC_CTYPE).toBe("UTF-8");
+    expect(childEnv.LC_IDENTIFICATION).toBe("zh_CN.UTF-8");
     expect(childEnv.LANGUAGE).toBe("zh_CN");
-    expect(childEnv.PGSSLMODE).toBe("require");
+    expect(childEnv.PGSSLMODE).toBe("verify-full");
+    expect(childEnv.PGSSLNEGOTIATION).toBe("direct");
+    expect(childEnv.PGREQUIREAUTH).toBe("md5");
+    expect(childEnv.PGSSLCERTMODE).toBe("require");
+    expect(childEnv.PGLOADBALANCEHOSTS).toBe("random");
+    expect(childEnv.PGTARGETSESSIONATTRS).toBe("read-only");
+    expect(childEnv.PGGSSDELEGATION).toBe("1");
+    expect(childEnv.PGSSLKEYLOGFILE).toBe("/tmp/ssl-keylog.txt");
+    expect(childEnv.PG_FUTURE_LIBPQ_OPTION).toBe("future-value");
     expect(childEnv.PGOPTIONS).toBe("-c statement_timeout=1");
     expect(childEnv.TZ).toBe("America/Los_Angeles");
     expect(childEnv.OPENSSL_CONF).toBe("/tmp/custom-openssl.cnf");
@@ -607,11 +671,41 @@ describe("scripts/verification/with-test-database.sh", () => {
       fixture.fakeHome,
       fakeHomeReal,
       "EARLY_DROPPED_NOISE_01",
-      "window-title",
+      "bel-title",
+      "st-title",
       "\u001b",
     ]) {
       expect(combined).not.toContain(forbidden);
     }
+  });
+
+  it("preserves non-zero pg_ctl exit status while printing sanitized server.log tail", async () => {
+    const fixture = await createFakePgFixture({
+      pgCtlStartMode: "fail-normal-diagnostics",
+      pgCtlExitCode: 37,
+    });
+    const port = await allocatePort();
+
+    const result = spawnSync("bash", [scriptPath, fixture.childScript], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: fixture.fakeHome,
+        TMPDIR: fixture.fakeTmp,
+        E2E_REAL_PG_BIN: fixture.pgBin,
+        TEAMHUB_TEST_POSTGRES_PORT: String(port),
+      },
+    });
+
+    expect(result.status).toBe(37);
+    const tailLines = extractSanitizedTailLines(result.stderr);
+    expect(tailLines[8]).toBe(
+      "2027-01-01 14:21:17.811 CST [77333] FATAL:  postmaster became multithreaded during startup",
+    );
+    const secrets = parseEnvDump(await readFile(fixture.secretsFile, "utf8"));
+    expect(secrets.PG_ROOT).toBeTruthy();
+    expect(existsSync(secrets.PG_ROOT!)).toBe(false);
   });
 
   it("does not mangle paths when HOME is /", async () => {
@@ -876,8 +970,8 @@ exit 1
       delegateStub,
       `#!/usr/bin/env bash
 set -euo pipefail
-env > ${JSON.stringify(delegateEnvFile)}
-printf '%s\\n' "$@" > ${JSON.stringify(delegateArgsFile)}
+env > ${shSingleQuote(delegateEnvFile)}
+printf '%s\\n' "$@" > ${shSingleQuote(delegateArgsFile)}
 `,
     );
 

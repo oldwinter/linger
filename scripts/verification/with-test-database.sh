@@ -7,25 +7,34 @@ if [[ -z ${E2E_REAL_PG_BIN:-} ]]; then
   exec apps/teamhub/scripts/with-test-database.sh "$@"
 fi
 
+unset WITH_TEST_DB_PGPASSWORD
 bin=$E2E_REAL_PG_BIN
 port=${TEAMHUB_TEST_POSTGRES_PORT:?missing isolated port}
 [[ $port =~ ^[0-9]+$ && $port -gt 1024 && $port -lt 65536 && $port != 54339 && $port != 5432 ]]
 
 # Isolate PostgreSQL binaries from missing or macOS encoding-only locale vars
 # (which make Homebrew libintl query CoreFoundation/cfprefsd and spawn a thread
-# before postmaster's pthread_is_threaded_np guard) and host PG* overrides,
+# before postmaster's pthread_is_threaded_np guard) and all host PG* overrides,
 # without mutating the downstream test command's environment.
 run_pg() {
   (
-    unset LANGUAGE LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME \
-      PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER \
-      PGSERVICE PGSERVICEFILE PGPASSFILE PGOPTIONS \
-      PGSSLMODE PGSSLCERT PGSSLKEY PGSSLROOTCERT PGSSLCRL PGSSLCRLDIR \
-      PGSSLSNI PGSSLMINPROTOCOLVERSION PGSSLMAXPROTOCOLVERSION \
-      PGGSSENCMODE PGGSSLIB PGCHANNELBINDING PGREQUIREPEER PGREQUIRESSL \
-      PGKRBSRVNAME PGDATA PGCLIENTENCODING PGAPPNAME PGCONNECT_TIMEOUT \
-      PGTARGETSESSIONATTRS
+    local var
     export LC_ALL=C LANG=C
+    unset LANGUAGE
+    while IFS= read -r var; do
+      if [[ -n $var && $var != LC_ALL ]]; then
+        unset "$var"
+      fi
+    done < <(compgen -e LC_ || true)
+    while IFS= read -r var; do
+      if [[ -n $var ]]; then
+        unset "$var"
+      fi
+    done < <(compgen -e PG || true)
+    if [[ -n ${WITH_TEST_DB_PGPASSWORD+x} ]]; then
+      export PGPASSWORD="$WITH_TEST_DB_PGPASSWORD"
+      unset WITH_TEST_DB_PGPASSWORD
+    fi
     exec "$@"
   )
 }
@@ -117,7 +126,7 @@ print_sanitized_pg_log() {
         }
         {
           line = $0
-          gsub(/\033\][^\007\033]*(\007|\033\\)/, "", line)
+          gsub(/\033][^\007\033]*(\007|\033\\)/, "", line)
           gsub(/\033\[[0-9;?]*[ -\057]*[@-~]/, "", line)
           gsub(/[\001-\010\013-\037\177]/, "", line)
           sub(/^[ \t]+/, "", line)
@@ -191,12 +200,14 @@ export TEAMHUB_ARTIFACT_STORAGE_ROOT="$root/artifacts"
 mkdir "$TEAMHUB_ARTIFACT_STORAGE_ROOT"
 printf '%s\n' "$PGPASSWORD" > "$root/password"
 run_pg "$bin/initdb" -D "$root/data" -U teamhub --pwfile="$root/password" -A scram-sha-256 --no-locale -E UTF8 >/dev/null
-if ! run_pg "$bin/pg_ctl" -D "$root/data" -l "$root/server.log" -w -o "-h 127.0.0.1 -k '' -p $port -F -c max_connections=128" start; then
+pg_ctl_status=0
+run_pg "$bin/pg_ctl" -D "$root/data" -l "$root/server.log" -w -o "-h 127.0.0.1 -k '' -p $port -F -c max_connections=128" start || pg_ctl_status=$?
+if [[ $pg_ctl_status -ne 0 ]]; then
   print_sanitized_pg_log "$root/server.log"
-  exit 1
+  exit "$pg_ctl_status"
 fi
-run_pg "$bin/createdb" -h 127.0.0.1 -p "$port" -U teamhub teamhub_test_control
-run_pg "$bin/psql" -X -h 127.0.0.1 -p "$port" -U teamhub -d teamhub_test_control -v ON_ERROR_STOP=1 \
+WITH_TEST_DB_PGPASSWORD="$PGPASSWORD" run_pg "$bin/createdb" -h 127.0.0.1 -p "$port" -U teamhub teamhub_test_control
+WITH_TEST_DB_PGPASSWORD="$PGPASSWORD" run_pg "$bin/psql" -X -h 127.0.0.1 -p "$port" -U teamhub -d teamhub_test_control -v ON_ERROR_STOP=1 \
   -c 'create table teamhub_test_sentinel(run_token text primary key)' \
   -c "insert into teamhub_test_sentinel values ('$TEAMHUB_TEST_RUN_TOKEN')" >/dev/null
 export TEST_DATABASE_URL="postgres://teamhub:$PGPASSWORD@127.0.0.1:$port/teamhub_test_control?sslmode=disable"
