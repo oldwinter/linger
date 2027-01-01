@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -28,10 +29,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
-import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.ondevice.AcceleratorPreference
 import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
@@ -45,6 +48,7 @@ import dev.oldwinter.lingerx.ondevice.ThinkingEffort
 import dev.oldwinter.lingerx.ui.components.DownloadPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LocalModes
+import dev.oldwinter.lingerx.ui.components.OnDeviceEngineErrorBanner
 import dev.oldwinter.lingerx.ui.components.OnDeviceHardwareHealthCard
 import dev.oldwinter.lingerx.ui.components.OnDeviceModelCenterCard
 import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
@@ -87,6 +91,7 @@ fun OnDeviceSettingsScreen(
     val state by controller.state.collectAsState()
     val colors = TownTheme.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val modeControls = LocalModes.current
     val interfaceMode = interfaceModeOverride
@@ -99,8 +104,7 @@ fun OnDeviceSettingsScreen(
     var preflightLoading by remember { mutableStateOf(false) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var externalHighlightModelId by remember { mutableStateOf<String?>(null) }
-    var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
-    var upgradeFlowActive by rememberSaveable { mutableStateOf(false) }
+    var pendingUpgradeState by rememberSaveable { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState.IDLE) }
     var freeingMemoryInProgress by remember { mutableStateOf(false) }
     var hexagonActionInProgress by remember { mutableStateOf(false) }
     var htpResetState by remember { mutableStateOf(OnDeviceUiProjections.HtpSafeModeRecoveryState()) }
@@ -111,28 +115,24 @@ fun OnDeviceSettingsScreen(
         val (nextPending, action) = OnDeviceUiProjections.beginInferPackUpgrade(
             guidance = packGuidance,
             canRequestInstalls = ApkInstaller.canRequestInstalls(context),
+            packPhase = state.inferPack.phase,
         )
         pendingUpgradeState = nextPending
         when (action) {
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED -> Unit
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION -> {
-                upgradeFlowActive = false
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION ->
                 ApkInstaller.openUnknownSourcesSettings(context)
-            }
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL -> {
-                upgradeFlowActive = true
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED ->
+                controller.installStagedInferPackBase()
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL ->
                 controller.removeInferPackBase()
-            }
-            OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT -> {
-                upgradeFlowActive = true
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT ->
                 controller.installInferPackBase()
-            }
         }
     }
 
     fun cancelInferPackUpgrade() {
-        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
-        upgradeFlowActive = false
+        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
         controller.cancelInferPackBaseDownload()
     }
 
@@ -221,25 +221,15 @@ fun OnDeviceSettingsScreen(
             OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR -> {
                 controller.installInferPackBase()
             }
-            OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY -> {
-                if (!state.inferPack.isBusy && state.inferPack.phase == NativePackPhase.READY) {
-                    upgradeFlowActive = false
-                }
-            }
+            OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY -> Unit
             OnDeviceUiProjections.PendingPackUpgradeAction.NONE -> {
                 if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
                     delay(1_500L)
                     if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
-                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
-                        upgradeFlowActive = false
+                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
                     }
                 }
             }
-        }
-        if (packGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE ||
-            packGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UNSUPPORTED
-        ) {
-            upgradeFlowActive = false
         }
     }
 
@@ -271,6 +261,20 @@ fun OnDeviceSettingsScreen(
 
     LaunchedEffect(Unit) {
         controller.refreshHardwareAndDisk()
+    }
+    DisposableEffect(lifecycleOwner, controller) {
+        var sawFirstResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawFirstResume) {
+                    controller.refreshHardwareAndDisk()
+                } else {
+                    sawFirstResume = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(state.config.localServerModel) {
         if (state.config.localServerModel.isNotBlank() && extModelDraft.isBlank()) {
@@ -306,7 +310,14 @@ fun OnDeviceSettingsScreen(
         modifier = modifier,
     ) {
         if (!state.engineError.isNullOrBlank()) {
-            TownNoticeBanner(message = state.engineError!!, isError = true)
+            OnDeviceEngineErrorBanner(
+                state = state,
+                packGuidance = packGuidance,
+                interfaceMode = interfaceMode,
+                onInstallOrUpgrade = { triggerInferPackUpgrade() },
+                onInstallStaged = { controller.installStagedInferPackBase() },
+                onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
+            )
         }
         val rawStatusNotice = state.statusNotice
         if (!rawStatusNotice.isNullOrBlank()) {
@@ -325,7 +336,7 @@ fun OnDeviceSettingsScreen(
         OnDeviceHardwareHealthCard(
             state = state,
             interfaceMode = interfaceMode,
-            upgradeInFlight = upgradeFlowActive || pendingUpgradeState.pendingAfterRemove,
+            upgradeInFlight = pendingUpgradeState.upgradeInFlight,
             onInstallInferPack = { controller.installInferPackBase() },
             onUpgradeInferPack = { triggerInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },

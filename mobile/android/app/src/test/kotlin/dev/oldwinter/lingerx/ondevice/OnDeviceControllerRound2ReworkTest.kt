@@ -1,6 +1,12 @@
 package dev.oldwinter.lingerx.ondevice
 
 import androidx.work.NetworkType
+import dev.oldwinter.lingerx.core.INFER_PACK_BASE_PINNED_ENGINE_VERSION
+import dev.oldwinter.lingerx.core.NativePackInstallSource
+import dev.oldwinter.lingerx.core.NativePackPhase
+import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -9,12 +15,17 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -137,6 +148,113 @@ class OnDeviceControllerRound2ReworkTest {
     }
 
     private fun gib(n: Long): Long = n * 1024L * 1024L * 1024L
+
+    private fun withImportedModel(
+        gguf: Boolean,
+        beforeLoad: suspend () -> Unit,
+        check: suspend (OnDeviceController, MutableStateFlow<NativePackUiState>, LocalChatStore) -> Unit,
+    ) = runBlocking {
+        val root = Files.createTempDirectory("linger-auto-load").toFile()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(coroutineContext + job)
+        try {
+            val file = File(root, if (gguf) "vision.gguf" else "tiny.litertlm").apply { writeBytes(ByteArray(2048)) }
+            val model = OnDeviceModelSpec(
+                id = "imported_test", displayName = "Imported", family = "Test", fileName = file.name,
+                expectedSizeBytes = file.length(), estimatedRamMb = 1024, defaultContextTokens = 4096,
+                quantization = "Q4", tier = ModelTierBadge.IMPORTED, isImported = true,
+                localPathOverride = file.absolutePath, supportsVision = gguf,
+                engineFamily = if (gguf) OnDeviceEngineFamily.LINGER_FAST_GGML else OnDeviceEngineFamily.LITERT_LM,
+                artifactFormat = if (gguf) ModelArtifactFormat.GGUF_SINGLE else ModelArtifactFormat.LITERTLM,
+            )
+            val store = LocalChatStore(root).apply { saveImportedModels(listOf(model)) }
+            val initial = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+            val pack = MutableStateFlow(
+                if (gguf) initial.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+                else initial,
+            )
+            val engine = object : OnDeviceInferenceEngine by NoOpEngine() {
+                override suspend fun loadBundle(bundle: EngineModelBundle, options: EngineLoadOptions): EngineLoadResult {
+                    beforeLoad()
+                    return EngineLoadResult(model.id, model.displayName, "CPU", false, 1L, model.engineFamily)
+                }
+            }
+            val hardware = DeviceHardwareProfile(
+                totalRamBytes = gib(12), availableRamBytes = gib(6), androidApiLevel = 35, supportsFastGgmlEngine = true,
+            )
+            OnDeviceController(
+                appContext = null, scope = scope, store = store, storage = OnDeviceModelStorage(File(root, "models")),
+                nativePackManager = null, hardwareProvider = { hardware }, desktopNotesProvider = { emptyList() },
+                engineOverride = engine, openAiClient = LocalOpenAiLoopbackClient(), piClient = PhonePiBridgeClient(),
+                downloadDispatcher = RecordingDispatcher(), isMeteredNetworkProvider = { false }, onShowToast = { _, _ -> },
+                token = OnDeviceControllerInternalToken, inferPackStateFlowProvider = { pack },
+                inferPackReadyProvider = { pack.value.isReady },
+            ).use { controller ->
+                controller.selectModel(model.id)
+                withTimeout(5_000L) { check(controller, pack, store) }
+            }
+        } finally {
+            job.cancelAndJoin()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lateGgufLoadFailureKeepsDraftAndImagesUntilSuccessfulRetry() {
+        val loadStarted = CompletableDeferred<Unit>()
+        val releaseLoad = CompletableDeferred<Unit>()
+        var attempts = 0
+        withImportedModel(gguf = true, beforeLoad = {
+            if (++attempts == 1) {
+                loadStarted.complete(Unit)
+                releaseLoad.await()
+                throw UnsatisfiedLinkError("dlopen failed: cannot locate symbol vkCreateBuffer")
+            }
+        }) { controller, _, store ->
+            val text = "  describe this  "
+            val images = listOf(LocalImageAttachment("/cache/vision.jpg"))
+            var draft = text
+            var pendingImages = images
+            fun send() = controller.sendMessage(draft, pendingImages, onTurnCommitted = {
+                draft = ""
+                pendingImages = emptyList()
+            })
+            assertTrue(send())
+            loadStarted.await()
+            assertEquals(text, draft)
+            assertEquals(images, pendingImages)
+            releaseLoad.complete(Unit)
+            val failed = controller.state.first { !it.isGenerating }
+            assertEquals(EngineErrorKind.INFER_PACK_LOAD_FAILED, failed.engineErrorKind)
+            assertTrue(failed.activeSession!!.messages.isEmpty())
+            assertTrue(store.loadSessions().single().messages.isEmpty())
+            assertEquals(text, draft)
+            assertEquals(images, pendingImages)
+
+            assertTrue(send())
+            val sent = controller.state.first { !it.isGenerating }.activeSession!!.messages.first()
+            assertEquals(text.trim(), sent.content)
+            assertEquals(images, sent.imageAttachments)
+            assertEquals("", draft)
+            assertTrue(pendingImages.isEmpty())
+            assertEquals(2, attempts)
+        }
+    }
+
+    @Test
+    fun packReadyPreservesTypedLiteRtErrorWithIdenticalText() = withImportedModel(
+        gguf = false,
+        beforeLoad = { throw IllegalStateException(LingerInferNative.MISSING_INFER_PACK_MESSAGE) },
+    ) { controller, pack, _ ->
+        controller.loadModel(controller.state.value.config.selectedModelId)
+        val error = controller.state.first { it.enginePhase == EngineRuntimePhase.ERROR }
+        assertEquals(EngineErrorKind.GENERIC, error.engineErrorKind)
+        pack.value = pack.value.copy(phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED)
+        val ready = controller.state.first { it.inferPack.isReady }
+        assertEquals(EngineRuntimePhase.ERROR, ready.enginePhase)
+        assertEquals(EngineErrorKind.GENERIC, ready.engineErrorKind)
+        assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, ready.engineError)
+    }
 
     @Test
     fun `evaluateDownloadPreflightAsync runs off caller thread and evaluates battery and thermal even when Wi-Fi-only blocks`() = runBlocking {
@@ -769,6 +887,451 @@ class OnDeviceControllerRound2ReworkTest {
             ModelDownloadServiceBus.emit(storage.currentDownloadState(spec))
             assertEquals(DownloadPhase.NOT_DOWNLOADED, controller.state.value.downloads[spec.id]?.phase)
             assertEquals(0L, controller.state.value.downloads[spec.id]?.downloadedBytes)
+        } finally {
+            ModelDownloadServiceBus.clearStateForTesting()
+            scope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `loadModel blocks uninstalled infer_pack_base_arm64 without dlopen or duplicate toast, and clears error on pack ready`() = runBlocking {
+        val root = Files.createTempDirectory("linger-infer-pack-gate").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = LocalChatStore(root)
+            val storage = OnDeviceModelStorage(File(root, "models"), availableStorageProvider = { gib(40) })
+            val importedFile = File(root, "Spark-X2.6-4B-Q4_K_M.gguf").apply {
+                writeBytes(ByteArray(2048) { 0x42 })
+            }
+            val importedSpark = OnDeviceModelSpec(
+                id = "imported_spark_test",
+                displayName = "Spark-X2.6-4B Q4_K_M",
+                family = "Spark 2.5",
+                fileName = importedFile.name,
+                expectedSizeBytes = importedFile.length(),
+                estimatedRamMb = 3800,
+                defaultContextTokens = 8192,
+                quantization = "Q4_K_M",
+                tier = ModelTierBadge.IMPORTED,
+                isImported = true,
+                localPathOverride = importedFile.absolutePath,
+                engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+            )
+            store.saveImportedModels(listOf(importedSpark))
+
+            val inferPackFlow = MutableStateFlow(NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64))
+            val hwProbeCount = AtomicInteger(0)
+            val hwRef = AtomicReference(
+                DeviceHardwareProfile(
+                    totalRamBytes = gib(12),
+                    availableRamBytes = gib(3),
+                    socModel = "MT6993",
+                    isMediaTek = true,
+                    dimensityTier = "9500",
+                    androidApiLevel = 35,
+                    supportsFastGgmlEngine = true,
+                ),
+            )
+            val engineLoadCalls = AtomicInteger(0)
+            val engineShouldThrowRawDlopen = AtomicBoolean(false)
+            val toasts = CopyOnWriteArrayList<Pair<String, Boolean>>()
+
+            val fakeEngine = object : OnDeviceInferenceEngine {
+                override val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML
+                override val loadedModelId: String? = null
+                override val loadedModelName: String? = null
+                override val activeBackendLabel: String = ""
+                override suspend fun loadModel(
+                    spec: OnDeviceModelSpec,
+                    modelFile: File,
+                    accelerator: AcceleratorPreference,
+                    maxContextTokens: Int,
+                    cpuThreads: Int,
+                ): EngineLoadResult = loadBundle(EngineModelBundle(spec, modelFile), EngineLoadOptions())
+
+                override suspend fun loadBundle(
+                    bundle: EngineModelBundle,
+                    options: EngineLoadOptions,
+                ): EngineLoadResult {
+                    engineLoadCalls.incrementAndGet()
+                    if (engineShouldThrowRawDlopen.get()) {
+                        throw IllegalStateException("dlopen failed: library \"liblinger_infer_jni.so\" not found")
+                    }
+                    return EngineLoadResult(
+                        modelId = bundle.spec.id,
+                        modelName = bundle.spec.displayName,
+                        activeBackendLabel = "Vulkan (Immortalis)",
+                        usedFallbackCpu = false,
+                        initMs = 12L,
+                        engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                    )
+                }
+
+                override suspend fun generateChatTurn(
+                    sessionId: String,
+                    historyBeforePrompt: List<LocalChatMessage>,
+                    userPrompt: String,
+                    systemInstruction: String,
+                    enableThinking: Boolean,
+                    enableLocalTools: Boolean,
+                    callbacks: GenerationChunkCallbacks,
+                ): LocalInferenceMetrics = LocalInferenceMetrics()
+
+                override suspend fun generateStatelessCompletion(
+                    messages: List<Pair<String, String>>,
+                    temperature: Double?,
+                    maxTokens: Int?,
+                    onDelta: (String) -> Unit,
+                ): LocalInferenceMetrics = LocalInferenceMetrics()
+
+                override fun cancelActiveGeneration() = Unit
+                override fun resetConversation(sessionId: String?) = Unit
+                override suspend fun unload() = Unit
+                override fun handleTrimMemory(level: Int) = Unit
+                override fun close() = Unit
+            }
+
+            val controller = OnDeviceController(
+                appContext = null,
+                scope = scope,
+                store = store,
+                storage = storage,
+                nativePackManager = null,
+                hardwareProvider = {
+                    hwProbeCount.incrementAndGet()
+                    hwRef.get()
+                },
+                desktopNotesProvider = { emptyList() },
+                engineOverride = fakeEngine,
+                openAiClient = LocalOpenAiLoopbackClient(),
+                piClient = PhonePiBridgeClient(),
+                downloadDispatcher = RecordingDispatcher(),
+                isMeteredNetworkProvider = { false },
+                onShowToast = { msg, err -> toasts += msg to err },
+                token = OnDeviceControllerInternalToken,
+                ioDispatcher = Dispatchers.Unconfined,
+                inferPackReadyProvider = { inferPackFlow.value.isReady },
+                inferPackStateFlowProvider = { inferPackFlow },
+            )
+
+            // 1. Missing infer_pack_base_arm64 blocks BEFORE engine.loadBundle (zero dlopen) and emits zero bottom toast!
+            controller.loadModel(importedSpark.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.enginePhase != EngineRuntimePhase.ERROR) {
+                    delay(10L)
+                }
+            }
+            assertEquals("Engine must NOT be invoked while infer_pack_base_arm64 is missing", 0, engineLoadCalls.get())
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, controller.state.value.engineError)
+            assertFalse(controller.state.value.engineError.orEmpty().contains("dlopen"))
+            assertTrue("Must not emit duplicate bottom toast when engineError is set inline", toasts.isEmpty())
+
+            // 2. When inferPack transitions NOT_INSTALLED -> READY, stale engineError clears AND hardware re-probes.
+            val probesBeforeReady = hwProbeCount.get()
+            inferPackFlow.value = inferPackFlow.value.copy(
+                phase = NativePackPhase.READY,
+                installSource = NativePackInstallSource.SPLIT_INSTALLED,
+                engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+            )
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError != null || hwProbeCount.get() <= probesBeforeReady) {
+                    delay(10L)
+                }
+            }
+            assertNull("Stale engineError must clear when infer_pack_base_arm64 becomes READY", controller.state.value.engineError)
+            assertEquals(EngineRuntimePhase.UNLOADED, controller.state.value.enginePhase)
+            assertTrue("Hardware probe must refresh when infer_pack_base_arm64 becomes READY", hwProbeCount.get() > probesBeforeReady)
+
+            // 3. Defense-in-depth: if engine throws raw dlopen failure, sanitize error and still emit zero bottom toast.
+            engineShouldThrowRawDlopen.set(true)
+            controller.loadModel(importedSpark.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.enginePhase != EngineRuntimePhase.ERROR) {
+                    delay(10L)
+                }
+            }
+            assertEquals(1, engineLoadCalls.get())
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, controller.state.value.engineError)
+            assertTrue("Engine load failure must not emit duplicate bottom toast", toasts.isEmpty())
+
+            // 4. API < 29 blocks BEFORE engine.loadBundle without emitting a duplicate bottom toast.
+            engineShouldThrowRawDlopen.set(false)
+            hwRef.set(hwRef.get().copy(androidApiLevel = 28, supportsFastGgmlEngine = false))
+            controller.refreshHardwareAndDisk()
+            withTimeout(2_000L) {
+                while (controller.state.value.hardware.androidApiLevel != 28) {
+                    delay(10L)
+                }
+            }
+            controller.loadModel(importedSpark.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError?.contains("API 29") != true) {
+                    delay(10L)
+                }
+            }
+            assertEquals("API 28 must block before invoking engine", 1, engineLoadCalls.get())
+            assertEquals(EngineErrorKind.UNSUPPORTED_API_FOR_FAST_GGML, controller.state.value.engineErrorKind)
+            assertTrue(toasts.isEmpty())
+
+            controller.close()
+        } finally {
+            ModelDownloadServiceBus.clearStateForTesting()
+            scope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `chat sendMessage blocks prerequisites without persisting English errors, rejects REMOVING, preserves unrelated errors, and avoids misclassifying LiteRT or symbol failures`() = runBlocking {
+        val root = Files.createTempDirectory("linger-item1666-r2").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = LocalChatStore(root)
+            val storage = OnDeviceModelStorage(File(root, "models"), availableStorageProvider = { gib(40) })
+            val ggufFile = File(root, "imported-q4.gguf").apply { writeBytes(ByteArray(2048) { 0x33 }) }
+            val liteRtFile = File(root, "qwen3-1.7b.litertlm").apply { writeBytes(ByteArray(2048) { 0x44 }) }
+            val importedGguf = OnDeviceModelSpec(
+                id = "imported_gguf_r2",
+                displayName = "Imported Local 4B",
+                family = "Local GGUF",
+                fileName = ggufFile.name,
+                expectedSizeBytes = ggufFile.length(),
+                estimatedRamMb = 3000,
+                defaultContextTokens = 8192,
+                quantization = "Q4_K_M",
+                tier = ModelTierBadge.IMPORTED,
+                isImported = true,
+                localPathOverride = ggufFile.absolutePath,
+                engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+            )
+            val importedLiteRt = OnDeviceModelSpec(
+                id = "imported_litert_r2",
+                displayName = "Imported LiteRT 1.7B",
+                family = "LiteRT",
+                fileName = liteRtFile.name,
+                expectedSizeBytes = liteRtFile.length(),
+                estimatedRamMb = 1400,
+                defaultContextTokens = 4096,
+                quantization = "INT4",
+                tier = ModelTierBadge.IMPORTED,
+                isImported = true,
+                localPathOverride = liteRtFile.absolutePath,
+                engineFamily = OnDeviceEngineFamily.LITERT_LM,
+                artifactFormat = ModelArtifactFormat.LITERTLM,
+            )
+            store.saveImportedModels(listOf(importedGguf, importedLiteRt))
+
+            val inferPackFlow = MutableStateFlow(NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64))
+            val lowLevelLibsPresentOnDisk = AtomicBoolean(false)
+            val hwProbeCount = AtomicInteger(0)
+            val hwRef = AtomicReference(
+                DeviceHardwareProfile(
+                    totalRamBytes = gib(12),
+                    availableRamBytes = gib(6),
+                    socModel = "MT6993",
+                    isMediaTek = true,
+                    dimensityTier = "9500",
+                    androidApiLevel = 35,
+                    supportsFastGgmlEngine = true,
+                ),
+            )
+            val engineLoadCalls = AtomicInteger(0)
+            val nextLoadError = AtomicReference<Throwable?>(null)
+            val toasts = CopyOnWriteArrayList<Pair<String, Boolean>>()
+
+            val fakeEngine = object : OnDeviceInferenceEngine {
+                override val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.AUTO
+                override val loadedModelId: String? = null
+                override val loadedModelName: String? = null
+                override val activeBackendLabel: String = ""
+                override suspend fun loadModel(
+                    spec: OnDeviceModelSpec,
+                    modelFile: File,
+                    accelerator: AcceleratorPreference,
+                    maxContextTokens: Int,
+                    cpuThreads: Int,
+                ): EngineLoadResult = loadBundle(EngineModelBundle(spec, modelFile), EngineLoadOptions())
+
+                override suspend fun loadBundle(
+                    bundle: EngineModelBundle,
+                    options: EngineLoadOptions,
+                ): EngineLoadResult {
+                    engineLoadCalls.incrementAndGet()
+                    nextLoadError.getAndSet(null)?.let { throw it }
+                    return EngineLoadResult(
+                        modelId = bundle.spec.id,
+                        modelName = bundle.spec.displayName,
+                        activeBackendLabel = "Vulkan",
+                        usedFallbackCpu = false,
+                        initMs = 8L,
+                        engineFamily = OnDeviceEngineRouter.resolveEngineFamily(bundle.spec, bundle.primaryFile),
+                    )
+                }
+
+                override suspend fun generateChatTurn(
+                    sessionId: String,
+                    historyBeforePrompt: List<LocalChatMessage>,
+                    userPrompt: String,
+                    systemInstruction: String,
+                    enableThinking: Boolean,
+                    enableLocalTools: Boolean,
+                    callbacks: GenerationChunkCallbacks,
+                ): LocalInferenceMetrics = LocalInferenceMetrics()
+
+                override suspend fun generateStatelessCompletion(
+                    messages: List<Pair<String, String>>,
+                    temperature: Double?,
+                    maxTokens: Int?,
+                    onDelta: (String) -> Unit,
+                ): LocalInferenceMetrics = LocalInferenceMetrics()
+
+                override fun cancelActiveGeneration() = Unit
+                override fun resetConversation(sessionId: String?) = Unit
+                override suspend fun unload() = Unit
+                override fun handleTrimMemory(level: Int) = Unit
+                override fun close() = Unit
+            }
+
+            val controller = OnDeviceController(
+                appContext = null,
+                scope = scope,
+                store = store,
+                storage = storage,
+                nativePackManager = null,
+                hardwareProvider = {
+                    hwProbeCount.incrementAndGet()
+                    hwRef.get()
+                },
+                desktopNotesProvider = { emptyList() },
+                engineOverride = fakeEngine,
+                openAiClient = LocalOpenAiLoopbackClient(),
+                piClient = PhonePiBridgeClient(),
+                downloadDispatcher = RecordingDispatcher(),
+                isMeteredNetworkProvider = { false },
+                onShowToast = { msg, err -> toasts += msg to err },
+                token = OnDeviceControllerInternalToken,
+                ioDispatcher = Dispatchers.Unconfined,
+                inferPackReadyProvider = { lowLevelLibsPresentOnDisk.get() },
+                inferPackStateFlowProvider = { inferPackFlow },
+            )
+            controller.selectModel(importedGguf.id)
+
+            // Finding 2a: sendMessage with unloaded GGUF + uninstalled pack MUST return false (preserving draft),
+            // make 0 engine calls, emit 0 toasts, and persist ZERO user/assistant error bubbles in LocalChatStore.
+            val acceptedMissing = controller.sendMessage("Hello without pack")
+            assertFalse("sendMessage must reject when infer_pack_base_arm64 is absent", acceptedMissing)
+            assertEquals(0, engineLoadCalls.get())
+            assertTrue(toasts.isEmpty())
+            assertEquals(EngineErrorKind.MISSING_INFER_PACK_BASE, controller.state.value.engineErrorKind)
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, controller.state.value.engineError)
+            assertTrue("Active chat must not contain persisted error bubbles", controller.state.value.activeSession?.messages.orEmpty().isEmpty())
+            assertTrue("LocalChatStore must not persist English error bubbles", store.loadSessions().first().messages.isEmpty())
+
+            // Finding 2b: sendMessage with unloaded GGUF on API 28 MUST return false, set UNSUPPORTED_API_FOR_FAST_GGML,
+            // and persist ZERO English messages to LocalChatStore.
+            hwRef.set(hwRef.get().copy(androidApiLevel = 28, supportsFastGgmlEngine = false))
+            controller.refreshHardwareAndDisk()
+            withTimeout(2_000L) {
+                while (controller.state.value.hardware.androidApiLevel != 28) delay(10L)
+            }
+            val acceptedApi28 = controller.sendMessage("Hello on API 28")
+            assertFalse("sendMessage must reject GGUF on API 28", acceptedApi28)
+            assertEquals(0, engineLoadCalls.get())
+            assertEquals(EngineErrorKind.UNSUPPORTED_API_FOR_FAST_GGML, controller.state.value.engineErrorKind)
+            assertTrue(controller.state.value.activeSession?.messages.orEmpty().isEmpty())
+            assertTrue(store.loadSessions().first().messages.isEmpty())
+
+            // Restore API 35.
+            hwRef.set(hwRef.get().copy(androidApiLevel = 35, supportsFastGgmlEngine = true))
+            controller.refreshHardwareAndDisk()
+            withTimeout(2_000L) {
+                while (controller.state.value.hardware.androidApiLevel != 35) delay(10L)
+            }
+
+            // Finding 5: While pack phase is REMOVING (even though low-level .so files are STILL on disk!),
+            // BOTH sendMessage and loadModel MUST block before invoking engine.loadBundle.
+            lowLevelLibsPresentOnDisk.set(true)
+            inferPackFlow.value = inferPackFlow.value.copy(
+                phase = NativePackPhase.REMOVING,
+                installSource = NativePackInstallSource.SPLIT_INSTALLED,
+                engineVersion = "0.1.0",
+            )
+            withTimeout(2_000L) {
+                while (controller.state.value.inferPack.phase != NativePackPhase.REMOVING) delay(10L)
+            }
+            assertFalse("sendMessage must block while split removal is in progress", controller.sendMessage("During removal"))
+            assertEquals(0, engineLoadCalls.get())
+            assertEquals(EngineErrorKind.MISSING_INFER_PACK_BASE, controller.state.value.engineErrorKind)
+            controller.loadModel(importedGguf.id)
+            delay(50L)
+            assertEquals("loadModel must block while split removal is in progress", 0, engineLoadCalls.get())
+
+            // Finding 3 + Finding 4: LiteRT failures ("LiteRT delegate not found", missing liblitertlm_jni.so,
+            // and "LiteRT out of memory") MUST NEVER blame infer_pack_base_arm64, AND transitioning inferPack
+            // to READY MUST NOT wipe an unrelated LiteRT error (while still refreshing hardware).
+            lowLevelLibsPresentOnDisk.set(false)
+            inferPackFlow.value = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+            withTimeout(2_000L) {
+                while (controller.state.value.inferPack.phase != NativePackPhase.NOT_INSTALLED) delay(10L)
+            }
+
+            nextLoadError.set(IllegalStateException("LiteRT delegate not found"))
+            controller.loadModel(importedLiteRt.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError != "LiteRT delegate not found") delay(10L)
+            }
+            assertEquals(EngineErrorKind.GENERIC, controller.state.value.engineErrorKind)
+
+            nextLoadError.set(UnsatisfiedLinkError("dlopen failed: library \"liblitertlm_jni.so\" not found"))
+            controller.loadModel(importedLiteRt.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError?.contains("liblitertlm_jni.so") != true) delay(10L)
+            }
+            assertEquals(EngineErrorKind.GENERIC, controller.state.value.engineErrorKind)
+            assertFalse(controller.state.value.engineError == LingerInferNative.MISSING_INFER_PACK_MESSAGE)
+
+            nextLoadError.set(IllegalStateException("LiteRT out of memory"))
+            controller.loadModel(importedLiteRt.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError != "LiteRT out of memory") delay(10L)
+            }
+            assertEquals(EngineRuntimePhase.ERROR, controller.state.value.enginePhase)
+            assertEquals(EngineErrorKind.GENERIC, controller.state.value.engineErrorKind)
+
+            val probesBeforePackReady = hwProbeCount.get()
+            lowLevelLibsPresentOnDisk.set(true)
+            inferPackFlow.value = inferPackFlow.value.copy(
+                phase = NativePackPhase.READY,
+                installSource = NativePackInstallSource.SPLIT_INSTALLED,
+                engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+            )
+            withTimeout(2_000L) {
+                while (hwProbeCount.get() <= probesBeforePackReady) delay(10L)
+            }
+            assertEquals("Unrelated LiteRT OOM error must NOT be cleared by infer pack readiness", "LiteRT out of memory", controller.state.value.engineError)
+            assertEquals(EngineRuntimePhase.ERROR, controller.state.value.enginePhase)
+            assertEquals(EngineErrorKind.GENERIC, controller.state.value.engineErrorKind)
+
+            // Finding 3 (GGUF symbol incompatibility vs missing pack): missing symbol in installed liblinger_infer.so
+            // MUST map to INFER_PACK_LOAD_FAILED (not MISSING_INFER_PACK_BASE), and model errors stay GENERIC.
+            nextLoadError.set(UnsatisfiedLinkError("dlopen failed: cannot locate symbol \"vkCreateBuffer\" referenced by \"/data/app/liblinger_infer.so\""))
+            controller.loadModel(importedGguf.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineErrorKind != EngineErrorKind.INFER_PACK_LOAD_FAILED) delay(10L)
+            }
+            assertEquals(LingerInferNative.FAILED_INFER_PACK_LOAD_MESSAGE, controller.state.value.engineError)
+
+            nextLoadError.set(IllegalStateException("Corrupt GGUF header"))
+            controller.loadModel(importedGguf.id)
+            withTimeout(2_000L) {
+                while (controller.state.value.engineError != "Corrupt GGUF header") delay(10L)
+            }
+            assertEquals(EngineErrorKind.GENERIC, controller.state.value.engineErrorKind)
+
+            controller.close()
         } finally {
             ModelDownloadServiceBus.clearStateForTesting()
             scope.cancel()

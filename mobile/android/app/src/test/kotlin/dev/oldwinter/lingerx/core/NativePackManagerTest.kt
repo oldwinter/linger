@@ -1,5 +1,9 @@
 package dev.oldwinter.lingerx.core
 
+import android.content.pm.PackageInstaller
+import dev.oldwinter.lingerx.ondevice.DeviceHardwareProfile
+import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -968,5 +972,173 @@ class NativePackManagerTest {
             checksumsContent = null,
         )
         assertEquals(validSha, withoutSums.apkSha256)
+    }
+
+    @Test
+    fun `resolveSplitNamesFromLookup trusts successful null splitNames over stale process cache and keeps exception fallback`() {
+        val staleCached = arrayOf(INFER_PACK_BASE_SPLIT_NAME)
+
+        // Successful PackageManager lookup with null splitNames means zero splits installed -> MUST NOT fall back to stale cache.
+        val freshNullSplits = NativePackManager.resolveSplitNamesFromLookup(
+            freshLookup = { null },
+            fallbackSplits = { staleCached },
+        )
+        assertTrue("Successful null splitNames must yield empty splits", freshNullSplits.isEmpty())
+        assertEquals(
+            "Resolvable base libs with fresh null splits must classify as BUNDLED, not SPLIT_INSTALLED",
+            NativePackInstallSource.BUNDLED,
+            NativePackManager.classifyInstallSource(
+                splitInstalled = freshNullSplits.contains(INFER_PACK_BASE_SPLIT_NAME),
+                libsResolvable = true,
+            ),
+        )
+
+        // PackageManager lookup throwing exception keeps fallback to process applicationInfo.splitNames.
+        val fallbackOnError = NativePackManager.resolveSplitNamesFromLookup(
+            freshLookup = { throw RuntimeException("NameNotFoundException") },
+            fallbackSplits = { staleCached },
+        )
+        assertEquals(listOf(INFER_PACK_BASE_SPLIT_NAME), fallbackOnError)
+        assertEquals(
+            NativePackInstallSource.SPLIT_INSTALLED,
+            NativePackManager.classifyInstallSource(
+                splitInstalled = fallbackOnError.contains(INFER_PACK_BASE_SPLIT_NAME),
+                libsResolvable = true,
+            ),
+        )
+    }
+
+    @Test
+    fun refreshCannotFinishRemovalBeforeTheInstallerResult() {
+        val ready = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.READY, installSource = NativePackInstallSource.SPLIT_INSTALLED,
+        )
+        val removing = ready.copy(phase = NativePackPhase.REMOVING)
+        val flow = MutableStateFlow(ready)
+        NativePackManager.refreshPackState(flow) {
+            flow.value = removing
+            ready
+        }
+        assertEquals(removing, flow.value)
+        flow.value = NativePackManager.resolveRemovalResult(flow.value, PackageInstaller.STATUS_PENDING_USER_ACTION, "", 0L)
+        val pending = OnDeviceUiProjections.PendingPackUpgradeState.REMOVING
+        for (observed in listOf(ready, NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64))) {
+            NativePackManager.refreshPackState(flow) { observed }
+            assertEquals(removing, flow.value)
+            assertFalse(NativePackManager.isPhaseReadyForLoad(flow.value.phase, observed.installSource))
+            val (next, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(pending, flow.value.phase)
+            assertEquals(pending, next)
+            assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.NONE, action)
+        }
+        val removed = NativePackManager.resolveRemovalResult(removing, PackageInstaller.STATUS_SUCCESS, "", 0L)
+        assertEquals(NativePackPhase.NOT_INSTALLED, removed.phase)
+        assertFalse(NativePackManager.isPhaseReadyForLoad(removed.phase, NativePackInstallSource.SPLIT_INSTALLED))
+        val (done, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(pending, removed.phase)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR, action)
+        assertEquals(
+            OnDeviceUiProjections.PendingPackUpgradeAction.NONE,
+            OnDeviceUiProjections.advancePendingPackUpgradeState(done, removed.phase).second,
+        )
+        val aborted = NativePackManager.resolveRemovalResult(removing, PackageInstaller.STATUS_FAILURE_ABORTED, "", 0L)
+        assertEquals(ready, aborted)
+        val failed = NativePackManager.resolveRemovalResult(removing, PackageInstaller.STATUS_FAILURE, "failed", 0L)
+        assertEquals(NativePackPhase.ERROR, failed.phase)
+        assertEquals(NativePackErrorCode.REMOVE_FAILED, failed.errorCode)
+        for (phase in listOf(aborted.phase, failed.phase)) {
+            assertEquals(
+                OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY,
+                OnDeviceUiProjections.advancePendingPackUpgradeState(pending, phase).second,
+            )
+        }
+    }
+
+    @Test
+    fun permissionGrantAfterStagedApkEvictionOffersDownloadAgain() {
+        val waiting = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.PERMISSION_REQUIRED, cachedApkBytes = 4L, downloadedBytes = 4L, totalBytes = 4L,
+        )
+        val apk = Files.createTempFile("infer-pack", ".apk").toFile()
+        try {
+            apk.writeBytes(ByteArray(4))
+            assertEquals(NativePackPhase.READY_TO_INSTALL, NativePackManager.afterInstallPermissionGranted(waiting, apk, 4L).phase)
+            assertTrue(apk.delete())
+            val retry = NativePackManager.afterInstallPermissionGranted(waiting, apk, 0L)
+            assertEquals(NativePackPhase.NOT_INSTALLED, retry.phase)
+            assertEquals(0L, retry.cachedApkBytes)
+            assertEquals(0L, retry.downloadedBytes)
+            assertEquals(retry, NativePackManager.resolveNextStateWhenNotInstalled(retry, 0L))
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(
+                DeviceHardwareProfile(androidApiLevel = 35, supportsFastGgmlEngine = true), retry,
+            )
+            assertEquals(
+                OnDeviceUiProjections.InlineInferPackActionKind.START_INSTALL,
+                OnDeviceUiProjections.resolveInlineInferPackAction(retry, guidance),
+            )
+        } finally {
+            apk.delete()
+        }
+    }
+
+    @Test
+    fun `NativePackManager blocks load readiness during REMOVING and transitions completed removal to NOT_INSTALLED`() {
+        // Even while split .so files remain resolvable on disk, REMOVING and other busy/unsupported phases MUST NOT be ready for load.
+        for (blockedPhase in listOf(
+            NativePackPhase.REMOVING,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+            NativePackPhase.UNSUPPORTED_DEVICE,
+            NativePackPhase.COMING_SOON,
+        )) {
+            assertFalse(
+                "Phase $blockedPhase must report not ready even while split libs are still on disk",
+                NativePackManager.isPhaseReadyForLoad(blockedPhase, NativePackInstallSource.SPLIT_INSTALLED),
+            )
+        }
+        assertTrue(
+            NativePackManager.isPhaseReadyForLoad(NativePackPhase.READY, NativePackInstallSource.SPLIT_INSTALLED),
+        )
+        assertFalse(
+            NativePackManager.isPhaseReadyForLoad(NativePackPhase.READY, NativePackInstallSource.NOT_INSTALLED),
+        )
+
+        // After split removal succeeds (installSource == NOT_INSTALLED), refreshStatus MUST clear REMOVING -> NOT_INSTALLED
+        // so pending upgrades advance cleanly instead of staying stuck in REMOVING.
+        val removingState = NativePackUiState(
+            packId = NativePackId.INFER_PACK_BASE_ARM64,
+            splitName = INFER_PACK_BASE_SPLIT_NAME,
+            phase = NativePackPhase.REMOVING,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            installedSha256 = validSha,
+            installedBytes = 14_000_000L,
+            installedVersion = "0.1.0",
+            installedAtEpochMs = 12345L,
+        )
+        val afterRemoval = NativePackManager.resolveNextStateWhenNotInstalled(removingState, cachedBytes = 0L)
+        assertEquals(NativePackPhase.NOT_INSTALLED, afterRemoval.phase)
+        assertEquals(NativePackInstallSource.NOT_INSTALLED, afterRemoval.installSource)
+        assertEquals(null, afterRemoval.installedSha256)
+        assertEquals(0L, afterRemoval.installedBytes)
+        assertEquals(null, afterRemoval.installedVersion)
+
+        // Other busy/action phases (DOWNLOADING, INSTALLING, PERMISSION_REQUIRED, READY_TO_INSTALL) MUST stay intact.
+        for (preservedPhase in listOf(
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+            NativePackPhase.PERMISSION_REQUIRED,
+            NativePackPhase.READY_TO_INSTALL,
+        )) {
+            val state = NativePackUiState(
+                packId = NativePackId.INFER_PACK_BASE_ARM64,
+                splitName = INFER_PACK_BASE_SPLIT_NAME,
+                phase = preservedPhase,
+                installSource = NativePackInstallSource.NOT_INSTALLED,
+            )
+            val updated = NativePackManager.resolveNextStateWhenNotInstalled(state, cachedBytes = 4096L)
+            assertEquals("Phase $preservedPhase must remain unchanged when not yet installed", preservedPhase, updated.phase)
+            assertEquals(4096L, updated.cachedApkBytes)
+        }
     }
 }

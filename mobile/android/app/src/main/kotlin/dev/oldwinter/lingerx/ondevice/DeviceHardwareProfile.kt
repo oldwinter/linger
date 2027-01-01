@@ -179,6 +179,7 @@ object DeviceHardwareInspector {
         nativeBridge: LingerInferNativeBridge? = null,
         blacklistSentinelPath: String? = null,
         htpRuntimeDir: String? = null,
+        allowNativeProbe: Boolean = true,
     ): DeviceHardwareProfile {
         val appCtx = context.applicationContext
         val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -204,19 +205,13 @@ object DeviceHardwareInspector {
         val (vulkanSupported, vulkanVersion) = readVulkanFeature(appCtx)
         val (totalStorage, availableStorage) = readStorageBytes(appCtx.filesDir)
 
-        val nativeProbe = if (nativeBridge != null && Build.VERSION.SDK_INT >= LingerInferNative.MIN_ANDROID_API) {
-            runCatching {
-                if (nativeBridge.ensureAvailable().loaded) {
-                    parseNativeHardwareProbe(
-                        nativeBridge.probeHardwareV3(blacklistSentinelPath, htpRuntimeDir),
-                    )
-                } else {
-                    null
-                }
-            }.getOrNull()
-        } else {
-            null
-        }
+        val nativeProbe = probeNativeHardwareIfAvailable(
+            sdkInt = Build.VERSION.SDK_INT,
+            allowNativeProbe = allowNativeProbe,
+            nativeBridge = nativeBridge,
+            blacklistSentinelPath = blacklistSentinelPath,
+            htpRuntimeDir = htpRuntimeDir,
+        )
 
         val benchCacheDir = File(appCtx.filesDir, "ondevice-llm")
         val cachedUfsMbPerSec = UfsReadSpeedBenchmark.readCached(
@@ -245,6 +240,27 @@ object DeviceHardwareInspector {
             nativeProbe = nativeProbe,
             androidApiLevel = Build.VERSION.SDK_INT,
         )
+    }
+
+    internal fun probeNativeHardwareIfAvailable(
+        sdkInt: Int,
+        allowNativeProbe: Boolean,
+        nativeBridge: LingerInferNativeBridge?,
+        blacklistSentinelPath: String? = null,
+        htpRuntimeDir: String? = null,
+    ): NativeHardwareProbeInfo? {
+        if (!allowNativeProbe || nativeBridge == null || sdkInt < LingerInferNative.MIN_ANDROID_API) {
+            return null
+        }
+        return runCatching {
+            if (nativeBridge.ensureAvailable().loaded) {
+                parseNativeHardwareProbe(
+                    nativeBridge.probeHardwareV3(blacklistSentinelPath, htpRuntimeDir),
+                )
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     /**
