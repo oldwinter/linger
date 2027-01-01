@@ -356,3 +356,128 @@ func TestLocalMediaMFluxSecurityPreservesBudgetAndSoftYield503(t *testing.T) {
 			localmodels.CodeMemoryArbiterInsufficientHeadroom, errDoc.Error, string(raw))
 	}
 }
+
+func TestLocalMediaMFluxBrokenManagedLauncherNoEviction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	toolsDir := t.TempDir()
+	engineRoot := filepath.Join(toolsDir, "multimodal", "mflux")
+	binDir := filepath.Join(engineRoot, "venv", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	staleStagingPy := filepath.Join(toolsDir, "multimodal", ".mflux.tmp-stale", "venv", "bin", "python")
+	staleScript := "#!" + staleStagingPy + "\nprint('broken')\n"
+	for _, name := range []string{
+		multimodal.MFluxFlux2CLI,
+		multimodal.MFluxFlux2EditCLI,
+		multimodal.MFluxZImageTurboCLI,
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(staleScript), 0o700); err != nil {
+			t.Fatalf("write launcher %s: %v", name, err)
+		}
+	}
+	manifestRaw, _ := json.Marshal(map[string]any{
+		"engine_id":      "mflux",
+		"version":        "0.25.0",
+		"python_version": "3.12.8",
+		"pillow_version": "13.0.0",
+	})
+	if err := os.WriteFile(filepath.Join(engineRoot, ".installed.json"), manifestRaw, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	t.Setenv("LINGER_LOCAL_MEDIA_MFLUX_BIN", "")
+
+	var unloadCount int
+	llmCtrl := multimodal.NewSnapshotLLMController(
+		func() *wire.LocalModelsSnapshot {
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 14 << 30},
+				},
+			}
+		},
+		func(context.Context, string) error {
+			unloadCount++
+			return nil
+		},
+	)
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+		LLM:                  llmCtrl,
+	})
+	defer arb.Close()
+
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		StateDirectory: t.TempDir(),
+		ToolsDirectory: toolsDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	payload := svc.StatusPayload()
+	if ok, has := payload["security_floor_ok"].(bool); !has || ok {
+		t.Fatalf("broken managed launcher status expected security_floor_ok=false, got %+v", payload["security_floor_ok"])
+	}
+	if reason, _ := payload["security_floor_reason"].(string); reason != multimodal.ReasonMFluxRuntimeUnverified {
+		t.Fatalf("broken managed launcher reason = %q, want %q", reason, multimodal.ReasonMFluxRuntimeUnverified)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	// Minimal 1x1 transparent PNG in base64 for edit mode.
+	const tinyPNGB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	bodies := []struct {
+		name string
+		body string
+	}{
+		{name: "generate", body: `{"model":"flux2-klein-4b","prompt":"broken launcher generate"}`},
+		{name: "edit", body: `{"model":"flux2-klein-4b","prompt":"broken launcher edit","reference_image_base64":"` + tinyPNGB64 + `"}`},
+	}
+	for _, tc := range bodies {
+		req, _ := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			svc.GatewayURL()+"/v1/local-media/images/generations",
+			bytes.NewReader([]byte(tc.body)),
+		)
+		req.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			t.Fatalf("%s POST: %v", tc.name, doErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s status = %d, want 503; body=%s", tc.name, resp.StatusCode, string(raw))
+		}
+		var errDoc struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &errDoc); err != nil {
+			t.Fatalf("%s decode JSON: %v", tc.name, err)
+		}
+		if errDoc.Error.Code != multimodal.CodeImageSecurityFloorBlocked {
+			t.Fatalf("%s error.code = %q, want %q", tc.name, errDoc.Error.Code, multimodal.CodeImageSecurityFloorBlocked)
+		}
+	}
+	if unloadCount != 0 {
+		t.Fatalf("broken managed launcher evicted resident LLM %d times, want 0", unloadCount)
+	}
+}

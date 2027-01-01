@@ -1081,3 +1081,89 @@ func TestUnifiedGatewayImageSecurityFloorBlockedReturns503PreservesExposure(t *t
 		t.Fatalf("absent model = (%d, %q), want (404, model_not_found)", statusMissing, codeMissing)
 	}
 }
+
+func TestUnifiedGatewayListImageModelsRespectsCancellationAndDeduplicatesTimeouts(t *testing.T) {
+	stubBin := filepath.Join(t.TempDir(), multimodal.MFluxFlux2CLI)
+	if err := os.WriteFile(stubBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+
+	var probeCalls atomic.Int32
+	var shouldHang atomic.Bool
+	shouldHang.Store(true)
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		BinaryPath:                   stubBin,
+		ProbeTimeout:                 30 * time.Millisecond,
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(ctx context.Context, _ string) (multimodal.MFluxRuntimeProbe, error) {
+			probeCalls.Add(1)
+			if shouldHang.Load() {
+				<-ctx.Done()
+				return multimodal.MFluxRuntimeProbe{Source: "unknown"}, ctx.Err()
+			}
+			return multimodal.MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = mediaSvc.Close(ctx)
+	}()
+
+	adapter := &imageGatewayAdapter{media: mediaSvc}
+
+	// 1. Already-canceled caller context must start 0 probes.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if got := adapter.ListImageModels(canceledCtx); len(got) != 0 {
+		t.Fatalf("ListImageModels(canceled) returned %d models, want 0", len(got))
+	}
+	if calls := probeCalls.Load(); calls != 0 {
+		t.Fatalf("ListImageModels(canceled) started %d probes, want 0", calls)
+	}
+
+	// 2. Live caller context with a timed-out single binary must run only 1 probe, not 3.
+	modelsTimedOut := adapter.ListImageModels(t.Context())
+	if len(modelsTimedOut) != 2 {
+		t.Fatalf("ListImageModels(timeout) len = %d, want 2", len(modelsTimedOut))
+	}
+	for _, m := range modelsTimedOut {
+		if m.State != "failed" {
+			t.Fatalf("timed-out model %s state = %q, want failed", m.ID, m.State)
+		}
+	}
+	if calls := probeCalls.Load(); calls != 1 {
+		t.Fatalf("ListImageModels(timeout) started %d probes for single binary, want 1", calls)
+	}
+
+	// 3. Subsequent request retries cleanly once the transient hang clears.
+	shouldHang.Store(false)
+	modelsRecovered := adapter.ListImageModels(t.Context())
+	if len(modelsRecovered) != 2 {
+		t.Fatalf("ListImageModels(recovered) len = %d, want 2", len(modelsRecovered))
+	}
+	for _, m := range modelsRecovered {
+		if m.State != "idle" {
+			t.Fatalf("recovered model %s state = %q, want idle", m.ID, m.State)
+		}
+	}
+	if calls := probeCalls.Load(); calls != 2 {
+		t.Fatalf("total probe calls after recovery = %d, want 2", calls)
+	}
+}

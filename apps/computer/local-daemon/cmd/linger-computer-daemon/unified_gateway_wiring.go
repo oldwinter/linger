@@ -1341,11 +1341,17 @@ func isImagePresetSecurityBlocked(st multimodal.MFluxStatus, presetID string) bo
 	return st.SecurityFloorOK != nil && !*st.SecurityFloorOK
 }
 
-func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgateway.ModelInfo {
+func (a *imageGatewayAdapter) ListImageModels(ctx context.Context) []unifiedgateway.ModelInfo {
 	if a == nil || a.media == nil {
 		return nil
 	}
-	st := a.media.ImageStatus()
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	st := a.media.ImageStatusContext(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	out := make([]unifiedgateway.ModelInfo, 0, len(st.Presets))
 	for _, preset := range st.Presets {
 		installed := st.Attached || st.PresetAvailability[preset.ID]

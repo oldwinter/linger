@@ -7,11 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 )
 
 const (
@@ -55,7 +53,6 @@ const (
 
 	defaultMFluxProbeTimeout      = 2 * time.Second
 	defaultMFluxProbeCacheTTL     = 30 * time.Second
-	maxMFluxShebangReadBytes      = 256
 	maxMFluxManifestBytes         = 64 << 10
 	maxMFluxProbeStdoutBytes      = 4096
 	maxSemverComponentValue       = 1_000_000
@@ -133,22 +130,20 @@ type MFluxSemver struct {
 
 // ParseMFluxVersion parses a strict 7-bit ASCII Semver or PEP 440 version
 // string such as "0.25.0", "v0.25.0", "0.25.0.dev1", "13.0.0rc1",
-// "13.0.0.post1", or "3.11".
+// "13.0.0.post1", or "3.11". Leading or trailing whitespace and control
+// characters are rejected so callers and evaluators agree on raw fields.
 func ParseMFluxVersion(raw string) (MFluxSemver, bool) {
-	if strings.ContainsAny(raw, "\x00\r\n\t") {
+	if raw == "" || len(raw) > 128 {
 		return MFluxSemver{}, false
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 128 {
-		return MFluxSemver{}, false
-	}
-	for _, r := range trimmed {
-		if r > 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch <= 0x20 || ch >= 0x7f {
 			return MFluxSemver{}, false
 		}
 	}
 
-	s := trimmed
+	s := raw
 	if s[0] == 'v' || s[0] == 'V' {
 		s = s[1:]
 		if len(s) >= 2 && s[0] == '.' && s[1] >= '0' && s[1] <= '9' {
@@ -200,12 +195,12 @@ func ParseMFluxVersion(raw string) (MFluxSemver, bool) {
 		parts = append(parts, 0)
 	}
 
-	v := MFluxSemver{Major: parts[0], Minor: parts[1], Patch: parts[2], Raw: trimmed}
+	v := MFluxSemver{Major: parts[0], Minor: parts[1], Patch: parts[2], Raw: raw}
 	rem := s[idx:]
 	if rem == "" {
 		return v, true
 	}
-	if strings.HasPrefix(rem, "..") || strings.HasPrefix(rem, "--") {
+	if len(rem) >= 2 && isVersionSep(rem[0]) && isVersionSep(rem[1]) {
 		return MFluxSemver{}, false
 	}
 	norm := strings.ToLower(strings.TrimLeft(rem, ".-_"))
@@ -213,6 +208,10 @@ func ParseMFluxVersion(raw string) (MFluxSemver, bool) {
 		return MFluxSemver{}, false
 	}
 	return parseVersionQualifier(v, norm)
+}
+
+func isVersionSep(ch byte) bool {
+	return ch == '.' || ch == '-' || ch == '_'
 }
 
 func parseVersionQualifier(v MFluxSemver, norm string) (MFluxSemver, bool) {
@@ -468,18 +467,20 @@ func EvaluateMFluxSecurityFloor(probe MFluxRuntimeProbe, requireVerified bool) M
 		PillowMinimum: MinMFluxPillowVersion,
 	}
 
-	rawMFlux := strings.TrimSpace(probe.MFluxVersion)
-	rawPython := strings.TrimSpace(probe.PythonVersion)
-	rawPillow := strings.TrimSpace(probe.PillowVersion)
+	rawMFlux := probe.MFluxVersion
+	rawPython := probe.PythonVersion
+	rawPillow := probe.PillowVersion
 
-	mfluxParsed := false
+	mfluxMalformed := false
 	if rawMFlux != "" {
 		if parsed, ok := ParseMFluxVersion(rawMFlux); ok {
-			mfluxParsed = true
 			st.MFluxVersion = parsed.Raw
 			if atLeast, valid := VersionAtLeast(parsed.Raw, MinMFluxV025Version); valid && atLeast {
 				st.MFluxV025Capable = true
 			}
+		} else {
+			mfluxMalformed = true
+			st.OK = false
 		}
 	}
 
@@ -544,10 +545,9 @@ func EvaluateMFluxSecurityFloor(probe MFluxRuntimeProbe, requireVerified bool) M
 		st.PillowFloorOK = !requireVerified
 	}
 
-	st.Verified = pythonValid && pillowValid
-	_ = mfluxParsed
+	st.Verified = pythonValid && pillowValid && !mfluxMalformed
 
-	if pythonMalformed || pillowMalformed || (requireVerified && (!pythonValid || !pillowValid)) {
+	if mfluxMalformed || pythonMalformed || pillowMalformed || (requireVerified && (!pythonValid || !pillowValid)) {
 		st.OK = false
 		st.Advisories = append(st.Advisories, MFluxSecurityAdvisory{
 			ID:             MFluxRuntimeUnverifiedAdvisoryID,
@@ -839,149 +839,36 @@ func readManagedMFluxManifestProbe(binaryPath string) (MFluxRuntimeProbe, bool) 
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return MFluxRuntimeProbe{}, false
 	}
-	if strings.TrimSpace(doc.Version) == "" && strings.TrimSpace(doc.PythonVersion) == "" && strings.TrimSpace(doc.PillowVersion) == "" {
+	if doc.Version == "" && doc.PythonVersion == "" && doc.PillowVersion == "" {
 		return MFluxRuntimeProbe{}, false
 	}
 	return MFluxRuntimeProbe{
-		MFluxVersion:  strings.TrimSpace(doc.Version),
-		PythonVersion: strings.TrimSpace(doc.PythonVersion),
-		PillowVersion: strings.TrimSpace(doc.PillowVersion),
+		MFluxVersion:  doc.Version,
+		PythonVersion: doc.PythonVersion,
+		PillowVersion: doc.PillowVersion,
 		Source:        "manifest",
 	}, true
 }
 
-func discoverPythonForMFluxScript(binaryPath string, extraPathDirs []string) string {
-	realPath := filepath.Clean(binaryPath)
-	if resolved, err := filepath.EvalSymlinks(realPath); err == nil && strings.TrimSpace(resolved) != "" {
-		realPath = filepath.Clean(resolved)
-	}
-	if !isRegularExecutableBinary(realPath) {
-		return ""
-	}
-	dir := filepath.Dir(realPath)
-	base := filepath.Base(realPath)
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = root.Close() }()
-
-	f, err := root.Open(base)
-	if err != nil {
-		return ""
-	}
-	buf := make([]byte, maxMFluxShebangReadBytes)
-	n, _ := io.ReadFull(f, buf)
-	_ = f.Close()
-	header := buf[:n]
-
-	// Only inspect #! scripts; compiled Mach-O/ELF/PE binaries fall back to
-	// sibling venv Python lookup only inside explicit venv/{bin,Scripts} dirs.
-	if len(header) < 3 || header[0] != '#' || header[1] != '!' {
-		return discoverVenvSiblingPython(dir)
-	}
-	line := string(header[2:])
-	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
-		line = line[:nl]
-	}
-	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) == 0 {
-		return ""
-	}
-
-	interp := fields[0]
-	if filepath.Base(interp) == "env" && len(fields) >= 2 {
-		target := fields[1]
-		if target == "-S" && len(fields) >= 3 {
-			target = fields[2]
-		}
-		if !isPythonExecutableName(target) || validateExecutableToken(target) != nil {
-			return ""
-		}
-		resolved, lookErr := LookPathWithFallback(target, extraPathDirs)
-		if lookErr != nil {
-			return ""
-		}
-		return resolved
-	}
-
-	if !filepath.IsAbs(interp) || validateExecutableToken(interp) != nil {
-		return ""
-	}
-	if !isPythonExecutableName(filepath.Base(interp)) {
-		return ""
-	}
-	if !isRegularExecutableBinary(interp) {
-		return ""
-	}
-	return interp
-}
-
-func discoverVenvSiblingPython(binDir string) string {
-	binBase := strings.ToLower(filepath.Base(binDir))
-	if binBase != "bin" && binBase != "scripts" {
-		return ""
-	}
-	if strings.ToLower(filepath.Base(filepath.Dir(binDir))) != "venv" {
-		return ""
-	}
-	candidates := []string{"python3", "python"}
-	if runtime.GOOS == "windows" {
-		candidates = []string{"python.exe"}
-	}
-	for _, name := range candidates {
-		cand := filepath.Join(binDir, name)
-		if isRegularExecutableBinary(cand) {
-			return cand
-		}
-	}
-	return ""
-}
-
-func isPythonExecutableName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if runtime.GOOS == "windows" {
-		lower = strings.TrimSuffix(lower, ".exe")
-	}
-	if lower == "python" || lower == "python3" {
-		return true
-	}
-	if strings.HasPrefix(lower, "python3.") {
-		rest := lower[len("python3."):]
-		if rest == "" {
-			return false
-		}
-		for i := 0; i < len(rest); i++ {
-			if rest[i] < '0' || rest[i] > '9' {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
 func selectConservativePillowVersion(pilAttr, metaVer string) string {
-	attr := strings.TrimSpace(pilAttr)
-	meta := strings.TrimSpace(metaVer)
 	switch {
-	case attr == "" && meta == "":
+	case pilAttr == "" && metaVer == "":
 		return ""
-	case attr == "":
-		return meta
-	case meta == "":
-		return attr
+	case pilAttr == "":
+		return metaVer
+	case metaVer == "":
+		return pilAttr
 	}
-	vAttr, okAttr := ParseMFluxVersion(attr)
-	vMeta, okMeta := ParseMFluxVersion(meta)
+	vAttr, okAttr := ParseMFluxVersion(pilAttr)
+	vMeta, okMeta := ParseMFluxVersion(metaVer)
 	if !okAttr {
-		return attr
+		return pilAttr
 	}
 	if !okMeta {
-		return meta
+		return metaVer
 	}
 	if vAttr.Compare(vMeta) <= 0 {
-		return attr
+		return pilAttr
 	}
-	return meta
+	return metaVer
 }

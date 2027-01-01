@@ -436,6 +436,16 @@ func (a *MFluxAdapter) Installed() bool {
 // currently running state, and all supported Apache-2.0 presets. Never crashes
 // when mflux is missing.
 func (a *MFluxAdapter) Status() MFluxStatus {
+	return a.StatusContext(context.Background())
+}
+
+// StatusContext reports whether mflux is installed, per-preset CLI
+// availability, currently running state, and all supported Apache-2.0 presets,
+// propagating ctx into runtime version probes so callers can cancel promptly.
+func (a *MFluxAdapter) StatusContext(ctx context.Context) MFluxStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	presets := BuiltinImagePresets()
 	if a == nil {
 		st := MFluxStatus{
@@ -444,7 +454,7 @@ func (a *MFluxAdapter) Status() MFluxStatus {
 			IdleTTLSeconds: int(DefaultMFluxIdleTTL.Seconds()),
 			Presets:        presets,
 		}
-		_, avail := a.populateStatusFromProbes(&st, presets)
+		_, avail := a.populateStatusFromProbes(ctx, &st, presets)
 		st.PresetAvailability = avail
 		return st
 	}
@@ -454,7 +464,7 @@ func (a *MFluxAdapter) Status() MFluxStatus {
 		IdleTTLSeconds: max(1, int(a.idleTTL.Seconds())),
 		Presets:        presets,
 	}
-	installed, presetAvail := a.populateStatusFromProbes(&st, presets)
+	installed, presetAvail := a.populateStatusFromProbes(ctx, &st, presets)
 
 	a.mu.Lock()
 	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import collections
 import errno
 import hashlib
 import http.server
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -15,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -271,7 +274,15 @@ class MultimodalManagerTests(unittest.TestCase):
             "  shift\n"
             "  while [ \"$#\" -gt 1 ]; do shift; done\n"
             "  mkdir -p \"$1/bin\"\n"
-            "  printf '#!/bin/sh\\necho 0.24.0\\n' > \"$1/bin/python\"\n"
+            "  cat << 'EOF' > \"$1/bin/python\"\n"
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *platform.python_version*) echo 3.12.8 ;;\n"
+            "  *\"'pillow'\"*) echo 13.0.0 ;;\n"
+            "  *\"'mflux'\"*) echo 0.25.0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n"
+            "EOF\n"
             "  chmod +x \"$1/bin/python\"\n"
             "  exit 0\n"
             "fi\n"
@@ -434,6 +445,323 @@ class MultimodalManagerTests(unittest.TestCase):
                 uv_path=None,
             )
         self.assertEqual(ctx.exception.code, "PYTHON_VERSION_UNSUPPORTED")
+
+    def test_mflux_rejects_python_release_candidate_in_selector_and_staged_install(self) -> None:
+        from localmodels_multimodal import engines
+
+        mflux_spec = [e for e in ENGINES if e.id == "mflux"][0]
+
+        # 1. Selector must reject 3.11.0rc1 and 3.10.14 while accepting 3.11.0 final.
+        FakeVersionInfo = collections.namedtuple(
+            "version_info", ["major", "minor", "micro", "releaselevel", "serial"]
+        )
+        with mock.patch.object(sys, "version_info", FakeVersionInfo(3, 11, 0, "candidate", 1)):
+            with self.assertRaises(MultimodalError) as ctx:
+                engines._resolve_engine_python_selector(
+                    mflux_spec,
+                    self.platform_supported,
+                    python_bin=sys.executable,
+                    uv_path=None,
+                )
+            self.assertEqual(ctx.exception.code, "PYTHON_VERSION_UNSUPPORTED")
+
+        with mock.patch.object(sys, "version_info", FakeVersionInfo(3, 10, 14, "final", 0)):
+            with self.assertRaises(MultimodalError) as ctx:
+                engines._resolve_engine_python_selector(
+                    mflux_spec,
+                    self.platform_supported,
+                    python_bin=sys.executable,
+                    uv_path=None,
+                )
+            self.assertEqual(ctx.exception.code, "PYTHON_VERSION_UNSUPPORTED")
+
+        with mock.patch.object(sys, "version_info", FakeVersionInfo(3, 11, 0, "final", 0)):
+            base_py, selector = engines._resolve_engine_python_selector(
+                mflux_spec,
+                self.platform_supported,
+                python_bin=sys.executable,
+                uv_path=None,
+            )
+            self.assertEqual(base_py, sys.executable)
+            self.assertEqual(selector, sys.executable)
+
+        # Also accept plain-tuple sys.version_info mocks and reject RC tuples.
+        with mock.patch.object(sys, "version_info", (3, 11, 0, "candidate", 1)):
+            with self.assertRaises(MultimodalError) as ctx:
+                engines._resolve_engine_python_selector(
+                    mflux_spec,
+                    self.platform_supported,
+                    python_bin=sys.executable,
+                    uv_path=None,
+                )
+            self.assertEqual(ctx.exception.code, "PYTHON_VERSION_UNSUPPORTED")
+
+        # 2. Staged install reporting Python 3.11.0rc1 or Pillow 13.0.0rc1 must be
+        #    refused BEFORE promoting the staging directory into final_root.
+        for label, py_ver, pil_ver, want_code in (
+            ("python_rc", "3.11.0rc1", "13.0.0", "PYTHON_VERSION_UNSUPPORTED"),
+            ("pillow_rc", "3.12.8", "13.0.0rc1", "INSTALL_VERIFY_FAILED"),
+        ):
+            with self.subTest(case=label):
+                case_root = Path(self._tmp.name) / f"rc-stage-{label}"
+                case_paths = RuntimePaths(
+                    base_dir=case_root / "models",
+                    state_dir=case_root / "state",
+                    tools_dir=case_root / "tools",
+                    home_dir=case_root / "home",
+                )
+                fake_bin = case_paths.resolved_home() / ".local" / "bin"
+                fake_uv = fake_bin / "uv"
+                _make_executable(
+                    fake_uv,
+                    "#!/bin/sh\n"
+                    "cmd=\"$1\"\n"
+                    "if [ \"$cmd\" = \"venv\" ]; then\n"
+                    "  shift\n"
+                    "  while [ \"$#\" -gt 1 ]; do shift; done\n"
+                    "  mkdir -p \"$1/bin\"\n"
+                    "  cat << 'EOF' > \"$1/bin/python\"\n"
+                    "#!/bin/sh\n"
+                    "case \"$*\" in\n"
+                    f"  *platform.python_version*) echo {py_ver} ;;\n"
+                    f"  *\"'pillow'\"*) echo {pil_ver} ;;\n"
+                    "  *\"'mflux'\"*) echo 0.25.0 ;;\n"
+                    "  *) exit 0 ;;\n"
+                    "esac\n"
+                    "EOF\n"
+                    "  chmod +x \"$1/bin/python\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$cmd\" = \"pip\" ]; then\n"
+                    "  shift; shift\n"
+                    "  py=\"\"\n"
+                    "  while [ \"$#\" -gt 0 ]; do\n"
+                    "    if [ \"$1\" = \"--python\" ]; then py=\"$2\"; shift 2; continue; fi\n"
+                    "    shift\n"
+                    "  done\n"
+                    "  bindir=$(dirname \"$py\")\n"
+                    "  printf '#!/bin/sh\\necho mflux\\n' > \"$bindir/mflux-generate-flux2\"\n"
+                    "  chmod +x \"$bindir/mflux-generate-flux2\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 1\n",
+                )
+                with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                    with self.assertRaises(MultimodalError) as err_ctx:
+                        install_engine("mflux", case_paths, self.platform_supported, lambda _e: None)
+                self.assertEqual(err_ctx.exception.code, want_code)
+                self.assertFalse(case_paths.engine_root("mflux").exists())
+
+    def test_mflux_real_wheel_install_launchers_executable_after_activation(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX console-script shebang smoke test")
+
+        index_dir = Path(self._tmp.name) / "wheel-index"
+        mflux_pkg_dir = index_dir / "mflux"
+        pillow_pkg_dir = index_dir / "pillow"
+        mflux_pkg_dir.mkdir(parents=True, exist_ok=True)
+        pillow_pkg_dir.mkdir(parents=True, exist_ok=True)
+
+        mflux_whl = mflux_pkg_dir / "mflux-0.25.0-py3-none-any.whl"
+        with zipfile.ZipFile(mflux_whl, "w") as zf:
+            zf.writestr(
+                "mflux/__init__.py",
+                "def flux2(): print('MFLUX_FLUX2_OK')\n"
+                "def flux2_edit(): print('MFLUX_EDIT_OK')\n"
+                "def z_image(): print('MFLUX_ZIMAGE_OK')\n",
+            )
+            zf.writestr(
+                "mflux-0.25.0.dist-info/METADATA",
+                "Metadata-Version: 2.1\nName: mflux\nVersion: 0.25.0\n",
+            )
+            zf.writestr(
+                "mflux-0.25.0.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            zf.writestr(
+                "mflux-0.25.0.dist-info/entry_points.txt",
+                "[console_scripts]\n"
+                "mflux-generate-flux2 = mflux:flux2\n"
+                "mflux-generate-flux2-edit = mflux:flux2_edit\n"
+                "mflux-generate-z-image-turbo = mflux:z_image\n",
+            )
+            zf.writestr("mflux-0.25.0.dist-info/RECORD", "")
+        (mflux_pkg_dir / "index.html").write_text(
+            f'<a href="{mflux_whl.name}">{mflux_whl.name}</a>\n',
+            encoding="utf-8",
+        )
+
+        pillow_whl = pillow_pkg_dir / "pillow-13.0.0-py3-none-any.whl"
+        with zipfile.ZipFile(pillow_whl, "w") as zf:
+            zf.writestr("PIL/__init__.py", "__version__ = '13.0.0'\n")
+            zf.writestr(
+                "pillow-13.0.0.dist-info/METADATA",
+                "Metadata-Version: 2.1\nName: pillow\nVersion: 13.0.0\n",
+            )
+            zf.writestr(
+                "pillow-13.0.0.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            zf.writestr("pillow-13.0.0.dist-info/RECORD", "")
+        (pillow_pkg_dir / "index.html").write_text(
+            f'<a href="{pillow_whl.name}">{pillow_whl.name}</a>\n',
+            encoding="utf-8",
+        )
+
+        index_url = index_dir.as_uri()
+        modes: List[Tuple[str, bool]] = [("pip", True)]
+        if shutil.which("uv"):
+            modes.insert(0, ("uv", False))
+
+        expected_outputs = {
+            "mflux-generate-flux2": "MFLUX_FLUX2_OK",
+            "mflux-generate-flux2-edit": "MFLUX_EDIT_OK",
+            "mflux-generate-z-image-turbo": "MFLUX_ZIMAGE_OK",
+        }
+
+        for mode_name, disable_uv in modes:
+            with self.subTest(installer=mode_name):
+                case_root = Path(self._tmp.name) / f"real-wheel-{mode_name}"
+                case_paths = RuntimePaths(
+                    base_dir=case_root / "models",
+                    state_dir=case_root / "state",
+                    tools_dir=case_root / "tools",
+                    home_dir=case_root / "home",
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "UV_DEFAULT_INDEX": index_url,
+                        "PIP_INDEX_URL": index_url,
+                    },
+                ):
+                    status = install_engine(
+                        "mflux",
+                        case_paths,
+                        self.platform_supported,
+                        lambda _e: None,
+                        python_bin=sys.executable,
+                        disable_uv=disable_uv,
+                    )
+                self.assertEqual(status["state"], "installed")
+                self.assertEqual(status["origin"], "managed")
+
+                bin_dir = case_paths.engine_bin_dir("mflux")
+                for exe_name, want_out in expected_outputs.items():
+                    launcher = bin_dir / exe_name
+                    self.assertTrue(launcher.is_file(), f"{mode_name}: missing {launcher}")
+                    proc = subprocess.run(
+                        [str(launcher)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"{mode_name} {exe_name} failed to start after activation: stderr={proc.stderr!r}",
+                    )
+                    self.assertEqual(proc.stdout.strip(), want_out)
+
+                manifest = json.loads(case_paths.engine_manifest("mflux").read_text(encoding="utf-8"))
+                self.assertEqual(manifest.get("version"), "0.25.0")
+                self.assertEqual(manifest.get("pillow_version"), "13.0.0")
+                self.assertTrue(manifest.get("python_version"))
+
+    def test_mflux_version_parser_parity_with_go_rules(self) -> None:
+        from localmodels_multimodal import engines
+
+        # Ordering invariants must match Go ParseMFluxVersion / Compare 100%.
+        ordered_pairs = [
+            ("0.24.0", "0.25.0.dev1"),
+            ("0.25.0.dev1", "0.25.0rc1"),
+            ("0.25.0rc1", "0.25.0"),
+            ("12.1.1", "13.0.0.dev0"),
+            ("13.0.0.dev0", "13.0.0a1"),
+            ("13.0.0a1", "13.0.0b1"),
+            ("13.0.0b1", "13.0.0rc1"),
+            ("13.0.0rc1", "13.0.0"),
+            ("13.0.0", "13.0.0.post1"),
+            ("3.10.14", "3.11.0rc1"),
+            ("3.11.0rc1", "3.11.0"),
+        ]
+        for lower, higher in ordered_pairs:
+            p_low = engines._parse_mflux_version(lower)
+            p_high = engines._parse_mflux_version(higher)
+            self.assertIsNotNone(p_low, f"failed parsing {lower!r}")
+            self.assertIsNotNone(p_high, f"failed parsing {higher!r}")
+            self.assertLess(p_low, p_high, f"expected {lower!r} < {higher!r}")
+
+        self.assertTrue(engines._version_at_least("3.11.0", "3.11.0"))
+        self.assertTrue(engines._version_at_least("3.11", "3.11.0"))
+        self.assertFalse(engines._version_at_least("3.11.0rc1", "3.11.0"))
+        self.assertFalse(engines._version_at_least("13.0.0rc1", "13.0.0"))
+        self.assertTrue(engines._version_at_least("13.0.0.post1", "13.0.0"))
+
+        malformed = [
+            "",
+            "   ",
+            "13.0.0\n",
+            "13.0.0\r",
+            "13.0.0\t",
+            " 13.0.0",
+            "13.0.0 ",
+            "13.0.0\x00",
+            "13..0",
+            "13.0.0._rc1",
+            "13.0.0+bad/meta",
+            "1" * 130,
+        ]
+        for raw in malformed:
+            self.assertIsNone(engines._parse_mflux_version(raw), f"expected invalid for {raw!r}")
+            self.assertFalse(engines._version_at_least(raw, "13.0.0"))
+
+        # Conservative Pillow selection must pick lower valid or preserve malformed.
+        self.assertEqual(engines._select_conservative_pillow_version("12.1.1", "13.0.0"), "12.1.1")
+        self.assertEqual(engines._select_conservative_pillow_version("13.0.0\n", "13.0.0"), "13.0.0\n")
+
+        # Short-path direct shebang AND space-path sh-exec wrapper must both relocate cleanly.
+        if os.name != "nt":
+            mflux_spec = [e for e in ENGINES if e.id == "mflux"][0]
+            short_base = Path(self._tmp.name) / "reloc-short"
+            short_stage = short_base / ".mflux.tmp-short"
+            short_bin = short_stage / "venv" / "bin"
+            short_bin.mkdir(parents=True, exist_ok=True)
+            _make_executable(short_bin / "python", f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n")
+            short_cli = short_bin / "mflux-generate-flux2"
+            _make_executable(short_cli, f"#!{short_stage}/venv/bin/python3\nprint('SHORT_OK')\n")
+            engines._make_venv_launchers_relocatable(short_stage, short_bin, short_base)
+            short_final = short_base / "mflux"
+            os.replace(short_stage, short_final)
+            short_activated = short_final / "venv" / "bin" / "mflux-generate-flux2"
+            self.assertNotIn(str(short_stage), short_activated.read_text(encoding="utf-8"))
+            engines._verify_engine_launchers(short_final / "venv" / "bin", mflux_spec, forbidden_root=short_stage)
+            short_run = subprocess.run([str(short_activated)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertEqual(short_run.stdout.strip(), "SHORT_OK")
+
+            space_base = Path(self._tmp.name) / "reloc space dir"
+            space_stage = space_base / ".mflux.tmp-space"
+            space_bin = space_stage / "venv" / "bin"
+            space_bin.mkdir(parents=True, exist_ok=True)
+            _make_executable(space_bin / "python", f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n")
+            space_cli = space_bin / "mflux-generate-flux2-edit"
+            _make_executable(
+                space_cli,
+                "#!/bin/sh\n"
+                f"'''exec' '{space_stage}/venv/bin/python3' \"$0\" \"$@\"\n"
+                "' ''' #\"\n"
+                "print('SPACE_OK')\n",
+            )
+            engines._make_venv_launchers_relocatable(space_stage, space_bin, space_base)
+            space_final = space_base / "mflux"
+            os.replace(space_stage, space_final)
+            space_activated = space_final / "venv" / "bin" / "mflux-generate-flux2-edit"
+            self.assertNotIn(str(space_stage), space_activated.read_text(encoding="utf-8"))
+            engines._verify_engine_launchers(space_final / "venv" / "bin", mflux_spec, forbidden_root=space_stage)
+            space_run = subprocess.run([str(space_activated)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertEqual(space_run.stdout.strip(), "SPACE_OK")
 
     def test_managed_vs_external_engine_detection_and_uninstall_guard(self) -> None:
         external_bin = self.paths.resolved_home() / ".local" / "bin" / "mflux-generate-flux2"

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -36,6 +39,192 @@ from .state import (
 )
 
 EmitFn = Callable[[Dict[str, Any]], None]
+
+_MFLUX_MIN_PYTHON_VERSION = "3.11.0"
+_MFLUX_MIN_PILLOW_VERSION = "13.0.0"
+_MAX_VERSION_COMPONENT = 1_000_000
+_PRE_TAG_RANKS = {"dev": 0, "a": 1, "b": 2, "pre": 3, "rc": 4}
+_POSIX_SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
+
+
+def _strip_single_trailing_newline(text: str) -> str:
+    """Remove only the single stdout line terminator added by print()/echo."""
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def _is_safe_version_suffix(text: str) -> bool:
+    for ch in text:
+        if not (
+            ("a" <= ch <= "z")
+            or ("A" <= ch <= "Z")
+            or ("0" <= ch <= "9")
+            or ch in ".-_"
+        ):
+            return False
+    return True
+
+
+def _parse_optional_suffix_int(rest: str) -> Optional[int]:
+    cleaned = rest.lstrip(".-_")
+    if cleaned == "":
+        return 0
+    if not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    if val < 0 or val > _MAX_VERSION_COMPONENT:
+        return None
+    return val
+
+
+def _parse_mflux_version(raw: str) -> Optional[Tuple[int, int, int, int, int, int, int, str]]:
+    """Parse a strict 7-bit ASCII Semver / PEP 440 version matching Go's ParseMFluxVersion.
+
+    Returns a comparable tuple:
+      (major, minor, patch, pre_stage, post, pre_rank, pre_num, pre_tag)
+    where pre_stage is -2 (dev), -1 (alpha/beta/pre/rc), 0 (final), +1 (post).
+    """
+    if not isinstance(raw, str) or not raw or len(raw) > 128:
+        return None
+    for ch in raw:
+        code = ord(ch)
+        if code <= 0x20 or code >= 0x7F:
+            return None
+
+    s = raw
+    if s[0] in ("v", "V"):
+        s = s[1:]
+        if len(s) >= 2 and s[0] == "." and "0" <= s[1] <= "9":
+            s = s[1:]
+    if not s or not ("0" <= s[0] <= "9"):
+        return None
+
+    if "+" in s:
+        core, build = s.split("+", 1)
+        if not build or not _is_safe_version_suffix(build):
+            return None
+        s = core
+
+    parts: List[int] = []
+    idx = 0
+    n = len(s)
+    while len(parts) < 3 and idx < n:
+        start = idx
+        while idx < n and "0" <= s[idx] <= "9":
+            idx += 1
+        if idx == start:
+            return None
+        val = int(s[start:idx])
+        if val < 0 or val > _MAX_VERSION_COMPONENT:
+            return None
+        parts.append(val)
+        if idx < n and s[idx] == ".":
+            if idx + 1 < n and "0" <= s[idx + 1] <= "9":
+                if len(parts) == 3:
+                    break
+                idx += 1
+                continue
+            break
+        break
+
+    if not parts:
+        return None
+    while len(parts) < 3:
+        parts.append(0)
+
+    major, minor, patch = parts[0], parts[1], parts[2]
+    rem = s[idx:]
+    if not rem:
+        return (major, minor, patch, 0, 0, 0, 0, "")
+    if len(rem) >= 2 and rem[0] in ".-_" and rem[1] in ".-_":
+        return None
+    norm = rem.lstrip(".-_").lower()
+    if not norm or not _is_safe_version_suffix(norm):
+        return None
+
+    for prefix, stage, rank_key in (
+        ("post", 1, ""),
+        ("dev", -2, "dev"),
+        ("alpha", -1, "a"),
+        ("beta", -1, "b"),
+        ("rc", -1, "rc"),
+        ("pre", -1, "pre"),
+    ):
+        if norm.startswith(prefix):
+            num = _parse_optional_suffix_int(norm[len(prefix) :])
+            if num is None:
+                return None
+            if stage == 1:
+                return (major, minor, patch, 1, max(1, num), 0, 0, "")
+            return (major, minor, patch, stage, 0, _PRE_TAG_RANKS[rank_key], num, norm)
+
+    if len(norm) >= 2 and norm[0] in ("a", "b") and "0" <= norm[1] <= "9":
+        num = _parse_optional_suffix_int(norm[1:])
+        if num is None:
+            return None
+        return (major, minor, patch, -1, 0, _PRE_TAG_RANKS[norm[0]], num, norm)
+
+    return None
+
+
+def _version_at_least(detected: str, minimum: str) -> bool:
+    det = _parse_mflux_version(detected)
+    min_ver = _parse_mflux_version(minimum)
+    if det is None or min_ver is None:
+        return False
+    return det >= min_ver
+
+
+def _select_conservative_pillow_version(pil_attr: str, meta_ver: str) -> str:
+    if not pil_attr and not meta_ver:
+        return ""
+    if not pil_attr:
+        return meta_ver
+    if not meta_ver:
+        return pil_attr
+    v_attr = _parse_mflux_version(pil_attr)
+    v_meta = _parse_mflux_version(meta_ver)
+    if v_attr is None:
+        return pil_attr
+    if v_meta is None:
+        return meta_ver
+    return pil_attr if v_attr <= v_meta else meta_ver
+
+
+def _format_version_info_as_pep440(version_info: Any) -> Optional[str]:
+    try:
+        if hasattr(version_info, "major") and hasattr(version_info, "minor"):
+            major = int(version_info.major)
+            minor = int(version_info.minor)
+            micro = int(getattr(version_info, "micro", 0))
+            releaselevel = str(getattr(version_info, "releaselevel", "final"))
+            serial = int(getattr(version_info, "serial", 0))
+        else:
+            seq = tuple(version_info)
+            if len(seq) < 2:
+                return None
+            major = int(seq[0])
+            minor = int(seq[1])
+            micro = int(seq[2]) if len(seq) >= 3 else 0
+            releaselevel = str(seq[3]) if len(seq) >= 4 else "final"
+            serial = int(seq[4]) if len(seq) >= 5 else 0
+    except (TypeError, ValueError, IndexError):
+        return None
+
+    if major < 0 or minor < 0 or micro < 0 or serial < 0:
+        return None
+    if releaselevel == "final":
+        return f"{major}.{minor}.{micro}"
+    if releaselevel == "alpha":
+        return f"{major}.{minor}.{micro}a{serial}"
+    if releaselevel == "beta":
+        return f"{major}.{minor}.{micro}b{serial}"
+    if releaselevel == "candidate":
+        return f"{major}.{minor}.{micro}rc{serial}"
+    return None
 
 
 class MultimodalError(Exception):
@@ -268,7 +457,7 @@ def _probe_installed_package_version(venv_python: Path, package_name: str, env: 
             check=False,
         )
         if proc.returncode == 0:
-            return (proc.stdout or "").strip()
+            return _strip_single_trailing_newline(proc.stdout or "")
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
@@ -290,7 +479,7 @@ def _probe_venv_python_version(venv_python: Path, env: Dict[str, str]) -> str:
             check=False,
         )
         if proc.returncode == 0:
-            return (proc.stdout or "").strip()
+            return _strip_single_trailing_newline(proc.stdout or "")
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
@@ -298,14 +487,13 @@ def _probe_venv_python_version(venv_python: Path, env: Dict[str, str]) -> str:
 
 def _probe_pillow_version(venv_python: Path, env: Dict[str, str]) -> str:
     meta_ver = _probe_installed_package_version(venv_python, "pillow", env)
-    if meta_ver:
-        return meta_ver
+    attr_ver = ""
     try:
         proc = subprocess.run(
             [
                 str(venv_python),
                 "-c",
-                "import PIL; print(getattr(PIL, '__version__', ''))",
+                "import PIL; v = getattr(PIL, '__version__', ''); print('' if v is None else v)",
             ],
             env=env,
             stdout=subprocess.PIPE,
@@ -315,25 +503,29 @@ def _probe_pillow_version(venv_python: Path, env: Dict[str, str]) -> str:
             check=False,
         )
         if proc.returncode == 0:
-            return (proc.stdout or "").strip()
+            attr_ver = _strip_single_trailing_newline(proc.stdout or "")
     except (OSError, subprocess.SubprocessError):
         pass
-    return ""
+    return _select_conservative_pillow_version(attr_ver, meta_ver)
 
 
 def _python_fits_version_bounds(
     python_exe: str,
-    min_ver: Optional[Tuple[int, int]],
-    max_exclusive: Optional[Tuple[int, int]],
+    min_ver: Optional[Tuple[int, ...]],
+    max_exclusive: Optional[Tuple[int, ...]],
 ) -> bool:
     if min_ver is None and max_exclusive is None:
         return True
     try:
         if os.path.abspath(python_exe) == os.path.abspath(sys.executable):
-            cur = (sys.version_info.major, sys.version_info.minor)
+            detected_str = _format_version_info_as_pep440(sys.version_info)
         else:
             proc = subprocess.run(
-                [python_exe, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                [
+                    python_exe,
+                    "-c",
+                    "import sys; v = sys.version_info; print(v[0], v[1], v[2], v[3], v[4])",
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
@@ -342,16 +534,33 @@ def _python_fits_version_bounds(
             )
             if proc.returncode != 0:
                 return False
-            parts = (proc.stdout or "").strip().split()
-            if len(parts) != 2:
+            parts = _strip_single_trailing_newline(proc.stdout or "").split()
+            if len(parts) == 5:
+                detected_str = _format_version_info_as_pep440(
+                    (int(parts[0]), int(parts[1]), int(parts[2]), parts[3], int(parts[4]))
+                )
+            elif len(parts) == 3:
+                detected_str = _format_version_info_as_pep440((int(parts[0]), int(parts[1]), int(parts[2]), "final", 0))
+            elif len(parts) == 2:
+                detected_str = _format_version_info_as_pep440((int(parts[0]), int(parts[1]), 0, "final", 0))
+            else:
                 return False
-            cur = (int(parts[0]), int(parts[1]))
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    if min_ver is not None and cur < min_ver:
+    if not detected_str:
         return False
-    if max_exclusive is not None and cur >= max_exclusive:
+    parsed = _parse_mflux_version(detected_str)
+    if parsed is None:
         return False
+    if min_ver is not None:
+        min_patch = min_ver[2] if len(min_ver) >= 3 else 0
+        min_str = f"{min_ver[0]}.{min_ver[1]}.{min_patch}"
+        if not _version_at_least(detected_str, min_str):
+            return False
+    if max_exclusive is not None:
+        max_patch = max_exclusive[2] if len(max_exclusive) >= 3 else 0
+        if (parsed[0], parsed[1], parsed[2]) >= (max_exclusive[0], max_exclusive[1], max_patch):
+            return False
     return True
 
 
@@ -453,6 +662,193 @@ def _resolve_engine_python_selector(
         "PYTHON_VERSION_UNSUPPORTED",
         f"{spec.name} on {os_name}/{arch} requires Python {effective_spec} for prebuilt wheels; install uv or a compatible Python version (e.g. Python 3.11-3.13) and retry.",
     )
+
+
+def _is_python_exe_name(name: str) -> bool:
+    lower = name.strip().lower()
+    if os.name == "nt" and lower.endswith(".exe"):
+        lower = lower[:-4]
+    if lower in ("python", "python3"):
+        return True
+    if lower.startswith("python3."):
+        rest = lower[len("python3.") :]
+        return bool(rest) and rest.isascii() and rest.isdigit()
+    return False
+
+
+def _relocatable_python_header(python_name: str) -> str:
+    return (
+        "#!/bin/sh\n"
+        f"'''exec' \"$(dirname -- \"$(realpath -- \"$0\" 2>/dev/null || readlink -f -- \"$0\" 2>/dev/null || printf '%s' \"$0\")\")/{python_name}\" \"$0\" \"$@\"\n"
+        "' '''\n"
+    )
+
+
+def _make_venv_launchers_relocatable(
+    staging_root: Path,
+    venv_bin: Path,
+    trusted_root: Path,
+) -> None:
+    """Rewrite POSIX console scripts that embed staging_root to resolve sibling python."""
+    if os.name == "nt" or not venv_bin.is_dir():
+        return
+    py_name = "python" if _is_executable(venv_bin / "python") else ("python3" if _is_executable(venv_bin / "python3") else "python")
+    prefixes = {
+        os.path.abspath(str(staging_root)),
+        os.path.realpath(str(staging_root)),
+    }
+    prefixes = {p for p in prefixes if p}
+    header = _relocatable_python_header(py_name)
+
+    for entry in venv_bin.iterdir():
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if not (st.st_mode & 0o111):
+            continue
+        try:
+            raw = entry.read_bytes()
+        except OSError:
+            continue
+        if not raw.startswith(b"#!") or b"\x00" in raw[:4096]:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        lines = text.splitlines(keepends=True)
+        if not lines:
+            continue
+
+        line1 = lines[0]
+        shebang_target = line1[2:].strip().split()[0] if line1[2:].strip() else ""
+        rewritten: Optional[str] = None
+        if shebang_target and any(shebang_target.startswith(p + "/") for p in prefixes) and _is_python_exe_name(os.path.basename(shebang_target)):
+            rewritten = header + "".join(lines[1:])
+        elif (
+            len(lines) >= 3
+            and os.path.basename(shebang_target) in _POSIX_SHELL_NAMES
+            and lines[1].lstrip().startswith("'''exec'")
+            and any(p in lines[1] for p in prefixes)
+            and lines[2].strip().startswith("' '''")
+        ):
+            rewritten = header + "".join(lines[3:])
+
+        if rewritten is None:
+            continue
+        assert_no_symlink_in_tree(entry, trusted_root)
+        fd, tmp_name = tempfile.mkstemp(prefix=".reloc-", dir=str(venv_bin))
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, stat.S_IMODE(st.st_mode) or 0o700)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(rewritten.encode("utf-8"))
+            os.replace(tmp_path, entry)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+def _verify_posix_launcher_interpreter(
+    launcher: Path,
+    bin_dir: Path,
+    forbidden_prefixes: Tuple[str, ...],
+) -> None:
+    try:
+        raw = launcher.read_bytes()[:1024]
+    except OSError as exc:
+        raise MultimodalError("INSTALL_VERIFY_FAILED", f"Unable to inspect launcher {launcher.name}: {exc}") from exc
+    if not raw.startswith(b"#!"):
+        return
+    text = raw[2:].decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if not lines:
+        raise MultimodalError("INSTALL_VERIFY_FAILED", f"Launcher {launcher.name} has an empty shebang.")
+    fields = lines[0].strip().split()
+    if not fields:
+        raise MultimodalError("INSTALL_VERIFY_FAILED", f"Launcher {launcher.name} has an empty shebang.")
+    interp = fields[0]
+    if any(p and p in interp for p in forbidden_prefixes):
+        raise MultimodalError(
+            "INSTALL_VERIFY_FAILED",
+            f"Launcher {launcher.name} still references temporary staging path.",
+        )
+    if not os.path.isabs(interp) or not _is_executable(Path(interp)):
+        raise MultimodalError(
+            "INSTALL_VERIFY_FAILED",
+            f"Launcher {launcher.name} references missing interpreter {interp}.",
+        )
+    interp_base = os.path.basename(interp)
+    if interp_base == "env":
+        if len(fields) < 2:
+            raise MultimodalError("INSTALL_VERIFY_FAILED", f"Launcher {launcher.name} has incomplete env shebang.")
+        target = fields[2] if fields[1] == "-S" and len(fields) >= 3 else fields[1]
+        resolved = shutil.which(target)
+        if not resolved or not _is_executable(Path(resolved)):
+            raise MultimodalError("INSTALL_VERIFY_FAILED", f"Launcher {launcher.name} target {target} is not executable.")
+        interp_base = os.path.basename(resolved)
+    if interp_base in _POSIX_SHELL_NAMES:
+        body_lines = [ln.strip() for ln in lines[1:] if ln.strip()]
+        if body_lines and body_lines[0].startswith("'''exec'"):
+            exec_line = body_lines[0]
+            if any(p and p in exec_line for p in forbidden_prefixes):
+                raise MultimodalError(
+                    "INSTALL_VERIFY_FAILED",
+                    f"Launcher {launcher.name} exec wrapper still references temporary staging path.",
+                )
+            after = exec_line[len("'''exec'") :].strip()
+            reloc_idx = max(after.rfind(' "$0"'), after.rfind(" '$0'"), after.rfind(" $0"))
+            if reloc_idx > 0 and "dirname" in after[:reloc_idx] and "$0" in after[:reloc_idx]:
+                expr = after[:reloc_idx].strip()
+                py_name = expr.rsplit("/", 1)[-1].strip("'\"")
+                if not _is_python_exe_name(py_name) or not _is_executable(bin_dir / py_name):
+                    raise MultimodalError(
+                        "INSTALL_VERIFY_FAILED",
+                        f"Relocatable launcher {launcher.name} is missing sibling interpreter {py_name}.",
+                    )
+            else:
+                try:
+                    tokens = shlex.split(after)
+                except ValueError as exc:
+                    raise MultimodalError(
+                        "INSTALL_VERIFY_FAILED",
+                        f"Launcher {launcher.name} has malformed exec wrapper.",
+                    ) from exc
+                if not tokens or not os.path.isabs(tokens[0]) or not _is_executable(Path(tokens[0])):
+                    raise MultimodalError(
+                        "INSTALL_VERIFY_FAILED",
+                        f"Launcher {launcher.name} references missing wrapper interpreter.",
+                    )
+
+
+def _verify_engine_launchers(
+    bin_dir: Path,
+    spec: EngineSpec,
+    forbidden_root: Optional[Path] = None,
+) -> Path:
+    found_launchers: List[Path] = []
+    for name in spec.executables:
+        cand = _find_in_dir(bin_dir, (name,))
+        if cand is not None:
+            found_launchers.append(cand)
+    if not found_launchers:
+        raise MultimodalError(
+            "INSTALL_VERIFY_FAILED",
+            f"Installed {spec.name}, but none of the expected executables ({', '.join(spec.executables)}) were found.",
+        )
+    forbidden: Tuple[str, ...] = ()
+    if forbidden_root is not None:
+        forbidden = tuple({os.path.abspath(str(forbidden_root)), os.path.realpath(str(forbidden_root))})
+    if os.name != "nt":
+        for launcher in found_launchers:
+            _verify_posix_launcher_interpreter(launcher, bin_dir, forbidden)
+    return found_launchers[0]
 
 
 def _write_engine_launcher(
@@ -637,7 +1033,7 @@ def install_engine(
         prefer_wheels = bool(spec.prefer_binary_wheels and not package_override)
 
         if uv_path:
-            _run_checked([uv_path, "venv", "--python", venv_python_selector, str(staging_venv)], env)
+            _run_checked([uv_path, "venv", "--relocatable", "--python", venv_python_selector, str(staging_venv)], env)
             record_progress("install", f"Installing {spec.name} via uv")
             install_attempted = True
             uv_install_argv = [uv_path, "pip", "install", "--python", str(venv_python)]
@@ -664,13 +1060,10 @@ def install_engine(
         if spec.launcher_name and spec.launcher_module:
             _write_engine_launcher(venv_bin, spec.launcher_name, spec.launcher_module, trusted_tools_root)
 
+        _make_venv_launchers_relocatable(staging_root, venv_bin, trusted_tools_root)
+
         record_progress("verify", f"Verifying {spec.name} CLI executables")
-        found_bin = _find_in_dir(venv_bin, spec.executables)
-        if found_bin is None:
-            raise MultimodalError(
-                "INSTALL_VERIFY_FAILED",
-                f"Installed {spec.name}, but none of the expected executables ({', '.join(spec.executables)}) were found.",
-            )
+        _verify_engine_launchers(venv_bin, spec, forbidden_root=staging_root)
 
         version_target = install_packages[0] if install_packages else pkg_spec
         version = _probe_installed_package_version(venv_python, version_target, env)
@@ -684,10 +1077,18 @@ def install_engine(
         if spec.id == "mflux" and not package_override:
             py_ver = _probe_venv_python_version(venv_python, env)
             pil_ver = _probe_pillow_version(venv_python, env)
-            if py_ver:
-                manifest_doc["python_version"] = py_ver
-            if pil_ver:
-                manifest_doc["pillow_version"] = pil_ver
+            if not _version_at_least(py_ver, _MFLUX_MIN_PYTHON_VERSION):
+                raise MultimodalError(
+                    "PYTHON_VERSION_UNSUPPORTED",
+                    f"Staged mflux environment resolved Python {py_ver or 'unknown'}, below required final release >= {_MFLUX_MIN_PYTHON_VERSION}.",
+                )
+            if not _version_at_least(pil_ver, _MFLUX_MIN_PILLOW_VERSION):
+                raise MultimodalError(
+                    "INSTALL_VERIFY_FAILED",
+                    f"Staged mflux environment resolved Pillow {pil_ver or 'unknown'}, below required security floor >= {_MFLUX_MIN_PILLOW_VERSION}.",
+                )
+            manifest_doc["python_version"] = py_ver
+            manifest_doc["pillow_version"] = pil_ver
         atomic_write_json(
             staging_root / ".installed.json",
             manifest_doc,
@@ -695,6 +1096,32 @@ def install_engine(
         )
 
         atomic_swap_directory(staging_root, final_root, trusted_tools_root, f".{spec.id}.bak-{job_id}")
+        try:
+            final_bin = paths.engine_bin_dir(spec.id)
+            final_python = final_bin / ("python.exe" if os.name == "nt" else "python")
+            _verify_engine_launchers(final_bin, spec, forbidden_root=staging_root)
+            if spec.verify_imports and not package_override:
+                import_stmt = "; ".join(f"import {mod}" for mod in spec.verify_imports)
+                _run_checked([str(final_python), "-c", import_stmt], env)
+            if spec.id == "mflux" and not package_override:
+                final_py_ver = _probe_venv_python_version(final_python, env)
+                final_pil_ver = _probe_pillow_version(final_python, env)
+                if not _version_at_least(final_py_ver, _MFLUX_MIN_PYTHON_VERSION):
+                    raise MultimodalError(
+                        "PYTHON_VERSION_UNSUPPORTED",
+                        f"Activated mflux environment uses Python {final_py_ver or 'unknown'}, below required >= {_MFLUX_MIN_PYTHON_VERSION}.",
+                    )
+                if not _version_at_least(final_pil_ver, _MFLUX_MIN_PILLOW_VERSION):
+                    raise MultimodalError(
+                        "INSTALL_VERIFY_FAILED",
+                        f"Activated mflux environment uses Pillow {final_pil_ver or 'unknown'}, below required >= {_MFLUX_MIN_PILLOW_VERSION}.",
+                    )
+        except Exception:
+            try:
+                safe_rmtree(final_root, trusted_tools_root)
+            except (OSError, ValueError):
+                pass
+            raise
         clear_job_record(paths, "engine", spec.id)
 
         installed_bytes = directory_size_bytes(final_root)
