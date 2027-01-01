@@ -352,6 +352,9 @@ type desktopBridge struct {
 	pending                   map[string]chan desktopLine
 	onStopComputerUseApp      func(bundleID string, pid int)
 	onStopAllComputerUse      func()
+	onForegroundLease         func(desktopLine) bool
+	onForegroundLeaseRelease  func(string)
+	foregroundLeaseHolder     string
 	onDrainEnter              func(reason string)
 	onDrainEnterSnapshot      func(reason string) (bool, int, int)
 	onDrainExit               func()
@@ -600,6 +603,8 @@ func (b *desktopBridge) Quiesce() {
 		handshaking  []net.Conn
 	)
 	if !alreadyQuiescing {
+		// Release the desktop lease before the local tools shut down.
+		b.releaseForegroundLeaseLocked()
 		statusCancel = b.statusCancel
 		active = b.active
 		handshaking = make([]net.Conn, 0, len(b.handshaking))
@@ -720,6 +725,7 @@ func (b *desktopBridge) CloseConnections() error {
 	}
 	clear(b.handshaking)
 	b.listener = nil
+	b.releaseForegroundLeaseLocked()
 	b.active = nil
 	b.authToken = ""
 	b.permissions = false
@@ -888,6 +894,7 @@ func (b *desktopBridge) handleConnection(transportCtx, statusCtx context.Context
 		now:                      b.now,
 	}
 	prev := b.active
+	b.releaseForegroundLeaseLocked()
 	b.active = client
 	b.lastClientPeer = peer
 	b.lastClientExplicitDetach = false
@@ -1109,6 +1116,14 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 	}
 }
 
+// The bridge can replace a client before its old read loop reaches EOF.
+func (b *desktopBridge) releaseForegroundLeaseLocked() {
+	if b.foregroundLeaseHolder != "" && b.onForegroundLeaseRelease != nil {
+		b.onForegroundLeaseRelease(b.foregroundLeaseHolder)
+	}
+	b.foregroundLeaseHolder = ""
+}
+
 func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 	b.drainTransitionMu.Lock()
 	defer b.drainTransitionMu.Unlock()
@@ -1116,6 +1131,7 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 	var dropped bool
 	b.mu.Lock()
 	if b.active == client {
+		b.releaseForegroundLeaseLocked()
 		b.active = nil
 		b.permissions = false
 		b.failPendingLocked()
@@ -1293,6 +1309,22 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		if reply, ok := b.pending[line.ID]; ok {
 			delete(b.pending, line.ID)
 			reply <- line
+		}
+		b.mu.Unlock()
+		return false
+	case "desktop.foreground_lease":
+		// Serialize lease changes with client replacement and disconnection.
+		if b.onForegroundLease != nil && b.onForegroundLease(line) {
+			switch strings.ToLower(strings.TrimSpace(line.Action)) {
+			case "acquire", "renew":
+				b.foregroundLeaseHolder = strings.TrimSpace(line.HolderID)
+			case "release":
+				if b.foregroundLeaseHolder == strings.TrimSpace(line.HolderID) {
+					b.foregroundLeaseHolder = ""
+				}
+			case "release_all":
+				b.foregroundLeaseHolder = ""
+			}
 		}
 		b.mu.Unlock()
 		return false

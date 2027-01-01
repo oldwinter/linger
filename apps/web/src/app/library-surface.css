@@ -171,19 +171,15 @@
 /* Workspace rows show optional hover quick-delete beside their actions menu. */
 .workspace-file-list .workspace-file-row {
   grid-template-columns: minmax(0, 1fr) auto auto;
-  min-height: 56px;
-  padding: 8px 12px;
-  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-/* My pages is a browsing surface, so its rows are roomier than the dense
-   workspace lists: a larger outlined icon tile, wider gaps, and a 12px hover
-   bleed so the icon still lines up with the tabs above. */
-.library-my-pages .workspace-file-list .workspace-file-row {
-  grid-template-columns: minmax(0, 1fr) auto;
   min-height: 72px;
   margin-inline: -12px;
   padding: 12px;
+  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* My pages places the last edit inline. */
+.library-my-pages .workspace-file-list .workspace-file-row {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .library-my-pages .library-select-all-bar {
@@ -204,16 +200,16 @@
   white-space: nowrap;
 }
 
-.library-my-pages .workspace-file-name {
+.workspace-file-list .workspace-file-name {
   gap: 20px;
 }
 
-.library-my-pages .workspace-file-name .workspace-file-context {
+.workspace-file-list .workspace-file-name .workspace-file-context {
   margin-top: 4px;
   line-height: 18px;
 }
 
-.library-my-pages .workspace-file-name > .workspace-file-icon {
+.workspace-file-list .workspace-file-name > .workspace-file-icon {
   width: 40px;
   height: 40px;
   border-radius: 12px;
@@ -221,7 +217,7 @@
   box-shadow: var(--town-shadow-outline);
 }
 
-.library-my-pages .workspace-file-name > .workspace-file-icon svg {
+.workspace-file-list .workspace-file-name > .workspace-file-icon svg {
   width: 20px;
   height: 20px;
   stroke-width: 1.5;
@@ -400,6 +396,9 @@
     margin-left: 48px;
     flex-wrap: wrap;
     gap: 4px 8px;
+  }
+  .workspace-file-list .workspace-file-row > .workspace-file-metadata {
+    margin-left: 60px;
   }
   .workspace-file-row > button:not(.workspace-file-name) {
     grid-column: 2;

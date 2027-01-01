@@ -208,6 +208,9 @@ type ModelInvokeRequest struct {
 	// OMLXController optionally bridges a managed loopback oMLX backend for
 	// millisecond single-request abort when the invocation context is canceled.
 	OMLXController native.OMLXRequestController
+	// InferencePriority optionally tags managed Kit Pi requests with
+	// X-Skydive-Priority ("foreground" or "background").
+	InferencePriority string
 	// PiPromptExceedsContext checks an ambiguous rejection with the local
 	// model's tokenizer. It is only set for managed PolyStrata calls.
 	PiPromptExceedsContext func(ctx context.Context, instructions, input string) bool

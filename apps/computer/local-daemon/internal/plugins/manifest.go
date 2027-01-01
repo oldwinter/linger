@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -136,6 +137,8 @@ type RuntimeManifestSpec struct {
 	Args        []string `json:"args,omitempty" yaml:"args,omitempty"`
 	NPMPackage  string   `json:"npm_package,omitempty" yaml:"npm_package,omitempty"`
 	InstallHint string   `json:"install_hint,omitempty" yaml:"install_hint,omitempty"`
+	LoginArgs   []string `json:"login_args,omitempty" yaml:"login_args,omitempty"`
+	LoginFile   string   `json:"login_file,omitempty" yaml:"login_file,omitempty"`
 }
 
 // CLIAuthorization lists the browser origins a bundled Skill can use in chat.
@@ -178,20 +181,28 @@ type Spec struct {
 	Platforms       []string         `json:"platforms,omitempty" yaml:"platforms,omitempty"`
 	Requirements    []string         `json:"requirements,omitempty" yaml:"requirements,omitempty"`
 	unverified      bool
+	official        bool
 	hasBin          bool
 	surfaceDigest   string
+	stamp           string
+	readInFull      bool
 	verifiedAt      time.Time
 	fingerprint     string
 	sourcePath      string
-	ID              string               `json:"id" yaml:"id"`
-	Name            string               `json:"name" yaml:"name"`
-	PluginVersion   string               `json:"plugin_version,omitempty" yaml:"plugin_version,omitempty"`
-	IconSVG         string               `json:"icon_svg,omitempty" yaml:"icon_svg,omitempty"`
-	Description     string               `json:"description,omitempty" yaml:"description,omitempty"`
-	Command         string               `json:"command,omitempty" yaml:"command,omitempty"`
-	Args            []string             `json:"args,omitempty" yaml:"args,omitempty"`
-	NPMPackage      string               `json:"npm_package,omitempty" yaml:"npm_package,omitempty"`
-	InstallHint     string               `json:"install_hint,omitempty" yaml:"install_hint,omitempty"`
+	ID              string   `json:"id" yaml:"id"`
+	Name            string   `json:"name" yaml:"name"`
+	PluginVersion   string   `json:"plugin_version,omitempty" yaml:"plugin_version,omitempty"`
+	IconSVG         string   `json:"icon_svg,omitempty" yaml:"icon_svg,omitempty"`
+	Description     string   `json:"description,omitempty" yaml:"description,omitempty"`
+	Command         string   `json:"command,omitempty" yaml:"command,omitempty"`
+	Args            []string `json:"args,omitempty" yaml:"args,omitempty"`
+	NPMPackage      string   `json:"npm_package,omitempty" yaml:"npm_package,omitempty"`
+	InstallHint     string   `json:"install_hint,omitempty" yaml:"install_hint,omitempty"`
+	// LoginArgs make Command open its provider's browser sign-in and exit.
+	LoginArgs []string `json:"login_args,omitempty" yaml:"login_args,omitempty"`
+	// LoginFile names a file under the home directory that Command writes only
+	// after a completed sign-in, for a CLI whose exit code does not tell.
+	LoginFile       string               `json:"login_file,omitempty" yaml:"login_file,omitempty"`
 	Runtime         *RuntimeManifestSpec `json:"runtime,omitempty" yaml:"runtime,omitempty"`
 	Channels        []ChannelSpec        `json:"channels,omitempty" yaml:"channels,omitempty"`
 	Connectors      []ConnectorSpec      `json:"connectors,omitempty" yaml:"connectors,omitempty"`
@@ -288,20 +299,60 @@ func SanitizeIconSVG(raw string) string {
 	return trimmed
 }
 
+func isFlatManifest(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".yaml", ".yml", ".json":
+		return true
+	}
+	return false
+}
+
+// InstallationDigest checks the destination by logical ID, including flat
+// manifests whose filename is unrelated to the ID. Empty means unoccupied.
+func InstallationDigest(dir, id string) (string, error) {
+	if !filepath.IsAbs(dir) || !pluginIDPattern.MatchString(id) || reservedIDs[id] {
+		return "", errors.New("invalid plugin destination")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !isFlatManifest(entry.Name()) {
+			continue
+		}
+		data, readErr := privatefs.ReadFile(filepath.Join(dir, entry.Name()), maxManifestBytes)
+		if readErr != nil {
+			continue
+		}
+		spec, decodeErr := decodeLocalManifest(data, yaml.Unmarshal)
+		if decodeErr == nil && strings.TrimSpace(spec.ID) == id {
+			return "", errors.New("a local manifest already uses this plugin ID")
+		}
+	}
+	root := filepath.Join(dir, id)
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return hashTree(root, installationContents)
+}
+
 // LoadLocalManifests reads owner-only (`0600`) plugin manifests from dir
 // (either flat `*.{yaml,yml,json}` files or `<id>/manifest.{json,yaml,yml}`
 // plugin directories). Invalid flat files are skipped. A damaged package
 // retains only its disabled identity so the owner can remove it.
 func LoadLocalManifests(dir string) []Spec {
-	specs, _ := scanLocalManifests(dir, "", nil)
+	specs, _ := scanLocalManifests(dir, "", nil, nil, storeVerifyPolicy{forceFull: true})
 	return specs
 }
 
-// A targeted change must hash the reviewed package, but never walk unrelated
+// A targeted change must verify the reviewed package, but never walk unrelated
 // dependency trees. Flat manifests have arbitrary names, so still check their IDs.
 // Only a missing directory means that nothing is installed. Any other read
 // error leaves the installed set unknown.
-func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin) ([]Spec, error) {
+func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin, checks map[string]packageCheck, policy storeVerifyPolicy) ([]Spec, error) {
 	if strings.TrimSpace(dir) == "" || !filepath.IsAbs(dir) {
 		return nil, nil
 	}
@@ -362,7 +413,11 @@ func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin
 		normalized.fingerprint = fmt.Sprintf("%x", sha256.Sum256(data))
 		if pluginSubDir != "" {
 			normalized.sourcePath = pluginSubDir
-			if err := normalized.verifyPackage(previous[normalized.ID].spec); err != nil {
+			isOfficialReceipt := officialPackage(pluginSubDir)
+			_, runtimeErr := os.Lstat(filepath.Join(pluginSubDir, runtimeFolder))
+			hasRuntime := !errors.Is(runtimeErr, os.ErrNotExist)
+			allowCachedCheck := !policy.forceFull && !policy.hasGrant[normalized.ID] && !isOfficialReceipt
+			if err := normalized.verifyPackage(previous[normalized.ID].spec, checks[normalized.ID], allowCachedCheck); err != nil {
 				reason := "unreadable_package"
 				if errors.Is(err, os.ErrInvalid) {
 					reason = "unsupported_package_entry"
@@ -370,6 +425,13 @@ func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin
 				slog.Warn("local_plugin.package_rejected", "plugin_id", normalized.ID, "reason", reason)
 				rejected = append(rejected, unverifiedPackage(pluginSubDir, normalized.Name, normalized.fingerprint))
 				return
+			}
+			if isOfficialReceipt {
+				if !hasRuntime {
+					normalized.official = true
+				} else if expected := policy.officialRuntimeFP[normalized.ID]; expected != "" && normalized.fingerprint == expected {
+					normalized.official = true
+				}
 			}
 		}
 		seen[normalized.ID] = true
@@ -390,8 +452,7 @@ func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin
 			}
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if ext != ".yaml" && ext != ".yml" && ext != ".json" {
+		if !isFlatManifest(entry.Name()) {
 			continue
 		}
 		loadOne(filepath.Join(dir, entry.Name()), "", nil)
@@ -434,6 +495,12 @@ func normalizeLocalSpec(spec Spec, seen map[string]bool) (Spec, error) {
 		}
 		if spec.InstallHint == "" {
 			spec.InstallHint = spec.Runtime.InstallHint
+		}
+		if len(spec.LoginArgs) == 0 {
+			spec.LoginArgs = spec.Runtime.LoginArgs
+		}
+		if spec.LoginFile == "" {
+			spec.LoginFile = spec.Runtime.LoginFile
 		}
 	}
 	spec.Runtime = nil
@@ -486,16 +553,21 @@ func normalizeLocalSpec(spec Spec, seen map[string]bool) (Spec, error) {
 		if !filepath.IsAbs(spec.Command) && (strings.ContainsRune(spec.Command, '/') || strings.ContainsRune(spec.Command, '\\')) {
 			return Spec{}, errors.New("use a command name or an absolute path")
 		}
-		if len(spec.Args) > 16 {
-			return Spec{}, errors.New("runtime args must have at most 16 entries")
-		}
-		for _, arg := range spec.Args {
-			if strings.ContainsRune(arg, '\x00') || len(arg) > 512 {
-				return Spec{}, errors.New("invalid runtime argument or argument exceeds 512 bytes")
+		for _, args := range [][]string{spec.Args, spec.LoginArgs} {
+			if len(args) > 16 {
+				return Spec{}, errors.New("runtime args and login_args must have at most 16 entries")
+			}
+			for _, arg := range args {
+				if strings.ContainsRune(arg, '\x00') || len(arg) > 512 {
+					return Spec{}, errors.New("invalid runtime argument or argument exceeds 512 bytes")
+				}
 			}
 		}
-	} else if len(spec.Args) > 0 || spec.NPMPackage != "" {
-		return Spec{}, errors.New("runtime args and npm_package require a command")
+	} else if len(spec.Args) > 0 || spec.NPMPackage != "" || len(spec.LoginArgs) > 0 {
+		return Spec{}, errors.New("runtime args, login_args and npm_package require a command")
+	}
+	if file := spec.LoginFile; file != "" && (len(spec.LoginArgs) == 0 || len(file) > 256 || strings.ContainsAny(file, "\x00\\") || !filepath.IsLocal(file) || path.Clean(file) != file) {
+		return Spec{}, errors.New("login_file must be a path inside the home directory, such as .config/example/auth.json, and requires login_args")
 	}
 	if len(spec.AllowedEnv) > 16 {
 		return Spec{}, errors.New("at most 16 allowed_env entries are supported")

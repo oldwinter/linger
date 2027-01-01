@@ -60,7 +60,7 @@ func TestForkSchema869UpgradesToCurrentMigrations(t *testing.T) {
 		t.Fatalf("repeat migration of current fork schema: %v", err)
 	}
 	version, err := goose.GetDBVersionContext(ctx, db)
-	if err != nil || version < 878 {
+	if err != nil || version < 1063 {
 		t.Fatalf("upgraded version=%d error=%v", version, err)
 	}
 	var preserved bool
@@ -74,6 +74,7 @@ func TestForkSchema869UpgradesToCurrentMigrations(t *testing.T) {
 	var schemaReady bool
 	if err := db.QueryRowContext(ctx, `
 		SELECT to_regclass('public.message_pins') IS NOT NULL
+		   AND to_regclass('memory_source.report_subjects') IS NOT NULL
 		   AND to_regclass('public.local_computer_model_snapshots') IS NOT NULL
 		   AND (SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND
 		        (table_name,column_name) IN (
@@ -111,4 +112,75 @@ func TestForkSchema869UpgradesToCurrentMigrations(t *testing.T) {
 	`).Scan(&controlPreserved); err != nil || !controlPreserved {
 		t.Fatalf("Herdr defaults and binding preserved=%v error=%v", controlPreserved, err)
 	}
+}
+
+func TestForkReportSubjectsUpgradeRollback(t *testing.T) {
+	ctx := t.Context()
+	databaseURL := newEmptyDatabase(t, "fork_report_subjects")
+	db := openMigrationTestDatabase(t, databaseURL)
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(teamHubMigrationDirectory(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.UpTo(ctx, 1062); err != nil {
+		t.Fatal(err)
+	}
+	if err := demodata.SeedHumanIdentities(ctx, databaseURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO actors(id,tenant_id,kind,display_name,handle)
+		VALUES ('agent_report','tenant_acme','agent','Report Agent','report-agent');
+		INSERT INTO agent_registrations(actor_id,tenant_id,agent_management_id,status,
+			instructions,runtime_model,created_by_actor_id,agent_type,represented_human_actor_id,
+			computer_id,local_runtime_type,workspace_grant_id)
+		VALUES ('agent_report','tenant_acme','report_agent','active','Remember.','test-model',
+			'actor_acme_alice','anotherme','actor_acme_alice','computer_acme_alice','codex','grant_report')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	checkBase := func() {
+		t.Helper()
+		var ok bool
+		if err := db.QueryRowContext(ctx, `
+			SELECT to_regclass('memory_source.report_subjects') IS NULL
+			   AND count(*) = 1 FROM memory_source.another_me_subjects
+			WHERE agent_actor_id = 'agent_report' AND represented_human_account_id = 'account_alice'
+		`).Scan(&ok); err != nil || !ok {
+			t.Fatalf("expected original subjects without the report view, ok=%v err=%v", ok, err)
+		}
+	}
+	upgrade := func() {
+		t.Helper()
+		if _, err := provider.UpTo(ctx, 1063); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkLanguage := func(want any) {
+		t.Helper()
+		var ok bool
+		if err := db.QueryRowContext(ctx, `
+			SELECT count(*) = 1 AND bool_and(report_language IS NOT DISTINCT FROM $1::text)
+			FROM memory_source.report_subjects
+			WHERE agent_actor_id = 'agent_report' AND represented_human_account_id = 'account_alice'
+		`, want).Scan(&ok); err != nil || !ok {
+			t.Fatalf("report language should match represented account %v, ok=%v err=%v", want, ok, err)
+		}
+	}
+	checkBase()
+	upgrade()
+	checkLanguage(nil)
+	for _, language := range []string{"zh-CN", "en"} {
+		if _, err := db.ExecContext(ctx, "UPDATE accounts SET generation_language=$1 WHERE id='account_alice'", language); err != nil {
+			t.Fatal(err)
+		}
+		checkLanguage(language)
+	}
+	if _, err := provider.DownTo(ctx, 1062); err != nil {
+		t.Fatal(err)
+	}
+	checkBase()
+	upgrade()
+	upgrade()
+	checkLanguage("en")
 }

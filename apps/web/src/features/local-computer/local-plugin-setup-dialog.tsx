@@ -32,17 +32,30 @@ import { CommandLine, RuntimeSetupSteps } from "./computer-app-setup-dialog";
 import { Hint } from "./computer-hint";
 import { PluginLogo } from "./local-plugin-brand";
 import { computersMessages } from "./computers.messages";
-import { localComputersQueryKey } from "./local-computer-queries";
+import {
+  applyPluginConfigureView,
+  localComputersQueryKey,
+} from "./local-computer-queries";
 import { configureLocalComputerPlugin } from "./local-plugin-api";
 import {
   pluginRuntimeStatus,
   hasAcpRuntimeCapability,
   isStandaloneRuntime,
+  localExecutionBlocked,
   needsRuntimeSetup,
   runtimeBlockedByPolicy,
+  usableWithoutInstall,
 } from "./local-plugin";
+import { SetupProgress } from "./setup-progress";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
+type PluginSignInState = keyof typeof signInLabels;
+type PluginSetupErrorAction = "save" | "install" | "sign_in" | "cancel";
+interface PluginSetupError {
+  action: PluginSetupErrorAction;
+  message: string;
+  code?: string;
+}
 
 export interface PluginSetupDialogProps {
   computer: LocalComputer;
@@ -69,18 +82,21 @@ export function ComputerPluginSetupDialog({
       onClose={onClose}
       onSave={async (body) => {
         try {
-          return await configureLocalComputerPlugin(
+          const view = await configureLocalComputerPlugin(
             client,
             tenantId,
             computer.computer_id,
             plugin.id,
             body,
           );
-        } finally {
-          // Refresh even if the reply was lost after the Computer saved the change.
+          await applyPluginConfigureView(queryClient, client, tenantId, view);
+          return view;
+        } catch (error) {
+          // The Computer can save the change even if its reply was lost.
           await queryClient.invalidateQueries({
             queryKey: localComputersQueryKey(tenantId),
           });
+          throw error;
         }
       }}
     />
@@ -112,6 +128,20 @@ function localPluginErrorText(
   }
   return t(computersMessages.acpErrorGeneric);
 }
+
+const signInLabels = {
+  available: computersMessages.acpBrowserSignIn,
+  failed: computersMessages.acpBrowserSignIn,
+  pending: computersMessages.acpBrowserSignInPending,
+  signed_in: computersMessages.acpBrowserSignInAgain,
+};
+
+const signInHints = {
+  available: computersMessages.acpBrowserSignInHint,
+  failed: computersMessages.acpBrowserSignInFailed,
+  pending: computersMessages.acpBrowserSignInWaiting,
+  signed_in: computersMessages.acpBrowserSignedIn,
+};
 
 function safeString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
@@ -163,6 +193,69 @@ function normalizeChannels(
   );
 }
 
+function normalizeConnectors(
+  raw: unknown,
+): TeamHubLocalComputerPlugin["connectors"] {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter(
+    (
+      item,
+    ): item is NonNullable<TeamHubLocalComputerPlugin["connectors"]>[number] =>
+      Boolean(item) && typeof item === "object" && !Array.isArray(item),
+  );
+}
+
+function normalizeInstallProgress(
+  raw: unknown,
+): NonNullable<TeamHubLocalComputerPlugin["install"]>["progress"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.completed !== "number" ||
+    !Number.isFinite(record.completed)
+  ) {
+    return undefined;
+  }
+  const total =
+    typeof record.total === "number" && Number.isFinite(record.total)
+      ? record.total
+      : undefined;
+  return {
+    completed: record.completed,
+    ...(total !== undefined ? { total } : {}),
+  };
+}
+
+function normalizeInstall(raw: unknown): TeamHubLocalComputerPlugin["install"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const state = record.state;
+  if (state !== "available" && state !== "installing" && state !== "failed") {
+    return undefined;
+  }
+  const message =
+    typeof record.message === "string" ? record.message : undefined;
+  const progress = normalizeInstallProgress(record.progress);
+  return {
+    state,
+    packages: normalizeStringArray(record.packages),
+    ...(message !== undefined ? { message } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+  };
+}
+
+function normalizeSignIn(raw: unknown): PluginSignInState | undefined {
+  if (
+    raw === "available" ||
+    raw === "failed" ||
+    raw === "pending" ||
+    raw === "signed_in"
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
 export function PluginSetupDialog({
   computer,
   plugin,
@@ -189,17 +282,22 @@ export function PluginSetupDialog({
   const safeSubscriptionUrl = sanitizeCompanionPublicUrl(
     plugin.subscription_url,
   );
+  const install = normalizeInstall(plugin.install);
+  const normalizedSignIn = normalizeSignIn(plugin.sign_in);
   const normalizedPlugin: TeamHubLocalComputerPlugin = {
     ...plugin,
     allowed_env: allowedEnv,
     capabilities: normalizeCapabilities(plugin.capabilities),
     channels: normalizeChannels(plugin.channels),
     configured_env_keys: configuredEnvKeys,
+    connectors: normalizeConnectors(plugin.connectors),
     description: pluginDescription,
     icon_svg: pluginIconSvg,
+    install,
     install_hint: pluginInstallHint,
     message: pluginMessage,
     name: pluginName,
+    sign_in: normalizedSignIn,
   };
   const setup = needsRuntimeSetup(normalizedPlugin);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -208,9 +306,10 @@ export function PluginSetupDialog({
   );
   const [visibleKeys, setVisibleKeys] = useState<Record<string, boolean>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState<"save" | "setup" | null>(null);
+  const saving = busy !== null;
   const savingRef = useRef(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<PluginSetupError | null>(null);
 
   useEffect(() => {
     savingRef.current = false;
@@ -234,13 +333,39 @@ export function PluginSetupDialog({
   );
   const changed = Object.keys(env).length > 0;
   const checkOnly = ready && !changed;
+  const installing = install?.state === "installing";
+  const browserSignIn =
+    plugin.installed && !install ? normalizedSignIn : undefined;
+  const signingIn = browserSignIn === "pending";
   const clearingRequired =
     plugin.enabled &&
     removing?.required &&
+    !(removing.secret && browserSignIn === "signed_in") &&
     isStandaloneRuntime(normalizedPlugin);
+  // Some parts of a package can work before its programs are installed.
+  const configurable = !install || usableWithoutInstall(normalizedPlugin);
+  const executionBlocked = localExecutionBlocked(computer, normalizedPlugin);
   const blocked = runtimeBlockedByPolicy(computer, normalizedPlugin);
+  const installBlocked = Boolean(install) && executionBlocked;
+  const signInBlocked = Boolean(browserSignIn) && executionBlocked;
+  const stalePolicyStartRefusal =
+    errorState?.code === "LOCAL_PLUGIN_INVALID_CONFIG" &&
+    ((errorState.action === "sign_in" && signInBlocked) ||
+      (errorState.action === "install" && installBlocked));
+  if (stalePolicyStartRefusal) {
+    setErrorState(null);
+  }
+  const errorMessage = stalePolicyStartRefusal
+    ? null
+    : (errorState?.message ?? null);
   // The owner consents to the contents this dialog opened with.
-  const [reviewed] = useState(plugin.fingerprint);
+  const [reviewed, setReviewed] = useState(plugin.fingerprint);
+  const [wasInstalling, setWasInstalling] = useState(installing);
+  if (wasInstalling !== installing) {
+    setWasInstalling(installing);
+    // A finished install adds only the packages the owner approved here.
+    if (!installing && !install) setReviewed(plugin.fingerprint);
+  }
   const replaced = plugin.fingerprint !== reviewed;
   const locked = computer.status !== "online" || replaced;
 
@@ -248,7 +373,7 @@ export function PluginSetupDialog({
     if (savingRef.current || saving || locked || (blocked && request.enabled))
       return;
     savingRef.current = true;
-    setErrorMessage(null);
+    setErrorState(null);
     // A CLI may already be signed in locally. Let its probe decide first.
     const missing = allowedEnv.find(
       (spec) =>
@@ -260,7 +385,7 @@ export function PluginSetupDialog({
       ? t(computersMessages.acpFieldRequired, { label: missing.label })
       : t(computersMessages.acpErrorAuthFailed);
     setRemoving(null);
-    setSaving(true);
+    setBusy("save");
     try {
       const view = await onSave({
         ...request,
@@ -271,21 +396,90 @@ export function PluginSetupDialog({
         isStandaloneRuntime(normalizedPlugin) &&
         view?.plugin?.status === "authentication_required"
       ) {
-        setErrorMessage(authError);
+        setErrorState({ action: "save", message: authError });
         return;
       }
       onClose();
     } catch (error) {
-      setErrorMessage(localPluginErrorText(error, t, authError));
+      setErrorState({
+        action: "save",
+        message: localPluginErrorText(error, t, authError),
+        ...(error instanceof TeamHubError ? { code: error.code } : {}),
+      });
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      setBusy(null);
     }
   }
 
+  // The Computer continues in the background and reports its progress.
+  async function runSetup(request: TeamHubPluginConfigureRequest) {
+    if (
+      savingRef.current ||
+      saving ||
+      locked ||
+      (executionBlocked &&
+        (request.install === true || request.sign_in === true))
+    )
+      return;
+    const action: PluginSetupErrorAction =
+      request.install === true
+        ? "install"
+        : request.sign_in === true
+          ? "sign_in"
+          : "cancel";
+    savingRef.current = true;
+    setErrorState(null);
+    setBusy("setup");
+    try {
+      await onSave({
+        ...request,
+        ...(reviewed ? { fingerprint: reviewed } : {}),
+      });
+    } catch (error) {
+      setErrorState({
+        action,
+        message: localPluginErrorText(
+          error,
+          t,
+          t(computersMessages.acpErrorAuthFailed),
+        ),
+        ...(error instanceof TeamHubError ? { code: error.code } : {}),
+      });
+    } finally {
+      savingRef.current = false;
+      setBusy(null);
+    }
+  }
+
+  function signIn() {
+    if (signInBlocked) return;
+    // The account replaces the key, so only the other settings go along.
+    const settings = Object.fromEntries(
+      allowedEnv.flatMap(({ key, secret }) =>
+        !secret && env[key] ? [[key, env[key]]] : [],
+      ),
+    );
+    void runSetup({
+      enabled: true,
+      sign_in: true,
+      ...(Object.keys(settings).length > 0 ? { env: settings } : {}),
+    });
+  }
+
   const linkField = primarySpecs.find((spec) => spec.secret) ?? primarySpecs[0];
+  const planLink = safeSubscriptionUrl ? (
+    <a
+      className="text-xs text-muted-foreground hover:text-foreground"
+      href={safeSubscriptionUrl}
+      rel="noopener noreferrer"
+      target="_blank"
+    >
+      {t(computersMessages.acpSubscriptionLink)}
+    </a>
+  ) : null;
   const links =
-    safeDocsUrl || safeSubscriptionUrl || isRuntime ? (
+    safeDocsUrl || (planLink && !browserSignIn) ? (
       <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
         {safeDocsUrl ? (
           <a
@@ -297,20 +491,7 @@ export function PluginSetupDialog({
             {t(computersMessages.acpGetKeyLink)}
           </a>
         ) : null}
-        {safeSubscriptionUrl ? (
-          <a
-            className="hover:text-foreground"
-            href={safeSubscriptionUrl}
-            rel="noopener noreferrer"
-            target="_blank"
-          >
-            {t(computersMessages.acpSubscriptionLink)}
-          </a>
-        ) : isRuntime ? (
-          <button className="opacity-50" disabled type="button">
-            {t(computersMessages.acpSubscriptionLink)}
-          </button>
-        ) : null}
+        {browserSignIn ? null : planLink}
       </div>
     ) : null;
   function renderEnvSpec(spec: TeamHubPluginEnvKeySpec) {
@@ -333,7 +514,7 @@ export function PluginSetupDialog({
         }
         onChange={(event) => {
           const value = event.target.value;
-          setErrorMessage(null);
+          setErrorState(null);
           setDrafts((current) => ({ ...current, [spec.key]: value }));
           if (!value && isVisible)
             setVisibleKeys((current) => ({ ...current, [spec.key]: false }));
@@ -401,7 +582,7 @@ export function PluginSetupDialog({
             {!linkField && links ? (
               <div className="mr-auto">{links}</div>
             ) : null}
-            {advancedSpecs.length > 0 ? (
+            {configurable && advancedSpecs.length > 0 ? (
               <button
                 aria-expanded={advancedOpen}
                 className="mr-auto flex items-center gap-1 rounded-sm py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -427,28 +608,48 @@ export function PluginSetupDialog({
                 {t(computersMessages.acpDisable)}
               </Button>
             ) : null}
-            {!checkOnly ? (
-              <Button data-voice-close disabled={saving} onClick={onClose}>
-                {t(commonMessages.cancel)}
+            {/* Away from Install, so a double click cannot start and cancel. */}
+            {installing ? (
+              <Button
+                disabled={saving || locked}
+                loading={busy === "setup"}
+                onClick={() => void runSetup({ install: false })}
+              >
+                {t(computersMessages.acpCancelInstall)}
               </Button>
             ) : null}
-            <Button
-              disabled={saving || locked || blocked}
-              form={formId}
-              loading={saving}
-              tone={checkOnly ? "secondary" : "primary"}
-              type="submit"
-            >
-              {t(
-                saving
-                  ? computersMessages.acpSaving
-                  : checkOnly
-                    ? computersMessages.checkAgain
-                    : setup || !plugin.enabled
-                      ? computersMessages.acpSaveAndEnable
-                      : computersMessages.acpSaveAndProbe,
-              )}
-            </Button>
+            {!checkOnly ? (
+              <Button data-voice-close disabled={saving} onClick={onClose}>
+                {t(
+                  installing || signingIn
+                    ? commonMessages.close
+                    : commonMessages.cancel,
+                )}
+              </Button>
+            ) : null}
+            {configurable ? (
+              <Button
+                disabled={saving || locked || blocked}
+                form={formId}
+                loading={busy === "save"}
+                tone={
+                  checkOnly || ((install || browserSignIn) && !changed)
+                    ? "secondary"
+                    : "primary"
+                }
+                type="submit"
+              >
+                {t(
+                  busy === "save"
+                    ? computersMessages.acpSaving
+                    : checkOnly
+                      ? computersMessages.checkAgain
+                      : setup || !plugin.enabled
+                        ? computersMessages.acpSaveAndEnable
+                        : computersMessages.acpSaveAndProbe,
+                )}
+              </Button>
+            ) : null}
           </div>
         }
         onClose={onClose}
@@ -474,7 +675,7 @@ export function PluginSetupDialog({
             <span className="truncate">
               {setup
                 ? t(
-                    plugin.installed
+                    plugin.installed && !install
                       ? computersMessages.signInToApp
                       : computersMessages.setUpApp,
                     { app: pluginName },
@@ -498,9 +699,12 @@ export function PluginSetupDialog({
                 <PluginLogo active={ready} iconSvg={pluginIconSvg} size={14} />
               }
               name={pluginName}
-              installed={plugin.installed}
-              ready={ready}
-              installCommand={plugin.installed ? undefined : pluginInstallHint}
+              installed={plugin.installed && !install}
+              installing={installing}
+              ready={ready && !signingIn}
+              installCommand={
+                plugin.installed || install ? undefined : pluginInstallHint
+              }
             />
           ) : pluginDescription ? (
             <p className="text-sm text-muted-foreground">{pluginDescription}</p>
@@ -512,7 +716,62 @@ export function PluginSetupDialog({
             <CommandLine command={pluginInstallHint} />
           ) : null}
 
-          {!plugin.installed && pluginInstallHint ? (
+          {install ? (
+            <div className="space-y-3">
+              {installing ? (
+                <SetupProgress
+                  label={t(computersMessages.autoInstalling, {
+                    app: pluginName,
+                    computer: computerDisplayName,
+                  })}
+                  message={t(computersMessages.autoInstallHint)}
+                  progress={install.progress}
+                />
+              ) : null}
+              <p
+                className={cn(
+                  "text-xs [overflow-wrap:anywhere]",
+                  install.state === "failed"
+                    ? "text-app-danger"
+                    : "text-muted-foreground",
+                )}
+                role="status"
+              >
+                {install.state === "failed"
+                  ? t(computersMessages.acpInstallFailed)
+                  : t(
+                      installing
+                        ? computersMessages.acpInstallContinues
+                        : computersMessages.acpInstallPackages,
+                      {
+                        computer: computerDisplayName,
+                        packages: install.packages.join(", "),
+                      },
+                    )}
+              </p>
+              {install.message ? (
+                <p className="max-h-32 overflow-y-auto font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {install.message}
+                </p>
+              ) : null}
+              {installing ? null : (
+                <Button
+                  disabled={saving || locked || installBlocked}
+                  loading={busy === "setup"}
+                  onClick={() => void runSetup({ install: true })}
+                  tone="primary"
+                  type="button"
+                >
+                  {t(computersMessages.acpInstall)}
+                </Button>
+              )}
+              {installBlocked ? (
+                <p className="text-xs text-app-danger" role="alert">
+                  {t(computersMessages.acpExecutionBlocked)}
+                </p>
+              ) : null}
+            </div>
+          ) : !plugin.installed && pluginInstallHint ? (
             <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 p-3.5">
               <p className="text-sm font-medium text-foreground">
                 {t(computersMessages.acpInstallTitle, {
@@ -528,17 +787,75 @@ export function PluginSetupDialog({
             </div>
           ) : null}
 
-          {primarySpecs.length > 0 ? (
-            <div className="space-y-3.5">{primarySpecs.map(renderEnvSpec)}</div>
+          {browserSignIn ? (
+            <div className="space-y-2 rounded-xl bg-muted p-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  disabled={saving || locked || signInBlocked}
+                  loading={signingIn || busy === "setup"}
+                  onClick={signIn}
+                  tone={
+                    browserSignIn === "available" || browserSignIn === "failed"
+                      ? "primary"
+                      : "secondary"
+                  }
+                  type="button"
+                >
+                  {t(signInLabels[browserSignIn])}
+                </Button>
+                {signingIn ? (
+                  <Button
+                    disabled={saving || locked}
+                    onClick={() => void runSetup({ sign_in: false })}
+                    type="button"
+                  >
+                    {t(computersMessages.acpCancelSignIn)}
+                  </Button>
+                ) : null}
+                {planLink}
+              </div>
+              {signInBlocked ? (
+                <p className="text-xs text-app-danger" role="alert">
+                  {t(computersMessages.acpExecutionBlocked)}
+                </p>
+              ) : null}
+              <p
+                className={cn(
+                  "text-xs",
+                  browserSignIn === "failed"
+                    ? "text-app-danger"
+                    : "text-muted-foreground",
+                )}
+                role="status"
+              >
+                {t(signInHints[browserSignIn], {
+                  computer: computerDisplayName,
+                  plugin: pluginName,
+                })}
+              </p>
+            </div>
           ) : null}
 
-          {advancedOpen && advancedSpecs.length > 0 ? (
+          {configurable && primarySpecs.length > 0 ? (
+            <div className="space-y-3.5">
+              {browserSignIn && primarySpecs.some((spec) => spec.secret) ? (
+                <p className="text-xs text-muted-foreground">
+                  {t(computersMessages.acpOrApiKey)}
+                </p>
+              ) : null}
+              {primarySpecs.map(renderEnvSpec)}
+            </div>
+          ) : null}
+
+          {configurable && advancedOpen && advancedSpecs.length > 0 ? (
             <div className="space-y-3.5">
               {advancedSpecs.map(renderEnvSpec)}
             </div>
           ) : null}
 
-          {replaced || blocked || errorMessage ? (
+          {replaced ||
+          (blocked && !install && !browserSignIn) ||
+          errorMessage ? (
             <p
               className="rounded-xl border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3.5 py-2.5 text-xs text-app-danger"
               role="alert"

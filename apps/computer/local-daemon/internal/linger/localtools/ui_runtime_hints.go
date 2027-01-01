@@ -9,11 +9,22 @@ import (
 )
 
 func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.RawMessage) {
+	u.observeComputerAppHint(ctx, "", callArgs, result)
+}
+
+func (u *uiExecution) observeComputerAppHint(ctx context.Context, method string, callArgs, result json.RawMessage) {
+	if strings.HasPrefix(u.lastLearnedTargetKey, "site:") {
+		u.lastLearnedTargetKey = ""
+	}
+	if strings.HasPrefix(u.lastAppHintKey, "site:") {
+		u.lastAppHintKey = ""
+	}
+	callPID, callWID, hasExplicitAppTarget, sharedHostPID := extractComputerTargetHintMeta(method, callArgs, result)
 	resolver := u.appHintPIDLookup
 	if resolver == nil {
 		resolver = pidAppIdentity
 	}
-	canonicalID := extractCanonicalAppID(ctx, u.targetOS(), callArgs, result, resolver)
+	canonicalID := extractCanonicalAppIDWithMethod(ctx, u.targetOS(), method, callArgs, result, resolver)
 	parsed := parseObservedToolCallPayload(callArgs, result)
 	windowTitle := parsed.title
 
@@ -51,27 +62,80 @@ func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.
 		}
 	}
 
-	if canonicalID == "" {
+	if canonicalID != "" {
+		u.observeTakeoverWorkspaceHints(canonicalID, windowTitle)
+	}
+	if !u.features.AppHints && !u.features.SiteHints {
 		return
 	}
-
-	// 1. Canonical built-in OS app hints (existing lazy hint mechanism).
-	if u.features.AppHints {
-		if key, hint, ok := lookupAppHint(u.targetOS(), canonicalID); ok {
-			u.lastAppHintKey = key
-			if u.injectedAppHints == nil {
-				u.injectedAppHints = map[string]bool{}
+	if canonicalID == "" {
+		hasActiveApp := u.lastLearnedTargetKey != "" || u.lastAppHintKey != ""
+		if hasActiveApp && !hasExplicitAppTarget {
+			if u.lastHintPID == 0 && callPID > 0 && (u.lastHintWID == 0 || callWID == 0 || callWID == u.lastHintWID) {
+				u.lastHintPID = callPID
 			}
-			if !u.injectedAppHints[key] {
-				u.injectedAppHints[key] = true
-				u.pendingAppHints = append(u.pendingAppHints, hint)
+			if u.lastHintWID == 0 && callWID > 0 && (u.lastHintPID == 0 || callPID == 0 || callPID == u.lastHintPID) {
+				u.lastHintWID = callWID
 			}
 		}
+		pidMismatch := callPID > 0 && u.lastHintPID > 0 && callPID != u.lastHintPID
+		widMismatch := callWID > 0 && u.lastHintWID > 0 && callWID != u.lastHintWID && (u.lastHintSharedHostPID || callPID == 0 || callPID != u.lastHintPID)
+		if hasExplicitAppTarget || !hasActiveApp || pidMismatch || widMismatch {
+			u.lastLearnedTargetKey = ""
+			u.lastAppHintKey = ""
+			u.lastHintPID = 0
+			u.lastHintWID = 0
+			u.lastHintSharedHostPID = false
+		}
+		return
 	}
-
-	// 2. User-confirmed #44 workspace CUA takeover workaround hints
-	// (.linger-cua-hints.json, max 3 per matching window, prompt-isolated).
-	u.observeTakeoverWorkspaceHints(canonicalID, windowTitle)
+	if callPID > 0 {
+		u.lastHintPID = callPID
+	} else if hasExplicitAppTarget {
+		u.lastHintPID = 0
+	}
+	if callWID > 0 {
+		u.lastHintWID = callWID
+	} else if hasExplicitAppTarget {
+		u.lastHintWID = 0
+	}
+	u.lastHintSharedHostPID = sharedHostPID
+	u.lastLearnedTargetKey = ""
+	if u.features.SiteHints {
+		if appTargetKey, ok := canonicalAppHintTarget(canonicalID); ok {
+			u.lastLearnedTargetKey = appTargetKey
+		}
+	}
+	var key, baseHint string
+	var hasStatic bool
+	if u.features.AppHints {
+		key, baseHint, hasStatic = lookupAppHint(u.targetOS(), canonicalID)
+	}
+	learnedText := ""
+	if u.features.SiteHints && u.manager != nil && u.lastLearnedTargetKey != "" {
+		learnedText = u.manager.LearnedUIHintText(u.tenantID, u.ownerActorID, u.lastLearnedTargetKey)
+	}
+	if !hasStatic && learnedText == "" {
+		u.lastAppHintKey = ""
+		return
+	}
+	if key == "" {
+		key = u.lastLearnedTargetKey
+	}
+	hint := combineBoundedUIHint(baseHint, learnedText)
+	if hint == "" {
+		u.lastAppHintKey = ""
+		return
+	}
+	u.lastAppHintKey = key
+	if u.injectedAppHints == nil {
+		u.injectedAppHints = map[string]bool{}
+	}
+	if u.injectedAppHints[key] {
+		return
+	}
+	u.injectedAppHints[key] = true
+	u.pendingAppHints = append(u.pendingAppHints, hint)
 }
 
 func (u *uiExecution) observeTakeoverWorkspaceHints(canonicalID, windowTitle string) {

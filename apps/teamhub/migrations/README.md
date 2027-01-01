@@ -87,6 +87,7 @@ whitelist function that uses the resulting schema.
 | 00938            | 01053        | channel_session_lifecycle                  |
 | 00939            | 01054        | channel_plugin_identifiers                 |
 | 00940            | 01055        | computer_plugin_inventory                  |
+| 00941            | 01063        | memory_report_subjects                     |
 
 Narrow fork live-upgrade exception to `docs/upstream-sync.md` §3.1: unpublished
 migration `01052_allow_acp_local_runtime.sql` retains the five fork-only local

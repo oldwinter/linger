@@ -55,6 +55,19 @@ export function renderSyncPolicyBoundary(task: MemorySyncTask): string {
     .join("\n");
 }
 
+type ReportSubject = Pick<
+  AnotherMeSubject,
+  "representedHumanActorId" | "representedHumanDisplayName" | "reportLanguage"
+>;
+
+export function reportHuman(subject: ReportSubject) {
+  return {
+    actorId: subject.representedHumanActorId,
+    displayName: subject.representedHumanDisplayName,
+    outputLanguage: subject.reportLanguage,
+  };
+}
+
 export function weeklyPromptPath(
   options: Pick<CliOptions, "memoryRoot"> & { weekStart: string },
   memorySubjectKey: string,
@@ -88,10 +101,7 @@ export function weeklyLlmOutputPath(
 export async function writeWeeklyPrompt(
   options: Pick<CliOptions, "memoryRoot"> & { weekStart: string },
   collection: WeeklyCollection,
-  subject: Pick<
-    AnotherMeSubject,
-    "representedHumanActorId" | "representedHumanDisplayName"
-  >,
+  subject: ReportSubject,
 ): Promise<PromptArtifacts & { split: SplitMemoryPrompt }> {
   collection = {
     ...collection,
@@ -120,10 +130,7 @@ export async function writeWeeklyPrompt(
 
 async function renderWeeklyPrompt(
   collection: WeeklyCollection,
-  subject: Pick<
-    AnotherMeSubject,
-    "representedHumanActorId" | "representedHumanDisplayName"
-  >,
+  subject: ReportSubject,
 ): Promise<{ instructions: string; input: string; prompt: string }> {
   const template = (
     await readSafeTextFile(
@@ -139,10 +146,6 @@ async function renderWeeklyPrompt(
     weekEnd: collection.weekEnd,
     timeZone: collection.timeZone,
     memorySubjectKey: collection.memorySubjectKey,
-    representedHuman: {
-      actorId: subject.representedHumanActorId,
-      displayName: subject.representedHumanDisplayName,
-    },
     existingMemoryFiles: collection.existingMemoryFiles.map((file, index) => ({
       source_ref: catalog[index]!.sourceRef,
       role: file.path.includes("/timeline/daily/")
@@ -150,6 +153,7 @@ async function renderWeeklyPrompt(
         : "previous_week_baseline_only",
       content: file.content,
     })),
+    representedHuman: reportHuman(subject),
   };
   const input = JSON.stringify(promptCollection, null, 2);
   return {

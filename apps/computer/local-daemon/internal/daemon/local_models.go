@@ -550,6 +550,10 @@ func applyPiBinding(spec *provider.OperationSpec, binding localmodels.PiModelBin
 	spec.LocalEngine = caps.Engine
 	spec.PrefillProgress = caps.PrefillProgress
 	spec.PiUIBudget = caps.UIBudgetDescriptor()
+	effectiveModel := managedPiSelector(spec.Provider, spec.Model, spec.DefaultModel)
+	if spec.InferencePriority == "" && native.IsManagedLocalKitModel(effectiveModel) {
+		spec.InferencePriority = native.SkydivePriorityForeground
+	}
 	if piDir == "" || spec.Environment["PI_CODING_AGENT_DIR"] == piDir {
 		return
 	}

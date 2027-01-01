@@ -104,6 +104,10 @@ func (s *daemonDesktopStatusSource) ActiveModelInvokeCount() int {
 	return s.daemon.ActiveModelInvokeCount()
 }
 
+func (s *daemonDesktopStatusSource) ExternalForegroundLeaseStatus() localtools.ExternalForegroundLeaseSnapshot {
+	return s.daemon.ExternalForegroundLeaseStatus()
+}
+
 func (s *daemonDesktopStatusSource) ActiveComputerUseApps() []localtools.ComputerUseApp {
 	return s.daemon.ActiveComputerUseApps()
 }

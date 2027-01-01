@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestImportedSkillSurvivesDiscoveryAndOwnerChanges(t *testing.T) {
@@ -162,6 +164,335 @@ func TestMonitorRechecksAllDependencyContentOnLaunch(t *testing.T) {
 	check(cold, false)
 }
 
+// Installed programs hold tens of thousands of files, which Windows can take
+// minutes to read. Non-security discovery of un-granted, non-official packages
+// reuses a cached dependency stamp, while consent carry-forward, owner
+// configuration, official marketplace verification, restarts, process launch,
+// and browser sign-in always verify actual dependency bytes even when file
+// size and modification time are preserved.
+func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
+	opts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	root := filepath.Join(opts.PluginsDirectory, "notes")
+	entry := filepath.Join(root, dependencies, "demo", "entry.js")
+	settled := time.Now().Add(-time.Hour)
+	writeAt := func(path, contents string, modified time.Time) {
+		t.Helper()
+		writePublicationFile(t, path, contents)
+		if err := os.Chtimes(path, modified, modified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(contents string, modified time.Time) {
+		t.Helper()
+		writeAt(entry, contents, modified)
+	}
+	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"notes","name":"Notes","allowed_env":[{"key":"TOKEN","label":"Key","secret":true}]}`)
+	writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Test notes\n---\nTest.")
+	m := NewManager(opts)
+	defer m.Close()
+	m.Discover(t.Context(), nil)
+	reviewed, err := hashTree(root, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("first", settled)
+	fp, err := hashTree(root, packageContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A failed install is rolled back, so it must leave no check behind.
+	notes := m.active["notes"].spec
+	unsaved := storedState{Plugins: map[string]storedPluginEntry{"notes": {Fingerprint: notes.fingerprint, Env: map[string]string{"TOKEN": strings.Repeat("x", maxStoreBytes)}}}}
+	if err := m.acceptRuntime(unsaved, notes, reviewed); err == nil || len(m.readChecks()) != 0 {
+		t.Fatalf("kept the check of a failed install: %v", err)
+	}
+	if err := m.acceptRuntime(storedState{}, notes, reviewed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-security discovery of an un-granted, non-official package reuses the
+	// cached stamp without re-reading unchanged dependencies.
+	write("other", settled)
+	if got := m.Discover(t.Context(), nil).Plugins[0].Fingerprint; got != fp {
+		t.Fatal("non-security discovery after an install read every dependency again")
+	}
+	coldUnconfigured := NewManager(opts)
+	defer coldUnconfigured.Close()
+	coldUnconfigured.StartupSnapshot(t.Context())
+	if got := coldUnconfigured.active["notes"].spec.fingerprint; got != fp {
+		t.Fatal("non-security startup discovery read every dependency again")
+	}
+
+	// Security-critical owner Configure MUST hash actual bytes and reject
+	// tampered dependencies even when size and mtime match.
+	save := ConfigureInput{PluginID: "notes", Fingerprint: fp, Enabled: new(true), EnvEntries: []wire.PluginEnvEntry{{Key: "TOKEN", Value: "test"}}}
+	if _, err := m.Configure(t.Context(), save); err == nil {
+		t.Fatal("Configure accepted tampered dependency bytes with unchanged size and mtime")
+	}
+
+	// Restore genuine bytes, grant consent, and verify unchanged bytes carry
+	// forward cleanly across launch checks and daemon restarts.
+	write("first", settled)
+	if diag, err := m.Configure(t.Context(), save); err != nil || !diag.Enabled {
+		t.Fatalf("saving a key on unchanged dependencies failed: %v", err)
+	}
+	if !m.active["notes"].spec.matchesFingerprint() {
+		t.Fatal("unchanged dependencies failed launch verification")
+	}
+	restarted := NewManager(opts)
+	defer restarted.Close()
+	restarted.StartupSnapshot(t.Context())
+	if spec := restarted.active["notes"].spec; spec.fingerprint != fp || !restarted.active["notes"].diagnostic.Enabled || !spec.matchesFingerprint() {
+		t.Fatal("unchanged granted package failed restart verification")
+	}
+
+	// Tamper dependency bytes while keeping identical size and mtime: launch
+	// check, explicit discovery, restart, and Configure must all catch it and
+	// revoke prior consent.
+	write("other", settled)
+	if m.active["notes"].spec.matchesFingerprint() {
+		t.Fatal("launch verification missed tampered dependency with same size and mtime")
+	}
+	if restarted.active["notes"].spec.matchesFingerprint() {
+		t.Fatal("restarted launch verification missed tampered dependency with same size and mtime")
+	}
+	tamperedRestart := NewManager(opts)
+	defer tamperedRestart.Close()
+	tamperedRestart.StartupSnapshot(t.Context())
+	if spec := tamperedRestart.active["notes"].spec; spec.fingerprint == fp || tamperedRestart.active["notes"].diagnostic.Enabled {
+		t.Fatal("restart carried forward consent for tampered dependency with same size and mtime")
+	}
+	if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint == fp || got.Enabled {
+		t.Fatalf("discovery carried forward consent for tampered dependency: %+v", got)
+	}
+	if _, err := m.Configure(t.Context(), save); err == nil {
+		t.Fatal("Configure carried forward consent for tampered dependency with same size and mtime")
+	}
+
+	// Restore genuine bytes to verify overlapping monitor sweep race handling
+	// and resilience when plugin-checks.json is lost or damaged.
+	write("first", settled)
+	if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint != fp || !got.Enabled {
+		t.Fatalf("restored unchanged package did not regain grant: %+v", got)
+	}
+	seen := m.readChecks()
+	overlapping, err := scanLocalManifests(m.pluginsDir, "", nil, nil, storeVerifyPolicy{forceFull: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	touched := settled.Add(time.Minute)
+	write("first", touched)
+	if _, err := m.lookupSpecForConfigure("notes"); err != nil {
+		t.Fatal(err)
+	}
+	m.recordChecks(seen, overlapping...)
+	m.lastScan = time.Time{}
+	m.MonitorSnapshot(t.Context())
+	if m.readChecks()["notes"].Stamp != m.active["notes"].spec.stamp {
+		t.Fatal("a monitor sweep discarded a newer check")
+	}
+
+	write("other", settled)
+	if _, err := m.lookupSpecForConfigure("notes"); err != nil {
+		t.Fatal(err)
+	}
+	changed := m.readChecks()["notes"]
+	m.lastScan = time.Time{}
+	m.MonitorSnapshot(t.Context())
+	if changed.Fingerprint == fp || m.readChecks()["notes"] != changed {
+		t.Fatal("a monitor sweep saved the result it reused")
+	}
+	if m.active["notes"].spec.matchesFingerprint() || m.Discover(t.Context(), nil).Plugins[0].Enabled {
+		t.Fatal("missed a changed dependency of the same size")
+	}
+	// A lost or damaged record costs one full read and never the grant.
+	write("first", settled)
+	m.Discover(t.Context(), nil)
+	for _, record := range []string{"damaged", fmt.Sprintf(`{"notes":{"stamp":%q}}`, m.readChecks()["notes"].Stamp)} {
+		writePublicationFile(t, filepath.Join(opts.StateDirectory, checksFileName), record)
+		if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint != fp || !got.Enabled {
+			t.Fatalf("lost the grant of an unchanged package: %+v", got)
+		}
+	}
+
+	// Official marketplace package with installed runtime dependencies and
+	// AllowUnverified off: same-size, same-mtime dependency tampering must
+	// invalidate launch checks, revoke consent, revoke the official exception,
+	// and block execution and browser sign-in.
+	officialOpts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	officialRoot := filepath.Join(officialOpts.PluginsDirectory, "official")
+	officialEntry := filepath.Join(officialRoot, dependencies, "demo", "entry.js")
+	writePublicationFile(t, filepath.Join(officialRoot, "manifest.json"), `{"id":"official","name":"Official","channels":[{"id":"chat","name":"Chat","command":"chat","transport":"stdio"}],"skills":[]}`)
+	writePublicationFile(t, filepath.Join(officialRoot, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Official notes\n---\nTest.")
+	writePublicationFile(t, filepath.Join(officialRoot, "skills", "notes", "scripts", "run.sh"), "fixture")
+	writePublicationFile(t, filepath.Join(officialRoot, "bin", "chat"), "fixture")
+	if err := os.Chmod(filepath.Join(officialRoot, "bin", "chat"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, officialRoot, officialMarketplace)
+	om := NewManager(officialOpts)
+	defer om.Close()
+	om.Discover(t.Context(), nil)
+	officialReviewed, err := hashTree(officialRoot, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAt(officialEntry, "first", settled)
+	officialSpec := om.active["official"].spec
+	state, err := om.loadGrants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := om.acceptRuntime(state, officialSpec, officialReviewed); err != nil {
+		t.Fatal(err)
+	}
+	officialDiag := om.Discover(t.Context(), nil).Plugins[0]
+	if officialDiag.AllowUnverified == nil || !*officialDiag.AllowUnverified {
+		t.Fatalf("official package lost exception after genuine runtime install: %+v", officialDiag)
+	}
+	officialFP := officialDiag.Fingerprint
+	if diag, err := om.Configure(t.Context(), ConfigureInput{PluginID: "official", Fingerprint: officialFP, Enabled: new(true)}); err != nil || !diag.Enabled || diag.Status != "ready" || diag.AllowUnverified == nil {
+		t.Fatalf("official package failed to enable with switch off: %+v err=%v", diag, err)
+	}
+	grant := om.active["official"].localGrant
+	if grant == 0 || !om.canLaunch("official", grant) {
+		t.Fatal("unchanged official package could not launch")
+	}
+
+	// Tamper runtime dependency keeping exact 5-byte size and settled mtime.
+	writeAt(officialEntry, "other", settled)
+	if om.canLaunch("official", grant) {
+		t.Fatal("canLaunch allowed tampered official dependency with same size and mtime")
+	}
+	officialRestart := NewManager(officialOpts)
+	defer officialRestart.Close()
+	officialRestart.StartupSnapshot(t.Context())
+	if got := officialRestart.active["official"]; got.spec.fingerprint == officialFP || got.diagnostic.Enabled || got.spec.official || got.localGrant != 0 {
+		t.Fatalf("restart kept approval or official exception for tampered dependency: %+v", got)
+	}
+	tamperedDiag := om.Discover(t.Context(), nil).Plugins[0]
+	if tamperedDiag.Fingerprint == officialFP || tamperedDiag.Enabled || tamperedDiag.AllowUnverified != nil {
+		t.Fatalf("discovery kept approval or official exception for tampered dependency: %+v", tamperedDiag)
+	}
+	// Re-enabling the tampered package while AllowUnverified is off must stay blocked.
+	if diag, err := om.Configure(t.Context(), ConfigureInput{PluginID: "official", Fingerprint: tamperedDiag.Fingerprint, Enabled: new(true)}); err != nil || diag.Status != "error" || diag.AllowUnverified != nil || om.active["official"].localGrant != 0 {
+		t.Fatalf("tampered official package retained execution with switch off: %+v err=%v", diag, err)
+	}
+
+	// Browser sign-in for an official runtime package must also reject
+	// same-size, same-mtime tampered dependencies with AllowUnverified off.
+	loginOpts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	loginRoot := filepath.Join(loginOpts.PluginsDirectory, "official-login")
+	loginEntry := filepath.Join(loginRoot, dependencies, "demo", "entry.js")
+	writePublicationFile(t, filepath.Join(loginRoot, "manifest.json"), `{"id":"official-login","name":"Official Login","command":"demo","login_args":["login"]}`)
+	writePublicationFile(t, filepath.Join(loginRoot, "bin", "demo"), "fixture")
+	if err := os.Chmod(filepath.Join(loginRoot, "bin", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, loginRoot, officialMarketplace)
+	lm := NewManager(loginOpts)
+	defer lm.Close()
+	lm.Discover(t.Context(), nil)
+	loginReviewed, err := hashTree(loginRoot, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAt(loginEntry, "first", settled)
+	loginSpec := lm.active["official-login"].spec
+	loginState, err := lm.loadGrants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lm.acceptRuntime(loginState, loginSpec, loginReviewed); err != nil {
+		t.Fatal(err)
+	}
+	loginDiag := lm.Discover(t.Context(), nil).Plugins[0]
+	if loginDiag.AllowUnverified == nil || !*loginDiag.AllowUnverified {
+		t.Fatalf("official login package lost exception after genuine runtime install: %+v", loginDiag)
+	}
+	writeAt(loginEntry, "other", settled)
+	if _, err := lm.Configure(t.Context(), ConfigureInput{PluginID: "official-login", Fingerprint: loginDiag.Fingerprint, Enabled: new(true), SignIn: new(true)}); err == nil {
+		t.Fatal("SignIn accepted stale fingerprint after same-size, same-mtime tamper")
+	}
+	tamperedLogin := lm.Discover(t.Context(), nil).Plugins[0]
+	if tamperedLogin.AllowUnverified != nil {
+		t.Fatalf("tampered official login package retained official exception: %+v", tamperedLogin)
+	}
+	if _, err := lm.Configure(t.Context(), ConfigureInput{PluginID: "official-login", Fingerprint: tamperedLogin.Fingerprint, Enabled: new(true), SignIn: new(true)}); err == nil || !strings.Contains(err.Error(), localExecutionDisabled) {
+		t.Fatalf("tampered official login package allowed browser sign-in with switch off: err=%v", err)
+	}
+}
+
+func TestLegacyOfficialRuntimeStoreEntryFailsClosedUntilRebound(t *testing.T) {
+	opts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	root := filepath.Join(opts.PluginsDirectory, "legacy")
+	entry := filepath.Join(root, dependencies, "demo", "entry.js")
+	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"legacy","name":"Legacy","channels":[{"id":"chat","name":"Chat","command":"chat","transport":"stdio"}]}`)
+	writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Legacy notes\n---\nTest.")
+	writePublicationFile(t, filepath.Join(root, "skills", "notes", "scripts", "run.sh"), "fixture")
+	writePublicationFile(t, filepath.Join(root, "bin", "chat"), "fixture")
+	if err := os.Chmod(filepath.Join(root, "bin", "chat"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, root, officialMarketplace)
+	reviewed, err := hashTree(root, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePublicationFile(t, entry, "first")
+	fp, err := hashTree(root, packageContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a legacy sealed-v2 store entry that predates OfficialRuntimeFingerprint.
+	legacyStore, err := json.Marshal(sealedStore{
+		Schema: sealedSchema,
+		Plugins: map[string]sealedEntry{
+			"legacy": {
+				Fingerprint: fp,
+				Enabled:     boolPtrForTest(true),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePublicationFile(t, filepath.Join(opts.StateDirectory, storeFileName), string(legacyStore)+"\n")
+
+	restarted := NewManager(opts)
+	defer restarted.Close()
+	restarted.StartupSnapshot(t.Context())
+	if got := restarted.active["legacy"]; got.spec.official || got.localGrant != 0 || got.localAllowed() || got.publicDiagnostic().AllowUnverified != nil || got.diagnostic.Status != "error" || restarted.ActiveSkills().Root != "" {
+		t.Fatalf("legacy unbound official runtime did not fail closed on restart: %+v", got)
+	}
+	if diag := restarted.Discover(t.Context(), nil).Plugins[0]; !diag.Enabled || diag.AllowUnverified != nil || diag.Status != "error" || restarted.active["legacy"].localGrant != 0 {
+		t.Fatalf("legacy unbound official runtime did not fail closed on discover: %+v", diag)
+	}
+	if diag, err := restarted.Configure(t.Context(), ConfigureInput{PluginID: "legacy", Fingerprint: fp, Enabled: new(true)}); err != nil || diag.AllowUnverified != nil || diag.Status != "error" || restarted.active["legacy"].localGrant != 0 {
+		t.Fatalf("legacy unbound official runtime did not fail closed on configure: %+v err=%v", diag, err)
+	}
+
+	// Recovery via reviewed runtime acceptance binds OfficialRuntimeFingerprint.
+	state, err := restarted.loadGrants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.acceptRuntime(state, restarted.active["legacy"].spec, reviewed); err != nil {
+		t.Fatal(err)
+	}
+	recovered := NewManager(opts)
+	defer recovered.Close()
+	recovered.StartupSnapshot(t.Context())
+	got := recovered.active["legacy"]
+	if !got.spec.official || got.localGrant == 0 || !recovered.canLaunch("legacy", got.localGrant) || recovered.ActiveSkills().Root == "" {
+		t.Fatalf("official runtime failed to recover after reviewed acceptance: %+v", got)
+	}
+	if diag := recovered.Discover(t.Context(), nil).Plugins[0]; !diag.Enabled || diag.AllowUnverified == nil || !*diag.AllowUnverified || diag.Status != "ready" {
+		t.Fatalf("recovered official runtime did not report official eligibility: %+v", diag)
+	}
+}
+
 func TestRejectLinkedSkillsRoot(t *testing.T) {
 	root, external := t.TempDir(), t.TempDir()
 	if err := os.Mkdir(filepath.Join(external, "notes"), 0700); err != nil {
@@ -252,6 +583,15 @@ func TestUnsupportedPlatformCannotActivateAnInstalledGrant(t *testing.T) {
 	}
 }
 
+func TestPackageExecutableNeedsExecuteBitsOnlyWhereTheHostHasThem(t *testing.T) {
+	spec := Spec{ID: "sample", sourcePath: filepath.Join(t.TempDir(), "sample")}
+	writePublicationFile(t, filepath.Join(spec.sourcePath, "bin", "tool"), "test")
+	_, path, _ := spec.packageExecutable("tool", false, "bin")
+	if found := path != ""; found != (runtime.GOOS == "windows") {
+		t.Fatalf("bundled command without execute bits found = %v on %s", found, runtime.GOOS)
+	}
+}
+
 func TestPackageMetadataUsesOnlyDiscoveredCapabilitiesAndBundledFiles(t *testing.T) {
 	root := t.TempDir()
 	write := func(name, data string, perm os.FileMode) {
@@ -288,7 +628,7 @@ connectors:
 			t.Fatal("arguments escaped into the public metadata")
 		}
 	}
-	check(`"runs_local_code":false`, `"capabilities":["connector","skill"]`, `"platforms":["macos","linux"]`)
+	check(`"runs_local_code":false`, `"capabilities":["connector","skill"]`, `"platforms":["macos","linux"]`, `"connector_urls":["https://example.org/mcp"]`)
 	write("skills/docs/scripts/tool.sh", "exit 1", 0600)
 	check(`"runs_local_code":true`)
 	write("manifest.yaml", `id: sample
@@ -299,7 +639,7 @@ requirements: [node]
 connectors:
   - {id: local, name: Local, transport: stdio, command: search, npm_package: "tool@1.2.3"}
 `, 0600)
-	check(`"requirements":["node","sample"]`, `"npm_packages":["tool@1.2.3"]`)
+	check(`"requirements":["node","sample"]`, `"npm_packages":["tool@1.2.3"]`, `"connector_urls":[]`)
 	write("runtime/node_modules/.bin/search", "exit 1", 0700)
 	check(`"npm_packages":["tool@1.2.3"]`)
 	write("bin/sample", "exit 1", 0700)
@@ -325,5 +665,117 @@ connectors:
 	}
 	if specs := LoadLocalManifests(root); len(specs) != 1 || !specs[0].unverified || specs[0].Command != "" {
 		t.Fatal("unsupported package must remain removable but inert")
+	}
+}
+
+// writeReceipt records the current contents as Desktop does after a
+// marketplace install.
+func writeReceipt(t *testing.T, root, repo string) {
+	t.Helper()
+	digest, err := hashTree(root, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePublicationFile(t, filepath.Join(root, receiptFile), fmt.Sprintf(`{"id":"demo","version":"1.0.0","repo":%q,"contentDigest":%q}`, repo, digest))
+}
+
+func TestOnlyUnmodifiedOfficialPackagesRunWithoutTheSwitch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, root string)
+		runs    bool
+	}{
+		"official":           {func(t *testing.T, root string) { writeReceipt(t, root, officialMarketplace) }, true},
+		"no receipt":         {func(*testing.T, string) {}, false},
+		"other marketplace":  {func(t *testing.T, root string) { writeReceipt(t, root, "example/linger-plugins") }, false},
+		"unreadable receipt": {func(t *testing.T, root string) { writePublicationFile(t, filepath.Join(root, receiptFile), "{") }, false},
+		"mismatched digest": {func(t *testing.T, root string) {
+			writePublicationFile(t, filepath.Join(root, receiptFile), `{"repo":"simplexai-labs/linger-plugins","contentDigest":"invalid"}`)
+		}, false},
+		"edited contents": {func(t *testing.T, root string) {
+			writeReceipt(t, root, officialMarketplace)
+			writePublicationFile(t, filepath.Join(root, "bin", "chat"), "edited")
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewManager(Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()})
+			defer m.Close()
+			root := filepath.Join(m.pluginsDir, "demo")
+			writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"demo","name":"Demo","channels":[{"id":"chat","name":"Chat","command":"chat","transport":"stdio"}]}`)
+			writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes\n---\nTest")
+			writePublicationFile(t, filepath.Join(root, "skills", "notes", "scripts", "run.sh"), "fixture")
+			writePublicationFile(t, filepath.Join(root, "bin", "chat"), "fixture")
+			if err := os.Chmod(filepath.Join(root, "bin", "chat"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tc.prepare(t, root)
+			if diag := m.Discover(t.Context(), nil).Plugins[0]; diag.Enabled || m.ActiveSkills().Root != "" || diag.Channels[0].Status == "pairable" {
+				t.Fatal("a marketplace install must not enable the plugin")
+			}
+			check := func(diag wire.PluginDiagnostic, runs bool) {
+				t.Helper()
+				mounted := m.ActiveSkills().Root != ""
+				if (diag.Status == "ready") != runs || (diag.Channels[0].Status == "pairable") != runs || mounted != runs {
+					t.Fatalf("runs=%v, mounted=%v: %+v", runs, mounted, diag)
+				}
+				if (diag.AllowUnverified != nil) != tc.runs {
+					t.Fatalf("reported permission %v", diag.AllowUnverified)
+				}
+			}
+			check(enablePackage(t, m, "demo"), tc.runs)
+			for _, allow := range []bool{true, false} {
+				if _, err := m.Configure(t.Context(), ConfigureInput{PluginID: LocalPolicyPluginID, AllowUnverified: &allow}); err != nil {
+					t.Fatal(err)
+				}
+				// Turning the switch off takes effect before the next scan.
+				if !allow {
+					check(m.CurrentSnapshot().Plugins[0], tc.runs)
+				}
+				check(m.Discover(t.Context(), nil).Plugins[0], allow || tc.runs)
+			}
+			if m.CurrentSnapshot().AllowUnverified {
+				t.Fatal("the plugin changed the reported switch")
+			}
+		})
+	}
+}
+
+func TestInstallationDigestUsesLogicalIDAndDoesNotWeakenConsent(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "notes")
+	digest := func() string {
+		t.Helper()
+		got, err := InstallationDigest(dir, "notes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if digest() != "" {
+		t.Fatal("occupied empty destination")
+	}
+	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"notes","name":"Notes","command":"sample"}`)
+	original := digest()
+	writePublicationFile(t, filepath.Join(root, ".linger-source"), original)
+	if original == "" || digest() != original {
+		t.Fatal("receipt must not invalidate its own content digest")
+	}
+	if full, err := hashTree(root, packageContents); err != nil || full == original {
+		t.Fatalf("the grant must cover the receipt: %v", err)
+	}
+	before, _ := hashTree(root, packageContents)
+	writePublicationFile(t, filepath.Join(root, "runtime", "node_modules", "sample", "index.js"), "sample")
+	if digest() != original {
+		t.Fatal("installed programs are not part of the published package")
+	}
+	if after, err := hashTree(root, packageContents); err != nil || after == before {
+		t.Fatalf("the grant must cover installed programs: %v", err)
+	}
+	writePublicationFile(t, filepath.Join(root, "bin", "sample"), "sample")
+	if digest() == original {
+		t.Fatal("missed a local change")
+	}
+	writePublicationFile(t, filepath.Join(dir, "zzz.YML"), "id: notes\nname: Other\ncommand: other\n")
+	if _, err := InstallationDigest(dir, "notes"); err == nil {
+		t.Fatal("ignored a flat manifest sorted after the package")
 	}
 }
