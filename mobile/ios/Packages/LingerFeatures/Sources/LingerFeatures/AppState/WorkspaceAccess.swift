@@ -65,6 +65,7 @@ extension CoreScopeDTO {
 
 extension LingerAppStore {
     func invalidateWorkspace() {
+        attachmentDownloads.reset()
         workspaceEpoch &+= 1
         workspaceLease?.invalidate()
         workspaceLease = nil

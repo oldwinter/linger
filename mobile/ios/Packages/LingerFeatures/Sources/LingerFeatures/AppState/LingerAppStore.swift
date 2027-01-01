@@ -68,6 +68,7 @@ public final class LingerAppStore {
     }
     var workspaceEpoch: UInt64 = 0
     var workspaceLease: WorkspaceLease? = WorkspaceLease()
+    let attachmentDownloads = AttachmentDownloads()
     var roomAttachmentOwners: [String: WorkspaceLease] = [:]
     var roomRefreshSequenceByRoom: [String: UInt64] = [:]
     var runPresentationSequenceByRunId: [String: UInt64] = [:]
@@ -1025,6 +1026,7 @@ public final class LingerAppStore {
         isStarting = true
         defer { isStarting = false }
 
+        attachmentDownloads.removePreviousSessionNotices()
         _ = TownFontRegistry.registerBundledFonts()
         probeNativeExtensions()
         lastResolvedSystemDark = systemDark
@@ -2059,6 +2061,7 @@ public final class LingerAppStore {
         isBusy = true
         defer { isBusy = false }
         let resp = await bridge.dispatch(type: "cache.clear")
+        if resp.ok { attachmentDownloads.reset() }
         await refreshAllScopes(scopes: ["core", "settings"])
         refreshDiskCacheSizeNow()
         if resp.ok {
@@ -2213,11 +2216,13 @@ public final class LingerAppStore {
         }
         switch phase {
         case .background:
+            attachmentDownloads.enterBackground(store: self)
             _ = await bridge.dispatch(
                 type: "lifecycle.setSuspended",
                 payload: .object(["suspended": .bool(true)])
             )
         case .active:
+            attachmentDownloads.enterForeground()
             _ = await bridge.dispatch(
                 type: "lifecycle.setSuspended",
                 payload: .object(["suspended": .bool(false)])
@@ -2512,6 +2517,10 @@ public final class LingerAppStore {
                     await self.handleWave5DirtyScopes(legacyDirty)
                     await self.handleWave6DirtyScopes(legacyDirty.filter { $0 != "helpers" })
                     await self.handleWave7DirtyScopes(legacyDirty)
+                case "attachment.progress":
+                    if let progress = try? envelope.data?.decode(AttachmentProgress.self) {
+                        self.attachmentDownloads.accept(progress, store: self)
+                    }
                 case "terminals.output":
                     self.handleWave7TerminalOutputEvent(envelope.data)
                 case "message.retracted":

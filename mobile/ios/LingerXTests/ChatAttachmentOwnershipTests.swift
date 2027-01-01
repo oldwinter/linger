@@ -263,6 +263,47 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         await store.refreshAllScopes(scopes: ["core"])
     }
 
+    func testAttachmentEventsRespectAttemptAndWorkspaceUntilRevocation() async throws {
+        let store = makeStore()
+        await activate(snapshot(), in: store)
+        let workspace = try XCTUnwrap(store.attachmentWorkspace)
+        let file = MessageAttachmentDTO(
+            documentVersionId: "v", sizeBytes: 100, sha256: String(repeating: "a", count: 64), available: true
+        )
+        let downloads = store.attachmentDownloads
+        await bridge.pause()
+        downloads.send(.download, file: file, workspace: workspace, store: store)
+        try await bridge.waitForRequest()
+        let request = await bridge.requests.last
+        XCTAssertEqual(request?.type, "attachments.download")
+        XCTAssertEqual(request?.workspaceScope, "one")
+        XCTAssertEqual(request?.workspaceGeneration, 1)
+        XCTAssertEqual(request?.payload?.objectValue?["sha256"], .string(file.sha256))
+        func event(_ state: String, id: UInt64 = 1, generation: UInt64 = 1, code: String? = nil) -> AttachmentProgress {
+            AttachmentProgress(
+                scope: "one", generation: generation, id: id, version: "v", state: state,
+                downloaded: 42, total: 100, percent: 42, cacheHit: false, path: nil, code: code
+            )
+        }
+        downloads.accept(event("downloading"), store: store)
+        downloads.accept(event("queued"), store: store)
+        downloads.accept(event("failed", id: 2, code: "NOT_FOUND"), store: store)
+        downloads.accept(event("failed", generation: 2, code: "FORBIDDEN"), store: store)
+        XCTAssertEqual(downloads.transfers["v"]?.phase, .downloading)
+        downloads.accept(event("paused"), store: store)
+        XCTAssertEqual(downloads.transfers["v"]?.downloaded, 42)
+        downloads.send(.resume, file: file, workspace: workspace, store: store)
+        downloads.accept(event("downloading", id: 2), store: store)
+        downloads.accept(event("failed", id: 2, code: "NOT_FOUND"), store: store)
+        await bridge.resume()
+        XCTAssertTrue(downloads.transfers.isEmpty)
+        XCTAssertTrue(downloads.revoked.contains("v"))
+        await activate(snapshot("two", generation: 2), in: store)
+        XCTAssertTrue(downloads.revoked.isEmpty)
+        downloads.send(.download, file: file, workspace: workspace, store: store)
+        XCTAssertTrue(downloads.transfers.isEmpty)
+    }
+
     func testCapabilityAndEnvelopeAreAllOrNothing() throws {
         let lease = try XCTUnwrap(WorkspaceLease(scope: "opaque:/a", generation: 42))
         let request = ActionRequestDTO(type: "media.fetch", workspace: lease)

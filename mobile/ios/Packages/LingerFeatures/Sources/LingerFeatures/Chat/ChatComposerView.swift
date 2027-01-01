@@ -172,6 +172,13 @@ public struct ChatComposerView: View {
                 replyPreviewBanner(replyTarget)
             }
 
+            if !uploads.isEmpty {
+                AttachmentSourceLabel(
+                    target: selectedTargetComputerId, computers: targetComputers, problem: targetComputerProblem,
+                    ink: colors.inkMuted, onSwitch: onOpenTargetComputerPicker
+                )
+                .padding(.horizontal, 12)
+            }
             ComposerUploadStripView(
                 uploads: uploads,
                 onCancelOrRemove: onCancelOrRemoveUpload,

@@ -78,9 +78,28 @@
     <string name="chat_target_computer_notice_checking">We can\'t confirm this computer is available. Your draft is safe. Try again or choose another computer.</string>
     <string name="chat_target_computer_notice_mismatch">This Agent runs on a different computer. Choose its computer to send this draft.</string>
     <string name="chat_target_computer_switch_confirm_title">Switch target computer?</string>
-    <string name="chat_target_computer_switch_confirm_body">This draft includes files, quotes, or local paths bound to the current computer. Review them after switching computers.</string>
+    <string name="chat_target_computer_switch_confirm_body">Review quotes and local paths after switching. Attachments stay in the shared TeamHub space.</string>
     <string name="chat_target_computer_switch_confirm_action">Switch anyway</string>
     <string name="chat_target_computer_switch_cancel_action">Keep current</string>
     <string name="chat_target_computer_picker_a11y">Target computer selector</string>
     <string name="chat_target_computer_picker_title">Target computer</string>
+
+    <string name="attachment_transfer_download">Download</string>
+    <string name="attachment_transfer_open">Open</string>
+    <string name="attachment_transfer_pause">Pause</string>
+    <string name="attachment_transfer_resume">Resume</string>
+    <string name="attachment_transfer_queued">Queued</string>
+    <string name="attachment_transfer_verifying">Verifying file</string>
+    <string name="attachment_transfer_paused">Paused · Resume from breakpoint</string>
+    <string name="attachment_transfer_cached">Cached locally · Instant open</string>
+    <string name="attachment_transfer_failed">Download interrupted. Try again.</string>
+    <string name="attachment_transfer_unavailable">File unavailable or access removed</string>
+    <string name="attachment_transfer_offline">Reconnect to download</string>
+    <string name="attachment_transfer_open_failed">Unable to open this file</string>
+    <string name="attachment_transfer_progress">%1$s / %2$s · %3$d%%</string>
+    <string name="attachment_transfer_channel">Attachment downloads</string>
+    <string name="attachment_transfer_execution">Execution computer · %1$s</string>
+    <string name="attachment_transfer_automatic">Agent default</string>
+    <string name="attachment_transfer_source">Files upload to and download from the shared TeamHub space.</string>
+    <string name="attachment_transfer_fallback">This computer is offline or unavailable. Your files stay accessible in TeamHub.</string>
 </resources>

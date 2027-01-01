@@ -17,6 +17,8 @@ data class MessageAttachmentDto(
     val filename: String = "",
     @SerialName("media_type") val mediaType: String = "",
     @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    val sha256: String = "",
+    val available: Boolean? = null,
 ) {
     /** Raster images Android can decode; SVG falls back to a file row. */
     val isImage: Boolean
