@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
@@ -190,6 +192,156 @@ func TestCoreBridgeRetractedPinsAndPureQuoteSendRejection(t *testing.T) {
 	var resp ActionResponse
 	if err := json.Unmarshal(sendRaw, &resp); err != nil || resp.Code != "QUOTED_MESSAGE_WITHDRAWN" {
 		t.Fatalf("expected QUOTED_MESSAGE_WITHDRAWN, got %s (%v)", sendRaw, err)
+	}
+}
+
+type reentryRetractHostBridge struct {
+	*fakeHostBridge
+	mu           sync.Mutex
+	onEventExtra func(ev EventEnvelope)
+}
+
+func (h *reentryRetractHostBridge) OnEvent(eventJSON []byte) {
+	h.fakeHostBridge.OnEvent(eventJSON)
+	var ev EventEnvelope
+	if json.Unmarshal(eventJSON, &ev) != nil {
+		return
+	}
+	h.mu.Lock()
+	fn := h.onEventExtra
+	h.mu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
+func TestCoreBridgeRetractMessageSynchronousReentryFromOnEventNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/me":
+			_, _ = w.Write([]byte(`{"account":{"id":"acct_1","email":"a@example.com"},"actors":[{"id":"act_1","tenant_id":"ten_1","kind":"human","display_name":"Alex"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants":
+			_, _ = w.Write([]byte(`{"items":[{"id":"ten_1","name":"Team"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/ten_1/rooms":
+			_, _ = w.Write([]byte(`{"items":[{"id":"room_1","tenant_id":"ten_1","kind":"group","name":"Alpha"}],"page":{"has_more":false}}`))
+		default:
+			_, _ = w.Write([]byte(`{"items":[],"page":{"has_more":false}}`))
+		}
+	}))
+	defer srv.Close()
+
+	host := &reentryRetractHostBridge{fakeHostBridge: newFakeHostBridge()}
+	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), Platform: "android"})
+	rt, err := Start(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			_ = rt.Stop()
+		}
+	}()
+	if err := rt.store.ConfigurePreviewHost(t.Context(), srv.URL, "tok_1", "", true); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		reenterOnce sync.Once
+		orderMu     sync.Mutex
+		retracted   [][]string
+		innerErr    error
+		innerRaw    []byte
+	)
+	host.mu.Lock()
+	host.onEventExtra = func(ev EventEnvelope) {
+		if ev.Type != "message.retracted" {
+			return
+		}
+		rawData, _ := json.Marshal(ev.Data)
+		var dto RetractedMessageEventDTO
+		if json.Unmarshal(rawData, &dto) != nil {
+			return
+		}
+		orderMu.Lock()
+		retracted = append(retracted, append([]string(nil), dto.MessageIDs...))
+		orderMu.Unlock()
+		for _, id := range dto.MessageIDs {
+			if id == "msg_a" {
+				reenterOnce.Do(func() {
+					reqB, _ := json.Marshal(ActionRequest{
+						Type: "rooms.retractMessage",
+						Payload: mustMarshalJSON(t, map[string]any{
+							"room_id":    "room_1",
+							"message_id": "msg_b",
+						}),
+					})
+					innerRaw, innerErr = rt.Dispatch(reqB)
+				})
+			}
+		}
+	}
+	host.mu.Unlock()
+
+	reqA, _ := json.Marshal(ActionRequest{
+		Type: "rooms.retractMessage",
+		Payload: mustMarshalJSON(t, map[string]any{
+			"room_id":    "room_1",
+			"message_id": "msg_a",
+		}),
+	})
+	type dispatchResult struct {
+		raw []byte
+		err error
+	}
+	done := make(chan dispatchResult, 1)
+	go func() {
+		raw, dErr := rt.Dispatch(reqA)
+		done <- dispatchResult{raw: raw, err: dErr}
+	}()
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("outer rooms.retractMessage(msg_a) failed: %v (%s)", res.err, res.raw)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock: outer rooms.retractMessage(msg_a) hung across synchronous HostBridge.OnEvent reentry")
+	}
+	if innerErr != nil {
+		t.Fatalf("inner synchronous rooms.retractMessage(msg_b) failed: %v (%s)", innerErr, innerRaw)
+	}
+
+	orderMu.Lock()
+	gotOrder := append([][]string(nil), retracted...)
+	orderMu.Unlock()
+	if len(gotOrder) != 2 || len(gotOrder[0]) != 1 || gotOrder[0][0] != "msg_a" || len(gotOrder[1]) != 1 || gotOrder[1][0] != "msg_b" {
+		t.Fatalf("expected FIFO message.retracted events [[msg_a] [msg_b]], got %+v", gotOrder)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- rt.Stop()
+	}()
+	select {
+	case stopErr := <-stopDone:
+		stopped = true
+		if stopErr != nil {
+			t.Fatalf("Runtime.Stop failed: %v", stopErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock: Runtime.Stop hung after synchronous OnEvent retraction reentry")
 	}
 }
 

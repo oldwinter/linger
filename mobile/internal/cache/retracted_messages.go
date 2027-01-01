@@ -26,8 +26,32 @@ func (s *Store) DeleteMessages(ctx context.Context, roomID string, messageIDs []
 // referencing any withdrawn message ID is discovered and scrubbed inside the
 // same transaction.
 func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messageIDs []string, updatedRoom *api.RoomListItem) error {
-	if s == nil || s.db == nil || len(messageIDs) == 0 {
+	scrubbedSurviving, err := s.ScrubRetractedRoomDataWithoutEmbedding(ctx, roomID, messageIDs, updatedRoom)
+	if err != nil || len(scrubbedSurviving) == 0 {
+		return err
+	}
+	recs := s.ComputeMessageEmbeddings(scrubbedSurviving)
+	if len(recs) == 0 {
 		return nil
+	}
+	byRoom := make(map[string][]EmbeddingRecord)
+	for _, rec := range recs {
+		byRoom[rec.RoomID] = append(byRoom[rec.RoomID], rec)
+	}
+	for rid, roomRecs := range byRoom {
+		_ = s.UpsertMessageEmbeddingsIfPresent(ctx, rid, roomRecs)
+	}
+	return nil
+}
+
+// ScrubRetractedRoomDataWithoutEmbedding runs the pure-SQLite atomic retraction
+// scrub transaction without calling any embedder callback (safe to invoke under
+// cacheWriteMu.Lock without blocking on slow loopback HTTP), deleting stale
+// entity_embeddings for scrubbed surviving rows and returning those rows so the
+// caller can refresh vectors outside cacheWriteMu.
+func (s *Store) ScrubRetractedRoomDataWithoutEmbedding(ctx context.Context, roomID string, messageIDs []string, updatedRoom *api.RoomListItem) ([]api.Message, error) {
+	if s == nil || s.db == nil || len(messageIDs) == 0 {
+		return nil, nil
 	}
 	cleanRoom := strings.TrimSpace(roomID)
 	withdrawn := make(map[string]bool, len(messageIDs))
@@ -41,10 +65,11 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 		uniqueIDs = append(uniqueIDs, id)
 	}
 	if len(uniqueIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	return s.runInTx(ctx, func(tx txSession) error {
+	var scrubbedSurviving []api.Message
+	err := s.runInTx(ctx, func(tx txSession) error {
 		var (
 			targetRooms []string
 			err         error
@@ -60,11 +85,12 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 
 		scrubStmts := make([]Statement, 0, len(targetRooms)*4)
 		for _, rid := range targetRooms {
-			roomStmts, err := s.collectScrubRoomStatementsTx(ctx, tx, rid, withdrawn, updatedRoom)
+			roomStmts, roomSurviving, err := s.collectScrubRoomStatementsTx(ctx, tx, rid, withdrawn, updatedRoom)
 			if err != nil {
 				return err
 			}
 			scrubStmts = append(scrubStmts, roomStmts...)
+			scrubbedSurviving = append(scrubbedSurviving, roomSurviving...)
 		}
 
 		for _, stmt := range scrubStmts {
@@ -92,6 +118,10 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return scrubbedSurviving, nil
 }
 
 type bufferedTx struct {
@@ -257,15 +287,16 @@ func (s *Store) collectScrubRoomStatementsTx(
 	roomID string,
 	withdrawn map[string]bool,
 	updatedRoom *api.RoomListItem,
-) ([]Statement, error) {
+) ([]Statement, []api.Message, error) {
 	existingMsgs, err := listRoomMessagesTx(ctx, tx, roomID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var (
-		stmts           []Statement
-		newestSurviving *api.Message
+		stmts             []Statement
+		scrubbedSurviving []api.Message
+		newestSurviving   *api.Message
 	)
 	for i := range existingMsgs {
 		m := existingMsgs[i]
@@ -303,7 +334,7 @@ func (s *Store) collectScrubRoomStatementsTx(
 		}
 		raw, mErr := json.Marshal(m)
 		if mErr != nil {
-			return nil, mErr
+			return nil, nil, mErr
 		}
 		var seq int64
 		if m.RoomSeq != nil {
@@ -320,12 +351,15 @@ func (s *Store) collectScrubRoomStatementsTx(
 			},
 			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
 			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
+			Statement{SQL: `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`, Args: []any{m.ID}},
 		)
-		if embStmt, ok := s.buildEmbeddingStatement("message", m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); ok {
-			stmts = append(stmts, embStmt)
-		}
+		scrubbedSurviving = append(scrubbedSurviving, m)
 	}
 
+	prevRoom, prevFound, rErr := getRoomByIDTx(ctx, tx, roomID)
+	if rErr != nil {
+		return nil, nil, rErr
+	}
 	var roomToPersist *api.RoomListItem
 	if updatedRoom != nil && strings.TrimSpace(updatedRoom.ID) == roomID {
 		cp := *updatedRoom
@@ -333,21 +367,24 @@ func (s *Store) collectScrubRoomStatementsTx(
 			cp.LatestMessage = latestSummaryFromMessage(newestSurviving)
 		}
 		roomToPersist = &cp
-	} else if cachedRoom, found, rErr := getRoomByIDTx(ctx, tx, roomID); rErr != nil {
-		return nil, rErr
-	} else if found && cachedRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(cachedRoom.LatestMessage.ID)] {
-		cachedRoom.LatestMessage = latestSummaryFromMessage(newestSurviving)
-		roomToPersist = &cachedRoom
+	} else if prevFound && prevRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(prevRoom.LatestMessage.ID)] {
+		cp := prevRoom
+		cp.LatestMessage = latestSummaryFromMessage(newestSurviving)
+		roomToPersist = &cp
 	}
 
 	if roomToPersist != nil {
 		rawRoom, rErr := json.Marshal(*roomToPersist)
 		if rErr != nil {
-			return nil, rErr
+			return nil, nil, rErr
 		}
 		desc := ""
 		if roomToPersist.Description != nil {
 			desc = *roomToPersist.Description
+		}
+		prevDesc := ""
+		if prevFound && prevRoom.Description != nil {
+			prevDesc = *prevRoom.Description
 		}
 		stmts = append(stmts,
 			Statement{
@@ -372,9 +409,15 @@ func (s *Store) collectScrubRoomStatementsTx(
 			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{roomToPersist.ID}},
 			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{roomToPersist.ID, roomToPersist.ID, roomToPersist.Name, desc}},
 		)
+		if !prevFound || prevRoom.Name != roomToPersist.Name || prevDesc != desc {
+			stmts = append(stmts, Statement{
+				SQL:  `DELETE FROM entity_embeddings WHERE entity_type='room' AND entity_id = ?`,
+				Args: []any{roomToPersist.ID},
+			})
+		}
 	}
 
-	return stmts, nil
+	return stmts, scrubbedSurviving, nil
 }
 
 func listRoomMessagesTx(ctx context.Context, tx txSession, roomID string) ([]api.Message, error) {
@@ -538,4 +581,134 @@ func (s *Store) ListRoomDraftMeta(ctx context.Context) (map[string]string, error
 		}
 	}
 	return out, nil
+}
+
+const createRetractedMessagesTableSQL = `CREATE TABLE IF NOT EXISTS retracted_messages (
+	room_id TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	recorded_at TEXT NOT NULL,
+	PRIMARY KEY (room_id, message_id)
+)`
+
+func isMissingRetractedMessagesTableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such table") && strings.Contains(msg, "retracted_messages")
+}
+
+func normalizeRetractedIDs(messageIDs []string) []string {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(messageIDs))
+	out := make([]string, 0, len(messageIDs))
+	for _, raw := range messageIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// RecordRetractedMessages durably records confirmed withdrawn message IDs into
+// the workspace SQLite retracted_messages table (idempotent INSERT OR IGNORE)
+// so a subsequent outbox_queue or room_draft_meta scrub fault never loses
+// confirmed retraction tombstones across app restart or session expiry.
+func (s *Store) RecordRetractedMessages(ctx context.Context, roomID string, messageIDs []string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	rid := strings.TrimSpace(roomID)
+	uniqueIDs := normalizeRetractedIDs(messageIDs)
+	if rid == "" || len(uniqueIDs) == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	stmts := make([]Statement, 0, len(uniqueIDs)+1)
+	stmts = append(stmts, Statement{SQL: createRetractedMessagesTableSQL})
+	for _, id := range uniqueIDs {
+		stmts = append(stmts, Statement{
+			SQL:  `INSERT OR IGNORE INTO retracted_messages(room_id, message_id, recorded_at) VALUES (?, ?, ?)`,
+			Args: []any{rid, id, now},
+		})
+	}
+	return s.db.Transaction(ctx, stmts)
+}
+
+// ListRetractedMessageIDs loads all pending confirmed retracted message IDs
+// recorded in SQLite retracted_messages, grouped by room ID.
+func (s *Store) ListRetractedMessageIDs(ctx context.Context) (map[string][]string, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT room_id, message_id FROM retracted_messages ORDER BY room_id ASC, message_id ASC`)
+	if err != nil {
+		if isMissingRetractedMessagesTableErr(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(rows.Values) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for _, row := range rows.Values {
+		if len(row) < 2 {
+			continue
+		}
+		rid, _ := row[0].(string)
+		mid, _ := row[1].(string)
+		rid = strings.TrimSpace(rid)
+		mid = strings.TrimSpace(mid)
+		if rid != "" && mid != "" {
+			out[rid] = append(out[rid], mid)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// DeleteRetractedMessages removes confirmed retracted message IDs from SQLite
+// retracted_messages after messages, rooms, drafts, and outbox rows have all
+// been scrubbed cleanly.
+func (s *Store) DeleteRetractedMessages(ctx context.Context, roomID string, messageIDs []string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	rid := strings.TrimSpace(roomID)
+	uniqueIDs := normalizeRetractedIDs(messageIDs)
+	if rid == "" || len(uniqueIDs) == 0 {
+		return nil
+	}
+	stmts := make([]Statement, 0, (len(uniqueIDs)+retractedIDQueryChunkSize-1)/retractedIDQueryChunkSize)
+	for start := 0; start < len(uniqueIDs); start += retractedIDQueryChunkSize {
+		end := min(start+retractedIDQueryChunkSize, len(uniqueIDs))
+		chunk := uniqueIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, rid)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		stmts = append(stmts, Statement{
+			SQL:  `DELETE FROM retracted_messages WHERE room_id = ? AND message_id IN (` + placeholders + `)`,
+			Args: args,
+		})
+	}
+	err := s.db.Transaction(ctx, stmts)
+	if isMissingRetractedMessagesTableErr(err) {
+		return nil
+	}
+	return err
 }

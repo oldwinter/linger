@@ -932,3 +932,107 @@ func TestMemoryDBRunTxRollsBackAtomicallyOnPanic(t *testing.T) {
 		t.Fatalf("CacheStats diverged after panic rollback: got %+v, want %+v", statsAfter, statsBefore)
 	}
 }
+
+func TestRetractedMessagesTableSQLiteAndMemoryParity(t *testing.T) {
+	t.Parallel()
+
+	drivers := []struct {
+		name   string
+		openFn func(t *testing.T, ctx context.Context) (*Store, func())
+	}{
+		{
+			name: "sqlite",
+			openFn: func(t *testing.T, ctx context.Context) (*Store, func()) {
+				dbPath := filepath.Join(t.TempDir(), "retracted_tombstones.sqlite")
+				st, err := OpenWith(ctx, dbPath, NewFastTestOpener())
+				if err != nil {
+					t.Fatalf("OpenWith sqlite: %v", err)
+				}
+				return st, func() { _ = st.Close() }
+			},
+		},
+		{
+			name: "memory",
+			openFn: func(t *testing.T, ctx context.Context) (*Store, func()) {
+				st, err := Open(ctx, ":memory:")
+				if err != nil {
+					t.Fatalf("Open memory: %v", err)
+				}
+				return st, func() { _ = st.Close() }
+			},
+		},
+	}
+
+	for _, drv := range drivers {
+		t.Run(drv.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			st, cleanup := drv.openFn(t, ctx)
+			defer cleanup()
+
+			// Fresh store with no retracted_messages table yet must list empty without error.
+			empty, err := st.ListRetractedMessageIDs(ctx)
+			if err != nil || len(empty) != 0 {
+				t.Fatalf("ListRetractedMessageIDs on fresh DB = (%+v, %v), want empty nil err", empty, err)
+			}
+			// Deleting when table does not exist yet must be a clean no-op.
+			if err := st.DeleteRetractedMessages(ctx, "room_a", []string{"msg_missing"}); err != nil {
+				t.Fatalf("DeleteRetractedMessages on fresh DB: %v", err)
+			}
+
+			// Record 513 IDs (> 500 chunk size) plus duplicates and verify idempotent INSERT OR IGNORE.
+			const batchSize = 513
+			batch := make([]string, 0, batchSize+2)
+			for i := range batchSize {
+				batch = append(batch, fmt.Sprintf("msg_%04d", i+1))
+			}
+			batch = append(batch, "msg_0001", "  ")
+			if err := st.RecordRetractedMessages(ctx, "room_a", batch); err != nil {
+				t.Fatalf("RecordRetractedMessages first: %v", err)
+			}
+			if err := st.RecordRetractedMessages(ctx, "room_a", []string{"msg_0001", "msg_0513"}); err != nil {
+				t.Fatalf("RecordRetractedMessages idempotent repeat: %v", err)
+			}
+			if err := st.RecordRetractedMessages(ctx, "room_b", []string{"msg_b1"}); err != nil {
+				t.Fatalf("RecordRetractedMessages room_b: %v", err)
+			}
+
+			listed, err := st.ListRetractedMessageIDs(ctx)
+			if err != nil {
+				t.Fatalf("ListRetractedMessageIDs: %v", err)
+			}
+			if len(listed["room_a"]) != batchSize {
+				t.Fatalf("room_a retracted count = %d, want %d", len(listed["room_a"]), batchSize)
+			}
+			if listed["room_a"][0] != "msg_0001" || listed["room_a"][batchSize-1] != "msg_0513" {
+				t.Fatalf("unexpected room_a boundary IDs: first=%q last=%q", listed["room_a"][0], listed["room_a"][batchSize-1])
+			}
+			if len(listed["room_b"]) != 1 || listed["room_b"][0] != "msg_b1" {
+				t.Fatalf("unexpected room_b IDs: %+v", listed["room_b"])
+			}
+
+			// Chunked DELETE of all 513 IDs in room_a must leave room_b untouched.
+			if err := st.DeleteRetractedMessages(ctx, "room_a", listed["room_a"]); err != nil {
+				t.Fatalf("DeleteRetractedMessages 513 IDs: %v", err)
+			}
+			afterDelA, err := st.ListRetractedMessageIDs(ctx)
+			if err != nil {
+				t.Fatalf("ListRetractedMessageIDs after delete room_a: %v", err)
+			}
+			if len(afterDelA["room_a"]) != 0 {
+				t.Fatalf("expected 0 room_a tombstones after delete, got %d", len(afterDelA["room_a"]))
+			}
+			if len(afterDelA["room_b"]) != 1 || afterDelA["room_b"][0] != "msg_b1" {
+				t.Fatalf("room_b tombstones unexpectedly changed: %+v", afterDelA["room_b"])
+			}
+
+			if err := st.DeleteRetractedMessages(ctx, "room_b", []string{"msg_b1"}); err != nil {
+				t.Fatalf("DeleteRetractedMessages room_b: %v", err)
+			}
+			finalList, err := st.ListRetractedMessageIDs(ctx)
+			if err != nil || len(finalList) != 0 {
+				t.Fatalf("expected empty tombstones after full cleanup, got (%+v, %v)", finalList, err)
+			}
+		})
+	}
+}

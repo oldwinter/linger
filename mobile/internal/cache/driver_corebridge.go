@@ -83,53 +83,57 @@ type memRecoveredDraftRow struct {
 }
 
 type memoryDB struct {
-	mu              sync.RWMutex
-	closed          bool
-	maxVersion      int64
-	appliedVersions map[int64]bool
-	nextOutbox      int64
-	rooms           map[string]memPayloadRow
-	messages        map[string]memMessageRow
-	actors          map[string]memPayloadRow
-	workItems       map[string]memPayloadRow
-	routines        map[string]memPayloadRow
-	rtPages         map[[2]string]string
-	pocketNotes     map[string]memPocketNoteRow
-	documents       map[string]memPayloadRow
-	localModels     map[string]string
-	searchFTS       []memFTSRow
-	outbox          []memOutboxRow
-	outboxKeys      map[string]struct{}
-	embeddings      map[string]memEmbeddingRow
-	memories        map[string]memPayloadRow
-	wikiNodes       map[string]memPayloadRow
-	helpers         map[string]memHelperRow
-	recoveredDrafts map[string]memRecoveredDraftRow
-	recoveredKeys   map[string]struct{}
-	roomDraftMeta   map[string]string
+	mu                   sync.RWMutex
+	closed               bool
+	maxVersion           int64
+	appliedVersions      map[int64]bool
+	nextOutbox           int64
+	rooms                map[string]memPayloadRow
+	messages             map[string]memMessageRow
+	actors               map[string]memPayloadRow
+	workItems            map[string]memPayloadRow
+	routines             map[string]memPayloadRow
+	rtPages              map[[2]string]string
+	pocketNotes          map[string]memPocketNoteRow
+	documents            map[string]memPayloadRow
+	localModels          map[string]string
+	searchFTS            []memFTSRow
+	outbox               []memOutboxRow
+	outboxKeys           map[string]struct{}
+	embeddings           map[string]memEmbeddingRow
+	memories             map[string]memPayloadRow
+	wikiNodes            map[string]memPayloadRow
+	helpers              map[string]memHelperRow
+	recoveredDrafts      map[string]memRecoveredDraftRow
+	recoveredKeys        map[string]struct{}
+	roomDraftMeta        map[string]string
+	roomDraftMetaUpdated map[string]string
+	retractedMsgs        map[[2]string]struct{}
 }
 
 func newMemoryDB() *memoryDB {
 	return &memoryDB{
-		appliedVersions: map[int64]bool{},
-		nextOutbox:      1,
-		rooms:           map[string]memPayloadRow{},
-		messages:        map[string]memMessageRow{},
-		actors:          map[string]memPayloadRow{},
-		workItems:       map[string]memPayloadRow{},
-		routines:        map[string]memPayloadRow{},
-		rtPages:         map[[2]string]string{},
-		pocketNotes:     map[string]memPocketNoteRow{},
-		documents:       map[string]memPayloadRow{},
-		localModels:     map[string]string{},
-		outboxKeys:      map[string]struct{}{},
-		embeddings:      map[string]memEmbeddingRow{},
-		memories:        map[string]memPayloadRow{},
-		wikiNodes:       map[string]memPayloadRow{},
-		helpers:         map[string]memHelperRow{},
-		recoveredDrafts: map[string]memRecoveredDraftRow{},
-		recoveredKeys:   map[string]struct{}{},
-		roomDraftMeta:   map[string]string{},
+		appliedVersions:      map[int64]bool{},
+		nextOutbox:           1,
+		rooms:                map[string]memPayloadRow{},
+		messages:             map[string]memMessageRow{},
+		actors:               map[string]memPayloadRow{},
+		workItems:            map[string]memPayloadRow{},
+		routines:             map[string]memPayloadRow{},
+		rtPages:              map[[2]string]string{},
+		pocketNotes:          map[string]memPocketNoteRow{},
+		documents:            map[string]memPayloadRow{},
+		localModels:          map[string]string{},
+		outboxKeys:           map[string]struct{}{},
+		embeddings:           map[string]memEmbeddingRow{},
+		memories:             map[string]memPayloadRow{},
+		wikiNodes:            map[string]memPayloadRow{},
+		helpers:              map[string]memHelperRow{},
+		recoveredDrafts:      map[string]memRecoveredDraftRow{},
+		recoveredKeys:        map[string]struct{}{},
+		roomDraftMeta:        map[string]string{},
+		roomDraftMetaUpdated: map[string]string{},
+		retractedMsgs:        map[[2]string]struct{}{},
 	}
 }
 
@@ -153,28 +157,30 @@ func (m *memoryDB) Execute(ctx context.Context, rawSQL string, args ...any) erro
 }
 
 type memoryDBSnapshot struct {
-	maxVersion      int64
-	appliedVersions map[int64]bool
-	nextOutbox      int64
-	rooms           map[string]memPayloadRow
-	messages        map[string]memMessageRow
-	actors          map[string]memPayloadRow
-	workItems       map[string]memPayloadRow
-	routines        map[string]memPayloadRow
-	rtPages         map[[2]string]string
-	pocketNotes     map[string]memPocketNoteRow
-	documents       map[string]memPayloadRow
-	localModels     map[string]string
-	searchFTS       []memFTSRow
-	outbox          []memOutboxRow
-	outboxKeys      map[string]struct{}
-	embeddings      map[string]memEmbeddingRow
-	memories        map[string]memPayloadRow
-	wikiNodes       map[string]memPayloadRow
-	helpers         map[string]memHelperRow
-	recoveredDrafts map[string]memRecoveredDraftRow
-	recoveredKeys   map[string]struct{}
-	roomDraftMeta   map[string]string
+	maxVersion           int64
+	appliedVersions      map[int64]bool
+	nextOutbox           int64
+	rooms                map[string]memPayloadRow
+	messages             map[string]memMessageRow
+	actors               map[string]memPayloadRow
+	workItems            map[string]memPayloadRow
+	routines             map[string]memPayloadRow
+	rtPages              map[[2]string]string
+	pocketNotes          map[string]memPocketNoteRow
+	documents            map[string]memPayloadRow
+	localModels          map[string]string
+	searchFTS            []memFTSRow
+	outbox               []memOutboxRow
+	outboxKeys           map[string]struct{}
+	embeddings           map[string]memEmbeddingRow
+	memories             map[string]memPayloadRow
+	wikiNodes            map[string]memPayloadRow
+	helpers              map[string]memHelperRow
+	recoveredDrafts      map[string]memRecoveredDraftRow
+	recoveredKeys        map[string]struct{}
+	roomDraftMeta        map[string]string
+	roomDraftMetaUpdated map[string]string
+	retractedMsgs        map[[2]string]struct{}
 }
 
 func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
@@ -184,28 +190,30 @@ func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
 		embeddings[k] = v
 	}
 	return memoryDBSnapshot{
-		maxVersion:      m.maxVersion,
-		appliedVersions: maps.Clone(m.appliedVersions),
-		nextOutbox:      m.nextOutbox,
-		rooms:           maps.Clone(m.rooms),
-		messages:        maps.Clone(m.messages),
-		actors:          maps.Clone(m.actors),
-		workItems:       maps.Clone(m.workItems),
-		routines:        maps.Clone(m.routines),
-		rtPages:         maps.Clone(m.rtPages),
-		pocketNotes:     maps.Clone(m.pocketNotes),
-		documents:       maps.Clone(m.documents),
-		localModels:     maps.Clone(m.localModels),
-		searchFTS:       slices.Clone(m.searchFTS),
-		outbox:          slices.Clone(m.outbox),
-		outboxKeys:      maps.Clone(m.outboxKeys),
-		embeddings:      embeddings,
-		memories:        maps.Clone(m.memories),
-		wikiNodes:       maps.Clone(m.wikiNodes),
-		helpers:         maps.Clone(m.helpers),
-		recoveredDrafts: maps.Clone(m.recoveredDrafts),
-		recoveredKeys:   maps.Clone(m.recoveredKeys),
-		roomDraftMeta:   maps.Clone(m.roomDraftMeta),
+		maxVersion:           m.maxVersion,
+		appliedVersions:      maps.Clone(m.appliedVersions),
+		nextOutbox:           m.nextOutbox,
+		rooms:                maps.Clone(m.rooms),
+		messages:             maps.Clone(m.messages),
+		actors:               maps.Clone(m.actors),
+		workItems:            maps.Clone(m.workItems),
+		routines:             maps.Clone(m.routines),
+		rtPages:              maps.Clone(m.rtPages),
+		pocketNotes:          maps.Clone(m.pocketNotes),
+		documents:            maps.Clone(m.documents),
+		localModels:          maps.Clone(m.localModels),
+		searchFTS:            slices.Clone(m.searchFTS),
+		outbox:               slices.Clone(m.outbox),
+		outboxKeys:           maps.Clone(m.outboxKeys),
+		embeddings:           embeddings,
+		memories:             maps.Clone(m.memories),
+		wikiNodes:            maps.Clone(m.wikiNodes),
+		helpers:              maps.Clone(m.helpers),
+		recoveredDrafts:      maps.Clone(m.recoveredDrafts),
+		recoveredKeys:        maps.Clone(m.recoveredKeys),
+		roomDraftMeta:        maps.Clone(m.roomDraftMeta),
+		roomDraftMetaUpdated: maps.Clone(m.roomDraftMetaUpdated),
+		retractedMsgs:        maps.Clone(m.retractedMsgs),
 	}
 }
 
@@ -232,6 +240,8 @@ func (m *memoryDB) restoreLocked(s memoryDBSnapshot) {
 	m.recoveredDrafts = s.recoveredDrafts
 	m.recoveredKeys = s.recoveredKeys
 	m.roomDraftMeta = s.roomDraftMeta
+	m.roomDraftMetaUpdated = s.roomDraftMetaUpdated
+	m.retractedMsgs = s.retractedMsgs
 }
 
 func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
@@ -526,6 +536,16 @@ func (m *memoryDB) queryLocked(rawSQL string, args []any) (Rows, error) {
 		}
 		return Rows{Values: vals}, nil
 
+	case norm == "SELECT room_id, payload_json, updated_at FROM room_draft_meta":
+		vals := make([][]any, 0, len(m.roomDraftMeta))
+		for rid, payload := range m.roomDraftMeta {
+			vals = append(vals, []any{rid, payload, m.roomDraftMetaUpdated[rid]})
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT room_id, message_id FROM retracted_messages"):
+		return queryRetractedMessagesRows(m.retractedMsgs), nil
+
 	case strings.HasPrefix(norm, "SELECT COUNT(*) FROM "):
 		table := strings.TrimSpace(strings.TrimPrefix(norm, "SELECT COUNT(*) FROM "))
 		return Rows{Values: [][]any{{m.tableCountLocked(table)}}}, nil
@@ -577,6 +597,10 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 
 	case norm == "DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?":
 		delete(m.embeddings, "message\x00"+asString(args, 0))
+		return nil
+
+	case norm == "DELETE FROM entity_embeddings WHERE entity_type='room' AND entity_id = ?":
+		delete(m.embeddings, "room\x00"+asString(args, 0))
 		return nil
 
 	case strings.HasPrefix(norm, "INSERT INTO actors("):
@@ -828,11 +852,26 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		return nil
 
 	case strings.HasPrefix(norm, "INSERT INTO room_draft_meta("):
-		m.roomDraftMeta[asString(args, 0)] = asString(args, 1)
+		rid := asString(args, 0)
+		m.roomDraftMeta[rid] = asString(args, 1)
+		m.roomDraftMetaUpdated[rid] = asString(args, 2)
 		return nil
 
 	case norm == "DELETE FROM room_draft_meta WHERE room_id = ?":
-		delete(m.roomDraftMeta, asString(args, 0))
+		rid := asString(args, 0)
+		delete(m.roomDraftMeta, rid)
+		delete(m.roomDraftMetaUpdated, rid)
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO retracted_messages("):
+		m.retractedMsgs[[2]string{asString(args, 0), asString(args, 1)}] = struct{}{}
+		return nil
+
+	case strings.HasPrefix(norm, "DELETE FROM retracted_messages WHERE room_id = ? AND message_id IN ("):
+		rid := asString(args, 0)
+		for i := 1; i < len(args); i++ {
+			delete(m.retractedMsgs, [2]string{rid, asString(args, i)})
+		}
 		return nil
 
 	case strings.HasPrefix(norm, "DELETE FROM ") && !strings.Contains(norm, " WHERE "):
@@ -875,6 +914,8 @@ func (m *memoryDB) tableCountLocked(table string) int64 {
 		return int64(len(m.recoveredDrafts))
 	case "room_draft_meta":
 		return int64(len(m.roomDraftMeta))
+	case "retracted_messages":
+		return int64(len(m.retractedMsgs))
 	default:
 		return 0
 	}
@@ -898,6 +939,9 @@ func (m *memoryDB) clearTableLocked(table string) {
 		clear(m.pocketNotes)
 	case "room_draft_meta":
 		clear(m.roomDraftMeta)
+		clear(m.roomDraftMetaUpdated)
+	case "retracted_messages":
+		clear(m.retractedMsgs)
 	case "documents":
 		clear(m.documents)
 	case "local_models_snapshot":
@@ -1071,74 +1115,4 @@ func queryPayloadTable(tbl map[string]memPayloadRow, tenantID string) Rows {
 		vals[i] = []any{r.payload}
 	}
 	return Rows{Values: vals}
-}
-
-func normalizeSQL(raw string) string {
-	return strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
-}
-
-func extractQuotedAfter(s, prefix string) string {
-	idx := strings.Index(s, prefix)
-	if idx < 0 {
-		return ""
-	}
-	rest := s[idx+len(prefix):]
-	end := strings.IndexByte(rest, '\'')
-	if end < 0 {
-		return rest
-	}
-	return rest[:end]
-}
-
-func asString(args []any, i int) string {
-	if i >= len(args) || args[i] == nil {
-		return ""
-	}
-	if s, ok := args[i].(string); ok {
-		return s
-	}
-	return fmt.Sprint(args[i])
-}
-
-func optionalStringArg(args []any, i int) string {
-	if i >= len(args) {
-		return ""
-	}
-	return asString(args, i)
-}
-
-func asInt64(args []any, i int) int64 {
-	if i >= len(args) || args[i] == nil {
-		return 0
-	}
-	switch v := args[i].(type) {
-	case int64:
-		return v
-	case int:
-		return int64(v)
-	case int32:
-		return int64(v)
-	case float64:
-		return int64(v)
-	default:
-		return 0
-	}
-}
-
-func asFloat64(args []any, i int) float64 {
-	if i >= len(args) || args[i] == nil {
-		return 0
-	}
-	switch v := args[i].(type) {
-	case float64:
-		return v
-	case float32:
-		return float64(v)
-	case int64:
-		return float64(v)
-	case int:
-		return float64(v)
-	default:
-		return 0
-	}
 }

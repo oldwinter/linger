@@ -23,11 +23,26 @@ type HelperBackend interface {
 
 type messageOutboxPayload struct {
 	api.CreateMessageRequest
-	TenantID               string        `json:"tenant_id,omitempty"`
-	HelperID               string        `json:"helper_id,omitempty"`
-	DirectPeerID           string        `json:"direct_peer_id,omitempty"`
-	InlineQuotes           []InlineQuote `json:"inline_quotes,omitempty"`
-	TargetRevalidationCode string        `json:"target_revalidation_code,omitempty"`
+	TenantID                  string        `json:"tenant_id,omitempty"`
+	HelperID                  string        `json:"helper_id,omitempty"`
+	DirectPeerID              string        `json:"direct_peer_id,omitempty"`
+	InlineQuotes              []InlineQuote `json:"inline_quotes,omitempty"`
+	TargetRevalidationCode    string        `json:"target_revalidation_code,omitempty"`
+	StoreGeneratedClientMsgID bool          `json:"store_generated_client_msg_id,omitempty"`
+	AttemptedIdempotencyKey   string        `json:"attempted_idempotency_key,omitempty"`
+	AttemptedPayloadSHA256    string        `json:"attempted_payload_sha256,omitempty"`
+	CommittedOnServer         bool          `json:"committed_on_server,omitempty"`
+}
+
+// Notify triggers a UI repaint callback when child screen controllers mutate state.
+func (s *AppStore) Notify() {
+	s.notify()
+}
+
+func (s *AppStore) emitNavigate(tab int, path string) {
+	if s.onNavigate != nil {
+		s.onNavigate(tab, path)
+	}
 }
 
 func (s *AppStore) resetHelpersStateLocked() {
@@ -214,6 +229,14 @@ func (s *AppStore) QuarantineArchivedOutboxDraft(ctx context.Context, tenantID, 
 	s.quarantineDraft(ctx, s.SessionFor(ctx), tenantID, helperID, roomID, idempotencyKey, text, reasonCode)
 }
 func (s *AppStore) quarantineDraft(ctx context.Context, session OutboxSession, tenantID, helperID, roomID, idempotencyKey, text, reasonCode string) bool {
+	if !s.quarantineDraftNoNotify(ctx, session, tenantID, helperID, roomID, idempotencyKey, text, reasonCode) {
+		return false
+	}
+	s.notify()
+	return true
+}
+
+func (s *AppStore) quarantineDraftNoNotify(ctx context.Context, session OutboxSession, tenantID, helperID, roomID, idempotencyKey, text, reasonCode string) bool {
 	trimmedText := strings.TrimSpace(text)
 	if trimmedText == "" {
 		return false
@@ -274,7 +297,6 @@ func (s *AppStore) quarantineDraft(ctx context.Context, session OutboxSession, t
 			return false
 		}
 	}
-	s.notify()
 	return true
 }
 

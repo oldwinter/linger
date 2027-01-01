@@ -677,24 +677,29 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.preserveUnloadedHelperSlicesLocked(tenantID, agentsLoaded, workItemsLoaded, &agents, &allAgents, &workItems)
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
-	// Clone slices so post-unlock cache upserts cannot race with store mutations.
+	// Clone slices so post-unlock cache upserts cannot race with store mutations,
+	// and scrub room LatestMessage previews against tombstones so a withdrawn
+	// RAM tail is never reused in Snapshot().Rooms or SQLite rooms.
+	type discoveredRoomRetraction struct {
+		roomID string
+		msgID  string
+	}
+	var discoveredRetractions []discoveredRoomRetraction
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	for i := range s.rooms {
 		rm := &s.rooms[i]
 		if rm.LatestMessage == nil {
 			continue
 		}
-		tombstones := s.retractedMessages[rm.ID]
-		if isRetractedMessageKind(rm.LatestMessage.MessageKind) || tombstones[rm.LatestMessage.ID] {
-			if rm.LatestMessage.ID != "" {
-				s.recordRetractedIDLocked(rm.ID, rm.LatestMessage.ID)
+		if isRetractedMessageKind(rm.LatestMessage.MessageKind) {
+			if mid := strings.TrimSpace(rm.LatestMessage.ID); mid != "" {
+				s.recordRetractedIDLocked(rm.ID, mid)
+				discoveredRetractions = append(discoveredRetractions, discoveredRoomRetraction{roomID: rm.ID, msgID: mid})
 			}
-			msgs := s.roomMessages[rm.ID]
-			if len(msgs) > 0 {
-				rm.LatestMessage = latestMessageSummaryFrom(msgs[len(msgs)-1])
-			} else {
-				rm.LatestMessage = nil
-			}
+		}
+		tombstones := s.retractedSetForRoomLocked(rm.ID)
+		if isRetractedMessageKind(rm.LatestMessage.MessageKind) || tombstones[strings.TrimSpace(rm.LatestMessage.ID)] {
+			rm.LatestMessage = s.latestCleanRoomMessageSummaryLocked(rm.ID, tombstones)
 		}
 	}
 	if roomActivityLoaded {
@@ -763,6 +768,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 	}
 	for roomID, msgs := range scannedMsgs {
+		for _, m := range msgs {
+			if m.IsRetracted() {
+				if mid := strings.TrimSpace(m.ID); mid != "" {
+					discoveredRetractions = append(discoveredRetractions, discoveredRoomRetraction{roomID: roomID, msgID: mid})
+				}
+			}
+		}
 		// The legacy inbox scan can finish after a newer detail page.
 		if roomID != s.roomBodies.current {
 			s.roomMessages[roomID] = s.filterMessagesAgainstTombstonesLocked(roomID, msgs)
@@ -784,6 +796,29 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.transientError = ""
 	cs := s.cacheStore
 	s.mu.Unlock()
+
+	if len(discoveredRetractions) > 0 {
+		// Execute confirmed refresh retraction cleanup under store-scoped
+		// closeContext strictly BEFORE optional room cache/embedder work so
+		// caller cancellation inside the embedder can never strand withdrawn
+		// messages or drafts in RAM or SQLite.
+		scrubSess := session
+		if scrubSess.Cache == nil {
+			scrubSess.Cache = cs
+		}
+		scrubCtx := s.closeContext()
+		byRoom := make(map[string][]string, len(discoveredRetractions))
+		roomOrder := make([]string, 0, len(discoveredRetractions))
+		for _, dr := range discoveredRetractions {
+			if _, seen := byRoom[dr.roomID]; !seen {
+				roomOrder = append(roomOrder, dr.roomID)
+			}
+			byRoom[dr.roomID] = append(byRoom[dr.roomID], dr.msgID)
+		}
+		for _, rid := range roomOrder {
+			s.applyRetractionsForSession(scrubCtx, scrubSess, rid, byRoom[rid], false)
+		}
+	}
 
 	if tenantID != "" {
 		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
@@ -821,10 +856,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if localModels != nil {
 			_ = cs.SaveLocalModelsSnapshot(ctx, localModels.Computer.ComputerID, *localModels)
 		}
+		s.mu.RLock()
+		statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+		s.mu.RUnlock()
 		if st, err := cs.Stats(ctx); err == nil {
 			s.mu.Lock()
-			if s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq && s.outboxSessionLocked().Generation == session.Generation {
-				s.cacheStats = st
+			if s.connGen == connGen && s.client == client && myRefreshSeq >= s.appliedRefreshSeq && s.outboxSessionLocked().Generation == session.Generation {
+				s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 			}
 			s.mu.Unlock()
 		}

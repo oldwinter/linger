@@ -42,6 +42,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 			s.workspaceDraftMeta = make(map[string]map[string]RoomDraftMeta)
 		}
 		s.workspaceDraftMeta[s.workspaceScope] = cloneDraftMetaMap(s.roomDraftMeta)
+		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
 	}
 	s.workspaceScope = ""
 	s.recheckIdentity = false
@@ -63,7 +64,11 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.allHelperAgents = nil
 	s.pendingQuickAsks = 0
 	s.pendingHandoffs = 0
+	resetStatsTicket := s.cacheStatsTicketGen.Add(1)
 	s.cacheStats = cache.CacheStats{}
+	s.cacheStatsAppliedTicket = resetStatsTicket
+	s.quickAskCountAppliedTicket = resetStatsTicket
+	s.edgeHandoffCountAppliedTicket = resetStatsTicket
 	s.companionStatus = nil
 	s.identity = nil
 	s.tenants = nil
@@ -78,6 +83,11 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.computers = nil
 	s.computersLoaded = false
 	s.pausedTargetOutbox = nil
+	s.committedOutboxItems = nil
+	s.committedOutboxOrder = nil
+	s.exhaustedOutboxItems = nil
+	s.exhaustedOutboxOrder = nil
+	s.outboxMinAttempts = nil
 	s.localModels = nil
 	s.offlineViewingCache = false
 	s.actors = nil
@@ -98,6 +108,9 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.retractedTotal = 0
 	s.inferredRetractedSeq = map[string]map[string]int64{}
 	s.pendingCacheScrubs = map[string]map[string]bool{}
+	s.pendingCacheScrubConfirmed = nil
+	s.inFlightCacheScrubs = nil
+	s.inFlightCacheScrubConfirmed = nil
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}
@@ -293,6 +306,7 @@ func (s *AppStore) bindWorkspaceSession(
 	} else if s.identity == nil && me != nil {
 		s.advanceWorkspaceLocked()
 	}
+	s.restorePendingScrubsForScopeLocked(scope)
 	s.identity = me
 	if me != nil && seq >= s.observedIdentitySeq {
 		s.observedIdentitySeq = seq
@@ -442,14 +456,41 @@ func (s *AppStore) resumeWorkspace(ctx context.Context) {
 // BindWorkspace captures one immutable session for all stages of a bridge
 // action, including a fallback write after a failed request.
 type workspaceContextKey struct{}
+type workspaceParentCtxKey struct{}
+
+// workspaceSessionBoundCanceledError wraps context.Canceled so downstream
+// callers (such as net/http returning context.Cause) satisfy
+// errors.Is(err, context.Canceled) and keep the standard error text, while
+// sameOwnerCacheContext can distinguish session-lifetime cancel from caller cancel.
+type workspaceSessionBoundCanceledError struct{}
+
+func (workspaceSessionBoundCanceledError) Error() string { return context.Canceled.Error() }
+func (workspaceSessionBoundCanceledError) Unwrap() error { return context.Canceled }
+
+var errWorkspaceSessionBoundCanceled error = workspaceSessionBoundCanceledError{}
 
 func (v OutboxSession) Bind(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, workspaceContextKey{}, v))
-	if v.Lifetime == nil {
-		return ctx, cancel
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	stop := context.AfterFunc(v.Lifetime, cancel)
-	return ctx, func() { stop(); cancel() }
+	// Preserve the outermost non-Bind parent across nested Bind calls (e.g.
+	// CoreBridge Dispatch binding once and SendMessage binding again) so
+	// same-owner generation bumps never mask an uncanceled root caller.
+	if ctx.Value(workspaceParentCtxKey{}) == nil {
+		ctx = context.WithValue(ctx, workspaceParentCtxKey{}, ctx)
+	}
+	ctx = context.WithValue(ctx, workspaceContextKey{}, v)
+	boundCtx, cancel := context.WithCancelCause(ctx)
+	if v.Lifetime == nil {
+		return boundCtx, func() { cancel(nil) }
+	}
+	stop := context.AfterFunc(v.Lifetime, func() {
+		cancel(errWorkspaceSessionBoundCanceled)
+	})
+	return boundCtx, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 func (s *AppStore) SessionFor(ctx context.Context) OutboxSession {
@@ -537,6 +578,14 @@ func (s *AppStore) clearTransientErrorForSession(session OutboxSession) bool {
 }
 
 func (s *AppStore) setStatusMessageForSession(session OutboxSession, msg string) bool {
+	if !s.setStatusMessageNoNotifyForSession(session, msg) {
+		return false
+	}
+	s.notify()
+	return true
+}
+
+func (s *AppStore) setStatusMessageNoNotifyForSession(session OutboxSession, msg string) bool {
 	s.mu.Lock()
 	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
@@ -544,7 +593,6 @@ func (s *AppStore) setStatusMessageForSession(session OutboxSession, msg string)
 	}
 	s.statusMessage = strings.TrimSpace(msg)
 	s.mu.Unlock()
-	s.notify()
 	return true
 }
 
@@ -563,9 +611,16 @@ func (s *AppStore) CacheFor(ctx context.Context) *cache.Store { return s.Session
 // RefreshCacheStats publishes queue counts only for the visit that changed them.
 // Callers notify their own observers after the rest of the mutation is complete.
 func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession) {
-	if session.Cache == nil || s.SessionFor(ctx) != session {
+	if session.Cache == nil {
 		return
 	}
+	s.mu.RLock()
+	if sessionFor(ctx, s.outboxSessionLocked()) != session {
+		s.mu.RUnlock()
+		return
+	}
+	statsGuard := s.snapshotCacheStatsGuardLocked(session.Cache)
+	s.mu.RUnlock()
 	stats, err := session.Cache.Stats(ctx)
 	if err != nil {
 		return
@@ -573,7 +628,7 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sameWorkspaceSessionLocked(session) {
-		s.cacheStats = stats
+		s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
 	}
 }
 
@@ -604,14 +659,26 @@ func (s *AppStore) clearWorkspaceLocked() {
 // pending item. An authentication or phone revocation failure revokes replay
 // for the whole batch and clears workspace proof immediately.
 func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
+	accepted, needsNotify := s.acceptReplayResultNoNotify(session, err)
+	if needsNotify {
+		s.notify()
+	}
+	return accepted
+}
+
+func isReplayAuthFailure(err error) bool {
+	return errors.Is(err, api.ErrUnauthorized) || relaytransport.IsPhoneRevokedError(err)
+}
+
+func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) (accepted bool, needsNotify bool) {
 	s.mu.Lock()
 	if s.workspaceGen != session.Generation || s.connGen != session.connGen {
 		s.mu.Unlock()
-		return false
+		return false, false
 	}
-	if !errors.Is(err, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(err) {
+	if !isReplayAuthFailure(err) {
 		s.mu.Unlock()
-		return true
+		return true, false
 	}
 	s.invalidateRefreshLocked()
 	s.expireWorkspaceLocked()
@@ -626,11 +693,102 @@ func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 	if streamCancel != nil {
 		streamCancel()
 	}
-	s.notify()
-	return false
+	return false, true
 }
 
 func (s *AppStore) invalidateRefreshLocked() {
 	s.refreshSeq++
 	s.appliedRefreshSeq = s.refreshSeq
+}
+
+// IsBiometricLocked reports whether the app overlay is currently biometric-locked.
+func (s *AppStore) IsBiometricLocked() bool {
+	s.mu.RLock()
+	locked := s.biometricLocked
+	s.mu.RUnlock()
+	return locked
+}
+
+func (s *AppStore) setBiometricLockedLocked(locked bool) {
+	if s.biometricLocked == locked {
+		return
+	}
+	if locked && s.workspaceScope != "" {
+		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
+	}
+	s.biometricLocked = locked
+	if locked {
+		s.pauseRoomOrgLocked()
+		s.recheckIdentity = s.workspaceScope != ""
+		s.liveHandoff = nil
+		if s.pushMgr != nil {
+			s.pushMgr.ResetLiveActivityState()
+		}
+	} else if s.workspaceScope != "" {
+		s.restorePendingScrubsForScopeLocked(s.workspaceScope)
+	}
+	s.invalidateRefreshLocked()
+	s.advanceWorkspaceLocked()
+}
+
+// SetBiometricLocked locks or unlocks the app overlay.
+func (s *AppStore) SetBiometricLocked(locked bool) {
+	s.mu.Lock()
+	s.setBiometricLockedLocked(locked)
+	var (
+		unlockSession OutboxSession
+		unlockCache   *cache.Store
+	)
+	if !locked && s.workspaceScope != "" && s.cacheStore != nil {
+		unlockSession = s.outboxSessionLocked()
+		unlockCache = s.cacheStore
+	}
+	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
+	ctx := s.connSessionCtx
+	if resume && ctx != nil {
+		s.beginBackgroundDrainLocked()
+	}
+	var (
+		reconcileClient *api.Client
+		reconcileGen    uint64
+		reconcileEpoch  uint64
+		reconcileCtx    context.Context
+	)
+	if !locked && !s.suspended && s.client != nil &&
+		s.phase != PhaseExpired && s.relayPendingCode == "" &&
+		s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN {
+		reconcileClient = s.client
+		reconcileGen = s.connGen
+		reconcileEpoch = s.resumeEpoch
+		if s.connSessionCtx != nil {
+			reconcileCtx = s.connSessionCtx
+		} else {
+			reconcileCtx = context.Background()
+		}
+	}
+	s.mu.Unlock()
+	if !locked && unlockCache != nil {
+		_, _ = s.reconcilePendingCacheScrubsOnMount(s.closeContext(), unlockSession, unlockCache)
+	}
+	if reconcileClient != nil && reconcileCtx.Err() == nil {
+		s.publishUpgradedRoute(
+			reconcileGen,
+			reconcileEpoch,
+			reconcileClient,
+			reconcileCtx,
+			reconcileCtx,
+			func() bool {
+				return reconcileCtx.Err() == nil &&
+					!s.suspendedAtomic.Load() &&
+					s.resumeEpochAtomic.Load() == reconcileEpoch
+			},
+		)
+	}
+	if resume && ctx != nil {
+		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
+			s.resumeWorkspace(ctx)
+		})
+	}
+	s.notify()
 }

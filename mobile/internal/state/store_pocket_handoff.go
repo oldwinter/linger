@@ -376,14 +376,28 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 		QueuedAt:     time.Now().UTC(),
 	}
 	cs := session.Cache
+	var (
+		curSession OutboxSession
+		sameOwner  bool
+	)
 	if cs != nil {
 		if session.TenantID == "" {
 			return 0, errors.New("state: quick-ask tenant unavailable")
 		}
-		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindQuickAsk, session.TenantID, pl); err != nil {
+		dbCtx, cancelDB, ctxErr := s.sameOwnerCacheContext(ctx, session, cs)
+		if ctxErr != nil {
+			return 0, ctxErr
+		}
+		defer cancelDB()
+		if err := cs.EnqueueOutbox(dbCtx, ikey, OutboxKindQuickAsk, session.TenantID, pl); err != nil {
 			return 0, err
 		}
-		s.refreshQuickAskCount(ctx)
+		s.mu.RLock()
+		curSession, sameOwner = s.sameOfflineWorkspaceLocked(session, cs)
+		s.mu.RUnlock()
+		if sameOwner {
+			s.refreshQuickAskCount(dbCtx)
+		}
 	} else {
 		s.mu.Lock()
 		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
@@ -404,6 +418,9 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 	total := s.pendingQuickAsks + len(s.memQuickAsks)
 	s.mu.RUnlock()
 	s.notify()
+	if cs != nil && sameOwner && (!session.Online || !session.Verified || curSession.Generation != session.Generation) {
+		s.scheduleLateOutboxDrainIfRecovered(cs, curSession.Scope, curSession.TenantID)
+	}
 	return total, nil
 }
 
@@ -566,23 +583,23 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
-	cs := s.CacheFor(ctx)
+	s.mu.RLock()
+	cs := sessionFor(ctx, s.outboxSessionLocked()).Cache
 	if cs == nil {
+		s.mu.RUnlock()
 		return
 	}
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
 	items, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 	if err != nil {
 		return
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	if s.cacheStore != cs {
-		s.mu.Unlock()
-		return
-	}
-	s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
+	s.applyQuickAskCountIfCurrentLocked(statsGuard, countQuickAsks(items, s.tenantID))
 	if stErr == nil {
-		s.cacheStats = st
+		s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 	}
 	s.mu.Unlock()
 }

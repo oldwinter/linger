@@ -91,11 +91,12 @@ func (s *AppStore) ReindexCacheEmbeddings(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	s.mu.RLock()
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
 	if st, sErr := cs.Stats(ctx); sErr == nil {
 		s.mu.Lock()
-		if s.cacheStore == cs {
-			s.cacheStats = st
-		}
+		s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 		s.mu.Unlock()
 	}
 	s.notify()
@@ -284,14 +285,28 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 	ikey := fmt.Sprintf("handoff_%d", time.Now().UnixNano())
 
 	cs := session.Cache
+	var (
+		curSession OutboxSession
+		sameOwner  bool
+	)
 	if cs != nil {
 		if session.TenantID == "" {
 			return false, errors.New("state: handoff tenant unavailable")
 		}
-		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindEdgeHandoff, session.TenantID, pl); err != nil {
+		dbCtx, cancelDB, ctxErr := s.sameOwnerCacheContext(ctx, session, cs)
+		if ctxErr != nil {
+			return false, ctxErr
+		}
+		defer cancelDB()
+		if err := cs.EnqueueOutbox(dbCtx, ikey, OutboxKindEdgeHandoff, session.TenantID, pl); err != nil {
 			return false, err
 		}
-		s.refreshEdgeHandoffCount(ctx)
+		s.mu.RLock()
+		curSession, sameOwner = s.sameOfflineWorkspaceLocked(session, cs)
+		s.mu.RUnlock()
+		if sameOwner {
+			s.refreshEdgeHandoffCount(dbCtx)
+		}
 	} else {
 		s.mu.Lock()
 		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
@@ -311,6 +326,8 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 		if drainErr == nil && sent > 0 {
 			return true, nil
 		}
+	} else if cs != nil && sameOwner {
+		s.scheduleLateOutboxDrainIfRecovered(cs, curSession.Scope, curSession.TenantID)
 	}
 	return false, nil
 }
@@ -438,23 +455,23 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
-	cs := s.CacheFor(ctx)
+	s.mu.RLock()
+	cs := sessionFor(ctx, s.outboxSessionLocked()).Cache
 	if cs == nil {
+		s.mu.RUnlock()
 		return
 	}
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
 	items, err := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	if err != nil {
 		return
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	if s.cacheStore != cs {
-		s.mu.Unlock()
-		return
-	}
-	s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
+	s.applyEdgeHandoffCountIfCurrentLocked(statsGuard, countEdgeHandoffs(items, s.tenantID))
 	if stErr == nil {
-		s.cacheStats = st
+		s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 	}
 	s.mu.Unlock()
 }

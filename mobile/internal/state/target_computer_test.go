@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -653,5 +656,449 @@ func TestDrainMessageOutboxClearsPausedMarkerOnlyAfterAckOutboxSucceeds(t *testi
 	}
 	if st.HasPausedTargetOutboxItem(pausedID) || st.PausedTargetOutboxCount() != 0 {
 		t.Fatalf("expected pausedTargetOutbox cleared after AckOutbox succeeded (has=%v count=%d)", st.HasPausedTargetOutboxItem(pausedID), st.PausedTargetOutboxCount())
+	}
+}
+
+func TestApplyRealtimeStateInitialConnectedDoesNotSpawnRedundantOutboxDrain(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	const postEndpoint = "POST /v0/rooms/room_general/messages"
+	postsBefore := countEndpointHits(srv, postEndpoint)
+
+	// Queue one offline message while preserving the active verified connection.
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessage(ctx, "room_general", "Should not drain on initial StateConnected", nil, nil); err != nil {
+		t.Fatalf("offline SendMessage: %v", err)
+	}
+
+	// Simulate the delayed initial StateConnected transition after connectHost
+	// already set PhaseConnected and ran its own tracked initial outbox drain.
+	st.mu.Lock()
+	st.online = true
+	st.phase = PhaseConnected
+	st.recheckIdentity = false
+	st.streamSeen = false
+	st.sseState = realtime.StateConnecting
+	gen := st.connGen
+	st.mu.Unlock()
+
+	if !st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil) {
+		t.Fatal("expected initial StateConnected transition to report changed=true")
+	}
+	if err := st.WaitBackgroundDrains(ctx); err != nil {
+		t.Fatalf("WaitBackgroundDrains after initial StateConnected: %v", err)
+	}
+	if got := countEndpointHits(srv, postEndpoint) - postsBefore; got != 0 {
+		t.Fatalf("initial StateConnected spawned redundant outbox drain: got %d POSTs, want 0", got)
+	}
+	items, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected queued item untouched after initial StateConnected, got len=%d err=%v", len(items), err)
+	}
+
+	// Duplicate StateConnected must also not spawn any background outbox drain.
+	if st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil) {
+		t.Fatal("expected duplicate StateConnected to report changed=false")
+	}
+	if err := st.WaitBackgroundDrains(ctx); err != nil {
+		t.Fatalf("WaitBackgroundDrains after duplicate StateConnected: %v", err)
+	}
+	if got := countEndpointHits(srv, postEndpoint) - postsBefore; got != 0 {
+		t.Fatalf("duplicate StateConnected spawned redundant outbox drain: got %d POSTs, want 0", got)
+	}
+
+	// Real reconnect after a stream drop MUST still trigger refresh and drain.
+	if !st.applyRealtimeState(ctx, gen, realtime.StateReconnecting, errors.New("stream drop")) {
+		t.Fatal("expected StateReconnecting transition to report changed=true")
+	}
+	if !st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil) {
+		t.Fatal("expected reconnect StateConnected transition to report changed=true")
+	}
+	if err := st.WaitBackgroundDrains(ctx); err != nil {
+		t.Fatalf("WaitBackgroundDrains after reconnect: %v", err)
+	}
+	if got := countEndpointHits(srv, postEndpoint) - postsBefore; got != 1 {
+		t.Fatalf("expected real SSE reconnect to drain queued message once, got %d POSTs", got)
+	}
+	afterItems, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(afterItems) != 0 {
+		t.Fatalf("expected outbox empty after reconnect drain, got len=%d err=%v", len(afterItems), err)
+	}
+}
+
+type scrubBarrierStateDB struct {
+	cache.DB
+	armScrub                 atomic.Bool
+	inScrub                  atomic.Bool
+	outboxReadDuringScrub    atomic.Bool
+	outboxDeletedDuringScrub atomic.Bool
+	scrubEntered             chan struct{}
+	releaseScrub             chan struct{}
+	scrubOnce                sync.Once
+}
+
+func (b *scrubBarrierStateDB) Query(ctx context.Context, sql string, args ...any) (cache.Rows, error) {
+	if strings.Contains(sql, "FROM outbox_queue ORDER BY id ASC") && b.armScrub.CompareAndSwap(true, false) {
+		b.inScrub.Store(true)
+		defer b.inScrub.Store(false)
+		b.scrubOnce.Do(func() { close(b.scrubEntered) })
+		select {
+		case <-b.releaseScrub:
+		case <-ctx.Done():
+			return cache.Rows{}, ctx.Err()
+		}
+	}
+	if strings.Contains(sql, "FROM outbox_queue WHERE kind = ?") && b.inScrub.Load() {
+		b.outboxReadDuringScrub.Store(true)
+	}
+	return b.DB.Query(ctx, sql, args...)
+}
+
+func (b *scrubBarrierStateDB) Execute(ctx context.Context, sql string, args ...any) error {
+	if strings.Contains(sql, "DELETE FROM outbox_queue") && b.inScrub.Load() {
+		b.outboxDeletedDuringScrub.Store(true)
+	}
+	return b.DB.Execute(ctx, sql, args...)
+}
+
+func TestRetractionScrubSerializesWithConcurrentOutboxDrainDrop(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID:         "msg_1",
+				TenantID:   "ten_1",
+				RoomID:     "room_general",
+				RawMessage: "Let us verify the build pipeline.",
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	scrubEntered := make(chan struct{})
+	releaseScrub := make(chan struct{})
+	freeScrub := sync.OnceFunc(func() { close(releaseScrub) })
+	t.Cleanup(freeScrub)
+
+	var wrappedDB atomic.Pointer[scrubBarrierStateDB]
+	baseOpener := cache.NewFastTestOpener()
+	opener := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+		db, err := baseOpener(oCtx, path, busyTimeout)
+		if err != nil {
+			return nil, err
+		}
+		w := &scrubBarrierStateDB{
+			DB:           db,
+			scrubEntered: scrubEntered,
+			releaseScrub: releaseScrub,
+		}
+		wrappedDB.Store(w)
+		return w, nil
+	}
+
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dir, CacheOpener: opener})
+	t.Cleanup(st.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	quote := InlineQuote{
+		MessageID:  "msg_1",
+		Text:       "> Alice:\n> Let us verify the build pipeline.",
+		SourceText: "> Alice:\n> Let us verify the build pipeline.",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", quote.Text, nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+		InlineQuotes:     []InlineQuote{quote},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+	if sent, drainErr := st.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected initial target pause, got sent=%d err=%v", sent, drainErr)
+	}
+
+	// Start applyRetractionsForSession and pause inside Phase 1's outboxMu.Lock()
+	// scrub (ListOutbox) after tombstones are recorded and before AckOutbox runs.
+	dbWrapper := wrappedDB.Load()
+	if dbWrapper == nil {
+		t.Fatal("expected wrapped DB")
+	}
+	drainAtOutboxMu := make(chan struct{})
+	var drainAtOnce sync.Once
+	st.mu.Lock()
+	st.testBeforeDrainOutboxMuLock = func() {
+		drainAtOnce.Do(func() { close(drainAtOutboxMu) })
+	}
+	st.mu.Unlock()
+	t.Cleanup(func() {
+		st.mu.Lock()
+		st.testBeforeDrainOutboxMuLock = nil
+		st.mu.Unlock()
+	})
+
+	dbWrapper.armScrub.Store(true)
+	evCh := make(chan RetractedMessageEvent, 1)
+	go func() {
+		evCh <- st.applyRetractionsForSession(ctx, st.OutboxSession(), "room_general", []string{quote.MessageID}, false)
+	}()
+	select {
+	case <-scrubEntered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for retraction outbox scrub barrier")
+	}
+
+	// Launch a concurrent DrainMessageOutbox while applyRetractionsForSession holds outboxMu.Lock().
+	// Wait on the explicit rendezvous channel and then positively observe the
+	// drain goroutine parked inside sync.(*RWMutex).RLock from drainMessageOutboxItems
+	// before releasing the retraction scrub (zero timing guesses).
+	drainErrCh := make(chan error, 1)
+	go func() {
+		_, err := st.DrainMessageOutbox(ctx)
+		drainErrCh <- err
+	}()
+	select {
+	case <-drainAtOutboxMu:
+	case dErr := <-drainErrCh:
+		freeScrub()
+		<-evCh
+		t.Fatalf("DrainMessageOutbox finished before reaching outboxMu barrier (err=%v)", dErr)
+	case <-ctx.Done():
+		freeScrub()
+		<-evCh
+		t.Fatal("timed out waiting for DrainMessageOutbox to reach outboxMu boundary")
+	}
+	waitGoroutineBlockedIn(t, ctx, "drainMessageOutboxItems", "RWMutex).RLock", drainErrCh, func() {
+		freeScrub()
+		<-evCh
+	})
+	if dbWrapper.outboxReadDuringScrub.Load() || dbWrapper.outboxDeletedDuringScrub.Load() {
+		freeScrub()
+		<-evCh
+		<-drainErrCh
+		t.Fatalf("DrainMessageOutbox accessed outbox_queue before scrub release (read=%v delete=%v)",
+			dbWrapper.outboxReadDuringScrub.Load(), dbWrapper.outboxDeletedDuringScrub.Load())
+	}
+
+	freeScrub()
+	ev := <-evCh
+	drainErr := <-drainErrCh
+
+	if dbWrapper.outboxReadDuringScrub.Load() || dbWrapper.outboxDeletedDuringScrub.Load() {
+		t.Fatalf("DrainMessageOutbox accessed outbox_queue while retraction held outboxMu (read=%v delete=%v)",
+			dbWrapper.outboxReadDuringScrub.Load(), dbWrapper.outboxDeletedDuringScrub.Load())
+	}
+	if ev.OutboxDroppedCount != 1 {
+		t.Fatalf("expected OutboxDroppedCount=1, got %+v", ev)
+	}
+	if drainErr != nil {
+		t.Fatalf("expected concurrent drain after retraction scrub to see empty outbox (nil), got %v", drainErr)
+	}
+	afterItems, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(afterItems) != 0 {
+		t.Fatalf("expected 0 SQLite outbox rows, got len=%d err=%v", len(afterItems), err)
+	}
+	if st.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("expected 0 pausedTargetOutbox markers, got %d", st.PausedTargetOutboxCount())
+	}
+}
+
+// waitGoroutineBlockedIn positively proves a goroutine reached and parked on a
+// contended lock frame (e.g. RWMutex.RLock called by drainMessageOutboxItems)
+// without any sleep or wall-clock assumption.
+func waitGoroutineBlockedIn(
+	t *testing.T,
+	ctx context.Context,
+	callerSubstr, lockSubstr string,
+	earlyDone <-chan error,
+	onAbort func(),
+) {
+	t.Helper()
+	buf := make([]byte, 256*1024)
+	for {
+		select {
+		case err := <-earlyDone:
+			if onAbort != nil {
+				onAbort()
+			}
+			t.Fatalf("goroutine bypassed expected lock %q in %q and exited early (err=%v)", lockSubstr, callerSubstr, err)
+		case <-ctx.Done():
+			if onAbort != nil {
+				onAbort()
+			}
+			t.Fatalf("timed out waiting for goroutine to block in %q on %q", callerSubstr, lockSubstr)
+		default:
+		}
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, len(buf)*2)
+			continue
+		}
+		for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+			header, _, _ := strings.Cut(block, "\n")
+			if (strings.Contains(header, "[sync.") || strings.Contains(header, "[semacquire")) &&
+				strings.Contains(block, callerSubstr) && strings.Contains(block, lockSubstr) {
+				return
+			}
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestPauseTargetComputerOutboxDoesNotLeakMarkerOrResurrectDraftAfterConcurrentRetraction(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	var gateRoster atomic.Bool
+	rosterEntered := make(chan struct{})
+	releaseRoster := make(chan struct{})
+	freeRoster := sync.OnceFunc(func() { close(releaseRoster) })
+	t.Cleanup(freeRoster)
+	var rosterOnce sync.Once
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID:         "msg_1",
+				TenantID:   "ten_1",
+				RoomID:     "room_general",
+				RawMessage: "SECRET_TARGET_QUOTE",
+			})
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/local-computers") && gateRoster.Load() {
+			rosterOnce.Do(func() { close(rosterEntered) })
+			select {
+			case <-releaseRoster:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dir})
+	t.Cleanup(st.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	quote := InlineQuote{
+		MessageID:  "msg_1",
+		Text:       "> Alice:\n> SECRET_TARGET_QUOTE",
+		SourceText: "> Alice:\n> SECRET_TARGET_QUOTE",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", quote.Text, nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+		InlineQuotes:     []InlineQuote{quote},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+	st.SetDraftFor(ctx, "room_general", "")
+
+	// Server marks computer offline while local cached roster is still online, so
+	// DrainMessageOutbox proceeds to ListLocalComputers before pausing.
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+	gateRoster.Store(true)
+
+	drainErrCh := make(chan error, 1)
+	go func() {
+		_, err := st.DrainMessageOutbox(ctx)
+		drainErrCh <- err
+	}()
+	select {
+	case <-rosterEntered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for ListLocalComputers preflight")
+	}
+
+	// Retract msg_1 while ListLocalComputers is in flight; outbox row is dropped.
+	ev := st.RetractRoomMessage(ctx, "room_general", quote.MessageID)
+	if ev.OutboxDroppedCount != 1 {
+		t.Fatalf("expected OutboxDroppedCount=1, got %+v", ev)
+	}
+
+	// Release ListLocalComputers -> offline computer triggers pauseTargetComputerOutboxItem.
+	freeRoster()
+	drainErr := <-drainErrCh
+	if !errors.Is(drainErr, cache.ErrPermanentOutboxFailure) || !strings.Contains(drainErr.Error(), ErrQuotedMessageWithdrawn.Error()) {
+		t.Fatalf("expected permanent ErrQuotedMessageWithdrawn instead of pausing deleted row, got %v", drainErr)
+	}
+	if st.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("leaked phantom pausedTargetOutbox marker for deleted row: count=%d", st.PausedTargetOutboxCount())
+	}
+	if got := st.GetDraft("room_general"); got != "" {
+		t.Fatalf("resurrected withdrawn quote into room draft: %q", got)
+	}
+	if meta := st.GetDraftMeta("room_general"); meta.TargetComputerID != "" || meta.ReplyToID != "" || len(meta.InlineQuotes) != 0 {
+		t.Fatalf("resurrected withdrawn draft meta: %+v", meta)
+	}
+	if rows, err := st.cacheStore.ListOutboxByKind(ctx, "message.create"); err != nil || len(rows) != 0 {
+		t.Fatalf("expected 0 SQLite outbox rows, got len=%d err=%v", len(rows), err)
+	}
+	if drafts, err := st.cacheStore.ListRoomDraftMeta(ctx); err != nil || drafts["room_general"] != "" {
+		t.Fatalf("resurrected withdrawn draft in SQLite room_draft_meta: %+v err=%v", drafts, err)
 	}
 }

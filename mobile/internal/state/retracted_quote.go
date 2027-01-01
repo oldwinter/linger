@@ -674,6 +674,11 @@ func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string)
 		if rid == "" {
 			continue
 		}
+		// Never resurrect a draft cleared or edited concurrently (e.g. via
+		// ClearDraftIfSeq or SetDraftWithMetaFor) before hydration acquires s.mu.
+		if s.roomDraftSeq[rid] > 0 {
+			continue
+		}
 		if _, hasText := s.roomDrafts[rid]; hasText {
 			continue
 		}
@@ -690,7 +695,7 @@ func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string)
 			TargetComputerID: strings.TrimSpace(rec.TargetComputerID),
 		}
 		text := rec.Text
-		if tombstones := s.retractedSetForRoomLocked(rid); len(tombstones) > 0 {
+		if tombstones := s.draftScrubSetForRoomLocked(rid); len(tombstones) > 0 {
 			text, meta, _, _ = CleanDraftForRetracted(text, meta, tombstones)
 		}
 		if text != "" {
@@ -838,19 +843,7 @@ func (s *AppStore) PendingCacheScrubCount() int {
 // RetryPendingCacheScrubs retries any queued SQLite scrubs that previously
 // failed due to transient cache/lock errors.
 func (s *AppStore) RetryPendingCacheScrubs(ctx context.Context) error {
-	s.mu.RLock()
-	session := sessionFor(ctx, s.outboxSessionLocked())
-	cs := session.Cache
-	if cs == nil {
-		cs = s.cacheStore
-	}
-	s.mu.RUnlock()
-	if cs == nil {
-		return nil
-	}
-	s.cacheWriteMu.Lock()
-	defer s.cacheWriteMu.Unlock()
-	return s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+	return s.retryPendingCacheScrubs(ctx)
 }
 
 // recordRetractedIDLocked inserts (roomID, messageID) into the confirmed
@@ -945,28 +938,4 @@ func (s *AppStore) recordInferredRetractedIDLocked(roomID, messageID string, sna
 			delete(s.inferredRetractedSeq[roomID], oldestID)
 		}
 	}
-}
-
-func (s *AppStore) retractedSetForRoomLocked(roomID string) map[string]bool {
-	confirmed := s.retractedMessages[roomID]
-	inferred := s.inferredRetractedSeq[roomID]
-	if len(confirmed) == 0 && len(inferred) == 0 {
-		return nil
-	}
-	out := make(map[string]bool, len(confirmed)+len(inferred))
-	for id, v := range confirmed {
-		if v {
-			out[id] = true
-		}
-	}
-	for id := range inferred {
-		out[id] = true
-	}
-	return out
-}
-
-func (s *AppStore) retractedSetForRoom(roomID string) map[string]bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.retractedSetForRoomLocked(roomID)
 }

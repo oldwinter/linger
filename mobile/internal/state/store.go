@@ -178,11 +178,13 @@ type AppStore struct {
 	platformFields
 
 	mu sync.RWMutex
-	// cacheWriteMu serializes SQLite cache writes (RLock) against retraction
-	// scrubs (exclusive Lock) so concurrent UpsertRooms/UpsertMessages never
-	// block each other while stale writers can never resurrect withdrawn data.
-	// Lock ordering invariant: ALWAYS acquire cacheWriteMu BEFORE s.mu.
-	cacheWriteMu                sync.RWMutex
+	// Strict acyclic lock hierarchy:
+	//   messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu -> edgeStreamMu
+	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
+	cacheWriteMu sync.RWMutex
+	outboxMu     sync.RWMutex
+	retractedEmitState
+	outboxRuntimeState
 	sessionTheme                *config.ThemePreference
 	sessionLang                 *config.LanguagePreference
 	connGen                     uint64
@@ -234,6 +236,7 @@ type AppStore struct {
 	testBeforeCacheUpsert       func(roomID string)
 	testBeforeOnlineMessagePost func(roomID string)
 	testUpdateOutboxPayloadHook func(ctx context.Context, cs *cache.Store, id int64, payload any) error
+	outboxRetractionTestHooks
 	roomCatchupRetryBaseDelay   time.Duration
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
@@ -298,6 +301,8 @@ type AppStore struct {
 	computers             []api.LocalComputer
 	computersLoaded       bool
 	pausedTargetOutbox    map[int64]pausedOutboxMarker
+	committedOutboxItems  map[int64]struct{}
+	committedOutboxOrder  []int64
 	localModels           *api.LocalModelsView
 	cacheStats            cache.CacheStats
 	offlineViewingCache   bool
@@ -879,7 +884,10 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 	if err := cs.Clear(ctx); err != nil {
 		return err
 	}
-	st, _ := cs.Stats(ctx)
+	s.mu.RLock()
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
+	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
 	if s.cacheStore == cs && s.routineSession == session {
 		if session != nil {
@@ -887,16 +895,13 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 			session.retry = nil
 		}
 		s.routines = nil
-		s.cacheStats = st
+		if stErr == nil {
+			s.applyCacheStatsIfCurrentLocked(statsGuard, st)
+		}
 	}
 	s.mu.Unlock()
 	s.notify()
 	return nil
-}
-
-// Notify triggers a UI repaint callback when child screen controllers mutate state.
-func (s *AppStore) Notify() {
-	s.notify()
 }
 
 // SetActiveTab switches the active bottom tab.
@@ -990,82 +995,6 @@ func (s *AppStore) ConsumePendingPairURI() string {
 	s.pendingPairURI = ""
 	s.mu.Unlock()
 	return u
-}
-
-// IsBiometricLocked reports whether the app overlay is currently biometric-locked.
-func (s *AppStore) IsBiometricLocked() bool {
-	s.mu.RLock()
-	locked := s.biometricLocked
-	s.mu.RUnlock()
-	return locked
-}
-
-func (s *AppStore) setBiometricLockedLocked(locked bool) {
-	if s.biometricLocked == locked {
-		return
-	}
-	s.biometricLocked = locked
-	if locked {
-		s.pauseRoomOrgLocked()
-		s.recheckIdentity = s.workspaceScope != ""
-		s.liveHandoff = nil
-		if s.pushMgr != nil {
-			s.pushMgr.ResetLiveActivityState()
-		}
-	}
-	s.invalidateRefreshLocked()
-	s.advanceWorkspaceLocked()
-}
-
-// SetBiometricLocked locks or unlocks the app overlay.
-func (s *AppStore) SetBiometricLocked(locked bool) {
-	s.mu.Lock()
-	s.setBiometricLockedLocked(locked)
-	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
-	ctx := s.connSessionCtx
-	if resume && ctx != nil {
-		s.beginBackgroundDrainLocked()
-	}
-	var (
-		reconcileClient *api.Client
-		reconcileGen    uint64
-		reconcileEpoch  uint64
-		reconcileCtx    context.Context
-	)
-	if !locked && !s.suspended && s.client != nil &&
-		s.phase != PhaseExpired && s.relayPendingCode == "" &&
-		s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN {
-		reconcileClient = s.client
-		reconcileGen = s.connGen
-		reconcileEpoch = s.resumeEpoch
-		if s.connSessionCtx != nil {
-			reconcileCtx = s.connSessionCtx
-		} else {
-			reconcileCtx = context.Background()
-		}
-	}
-	s.mu.Unlock()
-	if reconcileClient != nil && reconcileCtx.Err() == nil {
-		s.publishUpgradedRoute(
-			reconcileGen,
-			reconcileEpoch,
-			reconcileClient,
-			reconcileCtx,
-			reconcileCtx,
-			func() bool {
-				return reconcileCtx.Err() == nil &&
-					!s.suspendedAtomic.Load() &&
-					s.resumeEpochAtomic.Load() == reconcileEpoch
-			},
-		)
-	}
-	if resume && ctx != nil {
-		s.bgWG.Go(func() {
-			defer s.endBackgroundDrain()
-			s.resumeWorkspace(ctx)
-		})
-	}
-	s.notify()
 }
 
 // UpdatePreferences persists new AppPreferences and fires theme/language callbacks when changed.
@@ -2344,31 +2273,18 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.phase != prevPhase ||
 		s.offlineViewingCache != prevOffline ||
 		s.transientError != prevErr
-	if st == realtime.StateConnected {
+	if st == realtime.StateConnected && needHydrate {
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
-	if st == realtime.StateConnected {
-		if needHydrate {
-			s.scheduleCoalescedRefresh(ctx, gen)
-			s.endBackgroundDrain()
-		} else {
-			s.bgWG.Go(func() {
-				defer s.endBackgroundDrain()
-				s.drainOutboxes(ctx)
-			})
-		}
+	if st == realtime.StateConnected && needHydrate {
+		s.scheduleCoalescedRefresh(ctx, gen)
+		s.endBackgroundDrain()
 	}
 	if changed {
 		s.notify()
 	}
 	return changed
-}
-
-func (s *AppStore) emitNavigate(tab int, path string) {
-	if s.onNavigate != nil {
-		s.onNavigate(tab, path)
-	}
 }
 
 func (s *AppStore) notifyHTTPClientReady(client *http.Client) {
@@ -2394,6 +2310,13 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	ctx, release := session.Bind(ctx)
 	defer release()
+	s.mu.RLock()
+	beforeReconcile := s.testBeforeHydrateReconcile
+	s.mu.RUnlock()
+	if beforeReconcile != nil {
+		beforeReconcile()
+	}
+	_, _ = s.reconcilePendingCacheScrubsOnMount(ctx, session, cs)
 	rooms, _ := cs.ListRooms(ctx, tenantID)
 	wis, _ := cs.ListWorkItems(ctx, tenantID)
 	docs, _ := cs.ListDocuments(ctx, tenantID)
@@ -2413,19 +2336,28 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		cachedHelpers, _ = cs.ListHelpers(ctx, tenantID)
 		recoveredDrafts, _ = cs.ListRecoveredDrafts(ctx, tenantID)
 	}
-	stats, _ := cs.Stats(ctx)
+	s.mu.RLock()
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
+	stats, statsErr := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
+
+	// Hold cacheWriteMu.RLock across SQLite draft read + RAM publish so a
+	// concurrent retraction recovery scrub under cacheWriteMu.Lock can never be
+	// overwritten by a stale pre-scrub SQLite draft snapshot.
+	s.cacheWriteMu.RLock()
 	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
 
 	s.mu.Lock()
 	if s.cacheStore != cs || s.workspaceGen != session.Generation || s.biometricLocked || ctx.Err() != nil {
 		s.mu.Unlock()
+		s.cacheWriteMu.RUnlock()
 		return
 	}
 	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
 	if len(rooms) > 0 && len(s.rooms) == 0 {
-		s.rooms = rooms
+		s.rooms = s.scrubRoomsForCacheLocked(rooms)
 	}
 	if len(wis) > 0 && len(s.workItems) == 0 {
 		s.workItems = wis
@@ -2443,9 +2375,12 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		s.helpers = cachedHelpers
 		s.attachRecoveredDraftsLocked()
 	}
-	s.cacheStats = stats
-	s.pendingHandoffs = countEdgeHandoffs(handoffs, tenantID)
-	s.pendingQuickAsks = countQuickAsks(quickAsks, tenantID)
+	if statsErr == nil {
+		s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
+	}
+	s.applyEdgeHandoffCountIfCurrentLocked(statsGuard, countEdgeHandoffs(handoffs, tenantID))
+	s.applyQuickAskCountIfCurrentLocked(statsGuard, countQuickAsks(quickAsks, tenantID))
 	s.mu.Unlock()
+	s.cacheWriteMu.RUnlock()
 	s.notify()
 }
