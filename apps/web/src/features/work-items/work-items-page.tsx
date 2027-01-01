@@ -4,11 +4,8 @@ import {
   ArrowRight01Icon,
   Cancel01Icon,
   CheckListIcon,
-  FactoryIcon,
   FilterHorizontalIcon,
   Flag01Icon,
-  KanbanIcon,
-  ListViewIcon,
   PlusSignIcon,
   Search01Icon,
   SidebarLeftIcon,
@@ -163,6 +160,7 @@ import {
   type WorkItemDashboardScope,
   type WorkItemViewMode,
 } from "./work-item-view-mode";
+import { WorkItemViewSwitcher } from "./work-item-view-switcher";
 import { useWorkItemSelection } from "./use-work-item-selection";
 import { WorkItemsSidebar } from "./work-items-sidebar";
 import { workItemsMessages as m } from "./work-items.messages";
@@ -1126,54 +1124,10 @@ function WorkItemsLoadedView({
             <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
               {!isMobileViewport ? (
                 <div className="hidden sm:contents">
-                  <div
-                    aria-label={t(vm.viewMode)}
-                    className="inline-flex items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-                    role="group"
-                  >
-                    <button
-                      aria-pressed={viewMode === "list"}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "list"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("list")}
-                      type="button"
-                    >
-                      <Icon icon={ListViewIcon} size={14} />
-                      <span>{t(vm.viewList)}</span>
-                    </button>
-                    <button
-                      aria-pressed={viewMode === "board"}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "board"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("board")}
-                      type="button"
-                    >
-                      <Icon icon={KanbanIcon} size={14} />
-                      <span>{t(vm.viewBoard)}</span>
-                    </button>
-                    <button
-                      aria-pressed={viewMode === "factory"}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "factory"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("factory")}
-                      type="button"
-                    >
-                      <Icon icon={FactoryIcon} size={14} />
-                      <span>{t(vm.viewFactory)}</span>
-                    </button>
-                  </div>
+                  <WorkItemViewSwitcher
+                    onUpdateViewMode={onUpdateViewMode}
+                    viewMode={viewMode}
+                  />
                   {!isSimpleMode ? (
                     <WorkItemBoardExportMenu
                       csv={boardCsv}
@@ -1274,57 +1228,11 @@ function WorkItemsLoadedView({
               </label>
               <div className="inline-flex shrink-0 items-center gap-1.5 sm:hidden">
                 {isMobileViewport ? (
-                  <div
-                    aria-label={t(vm.viewMode)}
-                    className="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-                    role="group"
-                  >
-                    <button
-                      aria-label={t(vm.viewList)}
-                      aria-pressed={viewMode === "list"}
-                      className={cn(
-                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "list"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("list")}
-                      title={t(vm.viewList)}
-                      type="button"
-                    >
-                      <Icon icon={ListViewIcon} size={14} />
-                    </button>
-                    <button
-                      aria-label={t(vm.viewBoard)}
-                      aria-pressed={viewMode === "board"}
-                      className={cn(
-                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "board"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("board")}
-                      title={t(vm.viewBoard)}
-                      type="button"
-                    >
-                      <Icon icon={KanbanIcon} size={14} />
-                    </button>
-                    <button
-                      aria-label={t(vm.viewFactory)}
-                      aria-pressed={viewMode === "factory"}
-                      className={cn(
-                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        viewMode === "factory"
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => onUpdateViewMode("factory")}
-                      title={t(vm.viewFactory)}
-                      type="button"
-                    >
-                      <Icon icon={FactoryIcon} size={14} />
-                    </button>
-                  </div>
+                  <WorkItemViewSwitcher
+                    compact
+                    onUpdateViewMode={onUpdateViewMode}
+                    viewMode={viewMode}
+                  />
                 ) : null}
                 <button
                   aria-expanded={mobileFiltersOpen}

@@ -123,8 +123,10 @@ const excluded: Readonly<Record<string, string>> = {
     "LingerX Wrapped year-end banner dismissal marker and theater display preferences (`lingerx.wrapped.*`), managed inline inside Wrapped and banner controls.",
   "features/work-items/day-planner/saved-plan.ts":
     "Confirmed task schedules are user data managed and deleted inside Day planner, scoped to the account, tenant and actor and cleared on logout.",
+  "features/work-items/factory/factory-prefs.ts":
+    "Work Items Software Factory choreography and playback preferences (`linger:work-items:factory:prefs`), toggled inline in the Factory Advanced Settings popover.",
   "features/work-items/work-item-view-mode.ts":
-    "Dashboard List/Board view mode preference (`linger:dashboard:view-mode`), layout state toggled inline in the Dashboard header.",
+    "Dashboard List/Board/Factory view mode preference (`linger:dashboard:view-mode`), layout state toggled inline in the Dashboard header.",
   "i18n/language.ts":
     "Interface language choice (`linger.language`), owned by Settings -> Language.",
   "lib/local-preference-keys.ts":
