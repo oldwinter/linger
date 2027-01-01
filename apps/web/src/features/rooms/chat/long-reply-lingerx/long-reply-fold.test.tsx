@@ -84,7 +84,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       expect(setTimeoutSpy).not.toHaveBeenCalled();
       setTimeoutSpy.mockRestore();
 
-      // Medium stream (>= 2,400 chars): 80ms coalescing interval.
       const mediumBase = "M".repeat(2_500);
       rerender(
         <StrictMode>
@@ -118,7 +117,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       });
       expect(screen.getByText(/MED_DELTA/)).toBeInTheDocument();
 
-      // Heavy stream (>= 12,000 chars): 140ms coalescing interval.
       const heavyBase = "H".repeat(12_100);
       rerender(
         <StrictMode>
@@ -152,7 +150,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       });
       expect(screen.getByText(/HEAVY_2/)).toBeInTheDocument();
 
-      // Stream completion synchronously renders final tail with 0 dropped chars.
       rerender(
         <StrictMode>
           <MessageMarkdown
@@ -209,19 +206,15 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       expect(second).toBe(first);
       expect(getCodeHighlightCacheStatsForTest().entries).toBe(1);
 
-      // Exceed 64-entry cap while refreshing sampleA so it stays hot.
       for (let i = 0; i < 63; i += 1) {
         tokenizeCode(`const item_${i} = ${i};`, "ts");
       }
       expect(getCodeHighlightCacheStatsForTest().entries).toBe(64);
-      // Touch sampleA so item_0 becomes oldest.
       expect(tokenizeCode(sampleA, "ts")).toBe(first);
       tokenizeCode("const item_extra = 999;", "ts");
       expect(getCodeHighlightCacheStatsForTest().entries).toBe(64);
-      // sampleA survived eviction because it was refreshed.
       expect(tokenizeCode(sampleA, "ts")).toBe(first);
 
-      // Exceed 256,000 total-char budget with large 45,000-char blocks.
       clearCodeHighlightCache();
       for (let i = 0; i < 8; i += 1) {
         const block = `const b${i} = "${"x".repeat(45_000)}";`;
@@ -231,7 +224,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
         expect(stats.entries).toBeLessThanOrEqual(stats.maxEntries);
       }
 
-      // Single oversized block (> MAX_HIGHLIGHT_CHARS) falls back without crashing.
       const huge = "const z = 1;\n".repeat(25_000);
       expect(tokenizeCode(huge, "ts")).toEqual([
         { kind: "plain", value: huge },
@@ -275,7 +267,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
         HISTORICAL_FOLD_LINES,
       );
 
-      // Latest reply at 10,000 chars stays unfolded.
       const latestMedium = Array.from(
         { length: 16 },
         (_, i) => `Latest section ${i}: ${"summary ".repeat(75)}`,
@@ -286,7 +277,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
         splitLongReplyPreview(latestMedium, { isRecentMessage: true }).folded,
       ).toBe(false);
 
-      // Latest reply >= 16,000 chars folds.
       const latestHuge = `${"Recent long content block. ".repeat(700)}\n\nTAIL_LATEST_HUGE`;
       expect(latestHuge.length).toBeGreaterThan(LATEST_FOLD_CHARS);
       const latestSplit = splitLongReplyPreview(latestHuge, {
@@ -295,7 +285,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       expect(latestSplit.folded).toBe(true);
       expect(latestSplit.previewBody).not.toContain("TAIL_LATEST_HUGE");
 
-      // Skip folding if < MIN_SAVED_CHARS would be hidden.
       const tinyManyLines = Array.from({ length: 130 }, () => "ab").join("\n");
       expect(splitLongReplyPreview(tinyManyLines).folded).toBe(false);
     });
@@ -326,7 +315,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       expect(tildeSplit.folded).toBe(true);
       expect(tildeSplit.previewBody.endsWith("\n~~~~")).toBe(true);
 
-      // Odd offset forces PREVIEW_TARGET_CHARS (2800) to land right in the middle of a surrogate pair.
       const emojiBody = `x${"🚀".repeat(3_500)}`;
       const emojiSplit = splitLongReplyPreview(emojiBody);
       expect(emojiSplit.folded).toBe(true);
@@ -360,7 +348,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
       const expandBtn = await screen.findByTestId("long-reply-expand-btn");
       expect(expandBtn).toHaveAttribute("aria-expanded", "false");
       expect(expandBtn).not.toHaveAttribute("data-voice-risk", "never");
-      // Tail text is NOT in DOM at all while collapsed (true parse-skipping).
       expect(
         screen.queryByText(/UNIQUE_TAIL_SENTINEL_999/),
       ).not.toBeInTheDocument();
@@ -376,7 +363,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
         screen.queryByText(/UNIQUE_TAIL_SENTINEL_999/),
       ).not.toBeInTheDocument();
 
-      // Re-expand and then switch messageId -> resets to collapsed (0 localStorage).
       fireEvent.click(screen.getByTestId("long-reply-expand-btn"));
       expect(screen.getByText(/UNIQUE_TAIL_SENTINEL_999/)).toBeInTheDocument();
 
@@ -398,7 +384,6 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
         screen.queryByText(/UNIQUE_TAIL_SENTINEL_999/),
       ).not.toBeInTheDocument();
 
-      // Auto-expand on focused === true (search jump / quote jump).
       rerender(
         <StrictMode>
           <LongReplyFold
@@ -461,29 +446,19 @@ describe("K5 Pillar 1: Long-reply low-memory optimization (M1-M4)", () => {
           `article[data-message-id="${id}"]`,
         );
 
-      // Historical row (index 0 < 20 - 12 = 8): virtualized.
-      expect(getArticle("msg-0")).toHaveClass("[content-visibility:auto]");
-      expect(getArticle("msg-0")).toHaveClass(
-        "[contain-intrinsic-size:auto_140px]",
-      );
-
-      // Focused historical row (msg-2) & selected context row (msg-3): excluded.
-      expect(getArticle("msg-2")).not.toHaveClass("[content-visibility:auto]");
-      expect(getArticle("msg-3")).not.toHaveClass("[content-visibility:auto]");
-
-      // Recent 12 rows (indices 8..19): excluded.
-      for (let i = 8; i < 20; i += 1) {
-        expect(getArticle(`msg-${i}`)).not.toHaveClass(
-          "[content-visibility:auto]",
-        );
+      function expectVirtualization(id: string, active: boolean) {
+        const row = getArticle(id)!;
+        expect(row.style.contentVisibility).toBe(active ? "auto" : "");
+        expect(row.style.containIntrinsicSize).toBe(active ? "auto 140px" : "");
       }
-
-      // Opening context menu on a virtualized row disables content-visibility.
-      const msg1 = getArticle("msg-1")!;
-      expect(msg1).toHaveClass("[content-visibility:auto]");
-      const bubble = msg1.querySelector(".room-message-bubble")!;
+      for (let i = 0; i < 20; i += 1) {
+        expectVirtualization(`msg-${i}`, i < 8 && i !== 2 && i !== 3);
+      }
+      const bubble = getArticle("msg-1")!.querySelector(
+        ".room-message-bubble",
+      )!;
       fireEvent.contextMenu(bubble, { clientX: 50, clientY: 50 });
-      expect(msg1).not.toHaveClass("[content-visibility:auto]");
+      expectVirtualization("msg-1", false);
     });
   });
 });

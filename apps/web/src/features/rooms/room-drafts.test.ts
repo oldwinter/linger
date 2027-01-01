@@ -615,7 +615,6 @@ describe("Room drafts", () => {
   });
 
   it("self-heals QuotaExceededError via Tier 1 history eviction, Tier 2 stale/large draft eviction, and Tier 3 memory_only + flushPendingRoomDrafts", () => {
-    // Seed large history entries to test Tier 1 recovery.
     const histRoom = { ...firstRoom, roomId: "hist-room" };
     for (let i = 0; i < 6; i += 1) {
       appendRoomComposerHistory(
@@ -649,7 +648,6 @@ describe("Room drafts", () => {
         origSetItem(key, value);
       });
 
-    // Tier 1 evicts history to make room for current draft.
     writeRoomComposerDraft(firstRoom, textDraft("Recovered via Tier 1"));
     expect(readRoomComposerDraft(firstRoom).body).toBe("Recovered via Tier 1");
     expect(readRoomComposerDraftMeta(firstRoom).persistenceState).toBe(
@@ -657,7 +655,6 @@ describe("Room drafts", () => {
     );
     expect(readRoomComposerHistory(histRoom)).toEqual([]);
 
-    // Tier 2 evicts stale/large drafts from other rooms to make room.
     spy.mockRestore();
     const staleRoom = { ...firstRoom, roomId: "stale-room" };
     writeRoomComposerDraft(staleRoom, textDraft("S".repeat(18_000)));
@@ -682,7 +679,6 @@ describe("Room drafts", () => {
     );
     expect(readRoomComposerDraft(staleRoom).body).toBe("");
 
-    // Tier 3 falls back to memory_only and broadcasts persistenceState, then flushes cleanly when space returns.
     quotaBytes = 10;
     const listener = vi.fn();
     const unsub = subscribeRoomComposerDrafts(listener);

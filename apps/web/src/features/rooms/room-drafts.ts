@@ -8,9 +8,14 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { isRecord } from "@linger/service-kit";
 
-const roomComposerDraftPrefix = "linger.room-composer-draft:";
-const composerDraftFormat = "linger-composer-draft-v3";
-const roomComposerHistoryPrefix = "linger.room-composer-history:";
+import {
+  composerDraftFormat,
+  persistRoomDraft,
+  roomComposerDraftPrefix,
+  roomComposerHistoryPrefix,
+} from "./room-draft-storage";
+export { MAX_STORED_DRAFTS_TOTAL } from "./room-draft-storage";
+
 const composerHistoryFormat = "linger-composer-history-v1";
 const localQueuedPromptsPrefix = "linger.local-queued-prompts.v1:";
 const localQueuedPromptsOwnerKey = "linger.local-queued-prompts-owner.v1";
@@ -31,10 +36,6 @@ const composerHistoryEntryMaxLength = 2_000;
 const draftContextMessagesLimit = 10;
 const draftContextMessageBodyMaxLength = 4_000;
 export const MAX_PERSISTED_DRAFT_BODY_CHARS = 100_000;
-export const MAX_STORED_DRAFTS_TOTAL = 60;
-const QUOTA_EVICT_STALE_AGE_MS = 60_000;
-const QUOTA_EVICT_COMBINED_CHARS = 16_384;
-const QUOTA_EVICT_MIN_ENTRIES = 10;
 
 export interface RoomDraftScope {
   memoryOnly?: boolean;
@@ -122,7 +123,6 @@ const draftListeners = new Set<DraftListener>();
 // replacement local to this tab until the next successful write or clear.
 const privateDrafts = new Map<string, string>();
 const pendingDrafts = new Map<string, string | null>();
-const memoryOnlyDraftKeys = new Set<string>();
 const draftRecoveryResetters = new Set<() => void>();
 
 export function registerDraftRecoveryResetter(
@@ -146,16 +146,28 @@ function notifyDraftListeners(change?: DraftChange) {
   for (const listener of draftListeners) listener(change);
 }
 
+export function roomDraftPersistence(
+  scope: RoomDraftScope,
+): DraftPersistenceState {
+  return scope.memoryOnly ||
+    pendingDrafts.get(roomComposerDraftKey(scope)) != null
+    ? "memory_only"
+    : "persisted";
+}
+
+function readSerializedDraft(scope: RoomDraftScope) {
+  const key = roomComposerDraftKey(scope);
+  if (scope.memoryOnly) return privateDrafts.get(key);
+  return pendingDrafts.has(key)
+    ? pendingDrafts.get(key)
+    : resolveLocalStorage()?.getItem(key);
+}
+
 export function readRoomComposerDraft(
   scope: RoomDraftScope,
 ): RoomComposerDraft {
   try {
-    const key = roomComposerDraftKey(scope);
-    const stored = scope.memoryOnly
-      ? privateDrafts.get(key)
-      : pendingDrafts.has(key)
-        ? pendingDrafts.get(key)
-        : resolveLocalStorage()?.getItem(key);
+    const stored = readSerializedDraft(scope);
     return stored ? parseComposerDraft(stored) : emptyComposerDraft();
   } catch {
     return emptyComposerDraft();
@@ -165,16 +177,9 @@ export function readRoomComposerDraft(
 export function readRoomComposerDraftMeta(
   scope: RoomDraftScope,
 ): RoomComposerDraftMeta {
-  const key = roomComposerDraftKey(scope);
-  const persistenceState: DraftPersistenceState = scope.memoryOnly || memoryOnlyDraftKeys.has(key)
-    ? "memory_only"
-    : "persisted";
+  const persistenceState = roomDraftPersistence(scope);
   try {
-    const stored = scope.memoryOnly
-      ? privateDrafts.get(key)
-      : pendingDrafts.has(key)
-        ? pendingDrafts.get(key)
-        : resolveLocalStorage()?.getItem(key);
+    const stored = readSerializedDraft(scope);
     if (!stored) {
       return { bodyTruncated: false, persistenceState };
     }
@@ -212,213 +217,23 @@ function truncateDraftBody(body: string): {
   return { body: body.slice(0, end), truncated: true };
 }
 
-function isQuotaError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const candidate = error as { code?: unknown; name?: unknown };
-  return (
-    candidate.name === "QuotaExceededError" ||
-    candidate.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
-    candidate.code === 22 ||
-    candidate.code === 1014
-  );
-}
-
-interface StoredDraftCandidate {
-  readonly corrupted: boolean;
-  readonly key: string;
-  readonly rawLength: number;
-  readonly savedAt: number | undefined;
-}
-
-function inspectStoredOtherDrafts(
-  storage: Storage,
-  excludeKey: string,
-): StoredDraftCandidate[] {
-  const others: StoredDraftCandidate[] = [];
-  for (let index = 0; index < storage.length; index += 1) {
-    const candidateKey = storage.key(index);
-    if (
-      !candidateKey ||
-      candidateKey === excludeKey ||
-      !isRoomComposerDraftKey(candidateKey)
-    ) {
-      continue;
-    }
-    const raw = storage.getItem(candidateKey);
-    if (raw === null) continue;
-    let savedAt: number | undefined;
-    let corrupted = false;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (!isRecord(parsed) || parsed.format !== composerDraftFormat) {
-        corrupted = true;
-      } else if (
-        typeof parsed.savedAt === "number" &&
-        Number.isFinite(parsed.savedAt)
-      ) {
-        savedAt = parsed.savedAt;
-      }
-    } catch {
-      corrupted = true;
-    }
-    others.push({
-      corrupted,
-      key: candidateKey,
-      rawLength: raw.length,
-      savedAt,
-    });
-  }
-  others.sort((a, b) => {
-    if (a.corrupted !== b.corrupted) return a.corrupted ? -1 : 1;
-    const aTime = a.savedAt ?? 0;
-    const bTime = b.savedAt ?? 0;
-    if (aTime !== bTime) return aTime - bTime;
-    return b.rawLength - a.rawLength || (a.key < b.key ? -1 : 1);
-  });
-  return others;
-}
-
-function enforceDraftCountCap(storage: Storage, targetKey: string): void {
-  try {
-    if (storage.getItem(targetKey) !== null) return;
-    const others = inspectStoredOtherDrafts(storage, targetKey);
-    const excess = others.length - MAX_STORED_DRAFTS_TOTAL + 1;
-    for (let i = 0; i < excess; i += 1) {
-      const victim = others[i];
-      if (!victim) break;
-      try {
-        storage.removeItem(victim.key);
-        pendingDrafts.delete(victim.key);
-        memoryOnlyDraftKeys.delete(victim.key);
-      } catch {
-        // Ignore restricted removals during opportunistic LRU trimming.
-      }
-    }
-  } catch {
-    // Storage enumeration can fail in privacy-restricted contexts.
-  }
-}
-
 function storeDraft(key: string, value: string | null, memoryOnly?: boolean) {
   if (memoryOnly) {
     if (value === null) privateDrafts.delete(key);
     else privateDrafts.set(key, value);
     return;
   }
-  if (value === null) {
-    memoryOnlyDraftKeys.delete(key);
-    try {
-      window.localStorage.removeItem(key);
-      pendingDrafts.delete(key);
-    } catch {
-      pendingDrafts.set(key, null);
-    }
-    return;
-  }
-
-  let storage: Storage | undefined;
   try {
-    storage = resolveLocalStorage();
-  } catch {
-    storage = undefined;
-  }
-  if (!storage) {
-    pendingDrafts.set(key, value);
-    memoryOnlyDraftKeys.add(key);
-    return;
-  }
-
-  enforceDraftCountCap(storage, key);
-
-  try {
-    storage.setItem(key, value);
-    pendingDrafts.delete(key);
-    memoryOnlyDraftKeys.delete(key);
-    return;
-  } catch (error) {
-    if (!isQuotaError(error)) {
+    const storage = window.localStorage;
+    if (value === null) storage.removeItem(key);
+    else if (!persistRoomDraft(storage, key, value)) {
       pendingDrafts.set(key, value);
-      memoryOnlyDraftKeys.add(key);
       return;
     }
-  }
-
-  // Tier 1: reclaim room composer history (largest entries first).
-  try {
-    const historyEntries: { readonly key: string; readonly size: number }[] =
-      [];
-    for (let index = 0; index < storage.length; index += 1) {
-      const candidateKey = storage.key(index);
-      if (!candidateKey || !candidateKey.startsWith(roomComposerHistoryPrefix))
-        continue;
-      const raw = storage.getItem(candidateKey);
-      historyEntries.push({ key: candidateKey, size: raw?.length ?? 0 });
-    }
-    historyEntries.sort((a, b) => b.size - a.size || (a.key < b.key ? -1 : 1));
-    for (const entry of historyEntries) {
-      try {
-        storage.removeItem(entry.key);
-      } catch {
-        continue;
-      }
-      try {
-        storage.setItem(key, value);
-        pendingDrafts.delete(key);
-        memoryOnlyDraftKeys.delete(key);
-        return;
-      } catch {
-        // Keep reclaiming history until space is sufficient.
-      }
-    }
+    pendingDrafts.delete(key);
   } catch {
-    // Fall through to Tier 2 / Tier 3.
+    pendingDrafts.set(key, value);
   }
-
-  // Tier 2: reclaim stale, corrupted, or sizable drafts from other rooms
-  // without wiping tiny recent sibling drafts when setItem unconditionally fails.
-  try {
-    const otherDrafts = inspectStoredOtherDrafts(storage, key);
-    const now = Date.now();
-    const hasStaleOrCorrupted = otherDrafts.some(
-      (entry) =>
-        entry.corrupted ||
-        (entry.savedAt !== undefined &&
-          now - entry.savedAt > QUOTA_EVICT_STALE_AGE_MS),
-    );
-    const combinedChars = otherDrafts.reduce(
-      (sum, entry) => sum + entry.rawLength,
-      0,
-    );
-    if (
-      hasStaleOrCorrupted ||
-      combinedChars >= QUOTA_EVICT_COMBINED_CHARS ||
-      otherDrafts.length > QUOTA_EVICT_MIN_ENTRIES
-    ) {
-      for (const candidate of otherDrafts) {
-        try {
-          storage.removeItem(candidate.key);
-          pendingDrafts.delete(candidate.key);
-          memoryOnlyDraftKeys.delete(candidate.key);
-        } catch {
-          continue;
-        }
-        try {
-          storage.setItem(key, value);
-          pendingDrafts.delete(key);
-          memoryOnlyDraftKeys.delete(key);
-          return;
-        } catch {
-          // Keep evicting oldest drafts until space is sufficient.
-        }
-      }
-    }
-  } catch {
-    // Fall through to Tier 3.
-  }
-
-  // Tier 3: retain in memory for this tab and surface memory-only status.
-  pendingDrafts.set(key, value);
-  memoryOnlyDraftKeys.add(key);
 }
 
 export function flushPendingRoomDrafts(): {
@@ -462,7 +277,12 @@ export function writeRoomComposerDraft(
       !contextMessages?.length
     ) {
       storeDraft(key, null, scope.memoryOnly);
-      change = { hasText: false, key, persistenceState: "persisted", scope };
+      change = {
+        hasText: false,
+        key,
+        persistenceState: roomDraftPersistence(scope),
+        scope,
+      };
     } else {
       const { body: persistedBody, truncated } = scope.memoryOnly
         ? { body: draft.body, truncated: false }
@@ -490,9 +310,7 @@ export function writeRoomComposerDraft(
       change = {
         hasText: Boolean(persistedBody.trim()),
         key,
-        persistenceState: memoryOnlyDraftKeys.has(key)
-          ? "memory_only"
-          : "persisted",
+        persistenceState: roomDraftPersistence(scope),
         scope,
       };
     }
@@ -560,7 +378,6 @@ export function clearRoomDrafts() {
     }
   }
 
-  memoryOnlyDraftKeys.clear();
   for (const resetter of draftRecoveryResetters) {
     resetter();
   }

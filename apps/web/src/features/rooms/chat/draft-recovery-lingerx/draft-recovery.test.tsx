@@ -176,7 +176,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
       </StrictMode>,
     );
 
-    // 1. clearDraft() captures full draft + structured references.
     act(() => {
       composerRef.current?.clearDraft();
     });
@@ -206,7 +205,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
       ],
     });
 
-    // 2. replaceBody() captures replaced >=40-char draft and supports undo.
     act(() => {
       composerRef.current?.replaceBody("Quick follow-up");
     });
@@ -215,13 +213,11 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
     fireEvent.click(undoReplaced);
     expect(editor.value).toBe(longDraft);
 
-    // 3. Single bulk deletion wiping a >=40-char draft to empty triggers undo strip.
     fireEvent.change(editor, {
       target: { selectionStart: 0, value: "" },
     });
     await screen.findByTestId("draft-recovery-undo-btn");
 
-    // Typing new text auto-clears the discarded strip immediately.
     fireEvent.change(editor, {
       target: { selectionStart: 5, value: "Fresh" },
     });
@@ -229,7 +225,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
       screen.queryByTestId("draft-recovery-strip"),
     ).not.toBeInTheDocument();
 
-    // Restore long text and verify send-clear does NOT show discarded undo strip.
     fireEvent.change(editor, {
       target: { selectionStart: longDraft.length, value: longDraft },
     });
@@ -241,7 +236,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
       screen.queryByTestId("draft-recovery-strip"),
     ).not.toBeInTheDocument();
 
-    // 4. 15s TTL timer auto-dismisses discarded strip.
     vi.useFakeTimers();
     fireEvent.change(editor, {
       target: { selectionStart: longDraft.length, value: longDraft },
@@ -269,7 +263,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
       mentions: [],
       skillReferences: [],
     });
-    // Backdate savedAt > 10s ago to simulate cross-reload recovery.
     const key = "linger.room-composer-draft:acc-1:tenant-1:room-a";
     const parsed = JSON.parse(window.localStorage.getItem(key)!) as Record<
       string,
@@ -291,7 +284,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
     const clearBtn = await screen.findByTestId("draft-recovery-clear-btn");
     expect(clearBtn).toHaveAttribute("data-voice-risk", "never");
 
-    // Clicking Clear wipes the draft AND makes it immediately undoable!
     fireEvent.click(clearBtn);
     const editor = screen.getByRole<HTMLTextAreaElement>("textbox", {
       name: "Message Room",
@@ -376,7 +368,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
       "memory_only",
     );
 
-    // Storage frees up before pagehide.
     failWrites = false;
     act(() => {
       window.dispatchEvent(new Event("pagehide"));
@@ -384,7 +375,6 @@ describe("K5 Pillar 2: Draft recovery loop (D1-D3)", () => {
     expect(readRoomComposerDraftMeta(roomA).persistenceState).toBe("persisted");
     expect(readRoomComposerDraft(roomA).body).toBe("Pending lifecycle save");
 
-    // Verify visibilitychange(hidden) also flushes dirty edits.
     fireEvent.change(editor, {
       target: { selectionStart: 26, value: "Pending visibility flush!!" },
     });

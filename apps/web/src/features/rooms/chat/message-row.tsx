@@ -106,7 +106,7 @@ import {
   fileItemDetail,
 } from "../files/message-file-item-skeleton";
 import { ActorAvatar } from "../members/actor-avatar";
-import { AgentStatusAvatar } from "../members/agent-status-avatar";
+import { MessageAuthorAvatar } from "./message-author-avatar";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { MessageAuthorHeader } from "./message-author-header";
 import { roomMessageUrl } from "../room-routes";
@@ -138,11 +138,7 @@ import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { BlockQuoteSource, MessageMarkdown } from "./message-markdown";
 import type { RoomBlockQuote } from "../room-drafts";
 import { PointChatContextChip } from "./point-chat-context-chip";
-import {
-  ReactionCheerBurst,
-  useReactionCheer,
-  type ReactionCheer,
-} from "./message-reactions/reaction-cheer";
+import { useReactionCheer } from "./message-reactions/reaction-cheer";
 import {
   hasOwnReaction,
   messageSupportsReactions,
@@ -1074,15 +1070,18 @@ function ConversationMessageRow({
   return (
     <article
       ref={rowRef}
-      className={`room-message-card message-row group ${card ? "has-typed-card" : ""} ${wideCard ? "has-wide-card" : ""} ${focused ? "message-row-focused" : ""}${virtualizeOffscreen ? " [content-visibility:auto] [contain-intrinsic-size:auto_140px]" : ""}`}
+      className={`room-message-card message-row group ${card ? "has-typed-card" : ""} ${wideCard ? "has-wide-card" : ""} ${focused ? "message-row-focused" : ""}`}
       data-entering={
         (entering && !isOwn) || ownEntranceElapsed !== undefined || undefined
       }
-      style={
-        ownEntranceElapsed === undefined
-          ? undefined
-          : { animationDelay: `-${ownEntranceElapsed}ms` }
-      }
+      style={{
+        animationDelay:
+          ownEntranceElapsed === undefined
+            ? undefined
+            : `-${ownEntranceElapsed}ms`,
+        contentVisibility: virtualizeOffscreen ? "auto" : undefined,
+        containIntrinsicSize: virtualizeOffscreen ? "auto 140px" : undefined,
+      }}
       data-author-kind={message.author.kind}
       data-current-actor={isOwn}
       data-group-start={showAuthor}
@@ -1338,41 +1337,6 @@ function ConversationMessageRow({
         ) : null}
       </div>
     </article>
-  );
-}
-
-function MessageAuthorAvatar({
-  cheer,
-  message,
-  name,
-  onOpenProfile,
-}: {
-  cheer: ReactionCheer;
-  message: TeamHubMessage;
-  name: string;
-  onOpenProfile: (actorId: string) => void;
-}) {
-  return (
-    <div className="relative size-(--chat-avatar-size) shrink-0">
-      {message.author.kind === "agent" ? (
-        <>
-          <AgentStatusAvatar
-            actorId={message.author.id}
-            cheer={cheer.count}
-            name={name}
-            onOpenProfile={onOpenProfile}
-          />
-          <ReactionCheerBurst cheer={cheer} />
-        </>
-      ) : (
-        <ActorAvatar
-          actorId={message.author.id}
-          kind="human"
-          name={name}
-          size="sm"
-        />
-      )}
-    </div>
   );
 }
 

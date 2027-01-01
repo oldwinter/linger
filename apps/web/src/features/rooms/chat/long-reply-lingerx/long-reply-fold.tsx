@@ -31,11 +31,6 @@ interface LongReplyFoldProps {
   readonly streaming?: boolean;
 }
 
-/**
- * Progressively folds oversized historical (or ultra-long latest) replies by
- * passing only a clean Markdown preview slice to MessageMarkdown while
- * collapsed, skipping parsing on 75-90% of the body until explicitly expanded.
- */
 export default function LongReplyFold({
   authorKind,
   body,
@@ -162,7 +157,11 @@ export default function LongReplyFold({
         />
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-card via-card/80 to-transparent"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-14 from-card to-transparent"
+          style={{
+            backgroundImage:
+              "linear-gradient(to top in oklab, var(--tw-gradient-from), color-mix(in oklab, var(--tw-gradient-from) 80%, transparent), var(--tw-gradient-to))",
+          }}
         />
       </div>
       <div className="mt-2 flex items-center">

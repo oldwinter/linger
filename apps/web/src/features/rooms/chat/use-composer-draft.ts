@@ -15,7 +15,7 @@ import {
   type DiscardedDraftPayload,
 } from "./draft-recovery-lingerx/draft-recovery-store";
 import { composerMessages } from "./composer.messages";
-import type { MessageComposerDraft } from "./message-composer";
+import type { MessageComposerDraft } from "./message-composer-types";
 import {
   activeDocumentReferences,
   editDocumentReferences,

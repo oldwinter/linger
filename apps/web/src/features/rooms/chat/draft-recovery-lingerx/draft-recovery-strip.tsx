@@ -23,11 +23,6 @@ interface DraftRecoveryStripProps {
   readonly onUndoDiscard: () => void;
 }
 
-/**
- * Compact single-row draft recovery notice rendered above the composer box
- * strictly when storage quota degrades, a long draft was cleared/replaced, or
- * a stale draft was restored across a reload. Never loaded during normal typing.
- */
 export default function DraftRecoveryStrip({
   body,
   notice,

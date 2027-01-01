@@ -102,12 +102,6 @@ function isBlankLine(
   return true;
 }
 
-/**
- * Single-pass O(n) preview splitter for long Markdown replies.
- * Cuts cleanly at paragraph or safe line boundaries outside fenced code blocks,
- * auto-closes unclosed fences when a single long fence spans the cut point,
- * and never splits UTF-16 surrogate pairs.
- */
 export function splitLongReplyPreview(
   body: string,
   options?: { readonly isRecentMessage?: boolean },

@@ -33,6 +33,7 @@ export function draftRecoveryScopeKey(scope: RoomDraftScope): string {
     scope.tenantId,
     scope.roomId,
     scope.threadId ?? "",
+    Boolean(scope.memoryOnly),
   ]);
 }
 

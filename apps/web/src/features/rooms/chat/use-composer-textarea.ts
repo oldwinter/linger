@@ -237,6 +237,29 @@ export function useComposerTextarea({
     textareaRef,
     voiceModeEntered,
   ]);
+  function clearDraft() {
+    onCaptureDiscardedDraft?.({
+      body: bodyRef.current,
+      documentContexts: [...documentContexts],
+      documentReferences: [...selectedDocumentsRef.current],
+      mentions: [...selectedMentionsRef.current],
+      mentionTokens: { ...selectedMentionTokensRef.current },
+      skillReferences: [...selectedSkillsRef.current],
+    });
+    blockQuote.remove();
+    rearviewComposer.clearAttachedEntries();
+    setDocumentContexts([]);
+    updateBody("", []);
+    setAttachmentError(null);
+    setMessageError(null);
+    updateSelectedFiles(() => []);
+    attachmentIntentKeyRef.current = undefined;
+    closePicker();
+    selectedMentionsRef.current = [];
+    selectedMentionTokensRef.current = {};
+    selectedDocumentsRef.current = [];
+    selectedSkillsRef.current = [];
+  }
   useImperativeHandle(ref, () => ({
     submitDraft,
     addFiles,
@@ -251,29 +274,7 @@ export function useComposerTextarea({
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
     },
-    clearDraft: () => {
-      onCaptureDiscardedDraft?.({
-        body: bodyRef.current,
-        documentContexts: [...documentContexts],
-        documentReferences: [...selectedDocumentsRef.current],
-        mentions: [...selectedMentionsRef.current],
-        mentionTokens: { ...selectedMentionTokensRef.current },
-        skillReferences: [...selectedSkillsRef.current],
-      });
-      blockQuote.remove();
-      rearviewComposer.clearAttachedEntries();
-      setDocumentContexts([]);
-      updateBody("", []);
-      setAttachmentError(null);
-      setMessageError(null);
-      updateSelectedFiles(() => []);
-      attachmentIntentKeyRef.current = undefined;
-      closePicker();
-      selectedMentionsRef.current = [];
-      selectedMentionTokensRef.current = {};
-      selectedDocumentsRef.current = [];
-      selectedSkillsRef.current = [];
-    },
+    clearDraft,
     focus: (options) => {
       const textarea = textareaRef.current;
       textarea?.focus(options);
@@ -372,6 +373,7 @@ export function useComposerTextarea({
     customHeight,
     attachmentLayoutKey,
   );
+  return clearDraft;
 }
 
 export function syncComposerHighlightScroll(

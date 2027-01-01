@@ -13,7 +13,6 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   createContext,
-  isValidElement,
   lazy,
   memo,
   Suspense,
@@ -31,6 +30,7 @@ import ReactMarkdown, {
 } from "react-markdown";
 
 import "./message-markdown.css";
+import { inspectCodeBlockChildren } from "./markdown-code-children";
 
 import { usePowerSavingMode } from "@/app/power-saving";
 import { Icon } from "@/components/ui/icon";
@@ -1240,32 +1240,6 @@ function skillUrl(skillKey: string) {
 
 function escapeRegularExpression(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function extractCodeText(node: ReactNode): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(extractCodeText).join("");
-  if (isValidElement<{ children?: ReactNode }>(node)) {
-    return extractCodeText(node.props.children);
-  }
-  return "";
-}
-
-function inspectCodeBlockChildren(children: ReactNode): {
-  codeClassName?: string;
-  language?: string;
-  rawCode: string;
-} {
-  if (isValidElement<{ children?: ReactNode; className?: string }>(children)) {
-    const codeClassName = children.props.className;
-    const languageMatch = /\blanguage-([^\s]+)/i.exec(codeClassName ?? "");
-    return {
-      codeClassName,
-      language: languageMatch?.[1]?.toLowerCase(),
-      rawCode: extractCodeText(children.props.children),
-    };
-  }
-  return { rawCode: extractCodeText(children) };
 }
 
 function CodeDownloadButton({
