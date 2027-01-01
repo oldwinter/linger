@@ -6147,7 +6147,7 @@
                       needed: gib(local.gpuMemory.requiredBytes),
                     })
                   : t("localModelGpuMemory")
-                : local.message;
+                : safeSetupError(local, "installerUnreachable");
       // What step 1 offers first: the local model when the localmodels tool
       // picked it for this computer and no subscription runtime is signed
       // in already; else the subscription, also while the check runs. BYOK
@@ -6602,12 +6602,69 @@
         const trimmed = value.trim().replace(/\/+$/, "");
         return trimmed && !trimmed.startsWith("/") ? "/" + trimmed : trimmed;
       };
-      // An IPC error's own message, without Electron's prefix.
-      const ipcMessage = (error) =>
-        String(error?.message ?? error).replace(
-          /^Error invoking remote method '[^']+': (Error: )?/,
-          "",
-        );
+      const SETUP_ERROR_CODE_KEYS = {
+        INTERNAL_ERROR: "installerUnreachable",
+        UNKNOWN_REASON: "signInFailed",
+        RUNTIME_LOOKUP_TIMED_OUT: "runtimeLookupTimedOut",
+        RUNTIME_LOOKUP_UNREACHABLE: "runtimeLookupUnreachable",
+        INSTALLER_UNREACHABLE: "installerUnreachable",
+        NOT_SIGNED_IN: "notSignedIn",
+        SIGN_IN_FAILED: "signInFailed",
+        SIGN_IN_TIMED_OUT: "signInTimedOut",
+        BYOK_UNREACHABLE: "byokUnreachable",
+        BYOK_AUTH_FAILED: "byokKeyRefused",
+        BYOK_NOT_FOUND: "byokModelMissing",
+        BYOK_UPSTREAM_REJECTED: "byokRejected",
+        LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
+      };
+
+      const safeSetupText = (value) => {
+        if (typeof value !== "string") return "";
+        const text = value.trim();
+        return /(?:bearer\s+|https?:\/\/(?:127\.0\.0\.1|localhost)|(?:^|\s)\/(?:run|tmp|Users|home)\/|\.sock\b|\bat\s+.+:\d+:\d+)/i.test(
+          text,
+        )
+          ? ""
+          : text;
+      };
+
+      const safeSetupError = (value, fallbackKey = "installerUnreachable") => {
+        const code =
+          value && typeof value === "object" && typeof value.code === "string"
+            ? value.code.trim()
+            : value &&
+                typeof value === "object" &&
+                typeof value.errorCode === "string"
+              ? value.errorCode.trim()
+              : value &&
+                  typeof value === "object" &&
+                  typeof value.failure === "string" &&
+                  /^[A-Z][A-Z0-9_]+$/.test(value.failure)
+                ? value.failure
+                : typeof value === "string" && /^[A-Z][A-Z0-9_]+$/.test(value)
+                  ? value
+                  : "";
+        if (
+          code &&
+          Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, code)
+        )
+          return t(SETUP_ERROR_CODE_KEYS[code]);
+        const message =
+          value &&
+          typeof value === "object" &&
+          typeof value.message === "string"
+            ? safeSetupText(value.message)
+            : value &&
+                typeof value === "object" &&
+                typeof value.error === "string"
+              ? safeSetupText(value.error)
+              : safeSetupText(value);
+        return message || t(fallbackKey);
+      };
+
+      // IPC error details stay inside the main process; only safe localized text reaches the page.
+      const ipcMessage = (error, fallbackKey = "installerUnreachable") =>
+        safeSetupError(error, fallbackKey);
       // The test's usual failures in a few words; any other keeps the
       // check's own message, which says what to change.
       const BYOK_FAILURES = {
@@ -8366,9 +8423,9 @@
           signInCopied === "url" ? "copied" : "copyLink",
         );
         $("runtime-signin-error").textContent = failed
-          ? SIGN_IN_REASONS[sign.reason]
+          ? Object.prototype.hasOwnProperty.call(SIGN_IN_REASONS, sign.reason)
             ? t(SIGN_IN_REASONS[sign.reason])
-            : sign.message || t("signInFailed")
+            : safeSetupError(sign, "signInFailed")
           : signInError;
         $("runtime-signin-idle").hidden = running;
         $("runtime-signin-start").hidden = pi;
@@ -9803,11 +9860,14 @@
                 : signing
                   ? t("rtSigningIn")
                   : row.failed === "install"
-                    ? row.message || t("rtConnectFailed")
+                    ? safeSetupError(row, "rtConnectFailed")
                     : row.failed === "signin"
-                      ? SIGN_IN_REASONS[row.reason]
+                      ? Object.prototype.hasOwnProperty.call(
+                          SIGN_IN_REASONS,
+                          row.reason,
+                        )
                         ? t(SIGN_IN_REASONS[row.reason])
-                        : row.message || t("signInFailed")
+                        : safeSetupError(row, "signInFailed")
                       : done
                         ? t("rtConnected")
                         : t("rtInstalledNotSignedIn");
@@ -10227,7 +10287,8 @@
             Math.min(100, (send.sent / Math.max(1, send.total)) * 100) + "%";
         $("send-report").hidden = phase !== "sent";
         $("send-report-id").textContent = phase === "sent" ? send.reportId : "";
-        $("send-error").textContent = phase === "failed" ? send.error : "";
+        $("send-error").textContent =
+          phase === "failed" ? safeSetupError(send, "sendFailed") : "";
         const primary = {
           confirm: "send",
           sent: copiedReport === send.reportId ? "copied" : "copyReportId",
@@ -10934,6 +10995,15 @@
           render();
       });
       setup.onState((next) => {
+        if (
+          !next ||
+          typeof next !== "object" ||
+          Array.isArray(next) ||
+          !next.localServer ||
+          typeof next.localServer !== "object" ||
+          Array.isArray(next.localServer)
+        )
+          return;
         const signedInNow = next.signedIn && !state?.signedIn;
         const localReady =
           next.localServer.phase === "ready" &&
@@ -10945,6 +11015,15 @@
         else render();
       });
       setup.getState().then((initial) => {
+        if (
+          !initial ||
+          typeof initial !== "object" ||
+          Array.isArray(initial) ||
+          !initial.localServer ||
+          typeof initial.localServer !== "object" ||
+          Array.isArray(initial.localServer)
+        )
+          return;
         state = initial;
         const phase = initial.localServer.phase;
         show(

@@ -1593,7 +1593,17 @@
       const $ = (id) => document.getElementById(id);
       const params = new URLSearchParams(location.search);
       const server = params.get("server") ?? "";
-      const error = params.get("error") ?? "";
+      const requestedError = params.get("error") ?? "";
+      const SAFE_ERROR_CODES = {
+        "invalid-server": "invalidServer",
+      };
+      const error =
+        Object.prototype.hasOwnProperty.call(
+          SAFE_ERROR_CODES,
+          requestedError,
+        ) || /^-?ERR_[A-Z0-9_]+$/.test(requestedError)
+          ? requestedError
+          : "";
       const SLOW_LOGS_DELAY_MS = 15000;
       const RETRY_MARKER_KEY = "linger.offline.retryAt";
       const RETRY_MARKER_TTL_MS = 120_000;
@@ -1880,10 +1890,12 @@
       // An address that is not one comes as a code, worded here; any other
       // text that is not a network error code shows as it is.
       if (error && !error.startsWith("ERR_")) {
-        $("hint").textContent =
-          error === "invalid-server" ? t("invalidServer") : error;
+        $("hint").textContent = t(SAFE_ERROR_CODES[error]);
         $("hint").classList.add("invalid");
         if (server) document.body.classList.add("editing");
+      } else if (requestedError && !error) {
+        $("hint").textContent = t("failedDescription");
+        $("hint").classList.add("invalid");
       }
 
       const triggerRetry = () => {

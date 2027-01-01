@@ -438,7 +438,8 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
       }),
     );
     const noticeEl = document.getElementById("notice")!;
-    expect(noticeEl.textContent).toBe(unsafeNotice);
+    expect(noticeEl.textContent).toBe(zh.noticeAsrUnavailable);
+    expect(noticeEl.textContent).not.toContain(unsafeNotice);
     expect(noticeEl.querySelector("img")).toBeNull();
   });
 

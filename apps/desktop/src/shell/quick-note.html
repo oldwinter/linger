@@ -1925,8 +1925,35 @@
         }
       };
 
+      const QUICK_NOTE_ERROR_KEYS = {
+        NOT_CONNECTED: "notConnected",
+        NOT_SIGNED_IN: "notSignedIn",
+        SESSION_ENDED: "sessionEnded",
+        CONFLICT_RETRY_FAILED: "conflictRetryFailed",
+        READ_FAILED: "readFailed",
+        SAVE_FAILED: "saveFailed",
+        ASK_FAILED: "askFailed",
+        DISPATCH_FAILED: "dispatchFailed",
+        PROMOTE_FAILED: "promoteFailed",
+      };
+
+      const safeQuickNoteError = (value, fallbackKey) => {
+        const code =
+          value && typeof value === "object" && typeof value.code === "string"
+            ? value.code.trim()
+            : value &&
+                typeof value === "object" &&
+                typeof value.errorCode === "string"
+              ? value.errorCode.trim()
+              : "";
+        return code &&
+          Object.prototype.hasOwnProperty.call(QUICK_NOTE_ERROR_KEYS, code)
+          ? t(QUICK_NOTE_ERROR_KEYS[code])
+          : t(fallbackKey);
+      };
+
       const show = (text, tone) => {
-        status.textContent = text;
+        status.textContent = typeof text === "string" ? text : "";
         status.dataset.tone = tone;
       };
 
@@ -2867,7 +2894,10 @@
         previewDot.dataset.running = isRunning ? "true" : "false";
         previewDot.dataset.error = isFailed ? "true" : "false";
         if (isFailed) {
-          previewStatusText.textContent = snap.error || t("statusFailed");
+          previewStatusText.textContent = safeQuickNoteError(
+            snap.error,
+            "statusFailed",
+          );
         } else if (snap.activityTitle) {
           previewStatusText.textContent = snap.activityTitle;
         } else if (snap.runStatus === "queued") {
@@ -2983,7 +3013,10 @@
           if (mode !== "note") {
             applyModeUi();
             if (panelContext?.error && !askSnapshot) {
-              show(panelContext.error, "error");
+              show(
+                safeQuickNoteError(panelContext.error, "readFailed"),
+                "error",
+              );
             }
           }
         } catch {
@@ -3060,7 +3093,7 @@
               show(t("askFailed"), "error");
             }
           } else {
-            show(result?.message || t("askFailed"), "error");
+            show(safeQuickNoteError(result, "askFailed"), "error");
           }
         } catch {
           show(t("askFailed"), "error");
@@ -3080,7 +3113,7 @@
             askSnapshot.sideChatId,
           );
           if (!result?.ok) {
-            show(result?.message || t("promoteFailed"), "error");
+            show(safeQuickNoteError(result, "promoteFailed"), "error");
           }
         } catch {
           show(t("promoteFailed"), "error");
@@ -3107,7 +3140,7 @@
             scheduleResize();
             return;
           }
-          show(result?.message || t("saveFailed"), "error");
+          show(safeQuickNoteError(result, "saveFailed"), "error");
         } catch {
           show(t("saveFailed"), "error");
         } finally {
@@ -3166,7 +3199,7 @@
             show(t("dispatched"), "ok");
             return;
           }
-          show(result?.message || t("dispatchFailed"), "error");
+          show(safeQuickNoteError(result, "dispatchFailed"), "error");
         } catch {
           show(t("dispatchFailed"), "error");
         } finally {

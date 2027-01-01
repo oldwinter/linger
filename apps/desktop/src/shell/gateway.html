@@ -2340,6 +2340,12 @@
           if (typeof val !== "string") return "";
           const trimmed = val.trim();
           if (!trimmed || trimmed.includes("[object Object]")) return "";
+          if (
+            /(?:bearer\s+|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])|(?:^|[\s(])\/(?:run|tmp|Users|home)\/|\.sock\b|\bat\s+.+:\d+:\d+)/i.test(
+              trimmed,
+            )
+          )
+            return "";
           return trimmed;
         }
 
@@ -2369,9 +2375,35 @@
           return "";
         }
 
+        const GATEWAY_ERROR_CODE_KEYS = {
+          COPY_FAILED: "toastCopyFailed",
+          MODEL_BUSY: "catalogUnavailable",
+          INTERNAL_ERROR: "errUnknownAction",
+        };
+        const SAFE_GATEWAY_ERROR_CODES = new Set([
+          "DAEMON_UNREACHABLE",
+          "PORT_IN_USE",
+          "INVALID_PORT",
+          "MODEL_CODE_ONLY",
+        ]);
+
         function formatErrorMessage(err, fallback) {
+          const code =
+            err && typeof err === "object" && typeof err.code === "string"
+              ? err.code.trim()
+              : err &&
+                  typeof err === "object" &&
+                  typeof err.errorCode === "string"
+                ? err.errorCode.trim()
+                : "";
+          if (
+            code &&
+            Object.prototype.hasOwnProperty.call(GATEWAY_ERROR_CODE_KEYS, code)
+          )
+            return t(GATEWAY_ERROR_CODE_KEYS[code]);
           const extracted = extractErrorText(err, new Set());
           if (extracted) return extracted;
+          if (code && SAFE_GATEWAY_ERROR_CODES.has(code)) return code;
           return sanitizeErrorText(fallback) || t("errUnknownAction");
         }
 
@@ -4418,9 +4450,10 @@
             state.networkLoaded = true;
           } catch (err) {
             state.networkEvents = [];
+            const detail = formatErrorMessage(err);
             state.networkError = {
               hasError: true,
-              detail: extractErrorText(err, new Set()) || null,
+              detail: detail === t("errUnknownAction") ? null : detail,
             };
             state.networkLoaded = true;
           }
