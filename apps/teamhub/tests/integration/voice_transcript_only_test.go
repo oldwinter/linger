@@ -17,9 +17,13 @@ import (
 // lost input, it still fails.
 func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	for _, name := range []string{"complete-transcript", "no-speech", "integrity-lost"} {
+	for _, name := range []string{"complete-transcript", "resume-transcript", "no-speech", "integrity-lost"} {
 		t.Run(name, func(t *testing.T) {
-			env, alice, _ := newVoiceServiceEnv(t, nil, starting(app.JobQueue))
+			queue := starting(app.JobQueue)
+			if name == "resume-transcript" {
+				queue = skipping(app.JobQueue)
+			}
+			env, alice, _ := newVoiceServiceEnv(t, nil, queue)
 			q := store.New(env.pool)
 			ctx := t.Context()
 			direct := requestDirectRoom(alice, env.server.URL, "actor_acme_official")
@@ -82,7 +86,7 @@ func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if name != "complete-transcript" {
+			if name != "complete-transcript" && name != "resume-transcript" {
 				if current.Status != "failed" {
 					t.Fatalf("Capture without audio or a whole transcript status=%s", current.Status)
 				}
@@ -90,6 +94,9 @@ func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 			}
 			if current.Status != "finalized" || current.DocumentVersionID.Valid || current.TranscriptEndOffsetMs.Int64 != inputEndMS {
 				t.Fatalf("Capture status=%s audio=%v transcript end=%v", current.Status, current.DocumentVersionID.Valid, current.TranscriptEndOffsetMs)
+			}
+			if name == "resume-transcript" {
+				resumeTranscriptCompletion(t, env, capture.ID)
 			}
 			deadline := time.Now().Add(10 * time.Second)
 			for !current.TranscriptDocumentVersionID.Valid {
@@ -113,5 +120,34 @@ func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 				t.Fatal("Capture without audio is not ready for the Meeting Wiki")
 			}
 		})
+	}
+}
+
+func resumeTranscriptCompletion(t *testing.T, env *testEnv, captureID string) {
+	t.Helper()
+	ctx := t.Context()
+	q := store.New(env.pool)
+	if !pendingLiveKitCapture(t, q, captureID) {
+		t.Fatal("transcript-only Capture is not pending completion")
+	}
+	// Finalization queues completion atomically. Simulate a lost job after
+	// staging cleanup so no other work can bring this Capture back.
+	if err := q.MarkVoiceStagingDeleted(ctx, captureID); err != nil {
+		t.Fatal(err)
+	}
+	const jobs = ` FROM river_job WHERE kind='voice_capture_completion' AND args->>'capture_session_id'=$1`
+	if tag, err := env.pool.Exec(ctx, "DELETE"+jobs, captureID); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expected one completion at finalization, got %v, err=%v", tag, err)
+	}
+	for range 2 {
+		if err := voicemedia.ResumeJobs(ctx, env.pool); err != nil {
+			t.Fatal(err)
+		}
+		if got := countRows(t, env, "SELECT count(*)"+jobs+" AND state='available'", captureID); got != 1 {
+			t.Fatalf("restored %d available completions for %s, want 1", got, captureID)
+		}
+	}
+	if next, err := env.application.CompleteCaptureForTest(ctx, captureID); err != nil || next != voicemedia.JobDone {
+		t.Fatalf("resumed completion: next=%v err=%v", next, err)
 	}
 }
