@@ -4,7 +4,10 @@ import { createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { defineGlobalProperty } from "./global-properties";
-import { assertRealTimerGlobalsForTest } from "./setup";
+import {
+  assertRealTimerGlobalsForTest,
+  runAfterEachCleanupForTest,
+} from "./setup";
 
 const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
 
@@ -381,6 +384,275 @@ describe("Motion frame loop continuity across tests", () => {
         ),
       );
       const element = screen.getByText("Fake timer recovery reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+          expect(element.style.opacity).toBe("1");
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
+
+  it("drains a resize-triggered Motion delay after a 2-day fake-timer jump without leaving a future timestamp", async () => {
+    const { motion } = await import("motion/react");
+    render(createElement(motion.div, { layout: true }, "Two day jump box"));
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(172_800_000);
+    for (const width of [1_366, 1_520]) {
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: width,
+        writable: true,
+      });
+      window.dispatchEvent(new Event("resize"));
+    }
+  });
+
+  it("resyncs frameData.timestamp to real performance.now and runs animations after a 2-day fake-timer jump", async () => {
+    expect(vi.isFakeTimers()).toBe(false);
+    const performanceProto: unknown = Object.getPrototypeOf(performance);
+    expect(Object.getOwnPropertyDescriptor(performance, "now")).toBeUndefined();
+    expect(
+      typeof performanceProto === "object" && performanceProto !== null
+        ? Object.getOwnPropertyDescriptor(performanceProto, "now")?.value
+        : undefined,
+    ).toBe(performance.now);
+
+    const { frame, frameData, motion, MotionGlobalConfig } =
+      await import("motion/react");
+    const now = performance.now();
+    expect(frameData.timestamp).toBeLessThanOrEqual(now);
+    expect(Math.abs(frameData.timestamp - now)).toBeLessThan(1_000);
+
+    let frameRan = 0;
+    frame.update(() => {
+      frameRan += 1;
+    });
+    await vi.waitFor(() => expect(frameRan).toBe(1), { timeout: 1_000 });
+
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Two day recovery reveal",
+        ),
+      );
+      const element = screen.getByText("Two day recovery reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+          expect(element.style.opacity).toBe("1");
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
+
+  it("completes the closing batch for a keepAlive callback that self-cancels on the 19th tick", async () => {
+    const { cancelFrame, frame } = await import("motion/react");
+    let ticks = 0;
+    const job = () => {
+      ticks += 1;
+      if (ticks >= 19) cancelFrame(job);
+    };
+    frame.update(job, true);
+  });
+
+  it("keeps Motion running cleanly after a 19th-tick self-cancelling keepAlive callback", async () => {
+    const { frame, frameData, motion, MotionGlobalConfig } =
+      await import("motion/react");
+    expect(frameData.timestamp).toBeLessThanOrEqual(performance.now());
+    let ran = 0;
+    frame.update(() => {
+      ran += 1;
+    });
+    await vi.waitFor(() => expect(ran).toBe(1), { timeout: 1_000 });
+
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Nineteenth tick reveal",
+        ),
+      );
+      const element = screen.getByText("Nineteenth tick reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+          expect(element.style.opacity).toBe("1");
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
+
+  let microtaskLeakedRafCount = 0;
+
+  it("sweeps a requestAnimationFrame queued in a microtask by a drained Motion delay callback", async () => {
+    microtaskLeakedRafCount = 0;
+    const { delay } = await import("motion/react");
+    delay(() => {
+      queueMicrotask(() => {
+        window.requestAnimationFrame(() => {
+          microtaskLeakedRafCount += 1;
+        });
+      });
+    }, 250);
+  });
+
+  it("does not fire the previous test's microtask-queued requestAnimationFrame on the next real frame", async () => {
+    await waitForAnimationFrame(window.requestAnimationFrame);
+    expect(microtaskLeakedRafCount).toBe(0);
+  });
+
+  let throwingDrainLeakedRafCount = 0;
+
+  it("recovers motion-dom and sweeps leaked rAF handles when a drained Motion callback throws", async () => {
+    throwingDrainLeakedRafCount = 0;
+    const { delay, frameData } = await import("motion/react");
+    delay(() => {
+      window.requestAnimationFrame(() => {
+        throwingDrainLeakedRafCount += 1;
+      });
+      throw new Error("audit delay sentinel");
+    }, 250);
+
+    await expect(runAfterEachCleanupForTest()).rejects.toThrow(
+      "audit delay sentinel",
+    );
+    expect(frameData.isProcessing).toBe(false);
+    expect(frameData.timestamp).toBeLessThanOrEqual(performance.now());
+  });
+
+  it("keeps Motion animations, delay, and real rAF clean after a drained callback threw", async () => {
+    await waitForAnimationFrame(window.requestAnimationFrame);
+    expect(throwingDrainLeakedRafCount).toBe(0);
+
+    const { delay, frameData, motion, MotionGlobalConfig } =
+      await import("motion/react");
+    expect(frameData.isProcessing).toBe(false);
+
+    let delayRan = 0;
+    delay(() => {
+      delayRan += 1;
+    }, 10);
+    await vi.waitFor(() => expect(delayRan).toBe(1), { timeout: 1_000 });
+
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Post throw reveal",
+        ),
+      );
+      const element = screen.getByText("Post throw reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+          expect(element.style.opacity).toBe("1");
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
+
+  it("preserves an earlier fake-timer error as primary when a drained Motion callback also throws", async () => {
+    const { delay, frameData } = await import("motion/react");
+    vi.useFakeTimers();
+    setTimeout(() => {
+      throw new Error("original timer failure");
+    }, 2);
+    delay(() => {
+      throw new Error("throw from drain");
+    }, 250);
+
+    let caught: unknown;
+    try {
+      await runAfterEachCleanupForTest();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    if (caught instanceof AggregateError) {
+      expect(caught.message).toMatch(/^original timer failure\b/u);
+      expect(caught.message).toContain("throw from drain");
+      expect(caught.errors).toHaveLength(2);
+      expect(caught.errors[0]).toBeInstanceOf(Error);
+      expect(caught.errors[1]).toBeInstanceOf(Error);
+      if (caught.errors[0] instanceof Error) {
+        expect(caught.errors[0].message).toBe("original timer failure");
+      }
+      if (caught.errors[1] instanceof Error) {
+        expect(caught.errors[1].message).toBe("throw from drain");
+      }
+      expect(caught.cause).toBe(caught.errors[0]);
+    }
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(frameData.isProcessing).toBe(false);
+    expect(frameData.timestamp).toBeLessThanOrEqual(performance.now());
+  });
+
+  it("fails non-convergent infinite keepAlive loops explicitly while resetting shared Motion state", async () => {
+    const { frame, frameData, motion, MotionGlobalConfig } =
+      await import("motion/react");
+    frame.update(() => undefined, true);
+
+    await expect(runAfterEachCleanupForTest()).rejects.toThrow(
+      /non-convergent Motion animation frame loop/u,
+    );
+    expect(frameData.isProcessing).toBe(false);
+    expect(frameData.timestamp).toBeLessThanOrEqual(performance.now());
+
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Post non-convergent reveal",
+        ),
+      );
+      const element = screen.getByText("Post non-convergent reveal");
       await vi.waitFor(
         () => {
           expect(element.style.transform).toMatch(

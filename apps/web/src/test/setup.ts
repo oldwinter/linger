@@ -10,6 +10,9 @@ const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
 // Shared per-worker handle registry so every test file loading this setup can
 // cancel undrained jsdom animation frames at teardown.
 const ANIMATION_FRAME_TRACKER = Symbol.for("linger.test.animationFrameTracker");
+// Shared per-worker clock high-water mark captured before fake timers or clock
+// spies unwind so Motion delays started under an advanced clock still drain.
+const CLOCK_BASELINE = Symbol.for("linger.test.clockBaseline");
 // Cached per-worker DOM harness so shared jsdom workers initialize jest-dom,
 // RTL, Motion, and React Query once instead of repeating imports per file.
 const DOM_HARNESS = Symbol.for("linger.test.domHarness");
@@ -22,6 +25,12 @@ const ASSERT_REGISTRY = Symbol.for("linger.test.assertRegistry");
 interface AnimationFrameTracker {
   pending: Map<number, FrameRequestCallback>;
   rawCancel: typeof cancelAnimationFrame;
+  lastMotionCallback?: FrameRequestCallback;
+  motionLoopPoisoned?: boolean;
+}
+
+interface ClockBaselineState {
+  maxNow: number;
 }
 
 interface SavedGlobalDescriptor {
@@ -45,6 +54,7 @@ type TestCallbackSet = Set<() => void>;
 
 const globalRegistry = globalThis as {
   [ANIMATION_FRAME_TRACKER]?: AnimationFrameTracker;
+  [CLOCK_BASELINE]?: ClockBaselineState;
   [DOM_HARNESS]?: DomHarness;
   [PRE_RESET_REGISTRY]?: TestCallbackSet;
   [RESET_REGISTRY]?: TestCallbackSet;
@@ -52,6 +62,7 @@ const globalRegistry = globalThis as {
   __lingerRealTimers?: Record<TimerGlobal, unknown>;
 };
 
+const clockBaselineState = (globalRegistry[CLOCK_BASELINE] ??= { maxNow: 0 });
 const preResetRegistry = (globalRegistry[PRE_RESET_REGISTRY] ??= new Set());
 const resetRegistry = (globalRegistry[RESET_REGISTRY] ??= new Set());
 const assertRegistry = (globalRegistry[ASSERT_REGISTRY] ??= new Set());
@@ -188,20 +199,33 @@ if (
     const rawRequestAnimationFrame = window.requestAnimationFrame.bind(window);
     const rawCancelAnimationFrame = window.cancelAnimationFrame.bind(window);
     const pending = new Map<number, FrameRequestCallback>();
-    globalRegistry[ANIMATION_FRAME_TRACKER] = {
+    const tracker: AnimationFrameTracker = {
       pending,
       rawCancel: rawCancelAnimationFrame,
     };
+    globalRegistry[ANIMATION_FRAME_TRACKER] = tracker;
     Object.defineProperty(globalThis, "requestAnimationFrame", {
       configurable: true,
       enumerable: true,
       value: Object.assign(
         (callback: FrameRequestCallback) => {
+          if (isMotionFrameLoop(callback)) {
+            tracker.lastMotionCallback = callback;
+          }
           let handle = 0;
           let ran = false;
           handle = rawRequestAnimationFrame(() => {
             ran = true;
             pending.delete(handle);
+            if (isMotionFrameLoop(callback)) {
+              try {
+                callback(performance.now());
+              } catch (error) {
+                tracker.motionLoopPoisoned = true;
+                throw error;
+              }
+              return;
+            }
             callback(performance.now());
           });
           if (!ran) pending.set(handle, callback);
@@ -696,6 +720,20 @@ if (!(SETUP_WRAPPED in vi.waitFor)) {
   );
 }
 
+// Record an active fake clock's high-water mark before vi.useRealTimers()
+// uninstalls it, so Motion delays started after a multi-day advanceTimersByTime
+// still drain cleanly even when a test restores real timers early.
+if (!(SETUP_WRAPPED in vi.useRealTimers)) {
+  const realUseRealTimers = vi.useRealTimers.bind(vi);
+  vi.useRealTimers = Object.assign(
+    (() => {
+      if (vi.isFakeTimers()) recordClockBaseline();
+      return realUseRealTimers();
+    }) as typeof vi.useRealTimers,
+    { [SETUP_WRAPPED]: true },
+  );
+}
+
 function samePropertyDescriptor(
   left: PropertyDescriptor | undefined,
   right: PropertyDescriptor | undefined,
@@ -835,17 +873,64 @@ function isMotionFrameLoop(callback: FrameRequestCallback): boolean {
 }
 
 const MAX_MOTION_FRAME_DRAIN_PASSES = 4;
-// Monotonic increments (ms) used only when synchronous real-time passes leave
-// motion-dom's `processBatch` pending (for example, DocumentProjectionNode's
-// `delay(resizeUnblockUpdate, 250)` keepAlive callback waiting on
-// `performance.now()`, or a delay captured while fake timers had jumped ahead
-// of wall-clock time). Short initial steps settle the 250 ms resize unblock
-// delay plus its empty follow-up frame; larger steps handle longer finite
-// delays and fake-timer jumps while remaining bounded against infinite loops.
+const MAX_POST_DRAIN_MICROTASK_ROUNDS = 4;
+const MICROTASK_TICKS_PER_ROUND = 2;
+// Modest monotonic increments (ms) applied from `Math.max(realNow, clockBaseline)`
+// only when synchronous real-time passes leave motion-dom's `processBatch`
+// pending. Capturing the active fake/spied clock baseline before restoring real
+// timers avoids huge synthetic jumps while covering DocumentProjectionNode's
+// 250 ms resize delay, typical finite delays/animations, and multi-tick
+// finite keepAlive callbacks, followed by a real-clock closing/resync pass.
 const MOTION_TIME_ADVANCE_STEP_MS = [
-  50, 50, 50, 50, 50, 50, 100, 200, 500, 1_000, 5_000, 60_000, 3_600_000,
-  86_400_000, 50,
+  50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 100, 100, 100,
+  100, 100, 100, 100, 100, 250, 250, 250, 250, 500, 500, 500, 500, 1_000, 1_000,
 ] as const;
+
+interface MotionFrameData {
+  delta: number;
+  timestamp: number;
+  isProcessing: boolean;
+}
+
+type MotionProcess = (data: MotionFrameData) => void;
+
+interface MotionRenderStep {
+  schedule: (
+    callback: MotionProcess,
+    keepAlive?: boolean,
+    immediate?: boolean,
+  ) => MotionProcess;
+  cancel: (callback: MotionProcess) => void;
+  process: (frameData: MotionFrameData) => void;
+}
+
+interface DrainPassResult {
+  invoked: Set<FrameRequestCallback>;
+  threw: boolean;
+}
+
+function recordClockBaseline(): void {
+  if (
+    typeof performance === "undefined" ||
+    typeof performance.now !== "function"
+  ) {
+    return;
+  }
+  try {
+    const current = performance.now();
+    if (Number.isFinite(current) && current > clockBaselineState.maxNow) {
+      clockBaselineState.maxNow = current;
+    }
+  } catch {
+    // Ignore broken custom performance.now getters while recording baseline.
+  }
+}
+
+function consumeClockBaseline(): number {
+  const baseline = clockBaselineState.maxNow;
+  clockBaselineState.maxNow = 0;
+  return baseline;
+}
 
 function hasPendingMotionFrameLoop(tracker: AnimationFrameTracker): boolean {
   for (const callback of tracker.pending.values()) {
@@ -854,32 +939,172 @@ function hasPendingMotionFrameLoop(tracker: AnimationFrameTracker): boolean {
   return false;
 }
 
+function sweepPendingAnimationFrames(tracker: AnimationFrameTracker): void {
+  for (const handle of [...tracker.pending.keys()]) {
+    tracker.pending.delete(handle);
+    tracker.rawCancel(handle);
+  }
+}
+
+async function flushMicrotasks(
+  ticks = MICROTASK_TICKS_PER_ROUND,
+): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function installSafeRenderStep(
+  step: MotionRenderStep,
+  flagRunNextFrame: () => void,
+): void {
+  let thisFrame = new Set<MotionProcess>();
+  let nextFrame = new Set<MotionProcess>();
+  let isProcessing = false;
+  let flushNextFrame = false;
+  const toKeepAlive = new WeakSet<MotionProcess>();
+  let latestFrameData: MotionFrameData = {
+    delta: 0,
+    timestamp: 0,
+    isProcessing: false,
+  };
+
+  const triggerCallback = (callback: MotionProcess) => {
+    if (toKeepAlive.has(callback)) {
+      step.schedule(callback);
+      flagRunNextFrame();
+    }
+    callback(latestFrameData);
+  };
+
+  step.schedule = (callback, keepAlive = false, immediate = false) => {
+    const addToCurrentFrame = immediate && isProcessing;
+    const queue = addToCurrentFrame ? thisFrame : nextFrame;
+    if (keepAlive) toKeepAlive.add(callback);
+    queue.add(callback);
+    return callback;
+  };
+
+  step.cancel = (callback) => {
+    nextFrame.delete(callback);
+    toKeepAlive.delete(callback);
+  };
+
+  step.process = (frameData) => {
+    latestFrameData = frameData;
+    if (isProcessing) {
+      flushNextFrame = true;
+      return;
+    }
+    isProcessing = true;
+    const prevFrame = thisFrame;
+    thisFrame = nextFrame;
+    nextFrame = prevFrame;
+    let threw = false;
+    try {
+      thisFrame.forEach(triggerCallback);
+    } catch (error) {
+      threw = true;
+      throw error;
+    } finally {
+      thisFrame.clear();
+      isProcessing = false;
+      if (threw) {
+        flushNextFrame = false;
+      }
+    }
+    if (flushNextFrame) {
+      flushNextFrame = false;
+      step.process(frameData);
+    }
+  };
+}
+
+// Recovers motion-dom's singleton render batcher after a callback throws inside
+// `processBatch` (which leaves `frameData.isProcessing` and the throwing step's
+// private `isProcessing` stuck at `true`) or when a non-convergent `keepAlive`
+// loop exhausts the teardown drain budget. Replaces each step's methods with
+// clean empty `try/finally`-safe queues and runs one empty batch on the real
+// clock so `runNextFrame`, `isProcessing`, and `frameData.timestamp` all reset.
+async function resetMotionFrameLoop(
+  tracker: AnimationFrameTracker,
+  motionCallbacks: ReadonlySet<FrameRequestCallback>,
+): Promise<void> {
+  sweepPendingAnimationFrames(tracker);
+
+  const motionMod = (await import("motion/react")) as unknown as {
+    frame: Record<
+      string,
+      (cb: MotionProcess, keepAlive?: boolean, immediate?: boolean) => unknown
+    >;
+    frameData: MotionFrameData;
+    frameSteps: Record<string, MotionRenderStep>;
+  };
+  const { frame, frameData, frameSteps } = motionMod;
+  const noopProcess: MotionProcess = () => undefined;
+  const flagRunNextFrame = () => {
+    frame.postRender?.(noopProcess);
+    frameSteps.postRender?.cancel(noopProcess);
+  };
+
+  for (const step of Object.values(frameSteps)) {
+    installSafeRenderStep(step, flagRunNextFrame);
+  }
+
+  const callbacksToResync = new Set<FrameRequestCallback>(motionCallbacks);
+  if (tracker.lastMotionCallback) {
+    callbacksToResync.add(tracker.lastMotionCallback);
+  }
+  const realNow =
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : 0;
+  for (const callback of callbacksToResync) {
+    callback(realNow);
+  }
+  frameData.isProcessing = false;
+  frameData.timestamp = realNow;
+
+  sweepPendingAnimationFrames(tracker);
+}
+
 function drainAnimationFramePass(
   tracker: AnimationFrameTracker,
   timestamp: number,
-): Set<FrameRequestCallback> {
+  errors: unknown[],
+): DrainPassResult {
   const motionCallbacks = new Set<FrameRequestCallback>();
   for (const [handle, callback] of [...tracker.pending.entries()]) {
     tracker.pending.delete(handle);
     tracker.rawCancel(handle);
     if (isMotionFrameLoop(callback)) {
+      tracker.lastMotionCallback = callback;
       motionCallbacks.add(callback);
     }
   }
+  let threw = false;
   for (const callback of motionCallbacks) {
-    callback(timestamp);
+    try {
+      callback(timestamp);
+    } catch (error) {
+      errors.push(error);
+      threw = true;
+    }
   }
-  return motionCallbacks;
+  return { invoked: motionCallbacks, threw };
 }
 
 function drainMotionLoopWithSimulatedTime(
   tracker: AnimationFrameTracker,
-): void {
+  clockBaseline: number,
+  errors: unknown[],
+): { advancedMotionCallbacks: Set<FrameRequestCallback>; threw: boolean } {
+  const advancedMotionCallbacks = new Set<FrameRequestCallback>();
   if (
     typeof performance === "undefined" ||
     typeof performance.now !== "function"
   ) {
-    return;
+    return { advancedMotionCallbacks, threw: false };
   }
   const priorNowDescriptor = Object.getOwnPropertyDescriptor(
     performance,
@@ -893,13 +1118,16 @@ function drainMotionLoopWithSimulatedTime(
     !canDefineNow &&
     priorNowDescriptor !== undefined &&
     priorNowDescriptor.writable === true;
-  if (!canDefineNow && !canAssignNow) return;
+  if (!canDefineNow && !canAssignNow) {
+    return { advancedMotionCallbacks, threw: false };
+  }
 
   const priorNow = canAssignNow ? performance.now : undefined;
   const baseRealNow = performance.now();
+  const baseClock = Math.max(baseRealNow, clockBaseline);
   let simulatedOffsetMs = 0;
-  const syntheticNow = () => baseRealNow + simulatedOffsetMs;
-  const advancedMotionCallbacks = new Set<FrameRequestCallback>();
+  const syntheticNow = () => baseClock + simulatedOffsetMs;
+  let threw = false;
 
   try {
     if (canDefineNow) {
@@ -916,12 +1144,17 @@ function drainMotionLoopWithSimulatedTime(
     for (const stepMs of MOTION_TIME_ADVANCE_STEP_MS) {
       if (!hasPendingMotionFrameLoop(tracker)) break;
       simulatedOffsetMs += stepMs;
-      const invoked = drainAnimationFramePass(
+      const pass = drainAnimationFramePass(
         tracker,
-        baseRealNow + simulatedOffsetMs,
+        baseClock + simulatedOffsetMs,
+        errors,
       );
-      for (const callback of invoked) {
+      for (const callback of pass.invoked) {
         advancedMotionCallbacks.add(callback);
+      }
+      if (pass.threw) {
+        threw = true;
+        break;
       }
     }
   } finally {
@@ -936,46 +1169,205 @@ function drainMotionLoopWithSimulatedTime(
     }
   }
 
-  // Once the keepAlive loop has drained naturally (`runNextFrame === false` and
-  // all step queues are empty), run one empty pass on the restored real clock
-  // so motion-dom's `frameData.timestamp` resyncs to real `performance.now()`
-  // instead of remaining at the synthetic future timestamp.
-  if (advancedMotionCallbacks.size > 0 && !hasPendingMotionFrameLoop(tracker)) {
-    const realNow = performance.now();
-    for (const callback of advancedMotionCallbacks) {
-      callback(realNow);
-    }
-  }
+  return { advancedMotionCallbacks, threw };
 }
 
-function cancelPendingAnimationFrames() {
-  const tracker = globalRegistry[ANIMATION_FRAME_TRACKER];
-  if (!tracker || tracker.pending.size === 0) return;
+async function drainPendingAnimationFramesOnce(
+  tracker: AnimationFrameTracker,
+  clockBaseline: number,
+  errors: unknown[],
+): Promise<{ resynced: boolean }> {
+  const seenMotionCallbacks = new Set<FrameRequestCallback>();
+
   // A Motion batch whose queued `update` callback triggers `frame.render(...)`
   // (for example, `animateMotionValue`'s `skipAnimations` final-keyframe flush)
   // sets `runNextFrame = true` inside `processBatch` and queues one follow-up
-  // empty `processBatch` frame. Cancelling that follow-up rAF without running
-  // it leaves `runNextFrame` stuck at `true` in motion-dom's singleton batcher,
-  // stalling every later animation in this shared worker. Drain Motion's loop
-  // in a strictly bounded loop until no follow-up `processBatch` remains.
+  // empty `processBatch` frame. Drain Motion's loop on the real clock first.
   for (let pass = 0; pass < MAX_MOTION_FRAME_DRAIN_PASSES; pass += 1) {
-    if (tracker.pending.size === 0) return;
-    const invoked = drainAnimationFramePass(tracker, performance.now());
-    if (invoked.size === 0) return;
+    if (tracker.pending.size === 0) return { resynced: false };
+    const result = drainAnimationFramePass(tracker, performance.now(), errors);
+    for (const callback of result.invoked) {
+      seenMotionCallbacks.add(callback);
+    }
+    if (result.threw) {
+      await resetMotionFrameLoop(tracker, seenMotionCallbacks);
+      return { resynced: true };
+    }
+    if (result.invoked.size === 0) return { resynced: false };
   }
+
+  if (!hasPendingMotionFrameLoop(tracker)) {
+    sweepPendingAnimationFrames(tracker);
+    return { resynced: false };
+  }
+
   // A keepAlive Motion callback waiting on wall-clock `performance.now()` (such
   // as DocumentProjectionNode's `delay(resizeUnblockUpdate, 250)` triggered by
   // window resize events) stays pending across synchronous real-time passes.
-  // Advance simulated `performance.now()` in bounded steps so it settles and
-  // clears `runNextFrame = false` naturally before falling back to cancelling
-  // any remaining handles.
+  // Advance simulated `performance.now()` from `Math.max(realNow, clockBaseline)`
+  // in bounded steps so it settles naturally before restoring real time.
+  const simulated = drainMotionLoopWithSimulatedTime(
+    tracker,
+    clockBaseline,
+    errors,
+  );
+  for (const callback of simulated.advancedMotionCallbacks) {
+    seenMotionCallbacks.add(callback);
+  }
+  if (simulated.threw) {
+    await resetMotionFrameLoop(tracker, seenMotionCallbacks);
+    return { resynced: true };
+  }
+
+  // Allow one final closing pass on the restored real clock: if the last
+  // simulated step cancelled a keepAlive callback, motion-dom still queued one
+  // empty closing batch to clear `runNextFrame = false`, which also resyncs
+  // `frameData.timestamp` to real `performance.now()`.
   if (hasPendingMotionFrameLoop(tracker)) {
-    drainMotionLoopWithSimulatedTime(tracker);
+    const closing = drainAnimationFramePass(tracker, performance.now(), errors);
+    for (const callback of closing.invoked) {
+      seenMotionCallbacks.add(callback);
+    }
+    if (closing.threw) {
+      await resetMotionFrameLoop(tracker, seenMotionCallbacks);
+      return { resynced: true };
+    }
+    if (hasPendingMotionFrameLoop(tracker)) {
+      await resetMotionFrameLoop(tracker, seenMotionCallbacks);
+      errors.push(
+        new Error(
+          "This test left a non-convergent Motion animation frame loop pending at teardown. " +
+            "Cancel keepAlive Motion frame callbacks before the test finishes.",
+        ),
+      );
+      return { resynced: true };
+    }
+    sweepPendingAnimationFrames(tracker);
+    return { resynced: true };
   }
-  for (const handle of [...tracker.pending.keys()]) {
-    tracker.pending.delete(handle);
-    tracker.rawCancel(handle);
+
+  // Once the keepAlive loop drained during simulated time (`runNextFrame ===
+  // false` and all step queues are empty), run one empty pass on the restored
+  // real clock so `frameData.timestamp` resyncs to real `performance.now()`.
+  if (simulated.advancedMotionCallbacks.size > 0) {
+    const realNow = performance.now();
+    let resyncThrew = false;
+    for (const callback of simulated.advancedMotionCallbacks) {
+      try {
+        callback(realNow);
+      } catch (error) {
+        errors.push(error);
+        resyncThrew = true;
+      }
+    }
+    if (resyncThrew) {
+      await resetMotionFrameLoop(tracker, seenMotionCallbacks);
+    }
+    sweepPendingAnimationFrames(tracker);
+    return { resynced: true };
   }
+
+  sweepPendingAnimationFrames(tracker);
+  return { resynced: false };
+}
+
+async function drainAndCancelPendingAnimationFrames(
+  clockBaseline: number,
+  errors: unknown[],
+): Promise<void> {
+  const tracker = globalRegistry[ANIMATION_FRAME_TRACKER];
+  if (!tracker) return;
+
+  let resynced = false;
+  if (tracker.motionLoopPoisoned) {
+    tracker.motionLoopPoisoned = false;
+    await resetMotionFrameLoop(tracker, new Set());
+    resynced = true;
+  }
+
+  for (let round = 0; round < MAX_POST_DRAIN_MICROTASK_ROUNDS; round += 1) {
+    if (tracker.pending.size > 0) {
+      const result = await drainPendingAnimationFramesOnce(
+        tracker,
+        round === 0 ? clockBaseline : 0,
+        errors,
+      );
+      if (result.resynced) resynced = true;
+    }
+    if (tracker.motionLoopPoisoned) {
+      tracker.motionLoopPoisoned = false;
+      await resetMotionFrameLoop(tracker, new Set());
+      resynced = true;
+    }
+    await flushMicrotasks();
+    if (tracker.pending.size === 0 && !tracker.motionLoopPoisoned) break;
+  }
+
+  if (tracker.motionLoopPoisoned) {
+    tracker.motionLoopPoisoned = false;
+    await resetMotionFrameLoop(tracker, new Set());
+    resynced = true;
+  }
+
+  if (tracker.pending.size > 0) {
+    if (hasPendingMotionFrameLoop(tracker)) {
+      await resetMotionFrameLoop(tracker, new Set());
+      resynced = true;
+    } else {
+      sweepPendingAnimationFrames(tracker);
+    }
+    errors.push(
+      new Error(
+        "This test kept scheduling animation frames from microtasks during teardown and did not converge.",
+      ),
+    );
+    await flushMicrotasks(1);
+    sweepPendingAnimationFrames(tracker);
+  }
+
+  // If an elevated clock (e.g., advanced fake timers) drove Motion frames that
+  // already completed before afterEach, resync `frameData.timestamp` to the
+  // real clock so the next test never sees a future timestamp.
+  if (
+    !resynced &&
+    tracker.lastMotionCallback &&
+    tracker.pending.size === 0 &&
+    typeof performance !== "undefined" &&
+    typeof performance.now === "function" &&
+    clockBaseline > performance.now()
+  ) {
+    const realNow = performance.now();
+    try {
+      tracker.lastMotionCallback(realNow);
+    } catch (error) {
+      errors.push(error);
+      await resetMotionFrameLoop(
+        tracker,
+        new Set([tracker.lastMotionCallback]),
+      );
+    }
+    sweepPendingAnimationFrames(tracker);
+  }
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+function combineTeardownErrors(errors: unknown[]): Error | undefined {
+  if (errors.length === 0) return undefined;
+  if (errors.length === 1) return toError(errors[0]);
+  const [primary, ...secondary] = errors;
+  const primaryError = toError(primary);
+  const secondarySummary = secondary
+    .map((err) => (err instanceof Error ? err.message : String(err)))
+    .join("; ");
+  const plural = secondary.length > 1 ? "s" : "";
+  return new AggregateError(
+    errors,
+    `${primaryError.message} (additional afterEach teardown error${plural}: ${secondarySummary})`,
+    { cause: primary },
+  );
 }
 
 // A spy created on a timer while fake timers are on records the fake clock's
@@ -1003,44 +1395,97 @@ export function assertRealTimerGlobalsForTest() {
   assertRealTimerGlobals();
 }
 
-afterEach(() => {
-  try {
+async function runAfterEachCleanup(): Promise<void> {
+  const teardownErrors: unknown[] = [];
+  const capture = (fn: () => void) => {
+    try {
+      fn();
+    } catch (error) {
+      teardownErrors.push(error);
+    }
+  };
+
+  // Sample any elevated fake/spied clock before cleanup or timer restoration.
+  recordClockBaseline();
+
+  capture(() => {
     domHarness?.cleanup();
+  });
+  capture(() => {
     // Shared modules such as Motion's frame loop keep a "frame requested" flag
     // until their callback runs; dropping a fake frame or timer would stall
     // them for every later file in this worker, so pending ones run first.
     if (vi.isFakeTimers()) vi.runOnlyPendingTimers();
-  } finally {
+  });
+  // Re-sample in case pending fake timers advanced the clock before restore.
+  recordClockBaseline();
+
+  capture(() => {
     vi.useRealTimers();
+  });
+  capture(() => {
     vi.unstubAllEnvs();
+  });
+  capture(() => {
     restoreGlobalProperties();
-    for (const reset of preResetRegistry) reset();
-    // TanStack Query keeps focus and network state in module singletons that a
-    // test drives through browser events; a stale "offline" or "unfocused"
-    // would pause every later file's queries in this worker.
+  });
+  for (const reset of preResetRegistry) {
+    capture(reset);
+  }
+  // TanStack Query keeps focus and network state in module singletons that a
+  // test drives through browser events; a stale "offline" or "unfocused"
+  // would pause every later file's queries in this worker.
+  capture(() => {
     domHarness?.focusManager.setFocused(undefined);
     domHarness?.onlineManager.setOnline(true);
-    const unrecoverableClipboardGlobals = resetDocumentGlobals();
-    for (const reset of resetRegistry) reset();
-    // Timers first: a later assertion that throws must not leave a leaked fake
-    // timer or undrained jsdom animation frame on the window the next file shares.
-    try {
-      assertRealTimerGlobals();
-    } finally {
-      cancelPendingAnimationFrames();
-    }
-    // Re-sweep shared DOM descriptors after vi.restoreAllMocks() and
-    // vi.unstubAllGlobals() so a spy created over a raw Object.defineProperty
-    // override cannot write that leaked override back onto the shared window.
-    const postMockUnrecoverableGlobals = restoreSharedClipboardDescriptors();
+  });
+  let unrecoverableClipboardGlobals: string[] = [];
+  capture(() => {
+    unrecoverableClipboardGlobals = resetDocumentGlobals();
+  });
+  for (const reset of resetRegistry) {
+    capture(reset);
+  }
+  // Timers first: a later assertion that throws must not leave a leaked fake
+  // timer or undrained jsdom animation frame on the window the next file shares.
+  capture(() => {
+    assertRealTimerGlobals();
+  });
+
+  const clockBaseline = consumeClockBaseline();
+  await drainAndCancelPendingAnimationFrames(clockBaseline, teardownErrors);
+
+  // Re-sweep shared DOM descriptors after vi.restoreAllMocks() and
+  // vi.unstubAllGlobals() so a spy created over a raw Object.defineProperty
+  // override cannot write that leaked override back onto the shared window.
+  let postMockUnrecoverableGlobals: string[] = [];
+  capture(() => {
+    postMockUnrecoverableGlobals = restoreSharedClipboardDescriptors();
+  });
+  capture(() => {
     assertSharedClipboardDescriptorsRestored([
       ...new Set([
         ...unrecoverableClipboardGlobals,
         ...postMockUnrecoverableGlobals,
       ]),
     ]);
-    for (const assert of assertRegistry) assert();
+  });
+  for (const assert of assertRegistry) {
+    capture(assert);
   }
+
+  const combinedError = combineTeardownErrors(teardownErrors);
+  if (combinedError !== undefined) {
+    throw combinedError;
+  }
+}
+
+export function runAfterEachCleanupForTest(): Promise<void> {
+  return runAfterEachCleanup();
+}
+
+afterEach(async () => {
+  await runAfterEachCleanup();
 });
 
 if (typeof document !== "undefined") {
