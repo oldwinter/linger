@@ -34,6 +34,12 @@ type messageOutboxPayload struct {
 	CommittedOnServer         bool          `json:"committed_on_server,omitempty"`
 }
 
+func (s *AppStore) emitNavigate(tab int, path string) {
+	if s.onNavigate != nil {
+		s.onNavigate(tab, path)
+	}
+}
+
 func (s *AppStore) resetHelpersStateLocked() {
 	s.helpers = nil
 	s.allHelperAgents = nil

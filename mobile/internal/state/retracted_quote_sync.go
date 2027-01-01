@@ -398,6 +398,7 @@ func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, sess
 		}
 		s.mu.Unlock()
 	}
+	s.snapshotAndSyncPendingCacheScrubsFile(scope)
 	return surviving, scrubCtx, reconciled, firstErr
 }
 
@@ -587,6 +588,8 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 	}
 	scope := s.workspaceScope
 	gen := s.workspaceGen
+	connGen := s.connGen
+	offlineGen := s.offlineGen
 	afterPhase1Hook := s.testAfterRetractionPhase1
 	s.mu.Unlock()
 
@@ -655,14 +658,27 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 			phase2Aborted = true
 		}
 		s.cacheWriteMu.Unlock()
+		if scrubErr != nil {
+			s.snapshotAndSyncPendingCacheScrubsFile(scope)
+		}
 
 		if !phase2Aborted {
-			if stats, err := cs.Stats(phase2ScrubCtx); err == nil {
-				s.mu.Lock()
-				if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
-					s.cacheStats = stats
+			s.mu.RLock()
+			statsSeq := s.cacheStatsSeq
+			stillSameGen := s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) &&
+				s.workspaceGen == gen && s.connGen == connGen && s.offlineGen == offlineGen
+			s.mu.RUnlock()
+			if stillSameGen {
+				if stats, err := cs.Stats(phase2ScrubCtx); err == nil {
+					s.mu.Lock()
+					if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) &&
+						s.workspaceGen == gen && s.connGen == connGen && s.offlineGen == offlineGen &&
+						s.cacheStatsSeq == statsSeq {
+						s.cacheStats = stats
+						s.cacheStatsSeq++
+					}
+					s.mu.Unlock()
 				}
-				s.mu.Unlock()
 			}
 		}
 	}

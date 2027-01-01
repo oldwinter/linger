@@ -242,8 +242,12 @@ func (s *AppStore) scrubOutboxRowsUnderOutboxMu(
 				if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
 					delete(s.pausedTargetOutbox, item.ID)
 					delete(s.committedOutboxItems, item.ID)
+					delete(s.exhaustedOutboxItems, item.ID)
 					if len(s.committedOutboxItems) == 0 {
 						s.committedOutboxOrder = nil
+					}
+					if len(s.exhaustedOutboxItems) == 0 {
+						s.exhaustedOutboxOrder = nil
 					}
 				}
 				s.mu.Unlock()
@@ -446,6 +450,9 @@ func (s *AppStore) preflightOutboxQuotes(
 			cleanupSend()
 			effects := s.applyRetractionsPhase1And2Only(s.closeContext(), session, roomID, confirmedWithdrawn, true, 0, false)
 			if authFailErr != nil {
+				if effects.ev.CacheScrubError != "" || s.PendingCacheScrubCount() > 0 {
+					s.flushPendingCacheScrubsBeforeExpiry(session)
+				}
 				unlockDrain()
 				if _, needsNotify := s.acceptReplayResultNoNotify(session, authFailErr); needsNotify && pendingNotify != nil {
 					*pendingNotify = true
@@ -454,7 +461,7 @@ func (s *AppStore) preflightOutboxQuotes(
 			}
 			var accountedErr error
 			if !stopDrain && firstCheckErr != nil {
-				continueNext, recErr := s.recordOutboxItemFailure(dCtx, session.Cache, *item, firstCheckErr, onAck)
+				continueNext, recErr := s.recordOutboxItemFailure(session.Cache, *item, firstCheckErr, onAck)
 				accountedErr = outboxAttemptAccountedError{err: recErr, continueNext: continueNext}
 			}
 			unlockDrain()
@@ -512,62 +519,6 @@ func (s *AppStore) preflightOutboxQuotes(
 			return false, nil
 		}
 	}
-}
-
-func (s *AppStore) recordCommittedOutboxItem(session OutboxSession, itemID int64) bool {
-	if itemID <= 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation) {
-		return false
-	}
-	if s.committedOutboxItems == nil {
-		s.committedOutboxItems = map[int64]struct{}{}
-	}
-	if _, exists := s.committedOutboxItems[itemID]; exists {
-		return true
-	}
-	s.committedOutboxItems[itemID] = struct{}{}
-	s.committedOutboxOrder = append(s.committedOutboxOrder, itemID)
-	for len(s.committedOutboxItems) > maxCommittedOutboxItems && len(s.committedOutboxOrder) > 0 {
-		oldest := s.committedOutboxOrder[0]
-		s.committedOutboxOrder = s.committedOutboxOrder[1:]
-		delete(s.committedOutboxItems, oldest)
-	}
-	if len(s.committedOutboxOrder) > maxCommittedOutboxItems*2 {
-		compacted := make([]int64, 0, len(s.committedOutboxItems))
-		for _, id := range s.committedOutboxOrder {
-			if _, ok := s.committedOutboxItems[id]; ok {
-				compacted = append(compacted, id)
-			}
-		}
-		s.committedOutboxOrder = compacted
-	}
-	return true
-}
-
-func (s *AppStore) hasCommittedOutboxItem(itemID int64) bool {
-	if itemID <= 0 {
-		return false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.committedOutboxItems[itemID]
-	return ok
-}
-
-func (s *AppStore) clearCommittedOutboxItem(itemID int64) {
-	if itemID <= 0 {
-		return
-	}
-	s.mu.Lock()
-	delete(s.committedOutboxItems, itemID)
-	if len(s.committedOutboxItems) == 0 {
-		s.committedOutboxOrder = nil
-	}
-	s.mu.Unlock()
 }
 
 func normalizeCreateMessageRequest(req api.CreateMessageRequest) api.CreateMessageRequest {

@@ -95,6 +95,7 @@ func (s *AppStore) ReindexCacheEmbeddings(ctx context.Context) (int, error) {
 		s.mu.Lock()
 		if s.cacheStore == cs {
 			s.cacheStats = st
+			s.cacheStatsSeq++
 		}
 		s.mu.Unlock()
 	}
@@ -284,14 +285,28 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 	ikey := fmt.Sprintf("handoff_%d", time.Now().UnixNano())
 
 	cs := session.Cache
+	var (
+		curSession OutboxSession
+		sameOwner  bool
+	)
 	if cs != nil {
 		if session.TenantID == "" {
 			return false, errors.New("state: handoff tenant unavailable")
 		}
-		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindEdgeHandoff, session.TenantID, pl); err != nil {
+		dbCtx, cancelDB, ctxErr := s.sameOwnerCacheContext(ctx, session, cs)
+		if ctxErr != nil {
+			return false, ctxErr
+		}
+		defer cancelDB()
+		if err := cs.EnqueueOutbox(dbCtx, ikey, OutboxKindEdgeHandoff, session.TenantID, pl); err != nil {
 			return false, err
 		}
-		s.refreshEdgeHandoffCount(ctx)
+		s.mu.RLock()
+		curSession, sameOwner = s.sameOfflineWorkspaceLocked(session, cs)
+		s.mu.RUnlock()
+		if sameOwner {
+			s.refreshEdgeHandoffCount(dbCtx)
+		}
 	} else {
 		s.mu.Lock()
 		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
@@ -311,6 +326,8 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 		if drainErr == nil && sent > 0 {
 			return true, nil
 		}
+	} else if cs != nil && sameOwner {
+		s.scheduleLateOutboxDrainIfRecovered(cs, curSession.Scope, curSession.TenantID)
 	}
 	return false, nil
 }
@@ -455,6 +472,7 @@ func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
 	s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
 	if stErr == nil {
 		s.cacheStats = st
+		s.cacheStatsSeq++
 	}
 	s.mu.Unlock()
 }

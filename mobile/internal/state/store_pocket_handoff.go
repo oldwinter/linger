@@ -376,14 +376,28 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 		QueuedAt:     time.Now().UTC(),
 	}
 	cs := session.Cache
+	var (
+		curSession OutboxSession
+		sameOwner  bool
+	)
 	if cs != nil {
 		if session.TenantID == "" {
 			return 0, errors.New("state: quick-ask tenant unavailable")
 		}
-		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindQuickAsk, session.TenantID, pl); err != nil {
+		dbCtx, cancelDB, ctxErr := s.sameOwnerCacheContext(ctx, session, cs)
+		if ctxErr != nil {
+			return 0, ctxErr
+		}
+		defer cancelDB()
+		if err := cs.EnqueueOutbox(dbCtx, ikey, OutboxKindQuickAsk, session.TenantID, pl); err != nil {
 			return 0, err
 		}
-		s.refreshQuickAskCount(ctx)
+		s.mu.RLock()
+		curSession, sameOwner = s.sameOfflineWorkspaceLocked(session, cs)
+		s.mu.RUnlock()
+		if sameOwner {
+			s.refreshQuickAskCount(dbCtx)
+		}
 	} else {
 		s.mu.Lock()
 		if s.dataDir != "" || s.connGen != 0 || s.biometricLocked || session != s.outboxSessionLocked() {
@@ -404,6 +418,9 @@ func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSessi
 	total := s.pendingQuickAsks + len(s.memQuickAsks)
 	s.mu.RUnlock()
 	s.notify()
+	if cs != nil && sameOwner && (!session.Online || !session.Verified || curSession.Generation != session.Generation) {
+		s.scheduleLateOutboxDrainIfRecovered(cs, curSession.Scope, curSession.TenantID)
+	}
 	return total, nil
 }
 
@@ -583,6 +600,7 @@ func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
 	s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
 	if stErr == nil {
 		s.cacheStats = st
+		s.cacheStatsSeq++
 	}
 	s.mu.Unlock()
 }

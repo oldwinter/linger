@@ -42,6 +42,14 @@ func (s *AppStore) resetWorkspaceLocked() {
 			s.workspaceDraftMeta = make(map[string]map[string]RoomDraftMeta)
 		}
 		s.workspaceDraftMeta[s.workspaceScope] = cloneDraftMetaMap(s.roomDraftMeta)
+		if len(s.pendingCacheScrubs) > 0 {
+			if s.workspacePendingCacheScrubs == nil {
+				s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
+			}
+			s.workspacePendingCacheScrubs[s.workspaceScope] = clonePendingCacheScrubs(s.pendingCacheScrubs)
+		} else if s.workspacePendingCacheScrubs != nil {
+			delete(s.workspacePendingCacheScrubs, s.workspaceScope)
+		}
 	}
 	s.workspaceScope = ""
 	s.recheckIdentity = false
@@ -80,6 +88,8 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.pausedTargetOutbox = nil
 	s.committedOutboxItems = nil
 	s.committedOutboxOrder = nil
+	s.exhaustedOutboxItems = nil
+	s.exhaustedOutboxOrder = nil
 	s.localModels = nil
 	s.offlineViewingCache = false
 	s.actors = nil
@@ -291,6 +301,15 @@ func (s *AppStore) bindWorkspaceSession(
 		if draftMeta := s.workspaceDraftMeta[scope]; draftMeta != nil {
 			s.roomDraftMeta = draftMeta
 			delete(s.workspaceDraftMeta, scope)
+		}
+		if pendingScrubs := s.workspacePendingCacheScrubs[scope]; len(pendingScrubs) > 0 {
+			s.pendingCacheScrubs = pendingScrubs
+			delete(s.workspacePendingCacheScrubs, scope)
+			for rid, idSet := range pendingScrubs {
+				for id := range idSet {
+					s.recordRetractedIDLocked(rid, id)
+				}
+			}
 		}
 	} else if s.identity == nil && me != nil {
 		s.advanceWorkspaceLocked()
@@ -610,6 +629,7 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	defer s.mu.Unlock()
 	if s.sameWorkspaceSessionLocked(session) {
 		s.cacheStats = stats
+		s.cacheStatsSeq++
 	}
 }
 

@@ -860,6 +860,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			s.mu.Lock()
 			if s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq && s.outboxSessionLocked().Generation == session.Generation {
 				s.cacheStats = st
+				s.cacheStatsSeq++
 			}
 			s.mu.Unlock()
 		}

@@ -215,7 +215,7 @@ func (s *AppStore) scheduleLateOutboxDrainIfRecovered(cs *cache.Store, scope, te
 	if cur.Verified && cur.Online && cur.Client != nil &&
 		cur.Scope != "" && cur.Scope == scope &&
 		cur.TenantID == tenantID && cur.Cache == cs &&
-		(s.phase == PhaseConnected || s.phase == PhaseReconnecting) {
+		s.phase != PhaseDisconnected && s.phase != PhaseExpired {
 		recoverSession = cur
 		recoverCtx = s.connSessionCtx
 		if recoverCtx == nil {
@@ -327,71 +327,6 @@ func (s *AppStore) enqueueMessageOutbox(
 	return api.Message{}, nil
 }
 
-// outboxAttemptAccountedError marks a preflight/send failure whose SQLite
-// attempt increment or MaxOutboxAttempts ACK-deletion was already recorded
-// under outboxMu.Lock() before releasing messageDrainMu for callbacks.
-type outboxAttemptAccountedError struct {
-	err          error
-	continueNext bool
-}
-
-func (e outboxAttemptAccountedError) Error() string { return e.err.Error() }
-func (e outboxAttemptAccountedError) Unwrap() error { return e.err }
-
-func (s *AppStore) recordOutboxItemFailure(
-	ctx context.Context,
-	cs *cache.Store,
-	item cache.OutboxItem,
-	sendErr error,
-	onAck func(cache.OutboxItem),
-) (continueNext bool, retErr error) {
-	if errors.Is(sendErr, cache.ErrPermanentOutboxFailure) {
-		s.outboxMu.Lock()
-		ackErr := cs.AckOutbox(ctx, item.ID)
-		if ackErr == nil && onAck != nil {
-			onAck(item)
-		}
-		s.outboxMu.Unlock()
-		if ackErr != nil {
-			return false, ackErr
-		}
-		return true, sendErr
-	}
-	// Read the authoritative live SQLite Attempts count under outboxMu.Lock()
-	// so re-entrant drains that already incremented Attempts never miss
-	// exhaustion at MaxOutboxAttempts.
-	s.outboxMu.Lock()
-	liveItem, exists, getErr := cs.GetOutboxItem(ctx, item.ID)
-	if getErr != nil {
-		s.outboxMu.Unlock()
-		return false, getErr
-	}
-	if !exists {
-		if onAck != nil {
-			onAck(item)
-		}
-		s.outboxMu.Unlock()
-		return false, sendErr
-	}
-	if liveItem.Attempts+1 >= cache.MaxOutboxAttempts {
-		ackErr := cs.AckOutbox(ctx, item.ID)
-		if ackErr == nil && onAck != nil {
-			onAck(liveItem)
-		}
-		s.outboxMu.Unlock()
-		if ackErr != nil {
-			return false, ackErr
-		}
-		return true, sendErr
-	}
-	markErr := cs.MarkOutboxAttempt(ctx, item.ID, sendErr.Error())
-	s.outboxMu.Unlock()
-	if markErr != nil {
-		return false, markErr
-	}
-	return false, sendErr
-}
-
 // drainMessageOutboxItems replays message.create outbox rows while serializing
 // SQLite list/ack/attempt mutations and paused-marker cleanup against exclusive
 // retraction scrubs under s.outboxMu (never holding outboxMu across sendFn I/O
@@ -433,6 +368,24 @@ func (s *AppStore) drainMessageOutboxItems(
 		if ctx.Err() != nil {
 			return sent, ctx.Err()
 		}
+		if exhaustedErr, exhausted := s.exhaustedOutboxItemError(cs, item.ID); exhausted || item.Attempts >= cache.MaxOutboxAttempts {
+			s.outboxMu.Lock()
+			ackErr := cs.AckOutbox(s.closeContext(), item.ID)
+			if ackErr == nil {
+				s.clearExhaustedOutboxItem(item.ID)
+				if onAck != nil {
+					onAck(item)
+				}
+			}
+			s.outboxMu.Unlock()
+			if ackErr != nil {
+				return sent, ackErr
+			}
+			if exhaustedErr != nil {
+				lastErr = exhaustedErr
+			}
+			continue
+		}
 		if sendErr := sendFn(ctx, item); sendErr != nil {
 			if errors.Is(sendErr, cache.ErrSkipOutboxItem) {
 				continue
@@ -452,7 +405,7 @@ func (s *AppStore) drainMessageOutboxItems(
 				}
 				return sent, accountedErr.err
 			}
-			continueNext, failErr := s.recordOutboxItemFailure(ctx, cs, item, sendErr, onAck)
+			continueNext, failErr := s.recordOutboxItemFailure(cs, item, sendErr, onAck)
 			if continueNext {
 				lastErr = failErr
 				continue

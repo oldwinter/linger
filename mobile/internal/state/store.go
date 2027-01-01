@@ -184,6 +184,7 @@ type AppStore struct {
 	cacheWriteMu sync.RWMutex
 	outboxMu     sync.RWMutex
 	retractedEmitState
+	outboxRuntimeState
 	sessionTheme                *config.ThemePreference
 	sessionLang                 *config.LanguagePreference
 	connGen                     uint64
@@ -892,6 +893,7 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 		}
 		s.routines = nil
 		s.cacheStats = st
+		s.cacheStatsSeq++
 	}
 	s.mu.Unlock()
 	s.notify()
@@ -2362,12 +2364,6 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 	return changed
 }
 
-func (s *AppStore) emitNavigate(tab int, path string) {
-	if s.onNavigate != nil {
-		s.onNavigate(tab, path)
-	}
-}
-
 func (s *AppStore) notifyHTTPClientReady(client *http.Client) {
 	if s.onHTTPClientReady != nil {
 		s.onHTTPClientReady(client)
@@ -2391,6 +2387,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	ctx, release := session.Bind(ctx)
 	defer release()
+	s.reconcilePendingCacheScrubsOnMount(ctx, session, cs)
 	rooms, _ := cs.ListRooms(ctx, tenantID)
 	wis, _ := cs.ListWorkItems(ctx, tenantID)
 	docs, _ := cs.ListDocuments(ctx, tenantID)
@@ -2441,6 +2438,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		s.attachRecoveredDraftsLocked()
 	}
 	s.cacheStats = stats
+	s.cacheStatsSeq++
 	s.pendingHandoffs = countEdgeHandoffs(handoffs, tenantID)
 	s.pendingQuickAsks = countQuickAsks(quickAsks, tenantID)
 	s.mu.Unlock()

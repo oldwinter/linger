@@ -699,6 +699,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	onOutboxAck := func(item cache.OutboxItem) {
 		s.clearPausedTargetOutboxItem(item.ID)
 		s.clearCommittedOutboxItem(item.ID)
+		s.clearExhaustedOutboxItem(item.ID)
 	}
 	sent, err := s.drainMessageOutboxItems(ctx, session.Cache, matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		// Always reload the live SQLite outbox row before inspecting or mutating
