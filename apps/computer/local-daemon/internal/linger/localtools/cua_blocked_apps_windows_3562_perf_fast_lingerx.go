@@ -128,7 +128,7 @@ func computeWindowsLaunchPayloadSig(step map[string]any) (windowsLaunchPayloadSi
 		if sk := windowsStructuredLauncherKindForExe(ref); sk != winStructuredLauncherNone {
 			sig.roleBits |= 1 << (16 + uint32(sk))
 		}
-		if isPosixScriptInterpreter(ref) || isPosixExternalWrapper(ref) || isPosixGitCommand(ref) || isWindowsMshtaLauncher(ref) || isWindowsRundll32Launcher(ref) {
+		if isPosixScriptInterpreter(ref) || isPosixExternalWrapper(ref) || isPosixGitCommand(ref) || isPosixExecTool3603(ref) || isWindowsMshtaLauncher(ref) || isWindowsRundll32Launcher(ref) {
 			sig.roleBits |= 1 << 28
 		}
 	}

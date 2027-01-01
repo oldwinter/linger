@@ -310,28 +310,24 @@ func normalizePythonCodeForScan(code string) string {
 		b.WriteByte(ch)
 		i++
 	}
-	// Collapse whitespace around `.` so `os . system` / `os .\nsystem` -> `os.system`.
+	// Collapse whitespace around `.` in O(N) using in-place `[]byte` truncation
+	// so `os . system` / `os .\nsystem` -> `os.system` without O(N^2) rebuilds.
 	raw := b.String()
 	if !strings.ContainsRune(raw, '.') {
 		return raw
 	}
-	var collapsed strings.Builder
-	collapsed.Grow(len(raw))
+	out := make([]byte, 0, len(raw))
 	for k := 0; k < len(raw); k++ {
 		if raw[k] == '.' {
 			// Trim trailing horizontal space already written before `.`
 			// ONLY when preceded by an identifier/closing bracket (not float `.5`).
-			curStr := collapsed.String()
-			trimmedLen := len(curStr)
-			for trimmedLen > 0 && (curStr[trimmedLen-1] == ' ' || curStr[trimmedLen-1] == '\t') {
+			trimmedLen := len(out)
+			for trimmedLen > 0 && (out[trimmedLen-1] == ' ' || out[trimmedLen-1] == '\t') {
 				trimmedLen--
 			}
-			if trimmedLen > 0 && (isASCIIIdentChar(curStr[trimmedLen-1]) || curStr[trimmedLen-1] == ')' || curStr[trimmedLen-1] == ']') {
-				if trimmedLen < len(curStr) {
-					collapsed.Reset()
-					collapsed.WriteString(curStr[:trimmedLen])
-				}
-				collapsed.WriteByte('.')
+			if trimmedLen > 0 && (isASCIIIdentChar(out[trimmedLen-1]) || out[trimmedLen-1] == ')' || out[trimmedLen-1] == ']') {
+				out = out[:trimmedLen]
+				out = append(out, '.')
 				next := k + 1
 				for next < len(raw) && (raw[next] == ' ' || raw[next] == '\t' || raw[next] == '\r' || raw[next] == '\n') {
 					next++
@@ -342,9 +338,209 @@ func normalizePythonCodeForScan(code string) string {
 				continue
 			}
 		}
-		collapsed.WriteByte(raw[k])
+		out = append(out, raw[k])
 	}
-	return collapsed.String()
+	return string(out)
+}
+
+func isPythonExecStdlibModuleWord(mod string) bool {
+	switch mod {
+	case "code", "profile", "trace", "pydoc", "pdb", "bdb", "cprofile", "doctest", "runpy", "_posixsubprocess":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasPythonDangerousModuleImport detects `import <mod>` / `from <mod> import`
+// for common-word stdlib executor modules (`code`, `profile`, `trace`) so
+// variable names like `code = 200` stay zero-FP while importing those modules
+// is blocked.
+func hasPythonDangerousModuleImport(low string) bool {
+	if !strings.Contains(low, "import") {
+		return false
+	}
+	n := len(low)
+	readIdent := func(pos int) (string, int) {
+		end := pos
+		for end < n && (isASCIIIdentChar(low[end]) || low[end] == '.') {
+			end++
+		}
+		return low[pos:end], end
+	}
+	for pos := 0; pos < n; {
+		if !isASCIIIdentChar(low[pos]) {
+			pos++
+			continue
+		}
+		word, end := readIdent(pos)
+		pos = end
+		switch word {
+		case "from":
+			mStart := skipASCIIHorizSpace(low, pos)
+			mod, mEnd := readIdent(mStart)
+			root, _, _ := strings.Cut(mod, ".")
+			if isPythonExecStdlibModuleWord(root) {
+				after := skipASCIIHorizSpace(low, mEnd)
+				if after+6 <= n && low[after:after+6] == "import" && (after+6 == n || !isASCIIIdentChar(low[after+6])) {
+					return true
+				}
+			}
+		case "import":
+			cur := pos
+			for cur < n && low[cur] != '\n' && low[cur] != ';' {
+				cur = skipASCIIHorizSpace(low, cur)
+				if cur >= n || low[cur] == '\n' || low[cur] == ';' {
+					break
+				}
+				mod, mEnd := readIdent(cur)
+				root, _, _ := strings.Cut(mod, ".")
+				if isPythonExecStdlibModuleWord(root) {
+					return true
+				}
+				cur = mEnd
+				cur = skipASCIIHorizSpace(low, cur)
+				// Skip optional `as <alias>`.
+				if cur+2 <= n && low[cur:cur+2] == "as" && (cur+2 == n || !isASCIIIdentChar(low[cur+2])) {
+					cur = skipASCIIHorizSpace(low, cur+2)
+					_, cur = readIdent(cur)
+					cur = skipASCIIHorizSpace(low, cur)
+				}
+				if cur < n && low[cur] == ',' {
+					cur++
+					continue
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+// pythonHasUnsafeDictLookup scopes `__dict__` inspection to subscripted or
+// method-accessed `__dict__` (`__dict__[`, `__dict__.`) OR `.__dict__` on
+// dangerous modules/meta-objects (including `import os as o` / `x = os`
+// aliases), allowing benign `import os; class A: x=1; print(os.getcwd(), A().__dict__)`.
+func pythonHasUnsafeDictLookup(low string) bool {
+	if !containsIdentWord(low, "__dict__") {
+		return false
+	}
+	if strings.Contains(low, "__dict__[") || strings.Contains(low, "__dict__.") {
+		return true
+	}
+	dangerNames := map[string]bool{
+		"os": true, "posix": true, "nt": true, "sys": true, "builtins": true,
+		"__builtins__": true, "importlib": true, "subprocess": true, "pty": true,
+		"ctypes": true, "asyncio": true, "__class__": true, "__base__": true,
+		"__bases__": true, "__mro__": true, "__globals__": true, "__init__": true,
+	}
+	n := len(low)
+	// Track `import <danger> as <alias>` and `<alias> = <danger>`.
+	for pos := 0; pos < n; {
+		if !isASCIIIdentChar(low[pos]) {
+			pos++
+			continue
+		}
+		end := pos
+		for end < n && isASCIIIdentChar(low[end]) {
+			end++
+		}
+		w := low[pos:end]
+		if dangerNames[w] {
+			after := skipASCIIHorizSpace(low, end)
+			if after+2 < n && low[after:after+2] == "as" && !isASCIIIdentChar(low[after+2]) {
+				aStart := skipASCIIHorizSpace(low, after+2)
+				aEnd := aStart
+				for aEnd < n && isASCIIIdentChar(low[aEnd]) {
+					aEnd++
+				}
+				if aEnd > aStart {
+					dangerNames[low[aStart:aEnd]] = true
+				}
+			}
+			before := skipASCIIHorizSpaceBack(low, pos-1)
+			if before >= 0 && low[before] == '=' && (before == 0 || low[before-1] != '=' && low[before-1] != '!' && low[before-1] != '<' && low[before-1] != '>') {
+				lhsEnd := skipASCIIHorizSpaceBack(low, before-1)
+				lhsStart := lhsEnd
+				for lhsStart >= 0 && isASCIIIdentChar(low[lhsStart]) {
+					lhsStart--
+				}
+				if lhsEnd >= lhsStart+1 {
+					dangerNames[low[lhsStart+1:lhsEnd+1]] = true
+				}
+			}
+		}
+		pos = end
+	}
+	const key = "__dict__"
+	for pos := 0; pos+len(key) <= n; {
+		idx := strings.Index(low[pos:], key)
+		if idx < 0 {
+			return false
+		}
+		start := pos + idx
+		end := start + len(key)
+		pos = end
+		if (start > 0 && isASCIIIdentChar(low[start-1])) || (end < n && isASCIIIdentChar(low[end])) {
+			continue
+		}
+		if start == 0 || low[start-1] != '.' {
+			return true
+		}
+		rEnd := skipASCIIHorizSpaceBack(low, start-2)
+		if rEnd < 0 || low[rEnd] == ']' {
+			return true
+		}
+		if low[rEnd] == ')' {
+			depth := 1
+			openP := rEnd - 1
+			for openP >= 0 && depth > 0 {
+				if low[openP] == ')' {
+					depth++
+				} else if low[openP] == '(' {
+					depth--
+				}
+				openP--
+			}
+			if depth != 0 {
+				return true
+			}
+			openP++
+			inner := low[openP+1 : rEnd]
+			if containsIdentWord(inner, "lambda") {
+				return true
+			}
+			for dn := range dangerNames {
+				if containsIdentWord(inner, dn) {
+					return true
+				}
+			}
+			if openP > 0 && isASCIIIdentChar(low[openP-1]) {
+				cStart := openP - 1
+				for cStart >= 0 && isASCIIIdentChar(low[cStart]) {
+					cStart--
+				}
+				callee := low[cStart+1 : openP]
+				if dangerNames[callee] || callee == "type" || callee == "object" || callee == "super" {
+					return true
+				}
+			}
+			continue
+		}
+		if isASCIIIdentChar(low[rEnd]) {
+			rStart := rEnd
+			for rStart >= 0 && isASCIIIdentChar(low[rStart]) {
+				rStart--
+			}
+			recv := low[rStart+1 : rEnd+1]
+			if dangerNames[recv] {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // containsPythonStandaloneBuiltinRef matches standalone Python builtin
@@ -397,7 +593,9 @@ func analyzePosixPythonCode3562(code string) []*permission.Desktop {
 	low := asciiLowerString(codeOnly)
 	for _, mod := range []string{
 		"subprocess", "pty", "ctypes", "cffi", "win32process", "win32api", "win32com",
-		"importlib", "webbrowser", "timeit", "__builtins__", "builtins",
+		"importlib", "webbrowser", "timeit",
+		"pydoc", "pdb", "bdb", "cprofile", "doctest", "runpy", "_posixsubprocess",
+		"__builtins__", "builtins",
 		"__getattribute__", "__subclasses__", "__globals__",
 		"attrgetter", "create_subprocess_shell", "create_subprocess_exec",
 	} {
@@ -405,14 +603,11 @@ func analyzePosixPythonCode3562(code string) []*permission.Desktop {
 			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python process/dynamic execution module " + mod)}
 		}
 	}
-	if containsIdentWord(low, "__dict__") {
-		if strings.Contains(low, "__dict__[") || strings.Contains(low, "__dict__.") ||
-			containsIdentWord(low, "os") || containsIdentWord(low, "posix") ||
-			containsIdentWord(low, "nt") || containsIdentWord(low, "sys") ||
-			containsIdentWord(low, "import") || containsIdentWord(low, "__class__") ||
-			containsIdentWord(low, "__base__") || containsIdentWord(low, "__mro__") {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python __dict__ dynamic lookup")}
-		}
+	if hasPythonDangerousModuleImport(low) {
+		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python stdlib execution module import")}
+	}
+	if pythonHasUnsafeDictLookup(low) {
+		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python __dict__ dynamic lookup")}
 	}
 	if hasPythonDangerousFromImport(low) {
 		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX python from-import process execution primitive")}

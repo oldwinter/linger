@@ -665,6 +665,14 @@ func tokenHasPosixCommandGlob(tok string) bool {
 			return true
 		}
 	}
+	// Bash extglob patterns: `@(...)`, `+(...)`, `*(...)`, `?(...)`, `!(...)`.
+	for i := 0; i+2 < len(s); i++ {
+		if s[i+1] == '(' && (s[i] == '@' || s[i] == '+' || s[i] == '*' || s[i] == '?' || s[i] == '!') {
+			if strings.IndexByte(s[i+2:], ')') >= 0 {
+				return true
+			}
+		}
+	}
 	return false
 }
 

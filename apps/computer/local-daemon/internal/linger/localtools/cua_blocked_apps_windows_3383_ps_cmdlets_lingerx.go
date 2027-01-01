@@ -280,6 +280,7 @@ func analyzePowerShellJobCmdletRaw(rawSegment string, depth int, allowTailFallba
 	}
 	var (
 		scriptBlockExpr string
+		initScriptExpr  string
 		filePathExpr    string
 		positionals     []string
 	)
@@ -306,11 +307,12 @@ func analyzePowerShellJobCmdletRaw(rawSegment string, depth int, allowTailFallba
 			switch {
 			case isUnambiguousOptionPrefix(lowFlag, "scriptblock", 2), lowFlag == "sb":
 				scriptBlockExpr = consumeVal()
+			case isUnambiguousOptionPrefix(lowFlag, "initializationscript", 2):
+				initScriptExpr = consumeVal()
 			case isUnambiguousOptionPrefix(lowFlag, "filepath", 2):
 				filePathExpr = consumeVal()
 			case isUnambiguousOptionPrefix(lowFlag, "name", 1),
 				isUnambiguousOptionPrefix(lowFlag, "argumentlist", 2),
-				isUnambiguousOptionPrefix(lowFlag, "initializationscript", 2),
 				isUnambiguousOptionPrefix(lowFlag, "workingdirectory", 2),
 				isUnambiguousOptionPrefix(lowFlag, "credential", 2),
 				lowFlag == "ea", isUnambiguousOptionPrefix(lowFlag, "erroraction", 6),
@@ -332,22 +334,26 @@ func analyzePowerShellJobCmdletRaw(rawSegment string, depth int, allowTailFallba
 		}
 		out = append(out, windowsDesktopCandidatesFromString(folded, true)...)
 	}
-	sb := strings.TrimSpace(scriptBlockExpr)
-	if sb == "" {
-		return out, true
-	}
-	if strings.HasPrefix(sb, "{") && isBalancedPowerShellOuterPair(sb, '{', '}') {
-		inner := strings.TrimSpace(sb[1 : len(sb)-1])
-		if inner != "" {
-			if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(inner, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
-				out = append(out, blockCands...)
-			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(inner, true, 0, allowTailFallback)...)
-			}
+	inspectBlock := func(expr, label string) {
+		sb := strings.TrimSpace(expr)
+		if sb == "" {
+			return
 		}
-		return out, true
+		if strings.HasPrefix(sb, "{") && isBalancedPowerShellOuterPair(sb, '{', '}') {
+			inner := strings.TrimSpace(sb[1 : len(sb)-1])
+			if inner != "" {
+				if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(inner, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+					out = append(out, blockCands...)
+				} else {
+					out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(inner, true, 0, allowTailFallback)...)
+				}
+			}
+			return
+		}
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Start-Job "+label+" target"))
 	}
-	out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Start-Job ScriptBlock target"))
+	inspectBlock(initScriptExpr, "InitializationScript")
+	inspectBlock(scriptBlockExpr, "ScriptBlock")
 	return out, true
 }
 
@@ -362,7 +368,9 @@ func isPowerShellReflectionSensitiveType(typeLow string) bool {
 		typeLow == "managementclass" ||
 		typeLow == "system.reflection.assembly" ||
 		typeLow == "reflection.assembly" ||
-		typeLow == "assembly"
+		typeLow == "assembly" ||
+		isPowerShellParserType(typeLow) ||
+		isPowerShellCimSessionType(typeLow)
 }
 
 // analyzePowerShellDotNetReflection fails closed on .NET reflection lookup or
@@ -632,6 +640,12 @@ func isStdinExecutingCommand(argv []string) bool {
 		return isPosixGdbStdinExec(cur[1:])
 	case "make", "gmake":
 		return isPosixMakeStdinExec(cur[1:])
+	case "sqlite3":
+		return isPosixSqlite3StdinExec(cur[1:])
+	case "m4", "gm4":
+		return isPosixM4StdinExec(cur[1:])
+	case "ed":
+		return isPosixEdStdinExec(cur[1:])
 	default:
 		if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 			return isPosixGeneralInterpStdinExec(base, cur[1:])

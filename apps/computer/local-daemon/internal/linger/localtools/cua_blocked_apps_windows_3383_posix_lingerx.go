@@ -354,17 +354,9 @@ func analyzePosixFindArgs(args []string, depth int, allowTailFallback bool) []*p
 					}
 				}
 			}
-			if isPosixGitCommand(head) {
-				for idxG, ga := range effCmd[1:] {
-					t := strings.TrimSpace(ga)
-					if (t == "-c" || t == "--config-env") && idxG+2 < len(effCmd) && strings.Contains(effCmd[idxG+2], "{}") {
-						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec git config placeholder"))
-						break
-					}
-					if (strings.HasPrefix(t, "-c") || strings.HasPrefix(t, "--config-env=")) && strings.Contains(t, "{}") {
-						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec git config placeholder"))
-						break
-					}
+			if isPosixGitCommand(head) || isPosixExecTool3603(head) {
+				if hasPosixFindExecToolPlaceholder(head, effCmd[1:]) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX find -exec tool command placeholder"))
 				}
 			}
 			out = append(out, analyzePosixSubcommandArgv(subCmd, depth+1, allowTailFallback)...)

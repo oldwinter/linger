@@ -7,22 +7,118 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
+// hasPowerShellProviderVarAssign detects PowerShell provider-variable
+// assignment syntax anywhere in a statement outside quotes (`$function:x = ...`,
+// `${function:x} = ...`, `$a, $function:x = 1, $sb`, `[void](${function:x} = $sb)`,
+// `$a, $alias:x = 1, ('Start-'+'Process')`).
 func hasPowerShellProviderVarAssign(raw string) bool {
-	if !strings.ContainsRune(raw, '$') || !strings.ContainsRune(raw, ':') {
+	if !strings.ContainsRune(raw, '$') || !strings.ContainsRune(raw, ':') || !strings.ContainsRune(raw, '=') {
 		return false
 	}
-	s := strings.TrimSpace(unescapePowerShellBackticks(normalizePowerShellCommandText(raw)))
-	for strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end <= 0 {
-			break
-		}
-		s = strings.TrimSpace(s[end+1:])
-	}
+	s := unescapePowerShellBackticks(normalizePowerShellCommandText(raw))
 	low := asciiLowerString(s)
-	if strings.HasPrefix(low, "$function:") || strings.HasPrefix(low, "${function:") ||
-		strings.HasPrefix(low, "$alias:") || strings.HasPrefix(low, "${alias:") {
-		return strings.ContainsRune(low, '=')
+	if !strings.Contains(low, "function:") && !strings.Contains(low, "alias:") {
+		return false
+	}
+	n := len(s)
+	inQuote := byte(0)
+	for i := 0; i < n; i++ {
+		ch := s[i]
+		if inQuote != 0 {
+			if ch == '`' && inQuote == '"' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == inQuote {
+				if i+1 < n && s[i+1] == inQuote {
+					i++
+					continue
+				}
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '`' && i+1 < n {
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			inQuote = ch
+			continue
+		}
+		if ch != '$' {
+			continue
+		}
+		j := i + 1
+		braced := false
+		if j < n && s[j] == '{' {
+			braced = true
+			j++
+		}
+		var matchedLen int
+		switch {
+		case strings.HasPrefix(low[j:], "function:"):
+			matchedLen = len("function:")
+		case strings.HasPrefix(low[j:], "alias:"):
+			matchedLen = len("alias:")
+		default:
+			continue
+		}
+		j += matchedLen
+		if braced {
+			endB := strings.IndexByte(s[j:], '}')
+			if endB < 0 {
+				continue
+			}
+			j += endB + 1
+		} else {
+			for j < n && (isASCIIIdentChar(s[j]) || s[j] == ':' || s[j] == '-' || s[j] == '.') {
+				j++
+			}
+		}
+		// Scan forward outside quotes at the same statement level for an unquoted `=` assignment.
+		scanQ := byte(0)
+		for k := j; k < n; k++ {
+			c := s[k]
+			if scanQ != 0 {
+				if c == '`' && scanQ == '"' && k+1 < n {
+					k++
+					continue
+				}
+				if c == scanQ {
+					if k+1 < n && s[k+1] == scanQ {
+						k++
+						continue
+					}
+					scanQ = 0
+				}
+				continue
+			}
+			if c == '`' && k+1 < n {
+				k++
+				continue
+			}
+			if c == '\'' || c == '"' {
+				scanQ = c
+				continue
+			}
+			if c == ';' || c == '{' || c == '}' || c == '\n' || c == '\r' {
+				break
+			}
+			if c == '=' {
+				prev := byte(0)
+				if k > 0 {
+					prev = s[k-1]
+				}
+				next := byte(0)
+				if k+1 < n {
+					next = s[k+1]
+				}
+				if prev != '=' && prev != '!' && prev != '<' && prev != '>' && next != '=' {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -120,16 +216,47 @@ func isPowerShellPipedAliasOrProviderSink(raw string, candidates []string) (stri
 			return "piped PowerShell " + d + ": PSProvider mutation target", true
 		}
 	}
-	// `Set-Content` / `sc` with a static non-provider filesystem path stays benign.
-	if headLow == "set-content" || headLow == "sc" {
-		for _, tok := range toks {
-			norm := normalizePowerShellToken(tok)
-			if strings.HasPrefix(norm, "-") {
+	if hasPowerShellSplatToken(toks) {
+		return "piped PowerShell PSProvider splatting mutation target", true
+	}
+	// `Set-Content`/`Copy-Item`/`Move-Item` (and aliases `sc`/`cp`/`mv`/`cpi`/`mi`)
+	// with an explicit non-provider path argument stay benign (e.g.
+	// `"hello" | Set-Content $outFile`), while `Set-Item`/`New-Item` and
+	// path-less pipeline bindings (`@{Path='Function:x'; Value=...} | Set-Content`)
+	// stay fail-closed.
+	isSetOrNewItem := headLow == "new-item" || headLow == "ni" || headLow == "set-item" || headLow == "si"
+	if !isSetOrNewItem {
+		hasExplicitPathArg := false
+		for i := 0; i < len(toks); i++ {
+			t := strings.TrimSpace(toks[i])
+			if t == "" {
 				continue
 			}
-			if _, static := foldPowerShellStringExpr(tok); static {
-				return "", false
+			if strings.HasPrefix(t, "{") {
+				return "piped PowerShell PSProvider scriptblock mutation target", true
 			}
+			norm := normalizePowerShellToken(t)
+			if strings.HasPrefix(norm, "-") {
+				flagPart, inlineVal, hasColon := strings.Cut(norm[1:], ":")
+				lowFlag := asciiLowerString(flagPart)
+				if isUnambiguousOptionPrefix(lowFlag, "path", 1) ||
+					isUnambiguousOptionPrefix(lowFlag, "literalpath", 2) ||
+					isUnambiguousOptionPrefix(lowFlag, "destination", 1) {
+					val := inlineVal
+					if !hasColon && i+1 < len(toks) {
+						i++
+						val = toks[i]
+					}
+					if strings.TrimSpace(val) != "" {
+						hasExplicitPathArg = true
+					}
+				}
+				continue
+			}
+			hasExplicitPathArg = true
+		}
+		if hasExplicitPathArg {
+			return "", false
 		}
 	}
 	return "piped PowerShell PSProvider item mutation target", true
@@ -157,6 +284,12 @@ func analyzePowerShell3562Primitives(s, low string, dotIdx *psDotMethodIndex, pa
 	if hasPowerShellProviderVarAssign(s) {
 		handled = true
 		out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell Function:/Alias: variable-syntax provider mutation"))
+	}
+
+	// 1b. .NET CIM / WMI `.InvokeMethod(...)` execution (`CimSession::Create(...).InvokeMethod`).
+	if len(dotIdx.byName["invokemethod"]) > 0 {
+		handled = true
+		out = append(out, windowsFailClosedBlockedAppDesktop("PowerShell .NET/CIM InvokeMethod execution"))
 	}
 
 	// 2. `[Diagnostics.ProcessStartInfo]@{...}` / `[Diagnostics.Process]@{...}` casts.
